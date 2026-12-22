@@ -47,6 +47,7 @@ const ASSET_TOOLS_USS: &str = r#"
 .pkg-status-0 { color: var(--ok); }
 .pkg-status-1 { color: var(--warn); }
 .pkg-status-2 { color: var(--accent-strong); }
+.mem-live { flex-shrink: 0; min-height: 18px; padding: 2px 4px; }
 .mem-split { flex-direction: row; flex-grow: 1; min-height: 160px; }
 .mem-items { width: 62%; flex-shrink: 0; border-right-width: 1px; border-color: var(--line); }
 .mem-refs { flex-grow: 1; }

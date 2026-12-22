@@ -416,6 +416,8 @@ struct Inner {
     uniform_align: usize,
     /// `?glcheck` in the page's address: `getError` after every command a list plays, logged.
     check: bool,
+    /// Live estimated GPU bytes held by textures and buffers created through this device.
+    allocated_bytes: AtomicU64,
 }
 
 // SAFETY: web builds run on one thread; the context and its objects never leave it.
@@ -815,6 +817,7 @@ impl Device {
                 compressed,
                 uniform_align,
                 check,
+                allocated_bytes: AtomicU64::new(0),
             };
             Ok(Device { inner: Arc::new(inner), name })
         }
@@ -881,6 +884,8 @@ impl Device {
             gl.tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, desc.mips as i32 - 1);
             raw
         };
+        let bytes = desc.format.texture_bytes(desc.width, desc.height, desc.layers, desc.mips, false);
+        self.inner.allocated_bytes.fetch_add(bytes, Ordering::Relaxed);
         let shared = Arc::new(TextureResource {
             inner: self.inner.clone(),
             id: self.inner.id(),
@@ -889,6 +894,7 @@ impl Device {
             desc,
             stored,
             levels: Mutex::new(None),
+            bytes,
         });
         let d = &shared.desc;
         let dimension = if cube { ViewDimension::Cube } else { d.view_dimension() };
@@ -1093,8 +1099,13 @@ impl Device {
         Err("WebGL 2 has no compute shaders".into())
     }
 
-    /// Browsers do not tell.
+    /// Live estimated bytes held by WebGL 2 buffers and textures created by this device.
     pub fn memory_used(&self) -> u64 {
+        self.inner.allocated_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Browsers do not expose adapter VRAM budgets.
+    pub fn vram_budget(&self) -> u64 {
         0
     }
 
@@ -1130,6 +1141,7 @@ impl Device {
             gl.buffer_data_size(target, size as i32, hint);
             raw
         };
+        self.inner.allocated_bytes.fetch_add(size, Ordering::Relaxed);
         let inner = BufferInner { inner: self.inner.clone(), raw, size };
         Ok(Buffer { inner: Arc::new(inner), size, usage })
     }
@@ -1301,10 +1313,12 @@ struct TextureResource {
     stored: Format,
     /// The mips its views were last sampled through (`TEXTURE_BASE_LEVEL`, `TEXTURE_MAX_LEVEL`); None: all.
     levels: Mutex<Option<Range<u32>>>,
+    bytes: u64,
 }
 
 impl Drop for TextureResource {
     fn drop(&mut self) {
+        self.inner.allocated_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
         self.inner.dead.lock().unwrap_or_else(|e| e.into_inner()).textures.push((self.id, self.raw));
     }
 }
@@ -1516,6 +1530,7 @@ struct BufferInner {
 
 impl Drop for BufferInner {
     fn drop(&mut self) {
+        self.inner.allocated_bytes.fetch_sub(self.size, Ordering::Relaxed);
         self.inner.dead.lock().unwrap_or_else(|e| e.into_inner()).buffers.push(self.raw);
     }
 }
@@ -1793,6 +1808,9 @@ impl CommandList {
         Ok(())
     }
 
+    pub fn begin_debug_event(&mut self, _name: &str) {}
+    pub fn end_debug_event(&mut self) {}
+    pub fn set_debug_marker(&mut self, _name: &str) {}
     pub fn write_timestamp(&mut self, heap: &TimestampHeap, _index: u32) {
         match heap._never {}
     }

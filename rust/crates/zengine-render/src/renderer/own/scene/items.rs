@@ -58,10 +58,15 @@ impl<B: OwnBackend> Default for Picked<'_, B> {
     }
 }
 
-/// Adds the CPU time since `at` to profiler track `track` (a stage of a `CPU.*` track) and starts the next stage.
+/// Adds the CPU time since `at` to profiler track `track` (a stage of a `CPU.*` track) under its canonical parent
+/// and starts the next stage.
 pub(super) fn lap(track: &'static str, at: &mut std::time::Instant) {
     let now = std::time::Instant::now();
-    zengine_platform::profiler::Profiler::get().add(track, (now - *at).as_secs_f64() * 1000.0);
+    zengine_platform::profiler::Profiler::get().add_explicit(
+        track,
+        crate::capture::cpu_parent_of(track),
+        (now - *at).as_secs_f64() * 1000.0,
+    );
     *at = now;
 }
 

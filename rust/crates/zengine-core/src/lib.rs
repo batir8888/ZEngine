@@ -8,6 +8,7 @@ pub mod base64;
 pub mod files;
 mod guid;
 pub mod log;
+pub mod mem_track;
 pub mod pak;
 pub mod panics;
 pub mod progress;

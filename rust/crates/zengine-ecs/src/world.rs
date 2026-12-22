@@ -33,6 +33,17 @@ impl Default for RenderMeshDesc {
     }
 }
 
+/// Live runtime statistics for the native ECS world (`FR-DIA-01`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EcsStats {
+    pub entities: u32,
+    pub archetypes: u32,
+    pub chunks: u32,
+    pub chunk_bytes: u64,
+    pub queries: u32,
+    pub ecbs: u32,
+}
+
 /// Native ECS world holding all entity data, queries, events, render batches, and companion links.
 pub struct EcsWorld {
     pub name: String,
@@ -986,6 +997,21 @@ impl EcsWorld {
         }
         let tf = scene.transform(go_id);
         LocalTransform { position: tf.local_position, scale: tf.local_scale.x, rotation: tf.local_rotation }
+    }
+
+    /// Returns current entity/archetype/chunk counts and memory footprint (also updates `MemTag::Ecs`).
+    pub fn stats(&self) -> EcsStats {
+        let chunks: u32 = self.archetypes.iter().map(|a| a.chunks.len() as u32).sum();
+        let chunk_bytes = chunks as u64 * crate::chunk::CHUNK_SIZE as u64;
+        zengine_core::mem_track::set_live(zengine_core::mem_track::MemTag::Ecs, chunk_bytes, chunks as u64);
+        EcsStats {
+            entities: self.entity_count() as u32,
+            archetypes: self.archetypes.len() as u32,
+            chunks,
+            chunk_bytes,
+            queries: self.queries.iter().filter(|q| q.is_some()).count() as u32,
+            ecbs: self.ecbs.iter().filter(|e| e.is_some()).count() as u32,
+        }
     }
 
     /// Snapshot of all live entities for the editor's Entities inspector (no C# JSON roundtrip!).

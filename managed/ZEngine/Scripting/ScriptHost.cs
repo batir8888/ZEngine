@@ -561,6 +561,14 @@ namespace ZEngine
             ScriptInstance? inst = Resolve(handle);
             if (inst == null || inst.Destroyed) return 0;
             if (s_pendingRefs.Count > 0) ResolvePendingRefs();
+            bool deep = ZEngine.Profiling.Profiler.DeepEnabled && ZEngine.Profiling.Profiler.enabled;
+            long startTicks = 0;
+            long allocBefore = 0;
+            if (deep)
+            {
+                startTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+                allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            }
             try
             {
                 switch (message)
@@ -573,6 +581,22 @@ namespace ZEngine
                     case 5: inst.FixedUpdate?.Invoke(); break;
                     case 6: inst.OnDisable?.Invoke(); break;
                     case 7: inst.OnDestroy?.Invoke(); break;
+                }
+                if (deep)
+                {
+                    double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - startTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    long allocBytes = Math.Max(0, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
+                    string phase = message switch
+                    {
+                        0 => "Awake",
+                        2 => "Start",
+                        3 => "Update",
+                        4 => "LateUpdate",
+                        5 => "FixedUpdate",
+                        _ => "Lifecycle",
+                    };
+                    string name = "Script." + (inst.Target.GetType().Name) + "." + phase;
+                    ZEngine.Profiling.Profiler.RecordScriptSample(phase, name, ms, allocBytes);
                 }
                 return 0;
             }
@@ -1099,24 +1123,85 @@ namespace ZEngine
             return ScriptableAssets.Serialize(so);
         }
 
-        // Live script instances by type, with the scene objects their fields reference (memory profiler).
-        internal static List<(string type, int count, List<string> refs)> LiveInstanceCounts()
+        // Live script instances by type, with references, estimated retained collections/strings, delegates, and static roots.
+        internal static List<(string type, int count, List<string> refs, long estBytes, int delegateSubscribers)> LiveInstanceCounts()
         {
-            var result = new List<(string, int, List<string>)>();
+            var result = new List<(string, int, List<string>, long, int)>();
             foreach (var g in s_byComp.Values.Where(i => !i.Destroyed).GroupBy(i => i.Target.GetType().FullName ?? "?").OrderBy(g => g.Key))
             {
                 var refs = new HashSet<string>();
+                long estBytes = 0;
+                int delegateSubs = 0;
                 foreach (ScriptInstance inst in g)
+                {
+                    estBytes += 64;
                     foreach (FieldInfo f in inst.Target.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
                     {
                         object? v;
                         try { v = f.GetValue(inst.Target); } catch (Exception) { continue; }
-                        if (v is Object o && o) refs.Add($"{f.Name} -> {o.name} ({o.GetType().Name})");
-                        if (refs.Count > 50) break;
+                        if (v == null) continue;
+                        if (v is Object o && o)
+                        {
+                            if (refs.Count < 200) refs.Add($"{f.Name} -> {o.name} ({o.GetType().Name})");
+                        }
+                        else if (v is string str)
+                        {
+                            estBytes += 24 + str.Length * 2L;
+                        }
+                        else if (v is Array arr)
+                        {
+                            estBytes += 24 + arr.LongLength * 8L;
+                            if (refs.Count < 200) refs.Add($"{f.Name} : {arr.GetType().Name} [{arr.Length}]");
+                        }
+                        else if (v is System.Collections.ICollection col)
+                        {
+                            estBytes += 48 + col.Count * 16L;
+                            if (refs.Count < 200) refs.Add($"{f.Name} : {col.GetType().Name} (count={col.Count})");
+                        }
+                        else if (v is Delegate del)
+                        {
+                            int n = del.GetInvocationList().Length;
+                            delegateSubs += n;
+                            if (refs.Count < 200) refs.Add($"{f.Name} : Delegate ({n} subscribers)");
+                        }
                     }
-                result.Add((g.Key, g.Count(), refs.ToList()));
+                }
+                result.Add((g.Key, g.Count(), refs.ToList(), estBytes, delegateSubs));
             }
             return result;
+        }
+
+        // Non-null static reference fields on loaded user script types (frequent source of GC retention leaks).
+        internal static List<(string owner, string field, string summary)> StaticRoots()
+        {
+            var roots = new List<(string, string, string)>();
+            foreach (var asm in Assemblies)
+            {
+                Type[] types;
+                try { types = asm.GetTypes(); } catch (Exception) { continue; }
+                foreach (var t in types)
+                {
+                    if (t.FullName != null && (t.FullName.StartsWith("ZEngine.") || t.FullName.StartsWith("System."))) continue;
+                    foreach (var f in t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                    {
+                        if (f.IsLiteral || f.FieldType.IsValueType) continue;
+                        object? v;
+                        try { v = f.GetValue(null); } catch (Exception) { continue; }
+                        if (v == null) continue;
+                        string summary = v switch
+                        {
+                            Array a => $"{a.GetType().Name}[{a.Length}]",
+                            System.Collections.ICollection c => $"{c.GetType().Name}(count={c.Count})",
+                            Delegate d => $"Delegate({d.GetInvocationList().Length} subs)",
+                            string s => $"string(len={s.Length})",
+                            _ => v.GetType().Name,
+                        };
+                        roots.Add((t.FullName ?? t.Name, f.Name, summary));
+                        if (roots.Count >= 200) return roots;
+                    }
+                }
+            }
+            return roots;
         }
 
         internal static void SetFieldFromJson(object target, FieldDesc f, string json)

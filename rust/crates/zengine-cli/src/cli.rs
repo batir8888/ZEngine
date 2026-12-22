@@ -767,12 +767,29 @@ pub enum ProfileCmd {
         #[arg(long, value_name = "CSV")]
         out: Option<PathBuf>,
     },
+    /// Export Chrome Trace / Perfetto JSON of recent CPU and GPU spans
+    Trace {
+        /// Write Chrome Trace JSON to this file
+        #[arg(long, value_name = "JSON")]
+        out: PathBuf,
+    },
+    /// Save a .zprof.json recording from the running editor or player
+    Recording {
+        /// Write recording JSON to this file
+        #[arg(long, value_name = "JSON")]
+        out: PathBuf,
+    },
+    /// Compare two saved .zprof.json recordings and show regressions
+    Compare { base: PathBuf, new: PathBuf },
 }
 
 impl ProfileCmd {
     fn name(&self) -> &'static str {
         match self {
             ProfileCmd::Capture { .. } => "capture",
+            ProfileCmd::Trace { .. } => "trace",
+            ProfileCmd::Recording { .. } => "recording",
+            ProfileCmd::Compare { .. } => "compare",
         }
     }
 }

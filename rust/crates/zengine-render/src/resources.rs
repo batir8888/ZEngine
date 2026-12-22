@@ -213,6 +213,10 @@ impl<A, G> Cache<A, G> {
     pub fn iter(&self) -> impl Iterator<Item = (usize, &Arc<G>)> {
         self.map.iter().map(|(k, (_, g))| (*k, g))
     }
+    /// Live source assets currently mirrored on the GPU.
+    pub fn iter_live_assets(&self) -> impl Iterator<Item = Arc<A>> + '_ {
+        self.map.values().filter_map(|(w, _)| w.upgrade())
+    }
     pub fn get_or(&mut self, asset: &Arc<A>, make: impl FnOnce() -> Option<G>) -> Option<Arc<G>> {
         let key = Arc::as_ptr(asset) as usize;
         if let Some((w, g)) = self.map.get(&key)

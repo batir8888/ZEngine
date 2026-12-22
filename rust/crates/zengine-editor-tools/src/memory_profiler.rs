@@ -118,6 +118,11 @@ impl MemoryProfilerExt for EditorApp {
                 }
             }
         }
+        let gpu_breakdown = self.renderer.as_ref().map(|r| r.gpu_memory_breakdown()).unwrap_or_default();
+        let native_tags = zengine_core::mem_track::snapshot();
+        let audio_st = self.engine.audio().borrow().stats();
+        let p3_st = self.engine.physics().borrow().stats();
+        let ecs_st = self.engine.ecs().borrow().default_world().map(|w| w.stats()).unwrap_or_default();
         let mut j_items = Vec::new();
         for it in &items {
             let mut j =
@@ -131,6 +136,31 @@ impl MemoryProfilerExt for EditorApp {
             }
             j_items.push(j);
         }
+        // Include real GPU resource categories and live subsystem footprints (`FR-DIA-02`).
+        let mut add_sys = |cat: &str, name: &str, id: &str, cpu: u64, gpu: u64| {
+            if cpu > 0 || gpu > 0 {
+                j_items.push(json!({"category": cat, "name": name, "id": id, "bytes": cpu, "gpu": gpu}));
+            }
+        };
+        add_sys("RenderTarget", "Render Targets & Backbuffer", "gpu:render_targets", 0, gpu_breakdown.render_targets);
+        add_sys("ShadowMap", "Shadow Map Arrays", "gpu:shadow_maps", 0, gpu_breakdown.shadow_maps);
+        add_sys("GpuBuffer", "Other GPU Buffers / Heaps", "gpu:other_buffers", 0, gpu_breakdown.other_buffers);
+        add_sys(
+            "AudioClip",
+            "Audio PCM & Compressed Cache",
+            "sys:audio_cache",
+            audio_st.pcm_bytes + audio_st.file_bytes,
+            0,
+        );
+        add_sys(
+            "Physics",
+            "Rapier 3D Bodies & Colliders",
+            "sys:physics3d",
+            ((p3_st.active_bodies + p3_st.sleeping_bodies + p3_st.static_bodies) as u64 * 512)
+                + (p3_st.colliders as u64 * 256),
+            0,
+        );
+        add_sys("ECS", "SoA Chunks (16 KiB)", "sys:ecs_chunks", ecs_st.chunk_bytes, 0);
         let managed = if self.engine.scripts().ready() {
             self.engine.scripts().call(&json!({"cmd": "memoryReport"}))
         } else {
@@ -142,6 +172,8 @@ impl MemoryProfilerExt for EditorApp {
             "time": stamp,
             "scene": scene_name,
             "process": process_memory(),
+            "gpuBreakdown": gpu_breakdown,
+            "nativeTags": native_tags,
             "items": j_items,
             "objects": objects,
             "components": components,
@@ -168,12 +200,100 @@ impl MemoryProfilerExt for EditorApp {
     }
 
     fn memory_profiler_test_command(&mut self, c: &str) -> bool {
-        if c == "memory-capture" {
-            self.show.memory_profiler = true;
-            self.capture_memory_snapshot();
-            return true;
+        use zengine_editor_core::panels::profiler_window::ProfilerTab;
+        match c {
+            "memory-capture" => {
+                self.show.memory_profiler = true;
+                self.capture_memory_snapshot();
+                true
+            }
+            "memory-close" => {
+                self.show.memory_profiler = false;
+                true
+            }
+            "profiler-layout" => {
+                self.show.profiler = true;
+                self.show.hierarchy = false;
+                self.show.inspector = false;
+                self.show.game = true;
+                self.show.scene = true;
+                self.pending_dock_tree = json!({
+                    "split": "v",
+                    "ratio": 0.34,
+                    "a": {"tabs": ["Scene", "Game"], "active": "Game"},
+                    "b": {"tabs": ["Profiler", "Console", "Project"], "active": "Profiler"}
+                });
+                true
+            }
+            _ if c.starts_with("frame-event-pass:") => {
+                let want = c["frame-event-pass:".len()..].trim().to_ascii_lowercase();
+                if let Some(r) = self.renderer.as_ref()
+                    && let Some(idx) = r.frame_events().iter().position(|e| e.pass.to_ascii_lowercase().contains(&want))
+                {
+                    self.frame_debugger.selected = idx as i32;
+                    true
+                } else {
+                    false
+                }
+            }
+            "profiler-open" => {
+                self.show.profiler = true;
+                true
+            }
+            "profiler-audit" => {
+                self.show.profiler = true;
+                self.profiler_window.tab = ProfilerTab::Audit;
+                crate::profiler_window::run_project_audit(self);
+                true
+            }
+            "profiler-shaders" => {
+                self.show.profiler = true;
+                self.profiler_window.tab = ProfilerTab::Shaders;
+                crate::profiler_window::run_shader_analysis(self);
+                true
+            }
+            "profiler-snap-a" => {
+                let meta = zengine_platform::profiler::RecordingMeta {
+                    target: "Editor".into(),
+                    scene: self.scene().name.clone(),
+                    ..Default::default()
+                };
+                self.profiler_window.recording_a = Some(zengine_platform::Profiler::get().snapshot_recording(meta));
+                self.profiler_window.recording_label_a = "Baseline".into();
+                true
+            }
+            "profiler-snap-b" => {
+                let meta = zengine_platform::profiler::RecordingMeta {
+                    target: "Editor".into(),
+                    scene: self.scene().name.clone(),
+                    ..Default::default()
+                };
+                self.profiler_window.recording_b = Some(zengine_platform::Profiler::get().snapshot_recording(meta));
+                self.profiler_window.recording_label_b = "Current".into();
+                true
+            }
+            "profiler-deep-on" => {
+                zengine_platform::profiler::set_deep_profiling(true);
+                true
+            }
+            _ if c.starts_with("profiler-tab:") => {
+                self.show.profiler = true;
+                let tab = match &c["profiler-tab:".len()..] {
+                    "cpu" => ProfilerTab::Cpu,
+                    "timeline" => ProfilerTab::Timeline,
+                    "gpu" => ProfilerTab::Gpu,
+                    "gc" => ProfilerTab::Gc,
+                    "stats" => ProfilerTab::Stats,
+                    "compare" => ProfilerTab::Compare,
+                    "audit" => ProfilerTab::Audit,
+                    "shaders" => ProfilerTab::Shaders,
+                    _ => return false,
+                };
+                self.profiler_window.tab = tab;
+                true
+            }
+            _ => false,
         }
-        false
     }
 }
 

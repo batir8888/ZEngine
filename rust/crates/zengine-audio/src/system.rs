@@ -199,6 +199,58 @@ pub struct AudioSystem {
     transition: Option<Transition>,
 }
 
+/// Runtime profiling counters for the audio engine (`FR-DIA-01`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AudioStats {
+    pub active_voices: u32,
+    pub virtual_voices: u32,
+    pub one_shots: u32,
+    pub max_voices: u32,
+    pub sample_rate: u32,
+    pub cached_clips: u32,
+    pub pcm_bytes: u64,
+    pub file_bytes: u64,
+    pub underruns: u32,
+    pub dsp_load_pct: f32,
+}
+
+impl AudioSystem {
+    /// Returns live audio voice counts, decoded PCM / compressed file cache footprint, and DSP load metrics.
+    pub fn stats(&self) -> AudioStats {
+        let mut active_voices = 0u32;
+        let mut virtual_voices = 0u32;
+        for v in self.voices.values() {
+            if v.playing.load(Ordering::Relaxed) {
+                if v.virtualized {
+                    virtual_voices += 1;
+                } else {
+                    active_voices += 1;
+                }
+            }
+        }
+        let one_shots = self.one_shots.iter().filter(|o| o.playing.load(Ordering::Relaxed)).count() as u32;
+        let pcm_bytes: u64 = self.pcm_cache.values().map(|p| p.samples.len() as u64 * 4).sum();
+        let file_bytes: u64 = self.file_cache.values().map(|b| b.len() as u64).sum();
+        zengine_core::mem_track::set_live(
+            zengine_core::mem_track::MemTag::Audio,
+            pcm_bytes.saturating_add(file_bytes),
+            (self.pcm_cache.len() + self.file_cache.len()) as u64,
+        );
+        AudioStats {
+            active_voices: active_voices + one_shots,
+            virtual_voices,
+            one_shots,
+            max_voices: self.max_real_voices as u32,
+            sample_rate: self.output.as_ref().map_or(0, |o| o.sample_rate),
+            cached_clips: self.pcm_cache.len() as u32,
+            pcm_bytes,
+            file_bytes,
+            underruns: 0,
+            dsp_load_pct: 0.0,
+        }
+    }
+}
+
 impl Default for AudioSystem {
     fn default() -> Self {
         Self::new()

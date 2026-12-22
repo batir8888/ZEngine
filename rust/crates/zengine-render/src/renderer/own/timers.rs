@@ -1,16 +1,18 @@
-//! GPU timers on the engine's own backends (backlog G-1): the `"GPU.<pass>"` tracks of [`crate::capture::GpuTimers`], from
-//! timestamps a list writes anywhere between its commands. Results are read once the list's fence has passed.
+//! GPU timers on the engine's own backends: the `"GPU.<pass>"` tracks correlated directly with the submitting CPU
+//! frame id, plus automatic PIX / RenderDoc / Nsight / RGP debug event markers around every timed pass.
 
 use super::{OwnBackend, OwnCommandList, OwnDevice};
-use crate::capture::{QUERIES, SLOTS, add_timing, publish_timings};
+use crate::capture::{QUERIES, SLOTS, add_timing, publish_slot_timings};
 use crate::rhi::BufferUsage;
 
 /// The queries of one list and where their results go.
 struct Slot<B: OwnBackend> {
     heap: B::TimestampHeap,
     readback: B::Buffer,
-    /// (track, begin query) of the spans timed in this slot.
-    spans: Vec<(&'static str, u32)>,
+    /// (track, begin query, cpu_start_us) of the spans timed in this slot.
+    spans: Vec<(&'static str, u32, f64)>,
+    /// Profiler frame index active when this slot started recording.
+    frame_id: u64,
     /// The fence of the list that wrote the slot, until its results are read.
     fence: Option<u64>,
 }
@@ -28,8 +30,12 @@ pub(super) struct Timers<B: OwnBackend> {
     gpu_frames: std::cell::Cell<u32>,
 }
 
-/// The end query of a span [`Timers::begin`] started.
-pub(super) type Span = Option<u32>;
+/// Active timer/debug-event span returned by [`Timers::begin`]; `None` means no debug event or query was started.
+pub(super) struct ActiveSpan {
+    end_query: Option<u32>,
+}
+
+pub(super) type Span = Option<ActiveSpan>;
 
 impl<B: OwnBackend> Timers<B> {
     pub(super) fn new(device: &B::Device) -> Timers<B> {
@@ -39,6 +45,7 @@ impl<B: OwnBackend> Timers<B> {
                 heap: device.create_timestamps(QUERIES)?,
                 readback: device.create_buffer(QUERIES as u64 * 8, BufferUsage::MAP_READ)?,
                 spans: Vec::new(),
+                frame_id: 0,
                 fence: None,
             })
         };
@@ -57,32 +64,46 @@ impl<B: OwnBackend> Timers<B> {
         !self.slots.is_empty()
     }
 
-    /// Starts a span of `list` on `track`; None when it goes untimed.
+    /// Starts a span of `list` on `track`, emits a GPU debug event label for RenderDoc/PIX/Nsight, and records the
+    /// submitting profiler frame id.
     pub(super) fn begin(&mut self, list: &mut B::CommandList, track: &'static str) -> Span {
-        if self.current.is_none() {
-            self.current = self.slots.iter().position(|s| s.fence.is_none() && s.spans.is_empty());
+        list.begin_debug_event(track);
+        let mut end_query = None;
+        if zengine_platform::profiler::gpu_timing_enabled() {
+            if self.current.is_none() {
+                self.current = self.slots.iter().position(|s| s.fence.is_none() && s.spans.is_empty());
+                if let Some(i) = self.current {
+                    self.slots[i].frame_id = zengine_platform::profiler::Profiler::get().current_frame();
+                }
+            }
+            if let Some(i) = self.current {
+                let slot = &mut self.slots[i];
+                let begin = slot.spans.len() as u32 * 2;
+                if begin + 2 <= QUERIES {
+                    slot.spans.push((track, begin, zengine_platform::profiler::now_us()));
+                    list.write_timestamp(&slot.heap, begin);
+                    end_query = Some(begin + 1);
+                }
+            }
         }
-        let slot = &mut self.slots[self.current?];
-        let begin = slot.spans.len() as u32 * 2;
-        if begin + 2 > QUERIES {
-            return None;
-        }
-        slot.spans.push((track, begin));
-        list.write_timestamp(&slot.heap, begin);
-        Some(begin + 1)
+        Some(ActiveSpan { end_query })
     }
 
     pub(super) fn end(&mut self, list: &mut B::CommandList, span: Span) {
-        if let (Some(end), Some(i)) = (span, self.current) {
+        let Some(active) = span else { return };
+        if let (Some(end), Some(i)) = (active.end_query, self.current) {
             list.write_timestamp(&self.slots[i].heap, end);
         }
+        list.end_debug_event();
     }
 
     /// Resolves the spans of `list` (call before submitting it).
     pub(super) fn resolve(&mut self, list: &mut B::CommandList) {
         if let Some(i) = self.current {
             let slot = &self.slots[i];
-            list.resolve_timestamps(&slot.heap, slot.spans.len() as u32 * 2, &slot.readback);
+            if !slot.spans.is_empty() {
+                list.resolve_timestamps(&slot.heap, slot.spans.len() as u32 * 2, &slot.readback);
+            }
         }
     }
 
@@ -115,9 +136,9 @@ impl<B: OwnBackend> Timers<B> {
         Some((self.gpu_ms.replace(0.0) as f32, frames))
     }
 
-    /// Adds the results that arrived to the profiler (`wait`: block until every slot in flight is done).
+    /// Adds the results that arrived to the profiler, correlating each slot with its original `frame_id`.
     pub(super) fn harvest(&mut self, device: &B::Device, wait: bool) {
-        let mut out = Vec::new();
+        let mut agg = Vec::new();
         for slot in &mut self.slots {
             let Some(fence) = slot.fence else { continue };
             if wait && device.wait(fence).is_err() || !device.reached(fence) {
@@ -128,16 +149,23 @@ impl<B: OwnBackend> Timers<B> {
             {
                 let tick = |i: u32| u64::from_le_bytes(bytes[i as usize * 8..][..8].try_into().expect("8 bytes"));
                 let (mut min_t0, mut max_t1, mut has_main) = (u64::MAX, 0u64, false);
-                for &(track, begin) in &slot.spans {
+                let mut slot_out = Vec::with_capacity(slot.spans.len());
+                for &(track, begin, start_us) in &slot.spans {
                     let (t0, t1) = (tick(begin), tick(begin + 1));
                     if t1 >= t0 {
-                        add_timing(&mut out, track, (t1 - t0) as f64 * self.tick_ms);
+                        let ms = (t1 - t0) as f64 * self.tick_ms;
+                        let dur_us = ms * 1000.0;
+                        slot_out.push((track, ms, start_us, dur_us));
+                        add_timing(&mut agg, track, ms);
                         min_t0 = min_t0.min(t0);
                         max_t1 = max_t1.max(t1);
                     }
                     if track == "GPU.Main" {
                         has_main = true;
                     }
+                }
+                if !slot_out.is_empty() {
+                    publish_slot_timings(slot.frame_id, &slot_out, &mut self.last);
                 }
                 if min_t0 != u64::MAX && max_t1 >= min_t0 {
                     self.gpu_ms.set(self.gpu_ms.get() + (max_t1 - min_t0) as f64 * self.tick_ms);
@@ -149,6 +177,8 @@ impl<B: OwnBackend> Timers<B> {
             slot.spans.clear();
             slot.fence = None;
         }
-        publish_timings(out, &mut self.last);
+        if !agg.is_empty() {
+            self.last = agg;
+        }
     }
 }

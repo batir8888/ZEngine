@@ -23,10 +23,12 @@ pub mod passthrough;
 pub mod precompile;
 pub mod program;
 pub mod raytracing;
+pub mod renderdoc;
 pub mod renderer;
 pub mod resources;
 pub mod rhi;
 pub mod shader;
+pub mod shader_analysis;
 pub mod shadergraph;
 pub mod shaders;
 pub mod sprites;
@@ -45,10 +47,10 @@ pub use capture::FrameEvent;
 pub use gpu::GraphicsApi;
 pub use renderer::occlusion::OcclusionCounts;
 pub use renderer::{
-    Antialiasing, CameraEvent, CommandBuffer, CompiledGraph, CompletedShot, DoubleBufferedWorld, DrawMode, PASS_NAMES,
-    PassDecl, PassStage, PendingReadBack, RenderCommand, RenderFrameJob, RenderFrameResult, RenderGraph,
-    RenderTargetId, RenderThread, RenderViewJob, RenderWorld, Renderer, RendererStats, ResourceDecl, ResourceId,
-    ResourceKind, StreamingStats, TextureStreaming, UiBatch, UiDraw, UiDrawData, UiGpuVertex, UiVertex, UiView,
-    ViewParams, VirtualTextureStats, merge_ui_batches, set_passes_off,
+    Antialiasing, CameraEvent, CommandBuffer, CompiledGraph, CompletedShot, DoubleBufferedWorld, DrawMode,
+    GpuMemoryBreakdown, PASS_NAMES, PassDecl, PassStage, PendingReadBack, RenderCommand, RenderFrameJob,
+    RenderFrameResult, RenderGraph, RenderTargetId, RenderThread, RenderViewJob, RenderWorld, Renderer, RendererStats,
+    ResourceDecl, ResourceId, ResourceKind, StreamingStats, TextureStreaming, UiBatch, UiDraw, UiDrawData, UiGpuVertex,
+    UiVertex, UiView, ViewParams, VirtualTextureStats, merge_ui_batches, set_passes_off,
 };
 pub use target::RenderTarget;

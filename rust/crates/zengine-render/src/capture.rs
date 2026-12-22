@@ -9,7 +9,7 @@
 //! `cpu_track` adds the matching `"CPU.<pass>"` tracks: the time spent preparing and recording each part.
 
 /// One recorded draw (or pass) of a captured frame.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameEvent {
     pub pass: String,
     pub name: String,
@@ -21,6 +21,14 @@ pub struct FrameEvent {
     pub raster: String,
     pub triangles: i32,
     pub vertices: i32,
+    pub instances: i32,
+    pub is_compute: bool,
+    pub shader_keywords: String,
+    pub batch_break_reason: String,
+    pub textures: Vec<String>,
+    pub cbuffer_summary: String,
+    pub render_target: String,
+    pub gpu_ms: f32,
 }
 
 impl FrameEvent {
@@ -48,7 +56,31 @@ impl FrameEvent {
             raster: raster.into(),
             triangles,
             vertices,
+            instances: 1,
+            is_compute: false,
+            shader_keywords: String::new(),
+            batch_break_reason: String::new(),
+            textures: Vec::new(),
+            cbuffer_summary: String::new(),
+            render_target: String::new(),
+            gpu_ms: 0.0,
         }
+    }
+
+    pub fn with_details(
+        mut self,
+        instances: i32,
+        keywords: String,
+        batch_break: String,
+        textures: Vec<String>,
+        render_target: String,
+    ) -> Self {
+        self.instances = instances.max(1);
+        self.shader_keywords = keywords;
+        self.batch_break_reason = batch_break;
+        self.textures = textures;
+        self.render_target = render_target;
+        self
     }
 }
 
@@ -189,6 +221,30 @@ pub(crate) const SLOTS: usize = 16;
 /// Queries per submission (two per timed pass).
 pub(crate) const QUERIES: u32 = 128;
 
+/// Canonical parent track for `GPU.*` passes so the Profiler call tree and GPU total never double-count.
+pub(crate) fn gpu_parent_of(track: &'static str) -> Option<&'static str> {
+    match track {
+        "GPU.Opaque" | "GPU.Transparent" | "GPU.Sky" | "GPU.Sprites" | "GPU.Particles" | "GPU.VisualEffects"
+        | "GPU.Lines" | "GPU.Occlusion.Late" => Some("GPU.Main"),
+        t if t.starts_with("GPU.Post.") => Some("GPU.PostProcess"),
+        "GPU.Occlusion.Early" => Some("GPU.Occlusion"),
+        _ => None,
+    }
+}
+
+/// Canonical parent track for `CPU.*` passes so `Hierarchy` view shows nested render sub-stages accurately.
+pub(crate) fn cpu_parent_of(track: &'static str) -> Option<&'static str> {
+    if track.starts_with("CPU.Items.") {
+        Some("CPU.Items")
+    } else if track.starts_with("CPU.Shadows.") {
+        Some("CPU.Shadows")
+    } else if track.starts_with("CPU.") {
+        Some("Render.Scene")
+    } else {
+        None
+    }
+}
+
 /// Adds `ms` to the results of `track`.
 pub(crate) fn add_timing(out: &mut Vec<(&'static str, f64)>, track: &'static str, ms: f64) {
     match out.iter_mut().find(|(t, _)| *t == track) {
@@ -197,18 +253,33 @@ pub(crate) fn add_timing(out: &mut Vec<(&'static str, f64)>, track: &'static str
     }
 }
 
-/// Adds the harvested results to the profiler and keeps them as the last ones (when there are any).
-pub(crate) fn publish_timings(out: Vec<(&'static str, f64)>, last: &mut Vec<(&'static str, f64)>) {
-    if !out.is_empty() {
-        let mut p = zengine_platform::profiler::Profiler::get();
-        for &(track, ms) in &out {
-            p.add(track, ms);
-        }
-        *last = out;
+/// Publishes harvested per-slot GPU timings correlated directly with the frame that issued the command list.
+pub(crate) fn publish_slot_timings(
+    frame_id: u64,
+    spans: &[(&'static str, f64, f64, f64)], // (track, ms, start_us, dur_us)
+    last: &mut Vec<(&'static str, f64)>,
+) {
+    if spans.is_empty() {
+        return;
     }
+    let mut agg = Vec::new();
+    {
+        let mut p = zengine_platform::profiler::Profiler::get();
+        for &(track, ms, start_us, dur_us) in spans {
+            let parent = gpu_parent_of(track);
+            let depth = if parent.is_some() { 1 } else { 0 };
+            p.add_gpu_span_for_frame(frame_id, track, parent, ms, start_us, dur_us, depth);
+            add_timing(&mut agg, track, ms);
+        }
+    }
+    *last = agg;
 }
 
-/// Adds the CPU time since `start` to the profiler track `track` (`"CPU.<pass>"`).
+/// Adds the CPU time since `start` to the profiler track `track` (`"CPU.<pass>"`) under its canonical parent.
 pub(crate) fn cpu_track(track: &'static str, start: std::time::Instant) {
-    zengine_platform::profiler::Profiler::get().add(track, start.elapsed().as_secs_f64() * 1000.0);
+    zengine_platform::profiler::Profiler::get().add_explicit(
+        track,
+        cpu_parent_of(track),
+        start.elapsed().as_secs_f64() * 1000.0,
+    );
 }

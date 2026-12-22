@@ -151,6 +151,44 @@ fn profiler_nesting_calls_pause_and_csv() {
 }
 
 #[test]
+fn profiler_frame_correlation_recording_compare_and_exports() {
+    let mut p = Profiler::default();
+    p.add("Frame", 10.0);
+    p.next_frame();
+    // Correlate GPU spans to frame 0 even after frame 1 has started.
+    p.add_gpu_span_for_frame(0, "GPU.Main", None, 4.0, 100.0, 4000.0, 0);
+    p.add_gpu_span_for_frame(0, "GPU.Opaque", Some("GPU.Main"), 2.5, 120.0, 2500.0, 1);
+    // Root sum must NOT double-count GPU.Opaque inside GPU.Main.
+    assert!((p.gpu_root_sum_for_slot(p.slot(0)) - 4.0).abs() < 1e-4);
+    assert_eq!(p.counters(0).unwrap().gpu_ms, 4.0);
+    assert_eq!(p.last_gpu_root_ms, 4.0);
+    assert_eq!(p.frame_spans(0).len(), 2);
+
+    let trace = p.to_chrome_trace_json();
+    assert!(trace.contains("\"traceEvents\"") && trace.contains("GPU.Main") && trace.contains("GPU.Opaque"));
+
+    let folded = p.to_folded_stacks();
+    assert!(folded.contains("GPU;GPU.Main;GPU.Opaque"), "{folded}");
+
+    let rec_a =
+        p.snapshot_recording(zengine_platform::profiler::RecordingMeta { target: "Test".into(), ..Default::default() });
+    p.add("Frame", 15.0);
+    p.add_explicit("Render.Scene", None, 8.0);
+    p.next_frame();
+    // Advancing to a new frame whose GPU timestamps have not harvested yet must keep last_gpu_root_ms.
+    assert_eq!(p.last_gpu_root_ms, 4.0);
+    let rec_b = p.snapshot_recording(zengine_platform::profiler::RecordingMeta::default());
+    let diff = zengine_platform::profiler::compare_recordings(&rec_a, &rec_b);
+    assert!(diff.new_avg_ms > diff.base_avg_ms);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cap.zprof.json");
+    zengine_platform::profiler::save_recording(&rec_a, &path).unwrap();
+    let loaded = zengine_platform::profiler::load_recording(&path).unwrap();
+    assert_eq!(loaded.meta.target, "Test");
+    assert_eq!(loaded.counters.len(), 1);
+}
+
+#[test]
 fn frame_limiter_caps_rate() {
     let mut f = FrameLimiter::new();
     let start = Instant::now();

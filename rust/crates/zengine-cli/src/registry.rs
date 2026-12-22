@@ -504,6 +504,8 @@ pub const RPC: &[(&str, &str)] = &[
     ("play step", "play.step"),
     ("play status", "play.status"),
     ("profile capture", "profile.capture"),
+    ("profile trace", "profile.trace"),
+    ("profile recording", "profile.recording"),
     ("player status", "player.status"),
     ("player logs", "player.logs"),
     ("player screenshot", "player.screenshot"),

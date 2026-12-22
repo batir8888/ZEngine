@@ -836,6 +836,60 @@ impl<B: OwnBackend> State<B> {
         self.device.memory_used() as f64 / (1024.0 * 1024.0)
     }
 
+    pub fn vram_budget_mb(&self) -> f64 {
+        self.device.vram_budget() as f64 / (1024.0 * 1024.0)
+    }
+
+    /// Detailed breakdown of live GPU memory owned by the renderer plus driver-reported usage and budget.
+    pub fn gpu_memory_breakdown(&self) -> GpuMemoryBreakdown {
+        let textures_bytes: u64 =
+            self.textures.views.values().filter_map(|(w, _, _, bytes)| w.strong_count().gt(&0).then_some(*bytes)).sum();
+        let mut render_targets_bytes: u64 = 0;
+        let est_rt = |w: u32, h: u32| -> u64 {
+            // Color SRGB (4) + HDR (8) + Depth (4) + optional G-buffer/GI (~16) ~ 24 B/px conservative estimate
+            w as u64 * h as u64 * 24
+        };
+        for (rt, _) in self.viewport_rts.values() {
+            render_targets_bytes = render_targets_bytes.saturating_add(est_rt(rt.width, rt.height));
+        }
+        for (w, rt) in self.textures.targets.values() {
+            if w.strong_count() > 0
+                && let Some(rt) = rt
+            {
+                render_targets_bytes = render_targets_bytes.saturating_add(est_rt(rt.width, rt.height));
+            }
+        }
+        render_targets_bytes =
+            render_targets_bytes.saturating_add(self.backbuffer.width as u64 * self.backbuffer.height as u64 * 8);
+        let mesh_buffers: u64 = self
+            .meshes
+            .iter_live_assets()
+            .map(|m| (m.vertices.len() * std::mem::size_of::<zengine_assets::Vertex>() + m.indices.len() * 4) as u64)
+            .sum();
+        let shadow_maps: u64 = self.scene.as_ref().map_or(0, |s| s.shadow_map_bytes());
+        let total_used = self.device.memory_used();
+        let budget = self.device.vram_budget();
+        let tracked = textures_bytes
+            .saturating_add(render_targets_bytes)
+            .saturating_add(mesh_buffers)
+            .saturating_add(shadow_maps);
+        let other_buffers = total_used.saturating_sub(tracked);
+        GpuMemoryBreakdown {
+            total_used: if total_used > 0 { total_used } else { tracked },
+            budget,
+            render_targets: render_targets_bytes,
+            shadow_maps,
+            textures: textures_bytes,
+            mesh_buffers,
+            mesh_pools: 0,
+            lightmap_pools: 0,
+            compute_buffers: 0,
+            accel_structs: 0,
+            bindless_heaps: 0,
+            other_buffers,
+        }
+    }
+
     pub fn reload_shaders(&mut self) {
         self.shaders.clear();
         self.compute.clear_kernels();

@@ -71,6 +71,20 @@ pub const COLLISION_BELOW: i32 = 4;
 /// Per layer: the layers it collides with (bit i = layer i).
 pub type CollisionMatrix = [u32; 32];
 
+/// Per-world runtime profiling metrics for 3D and 2D physics (`FR-DIA-01`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhysicsStats {
+    pub active_bodies: u32,
+    pub sleeping_bodies: u32,
+    pub static_bodies: u32,
+    pub colliders: u32,
+    pub contacts: u32,
+    pub last_step_ms: f32,
+    pub sync_in_ms: f32,
+    pub solver_ms: f32,
+    pub write_back_ms: f32,
+}
+
 /// Whether a world scale component moved away from the one shapes were built with. A lossy scale is decomposed from
 /// the world matrix, so it changes in the last bits whenever the object turns: comparing exact values rebuilt every
 /// turning body on each check (with 2000 bodies, every spawn rebuilt about half of them).

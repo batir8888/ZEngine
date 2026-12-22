@@ -1,7 +1,10 @@
-//! Window contents on UI Toolkit for diagnostics (C++ `DiagnosticsUITK.cpp`, 346 lines): the Profiler (frame time
-//! graph, scope table of `zengine_platform::Profiler`, including the renderer's `"GPU.<pass>"` timings) and the Frame
-//! Debugger (the Game view's captured draw events by pass, the selected event's state). The Background Tasks window is
-//! in `tasks.rs`.
+//! Window contents on UI Toolkit for diagnostics:
+//! - Profiler: `CPU` (call tree / flat table + frame graph), `Timeline` (per-thread + GPU flamegraph), `GPU` (root
+//!   passes, VRAM budget, render stats, RenderDoc), `GC` (per-frame allocations, pauses, deep script table), `Stats`
+//!   (subsystems, native tags, diagnostic switches FR-DIA-06), `Compare` (A/B diff FR-DIA-03), `Audit` (FR-DIA-04),
+//!   `Shaders` (DXC cost FR-DIA-05).
+//! - Frame Debugger: captured Game view draws with batch break reasons, shader keywords, bound textures, render target
+//!   info, and RenderDoc trigger.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -10,22 +13,32 @@ use std::rc::Rc;
 use zengine_engine::PlayState;
 use zengine_math::{Color, Vec2};
 use zengine_platform::Profiler;
-use zengine_platform::profiler::HISTORY;
+use zengine_platform::profiler::{HISTORY, compare_recordings, diag_switches, set_deep_profiling, set_diag_switches};
 use zengine_render::FrameEvent;
 use zengine_ui::uitk::{
     EventType, Handle, Key, Label, ListView, Painter, PickingMode, Rect, SelectionType, StyleSheet, TextAnchor,
     TreeView, VisualElement, layout_text,
 };
 
-use crate::profiler_window::{GPU_GROUP, Row, SortBy, build_rows, frame_stats, over_budget};
+use crate::profiler_window::{
+    GPU_GROUP, ProfilerTab, Row, SortBy, build_rows, export_chrome_trace, export_folded_stacks, frame_stats,
+    is_root_gpu_track, latest_harvested_gpu_ago, load_profiler_recording, over_budget, run_project_audit,
+    run_shader_analysis, save_profiler_recording,
+};
 use zengine_editor_core::app::EditorApp;
 use zengine_editor_core::form::Form;
 
 const DIAGNOSTICS_USS: &str = r#"
-.prof-graph { height: 112px; margin: 5px 4px 4px 4px; background-color: var(--bg-sunken); border-width: 1px; border-color: var(--line); border-radius: 3px; flex-shrink: 0; }
+.prof-tabs { flex-direction: row; align-items: center; padding: 2px 4px; border-bottom-width: 1px; border-color: var(--line); flex-shrink: 0; }
+.prof-tab { margin: 0 2px; padding: 2px 8px; border-radius: 3px; background-color: var(--bg-raised); color: var(--text-label); }
+.prof-tab--active { background-color: var(--accent); color: #ffffff; -unity-font-style: bold; }
+.prof-graph { height: 104px; margin: 4px 4px 4px 4px; background-color: var(--bg-sunken); border-width: 1px; border-color: var(--line); border-radius: 3px; flex-shrink: 0; }
 .prof-graph:focus { border-color: var(--accent); }
+.prof-timeline { flex-grow: 1; min-height: 200px; margin: 4px; background-color: var(--bg-sunken); border-width: 1px; border-color: var(--line); border-radius: 3px; }
 .prof-graph__title { position: absolute; left: 6px; top: 2px; color: var(--text-label); font-size: 90%; }
-.prof-summary { flex-direction: row; flex-wrap: wrap; align-items: center; padding: 3px 2px 0 2px; flex-shrink: 0; }
+.prof-summary { flex-direction: row; flex-wrap: wrap; align-items: center; padding: 3px 2px 2px 2px; flex-shrink: 0; min-height: 22px; }
+.ed-note { flex-shrink: 0; min-height: 16px; }
+.ed-header { flex-shrink: 0; min-height: 20px; }
 .prof-chip { padding: 1px 7px; margin: 1px 2px; border-radius: 8px; background-color: var(--bg-raised); color: var(--text); flex-shrink: 0; }
 .prof-chip--main { background-color: var(--ok-tint); color: var(--text-strong); -unity-font-style: bold; }
 .prof-chip--warn { background-color: var(--warn-tint); color: var(--warn); }
@@ -37,7 +50,9 @@ const DIAGNOSTICS_USS: &str = r#"
 .prof-arrow { width: 14px; height: 14px; flex-shrink: 0; }
 .prof-warn { color: var(--warn); }
 .prof-bad { color: var(--error); }
+.prof-ok { color: #56c271; }
 .prof-bar { height: 10px; margin: 0 6px; flex-shrink: 0; background-color: var(--input); border-radius: 3px; }
+.prof-card { margin: 4px; padding: 6px 8px; background-color: var(--bg-raised); border-width: 1px; border-color: var(--line); border-radius: 4px; min-height: 0; }
 .fd-split { flex-direction: row; flex-grow: 1; }
 .fd-events { width: 45%; flex-shrink: 0; border-right-width: 1px; border-color: var(--line); }
 .fd-details { flex-grow: 1; }
@@ -51,7 +66,6 @@ thread_local! {
     static DIAGNOSTICS_SHEET: Rc<StyleSheet> = StyleSheet::parse(DIAGNOSTICS_USS, "builtin:diagnostics.uss");
 }
 
-/// Adds the diagnostics styles to a form's root (C++ `UseDiagnosticsStyles`).
 pub fn use_diagnostics_styles(f: &Form<EditorApp>) {
     f.root().add_style_sheet(DIAGNOSTICS_SHEET.with(|s| s.clone()));
 }
@@ -59,13 +73,9 @@ pub fn use_diagnostics_styles(f: &Form<EditorApp>) {
 #[derive(Default)]
 pub struct State {}
 
-/// FPS targets of the Profiler's budget menu.
 const TARGET_FPS: [i32; 4] = [30, 60, 120, 144];
-/// Space above the graph's plot for its title.
 const GRAPH_TOP: f32 = 20.0;
-/// The selected scope's line in the graph.
 const TRACK_COLOR: Color = Color { r: 0.55, g: 0.95, b: 0.6, a: 1.0 };
-/// Scope table columns after the name: header, sort key, width (0 = the growing name column).
 const COLUMNS: [(&str, SortBy, i32); 6] = [
     ("Scope", SortBy::Name, 0),
     ("Total ms", SortBy::Total, 66),
@@ -77,7 +87,17 @@ const COLUMNS: [(&str, SortBy, i32); 6] = [
 const PCT_WIDTH: i32 = 46;
 const BAR_WIDTH: i32 = 70;
 
-/// What the Profiler's graph and table rows read, copied from the app on sync.
+const TABS: [(ProfilerTab, &str); 8] = [
+    (ProfilerTab::Cpu, "CPU"),
+    (ProfilerTab::Timeline, "Timeline"),
+    (ProfilerTab::Gpu, "GPU"),
+    (ProfilerTab::Gc, "GC"),
+    (ProfilerTab::Stats, "Stats"),
+    (ProfilerTab::Compare, "Compare"),
+    (ProfilerTab::Audit, "Audit"),
+    (ProfilerTab::Shaders, "Shaders"),
+];
+
 #[derive(Default)]
 struct ProfilerView {
     rows: Vec<Row>,
@@ -86,13 +106,13 @@ struct ProfilerView {
     target_fps: i32,
     budget: f32,
     hierarchy: bool,
-    /// Milliseconds of the shown frame.
     frame_ms: f32,
     hover: Option<usize>,
     dragging: bool,
+    timeline_hover: Option<Vec2>,
+    timeline_zoom: f32,
 }
 
-/// Blue within the budget, amber up to twice the budget, red beyond.
 fn budget_color(ms: f32, budget: f32, alpha: f32) -> Color {
     if !over_budget(ms, budget) {
         Color::rgba(0.32, 0.62, 0.95, alpha)
@@ -100,6 +120,21 @@ fn budget_color(ms: f32, budget: f32, alpha: f32) -> Color {
         Color::rgba(0.95, 0.70, 0.25, alpha)
     } else {
         Color::rgba(0.92, 0.35, 0.30, alpha)
+    }
+}
+
+fn category_color(cat: &str) -> Color {
+    match cat {
+        "gpu" => Color::rgba(0.24, 0.76, 0.50, 0.92),
+        "render" => Color::rgba(0.30, 0.58, 0.95, 0.92),
+        "script" => Color::rgba(0.92, 0.66, 0.22, 0.92),
+        "physics" => Color::rgba(0.75, 0.42, 0.92, 0.92),
+        "audio" => Color::rgba(0.26, 0.76, 0.85, 0.92),
+        "ui" => Color::rgba(0.88, 0.40, 0.62, 0.92),
+        "ecs" => Color::rgba(0.55, 0.82, 0.32, 0.92),
+        "wait" => Color::rgba(0.86, 0.32, 0.30, 0.86),
+        "asset" => Color::rgba(0.62, 0.58, 0.92, 0.92),
+        _ => Color::rgba(0.45, 0.52, 0.62, 0.92),
     }
 }
 
@@ -116,17 +151,58 @@ pub(crate) trait DiagnosticsExt {
 }
 
 impl DiagnosticsExt for EditorApp {
-    /// The Profiler window's content: toolbar, frame summary, the frame-time graph (click or drag to select a frame,
-    /// right click or Esc for the live view, arrow keys step) and the scope table (call tree or flat list, sortable).
     fn build_profiler_ui(&mut self, f: &mut Form<EditorApp>) {
         use_diagnostics_styles(f);
         let q = f.queue();
-        // What the graph painter and the table rows read (they have no access to the app).
         let view = Rc::new(RefCell::new(ProfilerView::default()));
 
+        // Compact module tabs.
+        f.begin_row("prof-tabs");
+        let mut tab_btns = Vec::new();
+        for (tab, label) in TABS {
+            let b = f.btn(label, move |a| a.profiler_window.tab = tab, "prof-tab");
+            tab_btns.push((b, tab));
+        }
+        f.flex();
+        let rec_btn = f.btn(
+            "Rec",
+            |a| {
+                let mut p = Profiler::get();
+                if p.is_recording() {
+                    let meta = zengine_platform::profiler::RecordingMeta {
+                        engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+                        target: "Editor".into(),
+                        scene: a.scene().name.clone(),
+                        backend: a.renderer.as_ref().map_or_else(|| "none".into(), |r| r.description()),
+                        timestamp_utc: format!("{}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")),
+                        ..Default::default()
+                    };
+                    let rec = p.stop_recording(meta);
+                    drop(p);
+                    a.profiler_window.recording_a = Some(rec);
+                    a.profiler_window.recording_label_a = "Live Capture".into();
+                } else {
+                    p.start_recording();
+                }
+            },
+            "prof-tab",
+        );
+        f.on_sync(move |a| {
+            for (b, t) in &tab_btns {
+                b.el().enable_class("prof-tab--active", a.profiler_window.tab == *t);
+            }
+            let rec_on = Profiler::get().is_recording();
+            rec_btn.el().enable_class("prof-chip--bad", rec_on);
+            let want = if rec_on { "Stop" } else { "Rec" };
+            if rec_btn.el().text() != want {
+                rec_btn.el().set_text(want);
+            }
+        });
+        f.end();
+
+        // Top toolbar.
         f.begin_toolbar();
         f.bool_at("", |a| &mut a.profiler_paused).set_text("Pause");
-        f.tip("Stop recording frames (selecting a frame in the graph pauses too)");
         f.btn(
             "Reset",
             |a| {
@@ -135,33 +211,49 @@ impl DiagnosticsExt for EditorApp {
             },
             "",
         );
-        f.tip("Clear the recorded history");
         let live = f.btn("Live", |a| a.select_profiler_frame(None), "");
-        f.tip("Back to the newest frame and resume recording (Esc)");
         f.show_if(live, |a| a.profiler_window.selected_frame.is_some());
-        f.space(6.0);
         f.choice(
             "",
             |_| vec!["Hierarchy".into(), "Flat".into()],
             |a| if a.profiler_window.hierarchy { 0 } else { 1 },
             |a, i| a.profiler_window.hierarchy = i == 0,
         )
-        .set_inline_style("min-width: 92px; width: 92px");
-        f.tip("Call tree (scopes under the scope that enclosed them) or a flat list");
+        .set_inline_style("min-width: 84px; width: 84px");
         f.choice(
             "",
             |_| TARGET_FPS.iter().map(|v| format!("{v} FPS target")).collect(),
             |a| TARGET_FPS.iter().position(|&v| v == a.profiler_window.target_fps).map_or(1, |i| i as i32),
             |a, i| a.profiler_window.target_fps = TARGET_FPS[(i.max(0) as usize).min(TARGET_FPS.len() - 1)],
         )
-        .set_inline_style("min-width: 118px; width: 118px");
-        f.tip("Frame budget the graph colors and the summary measure against");
+        .set_inline_style("min-width: 112px; width: 112px");
         f.bool_at("", |a| &mut a.profiler_window.hide_idle).set_text("Hide idle");
-        f.tip("Hide scopes that took no time in the shown frame and on average");
         f.flex();
         let search = f.text_in("", |a| a.profiler_window.filter.clone(), |a, v| a.profiler_window.filter = v, false);
         search.input().set_placeholder("Filter scopes");
-        search.set_style("width", "150px");
+        search.set_style("width", "120px");
+        f.btn(
+            "Save",
+            |a| {
+                if let Some(p) =
+                    zengine_editor_core::platform::pick_save_file("Save recording", "capture.zprof.json", "json")
+                {
+                    save_profiler_recording(a, &p);
+                }
+            },
+            "",
+        );
+        f.btn(
+            "Trace",
+            |a| {
+                if let Some(p) =
+                    zengine_editor_core::platform::pick_save_file("Export Chrome Trace", "trace.json", "json")
+                {
+                    export_chrome_trace(a, &p);
+                }
+            },
+            "",
+        );
         f.btn(
             "Export CSV",
             |a| {
@@ -173,10 +265,9 @@ impl DiagnosticsExt for EditorApp {
             },
             "",
         );
-        f.tip("Save the recorded frames as CSV (a row per frame, a column per scope)");
         f.end();
 
-        // Summary chips: the shown frame against the budget, then statistics over the history.
+        // Summary chips.
         f.begin_row("prof-summary");
         let chip_frame = f.text("", "prof-chip prof-chip--main");
         let chip_avg = f.text("", "prof-chip");
@@ -187,11 +278,6 @@ impl DiagnosticsExt for EditorApp {
         let chip_mem = f.text("", "prof-chip");
         f.flex();
         f.end();
-        chip_frame.set_tooltip("Frame time of the shown frame (the newest one unless a frame is selected)");
-        chip_avg.set_tooltip("Average frame time over the recorded history");
-        chip_p99.set_tooltip("99th percentile of the frame time: 1% of the frames were slower");
-        chip_over.set_tooltip("Frames over the budget of the FPS target");
-        chip_gpu.set_tooltip("GPU time of the shown frame (sum of the GPU passes)");
         f.on_sync(move |a| {
             let st = &a.profiler_window;
             let budget = st.budget_ms();
@@ -225,12 +311,13 @@ impl DiagnosticsExt for EditorApp {
                 let rs = a.renderer.as_ref().map(|r| *r.stats()).unwrap_or_default();
                 let e = &a.engine;
                 format!(
-                    "Draw calls: {}   Triangles: {}   Lights: {}   Scene objects: {}   Physics: {}   State: {}",
+                    "Draw calls: {}   Triangles: {}   SetPass: {}   Lights: {}   Culled: {}   Scene objects: {}   State: {}",
                     rs.draw_calls,
                     rs.triangles,
+                    rs.set_pass_calls,
                     rs.lights,
+                    rs.culled,
                     e.scene().borrow().objects().len(),
-                    if e.physics().borrow().active() { "active" } else { "idle" },
                     match e.state() {
                         PlayState::Edit => "Edit",
                         PlayState::Playing => "Playing",
@@ -241,15 +328,18 @@ impl DiagnosticsExt for EditorApp {
             "ed-note",
         );
 
-        // Frame-time graph: a bar per frame (oldest on the left) colored against the budget, budget guides, the
-        // selected scope's line, the selected and hovered frames.
+        // ============================================================ TAB 1: CPU
+        let cpu_box = f.begin_box("");
+        cpu_box.set_style("flex-grow", "1");
+        f.show_if(cpu_box, |a| a.profiler_window.tab == ProfilerTab::Cpu);
+
         let graph = f.add(VisualElement::new());
         graph.add_class("prof-graph");
         graph.set_focusable(true);
         let title = graph.add(Label::new(""));
         title.add_class("prof-graph__title");
         title.set_picking_mode(PickingMode::Ignore);
-        graph.set_live_content(true); // profiler history
+        graph.set_live_content(true);
         let ge = graph.el();
         let v = view.clone();
         graph.set_generate_visual_content(move |p: &mut Painter, r: Rect| {
@@ -263,8 +353,7 @@ impl DiagnosticsExt for EditorApp {
             let bw = plot.w / HISTORY as f32;
             let x_of = |ago: usize| plot.w - (ago + 1) as f32 * bw;
             let scale = ge.panel().map_or(1.0, |p| p.text_scale());
-            let st = ge.style(); // the editor font, a size smaller
-            // A label, on a dark plate when `plate` (so it stays readable over bars and lines).
+            let st = ge.style();
             let text = |p: &mut Painter, t: &str, x: f32, y: f32, right: bool, c: Color, plate: bool| {
                 let tl =
                     layout_text(t, &st.font, st.font_size * 0.85, scale, 0.0, false, TextAnchor::UpperLeft, 0.0, 0.0);
@@ -276,7 +365,6 @@ impl DiagnosticsExt for EditorApp {
                 }
                 p.text(&tl, Vec2::new(x, y), c);
             };
-            // Bars.
             let gap = if bw >= 3.0 { 1.0 } else { 0.0 };
             for ago in 0..rec {
                 let ms = frame.history[prof.slot(ago)];
@@ -284,7 +372,6 @@ impl DiagnosticsExt for EditorApp {
                 let c = budget_color(ms, v.budget, if Some(ago) == v.selected_frame { 1.0 } else { 0.8 });
                 p.fill_rect(Rect::new(x_of(ago), y, (bw - gap).max(1.0), plot.y + plot.h - y), c, None);
             }
-            // Budget guides.
             for (k, ms) in [v.budget, v.budget * 2.0].into_iter().enumerate() {
                 if ms < top {
                     let y = y_of(ms).round();
@@ -294,12 +381,11 @@ impl DiagnosticsExt for EditorApp {
                     text(p, &label, r.w - 4.0, y - st.font_size - 1.0, true, Color::rgba(0.75, 0.75, 0.75, 0.9), false);
                 }
             }
-            // The selected scope's history.
             if !v.selected_track.is_empty() && v.selected_track != "Frame" && rec > 1 {
                 let value = |ago: usize| -> f32 {
                     let slot = prof.slot(ago);
                     if v.selected_track == GPU_GROUP {
-                        prof.tracks().iter().filter(|t| t.name.starts_with("GPU.")).map(|t| t.history[slot]).sum()
+                        prof.tracks().iter().filter(|t| is_root_gpu_track(&prof, t.name)).map(|t| t.history[slot]).sum()
                     } else {
                         prof.track(&v.selected_track).map_or(0.0, |t| t.history[slot])
                     }
@@ -315,7 +401,6 @@ impl DiagnosticsExt for EditorApp {
                 }
                 p.stroke(TRACK_COLOR, 1.5);
             }
-            // Selected frame: a light column over the bars and a marker above them.
             if let Some(ago) = v.selected_frame.filter(|&a| a < rec) {
                 let x = x_of(ago);
                 let w = bw.max(2.0);
@@ -324,7 +409,6 @@ impl DiagnosticsExt for EditorApp {
                 let pts = [Vec2::new(cx - 5.0, plot.y - 6.0), Vec2::new(cx + 5.0, plot.y - 6.0), Vec2::new(cx, plot.y)];
                 p.triangles(&pts, &[0, 1, 2], Color::rgba(1.0, 1.0, 1.0, 0.95));
             }
-            // Hovered frame: a cursor line and its values.
             if let Some(ago) = v.hover.filter(|&a| a < rec) {
                 let x = x_of(ago) + bw * 0.5;
                 p.fill_rect(Rect::new(x.floor(), plot.y, 1.0, plot.h), Color::rgba(1.0, 1.0, 1.0, 0.45), None);
@@ -418,7 +502,7 @@ impl DiagnosticsExt for EditorApp {
             }
         });
 
-        // Scope table: a header that sorts, a row per scope.
+        // Scope table.
         f.begin_row("ed-table-header");
         let mut headers = Vec::new();
         for (text, sort, width) in COLUMNS {
@@ -557,8 +641,6 @@ impl DiagnosticsExt for EditorApp {
                 c.set_text(t);
                 c.enable_class("ed-cell--dim", t == "-" || t == "0");
             }
-            // Total colored by its share of the budget: a scope over half of it is a hotspot, over all of it a problem.
-            // ("Frame" fills the budget whenever VSync paces it, so only going over counts there.)
             let total = row.child_at(1);
             let bad = over_budget(r.total, v.budget);
             total.enable_class("prof-warn", !bad && r.key != "Frame" && r.total > v.budget * 0.5);
@@ -572,8 +654,8 @@ impl DiagnosticsExt for EditorApp {
         });
         let empty = f.text("No scopes recorded yet — the table fills while frames are recorded.", "ed-note");
         f.show_if(empty, |_| Profiler::get().tracks().is_empty());
+        let v_sync = view.clone();
         f.on_sync(move |a| {
-            // Resuming recording returns to the live view.
             if !a.profiler_paused && a.profiler_window.selected_frame.is_some() {
                 a.profiler_window.selected_frame = None;
             }
@@ -588,7 +670,7 @@ impl DiagnosticsExt for EditorApp {
                     frame.map_or(0.0, |t| t.peak),
                 )
             };
-            let mut v = view.borrow_mut();
+            let mut v = v_sync.borrow_mut();
             let key = (st.selected_track.clone(), st.selected_frame, st.target_fps);
             let selection_changed = key != (v.selected_track.clone(), v.selected_frame, v.target_fps);
             let rows_changed = v.rows != rows || selection_changed || v.hierarchy != st.hierarchy;
@@ -599,6 +681,7 @@ impl DiagnosticsExt for EditorApp {
             v.budget = st.budget_ms();
             v.hierarchy = st.hierarchy;
             v.frame_ms = frame_ms;
+            v.timeline_zoom = st.timeline_zoom;
             let n = v.rows.len() as i32;
             drop(v);
             if list.item_count() != n {
@@ -614,15 +697,530 @@ impl DiagnosticsExt for EditorApp {
                 title.set_text(&s);
             }
         });
+        f.end();
+
+        // ============================================================ TAB 2: TIMELINE / FLAMEGRAPH
+        let tl_box = f.begin_box("");
+        tl_box.set_style("flex-grow", "1");
+        f.show_if(tl_box, |a| a.profiler_window.tab == ProfilerTab::Timeline);
+        f.begin_row("");
+        f.range(
+            "Zoom",
+            1.0,
+            8.0,
+            |a| a.profiler_window.timeline_zoom,
+            |a, z| a.profiler_window.timeline_zoom = z,
+            false,
+        )
+        .set_inline_style("width: 180px; flex-grow: 0");
+        f.btn(
+            "Folded",
+            |a| {
+                if let Some(p) =
+                    zengine_editor_core::platform::pick_save_file("Export Folded Stacks", "stacks.folded", "folded")
+                {
+                    export_folded_stacks(a, &p);
+                }
+            },
+            "",
+        );
+        f.end();
+        let timeline = f.add(VisualElement::new());
+        timeline.add_class("prof-timeline");
+        timeline.set_live_content(true);
+        let tle = timeline.el();
+        let tv = view.clone();
+        timeline.set_generate_visual_content(move |p: &mut Painter, r: Rect| {
+            let prof = Profiler::get();
+            let v = tv.borrow();
+            let spans = prof.frame_spans(v.selected_frame.unwrap_or(0));
+            let scale = tle.panel().map_or(1.0, |pl| pl.text_scale());
+            let st = tle.style();
+            if spans.is_empty() {
+                let tl =
+                    layout_text("No spans", &st.font, st.font_size, scale, 0.0, false, TextAnchor::UpperLeft, 0.0, 0.0);
+                p.text(&tl, Vec2::new(12.0, 12.0), Color::rgba(0.65, 0.65, 0.65, 0.9));
+                return;
+            }
+            let min_ts = spans.iter().map(|s| s.start_us).fold(f64::INFINITY, f64::min);
+            let max_ts = spans.iter().map(|s| s.start_us + s.dur_us).fold(min_ts + 1.0, f64::max);
+            let total_us = ((max_ts - min_ts).max(100.0)) / v.timeline_zoom.max(1.0) as f64;
+            // Group spans by thread lane.
+            let mut lanes: BTreeMap<String, Vec<&zengine_platform::profiler::TraceSpan>> = BTreeMap::new();
+            for sp in spans {
+                lanes.entry(sp.thread_name.clone()).or_default().push(sp);
+            }
+            let left_pad = 96.0;
+            let plot_w = (r.w - left_pad - 8.0).max(10.0);
+            let row_h = 18.0;
+            let mut y = 8.0;
+            let mut hover_label: Option<String> = None;
+            for (lane, items) in lanes {
+                let max_depth = items.iter().map(|s| s.depth).max().unwrap_or(0) as f32;
+                let lane_h = (max_depth + 1.0) * row_h + 6.0;
+                p.fill_rect(Rect::new(0.0, y, r.w, lane_h), Color::rgba(0.14, 0.14, 0.16, 0.65), None);
+                let lbl = layout_text(
+                    &lane,
+                    &st.font,
+                    st.font_size * 0.85,
+                    scale,
+                    0.0,
+                    false,
+                    TextAnchor::UpperLeft,
+                    0.0,
+                    0.0,
+                );
+                p.text(&lbl, Vec2::new(6.0, y + 4.0), Color::rgba(0.85, 0.85, 0.88, 0.95));
+                for sp in items {
+                    let x = left_pad + ((sp.start_us - min_ts) / total_us) as f32 * plot_w;
+                    let w = ((sp.dur_us / total_us) as f32 * plot_w).max(2.0);
+                    if x > r.w || x + w < left_pad {
+                        continue;
+                    }
+                    let sy = y + 3.0 + sp.depth as f32 * row_h;
+                    let rect = Rect::new(x, sy, w.min(r.w - x), row_h - 2.0);
+                    p.fill_rect(rect, category_color(&sp.category), Some(&[2.0; 4]));
+                    if w > 42.0 {
+                        let txt = format!("{} {:.2}", sp.name, sp.dur_us / 1000.0);
+                        let tl = layout_text(
+                            &txt,
+                            &st.font,
+                            st.font_size * 0.78,
+                            scale,
+                            0.0,
+                            false,
+                            TextAnchor::UpperLeft,
+                            0.0,
+                            0.0,
+                        );
+                        p.text(&tl, Vec2::new(x + 3.0, sy + 2.0), Color::rgba(0.06, 0.06, 0.08, 0.95));
+                    }
+                    if let Some(hp) = v.timeline_hover
+                        && hp.x >= rect.x
+                        && hp.x <= rect.x + rect.w
+                        && hp.y >= rect.y
+                        && hp.y <= rect.y + rect.h
+                    {
+                        hover_label = Some(format!("{} [{}] {:.3} ms", sp.name, sp.thread_name, sp.dur_us / 1000.0));
+                    }
+                }
+                y += lane_h + 4.0;
+            }
+            if let Some(hl) = hover_label {
+                let tl =
+                    layout_text(&hl, &st.font, st.font_size * 0.88, scale, 0.0, false, TextAnchor::UpperLeft, 0.0, 0.0);
+                let bg = Rect::new(left_pad, r.h - tl.line_height - 10.0, tl.width + 12.0, tl.line_height + 6.0);
+                p.fill_rect(bg, Color::rgba(0.07, 0.07, 0.09, 0.92), Some(&[3.0; 4]));
+                p.text(&tl, Vec2::new(left_pad + 6.0, r.h - tl.line_height - 7.0), Color::rgba(1.0, 1.0, 1.0, 1.0));
+            }
+        });
+        let tv = view.clone();
+        timeline.register_callback(EventType::PointerMove, move |e| {
+            tv.borrow_mut().timeline_hover = Some(e.local_position);
+            tle.mark_dirty_repaint();
+        });
+        let tv = view.clone();
+        timeline.register_callback(EventType::PointerLeave, move |_| {
+            tv.borrow_mut().timeline_hover = None;
+            tle.mark_dirty_repaint();
+        });
+        f.end();
+
+        // ============================================================ TAB 3: GPU
+        let gpu_box = f.begin_scroll("prof-card");
+        gpu_box.set_style("flex-grow", "1");
+        f.show_if(gpu_box, |a| a.profiler_window.tab == ProfilerTab::Gpu);
+        f.begin_row("");
+        f.btn(
+            "RenderDoc Capture",
+            |a| match zengine_render::renderdoc::trigger_capture() {
+                Ok(n) => a.set_status(&format!("RenderDoc capture triggered (#{n})"), 0),
+                Err(e) => a.set_status(&e, 1),
+            },
+            "",
+        );
+        f.dyn_text(
+            |_| {
+                if zengine_render::renderdoc::available() {
+                    "RenderDoc: attached".into()
+                } else {
+                    "RenderDoc: not attached".into()
+                }
+            },
+            "ed-note",
+        );
+        f.end();
+        f.dyn_text(
+            |a| {
+                let p = Profiler::get();
+                let gpu_ago =
+                    a.profiler_window.selected_frame.unwrap_or_else(|| latest_harvested_gpu_ago(&p).unwrap_or(0));
+                let s = frame_stats(&p, gpu_ago, a.profiler_window.budget_ms());
+                let (used, budget) =
+                    a.renderer.as_ref().map(|r| (r.gpu_memory_mb(), r.vram_budget_mb())).unwrap_or((0.0, 0.0));
+                let rs = a.renderer.as_ref().map(|r| *r.stats()).unwrap_or_default();
+                let mut out = format!(
+                    "Root GPU: {:.2} ms  (lag {} frames)\nVRAM: {:.1} MB / {:.1} MB\n\
+                     Draws: {}  (static {}, instanced {}, skinned {})\n\
+                     Triangles: {}   Vertices: {}   SetPass: {}   Shadows: {}\n\
+                     Culled: frustum {}  /  occlusion {}\n\nGPU Passes:\n",
+                    s.gpu,
+                    p.gpu_lag_frames,
+                    used,
+                    budget,
+                    rs.draw_calls,
+                    rs.static_draws,
+                    rs.instanced_draws,
+                    rs.skinned_draws,
+                    rs.triangles,
+                    rs.vertices,
+                    rs.set_pass_calls,
+                    rs.shadow_passes,
+                    rs.culled_frustum,
+                    rs.culled_occlusion,
+                );
+                let slot = p.slot(gpu_ago);
+                let mut gpu_tracks: Vec<_> = p.tracks().iter().filter(|t| t.is_gpu).collect();
+                gpu_tracks.sort_by(|x, y| y.history[slot].total_cmp(&x.history[slot]));
+                for t in gpu_tracks {
+                    let indent = if t.parent.is_some_and(|par| par.starts_with("GPU.")) { "  " } else { "" };
+                    out += &format!(
+                        "{indent}{:<28} {:>6.3} ms  (avg {:.3}, peak {:.3})\n",
+                        t.name, t.history[slot], t.average, t.peak
+                    );
+                }
+                out
+            },
+            "",
+        );
+        f.end();
+
+        // ============================================================ TAB 4: GC & SCRIPTS
+        let gc_box = f.begin_scroll("prof-card");
+        gc_box.set_style("flex-grow", "1");
+        f.show_if(gc_box, |a| a.profiler_window.tab == ProfilerTab::Gc);
+        f.begin_row("");
+        f.bool(
+            "Deep script profiling",
+            |_| zengine_platform::profiler::deep_profiling_enabled(),
+            |a, on| {
+                set_deep_profiling(on);
+                a.engine.settings_mut().diagnostics.deep_script_profiling = on;
+            },
+        );
+        f.end();
+        f.dyn_text(
+            |a| {
+                let p = Profiler::get();
+                let ago = a.profiler_window.selected_frame.unwrap_or(0);
+                let c = p.counters(ago).cloned().unwrap_or_default();
+                let mut out = format!(
+                    "Managed heap: {:.1} MB   Alloc/frame: {:.2} KB   Pause: {:.2}%\nGC gen0/gen1/gen2: {} / {} / {}\n\nScript Samples:\n",
+                    c.managed_heap_bytes as f64 / (1024.0 * 1024.0),
+                    c.managed_alloc_bytes_frame as f64 / 1024.0,
+                    c.gc_pause_pct,
+                    c.gc_gen0_frame,
+                    c.gc_gen1_frame,
+                    c.gc_gen2_frame,
+                );
+                let samples = p.script_samples(ago);
+                if samples.is_empty() {
+                    out += "  (Enable Deep script profiling during Play Mode)";
+                } else {
+                    for sp in samples.iter().take(40) {
+                        out += &format!("  {:<42} {:>6.3} ms  x{:<4}  {:.1} KB\n", sp.name, sp.ms, sp.calls, sp.alloc_bytes as f64 / 1024.0);
+                    }
+                }
+                out
+            },
+            "",
+        );
+        f.end();
+
+        // ============================================================ TAB 5: SUBSYSTEM STATS & FR-DIA-06 SWITCHES
+        let st_box = f.begin_scroll("prof-card");
+        st_box.set_style("flex-grow", "1");
+        f.show_if(st_box, |a| a.profiler_window.tab == ProfilerTab::Stats);
+        f.header("Subsystems");
+        f.dyn_text(
+            |a| {
+                let p3 = a.engine.physics().borrow().stats();
+                let p2 = a.engine.physics_2d().borrow().stats();
+                let au = a.engine.audio().borrow().stats();
+                let ec = a.engine.ecs().borrow().default_world().map(|w| w.stats()).unwrap_or_default();
+                let tags = zengine_core::mem_track::snapshot();
+                let mut out = format!(
+                    "Physics 3D: {} active / {} sleep / {} static, {} colliders, {} contacts, {:.3} ms (sync {:.3}, solve {:.3})\n\
+                     Physics 2D: {} active / {} sleep, {} contacts, {:.3} ms\n\
+                     Audio: {} voices ({} virt) / {} max, {} Hz, PCM {:.1} KB\n\
+                     ECS: {} entities, {} archetypes, {} chunks ({:.1} KB)\n\nNative Tags:\n",
+                    p3.active_bodies, p3.sleeping_bodies, p3.static_bodies, p3.colliders, p3.contacts, p3.last_step_ms, p3.sync_in_ms, p3.solver_ms,
+                    p2.active_bodies, p2.sleeping_bodies, p2.contacts, p2.last_step_ms,
+                    au.active_voices, au.virtual_voices, au.max_voices, au.sample_rate, au.pcm_bytes as f64 / 1024.0,
+                    ec.entities, ec.archetypes, ec.chunks, ec.chunk_bytes as f64 / 1024.0,
+                );
+                for t in tags {
+                    if t.live_bytes > 0 || t.peak_bytes > 0 {
+                        out += &format!("  {:<12} live {:>8.1} KB  peak {:>8.1} KB  ({} allocs)\n", t.tag, t.live_bytes as f64 / 1024.0, t.peak_bytes as f64 / 1024.0, t.total_allocs);
+                    }
+                }
+                out
+            },
+            "",
+        );
+        f.header("Diagnostics Switches (FR-DIA-06)");
+        f.bool(
+            "D3D12 Debug Layer (restart)",
+            |_| diag_switches().d3d12_debug,
+            |a, on| {
+                let mut sw = diag_switches();
+                sw.d3d12_debug = on;
+                set_diag_switches(sw);
+                a.engine.settings_mut().diagnostics = sw;
+            },
+        );
+        f.bool(
+            "Vulkan Validation (restart)",
+            |_| diag_switches().vulkan_validation,
+            |a, on| {
+                let mut sw = diag_switches();
+                sw.vulkan_validation = on;
+                set_diag_switches(sw);
+                a.engine.settings_mut().diagnostics = sw;
+            },
+        );
+        f.bool(
+            "Vulkan Strict",
+            |_| diag_switches().vulkan_strict,
+            |a, on| {
+                let mut sw = diag_switches();
+                sw.vulkan_strict = on;
+                set_diag_switches(sw);
+                a.engine.settings_mut().diagnostics = sw;
+            },
+        );
+        f.bool(
+            "Leak Checks",
+            |_| diag_switches().leak_checks,
+            |a, on| {
+                let mut sw = diag_switches();
+                sw.leak_checks = on;
+                set_diag_switches(sw);
+                a.engine.settings_mut().diagnostics = sw;
+            },
+        );
+        f.bool(
+            "GPU Timestamps",
+            |_| diag_switches().gpu_timestamps,
+            |a, on| {
+                let mut sw = diag_switches();
+                sw.gpu_timestamps = on;
+                set_diag_switches(sw);
+                a.engine.settings_mut().diagnostics = sw;
+            },
+        );
+        f.end();
+
+        // ============================================================ TAB 6: COMPARE (FR-DIA-03)
+        let cmp_box = f.begin_scroll("prof-card");
+        cmp_box.set_style("flex-grow", "1");
+        f.show_if(cmp_box, |a| a.profiler_window.tab == ProfilerTab::Compare);
+        f.begin_row("");
+        f.btn(
+            "Snap A",
+            |a| {
+                let meta = zengine_platform::profiler::RecordingMeta {
+                    target: "Editor".into(),
+                    scene: a.scene().name.clone(),
+                    ..Default::default()
+                };
+                a.profiler_window.recording_a = Some(Profiler::get().snapshot_recording(meta));
+                a.profiler_window.recording_label_a = "Snap A".into();
+            },
+            "",
+        );
+        f.btn(
+            "Snap B",
+            |a| {
+                let meta = zengine_platform::profiler::RecordingMeta {
+                    target: "Editor".into(),
+                    scene: a.scene().name.clone(),
+                    ..Default::default()
+                };
+                a.profiler_window.recording_b = Some(Profiler::get().snapshot_recording(meta));
+                a.profiler_window.recording_label_b = "Snap B".into();
+            },
+            "",
+        );
+        f.btn(
+            "Load A",
+            |a| {
+                if let Some(p) = zengine_editor_core::platform::pick_open_file("Load Recording A", "json") {
+                    load_profiler_recording(a, &p, false);
+                }
+            },
+            "",
+        );
+        f.btn(
+            "Load B",
+            |a| {
+                if let Some(p) = zengine_editor_core::platform::pick_open_file("Load Recording B", "json") {
+                    load_profiler_recording(a, &p, true);
+                }
+            },
+            "",
+        );
+        f.end();
+        f.dyn_text(
+            |a| {
+                let (Some(ra), Some(rb)) = (&a.profiler_window.recording_a, &a.profiler_window.recording_b) else {
+                    return "Capture or load recordings A and B.".into();
+                };
+                let d = compare_recordings(ra, rb);
+                let mut out = format!(
+                    "A: {} ({} frames)  vs  B: {} ({} frames)\n\
+                     Avg: {:.2} -> {:.2} ms   P95: {:.2} -> {:.2} ms   P99: {:.2} -> {:.2} ms\n\
+                     GPU: {:.2} -> {:.2} ms   Draws: {:.0} -> {:.0}   Alloc: {:.1} -> {:.1} KB/f\n\n\
+                     Top Regressions / Deltas:\n",
+                    a.profiler_window.recording_label_a,
+                    d.base_frames,
+                    a.profiler_window.recording_label_b,
+                    d.new_frames,
+                    d.base_avg_ms,
+                    d.new_avg_ms,
+                    d.base_p95_ms,
+                    d.new_p95_ms,
+                    d.base_p99_ms,
+                    d.new_p99_ms,
+                    d.base_gpu_ms,
+                    d.new_gpu_ms,
+                    d.base_draw_calls,
+                    d.new_draw_calls,
+                    d.base_alloc_kb,
+                    d.new_alloc_kb,
+                );
+                for td in d.tracks.iter().take(24) {
+                    out += &format!(
+                        "  {:<28} {:>6.2} -> {:>6.2} ms  ({:+.2} ms / {:+.1}%)\n",
+                        td.name, td.base_avg, td.new_avg, td.delta_ms, td.delta_pct
+                    );
+                }
+                out
+            },
+            "",
+        );
+        f.end();
+
+        // ============================================================ TAB 7: AUDIT (FR-DIA-04)
+        let aud_box = f.begin_scroll("prof-card");
+        aud_box.set_style("flex-grow", "1");
+        f.show_if(aud_box, |a| a.profiler_window.tab == ProfilerTab::Audit);
+        f.begin_row("");
+        f.btn(
+            "Run Audit",
+            |a| {
+                run_project_audit(a);
+            },
+            "",
+        );
+        f.choice(
+            "",
+            |_| vec!["All".into(), "Warn+".into(), "Errors".into()],
+            |a| a.profiler_window.audit_min_severity,
+            |a, i| a.profiler_window.audit_min_severity = i,
+        )
+        .set_inline_style("width: 96px; flex-grow: 0");
+        f.end();
+        f.dyn_text(
+            |a| {
+                let Some(rep) = &a.profiler_window.audit_json else {
+                    return "Run Audit to inspect textures, meshes, shaders, materials, scenes and settings.".into();
+                };
+                let min_sev = a.profiler_window.audit_min_severity;
+                let mut out = format!(
+                    "Scanned {} assets  |  {} err  ·  {} warn  ·  {} info\n\n",
+                    rep["assets_scanned"].as_u64().unwrap_or(0),
+                    rep["errors"].as_u64().unwrap_or(0),
+                    rep["warnings"].as_u64().unwrap_or(0),
+                    rep["infos"].as_u64().unwrap_or(0),
+                );
+                for f in rep["findings"].as_array().into_iter().flatten() {
+                    let sev = f["severity"].as_str().unwrap_or("info");
+                    let rank = match sev {
+                        "error" => 2,
+                        "warning" => 1,
+                        _ => 0,
+                    };
+                    if rank < min_sev {
+                        continue;
+                    }
+                    out += &format!(
+                        "[{}] {} — {}\n  {}\n",
+                        sev.to_uppercase(),
+                        f["asset"].as_str().unwrap_or(""),
+                        f["rule"].as_str().unwrap_or(""),
+                        f["message"].as_str().unwrap_or(""),
+                    );
+                }
+                out
+            },
+            "",
+        );
+        f.end();
+
+        // ============================================================ TAB 8: SHADERS (FR-DIA-05)
+        let sh_box = f.begin_scroll("prof-card");
+        sh_box.set_style("flex-grow", "1");
+        f.show_if(sh_box, |a| a.profiler_window.tab == ProfilerTab::Shaders);
+        f.begin_row("");
+        f.btn(
+            "Analyze Shaders",
+            |a| {
+                run_shader_analysis(a);
+            },
+            "",
+        );
+        f.end();
+        f.dyn_text(
+            |a| {
+                if a.profiler_window.shader_reports.is_empty() {
+                    return "Click Analyze Shaders (uses DXC to inspect SPIR-V instructions, ALU, samples, branches, registers).".into();
+                }
+                let mut out = format!("{:<24} {:>4} {:<6} {:>6} {:>5} {:>4} {:>4} {:>4} {:>4}\n",
+                    "Shader", "Var", "Stage", "Instr", "ALU", "Tex", "Br", "Reg", "CB");
+                for rep in &a.profiler_window.shader_reports {
+                    let name = rep["name"].as_str().unwrap_or("");
+                    let vars = rep["variant_count"].as_u64().unwrap_or(1);
+                    for st in rep["stages"].as_array().into_iter().flatten() {
+                        out += &format!(
+                            "{:<24} {:>4} {:<6} {:>6} {:>5} {:>4} {:>4} {:>4} {:>4}\n",
+                            name, vars,
+                            st["stage"].as_str().unwrap_or(""),
+                            st["instructions"].as_u64().unwrap_or(0),
+                            st["alu_ops"].as_u64().unwrap_or(0),
+                            st["texture_samples"].as_u64().unwrap_or(0),
+                            st["branches"].as_u64().unwrap_or(0),
+                            st["estimated_temp_regs"].as_u64().unwrap_or(0),
+                            st["cbuffers"].as_u64().unwrap_or(0),
+                        );
+                        if let Some(err) = st["error"].as_str().filter(|e| !e.is_empty()) {
+                            let first = err.lines().next().unwrap_or(err);
+                            out += &format!("  ERR: {first}\n");
+                        }
+                    }
+                }
+                out
+            },
+            "",
+        );
+        f.end();
     }
 
-    /// The Frame Debugger window's content (C++ `BuildFrameDebuggerUI`).
     fn build_frame_debugger_ui(&mut self, f: &mut Form<EditorApp>) {
         use_diagnostics_styles(f);
         fn total(a: &EditorApp) -> i32 {
             a.renderer.as_ref().map_or(0, |r| r.frame_events().len() as i32)
         }
-        // The event shown last: the selected one, or the last of the frame.
         fn current(a: &EditorApp) -> i32 {
             if a.frame_debugger.selected < 0 { total(a) - 1 } else { a.frame_debugger.selected }
         }
@@ -636,7 +1234,7 @@ impl DiagnosticsExt for EditorApp {
                 a.show.game = true;
                 a.pending_focus_window = "Game".into();
                 if a.engine.state() == PlayState::Playing {
-                    a.engine.set_paused(true); // inspect a still frame
+                    a.engine.set_paused(true);
                 }
             },
             "",
@@ -653,6 +1251,14 @@ impl DiagnosticsExt for EditorApp {
             "",
         );
         f.show_if(disable, |a| a.frame_debugger.enabled);
+        f.btn(
+            "RenderDoc",
+            |a| match zengine_render::renderdoc::trigger_capture() {
+                Ok(n) => a.set_status(&format!("RenderDoc capture triggered (#{n})"), 0),
+                Err(e) => a.set_status(&e, 1),
+            },
+            "",
+        );
         let slider = f.range(
             "",
             1.0,
@@ -724,10 +1330,8 @@ impl DiagnosticsExt for EditorApp {
             "ed-note",
         );
         f.begin_box("fd-split");
-        // Event tree: pass nodes (ids from 1 << 32) with their events (index + 1).
         f.begin_box("fd-events");
         const PASS_BASE: u64 = 1 << 32;
-        /// What the tree shows: the events, their passes in order, and the event drawn last (-1: whole frame).
         #[derive(Default)]
         struct Shown {
             events: Vec<FrameEvent>,
@@ -805,7 +1409,6 @@ impl DiagnosticsExt for EditorApp {
                 tree.rebuild();
                 *last_shown.borrow_mut() = -2;
             } else if let Some(r) = a.renderer.as_ref() {
-                // The same frame again: keep the latest details (triangle counts etc.).
                 shown.borrow_mut().events = r.frame_events().to_vec();
             }
             shown.borrow_mut().selected = a.frame_debugger.selected;
@@ -821,7 +1424,7 @@ impl DiagnosticsExt for EditorApp {
         let empty = f.note("No events yet (is the Game view visible?)");
         f.show_if(empty, |a| total(a) == 0);
         f.end();
-        // Details of the selected event.
+
         f.begin_scroll("fd-details");
         fn event(a: &EditorApp) -> Option<&FrameEvent> {
             let c = current(a);
@@ -831,11 +1434,16 @@ impl DiagnosticsExt for EditorApp {
             |a| event(a).map_or_else(String::new, |e| format!("Event {}: {}", current(a) + 1, e.name)),
             "ed-header",
         );
-        let fields: [(&str, fn(&FrameEvent) -> String); 9] = [
+        let fields: [(&str, fn(&FrameEvent) -> String); 14] = [
             ("Pass", |e| e.pass.clone()),
+            ("Render Target", |e| e.render_target.clone()),
+            ("Batch Break", |e| e.batch_break_reason.clone()),
+            ("Instances", |e| e.instances.to_string()),
             ("Mesh", |e| e.mesh.clone()),
             ("Material", |e| e.material.clone()),
             ("Shader", |e| e.shader.clone()),
+            ("Keywords", |e| e.shader_keywords.clone()),
+            ("Textures", |e| e.textures.join(", ")),
             ("Blend", |e| e.blend.clone()),
             ("Depth", |e| e.depth.clone()),
             ("Raster", |e| e.raster.clone()),

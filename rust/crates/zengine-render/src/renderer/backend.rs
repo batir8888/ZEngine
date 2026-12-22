@@ -66,12 +66,14 @@ fn own_vulkan_asked() -> bool {
 #[cfg(not(target_os = "emscripten"))]
 pub(crate) fn vulkan_debug() -> bool {
     std::env::var_os("ZENGINE_VULKAN_DEBUG").is_some_and(|v| v == "1")
+        || zengine_platform::profiler::diag_switches().vulkan_validation
 }
 
-/// Whether `ZENGINE_D3D12_DEBUG=1` asks for the D3D12 debug layer.
+/// Whether `ZENGINE_D3D12_DEBUG=1` or Project Settings requests the D3D12 debug layer.
 #[cfg(windows)]
 pub(crate) fn d3d12_debug() -> bool {
     std::env::var_os("ZENGINE_D3D12_DEBUG").is_some_and(|v| v == "1")
+        || zengine_platform::profiler::diag_switches().d3d12_debug
 }
 
 /// Whether the own backends can get their shaders: from DXC or from the DXIL of a build (Vulkan reads its listings
@@ -918,6 +920,32 @@ impl Renderer {
             Backend::WebGpu(d) => d.gpu_memory_mb(),
             #[cfg(target_os = "emscripten")]
             Backend::WebGl(d) => d.gpu_memory_mb(),
+        }
+    }
+
+    pub fn vram_budget_mb(&self) -> f64 {
+        match &self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.vram_budget_mb(),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.vram_budget_mb(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.vram_budget_mb(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.vram_budget_mb(),
+        }
+    }
+
+    pub fn gpu_memory_breakdown(&self) -> GpuMemoryBreakdown {
+        match &self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.gpu_memory_breakdown(),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.gpu_memory_breakdown(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.gpu_memory_breakdown(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.gpu_memory_breakdown(),
         }
     }
 

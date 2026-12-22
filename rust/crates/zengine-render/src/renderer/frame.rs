@@ -59,6 +59,7 @@ pub(super) fn object_event(
         raster,
         triangles: (index_count / 3) as i32,
         vertices: mesh.vertices.len() as i32,
+        ..Default::default()
     }
 }
 

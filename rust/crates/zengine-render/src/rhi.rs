@@ -80,6 +80,19 @@ impl Format {
         (width.div_ceil(b) * bytes, height.div_ceil(b))
     }
 
+    /// Estimated total byte size of a texture across all mips and layers/slices.
+    pub fn texture_bytes(self, width: u32, height: u32, layers: u32, mips: u32, is_3d: bool) -> u64 {
+        let mut total = 0u64;
+        for mip in 0..mips.max(1) {
+            let w = (width >> mip).max(1);
+            let h = (height >> mip).max(1);
+            let d = if is_3d { (layers >> mip).max(1) } else { layers.max(1) };
+            let (row, rows) = self.rows(w, h);
+            total = total.saturating_add(row as u64 * rows as u64 * d as u64);
+        }
+        total
+    }
+
     pub fn is_depth(self) -> bool {
         matches!(self, Format::Depth32Float | Format::Depth24Stencil8 | Format::Depth32FloatStencil8)
     }

@@ -1708,6 +1708,17 @@ impl Device {
         if matches!(asked, Some(Ok(()))) { info.CurrentUsage } else { 0 }
     }
 
+    /// OS-assigned local VRAM budget for this process in bytes (0: unknown).
+    pub fn vram_budget(&self) -> u64 {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: `info` is written by the call.
+        let asked = self
+            .memory
+            .as_ref()
+            .map(|a| unsafe { a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) });
+        if matches!(asked, Some(Ok(()))) { info.Budget } else { 0 }
+    }
+
     /// `count` timestamp queries for lists to write ([`CommandList::write_timestamp`]).
     pub fn create_timestamps(&self, count: u32) -> Result<TimestampHeap, String> {
         let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 };
@@ -2751,6 +2762,32 @@ impl CommandList {
         // SAFETY: both buffers are kept by the list; ranges lie inside them.
         unsafe { self.list.CopyBufferRegion(&b.resource, offset, &upload, at, size) };
         Ok(())
+    }
+
+    /// Begins a PIX / RenderDoc / Nsight debug event region on the command list.
+    pub fn begin_debug_event(&mut self, name: &str) {
+        const PIX_EVENT_ANSI_VERSION: u32 = 2;
+        if let Ok(c) = std::ffi::CString::new(name) {
+            let bytes = c.as_bytes_with_nul();
+            // SAFETY: valid NUL-terminated string kept alive for the call.
+            unsafe { self.list.BeginEvent(PIX_EVENT_ANSI_VERSION, Some(bytes.as_ptr().cast()), bytes.len() as u32) };
+        }
+    }
+
+    /// Ends the innermost debug event region on the command list.
+    pub fn end_debug_event(&mut self) {
+        // SAFETY: matches an enclosing `begin_debug_event` call.
+        unsafe { self.list.EndEvent() };
+    }
+
+    /// Emits an instantaneous marker visible in PIX / RenderDoc / Nsight.
+    pub fn set_debug_marker(&mut self, name: &str) {
+        const PIX_EVENT_ANSI_VERSION: u32 = 2;
+        if let Ok(c) = std::ffi::CString::new(name) {
+            let bytes = c.as_bytes_with_nul();
+            // SAFETY: valid NUL-terminated string kept alive for the call.
+            unsafe { self.list.SetMarker(PIX_EVENT_ANSI_VERSION, Some(bytes.as_ptr().cast()), bytes.len() as u32) };
+        }
     }
 
     /// Copies `size` bytes of `src` from `src_offset` to `dst` at `dst_offset`.

@@ -11,6 +11,7 @@ pub mod diagnostics_uitk;
 pub mod exe_resources;
 pub mod memory_profiler;
 pub mod profiler_window;
+pub mod project_audit;
 pub mod ui_builder_window;
 pub mod ui_debugger_window;
 pub mod ui_toolkit_windows;

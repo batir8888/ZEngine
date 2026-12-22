@@ -141,6 +141,19 @@ pub(super) struct ScenePass<B: OwnBackend> {
 }
 
 impl<B: OwnBackend> ScenePass<B> {
+    /// Approximate bytes used by directional cascade and local shadow map depth arrays.
+    pub(super) fn shadow_map_bytes(&self) -> u64 {
+        let cascades = self
+            .cascades
+            .as_ref()
+            .map_or(0, |m| (SHADOW_SIZE as u64) * (SHADOW_SIZE as u64) * 4 * m.layers.len() as u64);
+        let local = self
+            .local
+            .as_ref()
+            .map_or(0, |m| (LOCAL_SHADOW_SIZE as u64) * (LOCAL_SHADOW_SIZE as u64) * 4 * m.layers.len() as u64);
+        cascades.saturating_add(local)
+    }
+
     pub(super) fn new(device: &B::Device) -> Result<ScenePass<B>, String> {
         let mut linear = SamplerDesc::new(Filter::Linear, Address::Repeat);
         linear.anisotropy = 8;
@@ -1203,6 +1216,7 @@ impl<B: OwnBackend> State<B> {
         )?;
 
         // ---- sprites, particles, visual effects, debug lines
+        let ov_span = timers.begin(&mut list, "GPU.Sprites");
         overlays::draw_overlays(
             &mut list,
             device,
@@ -1223,6 +1237,7 @@ impl<B: OwnBackend> State<B> {
             capture,
             stats,
         )?;
+        timers.end(&mut list, ov_span);
         pass.particle_instances = particle_instances;
         if vp.particles {
             // Depth collisions of visual effects use what this view saw.
@@ -1336,6 +1351,7 @@ impl<B: OwnBackend> State<B> {
                     clamped: pass.clamped,
                     culling_mask: vp.culling_mask,
                 };
+                let motion_span = timers.begin(&mut list, "GPU.Post.Motion");
                 let mut cb = motion::motion(
                     &mut list,
                     device,
@@ -1352,6 +1368,8 @@ impl<B: OwnBackend> State<B> {
                     pass.clamped,
                     &mut motion_extras,
                 )?;
+                timers.end(&mut list, motion_span);
+                let sl_span = timers.begin(&mut list, "GPU.Post.ScreenLighting");
                 let lit = p.screen_lighting(
                     &mut list,
                     device,
@@ -1365,6 +1383,8 @@ impl<B: OwnBackend> State<B> {
                     primary_dir,
                     true,
                 )?;
+                timers.end(&mut list, sl_span);
+                let tr_span = timers.begin(&mut list, "GPU.Post.TemporalResolve");
                 let output = history.resolve(
                     &mut list,
                     programs,
@@ -1373,6 +1393,7 @@ impl<B: OwnBackend> State<B> {
                     &depth_sampled,
                     &original_proj,
                 )?;
+                timers.end(&mut list, tr_span);
                 let full = dst.srgb_view.as_own::<B>().cloned().ok_or("invalid temporal target")?;
                 let full_depth = dst.depth_target.as_own::<B>().cloned().ok_or("invalid depth target")?;
                 cb.v[0] = history.jitter[0] / rt.width as f32;
@@ -1390,7 +1411,9 @@ impl<B: OwnBackend> State<B> {
                 dst.has_prev = history.frame > 1;
                 history.prev_vp = original_vp;
                 if original.post.enabled {
+                    let fx_span = timers.begin(&mut list, "GPU.Post.Effects");
                     p.run(&mut list, device, pipelines, original, dst, &output, false)?;
+                    timers.end(&mut list, fx_span);
                 } else {
                     let mut fs = super::post::Fullscreen::<B> { device, pipelines, sampler: pass.clamped };
                     fs.pass(&mut list, &programs.copy, &full, COLOR_SRGB, &cb, &[Some(&output)])?;
@@ -1422,6 +1445,7 @@ impl<B: OwnBackend> State<B> {
                     height: dst.height,
                 };
             } else {
+                let sl_span = timers.begin(&mut list, "GPU.Post.ScreenLighting");
                 let lit = p.screen_lighting(
                     &mut list,
                     device,
@@ -1435,7 +1459,10 @@ impl<B: OwnBackend> State<B> {
                     primary_dir,
                     false,
                 )?;
+                timers.end(&mut list, sl_span);
+                let fx_span = timers.begin(&mut list, "GPU.Post.Effects");
                 p.run(&mut list, device, pipelines, vp, rt, lit.as_deref().unwrap_or(hdr), spatial_aa)?;
+                timers.end(&mut list, fx_span);
             }
         }
         if !temporal {
@@ -1494,15 +1521,19 @@ impl<B: OwnBackend> State<B> {
         // A temporal frame is already smooth; temporal anti-aliasing that could not run falls back to SMAA.
         if !temporal {
             let grain = if vp.post.enabled && keep_post { vp.post.grain } else { 0.0 };
-            match vp.antialiasing {
-                Antialiasing::Off => {}
-                Antialiasing::Fxaa => post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt, grain)?,
-                Antialiasing::Smaa | Antialiasing::Taa { .. } => {
-                    post.as_mut().expect("made").smaa(&mut list, device, pipelines, rt, grain)?
+            if vp.antialiasing != Antialiasing::Off {
+                let aa_span = timers.begin(&mut list, "GPU.Post.AA");
+                match vp.antialiasing {
+                    Antialiasing::Off => {}
+                    Antialiasing::Fxaa => post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt, grain)?,
+                    Antialiasing::Smaa | Antialiasing::Taa { .. } => {
+                        post.as_mut().expect("made").smaa(&mut list, device, pipelines, rt, grain)?
+                    }
+                    Antialiasing::FastTaa { sharpness } => {
+                        post.as_mut().expect("made").fast_taa(&mut list, device, pipelines, vp, rt, sharpness, grain)?
+                    }
                 }
-                Antialiasing::FastTaa { sharpness } => {
-                    post.as_mut().expect("made").fast_taa(&mut list, device, pipelines, vp, rt, sharpness, grain)?
-                }
+                timers.end(&mut list, aa_span);
             }
         }
         if !vp.command_buffers.is_empty() {

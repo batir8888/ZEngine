@@ -274,13 +274,23 @@ namespace ZEngine
                 case "overlayGUI":
                     ZEngineEditor.Overlays.OverlayHost.OnGUI(root.GetProperty("type").GetString() ?? "");
                     return "{}";
-                case "gcStats":   // benchmarks: exact allocation and collection counters
-                    return "{\"allocated\":" + GC.GetTotalAllocatedBytes(true) + ",\"gen0\":" + GC.CollectionCount(0) +
-                           ",\"gen1\":" + GC.CollectionCount(1) + ",\"gen2\":" + GC.CollectionCount(2) + "}";
+                case "gcStats":   // benchmarks + live per-frame GC telemetry
+                {
+                    ZEngine.Profiling.Profiler.SyncDeepFlag();
+                    var info = GC.GetGCMemoryInfo();
+                    return "{\"allocated\":" + GC.GetTotalAllocatedBytes(false) +
+                           ",\"heapSize\":" + info.HeapSizeBytes +
+                           ",\"gen0\":" + GC.CollectionCount(0) +
+                           ",\"gen1\":" + GC.CollectionCount(1) +
+                           ",\"gen2\":" + GC.CollectionCount(2) +
+                           ",\"pausePct\":" + info.PauseTimePercentage.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                           ",\"pauseMs\":" + GC.GetTotalPauseDuration().TotalMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture) + "}";
+                }
                 case "memoryReport":
                 {
                     var info = GC.GetGCMemoryInfo();
                     var types = ScriptHost.LiveInstanceCounts();
+                    var staticRoots = ScriptHost.StaticRoots();
                     using var ms = new MemoryStream();
                     using (var w = new Utf8JsonWriter(ms))
                     {
@@ -293,16 +303,42 @@ namespace ZEngine
                         w.WriteNumber("gen0", GC.CollectionCount(0));
                         w.WriteNumber("gen1", GC.CollectionCount(1));
                         w.WriteNumber("gen2", GC.CollectionCount(2));
+                        w.WriteNumber("pausePct", info.PauseTimePercentage);
+                        w.WriteNumber("totalPauseMs", GC.GetTotalPauseDuration().TotalMilliseconds);
+                        w.WriteNumber("pinnedObjects", info.PinnedObjectsCount);
+                        w.WriteNumber("finalizationPending", info.FinalizationPendingCount);
+                        w.WriteStartObject("generations");
+                        if (info.GenerationInfo.Length >= 5)
+                        {
+                            w.WriteNumber("gen0Bytes", info.GenerationInfo[0].SizeAfterBytes);
+                            w.WriteNumber("gen1Bytes", info.GenerationInfo[1].SizeAfterBytes);
+                            w.WriteNumber("gen2Bytes", info.GenerationInfo[2].SizeAfterBytes);
+                            w.WriteNumber("lohBytes", info.GenerationInfo[3].SizeAfterBytes);
+                            w.WriteNumber("pohBytes", info.GenerationInfo[4].SizeAfterBytes);
+                        }
+                        w.WriteEndObject();
                         w.WriteNumber("assemblies", ScriptHost.Assemblies.Count);
                         w.WriteStartArray("scripts");
-                        foreach (var (type, count, refs) in types)
+                        foreach (var (type, count, refs, estBytes, delegateSubs) in types)
                         {
                             w.WriteStartObject();
                             w.WriteString("type", type);
                             w.WriteNumber("count", count);
-                            w.WriteStartArray("references");   // objects held by the instances' fields
+                            w.WriteNumber("estimatedBytes", estBytes);
+                            w.WriteNumber("delegateSubscribers", delegateSubs);
+                            w.WriteStartArray("references");
                             foreach (string r in refs) w.WriteStringValue(r);
                             w.WriteEndArray();
+                            w.WriteEndObject();
+                        }
+                        w.WriteEndArray();
+                        w.WriteStartArray("staticRoots");
+                        foreach (var (owner, field, summary) in staticRoots)
+                        {
+                            w.WriteStartObject();
+                            w.WriteString("owner", owner);
+                            w.WriteString("field", field);
+                            w.WriteString("summary", summary);
                             w.WriteEndObject();
                         }
                         w.WriteEndArray();

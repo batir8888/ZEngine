@@ -747,24 +747,77 @@ pub fn play(g: &Global, c: &PlayCmd) -> CliResult<Report> {
 }
 
 pub fn profile(g: &Global, c: &ProfileCmd) -> CliResult<Report> {
-    let ProfileCmd::Capture { frames, out } = c;
-    let cl = client(g, &project::find(g.project.as_deref())?)?;
-    let mut r = cl.call("profile.capture", json!({"frames": frames}))?;
-    let Some(file) = out else {
-        r.human = Some(r.data["csv"].as_str().unwrap_or("").to_owned());
-        return Ok(r);
-    };
-    let file: PathBuf = std::path::absolute(file).unwrap_or_else(|_| file.clone());
-    let csv = r.data["csv"].as_str().unwrap_or("").to_owned();
-    if let Some(d) = file.parent() {
-        let _ = std::fs::create_dir_all(d);
+    match c {
+        ProfileCmd::Compare { base, new } => {
+            let a = zengine_platform::profiler::load_recording(base).map_err(|e| CliError::new(Kind::NotFound, e))?;
+            let b = zengine_platform::profiler::load_recording(new).map_err(|e| CliError::new(Kind::NotFound, e))?;
+            let diff = zengine_platform::profiler::compare_recordings(&a, &b);
+            let mut human = format!(
+                "Avg {:.2} -> {:.2} ms  |  P95 {:.2} -> {:.2} ms  |  P99 {:.2} -> {:.2} ms  |  GPU {:.2} -> {:.2} ms\n",
+                diff.base_avg_ms,
+                diff.new_avg_ms,
+                diff.base_p95_ms,
+                diff.new_p95_ms,
+                diff.base_p99_ms,
+                diff.new_p99_ms,
+                diff.base_gpu_ms,
+                diff.new_gpu_ms,
+            );
+            for t in diff.tracks.iter().take(20) {
+                human += &format!(
+                    "  {:<28} {:>6.2} -> {:>6.2} ms ({:+.2} / {:+.1}%)\n",
+                    t.name, t.base_avg, t.new_avg, t.delta_ms, t.delta_pct
+                );
+            }
+            let data = serde_json::to_value(&diff).unwrap_or_else(|_| json!({}));
+            Ok(Report::new(data).human(human))
+        }
+        ProfileCmd::Trace { out } => {
+            let cl = client(g, &project::find(g.project.as_deref())?)?;
+            let r = cl.call("profile.trace", json!({}))?;
+            let file: PathBuf = std::path::absolute(out).unwrap_or_else(|_| out.clone());
+            if let Some(d) = file.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let trace = r.data["trace"].as_str().unwrap_or("{}");
+            std::fs::write(&file, trace)
+                .map_err(|e| CliError::new(Kind::Internal, format!("Cannot write {}: {e}", file.display())))?;
+            Ok(Report::new(json!({"file": file.display().to_string()}))
+                .human(format!("Wrote Chrome Trace {}", file.display())))
+        }
+        ProfileCmd::Recording { out } => {
+            let cl = client(g, &project::find(g.project.as_deref())?)?;
+            let r = cl.call("profile.recording", json!({}))?;
+            let file: PathBuf = std::path::absolute(out).unwrap_or_else(|_| out.clone());
+            if let Some(d) = file.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let text = serde_json::to_string(&r.data).unwrap_or_else(|_| "{}".into());
+            std::fs::write(&file, text)
+                .map_err(|e| CliError::new(Kind::Internal, format!("Cannot write {}: {e}", file.display())))?;
+            Ok(Report::new(json!({"file": file.display().to_string()}))
+                .human(format!("Wrote recording {}", file.display())))
+        }
+        ProfileCmd::Capture { frames, out } => {
+            let cl = client(g, &project::find(g.project.as_deref())?)?;
+            let mut r = cl.call("profile.capture", json!({"frames": frames}))?;
+            let Some(file) = out else {
+                r.human = Some(r.data["csv"].as_str().unwrap_or("").to_owned());
+                return Ok(r);
+            };
+            let file: PathBuf = std::path::absolute(file).unwrap_or_else(|_| file.clone());
+            let csv = r.data["csv"].as_str().unwrap_or("").to_owned();
+            if let Some(d) = file.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            std::fs::write(&file, &csv)
+                .map_err(|e| CliError::new(Kind::Internal, format!("Cannot write {}: {e}", file.display())))?;
+            let rows = r.data["rows"].clone();
+            Ok(Report::new(json!({"file": file.display().to_string(), "rows": rows, "frames": frames})).human(format!(
+                "Wrote {} ({} rows)",
+                file.display(),
+                rows
+            )))
+        }
     }
-    std::fs::write(&file, &csv)
-        .map_err(|e| CliError::new(Kind::Internal, format!("Cannot write {}: {e}", file.display())))?;
-    let rows = r.data["rows"].clone();
-    Ok(Report::new(json!({"file": file.display().to_string(), "rows": rows, "frames": frames})).human(format!(
-        "Wrote {} ({} rows)",
-        file.display(),
-        rows
-    )))
 }

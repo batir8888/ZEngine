@@ -406,7 +406,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             .collect(),
         None => Vec::new(),
     };
-    let span = timers.begin(list, "GPU.Occlusion");
+    let span = timers.begin(list, "GPU.Occlusion.Early");
     let split = match occluding.as_mut() {
         Some(v) => occlusion.early(v, list, view_proj)?,
         None => false,
@@ -476,6 +476,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         &mut cmds,
     )?;
     if vp.use_skybox && !vp.keep_color && capture.record(|| crate::capture::sky_event(scene_views.sky.is_some())) {
+        let sky_span = timers.begin(list, "GPU.Sky");
         // A fullscreen triangle at the far plane, under everything.
         let mut key =
             PipelineKey::with_id(programs.sky.id, VertexKind::None, Some(targets.main_format), Some(DEPTH_FORMAT));
@@ -490,6 +491,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         list.set_resources(&binds)?;
         list.set_samplers(&[programs.samplers.linear])?;
         list.draw(3, 1);
+        timers.end(list, sky_span);
     }
     fire_forward_event(
         CameraEvent::AfterSkybox,
@@ -743,6 +745,37 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 let fading = lod_fade.get(&r.go).is_some_and(|f| f.0 < 0.999);
                 let shader = run[0].shader.as_deref();
                 let skinned = r.skin.is_some();
+                let mat_ptr = Arc::as_ptr(run[0].mat) as usize;
+                let mesh_ptr = Arc::as_ptr(&r.gpu.vb) as usize;
+                let break_reason = if k == 0 {
+                    "First draw"
+                } else if transparent_pass && !blending {
+                    "Transparent pass"
+                } else if skinned {
+                    "Skinned mesh"
+                } else if shader.is_some() {
+                    "Custom shader"
+                } else if bound_mat.is_some_and(|(m, _, _)| m != mat_ptr) {
+                    "Material changed"
+                } else if bound_mesh.is_some_and(|m| m != mesh_ptr as u64) {
+                    "Mesh changed"
+                } else {
+                    "Batch break"
+                };
+                let mut texs = Vec::new();
+                if !run[0].mat.albedo_map.is_empty() {
+                    texs.push(format!("Albedo: {}", run[0].mat.albedo_map));
+                }
+                if !run[0].mat.normal_map.is_empty() {
+                    texs.push(format!("Normal: {}", run[0].mat.normal_map));
+                }
+                let kw = if skinned {
+                    "SKINNED"
+                } else if lightmapped[k].is_some() {
+                    "LIGHTMAP_ON"
+                } else {
+                    ""
+                };
                 let ev = frame::object_event(
                     name,
                     &r.mesh,
@@ -755,6 +788,13 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     overlay,
                     overdraw,
                     targets.draw_mode,
+                )
+                .with_details(
+                    run.len() as i32,
+                    kw.to_owned(),
+                    break_reason.to_owned(),
+                    texs,
+                    format!("{:?}", targets.main_format),
                 );
                 if !capture.record(|| ev) {
                     continue;
@@ -788,6 +828,18 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 stats.draw_calls += calls * passes;
                 stats.objects += objects;
                 stats.triangles += tris * objects * passes;
+                stats.vertices += r.index_count as i32 * objects * passes;
+                let mat_ptr = Arc::as_ptr(it.mat) as usize;
+                if bound_mat.is_none_or(|(m, _, _)| m != mat_ptr) {
+                    stats.set_pass_calls += passes;
+                }
+                if r.skin.is_some() {
+                    stats.skinned_draws += calls;
+                } else if instanced || objects > 1 {
+                    stats.instanced_draws += calls;
+                } else {
+                    stats.static_draws += calls;
+                }
             }
             let drawn = match (plan, batch) {
                 (_, Some(_)) | (None, _) => true,
@@ -1397,7 +1449,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         // Occlusion culling: first what was seen last frame, then what its depth does not hide.
         draw_runs(list, timers, capture, &mut cmds, Part::Early, occluding.as_ref(), &runs, false)?;
         let v = occluding.as_mut().expect("culling on");
-        let span = timers.begin(list, "GPU.Occlusion");
+        let span = timers.begin(list, "GPU.Occlusion.Late");
         occlusion.late(v, list, device, targets.depth_sampled, view_proj)?;
         timers.end(list, span);
         set_main_targets::<B>(list, targets);

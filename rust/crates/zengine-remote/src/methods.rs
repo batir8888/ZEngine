@@ -158,6 +158,10 @@ pub const METHODS: &[Method] = &[
         "Profiler samples of the last frames as CSV",
         [opt("frames", "integer", "Wait this many frames first (default 0)"),]
     ),
+    m!("profile.trace", Editor, false, "Chrome Trace / Perfetto JSON of recent CPU and GPU spans", []),
+    m!("profile.recording", Editor, false, "Snapshot current profiler history as .zprof.json", []),
+    m!("memory.live", Editor, false, "Live process, GPU and native memory tag statistics", []),
+    m!("render.rdoc_capture", Editor, false, "Trigger a RenderDoc frame capture when RenderDoc is attached", []),
     // ------------------------------------------------------------------ a running game
     m!("player.status", Player, false, "The running game: scene, frame, time, paused, window size", []),
     m!(

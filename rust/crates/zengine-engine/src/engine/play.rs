@@ -368,6 +368,36 @@ impl Engine {
         };
         self.update_world_streaming(anchor);
         self.process_pending_scene_load();
+        self.publish_subsystem_counters();
+    }
+
+    /// Publishes per-frame Physics (3D/2D), Audio, ECS, and process memory counters into `Profiler`.
+    pub fn publish_subsystem_counters(&self) {
+        let p3 = self.physics.borrow().stats();
+        let p2 = self.physics_2d.borrow().stats();
+        let audio = self.audio.borrow().stats();
+        let ecs = self.ecs.borrow().default_world().map(|w| w.stats()).unwrap_or_default();
+        let proc_mb = zengine_platform::profiler::process_memory_mb();
+        let mut p = zengine_platform::Profiler::get();
+        let c = p.counters_mut();
+        c.process_memory_mb = proc_mb;
+        c.audio_voices = audio.active_voices;
+        c.audio_dsp_pct = audio.dsp_load_pct;
+        c.audio_underruns = audio.underruns;
+        c.audio_stream_kb = audio.file_bytes as f32 / 1024.0;
+        c.physics3d_active = p3.active_bodies;
+        c.physics3d_sleeping = p3.sleeping_bodies;
+        c.physics3d_colliders = p3.colliders;
+        c.physics3d_contacts = p3.contacts;
+        c.physics3d_step_ms = p3.last_step_ms;
+        c.physics2d_active = p2.active_bodies;
+        c.physics2d_sleeping = p2.sleeping_bodies;
+        c.physics2d_contacts = p2.contacts;
+        c.physics2d_step_ms = p2.last_step_ms;
+        c.ecs_entities = ecs.entities;
+        c.ecs_archetypes = ecs.archetypes;
+        c.ecs_chunks = ecs.chunks;
+        c.ecs_chunk_bytes = ecs.chunk_bytes;
     }
 
     /// UI input: layout for the current screen size, then pointer interaction and event dispatch.

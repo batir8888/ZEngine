@@ -613,3 +613,52 @@ fn transparent_reads_scene_depth_and_color_and_terrain_splat_blends() {
         );
     }
 }
+
+#[test]
+fn shader_analysis_reports_nonzero_instructions() {
+    if !zengine_render::dxc::found() {
+        eprintln!("SKIP: DXC not found");
+        return;
+    }
+    let src = r#"Shader "Test/Cost"
+Properties {
+    _Color ("Tint", Color) = (1, 1, 1, 1)
+    _Boost ("Boost", Float) = 2.0
+}
+HLSLPROGRAM
+#pragma vertex vert
+#pragma fragment frag
+#include "ZEngine.hlsl"
+struct V2F { float4 pos : SV_POSITION; };
+V2F vert(ZEngineAttributes v) {
+    V2F o;
+    o.pos = ZEngineObjectToClip(v.positionOS);
+    return o;
+}
+float4 frag(V2F i) : SV_Target {
+    return float4(_Color.rgb * _Boost, _Color.a);
+}
+ENDHLSL"#;
+    let asset = zengine_render::shader::ShaderAsset::parse(src, "Assets/Shaders/Cost.shader");
+    let (_, pass) = asset.forward_passes().next().expect("forward pass");
+    let db = AssetDatabase::new();
+    let expanded =
+        zengine_render::shader::expand_includes(&asset.pass_source(pass), &asset.path, 1, &mut |name, from| {
+            zengine_render::shader::resolve_include(&db, name, from)
+        })
+        .expect("expand includes");
+    let rep = zengine_render::shader_analysis::analyze_shader_asset(
+        "Cost",
+        &asset.path,
+        &expanded,
+        &pass.vertex_entry,
+        &pass.fragment_entry,
+        1,
+    );
+    assert_eq!(rep.stages.len(), 2);
+    for st in &rep.stages {
+        assert!(st.error.is_none(), "stage {} error: {:?}", st.stage, st.error);
+        assert!(st.instructions > 0, "stage {} had 0 instructions", st.stage);
+        assert!(st.alu_ops > 0, "stage {} had 0 alu ops", st.stage);
+    }
+}

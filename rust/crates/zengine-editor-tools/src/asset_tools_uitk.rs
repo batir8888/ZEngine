@@ -1077,7 +1077,7 @@ impl AssetToolsExt for EditorApp {
                 }
                 s
             },
-            "ed-note",
+            "ed-note mem-live",
         );
         f.begin_toolbar();
         f.btn("Capture", |a| a.capture_memory_snapshot(), "");
@@ -1181,12 +1181,35 @@ impl AssetToolsExt for EditorApp {
                     format!("Scene objects: {}", m.snap_a.get("objects").and_then(Json::as_i64).unwrap_or(0));
                 if let Some(mg) = m.snap_a.get("managed").filter(|x| x.is_object()) {
                     line += &format!(
-                        "   Managed heap: {}, committed {}",
+                        "   Managed heap: {}, committed {}, fragmented {}, pause {:.2}%",
                         bytes(num(mg, "heapSize")),
-                        bytes(num(mg, "committed"))
+                        bytes(num(mg, "committed")),
+                        bytes(num(mg, "fragmented")),
+                        num(mg, "pausePct"),
+                    );
+                    if let Some(g) = mg.get("generations").filter(|x| x.is_object()) {
+                        line += &format!(
+                            "   [G0 {} / G1 {} / G2 {} / LOH {} / POH {}]",
+                            bytes(num(g, "gen0Bytes")),
+                            bytes(num(g, "gen1Bytes")),
+                            bytes(num(g, "gen2Bytes")),
+                            bytes(num(g, "lohBytes")),
+                            bytes(num(g, "pohBytes")),
+                        );
+                    }
+                }
+                if let Some(gb) = m.snap_a.get("gpuBreakdown").filter(|x| x.is_object()) {
+                    line += &format!(
+                        "\nGPU: used {} / budget {}   RT {}   Shadows {}   Tex {}   Mesh {}",
+                        bytes(num(gb, "total_used")),
+                        bytes(num(gb, "budget")),
+                        bytes(num(gb, "render_targets")),
+                        bytes(num(gb, "shadow_maps")),
+                        bytes(num(gb, "textures")),
+                        bytes(num(gb, "mesh_buffers")),
                     );
                 }
-                b.text(&line, "");
+                b.text(&line, "ed-block");
             },
             "",
         );
@@ -1332,11 +1355,47 @@ impl AssetToolsExt for EditorApp {
                     b.header("Script instances");
                     for s in scripts {
                         let count = s.get("count").and_then(Json::as_i64).unwrap_or(0);
-                        b.begin_section(&format!("{}  x{count}", text(s, "type")), false);
+                        let est = num(s, "estimatedBytes");
+                        let dels = s.get("delegateSubscribers").and_then(Json::as_i64).unwrap_or(0);
+                        let title = if dels > 0 {
+                            format!("{}  x{count} ({}, {dels} delegates)", text(s, "type"), bytes(est))
+                        } else if est > 0.0 {
+                            format!("{}  x{count} ({})", text(s, "type"), bytes(est))
+                        } else {
+                            format!("{}  x{count}", text(s, "type"))
+                        };
+                        b.begin_section(&title, false);
                         for r in s.get("references").and_then(Json::as_array).into_iter().flatten() {
                             b.text(&format!("• {}", r.as_str().unwrap_or("")), "");
                         }
                         b.end();
+                    }
+                }
+                if let Some(roots) = m.snap_a.get("managed").and_then(|x| x.get("staticRoots")).and_then(Json::as_array)
+                    && !roots.is_empty()
+                {
+                    b.header("Static GC roots");
+                    for rt in roots {
+                        b.text(&format!("• {}.{} : {}", text(rt, "owner"), text(rt, "field"), text(rt, "summary")), "");
+                    }
+                }
+                if let Some(tags) = m.snap_a.get("nativeTags").and_then(Json::as_array) {
+                    let active: Vec<&Json> =
+                        tags.iter().filter(|t| num(t, "live_bytes") > 0.0 || num(t, "peak_bytes") > 0.0).collect();
+                    if !active.is_empty() {
+                        b.header("Native Memory Tags");
+                        for t in active {
+                            b.text(
+                                &format!(
+                                    "• {}  live {} (peak {}, {} allocs)",
+                                    text(t, "tag"),
+                                    bytes(num(t, "live_bytes")),
+                                    bytes(num(t, "peak_bytes")),
+                                    num(t, "total_allocs") as u64,
+                                ),
+                                "",
+                            );
+                        }
                     }
                 }
             },

@@ -23,6 +23,7 @@ zengine-engine.workspace = true
 zengine-gi.workspace = true
 zengine-gi-gpu.workspace = true
 zengine-math.workspace = true
+zengine-platform.workspace = true
 zengine-project.workspace = true
 zengine-remote.workspace = true
 zengine-render.workspace = true

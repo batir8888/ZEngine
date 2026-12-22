@@ -14,6 +14,7 @@ zengine-scene.workspace = true
 zengine-assets.workspace = true
 zengine-tilemap.workspace = true
 zengine-gi-data.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
 smallvec.workspace = true
@@ -30,6 +31,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Security",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
 ] }
 

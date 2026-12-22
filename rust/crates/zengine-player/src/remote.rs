@@ -211,6 +211,37 @@ impl Remote {
                 Ok(Report::new(json!({"playMode": state})).human(if paused { "Paused" } else { "Playing" }))
             }
             "player.input" => handle_player_input(&params, &mut self.tap_releases),
+            "profile.capture" => {
+                let csv = zengine_platform::Profiler::get().to_csv();
+                let rows = csv.lines().count().saturating_sub(1);
+                Ok(Report::new(json!({"rows": rows, "csv": csv, "game": true}))
+                    .human(format!("{rows} profiler row(s) from player")))
+            }
+            "profile.trace" => {
+                let trace = zengine_platform::Profiler::get().to_chrome_trace_json();
+                Ok(Report::new(json!({"trace": trace, "game": true})).human("Exported player Chrome Trace"))
+            }
+            "profile.recording" => {
+                let meta = zengine_platform::profiler::RecordingMeta {
+                    engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    target: "Player".into(),
+                    scene: engine.scene().borrow().name.clone(),
+                    ..Default::default()
+                };
+                let rec = zengine_platform::Profiler::get().snapshot_recording(meta);
+                let val = serde_json::to_value(&rec).unwrap_or_else(|_| json!({}));
+                Ok(Report::new(val).human("Captured player profiler recording"))
+            }
+            "memory.live" => {
+                let ws_mb = zengine_platform::profiler::process_memory_mb();
+                let tags = zengine_core::mem_track::snapshot();
+                Ok(Report::new(json!({"workingSetMB": ws_mb, "nativeTags": tags, "game": true}))
+                    .human(format!("Player memory: {ws_mb:.1} MB")))
+            }
+            "render.rdoc_capture" => match zengine_render::renderdoc::trigger_capture() {
+                Ok(n) => Ok(Report::new(json!({"captures": n})).human(format!("RenderDoc capture #{n}"))),
+                Err(e) => err(Kind::Usage, e),
+            },
             name if m.scope == Scope::Scene && PLAYER_SCENE_METHODS.contains(&name) => {
                 scene_call(engine, m, &params, &meta)
             }

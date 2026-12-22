@@ -959,6 +959,7 @@ pub struct PhysicsWorld {
     /// `go.AddComponent<Rigidbody>(); rb.AddForce(...)`): applied right after the next body sync, in order.
     pending: HashMap<ObjectId, Vec<PendingOp>>,
     pub gravity: Vec3,
+    stats: crate::PhysicsStats,
 }
 
 impl Default for PhysicsWorld {
@@ -1002,7 +1003,44 @@ fn cast_options() -> ShapeCastOptions {
 
 impl PhysicsWorld {
     pub fn new() -> Self {
-        Self { sim: None, matrix: [u32::MAX; 32], pending: HashMap::new(), gravity: Vec3::new(0.0, -9.81, 0.0) }
+        Self {
+            sim: None,
+            matrix: [u32::MAX; 32],
+            pending: HashMap::new(),
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            stats: crate::PhysicsStats::default(),
+        }
+    }
+
+    /// Returns live 3D physics counts and the latest step phase breakdown (also updates `MemTag::Physics`).
+    pub fn stats(&self) -> crate::PhysicsStats {
+        let mut st = self.stats;
+        if let Some(sim) = &self.sim {
+            let mut active = 0u32;
+            let mut sleeping = 0u32;
+            let mut static_b = 0u32;
+            for (_, b) in sim.w.bodies.iter() {
+                if b.is_fixed() {
+                    static_b += 1;
+                } else if b.is_sleeping() {
+                    sleeping += 1;
+                } else {
+                    active += 1;
+                }
+            }
+            st.active_bodies = active;
+            st.sleeping_bodies = sleeping;
+            st.static_bodies = static_b;
+            st.colliders = sim.w.colliders.len() as u32;
+            st.contacts = sim.w.narrow_phase.contact_pairs().filter(|p| p.has_any_active_contact()).count() as u32;
+            let est_bytes = (sim.w.bodies.len() * 512 + sim.w.colliders.len() * 256) as u64;
+            zengine_core::mem_track::set_live(
+                zengine_core::mem_track::MemTag::Physics,
+                est_bytes,
+                (sim.w.bodies.len() + sim.w.colliders.len()) as u64,
+            );
+        }
+        st
     }
 
     pub fn set_collision_matrix(&mut self, matrix: &CollisionMatrix) {
@@ -1082,6 +1120,7 @@ impl PhysicsWorld {
         sim.w.gravity = tv(self.gravity);
         sim.w.integration_parameters.dt = dt.max(1e-4);
 
+        let t0 = std::time::Instant::now();
         // Scene -> simulation.
         for (&go, info) in &mut sim.bodies {
             if !scene.is_alive(go) {
@@ -1141,10 +1180,12 @@ impl PhysicsWorld {
         for info in sim.bodies.values_mut().filter(|b| b.dynamic) {
             info.velocity_before = fv(sim.w.bodies[info.handle].linvel());
         }
+        let t1 = std::time::Instant::now();
         let collector = Collector::default();
         let pool = (sim.w.islands.num_active_bodies() >= PARALLEL_BODIES).then(worker_pool).flatten();
         sim.w.physics_pipeline.set_thread_pool(pool.or_else(|| LOCAL_POOL.with(Clone::clone)));
         sim.w.step_with_events(&(), &collector);
+        let t2 = std::time::Instant::now();
         if sim.forces {
             sim.forces = false;
             for info in sim.bodies.values().filter(|b| b.dynamic) {
@@ -1181,6 +1222,11 @@ impl PhysicsWorld {
         }
 
         // Contact/overlap events -> enter/exit with per-pair reference counting.
+        let t3 = std::time::Instant::now();
+        self.stats.sync_in_ms = (t1 - t0).as_secs_f32() * 1000.0;
+        self.stats.solver_ms = (t2 - t1).as_secs_f32() * 1000.0;
+        self.stats.write_back_ms = (t3 - t2).as_secs_f32() * 1000.0;
+        self.stats.last_step_ms = (t3 - t0).as_secs_f32() * 1000.0;
         let velocity = |h: Option<RigidBodyHandle>, go: ObjectId| {
             h.map_or(Vec3::ZERO, |h| match sim.bodies.get(&go) {
                 Some(b) if b.dynamic && b.handle == h => b.velocity_before,

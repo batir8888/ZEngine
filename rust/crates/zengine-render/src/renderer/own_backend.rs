@@ -91,6 +91,7 @@ pub(crate) trait OwnDevice<B: OwnBackend + ?Sized>: 'static {
     fn create_view(&self, t: &B::Texture, desc: &ViewDesc) -> Result<B::View, String>;
     fn debug_messages(&self) -> Vec<String>;
     fn memory_used(&self) -> u64;
+    fn vram_budget(&self) -> u64;
     fn present(&self, s: &mut B::Swapchain, list: B::CommandList, vsync: bool) -> Result<u64, String>;
     fn ray_queries(&self) -> bool;
     fn bindless(&self) -> bool;
@@ -153,6 +154,10 @@ pub(crate) trait OwnCommandList<B: OwnBackend + ?Sized>: 'static {
     fn write_buffer(&mut self, b: &B::Buffer, offset: u64, data: &[u8]) -> Result<(), String>;
     fn write_texture(&mut self, t: &B::Texture, mip: u32, layer: u32, data: &[u8]) -> Result<(), String>;
     fn write_texture_box(&mut self, v: &B::View, origin: [u32; 3], size: [u32; 3], data: &[u8]) -> Result<(), String>;
+    fn begin_debug_event(&mut self, name: &str);
+    fn end_debug_event(&mut self);
+    #[allow(dead_code)]
+    fn set_debug_marker(&mut self, name: &str);
     fn write_timestamp(&mut self, heap: &B::TimestampHeap, index: u32);
 }
 
@@ -300,6 +305,10 @@ macro_rules! impl_own_backend {
             #[inline(always)]
             fn memory_used(&self) -> u64 {
                 Self::memory_used(self)
+            }
+            #[inline(always)]
+            fn vram_budget(&self) -> u64 {
+                Self::vram_budget(self)
             }
             #[inline(always)]
             fn present(
@@ -570,6 +579,18 @@ macro_rules! impl_own_backend {
                 data: &[u8],
             ) -> Result<(), String> {
                 Self::write_texture_box(self, v, origin, size, data)
+            }
+            #[inline(always)]
+            fn begin_debug_event(&mut self, name: &str) {
+                Self::begin_debug_event(self, name);
+            }
+            #[inline(always)]
+            fn end_debug_event(&mut self) {
+                Self::end_debug_event(self);
+            }
+            #[inline(always)]
+            fn set_debug_marker(&mut self, name: &str) {
+                Self::set_debug_marker(self, name);
             }
             #[inline(always)]
             fn write_timestamp(&mut self, heap: &crate::$m::TimestampHeap, index: u32) {

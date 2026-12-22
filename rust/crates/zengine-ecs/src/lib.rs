@@ -22,7 +22,7 @@ pub use types::{
     BuiltinTypes, CompanionLink, ComponentKind, ComponentTypeInfo, Disabled, LocalToWorld, LocalTransform, Parent,
     Prefab, RenderMeshKey, TypeRegistry,
 };
-pub use world::{EcsWorld, RenderMeshDesc};
+pub use world::{EcsStats, EcsWorld, RenderMeshDesc};
 
 /// Multi-world container owned by `zengine-engine` (index 0 is reserved for the default Play-mode world).
 #[derive(Default)]

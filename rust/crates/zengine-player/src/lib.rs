@@ -822,14 +822,22 @@ impl Game {
                 .iter()
                 .any(|p| p.vp.temporal_upscale.is_some() || matches!(p.vp.antialiasing, Antialiasing::Taa { .. }));
         {
+            let _p = profile!("Render.Extract");
             let mut db = self.engine.db().borrow_mut();
             let mut scene = self.engine.scene().borrow_mut();
             self.staging_world.extract(&mut db, &mut scene, false, temporal_active);
         }
-        self.engine.build_ui(tw as i32, th as i32, &mut self.ui);
+        {
+            let _p = profile!("Render.BuildUI");
+            self.engine.build_ui(tw as i32, th as i32, &mut self.ui);
+        }
 
         // Frame sync point: drain Frame N-1, upload GPU scene changes, swap buffers, mirror AssetDatabase.
-        if let Some(prev) = self.render.join() {
+        let prev_opt = {
+            let _p = profile!("Wait.RenderJoin");
+            self.render.join()
+        };
+        if let Some(prev) = prev_opt {
             self.apply_finished_frame(prev);
         }
         let first_vp = passes
@@ -921,10 +929,31 @@ impl Game {
         let frame = self.frame;
         // Application.targetFrameRate: precise cap. Browsers pace the frames themselves.
         if self.window.is_some() && !self.benchmark && !cfg!(target_os = "emscripten") {
+            let _p = profile!("Wait.FrameLimiter");
             self.limiter.wait(self.engine.target_frame_rate.get() as f64);
         }
         {
+            let (renderer, _, _) = self.render.sync_state();
+            let rs = *renderer.stats();
+            let gpu_mb = renderer.gpu_memory_mb();
+            let vram_budget = renderer.vram_budget_mb();
             let mut p = Profiler::get();
+            let c = p.counters_mut();
+            c.draw_calls = rs.draw_calls;
+            c.triangles = rs.triangles;
+            c.vertices = rs.vertices;
+            c.objects = rs.objects;
+            c.lights = rs.lights;
+            c.culled_frustum = rs.culled_frustum;
+            c.culled_occlusion = rs.culled_occlusion;
+            c.set_pass_calls = rs.set_pass_calls;
+            c.instanced_draws = rs.instanced_draws;
+            c.skinned_draws = rs.skinned_draws;
+            c.static_draws = rs.static_draws;
+            c.shadow_passes = rs.shadow_passes;
+            c.gpu_memory_mb = gpu_mb;
+            c.vram_budget_mb = vram_budget;
+            c.process_memory_mb = profiler::process_memory_mb();
             p.add("Frame", dt as f64 * 1000.0);
             p.next_frame();
         }

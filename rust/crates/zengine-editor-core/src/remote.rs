@@ -472,6 +472,39 @@ impl EditorApp {
                 self.advance_pending();
                 return;
             }
+            "profile.trace" => {
+                let trace = zengine_platform::Profiler::get().to_chrome_trace_json();
+                Ok(Report::new(json!({"trace": trace})).human("Exported Chrome Trace JSON"))
+            }
+            "profile.recording" => {
+                let meta = zengine_platform::profiler::RecordingMeta {
+                    engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    target: "Editor".into(),
+                    scene: self.scene().name.clone(),
+                    backend: self.renderer.as_ref().map_or_else(|| "none".into(), |r| r.description()),
+                    ..Default::default()
+                };
+                let rec = zengine_platform::Profiler::get().snapshot_recording(meta);
+                let val = serde_json::to_value(&rec).unwrap_or_else(|_| json!({}));
+                Ok(Report::new(val).human("Captured profiler recording"))
+            }
+            "memory.live" => {
+                let ws_mb = zengine_platform::profiler::process_memory_mb();
+                let gpu_mb = self.renderer.as_ref().map_or(0.0, |r| r.gpu_memory_mb());
+                let breakdown = self.renderer.as_ref().map(|r| r.gpu_memory_breakdown()).unwrap_or_default();
+                let tags = zengine_core::mem_track::snapshot();
+                Ok(Report::new(json!({
+                    "workingSetMB": ws_mb,
+                    "gpuMemoryMB": gpu_mb,
+                    "gpuBreakdown": breakdown,
+                    "nativeTags": tags,
+                }))
+                .human(format!("Memory: RAM {ws_mb:.1} MB, GPU {gpu_mb:.1} MB")))
+            }
+            "render.rdoc_capture" => match zengine_render::renderdoc::trigger_capture() {
+                Ok(n) => Ok(Report::new(json!({"captures": n})).human(format!("RenderDoc capture #{n}"))),
+                Err(e) => err(Kind::Usage, e),
+            },
             "play.step" => {
                 if !self.has_project || self.editing() {
                     return inc.reply(err(Kind::Usage, "Not in Play Mode (zengine play start)"));

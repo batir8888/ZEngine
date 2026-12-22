@@ -497,6 +497,8 @@ struct Inner {
     entry: ash::Entry,
     instance: ash::Instance,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    /// Command-buffer debug labels for RenderDoc / Nsight / RGP (available whenever `VK_EXT_debug_utils` is loaded).
+    debug_labels: Option<ash::ext::debug_utils::Device>,
     /// Boxed: the messenger holds its address.
     messages: Box<Messages>,
     physical: vk::PhysicalDevice,
@@ -1027,6 +1029,7 @@ impl Device {
             let mut layer_settings = vk::LayerSettingsCreateInfoEXT::default();
             let checks = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
             let mut validation = vk::ValidationFeaturesEXT::default();
+            let mut has_debug_utils = false;
             if debug {
                 let found = check("layers", entry.enumerate_instance_layer_properties())?;
                 if !found.iter().any(|l| l.layer_name_as_c_str() == Ok(VALIDATION)) {
@@ -1034,6 +1037,7 @@ impl Device {
                 }
                 layers.push(VALIDATION.as_ptr());
                 extensions.push(ash::ext::debug_utils::NAME.as_ptr());
+                has_debug_utils = true;
                 let of_layer = entry.enumerate_instance_extension_properties(Some(VALIDATION)).unwrap_or_default();
                 let has = |name: &CStr| of_layer.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
                 if has(ash::ext::layer_settings::NAME) {
@@ -1043,6 +1047,9 @@ impl Device {
                     extensions.push(ash::ext::validation_features::NAME.as_ptr());
                     validation = validation.enabled_validation_features(&checks);
                 }
+            } else if available.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::debug_utils::NAME)) {
+                extensions.push(ash::ext::debug_utils::NAME.as_ptr());
+                has_debug_utils = true;
             }
             let app = vk::ApplicationInfo::default()
                 .application_name(c"ZEngine")
@@ -1105,6 +1112,7 @@ impl Device {
             let queue = device.get_device_queue(adapter.family, 0);
             let fallbacks =
                 if null_descriptors { None } else { Some(Fallbacks::new(&device, &allocator, queue, adapter.family)?) };
+            let debug_labels = has_debug_utils.then(|| ash::ext::debug_utils::Device::new(&instance, &device));
             let inner = Inner {
                 push: ash::khr::push_descriptor::Device::new(&instance, &device),
                 accel: rays.map(|_| ash::khr::acceleration_structure::Device::new(&instance, &device)),
@@ -1115,6 +1123,7 @@ impl Device {
                 entry,
                 instance,
                 debug,
+                debug_labels,
                 messages,
                 physical: adapter.physical,
                 device,
@@ -2085,6 +2094,19 @@ impl Device {
     /// Bytes of GPU memory the device's buffers and textures take, as blocks taken from Vulkan.
     pub fn memory_used(&self) -> u64 {
         self.inner.allocator.device_local()
+    }
+
+    /// Total device-local VRAM heap capacity in bytes (approximation of budget when `VK_EXT_memory_budget` is absent).
+    pub fn vram_budget(&self) -> u64 {
+        // SAFETY: plain physical-device query.
+        let props = unsafe { self.inner.instance.get_physical_device_memory_properties(self.inner.physical) };
+        let mut total = 0u64;
+        for heap in props.memory_heaps.iter().take(props.memory_heap_count as usize) {
+            if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                total = total.saturating_add(heap.size);
+            }
+        }
+        total
     }
 
     /// `count` timestamp queries for lists to write ([`CommandList::write_timestamp`]).
@@ -3797,6 +3819,36 @@ impl CommandList {
     /// Zeroes `size` bytes of `b` from `offset`.
     pub fn clear_buffer(&mut self, b: &Buffer, offset: u64, size: u64) -> Result<(), String> {
         self.write_buffer(b, offset, &vec![0; size as usize])
+    }
+
+    /// Begins a `VK_EXT_debug_utils` label visible in RenderDoc / Nsight / RGP.
+    pub fn begin_debug_event(&mut self, name: &str) {
+        if let Some(utils) = &self.inner.debug_labels
+            && let Ok(c) = std::ffi::CString::new(name)
+        {
+            let label = vk::DebugUtilsLabelEXT::default().label_name(&c).color([0.3, 0.7, 1.0, 1.0]);
+            // SAFETY: valid CString alive for the call; `debug_labels` is loaded only with `VK_EXT_debug_utils`.
+            unsafe { utils.cmd_begin_debug_utils_label(self.buffer, &label) };
+        }
+    }
+
+    /// Ends the innermost `VK_EXT_debug_utils` label.
+    pub fn end_debug_event(&mut self) {
+        if let Some(utils) = &self.inner.debug_labels {
+            // SAFETY: pairs with `begin_debug_event`.
+            unsafe { utils.cmd_end_debug_utils_label(self.buffer) };
+        }
+    }
+
+    /// Inserts an instantaneous `VK_EXT_debug_utils` marker.
+    pub fn set_debug_marker(&mut self, name: &str) {
+        if let Some(utils) = &self.inner.debug_labels
+            && let Ok(c) = std::ffi::CString::new(name)
+        {
+            let label = vk::DebugUtilsLabelEXT::default().label_name(&c).color([0.95, 0.75, 0.25, 1.0]);
+            // SAFETY: valid CString alive for the call.
+            unsafe { utils.cmd_insert_debug_utils_label(self.buffer, &label) };
+        }
     }
 
     /// Writes the GPU's clock into query `index` of `heap`, once the commands before it are done.

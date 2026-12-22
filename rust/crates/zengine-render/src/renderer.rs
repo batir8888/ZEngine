@@ -224,16 +224,50 @@ impl Default for ViewParams<'_> {
     }
 }
 
+/// Category breakdown of real GPU memory usage reported by backends (`FR-DIA-02`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GpuMemoryBreakdown {
+    pub total_used: u64,
+    pub budget: u64,
+    pub render_targets: u64,
+    pub shadow_maps: u64,
+    pub textures: u64,
+    pub mesh_buffers: u64,
+    pub mesh_pools: u64,
+    pub lightmap_pools: u64,
+    pub compute_buffers: u64,
+    pub accel_structs: u64,
+    pub bindless_heaps: u64,
+    pub other_buffers: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RendererStats {
     pub draw_calls: i32,
     pub triangles: i32,
+    pub vertices: i32,
     pub objects: i32,
     pub lights: i32,
-    /// Outside the camera frustum.
+    /// Outside the camera frustum or hidden by occlusion.
     pub culled: i32,
+    pub culled_frustum: i32,
+    pub culled_occlusion: i32,
+    /// Pipeline/material/shader state switches.
+    pub set_pass_calls: i32,
+    pub instanced_draws: i32,
+    pub skinned_draws: i32,
+    pub static_draws: i32,
     /// Shadow map passes drawn (local shadows kept from an earlier frame are not drawn again).
     pub shadow_passes: i32,
+    /// Bytes uploaded to GPU textures/buffers during this frame.
+    pub upload_bytes: u64,
+    /// Number of shader/pipeline compiles executed during this frame.
+    pub shader_compiles: u32,
+    /// Total time spent compiling shaders/pipelines during this frame (microseconds).
+    pub shader_compile_us: u64,
+    /// Driver-reported VRAM usage and budget (0 when unavailable).
+    pub gpu_memory_bytes: u64,
+    pub vram_budget_bytes: u64,
 }
 
 impl std::ops::AddAssign for RendererStats {
@@ -241,10 +275,22 @@ impl std::ops::AddAssign for RendererStats {
     fn add_assign(&mut self, o: RendererStats) {
         self.draw_calls += o.draw_calls;
         self.triangles += o.triangles;
+        self.vertices += o.vertices;
         self.objects += o.objects;
         self.lights = self.lights.max(o.lights);
         self.culled += o.culled;
+        self.culled_frustum += o.culled_frustum;
+        self.culled_occlusion += o.culled_occlusion;
+        self.set_pass_calls += o.set_pass_calls;
+        self.instanced_draws += o.instanced_draws;
+        self.skinned_draws += o.skinned_draws;
+        self.static_draws += o.static_draws;
         self.shadow_passes += o.shadow_passes;
+        self.upload_bytes = self.upload_bytes.saturating_add(o.upload_bytes);
+        self.shader_compiles = self.shader_compiles.saturating_add(o.shader_compiles);
+        self.shader_compile_us = self.shader_compile_us.saturating_add(o.shader_compile_us);
+        self.gpu_memory_bytes = self.gpu_memory_bytes.max(o.gpu_memory_bytes);
+        self.vram_budget_bytes = self.vram_budget_bytes.max(o.vram_budget_bytes);
     }
 }
 

@@ -289,6 +289,8 @@ pub struct ProjectSettings {
     /// through RayTracingAccelerationStructure. DX12 then compiles shaders with DXC, so builds ship its library.
     /// Read when the editor or the player starts.
     pub ray_tracing: bool,
+    /// Diagnostic and validation switches configurable in Project Settings / Editor (`FR-DIA-06`).
+    pub diagnostics: zengine_platform::profiler::DiagSwitches,
     /// Default window mode when a standalone player starts (0 ExclusiveFullScreen, 1 FullScreenWindow,
     /// 2 MaximizedWindow, 3 Windowed).
     pub default_fullscreen_mode: i32,
@@ -334,6 +336,7 @@ impl Default for ProjectSettings {
             shadow_distance: 150.0,
             auto_lighting: true,
             ray_tracing: false,
+            diagnostics: zengine_platform::profiler::DiagSwitches::default(),
             graphics_apis: Vec::new(),
             antialiasing: 0,
             upscaling: 0,
@@ -712,6 +715,11 @@ impl ProjectSettings {
         if self.ray_tracing {
             j.insert("rayTracing".into(), json!(true));
         }
+        if self.diagnostics != zengine_platform::profiler::DiagSwitches::default()
+            && let Ok(dj) = serde_json::to_value(self.diagnostics)
+        {
+            j.insert("diagnostics".into(), dj);
+        }
         if !self.graphics_apis.is_empty() {
             j.insert("graphicsApis".into(), json!(self.graphics_apis));
         }
@@ -787,6 +795,7 @@ impl ProjectSettings {
                 ("shadowDistance", f(self.shadow_distance)),
                 ("autoLighting", json!(self.auto_lighting)),
                 ("rayTracing", json!(self.ray_tracing)),
+                ("diagnostics", serde_json::to_value(self.diagnostics).unwrap_or_else(|_| json!({}))),
                 ("graphicsApis", json!(self.graphics_apis)),
                 ("antiAliasing", json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 5) as usize])),
                 ("upscaling", json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize])),
@@ -916,6 +925,11 @@ impl ProjectSettings {
         s.shadow_distance = get_f32(j, "shadowDistance", s.shadow_distance).clamp(1.0, 100000.0);
         s.auto_lighting = get_bool(j, "autoLighting", true);
         s.ray_tracing = get_bool(j, "rayTracing", false);
+        if let Some(dj) = j.get("diagnostics")
+            && let Ok(sw) = serde_json::from_value::<zengine_platform::profiler::DiagSwitches>(dj.clone())
+        {
+            s.diagnostics = sw;
+        }
         s.antialiasing = j
             .get("antiAliasing")
             .and_then(Json::as_str)

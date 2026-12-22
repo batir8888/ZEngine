@@ -1645,6 +1645,66 @@ impl EditorApp {
             if !daemon || self.remote_wants_profile() {
                 let mut p = zengine_platform::Profiler::get();
                 if !self.profiler_paused || self.bench.is_some() || self.remote_wants_profile() {
+                    let rs = self.renderer.as_ref().map(|r| *r.stats()).unwrap_or_default();
+                    let (gpu_mb, vram_budget) =
+                        self.renderer.as_ref().map(|r| (r.gpu_memory_mb(), r.vram_budget_mb())).unwrap_or((0.0, 0.0));
+                    let c = p.counters_mut();
+                    c.draw_calls = rs.draw_calls;
+                    c.triangles = rs.triangles;
+                    c.vertices = rs.vertices;
+                    c.objects = rs.objects;
+                    c.lights = rs.lights;
+                    c.culled_frustum = rs.culled_frustum;
+                    c.culled_occlusion = rs.culled_occlusion;
+                    c.set_pass_calls = rs.set_pass_calls;
+                    c.instanced_draws = rs.instanced_draws;
+                    c.skinned_draws = rs.skinned_draws;
+                    c.static_draws = rs.static_draws;
+                    c.shadow_passes = rs.shadow_passes;
+                    c.gpu_memory_mb = gpu_mb;
+                    c.vram_budget_mb = vram_budget;
+                    c.process_memory_mb = zengine_platform::profiler::process_memory_mb();
+                    drop(p);
+                    if self.show.profiler && self.engine.scripts().ready() {
+                        let gc = self.engine.scripts().call(&serde_json::json!({"cmd": "gcStats"}));
+                        if let Some(alloc) = gc.get("allocated").and_then(Json::as_u64) {
+                            let st = &mut self.profiler_window;
+                            let alloc_delta = if st.gc_prev_alloc > 0 && alloc >= st.gc_prev_alloc {
+                                alloc - st.gc_prev_alloc
+                            } else {
+                                0
+                            };
+                            let g0 = gc.get("gen0").and_then(Json::as_u64).unwrap_or(0) as u32;
+                            let g1 = gc.get("gen1").and_then(Json::as_u64).unwrap_or(0) as u32;
+                            let g2 = gc.get("gen2").and_then(Json::as_u64).unwrap_or(0) as u32;
+                            let g0d = if st.gc_prev_gen0 > 0 { g0.saturating_sub(st.gc_prev_gen0) } else { 0 };
+                            let g1d = if st.gc_prev_gen1 > 0 { g1.saturating_sub(st.gc_prev_gen1) } else { 0 };
+                            let g2d = if st.gc_prev_gen2 > 0 { g2.saturating_sub(st.gc_prev_gen2) } else { 0 };
+                            let pause_pct = gc.get("pausePct").and_then(Json::as_f64).unwrap_or(0.0) as f32;
+                            let pause_ms = gc.get("pauseMs").and_then(Json::as_f64).unwrap_or(0.0);
+                            let pause_d = if st.gc_prev_pause_ms > 0.0 && pause_ms >= st.gc_prev_pause_ms {
+                                (pause_ms - st.gc_prev_pause_ms) as f32
+                            } else {
+                                0.0
+                            };
+                            let heap = gc.get("heapSize").and_then(Json::as_u64).unwrap_or(0);
+                            st.gc_prev_alloc = alloc;
+                            st.gc_prev_gen0 = g0;
+                            st.gc_prev_gen1 = g1;
+                            st.gc_prev_gen2 = g2;
+                            st.gc_prev_pause_ms = pause_ms;
+                            let mut p = zengine_platform::Profiler::get();
+                            let c = p.counters_mut();
+                            c.managed_heap_bytes = heap;
+                            c.managed_alloc_bytes_frame = alloc_delta;
+                            c.gc_gen0_frame = g0d;
+                            c.gc_gen1_frame = g1d;
+                            c.gc_gen2_frame = g2d;
+                            c.gc_pause_pct = pause_pct;
+                            c.gc_pause_ms_frame = pause_d;
+                        }
+                    }
+                    let mut p = zengine_platform::Profiler::get();
                     p.add("Frame", self.delta_time as f64 * 1000.0);
                     p.next_frame();
                 } else {

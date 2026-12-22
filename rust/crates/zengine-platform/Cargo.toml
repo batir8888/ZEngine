@@ -11,6 +11,8 @@ zengine-core.workspace = true
 zengine-math.workspace = true
 image.workspace = true
 chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 # Native platforms only: web builds (wasm32-unknown-emscripten) use the browser through Emscripten instead.
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]

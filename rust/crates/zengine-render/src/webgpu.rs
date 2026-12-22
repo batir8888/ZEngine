@@ -512,6 +512,8 @@ struct Inner {
     timing: Mutex<FrameTiming>,
     /// Hardware pass-timestamp ring when the adapter supports `timestamp-query`.
     timestamps: Option<Mutex<TimestampPool>>,
+    /// Live estimated GPU bytes owned by buffers and textures created through this device.
+    allocated_bytes: AtomicU64,
 }
 
 /// Times the GPU's work per presented frame without timestamp queries: from the first list of a frame (or the end of
@@ -908,6 +910,7 @@ impl Device {
                     limits.maxSampledTexturesPerShaderStage,
                 ],
                 timestamps: None,
+                allocated_bytes: AtomicU64::new(0),
             };
             inner.zero_constants = inner.buffer(CHUNK_TAIL, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
             let empty_layout = inner.group_layout(&[]);
@@ -1017,7 +1020,10 @@ impl Device {
         if texture.is_null() {
             return Err(format!("WebGPU: no texture of {}x{} {:?}", desc.width, desc.height, f));
         }
-        let shared = Arc::new(TextureResource { _device: self.inner.clone(), texture, usage, desc, destroy: true });
+        let bytes = desc.format.texture_bytes(desc.width, desc.height, desc.layers, desc.mips, d3);
+        self.inner.allocated_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let shared =
+            Arc::new(TextureResource { _device: self.inner.clone(), texture, usage, desc, destroy: true, bytes });
         let d = &shared.desc;
         let full = ViewDesc { dimension: d.view_dimension(), format: None, mips: 0..d.mips, layers: 0..d.layers };
         Ok(Texture { view: self.view(&shared, &full)? })
@@ -1543,8 +1549,13 @@ impl Device {
         })
     }
 
-    /// Browsers do not say how much memory a page's GPU objects take.
+    /// Live estimated bytes held by WebGPU buffers and textures created by this device.
     pub fn memory_used(&self) -> u64 {
+        self.inner.allocated_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Browsers do not expose adapter VRAM budgets.
+    pub fn vram_budget(&self) -> u64 {
         0
     }
 
@@ -1577,8 +1588,10 @@ impl Device {
         if buffer.is_null() {
             return Err(format!("WebGPU: no buffer of {size} bytes"));
         }
+        self.inner.allocated_bytes.fetch_add(size, Ordering::Relaxed);
         Ok(Buffer {
             inner: Arc::new(BufferInner {
+                _device: self.inner.clone(),
                 buffer,
                 id: self.inner.id(),
                 size,
@@ -1868,10 +1881,14 @@ struct TextureResource {
     desc: TextureDesc,
     /// True for engine-owned textures (destroyed on drop); false for borrowed canvas surface textures.
     destroy: bool,
+    bytes: u64,
 }
 
 impl Drop for TextureResource {
     fn drop(&mut self) {
+        if self.destroy {
+            self._device.allocated_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
         // SAFETY: lists keep the textures they use until they are queued; WebGPU waits for queued work.
         unsafe {
             if self.destroy {
@@ -2021,6 +2038,7 @@ impl Swapchain {
             usage: WGPUTextureUsage_RenderAttachment,
             desc,
             destroy: false,
+            bytes: 0,
         });
         let view_inner = Arc::new(ViewInner {
             texture: shared,
@@ -2165,6 +2183,7 @@ pub struct TimestampHeap {
 }
 
 struct BufferInner {
+    _device: Arc<Inner>,
     buffer: WGPUBuffer,
     id: u64,
     size: u64,
@@ -2174,6 +2193,7 @@ struct BufferInner {
 
 impl Drop for BufferInner {
     fn drop(&mut self) {
+        self._device.allocated_bytes.fetch_sub(self.size, Ordering::Relaxed);
         // SAFETY: lists keep the buffers they use until they are queued; WebGPU waits for queued work.
         unsafe {
             wgpuBufferDestroy(self.buffer);
@@ -3112,6 +3132,9 @@ impl CommandList {
         Ok(())
     }
 
+    pub fn begin_debug_event(&mut self, _name: &str) {}
+    pub fn end_debug_event(&mut self) {}
+    pub fn set_debug_marker(&mut self, _name: &str) {}
     pub fn write_timestamp(&mut self, heap: &TimestampHeap, _index: u32) {
         match heap._never {}
     }

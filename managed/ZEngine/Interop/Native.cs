@@ -131,6 +131,14 @@ namespace ZEngine.Interop
             }
             fixed (byte* s = Id(service)) return Api.EngineCall(s, x, y, f, r, buf, cap);
         }
+        internal static float ServiceKeyFloat(int key, string a1, string a2, float f = 0f)
+        {
+            if (key < 0 || Api.ServiceK == null) return 0f;
+            float r = f;
+            fixed (byte* x = Utf8(a1))
+            fixed (byte* y = Utf8(a2)) Api.ServiceK(key, x, y, f, &r, null, 0);
+            return r;
+        }
         internal static bool Service(string service, string a1 = "", string a2 = "", float f = 0f)
         {
             fixed (byte* x = Utf8(a1))

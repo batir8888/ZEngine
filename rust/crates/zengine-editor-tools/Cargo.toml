@@ -25,6 +25,7 @@ zengine-model.workspace = true
 zengine-anim.workspace = true
 zengine-editor-ui.workspace = true
 zengine-editor-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 tar.workspace = true

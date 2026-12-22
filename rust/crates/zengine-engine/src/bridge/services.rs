@@ -245,6 +245,48 @@ unsafe extern "C" fn engine_call(
 }
 
 fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
+    if let Some(sub) = s.strip_prefix("profiler.") {
+        use zengine_platform::profiler;
+        match sub {
+            "begin" => {
+                profiler::begin_sample(k);
+                return r.num(1.0);
+            }
+            "end" => {
+                profiler::end_sample();
+                return r.num(1.0);
+            }
+            "counter" => {
+                profiler::Profiler::get().set_counter(k, f as f64);
+                return r.num(1.0);
+            }
+            "getCounter" => {
+                let val = profiler::Profiler::get().custom_counters().get(k).copied().unwrap_or(0.0);
+                return r.num(val as f32);
+            }
+            "scriptSample" => {
+                let phase = match v {
+                    "FixedUpdate" => "Scripts.FixedUpdate",
+                    "LateUpdate" => "Scripts.LateUpdate",
+                    "Start" => "Scripts.Start",
+                    "Awake" => "Scripts.Awake",
+                    _ => "Scripts.Update",
+                };
+                profiler::Profiler::get().record_script_sample_in(phase, k, f as f64, 0);
+                return r.num(1.0);
+            }
+            "deep" => {
+                return r.num(if profiler::deep_profiling_enabled() { 1.0 } else { 0.0 });
+            }
+            "enabled" => {
+                if !k.is_empty() && f > 0.5 {
+                    profiler::set_thread_name(k);
+                }
+                return r.num(1.0);
+            }
+            _ => {}
+        }
+    }
     if s == "script.getFields" || s == "script.setFields" {
         let mut scene = e.scene().borrow_mut();
         let Some(sc) = scene.get_as_mut::<ScriptComponent>(id_of(k)) else { return 0 };

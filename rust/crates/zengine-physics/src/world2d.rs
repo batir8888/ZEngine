@@ -360,11 +360,39 @@ struct Impl {
 pub struct Physics2DWorld {
     imp: Option<Box<Impl>>,
     gravity: Vec2,
+    stats: crate::PhysicsStats,
 }
 
 impl Default for Physics2DWorld {
     fn default() -> Self {
-        Self { imp: None, gravity: Vec2::new(0.0, -9.81) }
+        Self { imp: None, gravity: Vec2::new(0.0, -9.81), stats: crate::PhysicsStats::default() }
+    }
+}
+
+impl Physics2DWorld {
+    /// Returns live 2D physics counts and the latest step breakdown.
+    pub fn stats(&self) -> crate::PhysicsStats {
+        let mut st = self.stats;
+        if let Some(imp) = &self.imp {
+            let mut active = 0u32;
+            let mut sleeping = 0u32;
+            let mut static_b = 0u32;
+            for (_, b) in imp.world.bodies.iter() {
+                if b.is_fixed() {
+                    static_b += 1;
+                } else if b.is_sleeping() {
+                    sleeping += 1;
+                } else {
+                    active += 1;
+                }
+            }
+            st.active_bodies = active;
+            st.sleeping_bodies = sleeping;
+            st.static_bodies = static_b;
+            st.colliders = imp.world.colliders.len() as u32;
+            st.contacts = imp.world.narrow_phase.contact_pairs().filter(|p| p.has_any_active_contact()).count() as u32;
+        }
+        st
     }
 }
 
@@ -1194,6 +1222,7 @@ impl Physics2DWorld {
     /// One fixed step: pushes moved transforms, steps, writes dynamic bodies back, appends contact / trigger events.
     pub fn step(&mut self, scene: &mut Scene, dt: f32, events: &mut Vec<PhysicsEvent>) {
         let Some(imp) = &mut self.imp else { return };
+        let t0 = std::time::Instant::now();
         imp.sync(scene);
         for br in imp.bodies.values_mut() {
             if br.body_type != 2 {
@@ -1211,10 +1240,12 @@ impl Physics2DWorld {
                 before.insert(h, b.linvel());
             }
         }
+        let t1 = std::time::Instant::now();
         {
             let Impl { world, hooks, .. } = &mut **imp;
             world.step_with_events(&*hooks, &());
         }
+        let t2 = std::time::Instant::now();
         // Box2D forces last one step; Rapier keeps them until reset.
         for (_, b) in imp.world.bodies.iter_mut() {
             if b.is_dynamic() {
@@ -1225,6 +1256,11 @@ impl Physics2DWorld {
         imp.write_back(scene);
         imp.collect_events(events, &before);
         imp.before_vel = before;
+        let t3 = std::time::Instant::now();
+        self.stats.sync_in_ms = (t1 - t0).as_secs_f32() * 1000.0;
+        self.stats.solver_ms = (t2 - t1).as_secs_f32() * 1000.0;
+        self.stats.write_back_ms = (t3 - t2).as_secs_f32() * 1000.0;
+        self.stats.last_step_ms = (t3 - t0).as_secs_f32() * 1000.0;
     }
 
     /// Applies Rigidbody2D interpolation (1 = Interpolate, 2 = Extrapolate) after fixed steps for the remaining

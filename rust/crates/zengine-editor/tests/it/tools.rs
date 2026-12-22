@@ -964,7 +964,10 @@ fn memory_profiler_captures_snapshots() {
     assert_eq!(files.len(), 1);
     let snap: Json = serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
     let keys: Vec<&str> = snap.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["time", "scene", "process", "items", "objects", "components", "managed"]);
+    assert_eq!(
+        keys,
+        ["time", "scene", "process", "gpuBreakdown", "nativeTags", "items", "objects", "components", "managed"]
+    );
     assert!(snap["objects"].as_u64().unwrap() > 0);
     assert!(
         snap["components"].get("Transform").is_some() || snap["components"].as_object().is_some_and(|c| !c.is_empty())
@@ -1024,6 +1027,50 @@ fn profiler_call_tree_rows() {
     assert_eq!(build_rows(&p, &st, 0)[0].key, "Render.Scene");
     let s = frame_stats(&p, 0, 1000.0 / 60.0);
     assert_eq!((s.frames, s.shown, s.peak, s.over_budget, s.gpu), (1, 10.0, 10.0, 0, 0.75));
+}
+
+#[test]
+fn profiler_no_double_count_nested_gpu_passes() {
+    let mut p = Profiler::default();
+    p.add_explicit("GPU.Main", None, 4.0);
+    p.add_explicit("GPU.Opaque", Some("GPU.Main"), 2.5);
+    p.add_explicit("GPU.Transparent", Some("GPU.Main"), 1.0);
+    p.add_explicit("GPU.PostProcess", None, 1.5);
+    p.add_explicit("GPU.Post.AA", Some("GPU.PostProcess"), 0.5);
+    p.add("Frame", 8.0);
+    p.next_frame();
+    let st = ProfilerState::default();
+    let rows = build_rows(&p, &st, 0);
+    let gpu_row = rows.iter().find(|r| r.key == "GPU").unwrap();
+    // Root GPU total = GPU.Main (4.0) + GPU.PostProcess (1.5) = 5.5 (NOT 9.5!).
+    assert!((gpu_row.total - 5.5).abs() < 1e-4, "got {}", gpu_row.total);
+    let s = frame_stats(&p, 0, 1000.0 / 60.0);
+    assert!((s.gpu - 5.5).abs() < 1e-4, "got {}", s.gpu);
+}
+
+#[test]
+fn project_audit_and_shader_variant_estimation() {
+    let src = "#pragma multi_compile _ FOG_LINEAR FOG_EXP\n#pragma shader_feature _ EMISSION\n";
+    assert_eq!(zengine_editor_tools::project_audit::estimate_shader_variants(src), 6);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets/Shaders")).unwrap();
+    std::fs::write(
+        dir.path().join("Assets/Shaders/Heavy.shader"),
+        "#pragma multi_compile A B C D\n#pragma multi_compile E F G H\n#pragma multi_compile I J K L\n#pragma multi_compile M N O P\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets/Materials")).unwrap();
+    std::fs::write(dir.path().join("Assets/Materials/Builtin.mat"), r#"{"albedoMap": "builtin:Checker"}"#).unwrap();
+    let mut db = zengine_assets::AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    let mut settings = zengine_engine::ProjectSettings::default();
+    settings.diagnostics.vulkan_validation = true;
+    let rep = zengine_editor_tools::project_audit::audit_project(dir.path(), &mut db, &settings);
+    assert!(rep.warnings >= 1);
+    assert!(rep.findings.iter().any(|f| f.rule == "debug-validation-on"));
+    assert!(rep.findings.iter().any(|f| f.rule == "shader-variant-explosion"));
+    assert!(!rep.findings.iter().any(|f| f.rule == "material-missing-texture"));
 }
 
 #[test]

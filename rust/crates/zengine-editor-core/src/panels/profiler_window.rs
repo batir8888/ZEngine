@@ -3,7 +3,23 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use zengine_core::Json;
+use zengine_platform::profiler::ProfilerRecording;
+
 use crate::app::EditorApp;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProfilerTab {
+    #[default]
+    Cpu,
+    Timeline,
+    Gpu,
+    Gc,
+    Stats,
+    Compare,
+    Audit,
+    Shaders,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SortBy {
@@ -17,6 +33,7 @@ pub enum SortBy {
 }
 
 pub struct State {
+    pub tab: ProfilerTab,
     pub hierarchy: bool,
     pub sort: SortBy,
     pub descending: bool,
@@ -26,11 +43,28 @@ pub struct State {
     pub selected_track: String,
     pub selected_frame: Option<usize>,
     pub collapsed: HashSet<String>,
+    pub timeline_zoom: f32,
+    pub recording_a: Option<ProfilerRecording>,
+    pub recording_b: Option<ProfilerRecording>,
+    pub recording_label_a: String,
+    pub recording_label_b: String,
+    pub remote_player_url: String,
+    pub remote_status: String,
+    pub audit_json: Option<Json>,
+    pub audit_min_severity: i32,
+    pub shader_reports: Vec<Json>,
+    pub gc_prev_alloc: u64,
+    pub gc_prev_gen0: u32,
+    pub gc_prev_gen1: u32,
+    pub gc_prev_gen2: u32,
+    pub gc_prev_pause_ms: f64,
+    pub gc_last_poll: f64,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
+            tab: ProfilerTab::Cpu,
             hierarchy: true,
             sort: SortBy::Total,
             descending: true,
@@ -40,6 +74,22 @@ impl Default for State {
             selected_track: String::new(),
             selected_frame: None,
             collapsed: HashSet::new(),
+            timeline_zoom: 1.0,
+            recording_a: None,
+            recording_b: None,
+            recording_label_a: String::new(),
+            recording_label_b: String::new(),
+            remote_player_url: String::new(),
+            remote_status: String::new(),
+            audit_json: None,
+            audit_min_severity: 0,
+            shader_reports: Vec::new(),
+            gc_prev_alloc: 0,
+            gc_prev_gen0: 0,
+            gc_prev_gen1: 0,
+            gc_prev_gen2: 0,
+            gc_prev_pause_ms: 0.0,
+            gc_last_poll: -1.0,
         }
     }
 }

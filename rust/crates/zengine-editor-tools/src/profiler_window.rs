@@ -14,7 +14,7 @@ use zengine_editor_core::app::EditorApp;
 /// The virtual group the GPU pass timings (`"GPU.<pass>"`) are shown under in the call tree.
 pub const GPU_GROUP: &str = "GPU";
 
-pub use zengine_editor_core::panels::profiler_window::{SortBy, State};
+pub use zengine_editor_core::panels::profiler_window::{ProfilerTab, SortBy, State};
 
 /// A row of the scope table.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -58,17 +58,36 @@ pub fn over_budget(ms: f32, budget_ms: f32) -> bool {
     ms > budget_ms * 1.05
 }
 
+pub fn is_root_gpu_track(prof: &Profiler, name: &str) -> bool {
+    name.starts_with("GPU.") && !prof.track(name).and_then(|t| t.parent).is_some_and(|p| p.starts_with("GPU."))
+}
+
+/// Returns the most recent frame (`ago`) whose GPU timestamp harvest has already populated at least one root pass.
+pub fn latest_harvested_gpu_ago(prof: &Profiler) -> Option<usize> {
+    let n = prof.recorded();
+    (0..n).find(|&ago| {
+        let slot = prof.slot(ago);
+        prof.tracks().iter().filter(|t| is_root_gpu_track(prof, t.name)).fold(0.0f32, |a, t| a + t.history[slot]) > 0.0
+    })
+}
+
 pub fn frame_stats(prof: &Profiler, ago: usize, budget_ms: f32) -> FrameStats {
     let n = prof.recorded();
     let mut s = FrameStats { frames: n, ..Default::default() };
-    // (Folded from +0: an empty float sum is -0, shown as "-0.00".)
-    s.gpu = prof.tracks().iter().filter(|t| t.name.starts_with("GPU.")).fold(0.0, |a, t| a + t.history[prof.slot(ago)]);
+    // Sum only root GPU passes so nested passes (`GPU.Opaque` inside `GPU.Main`, `GPU.Post.*` inside
+    // `GPU.PostProcess`) are never double-counted.
+    let slot = prof.slot(ago);
+    s.gpu = prof.tracks().iter().filter(|t| is_root_gpu_track(prof, t.name)).fold(0.0, |a, t| a + t.history[slot]);
+    // GPU timestamps arrive a few frames late; in live view (`ago == 0`), fall back to the latest harvested root sum.
+    if s.gpu == 0.0 && ago == 0 && prof.last_gpu_root_ms > 0.0 {
+        s.gpu = prof.last_gpu_root_ms;
+    }
     let Some(frame) = prof.track("Frame") else { return s };
     if n == 0 {
         return s;
     }
     let mut v: Vec<f32> = (0..n).map(|ago| frame.history[prof.slot(ago)]).collect();
-    s.shown = frame.history[prof.slot(ago)];
+    s.shown = frame.history[slot];
     s.average = v.iter().sum::<f32>() / n as f32;
     s.over_budget = v.iter().filter(|&&x| over_budget(x, budget_ms)).count();
     v.sort_by(f32::total_cmp);
@@ -111,6 +130,14 @@ pub fn build_rows(prof: &Profiler, st: &State, ago: usize) -> Vec<Row> {
             return None;
         }
         if name.starts_with("GPU.") {
+            // Preserve true GPU pass nesting (`GPU.Opaque` under `GPU.Main`, `GPU.Post.*` under `GPU.PostProcess`);
+            // only root GPU passes hang directly off the virtual `GPU` group.
+            if let Some(p) = prof.track(name).and_then(|t| t.parent)
+                && p.starts_with("GPU.")
+                && p != name
+            {
+                return Some(p.to_owned());
+            }
             return Some(GPU_GROUP.to_owned());
         }
         let top = || has_frame.then(|| "Frame".to_owned());
@@ -131,11 +158,11 @@ pub fn build_rows(prof: &Profiler, st: &State, ago: usize) -> Vec<Row> {
     let parents: HashMap<&str, Option<String>> = prof.tracks().iter().map(|t| (t.name, parent_of(t.name))).collect();
     let mut roots: Vec<String> = Vec::new();
     if st.hierarchy {
-        if prof.tracks().iter().any(|t| t.name.starts_with("GPU.")) {
-            // The group's history is the per-frame sum of its passes.
+        if prof.tracks().iter().any(|t| is_root_gpu_track(prof, t.name)) {
+            // The group's history is the per-frame sum of root GPU passes (never double-counting nested passes).
             let mut hist = [0.0f32; HISTORY];
             let mut calls = 0;
-            for t in prof.tracks().iter().filter(|t| t.name.starts_with("GPU.")) {
+            for t in prof.tracks().iter().filter(|t| is_root_gpu_track(prof, t.name)) {
                 for (h, v) in hist.iter_mut().zip(&t.history) {
                     *h += v;
                 }
@@ -314,4 +341,168 @@ pub fn select_profiler_frame(app: &mut EditorApp, ago: Option<usize>) {
 }
 pub fn export_profiler_csv(app: &mut EditorApp, path: &Path) -> bool {
     <EditorApp as ProfilerExt>::export_profiler_csv(app, path)
+}
+
+/// Captures a `.zprof.json` recording snapshot and writes it to `path`.
+pub fn save_profiler_recording(app: &mut EditorApp, path: &Path) -> bool {
+    let meta = zengine_platform::profiler::RecordingMeta {
+        engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+        target: if app.profiler_window.remote_player_url.is_empty() {
+            "Editor".into()
+        } else {
+            app.profiler_window.remote_player_url.clone()
+        },
+        scene: app.scene().name.clone(),
+        backend: app.renderer.as_ref().map_or_else(|| "none".into(), |r| r.description()),
+        timestamp_utc: format!("{}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")),
+        ..Default::default()
+    };
+    let rec = {
+        let mut p = Profiler::get();
+        if p.is_recording() { p.stop_recording(meta) } else { p.snapshot_recording(meta) }
+    };
+    match zengine_platform::profiler::save_recording(&rec, path) {
+        Ok(()) => {
+            app.profiler_window.recording_a = Some(rec);
+            app.profiler_window.recording_label_a =
+                path.file_name().map_or_else(|| "saved".into(), |n| n.to_string_lossy().into_owned());
+            app.set_status(&format!("Recording saved to {}", path.display()), 0);
+            true
+        }
+        Err(e) => {
+            app.set_status(&format!("Save recording failed: {e}"), 2);
+            false
+        }
+    }
+}
+
+/// Loads a `.zprof.json` recording into slot A (or slot B when `as_compare` is true).
+pub fn load_profiler_recording(app: &mut EditorApp, path: &Path, as_compare: bool) -> bool {
+    match zengine_platform::profiler::load_recording(path) {
+        Ok(rec) => {
+            let label = path.file_name().map_or_else(|| "loaded".into(), |n| n.to_string_lossy().into_owned());
+            if as_compare {
+                app.profiler_window.recording_b = Some(rec);
+                app.profiler_window.recording_label_b = label;
+            } else {
+                app.profiler_window.recording_a = Some(rec);
+                app.profiler_window.recording_label_a = label;
+            }
+            app.set_status(&format!("Loaded recording {}", path.display()), 0);
+            true
+        }
+        Err(e) => {
+            app.set_status(&format!("Load recording failed: {e}"), 2);
+            false
+        }
+    }
+}
+
+/// Exports per-thread CPU + GPU spans as Chrome Trace / Perfetto JSON (`ui.perfetto.dev`).
+pub fn export_chrome_trace(app: &mut EditorApp, path: &Path) -> bool {
+    let json = Profiler::get().to_chrome_trace_json();
+    match std::fs::write(path, json) {
+        Ok(()) => {
+            app.set_status(&format!("Chrome Trace exported to {}", path.display()), 0);
+            true
+        }
+        Err(e) => {
+            app.set_status(&format!("Chrome Trace export failed: {e}"), 2);
+            false
+        }
+    }
+}
+
+/// Exports collapsed flamegraph stacks (`.folded`) for speedscope/inferno.
+pub fn export_folded_stacks(app: &mut EditorApp, path: &Path) -> bool {
+    let folded = Profiler::get().to_folded_stacks();
+    match std::fs::write(path, folded) {
+        Ok(()) => {
+            app.set_status(&format!("Folded stacks exported to {}", path.display()), 0);
+            true
+        }
+        Err(e) => {
+            app.set_status(&format!("Folded export failed: {e}"), 2);
+            false
+        }
+    }
+}
+
+/// Runs the static project audit (`FR-DIA-04`) and caches JSON results for the Audit tab.
+pub fn run_project_audit(app: &mut EditorApp) -> serde_json::Value {
+    let root = app.project_root.clone();
+    let settings = app.engine.settings().clone();
+    let rep = {
+        let mut db = app.db();
+        crate::project_audit::audit_project(&root, &mut db, &settings)
+    };
+    let val = serde_json::to_value(&rep).unwrap_or_else(|_| serde_json::json!({}));
+    app.profiler_window.audit_json = Some(val.clone());
+    app.set_status(&format!("Audit: {} err, {} warn, {} info", rep.errors, rep.warnings, rep.infos), 0);
+    val
+}
+
+/// Runs DXC shader cost analysis (`FR-DIA-05`) on all `.shader` assets in the project.
+pub fn run_shader_analysis(app: &mut EditorApp) -> Vec<serde_json::Value> {
+    let paths: Vec<(String, String)> = {
+        let db = app.db();
+        db.all()
+            .iter()
+            .filter(|r| !r.is_folder && r.asset_type == zengine_assets::AssetType::Shader)
+            .map(|r| {
+                let stem =
+                    Path::new(&r.path).file_stem().map_or_else(|| r.path.clone(), |s| s.to_string_lossy().into_owned());
+                (stem, r.path.clone())
+            })
+            .collect()
+    };
+    let mut reports = Vec::new();
+    for (name, rel) in paths {
+        let abs = app.project_root.join(&rel);
+        let Ok(src) = zengine_core::files::read_text_file(&abs) else { continue };
+        let variants = crate::project_audit::estimate_shader_variants(&src);
+        let asset = zengine_render::shader::ShaderAsset::parse(&src, &rel);
+        let rep = if let Some((_, pass)) = asset.forward_passes().next() {
+            let db = app.db();
+            let expanded =
+                zengine_render::shader::expand_includes(&asset.pass_source(pass), &rel, 1, &mut |name, from| {
+                    zengine_render::shader::resolve_include(&db, name, from)
+                });
+            drop(db);
+            match expanded {
+                Ok(src) => zengine_render::shader_analysis::analyze_shader_asset(
+                    &name,
+                    &rel,
+                    &src,
+                    &pass.vertex_entry,
+                    &pass.fragment_entry,
+                    variants,
+                ),
+                Err(e) => zengine_render::shader_analysis::ShaderCostReport {
+                    name,
+                    path: rel,
+                    variant_count: variants,
+                    stages: vec![zengine_render::shader_analysis::ShaderStageReport {
+                        entry: pass.vertex_entry.clone(),
+                        stage: "include".into(),
+                        error: Some(e),
+                        ..Default::default()
+                    }],
+                },
+            }
+        } else {
+            zengine_render::shader_analysis::ShaderCostReport {
+                name,
+                path: rel,
+                variant_count: variants,
+                stages: Vec::new(),
+            }
+        };
+        if let Ok(v) = serde_json::to_value(&rep) {
+            reports.push(v);
+        }
+    }
+    app.profiler_window.shader_reports = reports.clone();
+    app.set_status(&format!("Analyzed {} shader(s)", reports.len()), 0);
+    reports
 }
