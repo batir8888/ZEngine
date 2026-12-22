@@ -10,7 +10,8 @@ sys.path.insert(0, S)
 import descparse
 
 OUT = sys.argv[1]
-LINK_EXT = ''          # '' -> [x](Page) ; '.md' -> [x](Page.md)
+LINK_PREFIX = os.environ.get('ZENGINE_WIKI_PREFIX', '/project/batir2006/zengine/wiki/')
+LINK_EXT = os.environ.get('ZENGINE_WIKI_EXT', '')   # '' -> [x](Page) ; '.md' -> [x](Page.md)
 REPO_NAME = 'ZEngine'
 
 api = json.load(open(os.path.join(S, 'api.json'), encoding='utf-8'))
@@ -167,7 +168,7 @@ def link(slug, text=None):
     text = text or slug
     if '<' in text and '`' not in text:
         text = '`' + text + '`'
-    return f'[{text}]({slug}{LINK_EXT})'
+    return f'[{text}]({LINK_PREFIX}{slug}{LINK_EXT})'
 
 
 def tlink(t, ctx_ns=None):
@@ -686,7 +687,7 @@ def expand_links(text, ctx_ns='ZEngine'):
 
 
 def sidebar():
-    L = ['**[ZEngine Scripting API](' + 'Home' + LINK_EXT + ')**\n']
+    L = [f"**{link('Home', 'ZEngine Scripting API')}**\n"]
     gtitles = []
     ORDER = ['Guide-Getting-Started', 'Guide-Script-Lifecycle', 'Guide-Serialization', 'Guide-Coroutines',
              'Guide-Physics', 'Guide-Input', 'Guide-UI', 'Guide-Graphics', 'Guide-Assemblies',

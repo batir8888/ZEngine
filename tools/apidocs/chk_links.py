@@ -1,5 +1,7 @@
 import os, re, sys
 d = sys.argv[1]
+prefix = os.environ.get('ZENGINE_WIKI_PREFIX', '/project/batir2006/zengine/wiki/')
+ext = os.environ.get('ZENGINE_WIKI_EXT', '')
 names = {f[:-3] for f in os.listdir(d) if f.endswith('.md')}
 bad = 0
 for f in sorted(os.listdir(d)):
@@ -8,8 +10,17 @@ for f in sorted(os.listdir(d)):
     txt = re.sub(r'```.*?```', '', txt, flags=re.S)
     for m in re.finditer(r'\]\(([^)#\s]+)(#[^)]*)?\)', txt):
         t = m.group(1)
-        if t.startswith('http') : continue
+        if t.startswith('http'): continue
+        if prefix:
+            if not t.startswith(prefix):
+                bad += 1
+                if bad < 30: print('NO_PREFIX', f, '->', t)
+                continue
+            t = t[len(prefix):]
+        if ext and t.endswith(ext):
+            t = t[:-len(ext)]
         if t not in names:
             bad += 1
             if bad < 30: print('BROKEN', f, '->', t)
 print('files', len(names), 'broken', bad)
+if bad: sys.exit(1)
