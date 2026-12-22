@@ -97,7 +97,7 @@ if (Test-Path $dxc) {
 } else {
     Write-Warning "rust/.dxc is missing (scripts/fetch-dxc.ps1): the editor and the player will look for DXC on PATH"
 }
-Copy-Item -Force (Join-Path $root "README.md"), (Join-Path $root "LICENSE-THIRD-PARTY.md") $Prefix
+Copy-Item -Force (Join-Path $root "README.md"), (Join-Path $root "LICENSE"), (Join-Path $root "LICENSE-THIRD-PARTY.md") $Prefix
 
 foreach ($p in ($Players | ForEach-Object { $_ -split "," } | Where-Object { $_ })) {
     & (Join-Path $PSScriptRoot "players.ps1") -Rid $p -Prefix $Prefix -Config $Config

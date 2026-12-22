@@ -229,7 +229,7 @@ if [ -n "$dist" ]; then
     done
     cp -f "${player_target:-$target}/zengine-player" "$dist/"
     lay_out_runtime "$dist"
-    cp -f "$root/README.md" "$root/LICENSE-THIRD-PARTY.md" "$dist/"
+    cp -f "$root/README.md" "$root/LICENSE" "$root/LICENSE-THIRD-PARTY.md" "$dist/"
     if [ "$players" -eq 1 ]; then lay_out_windows_player "$dist/players/win-x64"; fi
     echo ""
     echo "dist ready: $dist"
