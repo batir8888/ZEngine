@@ -282,6 +282,27 @@ impl EditorApp {
         }
         ui::begin_field("Force To Mono");
         ui::checkbox("##mono", &mut st.audio_settings.force_to_mono);
+        ui::begin_field("Preload Audio Data");
+        ui::checkbox("##preload", &mut st.audio_settings.preload_audio_data);
+        ui::begin_field("Normalize");
+        ui::checkbox("##norm", &mut st.audio_settings.normalize);
+        ui::begin_field("Quality");
+        ui::slider_float("##aqual", &mut st.audio_settings.quality, 0.0, 1.0);
+        ui::begin_field("Sample Rate Override");
+        let sr_label = if st.audio_settings.sample_rate_override == 0 {
+            "Preserve".to_string()
+        } else {
+            format!("{} Hz", st.audio_settings.sample_rate_override)
+        };
+        if ui::begin_combo("##asr", &sr_label) {
+            for rate in [0u32, 22_050, 44_100, 48_000, 96_000] {
+                let lbl = if rate == 0 { "Preserve".to_string() } else { format!("{rate} Hz") };
+                if ui::selectable(&lbl, rate == st.audio_settings.sample_rate_override) {
+                    st.audio_settings.sample_rate_override = rate;
+                }
+            }
+            ui::end_combo();
+        }
         ui::begin_disabled(st.audio_settings == st.audio_settings_applied);
         if ui::button("Revert") {
             st.audio_settings = st.audio_settings_applied.clone();

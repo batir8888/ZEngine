@@ -84,7 +84,7 @@ fn streamed_textures_load_the_levels_their_objects_need() {
     // A unit cube 50 units away covers a few pixels: a coarse level is enough.
     let go = cube(&mut scene, Vec3::new(0.0, 0.0, 45.0), &mat);
     cube(&mut scene, Vec3::new(8.0, 0.0, 45.0), &whole_mat);
-    r.set_texture_streaming(Some(TextureStreaming { budget_mb: 512.0, max_level_reduction: 2 }));
+    r.set_texture_streaming(Some(TextureStreaming { budget_mb: 512.0, max_level_reduction: 2, ..Default::default() }));
     let mut rt = r.create_render_target(SIZE, SIZE);
     let vp = view();
     for _ in 0..3 {
@@ -145,7 +145,7 @@ fn the_budget_drops_levels_up_to_the_max_reduction() {
     let mut rt = r.create_render_target(SIZE, SIZE);
     let vp = view();
     // Both whole: 2 x 350 KB. A budget of 0.5 MB drops a level of the low priority texture only.
-    r.set_texture_streaming(Some(TextureStreaming { budget_mb: 0.5, max_level_reduction: 3 }));
+    r.set_texture_streaming(Some(TextureStreaming { budget_mb: 0.5, max_level_reduction: 3, ..Default::default() }));
     for _ in 0..3 {
         r.render_scene(&mut db, &mut scene, &vp, &mut rt);
     }
@@ -154,7 +154,7 @@ fn the_budget_drops_levels_up_to_the_max_reduction() {
     assert!(s.target_bytes <= 512 * 1024 && s.desired_bytes > s.target_bytes, "{s:?}");
     assert_eq!(s.pending, 0);
     // No budget at all: both drop as far as the max reduction allows, and no further.
-    r.set_texture_streaming(Some(TextureStreaming { budget_mb: 0.0, max_level_reduction: 3 }));
+    r.set_texture_streaming(Some(TextureStreaming { budget_mb: 0.0, max_level_reduction: 3, ..Default::default() }));
     for _ in 0..3 {
         r.render_scene(&mut db, &mut scene, &vp, &mut rt);
     }

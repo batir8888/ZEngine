@@ -959,6 +959,7 @@ pub struct PhysicsWorld {
     /// `go.AddComponent<Rigidbody>(); rb.AddForce(...)`): applied right after the next body sync, in order.
     pending: HashMap<ObjectId, Vec<PendingOp>>,
     pub gravity: Vec3,
+    tuning: crate::PhysicsTuning,
     stats: crate::PhysicsStats,
 }
 
@@ -1008,8 +1009,17 @@ impl PhysicsWorld {
             matrix: [u32::MAX; 32],
             pending: HashMap::new(),
             gravity: Vec3::new(0.0, -9.81, 0.0),
+            tuning: crate::PhysicsTuning::default(),
             stats: crate::PhysicsStats::default(),
         }
+    }
+
+    pub fn set_tuning(&mut self, tuning: crate::PhysicsTuning) {
+        self.tuning = tuning.clamped();
+    }
+
+    pub fn tuning(&self) -> crate::PhysicsTuning {
+        self.tuning
     }
 
     /// Returns live 3D physics counts and the latest step phase breakdown (also updates `MemTag::Physics`).
@@ -1119,6 +1129,12 @@ impl PhysicsWorld {
         let Some(sim) = self.sim.as_mut() else { return };
         sim.w.gravity = tv(self.gravity);
         sim.w.integration_parameters.dt = dt.max(1e-4);
+        sim.w.integration_parameters.num_solver_iterations = self.tuning.solver_iterations.clamp(1, 32) as usize;
+        sim.w.integration_parameters.num_internal_pgs_iterations =
+            self.tuning.internal_pgs_iterations.clamp(1, 8) as usize;
+        sim.w.integration_parameters.max_ccd_substeps = self.tuning.max_ccd_substeps.clamp(1, 16) as usize;
+        sim.w.integration_parameters.normalized_allowed_linear_error =
+            self.tuning.normalized_allowed_linear_error.clamp(0.0001, 0.1);
 
         let t0 = std::time::Instant::now();
         // Scene -> simulation.

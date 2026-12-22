@@ -14,6 +14,7 @@ use crate::rhi::{self, BufferRange};
 pub(super) struct ShadowMap<B: OwnBackend> {
     pub(super) layers: Vec<B::View>,
     pub(super) array: B::View,
+    pub(super) size: u32,
 }
 
 impl<B: OwnBackend> ShadowMap<B> {
@@ -24,7 +25,7 @@ impl<B: OwnBackend> ShadowMap<B> {
         let layers = (0..desc.layers)
             .map(|l| device.create_view(&texture, &ViewDesc { layers: l..l + 1, ..whole(&desc) }))
             .collect::<Result<_, _>>()?;
-        Ok(ShadowMap { layers, array: device.create_view(&texture, &whole(&desc))? })
+        Ok(ShadowMap { layers, array: device.create_view(&texture, &whole(&desc))?, size })
     }
 }
 
@@ -270,6 +271,9 @@ pub(super) struct ShadowContext<'a, B: OwnBackend> {
     pub(super) time: f32,
     pub(super) camera_pos: Vec3,
     pub(super) proj_y: f32,
+    pub(super) shadow_depth_bias: i32,
+    pub(super) shadow_slope_bias_milli: i32,
+    pub(super) shadow_size: u32,
 }
 
 /// A shadow map's view: what it sees and where it draws.
@@ -370,8 +374,8 @@ fn shadow_pass<B: OwnBackend>(
     list.set_constants(0, bytemuck::bytes_of(&frame))?;
     let key_of = |program: &Program, vertex: VertexKind, two_sided: bool| {
         let mut key = PipelineKey::with_id(program.id, vertex, None, Some(SHADOW_FORMAT));
-        key.depth_bias = SHADOW_BIAS;
-        key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
+        key.depth_bias = cx.shadow_depth_bias;
+        key.slope_bias_milli = cx.shadow_slope_bias_milli;
         key.depth_only_fragment = true;
         if two_sided {
             key.cull = rhi::Cull::None;
@@ -746,7 +750,7 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
             0.0
         } else {
             let sx = (m.m[0][0] * m.m[0][0] + m.m[1][0] * m.m[1][0] + m.m[2][0] * m.m[2][0]).sqrt();
-            if sx > 1e-6 { (2.0 / (sx * SHADOW_SIZE as f32)) * 2.5 } else { 0.0 }
+            if sx > 1e-6 { (2.0 / (sx * shadows_cx.shadow_size.max(64) as f32)) * 2.5 } else { 0.0 }
         };
         (m, &cascade_map.expect("made").layers[c], None, min_size)
     });

@@ -475,7 +475,11 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         stats,
         &mut cmds,
     )?;
-    if vp.use_skybox && !vp.keep_color && capture.record(|| crate::capture::sky_event(scene_views.sky.is_some())) {
+    if vp.use_skybox
+        && vp.config.skybox_enabled
+        && !vp.keep_color
+        && capture.record(|| crate::capture::sky_event(scene_views.sky.is_some()))
+    {
         let sky_span = timers.begin(list, "GPU.Sky");
         // A fullscreen triangle at the far plane, under everything.
         let mut key =

@@ -1,0 +1,697 @@
+//! Customizable render pipeline assets (`.rpipeline`), runtime pass configuration ([`RenderConfig`]),
+//! and declarative renderer features built on top of [`crate::renderer::RenderGraph`] and
+//! [`crate::renderer::CommandBuffer`].
+
+use serde_json::{Map, json};
+use zengine_core::Json;
+use zengine_math::Mat4;
+
+use crate::renderer::command_buffer::{CameraEvent, CommandBuffer, RenderTargetId};
+
+/// Shading path selected by a [`RenderPipelineAsset`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PipelineRendererKind {
+    #[default]
+    Forward,
+}
+
+impl PipelineRendererKind {
+    pub const NAMES: [&'static str; 1] = ["Forward"];
+
+    pub fn from_name(s: &str) -> Self {
+        let _ = s;
+        Self::Forward
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Forward => "Forward",
+        }
+    }
+}
+
+/// Allowed square shadow map resolutions for directional cascades and local shadow slices.
+pub const SHADOW_RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
+pub const LOCAL_SHADOW_RESOLUTIONS: [u32; 4] = [256, 512, 1024, 2048];
+
+/// Clamps `v` to the closest valid power-of-two resolution in `table`.
+pub fn clamp_resolution(v: u32, table: &[u32]) -> u32 {
+    let mut best = table[0];
+    let mut best_diff = v.abs_diff(best);
+    for &cand in &table[1..] {
+        let diff = v.abs_diff(cand);
+        if diff < best_diff || (diff == best_diff && cand > best) {
+            best = cand;
+            best_diff = diff;
+        }
+    }
+    best
+}
+
+/// Operation performed by a declarative [`RendererFeature`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum RendererFeatureKind {
+    /// Fullscreen blit from the current camera target back into itself (or via a temp target).
+    Blit { material: String, pass: i32 },
+    /// Draws a mesh at an object transform using the given material and pass.
+    DrawMesh { mesh: String, material: String, submesh: i32, pass: i32, matrix: Mat4 },
+    /// Sets a global shader float before later passes run.
+    SetGlobalFloat { name: String, value: f32 },
+    /// Sets a global shader vector before later passes run.
+    SetGlobalVector { name: String, value: [f32; 4] },
+    /// Executes an embedded [`CommandBuffer`].
+    CommandBuffer { buffer: CommandBuffer },
+}
+
+impl Default for RendererFeatureKind {
+    fn default() -> Self {
+        Self::Blit { material: String::new(), pass: 0 }
+    }
+}
+
+impl RendererFeatureKind {
+    pub const NAMES: [&'static str; 5] = ["Blit", "DrawMesh", "SetGlobalFloat", "SetGlobalVector", "CommandBuffer"];
+
+    pub fn index(&self) -> i32 {
+        match self {
+            Self::Blit { .. } => 0,
+            Self::DrawMesh { .. } => 1,
+            Self::SetGlobalFloat { .. } => 2,
+            Self::SetGlobalVector { .. } => 3,
+            Self::CommandBuffer { .. } => 4,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        Self::NAMES[self.index() as usize]
+    }
+}
+
+/// One customizable renderer feature scheduled at a [`CameraEvent`] injection point inside [`RenderGraph`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RendererFeature {
+    pub name: String,
+    pub enabled: bool,
+    pub event: CameraEvent,
+    pub kind: RendererFeatureKind,
+}
+
+impl Default for RendererFeature {
+    fn default() -> Self {
+        Self {
+            name: "Custom Feature".into(),
+            enabled: true,
+            event: CameraEvent::AfterForwardOpaque,
+            kind: RendererFeatureKind::default(),
+        }
+    }
+}
+
+impl RendererFeature {
+    /// Converts this declarative feature into a [`CommandBuffer`] executed by the backend.
+    pub fn to_command_buffer(&self) -> Option<CommandBuffer> {
+        if !self.enabled {
+            return None;
+        }
+        let mut cb = match &self.kind {
+            RendererFeatureKind::Blit { material, pass } => {
+                if material.is_empty() {
+                    return None;
+                }
+                let mut cb = CommandBuffer::new(self.name.clone());
+                cb.get_temporary_rt(1, 0, 0);
+                cb.blit(RenderTargetId::CameraTarget, RenderTargetId::Temporary(1));
+                cb.blit_material(RenderTargetId::Temporary(1), RenderTargetId::CameraTarget, material.clone(), *pass);
+                cb.release_temporary_rt(1);
+                cb
+            }
+            RendererFeatureKind::DrawMesh { mesh, material, submesh, pass, matrix } => {
+                if mesh.is_empty() || material.is_empty() {
+                    return None;
+                }
+                let mut cb = CommandBuffer::new(self.name.clone());
+                cb.draw_mesh(mesh.clone(), *matrix, material.clone(), *submesh, *pass, None);
+                cb
+            }
+            RendererFeatureKind::SetGlobalFloat { name, value } => {
+                if name.is_empty() {
+                    return None;
+                }
+                let mut cb = CommandBuffer::new(self.name.clone());
+                cb.set_global_float(name.clone(), *value);
+                cb
+            }
+            RendererFeatureKind::SetGlobalVector { name, value } => {
+                if name.is_empty() {
+                    return None;
+                }
+                let mut cb = CommandBuffer::new(self.name.clone());
+                cb.set_global_vector(name.clone(), *value);
+                cb
+            }
+            RendererFeatureKind::CommandBuffer { buffer } => {
+                if buffer.commands.is_empty() {
+                    return None;
+                }
+                let mut cb = buffer.clone();
+                if cb.name.is_empty() {
+                    cb.name = self.name.clone();
+                }
+                cb
+            }
+        };
+        if cb.name.is_empty() {
+            cb.name = self.name.clone();
+        }
+        Some(cb)
+    }
+
+    pub fn to_json(&self) -> Json {
+        let mut j = Map::new();
+        j.insert("name".into(), json!(self.name));
+        j.insert("enabled".into(), json!(self.enabled));
+        j.insert("event".into(), json!(self.event.name()));
+        j.insert("kind".into(), json!(self.kind.name()));
+        match &self.kind {
+            RendererFeatureKind::Blit { material, pass } => {
+                j.insert("material".into(), json!(material));
+                j.insert("pass".into(), json!(pass));
+            }
+            RendererFeatureKind::DrawMesh { mesh, material, submesh, pass, matrix } => {
+                j.insert("mesh".into(), json!(mesh));
+                j.insert("material".into(), json!(material));
+                j.insert("submesh".into(), json!(submesh));
+                j.insert("pass".into(), json!(pass));
+                let m: [f32; 16] = bytemuck::cast(matrix.m);
+                j.insert("matrix".into(), json!(m.to_vec()));
+            }
+            RendererFeatureKind::SetGlobalFloat { name, value } => {
+                j.insert("property".into(), json!(name));
+                j.insert("value".into(), json!(value));
+            }
+            RendererFeatureKind::SetGlobalVector { name, value } => {
+                j.insert("property".into(), json!(name));
+                j.insert("vector".into(), json!(value.to_vec()));
+            }
+            RendererFeatureKind::CommandBuffer { buffer } => {
+                j.insert("buffer".into(), buffer.to_json());
+            }
+        }
+        Json::Object(j)
+    }
+
+    pub fn from_json(j: &Json) -> Option<Self> {
+        let o = j.as_object()?;
+        let name = o.get("name").and_then(Json::as_str).unwrap_or("Custom Feature").to_owned();
+        let enabled = o.get("enabled").and_then(Json::as_bool).unwrap_or(true);
+        let event = o
+            .get("event")
+            .and_then(|v| {
+                if let Some(s) = v.as_str() {
+                    (0..=10).filter_map(CameraEvent::from_i32).find(|e| e.name().eq_ignore_ascii_case(s))
+                } else {
+                    v.as_i64().and_then(|i| CameraEvent::from_i32(i as i32))
+                }
+            })
+            .unwrap_or(CameraEvent::AfterForwardOpaque);
+        let kind_name = o.get("kind").and_then(Json::as_str).unwrap_or("Blit");
+        let kind = match kind_name {
+            "DrawMesh" => {
+                let mut m = [0.0f32; 16];
+                let matrix = if let Some(a) = o.get("matrix").and_then(Json::as_array)
+                    && a.len() == 16
+                {
+                    for (i, v) in a.iter().enumerate() {
+                        m[i] = v.as_f64().unwrap_or(0.0) as f32;
+                    }
+                    Mat4 { m: bytemuck::cast(m) }
+                } else {
+                    Mat4::IDENTITY
+                };
+                RendererFeatureKind::DrawMesh {
+                    mesh: o.get("mesh").and_then(Json::as_str).unwrap_or("").to_owned(),
+                    material: o.get("material").and_then(Json::as_str).unwrap_or("").to_owned(),
+                    submesh: o.get("submesh").and_then(Json::as_i64).unwrap_or(0) as i32,
+                    pass: o.get("pass").and_then(Json::as_i64).unwrap_or(0) as i32,
+                    matrix,
+                }
+            }
+            "SetGlobalFloat" => RendererFeatureKind::SetGlobalFloat {
+                name: o.get("property").and_then(Json::as_str).unwrap_or("").to_owned(),
+                value: o.get("value").and_then(Json::as_f64).unwrap_or(0.0) as f32,
+            },
+            "SetGlobalVector" => {
+                let mut vec = [0.0f32; 4];
+                if let Some(a) = o.get("vector").and_then(Json::as_array) {
+                    for (i, v) in a.iter().take(4).enumerate() {
+                        vec[i] = v.as_f64().unwrap_or(0.0) as f32;
+                    }
+                }
+                RendererFeatureKind::SetGlobalVector {
+                    name: o.get("property").and_then(Json::as_str).unwrap_or("").to_owned(),
+                    value: vec,
+                }
+            }
+            "CommandBuffer" => {
+                let buffer = o.get("buffer").and_then(CommandBuffer::from_json).unwrap_or_default();
+                RendererFeatureKind::CommandBuffer { buffer }
+            }
+            _ => RendererFeatureKind::Blit {
+                material: o.get("material").and_then(Json::as_str).unwrap_or("").to_owned(),
+                pass: o.get("pass").and_then(Json::as_i64).unwrap_or(0) as i32,
+            },
+        };
+        Some(Self { name, enabled, event, kind })
+    }
+}
+
+/// Per-view render pipeline configuration passed into [`crate::renderer::ViewParams`].
+/// Defaults match ZEngine's historical built-in renderer constants exactly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderConfig {
+    pub renderer_kind: PipelineRendererKind,
+    // ---- Pass toggles ----
+    pub shadows_enabled: bool,
+    pub skybox_enabled: bool,
+    pub opaque_enabled: bool,
+    pub transparent_enabled: bool,
+    pub overlays_enabled: bool,
+    pub post_processing_enabled: bool,
+    // ---- Shadows ----
+    pub shadow_resolution: u32,
+    pub local_shadow_resolution: u32,
+    pub max_local_shadow_slices: u32,
+    pub shadow_depth_bias: i32,
+    pub shadow_slope_bias_milli: i32,
+    pub cascade_blend_fraction: f32,
+    // ---- Culling & quality ----
+    pub occlusion_min_triangles: u64,
+    pub lod_bias: f32,
+    pub max_lod_level: i32,
+    pub anisotropic_filtering: i32,
+    // ---- Post / SSR / contact shadows / GI ----
+    pub bloom_levels: u32,
+    pub ssr_steps: u32,
+    pub contact_shadow_thickness: f32,
+    pub gi_brightest_clamp: f32,
+    pub gi_max_rays_per_frame: u32,
+    pub gi_target_ms: f32,
+    // ---- Streaming & VT ----
+    pub vt_tiles_per_view: u32,
+    pub streaming_upload_mb_per_view: f32,
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            renderer_kind: PipelineRendererKind::Forward,
+            shadows_enabled: true,
+            skybox_enabled: true,
+            opaque_enabled: true,
+            transparent_enabled: true,
+            overlays_enabled: true,
+            post_processing_enabled: true,
+            shadow_resolution: 2048,
+            local_shadow_resolution: 1024,
+            max_local_shadow_slices: 64,
+            shadow_depth_bias: 1200,
+            shadow_slope_bias_milli: 2000,
+            cascade_blend_fraction: 0.15,
+            occlusion_min_triangles: 1_000_000,
+            lod_bias: 1.0,
+            max_lod_level: 0,
+            anisotropic_filtering: 8,
+            bloom_levels: 6,
+            ssr_steps: 48,
+            contact_shadow_thickness: 0.06,
+            gi_brightest_clamp: 4.0,
+            gi_max_rays_per_frame: 1 << 18,
+            gi_target_ms: 1.5,
+            vt_tiles_per_view: 32,
+            streaming_upload_mb_per_view: 16.0,
+        }
+    }
+}
+
+impl RenderConfig {
+    pub fn clamped(mut self) -> Self {
+        self.shadow_resolution = clamp_resolution(self.shadow_resolution, &SHADOW_RESOLUTIONS);
+        self.local_shadow_resolution = clamp_resolution(self.local_shadow_resolution, &LOCAL_SHADOW_RESOLUTIONS);
+        self.max_local_shadow_slices = self.max_local_shadow_slices.clamp(8, 64);
+        self.shadow_depth_bias = self.shadow_depth_bias.clamp(0, 100_000);
+        self.shadow_slope_bias_milli = self.shadow_slope_bias_milli.clamp(0, 100_000);
+        self.cascade_blend_fraction = self.cascade_blend_fraction.clamp(0.0, 0.5);
+        self.occlusion_min_triangles = self.occlusion_min_triangles.clamp(0, 100_000_000);
+        self.lod_bias = self.lod_bias.clamp(0.1, 8.0);
+        self.max_lod_level = self.max_lod_level.clamp(0, 7);
+        self.anisotropic_filtering = self.anisotropic_filtering.clamp(1, 16);
+        self.bloom_levels = self.bloom_levels.clamp(1, 6);
+        self.ssr_steps = self.ssr_steps.clamp(8, 128);
+        self.contact_shadow_thickness = self.contact_shadow_thickness.clamp(0.005, 1.0);
+        self.gi_brightest_clamp = self.gi_brightest_clamp.clamp(0.5, 64.0);
+        self.gi_max_rays_per_frame = self.gi_max_rays_per_frame.clamp(1 << 15, 1 << 19);
+        self.gi_target_ms = self.gi_target_ms.clamp(0.25, 16.0);
+        self.vt_tiles_per_view = self.vt_tiles_per_view.clamp(1, 128);
+        self.streaming_upload_mb_per_view = self.streaming_upload_mb_per_view.clamp(1.0, 256.0);
+        self
+    }
+}
+
+/// Editable `.rpipeline` asset stored as JSON in `Assets/`.
+/// Combines pass configuration, default shadow/quality overrides, and declarative [`RendererFeature`]s.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderPipelineAsset {
+    pub name: String,
+    pub renderer_kind: PipelineRendererKind,
+    pub auto_lighting: bool,
+    pub config: RenderConfig,
+    /// Directional shadow cascades (1..4) and distance (used when not overridden by a higher-priority quality tier).
+    pub shadow_cascades: i32,
+    pub shadow_distance: f32,
+    pub shadow_split_lambda: f32,
+    pub antialiasing: i32,
+    pub upscaling: i32,
+    pub render_scale: f32,
+    pub fsr_sharpness: f32,
+    pub dynamic_resolution: bool,
+    pub occlusion_culling: bool,
+    pub texture_streaming: bool,
+    pub streaming_budget_mb: f32,
+    pub streaming_max_level_reduction: i32,
+    pub features: Vec<RendererFeature>,
+}
+
+impl Default for RenderPipelineAsset {
+    fn default() -> Self {
+        Self {
+            name: "Default Forward Pipeline".into(),
+            renderer_kind: PipelineRendererKind::Forward,
+            auto_lighting: true,
+            config: RenderConfig::default(),
+            shadow_cascades: 4,
+            shadow_distance: 150.0,
+            shadow_split_lambda: 0.0,
+            antialiasing: 0,
+            upscaling: 0,
+            render_scale: 1.0,
+            fsr_sharpness: 0.9,
+            dynamic_resolution: true,
+            occlusion_culling: true,
+            texture_streaming: false,
+            streaming_budget_mb: 512.0,
+            streaming_max_level_reduction: 2,
+            features: Vec::new(),
+        }
+    }
+}
+
+impl RenderPipelineAsset {
+    pub fn to_json(&self) -> Json {
+        let c = self.config.clamped();
+        let features: Vec<Json> = self.features.iter().map(RendererFeature::to_json).collect();
+        json!({
+            "format": "zengine.renderPipeline",
+            "version": 1,
+            "name": self.name,
+            "renderer": self.renderer_kind.name(),
+            "autoLighting": self.auto_lighting,
+            "passes": {
+                "shadows": c.shadows_enabled,
+                "skybox": c.skybox_enabled,
+                "opaque": c.opaque_enabled,
+                "transparent": c.transparent_enabled,
+                "overlays": c.overlays_enabled,
+                "postProcessing": c.post_processing_enabled,
+            },
+            "shadows": {
+                "cascades": self.shadow_cascades.clamp(1, 4),
+                "distance": self.shadow_distance.clamp(1.0, 100_000.0),
+                "splitLambda": self.shadow_split_lambda.clamp(0.0, 1.0),
+                "resolution": c.shadow_resolution,
+                "localResolution": c.local_shadow_resolution,
+                "maxLocalSlices": c.max_local_shadow_slices,
+                "depthBias": c.shadow_depth_bias,
+                "slopeBias": c.shadow_slope_bias_milli as f32 / 1000.0,
+                "cascadeBlend": c.cascade_blend_fraction,
+            },
+            "culling": {
+                "occlusionCulling": self.occlusion_culling,
+                "occlusionMinTriangles": c.occlusion_min_triangles,
+                "lodBias": c.lod_bias,
+                "maxLodLevel": c.max_lod_level,
+            },
+            "quality": {
+                "antiAliasing": self.antialiasing.clamp(0, 5),
+                "upscaling": self.upscaling.clamp(0, 3),
+                "renderScale": self.render_scale.clamp(0.25, 1.0),
+                "fsrSharpness": self.fsr_sharpness.clamp(0.0, 1.0),
+                "dynamicResolution": self.dynamic_resolution,
+                "anisotropicFiltering": c.anisotropic_filtering,
+                "bloomLevels": c.bloom_levels,
+                "ssrSteps": c.ssr_steps,
+                "contactShadowThickness": c.contact_shadow_thickness,
+                "giBrightestClamp": c.gi_brightest_clamp,
+                "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
+                "giTargetMs": c.gi_target_ms,
+            },
+            "streaming": {
+                "enabled": self.texture_streaming,
+                "budgetMb": self.streaming_budget_mb.max(0.0),
+                "maxLevelReduction": self.streaming_max_level_reduction.clamp(0, 7),
+                "uploadMbPerView": c.streaming_upload_mb_per_view,
+                "vtTilesPerView": c.vt_tiles_per_view,
+            },
+            "features": features,
+        })
+    }
+
+    pub fn from_json(j: &Json) -> Option<Self> {
+        let o = j.as_object()?;
+        let mut a = Self::default();
+        if let Some(n) = o.get("name").and_then(Json::as_str) {
+            a.name = n.to_owned();
+        }
+        if let Some(r) = o.get("renderer").and_then(Json::as_str) {
+            a.renderer_kind = PipelineRendererKind::from_name(r);
+            a.config.renderer_kind = a.renderer_kind;
+        }
+        if let Some(v) = o.get("autoLighting").and_then(Json::as_bool) {
+            a.auto_lighting = v;
+        }
+        if let Some(p) = o.get("passes").and_then(Json::as_object) {
+            if let Some(v) = p.get("shadows").and_then(Json::as_bool) {
+                a.config.shadows_enabled = v;
+            }
+            if let Some(v) = p.get("skybox").and_then(Json::as_bool) {
+                a.config.skybox_enabled = v;
+            }
+            if let Some(v) = p.get("opaque").and_then(Json::as_bool) {
+                a.config.opaque_enabled = v;
+            }
+            if let Some(v) = p.get("transparent").and_then(Json::as_bool) {
+                a.config.transparent_enabled = v;
+            }
+            if let Some(v) = p.get("overlays").and_then(Json::as_bool) {
+                a.config.overlays_enabled = v;
+            }
+            if let Some(v) = p.get("postProcessing").and_then(Json::as_bool) {
+                a.config.post_processing_enabled = v;
+            }
+        }
+        if let Some(s) = o.get("shadows").and_then(Json::as_object) {
+            if let Some(v) = s.get("cascades").and_then(Json::as_i64) {
+                a.shadow_cascades = (v as i32).clamp(1, 4);
+            }
+            if let Some(v) = s.get("distance").and_then(Json::as_f64) {
+                a.shadow_distance = (v as f32).clamp(1.0, 100_000.0);
+            }
+            if let Some(v) = s.get("splitLambda").and_then(Json::as_f64) {
+                a.shadow_split_lambda = (v as f32).clamp(0.0, 1.0);
+            }
+            if let Some(v) = s.get("resolution").and_then(Json::as_u64) {
+                a.config.shadow_resolution = v as u32;
+            }
+            if let Some(v) = s.get("localResolution").and_then(Json::as_u64) {
+                a.config.local_shadow_resolution = v as u32;
+            }
+            if let Some(v) = s.get("maxLocalSlices").and_then(Json::as_u64) {
+                a.config.max_local_shadow_slices = v as u32;
+            }
+            if let Some(v) = s.get("depthBias").and_then(Json::as_i64) {
+                a.config.shadow_depth_bias = v as i32;
+            }
+            if let Some(v) = s.get("slopeBias").and_then(Json::as_f64) {
+                a.config.shadow_slope_bias_milli = (v * 1000.0).round() as i32;
+            }
+            if let Some(v) = s.get("cascadeBlend").and_then(Json::as_f64) {
+                a.config.cascade_blend_fraction = v as f32;
+            }
+        }
+        if let Some(c) = o.get("culling").and_then(Json::as_object) {
+            if let Some(v) = c.get("occlusionCulling").and_then(Json::as_bool) {
+                a.occlusion_culling = v;
+            }
+            if let Some(v) = c.get("occlusionMinTriangles").and_then(Json::as_u64) {
+                a.config.occlusion_min_triangles = v;
+            }
+            if let Some(v) = c.get("lodBias").and_then(Json::as_f64) {
+                a.config.lod_bias = v as f32;
+            }
+            if let Some(v) = c.get("maxLodLevel").and_then(Json::as_i64) {
+                a.config.max_lod_level = v as i32;
+            }
+        }
+        if let Some(q) = o.get("quality").and_then(Json::as_object) {
+            if let Some(v) = q.get("antiAliasing").and_then(Json::as_i64) {
+                a.antialiasing = (v as i32).clamp(0, 5);
+            }
+            if let Some(v) = q.get("upscaling").and_then(Json::as_i64) {
+                a.upscaling = (v as i32).clamp(0, 3);
+            }
+            if let Some(v) = q.get("renderScale").and_then(Json::as_f64) {
+                a.render_scale = (v as f32).clamp(0.25, 1.0);
+            }
+            if let Some(v) = q.get("fsrSharpness").and_then(Json::as_f64) {
+                a.fsr_sharpness = (v as f32).clamp(0.0, 1.0);
+            }
+            if let Some(v) = q.get("dynamicResolution").and_then(Json::as_bool) {
+                a.dynamic_resolution = v;
+            }
+            if let Some(v) = q.get("anisotropicFiltering").and_then(Json::as_i64) {
+                a.config.anisotropic_filtering = v as i32;
+            }
+            if let Some(v) = q.get("bloomLevels").and_then(Json::as_u64) {
+                a.config.bloom_levels = v as u32;
+            }
+            if let Some(v) = q.get("ssrSteps").and_then(Json::as_u64) {
+                a.config.ssr_steps = v as u32;
+            }
+            if let Some(v) = q.get("contactShadowThickness").and_then(Json::as_f64) {
+                a.config.contact_shadow_thickness = v as f32;
+            }
+            if let Some(v) = q.get("giBrightestClamp").and_then(Json::as_f64) {
+                a.config.gi_brightest_clamp = v as f32;
+            }
+            if let Some(v) = q.get("giMaxRaysPerFrame").and_then(Json::as_u64) {
+                a.config.gi_max_rays_per_frame = v as u32;
+            }
+            if let Some(v) = q.get("giTargetMs").and_then(Json::as_f64) {
+                a.config.gi_target_ms = v as f32;
+            }
+        }
+        if let Some(st) = o.get("streaming").and_then(Json::as_object) {
+            if let Some(v) = st.get("enabled").and_then(Json::as_bool) {
+                a.texture_streaming = v;
+            }
+            if let Some(v) = st.get("budgetMb").and_then(Json::as_f64) {
+                a.streaming_budget_mb = (v as f32).max(0.0);
+            }
+            if let Some(v) = st.get("maxLevelReduction").and_then(Json::as_i64) {
+                a.streaming_max_level_reduction = (v as i32).clamp(0, 7);
+            }
+            if let Some(v) = st.get("uploadMbPerView").and_then(Json::as_f64) {
+                a.config.streaming_upload_mb_per_view = v as f32;
+            }
+            if let Some(v) = st.get("vtTilesPerView").and_then(Json::as_u64) {
+                a.config.vt_tiles_per_view = v as u32;
+            }
+        }
+        if let Some(fs) = o.get("features").and_then(Json::as_array) {
+            for f in fs {
+                if let Some(feat) = RendererFeature::from_json(f) {
+                    a.features.push(feat);
+                }
+            }
+        }
+        a.config = a.config.clamped();
+        Some(a)
+    }
+
+    /// Converts all enabled declarative features into `(CameraEvent, CommandBuffer)` pairs.
+    pub fn feature_command_buffers(&self) -> Vec<(CameraEvent, std::sync::Arc<CommandBuffer>)> {
+        self.features
+            .iter()
+            .filter_map(|f| f.to_command_buffer().map(|cb| (f.event, std::sync::Arc::new(cb))))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_render_config_matches_legacy_constants() {
+        let c = RenderConfig::default();
+        assert_eq!(c.shadow_resolution, 2048);
+        assert_eq!(c.local_shadow_resolution, 1024);
+        assert_eq!(c.max_local_shadow_slices, 64);
+        assert_eq!(c.shadow_depth_bias, 1200);
+        assert_eq!(c.shadow_slope_bias_milli, 2000);
+        assert!((c.cascade_blend_fraction - 0.15).abs() < 1e-6);
+        assert_eq!(c.occlusion_min_triangles, 1_000_000);
+        assert_eq!(c.bloom_levels, 6);
+        assert_eq!(c.ssr_steps, 48);
+        assert!((c.contact_shadow_thickness - 0.06).abs() < 1e-6);
+        assert!((c.gi_brightest_clamp - 4.0).abs() < 1e-6);
+        assert_eq!(c.gi_max_rays_per_frame, 1 << 18);
+        assert!((c.gi_target_ms - 1.5).abs() < 1e-6);
+        assert_eq!(c.vt_tiles_per_view, 32);
+        assert!((c.streaming_upload_mb_per_view - 16.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clamp_resolution_snaps_to_supported_values() {
+        assert_eq!(clamp_resolution(100, &SHADOW_RESOLUTIONS), 512);
+        assert_eq!(clamp_resolution(1536, &SHADOW_RESOLUTIONS), 2048);
+        assert_eq!(clamp_resolution(8192, &SHADOW_RESOLUTIONS), 4096);
+        assert_eq!(clamp_resolution(64, &LOCAL_SHADOW_RESOLUTIONS), 256);
+    }
+
+    #[test]
+    fn pipeline_asset_roundtrips_json_and_features() {
+        let mut asset =
+            RenderPipelineAsset { name: "Stylized Forward".into(), shadow_split_lambda: 0.75, ..Default::default() };
+        asset.config.shadows_enabled = false;
+        asset.config.shadow_resolution = 4096;
+        asset.config.bloom_levels = 4;
+        asset.config.ssr_steps = 64;
+        asset.config.vt_tiles_per_view = 48;
+        asset.features.push(RendererFeature {
+            name: "Outline Blit".into(),
+            enabled: true,
+            event: CameraEvent::AfterForwardOpaque,
+            kind: RendererFeatureKind::Blit { material: "builtin:Unlit".into(), pass: 0 },
+        });
+        asset.features.push(RendererFeature {
+            name: "Disabled Feature".into(),
+            enabled: false,
+            event: CameraEvent::AfterEverything,
+            kind: RendererFeatureKind::SetGlobalFloat { name: "_Tint".into(), value: 0.5 },
+        });
+        asset.features.push(RendererFeature {
+            name: "Global Tint".into(),
+            enabled: true,
+            event: CameraEvent::BeforeImageEffects,
+            kind: RendererFeatureKind::SetGlobalVector { name: "_FogTint".into(), value: [1.0, 0.5, 0.25, 1.0] },
+        });
+
+        let j = asset.to_json();
+        let parsed = RenderPipelineAsset::from_json(&j).expect("parse pipeline");
+        assert_eq!(parsed.name, "Stylized Forward");
+        assert!(!parsed.config.shadows_enabled);
+        assert_eq!(parsed.config.shadow_resolution, 4096);
+        assert_eq!(parsed.config.bloom_levels, 4);
+        assert_eq!(parsed.config.ssr_steps, 64);
+        assert_eq!(parsed.config.vt_tiles_per_view, 48);
+        assert!((parsed.shadow_split_lambda - 0.75).abs() < 1e-6);
+        assert_eq!(parsed.features.len(), 3);
+
+        let cbs = parsed.feature_command_buffers();
+        assert_eq!(cbs.len(), 2);
+        assert_eq!(cbs[0].0, CameraEvent::AfterForwardOpaque);
+        assert_eq!(cbs[0].1.commands.len(), 4);
+        assert_eq!(cbs[1].0, CameraEvent::BeforeImageEffects);
+        assert_eq!(cbs[1].1.commands.len(), 1);
+    }
+}

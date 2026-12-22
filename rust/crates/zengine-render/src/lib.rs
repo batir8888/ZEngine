@@ -20,6 +20,7 @@ pub mod dxil_reflect;
 pub mod glsl;
 pub mod gpu;
 pub mod passthrough;
+pub mod pipeline;
 pub mod precompile;
 pub mod program;
 pub mod raytracing;
@@ -45,6 +46,10 @@ pub mod wgsl;
 
 pub use capture::FrameEvent;
 pub use gpu::GraphicsApi;
+pub use pipeline::{
+    LOCAL_SHADOW_RESOLUTIONS, PipelineRendererKind, RenderConfig, RenderPipelineAsset, RendererFeature,
+    RendererFeatureKind, SHADOW_RESOLUTIONS, clamp_resolution,
+};
 pub use renderer::occlusion::OcclusionCounts;
 pub use renderer::{
     Antialiasing, CameraEvent, CommandBuffer, CompiledGraph, CompletedShot, DoubleBufferedWorld, DrawMode,

@@ -605,12 +605,13 @@ impl<B: OwnBackend> PostPass<B> {
             Some(e) => Some(e.textures[e.current].as_own::<B>().ok_or("a texture of another renderer")?),
             None => None,
         };
+        let max_bloom_levels = vp.config.bloom_levels.clamp(1, BLOOM_LEVELS as u32) as usize;
         let bloom = if vp.post.bloom {
-            let mut sizes = Vec::with_capacity(BLOOM_LEVELS);
+            let mut sizes = Vec::with_capacity(max_bloom_levels);
             let (mut bw, mut bh) = ((rt.width / 2).max(1), (rt.height / 2).max(1));
-            for k in 0..BLOOM_LEVELS {
+            for k in 0..max_bloom_levels {
                 sizes.push((bw, bh));
-                if k + 1 < BLOOM_LEVELS && bw <= 4 && bh <= 4 {
+                if k + 1 < max_bloom_levels && bw <= 4 && bh <= 4 {
                     break;
                 }
                 bw = (bw / 2).max(1);

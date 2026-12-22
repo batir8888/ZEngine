@@ -28,7 +28,7 @@ use zengine_scene::components::{AudioListener, AudioReverbZone, AudioSource, Cam
 use crate::assets::audio_import_settings;
 use crate::decode::{Origin, Pcm, StreamDecoder, decode_file};
 use crate::graph::{Command, EffectParams, Garbage, Graph, Renderer, Source, Voice, VoiceParams, voice_slots};
-use crate::mixer::{AudioImportSettings, AudioMixerAsset, LoadType, atoi, db_to_linear};
+use crate::mixer::{AudioConfig, AudioImportSettings, AudioMixerAsset, LoadType, atoi, db_to_linear};
 use crate::ring::{Consumer, Producer, ring};
 use crate::stream::{self, PREFILL_SECONDS, StreamFeed, StreamHost, Streamer};
 #[cfg(target_os = "emscripten")]
@@ -40,8 +40,10 @@ type OutputStream = cpal::Stream;
 /// Output rate of the headless graph (and its channel count is always 2).
 const HEADLESS_RATE: u32 = 48000;
 /// miniaudio's speed of sound for Doppler.
+#[cfg(test)]
 const SPEED_OF_SOUND: f32 = 343.3;
 /// Panning floor: a channel facing away from the sound keeps at least this gain (miniaudio's default).
+#[cfg(test)]
 const MIN_CHANNEL_GAIN: f32 = 0.2;
 /// Voice slots of a new graph (doubled when they run out).
 const INITIAL_SLOTS: usize = 64;
@@ -179,6 +181,7 @@ pub struct AudioSystem {
     muted: bool,
     listener_paused: bool,
     max_real_voices: usize,
+    config: AudioConfig,
     /// Runtime multipliers per group (linear).
     group_volumes: HashMap<String, f32>,
     mixer: AudioMixerAsset,
@@ -306,11 +309,18 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
 
 /// The default output device and its configuration (the graph runs at its rate).
 #[cfg(not(target_os = "emscripten"))]
-fn open_device() -> Option<(cpal::Device, cpal::StreamConfig, SampleFormat)> {
+fn open_device_cfg(req: AudioConfig) -> Option<(cpal::Device, cpal::StreamConfig, SampleFormat)> {
     let device = cpal::default_host().default_output_device()?;
-    let config = device.default_output_config().ok()?;
-    let format = config.sample_format();
-    Some((device, config.into(), format))
+    let supported = device.default_output_config().ok()?;
+    let format = supported.sample_format();
+    let mut config: cpal::StreamConfig = supported.into();
+    if req.sample_rate > 0 {
+        config.sample_rate = req.sample_rate;
+    }
+    if req.dsp_buffer_size > 0 {
+        config.buffer_size = cpal::BufferSize::Fixed(req.dsp_buffer_size);
+    }
+    Some((device, config, format))
 }
 
 #[cfg(not(target_os = "emscripten"))]
@@ -352,7 +362,14 @@ fn attenuation(rolloff_mode: i32, distance: f32, min: f32, max: f32) -> f32 {
 }
 
 /// Per-channel gains (attenuation and panning) and the Doppler pitch of a 3D source.
-fn spatialize(l: &Listener, pos: Vec3, velocity: Vec3, src: &AudioSource) -> ([f32; 2], f32) {
+fn spatialize_cfg(
+    l: &Listener,
+    pos: Vec3,
+    velocity: Vec3,
+    src: &AudioSource,
+    min_channel_gain: f32,
+    speed_of_sound: f32,
+) -> ([f32; 2], f32) {
     let rel = pos - l.pos;
     let distance = rel.length();
     // Custom rolloff: the curve is applied as the voice volume (C++: a linear model that never attenuates).
@@ -368,26 +385,38 @@ fn spatialize(l: &Listener, pos: Vec3, velocity: Vec3, src: &AudioSource) -> ([f
     let unit = if distance > 0.0 { rel * (1.0 / distance) } else { Vec3::ZERO };
     let local = Vec3::new(unit.dot(right), unit.dot(up), unit.dot(forward));
     let h = std::f32::consts::FRAC_1_SQRT_2;
+    let floor = min_channel_gain.clamp(0.0, 1.0);
     // Gain is reduced only on the side opposite the speaker (miniaudio's panning), never below the floor.
     let pan = [Vec3::new(-h, 0.0, h), Vec3::new(h, 0.0, h)].map(|dir| {
         let d = local.dot(dir);
-        atten * if d >= 0.0 { 1.0 } else { (1.0 + d).max(MIN_CHANNEL_GAIN) }
+        atten * if d >= 0.0 { 1.0 } else { (1.0 + d).max(floor) }
     });
-    (pan, doppler_pitch(rel, velocity, l.velocity, src.doppler_level.max(0.0)))
+    (pan, doppler_pitch_cfg(rel, velocity, l.velocity, src.doppler_level.max(0.0), speed_of_sound))
+}
+
+#[cfg(test)]
+fn spatialize(l: &Listener, pos: Vec3, velocity: Vec3, src: &AudioSource) -> ([f32; 2], f32) {
+    spatialize_cfg(l, pos, velocity, src, MIN_CHANNEL_GAIN, SPEED_OF_SOUND)
 }
 
 /// `ma_doppler_pitch`: velocities projected on the source-to-listener axis.
-fn doppler_pitch(rel: Vec3, source_vel: Vec3, listener_vel: Vec3, factor: f32) -> f32 {
+fn doppler_pitch_cfg(rel: Vec3, source_vel: Vec3, listener_vel: Vec3, factor: f32, speed_of_sound: f32) -> f32 {
     let len = rel.length();
     if len <= 0.0 || factor <= 0.0 {
         return 1.0;
     }
+    let sos = speed_of_sound.clamp(10.0, 5000.0);
     let axis = rel * (-1.0 / len);
-    let limit = SPEED_OF_SOUND / factor;
+    let limit = sos / factor;
     let vls = axis.dot(listener_vel).min(limit);
     let vss = axis.dot(source_vel).min(limit);
-    let den = (SPEED_OF_SOUND - factor * vss).max(1e-3);
-    ((SPEED_OF_SOUND - factor * vls) / den).max(0.0)
+    let den = (sos - factor * vss).max(1e-3);
+    ((sos - factor * vls) / den).max(0.0)
+}
+
+#[cfg(test)]
+fn doppler_pitch(rel: Vec3, source_vel: Vec3, listener_vel: Vec3, factor: f32) -> f32 {
+    doppler_pitch_cfg(rel, source_vel, listener_vel, factor, SPEED_OF_SOUND)
 }
 
 /// Custom rolloff: (normalized distance, gain) points, linear in between.
@@ -422,6 +451,7 @@ impl AudioSystem {
             muted: false,
             listener_paused: false,
             max_real_voices: 32,
+            config: AudioConfig::default(),
             group_volumes: HashMap::new(),
             mixer: AudioMixerAsset::default(),
             pcm_cache: HashMap::new(),
@@ -443,6 +473,16 @@ impl AudioSystem {
         self.headless = headless;
     }
 
+    /// Updates runtime audio engine configuration (spatial/Doppler/stream settings apply live;
+    /// sample rate and DSP buffer size apply when the output device starts).
+    pub fn set_config(&mut self, config: AudioConfig) {
+        self.config = config.clamped();
+    }
+
+    pub fn config(&self) -> AudioConfig {
+        self.config
+    }
+
     /// Starts the audio engine (lazily, on first play). False when no device is available (logged once; sound
     /// stays off).
     pub fn ensure_started(&mut self) -> bool {
@@ -455,7 +495,11 @@ impl AudioSystem {
         let device = if self.headless {
             None
         } else {
-            match open_device() {
+            #[cfg(not(target_os = "emscripten"))]
+            let opened = open_device_cfg(self.config);
+            #[cfg(target_os = "emscripten")]
+            let opened = open_device();
+            match opened {
                 Some(d) => Some(d),
                 None => return self.start_failed(),
             }
@@ -728,7 +772,7 @@ impl AudioSystem {
     /// Decodes the decompress-on-load clips of the scene's audio sources on worker threads (scene loading) instead
     /// of at their first play (a hitch on the main thread).
     pub fn prefetch(&mut self, scene: &Scene, db: &AssetDatabase) {
-        let mut jobs: Vec<(PathBuf, bool, String)> = Vec::new();
+        let mut jobs: Vec<(PathBuf, bool, u32, bool, String)> = Vec::new();
         let mut seen = HashSet::new();
         for (_, src) in scene.iter::<AudioSource>() {
             if src.clip.is_empty() {
@@ -739,24 +783,43 @@ impl AudioSystem {
                 continue;
             }
             let import = audio_import_settings(db, &rel);
-            if import.load_type != LoadType::DecompressOnLoad {
+            if import.load_type != LoadType::DecompressOnLoad || !import.preload_audio_data {
                 continue;
             }
             let file = db.absolute_path(&rel);
-            let key = pcm_key(&file, import.force_to_mono);
+            let mut key = pcm_key(&file, import.force_to_mono);
+            if import.sample_rate_override > 0 {
+                key.push_str(&format!("|sr{}", import.sample_rate_override));
+            }
+            if import.normalize {
+                key.push_str("|norm");
+            }
             if self.pcm_cache.contains_key(&key) || !seen.insert(key.clone()) {
                 continue;
             }
-            jobs.push((file, import.force_to_mono, key));
+            jobs.push((file, import.force_to_mono, import.sample_rate_override, import.normalize, key));
         }
         if jobs.is_empty() {
             return;
         }
+        let decode_with = |file: &Path, mono: bool, sr: u32, norm: bool| {
+            let mut pcm = decode_file(file, mono)?;
+            if sr > 0 {
+                pcm.resample(sr);
+            }
+            if norm {
+                pcm.normalize();
+            }
+            Some(pcm)
+        };
         let next = AtomicUsize::new(0);
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
         // Web builds have no threads: one clip after the other.
         let results: Vec<(usize, Option<Pcm>)> = if cfg!(target_os = "emscripten") {
-            jobs.iter().enumerate().map(|(i, (file, mono, _))| (i, decode_file(file, *mono))).collect()
+            jobs.iter()
+                .enumerate()
+                .map(|(i, (file, mono, sr, norm, _))| (i, decode_with(file, *mono, *sr, *norm)))
+                .collect()
         } else {
             std::thread::scope(|s| {
                 let handles: Vec<_> = (0..workers)
@@ -765,8 +828,8 @@ impl AudioSystem {
                             let mut out = Vec::new();
                             loop {
                                 let i = next.fetch_add(1, Ordering::Relaxed);
-                                let Some((file, mono, _)) = jobs.get(i) else { break };
-                                out.push((i, decode_file(file, *mono)));
+                                let Some((file, mono, sr, norm, _)) = jobs.get(i) else { break };
+                                out.push((i, decode_with(file, *mono, *sr, *norm)));
                             }
                             out
                         })
@@ -777,17 +840,30 @@ impl AudioSystem {
         };
         for (i, pcm) in results {
             if let Some(pcm) = pcm {
-                self.pcm_cache.insert(jobs[i].2.clone(), Arc::new(pcm));
+                self.pcm_cache.insert(jobs[i].4.clone(), Arc::new(pcm));
             }
         }
     }
 
-    fn decode(&mut self, file: &Path, mono: bool) -> Option<Arc<Pcm>> {
-        let key = pcm_key(file, mono);
+    fn decode(&mut self, file: &Path, import: &AudioImportSettings) -> Option<Arc<Pcm>> {
+        let mut key = pcm_key(file, import.force_to_mono);
+        if import.sample_rate_override > 0 {
+            key.push_str(&format!("|sr{}", import.sample_rate_override));
+        }
+        if import.normalize {
+            key.push_str("|norm");
+        }
         if let Some(p) = self.pcm_cache.get(&key) {
             return Some(p.clone());
         }
-        let pcm = Arc::new(decode_file(file, mono)?);
+        let mut pcm = decode_file(file, import.force_to_mono)?;
+        if import.sample_rate_override > 0 {
+            pcm.resample(import.sample_rate_override);
+        }
+        if import.normalize {
+            pcm.normalize();
+        }
+        let pcm = Arc::new(pcm);
         self.pcm_cache.insert(key, pcm.clone());
         Some(pcm)
     }
@@ -801,7 +877,7 @@ impl AudioSystem {
     ) -> Option<(Source, Option<StreamFeed>)> {
         let mono = import.force_to_mono;
         let origin = match import.load_type {
-            LoadType::DecompressOnLoad => return Some((Source::Pcm { pcm: self.decode(file, mono)?, pos: 0 }, None)),
+            LoadType::DecompressOnLoad => return Some((Source::Pcm { pcm: self.decode(file, import)?, pos: 0 }, None)),
             LoadType::CompressedInMemory => {
                 let key = file.to_string_lossy().into_owned();
                 let bytes = match self.file_cache.get(&key) {
@@ -818,7 +894,8 @@ impl AudioSystem {
             // Streamed from disk.
             LoadType::Streaming => Origin::File(file.to_owned()),
         };
-        let (reader, mut feed) = stream::open(StreamDecoder::open(origin, mono)?, looping);
+        let (reader, mut feed) =
+            stream::open_with_ahead(StreamDecoder::open(origin, mono)?, looping, self.config.stream_ahead_seconds);
         // The start is decoded here so the voice sounds at once; the streaming worker keeps ahead from there.
         let more = feed.fill(feed.samples_for(PREFILL_SECONDS));
         Some((Source::Stream(reader), more.then_some(feed)))
@@ -855,7 +932,14 @@ impl AudioSystem {
         let effective_paused = self.listener_paused && !src.ignore_listener_pause;
         let mut params = VoiceParams { volume: gain, pitch: src.pitch, paused: effective_paused, ..Default::default() };
         if spatial {
-            (params.pan, params.doppler) = spatialize(&self.listener, pos, Vec3::ZERO, src);
+            (params.pan, params.doppler) = spatialize_cfg(
+                &self.listener,
+                pos,
+                Vec3::ZERO,
+                src,
+                self.config.min_channel_gain,
+                self.config.speed_of_sound,
+            );
             if src.rolloff_mode == 2 {
                 params.volume *= custom_gain(&self.listener, pos, src);
             }
@@ -928,7 +1012,14 @@ impl AudioSystem {
         let effective_paused = self.listener_paused && !src.ignore_listener_pause;
         let mut params = VoiceParams { volume: gain, pitch: src.pitch, paused: effective_paused, ..Default::default() };
         if spatial {
-            (params.pan, params.doppler) = spatialize(&self.listener, pos, Vec3::ZERO, &src);
+            (params.pan, params.doppler) = spatialize_cfg(
+                &self.listener,
+                pos,
+                Vec3::ZERO,
+                &src,
+                self.config.min_channel_gain,
+                self.config.speed_of_sound,
+            );
             if src.rolloff_mode == 2 {
                 params.volume *= custom_gain(&self.listener, pos, &src);
             }
@@ -983,7 +1074,14 @@ impl AudioSystem {
         let gain = volume.clamp(0.0, 1.0);
         let dummy = AudioSource { spatial_blend: 1.0, volume: gain, ..Default::default() };
         let mut params = VoiceParams { volume: gain, pitch: 1.0, paused: self.listener_paused, ..Default::default() };
-        (params.pan, params.doppler) = spatialize(&self.listener, position, Vec3::ZERO, &dummy);
+        (params.pan, params.doppler) = spatialize_cfg(
+            &self.listener,
+            position,
+            Vec3::ZERO,
+            &dummy,
+            self.config.min_channel_gain,
+            self.config.speed_of_sound,
+        );
 
         let Some(out) = &mut self.output else { return false };
         let slot = out.alloc_slot();
@@ -1164,7 +1262,14 @@ impl AudioSystem {
                 let p = scene.position(owner);
                 let velocity = state.last_pos.map_or(Vec3::ZERO, |last| (p - last) * (1.0 / dt));
                 state.last_pos = Some(p);
-                (v.pan, v.doppler) = spatialize(&listener, p, velocity, src);
+                (v.pan, v.doppler) = spatialize_cfg(
+                    &listener,
+                    p,
+                    velocity,
+                    src,
+                    self.config.min_channel_gain,
+                    self.config.speed_of_sound,
+                );
                 let d = (p - lp).length();
                 if src.rolloff_mode == 2 {
                     let k = custom_gain(&listener, p, src);
@@ -1227,7 +1332,14 @@ impl AudioSystem {
                     let mut gain = if src.mute { 0.0 } else { src.volume * os.volume_scale };
                     if src.spatial_blend > 0.01 {
                         let p = scene.position(owner);
-                        (os.params.pan, os.params.doppler) = spatialize(&listener, p, Vec3::ZERO, src);
+                        (os.params.pan, os.params.doppler) = spatialize_cfg(
+                            &listener,
+                            p,
+                            Vec3::ZERO,
+                            src,
+                            self.config.min_channel_gain,
+                            self.config.speed_of_sound,
+                        );
                         if src.rolloff_mode == 2 {
                             gain *= custom_gain(&listener, p, src);
                         }
@@ -1249,7 +1361,14 @@ impl AudioSystem {
                     rolloff_mode: os.rolloff_mode,
                     ..Default::default()
                 };
-                (os.params.pan, os.params.doppler) = spatialize(&listener, pos, Vec3::ZERO, &dummy);
+                (os.params.pan, os.params.doppler) = spatialize_cfg(
+                    &listener,
+                    pos,
+                    Vec3::ZERO,
+                    &dummy,
+                    self.config.min_channel_gain,
+                    self.config.speed_of_sound,
+                );
                 os.params.paused = self.listener_paused && !os.ignore_listener_pause;
             }
             if os.sent != Some(os.params) && out.try_send(Command::Voice(os.slot, os.params)) {
@@ -1351,7 +1470,12 @@ mod tests {
         }
         db.refresh();
         for (name, t) in [("mem", LoadType::CompressedInMemory), ("disk", LoadType::Streaming)] {
-            let s = AudioImportSettings { load_type: t, force_to_mono: false, load_in_background: false };
+            let s = AudioImportSettings {
+                load_type: t,
+                force_to_mono: false,
+                load_in_background: false,
+                ..Default::default()
+            };
             assert!(set_audio_import_settings(&mut db, &format!("Assets/{name}.wav"), &s));
         }
 

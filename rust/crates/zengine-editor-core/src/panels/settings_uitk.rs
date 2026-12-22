@@ -69,6 +69,7 @@ pub fn asset_type_for_picker(t: &str) -> AssetType {
         "VisualTreeAsset" => AssetType::VisualTreeAsset,
         "StyleSheet" => AssetType::StyleSheet,
         "ScriptableObject" => AssetType::ScriptableObject,
+        "RenderPipeline" => AssetType::RenderPipeline,
         "RenderTexture" => AssetType::RenderTexture,
         _ => AssetType::Texture,
     }
@@ -472,8 +473,10 @@ fn settings_page_of(section: &str) -> &str {
     match section {
         "Tags" | "Sorting Layers" | "Layers" => "Tags & Layers",
         "Physics & Time" | "Layers & Collision Matrix" => "Physics",
-        "Shadows" | "Texture Streaming" => "Quality",
-        "Upscaling" | "Ray Tracing" | "Graphics APIs" => "Graphics",
+        "Shadows" | "Texture Streaming" | "LOD & Filtering" => "Quality",
+        "Upscaling" | "Ray Tracing" | "Graphics APIs" | "Render Pipeline" => "Graphics",
+        "Solver Tuning" => "Physics",
+        "DSP & Spatial" => "Audio",
         s => s,
     }
 }
@@ -1004,6 +1007,24 @@ impl EditorApp {
         );
         f.note("Builds start with the first scene of File > Build Profiles.");
         f.end();
+        begin_group(f, "Window & Cursor");
+        f.choice(
+            "Default fullscreen mode",
+            |_| zengine_engine::FULLSCREEN_MODE_NAMES.map(String::from).to_vec(),
+            |a| a.engine.settings().default_fullscreen_mode,
+            |a, i| a.engine.settings_mut().default_fullscreen_mode = i.clamp(0, 3),
+        );
+        f.bool(
+            "Lock cursor on Play",
+            |a| a.engine.settings().default_cursor_locked,
+            |a, v| a.engine.settings_mut().default_cursor_locked = v,
+        );
+        f.bool(
+            "Cursor visible on Play",
+            |a| a.engine.settings().default_cursor_visible,
+            |a, v| a.engine.settings_mut().default_cursor_visible = v,
+        );
+        f.end();
         begin_group(f, "Scripting");
         f.choice(
             "Script solution",
@@ -1139,6 +1160,82 @@ impl EditorApp {
         );
         f.tip("Sources beyond this count keep playing silently (lowest priority first).");
         f.end();
+        begin_group(f, "DSP & Spatial");
+        let sr_opts: [u32; 4] = [0, 44_100, 48_000, 96_000];
+        f.choice(
+            "Output sample rate",
+            |_| vec!["Device default".into(), "44100 Hz".into(), "48000 Hz".into(), "96000 Hz".into()],
+            move |a| {
+                let r = a.engine.settings().audio_config.sample_rate;
+                sr_opts.iter().position(|&x| x == r).unwrap_or(0) as i32
+            },
+            move |a, i| {
+                let rate = sr_opts[i.clamp(0, 3) as usize];
+                let mut s = a.engine.settings_mut();
+                s.audio_config.sample_rate = rate;
+                let cfg = s.audio_config;
+                drop(s);
+                a.engine.audio().borrow_mut().set_config(cfg);
+            },
+        );
+        let buf_opts: [u32; 6] = [0, 256, 512, 1024, 2048, 4096];
+        f.choice(
+            "DSP buffer size",
+            |_| vec!["Default".into(), "256".into(), "512".into(), "1024".into(), "2048".into(), "4096".into()],
+            move |a| {
+                let b = a.engine.settings().audio_config.dsp_buffer_size;
+                buf_opts.iter().position(|&x| x == b).unwrap_or(0) as i32
+            },
+            move |a, i| {
+                let b = buf_opts[i.clamp(0, 5) as usize];
+                let mut s = a.engine.settings_mut();
+                s.audio_config.dsp_buffer_size = b;
+                let cfg = s.audio_config;
+                drop(s);
+                a.engine.audio().borrow_mut().set_config(cfg);
+            },
+        );
+        f.number(
+            "Speed of sound (m/s)",
+            false,
+            |a| a.engine.settings().audio_config.speed_of_sound as f64,
+            |a, v| {
+                let mut s = a.engine.settings_mut();
+                s.audio_config.speed_of_sound = v.clamp(10.0, 5000.0) as f32;
+                let cfg = s.audio_config;
+                drop(s);
+                a.engine.audio().borrow_mut().set_config(cfg);
+            },
+        );
+        f.range(
+            "Min rear channel gain",
+            0.0,
+            1.0,
+            |a| a.engine.settings().audio_config.min_channel_gain,
+            |a, v| {
+                let mut s = a.engine.settings_mut();
+                s.audio_config.min_channel_gain = v.clamp(0.0, 1.0);
+                let cfg = s.audio_config;
+                drop(s);
+                a.engine.audio().borrow_mut().set_config(cfg);
+            },
+            false,
+        );
+        f.range(
+            "Stream buffer ahead (s)",
+            0.1,
+            5.0,
+            |a| a.engine.settings().audio_config.stream_ahead_seconds,
+            |a, v| {
+                let mut s = a.engine.settings_mut();
+                s.audio_config.stream_ahead_seconds = v.clamp(0.1, 5.0);
+                let cfg = s.audio_config;
+                drop(s);
+                a.engine.audio().borrow_mut().set_config(cfg);
+            },
+            false,
+        );
+        f.end();
         f.end();
 
         // Graphics
@@ -1156,12 +1253,55 @@ impl EditorApp {
         );
         f.note("d3d12 (Windows), vulkan (Linux); empty: the platform's order.");
         f.end();
+        begin_group(f, "Render Pipeline");
+        self.asset_field(
+            f,
+            "Pipeline asset",
+            |a| a.engine.settings().render_pipeline.clone(),
+            |a, v| {
+                a.engine.settings_mut().render_pipeline = v;
+                *a.engine.pipeline_asset_cache.borrow_mut() = None;
+            },
+            "RenderPipeline",
+        );
+        f.note("Optional .rpipeline asset overriding pass toggles, defaults, and declarative Renderer Features.");
+        f.bool(
+            "Shadows pass",
+            |a| a.engine.settings().render_config.shadows_enabled,
+            |a, v| a.engine.settings_mut().render_config.shadows_enabled = v,
+        );
+        f.bool(
+            "Skybox pass",
+            |a| a.engine.settings().render_config.skybox_enabled,
+            |a, v| a.engine.settings_mut().render_config.skybox_enabled = v,
+        );
+        f.bool(
+            "Opaque pass",
+            |a| a.engine.settings().render_config.opaque_enabled,
+            |a, v| a.engine.settings_mut().render_config.opaque_enabled = v,
+        );
+        f.bool(
+            "Transparent pass",
+            |a| a.engine.settings().render_config.transparent_enabled,
+            |a, v| a.engine.settings_mut().render_config.transparent_enabled = v,
+        );
+        f.bool(
+            "Sprites/particles/VFX pass",
+            |a| a.engine.settings().render_config.overlays_enabled,
+            |a, v| a.engine.settings_mut().render_config.overlays_enabled = v,
+        );
+        f.bool(
+            "Post-processing pass",
+            |a| a.engine.settings().render_config.post_processing_enabled,
+            |a, v| a.engine.settings_mut().render_config.post_processing_enabled = v,
+        );
+        f.end();
         begin_group(f, "Anti-aliasing");
         f.choice(
             "Anti-aliasing",
             |_| zengine_engine::ANTIALIASING_NAMES.map(String::from).to_vec(),
             |a| a.engine.settings().antialiasing,
-            |a, v| a.engine.settings_mut().antialiasing = v.clamp(0, 4),
+            |a, v| a.engine.settings_mut().antialiasing = v.clamp(0, 5),
         );
         f.note(
             "For cameras that leave it to the project (a camera's Anti-aliasing). Auto: SMAA on automatically lit 3D \
@@ -1222,10 +1362,142 @@ impl EditorApp {
         );
         f.note("Applies after restarting the editor.");
         f.end();
+        begin_group(f, "Advanced Pipeline Tuning");
+        f.number(
+            "Occlusion min triangles",
+            true,
+            |a| a.engine.settings().render_config.occlusion_min_triangles as f64,
+            |a, v| a.engine.settings_mut().render_config.occlusion_min_triangles = v.clamp(0.0, 100_000_000.0) as u64,
+        );
+        f.range(
+            "Bloom levels",
+            1.0,
+            6.0,
+            |a| a.engine.settings().render_config.bloom_levels as f32,
+            |a, v| a.engine.settings_mut().render_config.bloom_levels = v.round().clamp(1.0, 6.0) as u32,
+            true,
+        );
+        f.range(
+            "SSR max steps",
+            8.0,
+            128.0,
+            |a| a.engine.settings().render_config.ssr_steps as f32,
+            |a, v| a.engine.settings_mut().render_config.ssr_steps = v.round().clamp(8.0, 128.0) as u32,
+            true,
+        );
+        f.number(
+            "Contact shadow thickness",
+            false,
+            |a| a.engine.settings().render_config.contact_shadow_thickness as f64,
+            |a, v| a.engine.settings_mut().render_config.contact_shadow_thickness = v.clamp(0.005, 1.0) as f32,
+        );
+        f.number(
+            "GI brightest clamp",
+            false,
+            |a| a.engine.settings().render_config.gi_brightest_clamp as f64,
+            |a, v| a.engine.settings_mut().render_config.gi_brightest_clamp = v.clamp(0.5, 64.0) as f32,
+        );
+        f.number(
+            "GI max rays per frame",
+            true,
+            |a| a.engine.settings().render_config.gi_max_rays_per_frame as f64,
+            |a, v| a.engine.settings_mut().render_config.gi_max_rays_per_frame = v.clamp(32768.0, 524288.0) as u32,
+        );
+        f.number(
+            "GI target GPU ms",
+            false,
+            |a| a.engine.settings().render_config.gi_target_ms as f64,
+            |a, v| a.engine.settings_mut().render_config.gi_target_ms = v.clamp(0.25, 16.0) as f32,
+        );
+        f.range(
+            "VT tiles per view",
+            1.0,
+            128.0,
+            |a| a.engine.settings().render_config.vt_tiles_per_view as f32,
+            |a, v| a.engine.settings_mut().render_config.vt_tiles_per_view = v.round().clamp(1.0, 128.0) as u32,
+            true,
+        );
+        f.number(
+            "Streaming upload MB / view",
+            false,
+            |a| a.engine.settings().render_config.streaming_upload_mb_per_view as f64,
+            |a, v| a.engine.settings_mut().render_config.streaming_upload_mb_per_view = v.clamp(1.0, 256.0) as f32,
+        );
+        f.end();
         f.end();
 
         // Quality
-        begin_page(f, &pages, "Quality", "", "Lighting, shadows and texture memory.");
+        begin_page(f, &pages, "Quality", "", "Quality profiles, lighting, shadows, LOD and texture memory.");
+        begin_group(f, "Quality Profiles");
+        f.choice(
+            "Active profile",
+            |a| a.engine.settings().quality_profile_names(),
+            |a| a.engine.settings().active_quality_level,
+            |a, i| a.engine.settings_mut().apply_quality_level(i),
+        );
+        f.begin_row("bs-actions");
+        f.btn(
+            "Save To Profile",
+            |a| {
+                let mut s = a.engine.settings_mut();
+                s.ensure_default_quality_profiles();
+                let idx = s.active_quality_level.max(0) as usize;
+                let auto_lighting = s.auto_lighting;
+                let shadow_cascades = s.shadow_cascades;
+                let shadow_distance = s.shadow_distance;
+                let shadow_split_lambda = s.shadow_split_lambda;
+                let antialiasing = s.antialiasing;
+                let upscaling = s.upscaling;
+                let render_scale = s.render_scale;
+                let fsr_sharpness = s.fsr_sharpness;
+                let dynamic_resolution = s.dynamic_resolution;
+                let texture_streaming = s.texture_streaming;
+                let streaming_budget_mb = s.streaming_budget_mb;
+                let streaming_max_level_reduction = s.streaming_max_level_reduction;
+                let render_config = s.render_config.clamped();
+                if let Some(p) = s.quality_profiles.get_mut(idx) {
+                    p.auto_lighting = auto_lighting;
+                    p.shadow_cascades = shadow_cascades;
+                    p.shadow_distance = shadow_distance;
+                    p.shadow_split_lambda = shadow_split_lambda;
+                    p.antialiasing = antialiasing;
+                    p.upscaling = upscaling;
+                    p.render_scale = render_scale;
+                    p.fsr_sharpness = fsr_sharpness;
+                    p.dynamic_resolution = dynamic_resolution;
+                    p.texture_streaming = texture_streaming;
+                    p.streaming_budget_mb = streaming_budget_mb;
+                    p.streaming_max_level_reduction = streaming_max_level_reduction;
+                    p.render_config = render_config;
+                }
+            },
+            "",
+        );
+        f.btn(
+            "Duplicate Profile",
+            |a| {
+                let mut s = a.engine.settings_mut();
+                s.ensure_default_quality_profiles();
+                let idx = s.active_quality_level.max(0) as usize;
+                if let Some(mut copy) = s.quality_profiles.get(idx).cloned() {
+                    copy.name = format!("{} Copy", copy.name);
+                    s.quality_profiles.push(copy);
+                    s.active_quality_level = (s.quality_profiles.len() - 1) as i32;
+                }
+            },
+            "",
+        );
+        f.btn(
+            "Reset Defaults",
+            |a| {
+                let mut s = a.engine.settings_mut();
+                s.quality_profiles = zengine_engine::QualityProfile::default_presets();
+                s.apply_quality_level(2);
+            },
+            "",
+        );
+        f.end();
+        f.end();
         begin_group(f, "Lighting");
         f.bool(
             "Automatic lighting",
@@ -1251,6 +1523,95 @@ impl EditorApp {
             |a, v| a.engine.settings_mut().shadow_distance = v.clamp(1.0, 100000.0) as f32,
         );
         f.note("Cascades split the view of the directional light, so that near shadows stay sharp in large scenes.");
+        f.choice(
+            "Directional shadow resolution",
+            |_| zengine_render::SHADOW_RESOLUTIONS.iter().map(|r| format!("{r}x{r}")).collect(),
+            |a| {
+                let cur = a.engine.settings().render_config.shadow_resolution;
+                zengine_render::SHADOW_RESOLUTIONS.iter().position(|&r| r == cur).unwrap_or(2) as i32
+            },
+            |a, i| {
+                a.engine.settings_mut().render_config.shadow_resolution =
+                    zengine_render::SHADOW_RESOLUTIONS[i.clamp(0, 3) as usize];
+            },
+        );
+        f.choice(
+            "Local shadow resolution",
+            |_| zengine_render::LOCAL_SHADOW_RESOLUTIONS.iter().map(|r| format!("{r}x{r}")).collect(),
+            |a| {
+                let cur = a.engine.settings().render_config.local_shadow_resolution;
+                zengine_render::LOCAL_SHADOW_RESOLUTIONS.iter().position(|&r| r == cur).unwrap_or(2) as i32
+            },
+            |a, i| {
+                a.engine.settings_mut().render_config.local_shadow_resolution =
+                    zengine_render::LOCAL_SHADOW_RESOLUTIONS[i.clamp(0, 3) as usize];
+            },
+        );
+        f.range(
+            "Max local shadow slices",
+            8.0,
+            64.0,
+            |a| a.engine.settings().render_config.max_local_shadow_slices as f32,
+            |a, v| a.engine.settings_mut().render_config.max_local_shadow_slices = v.round().clamp(8.0, 64.0) as u32,
+            true,
+        );
+        f.range(
+            "Cascade split lambda (0 = auto)",
+            0.0,
+            1.0,
+            |a| a.engine.settings().shadow_split_lambda,
+            |a, v| a.engine.settings_mut().shadow_split_lambda = v.clamp(0.0, 1.0),
+            false,
+        );
+        f.range(
+            "Cascade blend fraction",
+            0.0,
+            0.5,
+            |a| a.engine.settings().render_config.cascade_blend_fraction,
+            |a, v| a.engine.settings_mut().render_config.cascade_blend_fraction = v.clamp(0.0, 0.5),
+            false,
+        );
+        f.number(
+            "Shadow depth bias",
+            true,
+            |a| a.engine.settings().render_config.shadow_depth_bias as f64,
+            |a, v| a.engine.settings_mut().render_config.shadow_depth_bias = v.clamp(0.0, 100_000.0) as i32,
+        );
+        f.number(
+            "Shadow slope bias",
+            false,
+            |a| a.engine.settings().render_config.shadow_slope_bias_milli as f64 / 1000.0,
+            |a, v| {
+                a.engine.settings_mut().render_config.shadow_slope_bias_milli =
+                    (v.clamp(0.0, 100.0) * 1000.0).round() as i32;
+            },
+        );
+        f.end();
+        begin_group(f, "LOD & Filtering");
+        f.range(
+            "LOD bias",
+            0.1,
+            8.0,
+            |a| a.engine.settings().render_config.lod_bias,
+            |a, v| a.engine.settings_mut().render_config.lod_bias = v.clamp(0.1, 8.0),
+            false,
+        );
+        f.range(
+            "Max LOD level",
+            0.0,
+            7.0,
+            |a| a.engine.settings().render_config.max_lod_level as f32,
+            |a, v| a.engine.settings_mut().render_config.max_lod_level = v.round().clamp(0.0, 7.0) as i32,
+            true,
+        );
+        f.range(
+            "Anisotropic filtering",
+            1.0,
+            16.0,
+            |a| a.engine.settings().render_config.anisotropic_filtering as f32,
+            |a, v| a.engine.settings_mut().render_config.anisotropic_filtering = v.round().clamp(1.0, 16.0) as i32,
+            true,
+        );
         f.end();
         // Mipmap streaming: textures imported with Streaming Mipmaps keep the levels their objects need on the GPU.
         begin_group(f, "Texture Streaming");
@@ -1338,9 +1699,92 @@ impl EditorApp {
             "",
         );
         f.end();
+        begin_group(f, "Solver Tuning");
+        f.range(
+            "Solver iterations",
+            1.0,
+            32.0,
+            |a| a.engine.settings().physics_tuning.solver_iterations as f32,
+            |a, v| {
+                let mut s = a.engine.settings_mut();
+                s.physics_tuning.solver_iterations = v.round().clamp(1.0, 32.0) as u32;
+                let t = s.physics_tuning;
+                drop(s);
+                a.engine.physics().borrow_mut().set_tuning(t);
+                a.engine.physics_2d().borrow_mut().set_tuning(t);
+            },
+            true,
+        );
+        f.range(
+            "Internal PGS iterations",
+            1.0,
+            8.0,
+            |a| a.engine.settings().physics_tuning.internal_pgs_iterations as f32,
+            |a, v| {
+                let mut s = a.engine.settings_mut();
+                s.physics_tuning.internal_pgs_iterations = v.round().clamp(1.0, 8.0) as u32;
+                let t = s.physics_tuning;
+                drop(s);
+                a.engine.physics().borrow_mut().set_tuning(t);
+                a.engine.physics_2d().borrow_mut().set_tuning(t);
+            },
+            true,
+        );
+        f.range(
+            "Max CCD substeps",
+            1.0,
+            16.0,
+            |a| a.engine.settings().physics_tuning.max_ccd_substeps as f32,
+            |a, v| {
+                let mut s = a.engine.settings_mut();
+                s.physics_tuning.max_ccd_substeps = v.round().clamp(1.0, 16.0) as u32;
+                let t = s.physics_tuning;
+                drop(s);
+                a.engine.physics().borrow_mut().set_tuning(t);
+                a.engine.physics_2d().borrow_mut().set_tuning(t);
+            },
+            true,
+        );
+        f.number(
+            "Allowed linear error",
+            false,
+            |a| a.engine.settings().physics_tuning.normalized_allowed_linear_error as f64,
+            |a, v| {
+                let mut s = a.engine.settings_mut();
+                s.physics_tuning.normalized_allowed_linear_error = v.clamp(0.0001, 0.1) as f32;
+                let t = s.physics_tuning;
+                drop(s);
+                a.engine.physics().borrow_mut().set_tuning(t);
+                a.engine.physics_2d().borrow_mut().set_tuning(t);
+            },
+        );
+        f.number(
+            "Default friction",
+            false,
+            |a| a.engine.settings().physics_tuning.default_friction as f64,
+            |a, v| a.engine.settings_mut().physics_tuning.default_friction = v.clamp(0.0, 4.0) as f32,
+        );
+        f.range(
+            "Default restitution",
+            0.0,
+            1.0,
+            |a| a.engine.settings().physics_tuning.default_restitution,
+            |a, v| a.engine.settings_mut().physics_tuning.default_restitution = v.clamp(0.0, 1.0),
+            false,
+        );
+        f.number(
+            "Sleep threshold scale",
+            false,
+            |a| a.engine.settings().physics_tuning.sleep_threshold as f64,
+            |a, v| a.engine.settings_mut().physics_tuning.sleep_threshold = v.clamp(0.0, 10.0) as f32,
+        );
+        f.bool(
+            "Auto sync transforms",
+            |a| a.engine.settings().physics_tuning.auto_sync_transforms,
+            |a, v| a.engine.settings_mut().physics_tuning.auto_sync_transforms = v,
+        );
         f.end();
-
-        // Time
+        f.end();
         begin_page(f, &pages, "Time", "", "The fixed step of physics and FixedUpdate.");
         begin_group(f, "");
         let ts = f.number(
@@ -1459,6 +1903,48 @@ impl EditorApp {
                 true,
             );
         }
+        f.end();
+        f.end();
+
+        // Diagnostics
+        begin_page(f, &pages, "Diagnostics", "", "Validation layers, profiling and debugging switches.");
+        begin_group(f, "Validation & Debug");
+        f.bool(
+            "D3D12 Debug Layer",
+            |a| a.engine.settings().diagnostics.d3d12_debug,
+            |a, v| a.engine.settings_mut().diagnostics.d3d12_debug = v,
+        );
+        f.bool(
+            "Vulkan Validation",
+            |a| a.engine.settings().diagnostics.vulkan_validation,
+            |a, v| a.engine.settings_mut().diagnostics.vulkan_validation = v,
+        );
+        f.bool(
+            "Vulkan Strict",
+            |a| a.engine.settings().diagnostics.vulkan_strict,
+            |a, v| a.engine.settings_mut().diagnostics.vulkan_strict = v,
+        );
+        f.bool(
+            "Leak Checks",
+            |a| a.engine.settings().diagnostics.leak_checks,
+            |a, v| a.engine.settings_mut().diagnostics.leak_checks = v,
+        );
+        f.bool(
+            "Deep Script Profiling",
+            |a| a.engine.settings().diagnostics.deep_script_profiling,
+            |a, v| a.engine.settings_mut().diagnostics.deep_script_profiling = v,
+        );
+        f.bool(
+            "GPU Timestamps",
+            |a| a.engine.settings().diagnostics.gpu_timestamps,
+            |a, v| a.engine.settings_mut().diagnostics.gpu_timestamps = v,
+        );
+        f.bool(
+            "RenderDoc Hook",
+            |a| a.engine.settings().diagnostics.renderdoc_hook,
+            |a, v| a.engine.settings_mut().diagnostics.renderdoc_hook = v,
+        );
+        f.note("Graphics validation layers and RenderDoc hook take effect on restart.");
         f.end();
         f.end();
 
@@ -1604,7 +2090,7 @@ impl EditorApp {
         f.begin_section("Fog", true);
         f.choice(
             "Mode",
-            |_| vec!["Off".into(), "Linear".into(), "Exponential".into()],
+            |_| vec!["Off".into(), "Linear".into(), "Exponential".into(), "Height + Aerial Perspective".into()],
             |a| a.scene().settings.fog_mode,
             move |a, i| {
                 a.scene_mut().settings.fog_mode = i;
@@ -1619,7 +2105,15 @@ impl EditorApp {
         f.show_if(e, |a| a.scene().settings.fog_mode == 1);
         let density = float!("Density", fog_density, 0.0, 1.0);
         *density.kind().format.borrow_mut() = "%.4f".into();
-        f.show_if(density, |a| a.scene().settings.fog_mode == 2);
+        f.show_if(density, |a| matches!(a.scene().settings.fog_mode, 2 | 3));
+        let e = float!("Height falloff", fog_height_falloff, 0.0, 10.0);
+        f.show_if(e, |a| a.scene().settings.fog_mode == 3);
+        let e = float!("Base height", fog_base_height, -10000.0, 10000.0);
+        f.show_if(e, |a| a.scene().settings.fog_mode == 3);
+        let e = float!("Sun scatter intensity", fog_scatter_intensity, 0.0, 10.0);
+        f.show_if(e, |a| a.scene().settings.fog_mode == 3);
+        let e = float!("Sun scatter exponent", fog_scatter_exponent, 1.0, 64.0);
+        f.show_if(e, |a| a.scene().settings.fog_mode == 3);
         f.end();
         f.begin_section("Global Illumination", true);
         f.note(

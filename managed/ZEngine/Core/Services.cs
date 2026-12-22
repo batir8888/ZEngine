@@ -301,6 +301,53 @@ namespace ZEngine
             get => (int)Native.ServiceFloat("quality.getStreaming", "maxReduction", 2f);
             set => Native.Service("quality.setStreaming", "maxReduction", "", value);
         }
+
+        public static int count => (int)Native.ServiceFloat("quality.count", "", 4f);
+
+        public static string[] names
+        {
+            get
+            {
+                int n = Math.Max(0, count);
+                var result = new string[n];
+                for (int i = 0; i < n; i++)
+                    result[i] = Native.ServiceString("quality.getName", i.ToString(), "");
+                return result;
+            }
+        }
+
+        public static int GetQualityLevel() => (int)Native.ServiceFloat("quality.getLevel", "", 2f);
+        public static void SetQualityLevel(int index) => Native.Service("quality.setLevel", "", "", index);
+
+        public static float shadowDistance
+        {
+            get => Native.ServiceFloat("quality.getShadowDistance", "", 150f);
+            set => Native.Service("quality.setShadowDistance", "", "", value);
+        }
+
+        public static int shadowCascades
+        {
+            get => (int)Native.ServiceFloat("quality.getShadowCascades", "", 4f);
+            set => Native.Service("quality.setShadowCascades", "", "", value);
+        }
+
+        public static int shadowResolution
+        {
+            get => (int)Native.ServiceFloat("quality.getShadowResolution", "", 2048f);
+            set => Native.Service("quality.setShadowResolution", "", "", value);
+        }
+
+        public static float lodBias
+        {
+            get => Native.ServiceFloat("quality.getLodBias", "", 1f);
+            set => Native.Service("quality.setLodBias", "", "", value);
+        }
+
+        public static int anisotropicFiltering
+        {
+            get => (int)Native.ServiceFloat("quality.getAnisotropicFiltering", "", 8f);
+            set => Native.Service("quality.setAnisotropicFiltering", "", "", value);
+        }
     }
 
     // Screenshots of the game view.

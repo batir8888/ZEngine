@@ -922,6 +922,127 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             e.settings_mut().antialiasing = (f as i32).clamp(0, 5);
             1
         }
+        "quality.getLevel" => r.num(e.settings().active_quality_level as f32),
+        "quality.setLevel" => {
+            e.settings_mut().apply_quality_level(f as i32);
+            1
+        }
+        "quality.count" => {
+            let s = e.settings();
+            r.num(s.quality_profile_names().len() as f32)
+        }
+        "quality.getName" => {
+            let names = e.settings().quality_profile_names();
+            let raw_idx = k.parse::<i32>().unwrap_or(f as i32);
+            let idx = raw_idx.clamp(0, names.len().saturating_sub(1) as i32) as usize;
+            r.str(names.get(idx).map_or("", String::as_str))
+        }
+        "quality.getShadowDistance" => r.num(e.settings().shadow_distance),
+        "quality.setShadowDistance" => {
+            e.settings_mut().shadow_distance = f.clamp(1.0, 100_000.0);
+            1
+        }
+        "quality.getShadowCascades" => r.num(e.settings().shadow_cascades as f32),
+        "quality.setShadowCascades" => {
+            e.settings_mut().shadow_cascades = (f as i32).clamp(1, 4);
+            1
+        }
+        "quality.getShadowResolution" => r.num(e.settings().render_config.shadow_resolution as f32),
+        "quality.setShadowResolution" => {
+            let mut s = e.settings_mut();
+            s.render_config.shadow_resolution =
+                zengine_render::clamp_resolution(f.max(0.0) as u32, &zengine_render::SHADOW_RESOLUTIONS);
+            1
+        }
+        "quality.getLodBias" => r.num(e.settings().render_config.lod_bias),
+        "quality.setLodBias" => {
+            e.settings_mut().render_config.lod_bias = f.clamp(0.1, 8.0);
+            1
+        }
+        "quality.getAnisotropicFiltering" => r.num(e.settings().render_config.anisotropic_filtering as f32),
+        "quality.setAnisotropicFiltering" => {
+            e.settings_mut().render_config.anisotropic_filtering = (f as i32).clamp(1, 16);
+            1
+        }
+        "pipeline.getAsset" => r.str(&e.settings().render_pipeline),
+        "pipeline.setAsset" => {
+            e.settings_mut().render_pipeline = k.to_owned();
+            *e.pipeline_asset_cache.borrow_mut() = None;
+            1
+        }
+        "pipeline.getPassEnabled" => {
+            let c = e.settings().render_config;
+            let on = match k {
+                "shadows" => c.shadows_enabled,
+                "skybox" => c.skybox_enabled,
+                "opaque" => c.opaque_enabled,
+                "transparent" => c.transparent_enabled,
+                "overlays" => c.overlays_enabled,
+                "postProcessing" => c.post_processing_enabled,
+                _ => false,
+            };
+            r.num(i32::from(on) as f32)
+        }
+        "pipeline.setPassEnabled" => {
+            let on = f != 0.0;
+            let c = &mut e.settings_mut().render_config;
+            match k {
+                "shadows" => c.shadows_enabled = on,
+                "skybox" => c.skybox_enabled = on,
+                "opaque" => c.opaque_enabled = on,
+                "transparent" => c.transparent_enabled = on,
+                "overlays" => c.overlays_enabled = on,
+                "postProcessing" => c.post_processing_enabled = on,
+                _ => {}
+            }
+            1
+        }
+        "pipeline.registerFeature" => {
+            let ev = zengine_render::CameraEvent::from_i32(f as i32)
+                .unwrap_or(zengine_render::CameraEvent::AfterForwardOpaque);
+            let cb = serde_json::from_str::<zengine_core::Json>(v)
+                .ok()
+                .and_then(|j| zengine_render::CommandBuffer::from_json(&j));
+            if let Some(mut cb) = cb {
+                if !k.is_empty() && cb.name.is_empty() {
+                    cb.name = k.to_owned();
+                }
+                let mut list = e.pipeline_features.borrow_mut();
+                if !cb.name.is_empty() {
+                    list.retain(|(prev_ev, prev_cb)| !(*prev_ev == ev && prev_cb.name == cb.name));
+                }
+                list.push((ev, std::sync::Arc::new(cb)));
+                1
+            } else {
+                0
+            }
+        }
+        "pipeline.removeFeature" => {
+            let mut list = e.pipeline_features.borrow_mut();
+            let before = list.len();
+            list.retain(|(_, cb)| cb.name != k);
+            i32::from(list.len() < before)
+        }
+        "pipeline.clearFeatures" => {
+            e.pipeline_features.borrow_mut().clear();
+            1
+        }
+        "physics.setSolverIterations" => {
+            let iters = (f as i32).clamp(1, 32) as u32;
+            e.settings_mut().physics_tuning.solver_iterations = iters;
+            let t = e.settings().physics_tuning;
+            e.physics().borrow_mut().set_tuning(t);
+            e.physics_2d().borrow_mut().set_tuning(t);
+            1
+        }
+        "physics.getSolverIterations" => r.num(e.settings().physics_tuning.solver_iterations as f32),
+        "audio.setSpeedOfSound" => {
+            e.settings_mut().audio_config.speed_of_sound = f.clamp(10.0, 5000.0);
+            let ac = e.settings().audio_config;
+            e.audio().borrow_mut().set_config(ac);
+            1
+        }
+        "audio.getSpeedOfSound" => r.num(e.settings().audio_config.speed_of_sound),
         // Texture memory counters of the renderer: "streaming pending uploads current desired target nonStreaming".
         "render.textureMemory" => {
             let s = super::with_renderer(|r| r.streaming_stats()).unwrap_or_default();

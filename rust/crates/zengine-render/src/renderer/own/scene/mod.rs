@@ -143,14 +143,9 @@ pub(super) struct ScenePass<B: OwnBackend> {
 impl<B: OwnBackend> ScenePass<B> {
     /// Approximate bytes used by directional cascade and local shadow map depth arrays.
     pub(super) fn shadow_map_bytes(&self) -> u64 {
-        let cascades = self
-            .cascades
-            .as_ref()
-            .map_or(0, |m| (SHADOW_SIZE as u64) * (SHADOW_SIZE as u64) * 4 * m.layers.len() as u64);
-        let local = self
-            .local
-            .as_ref()
-            .map_or(0, |m| (LOCAL_SHADOW_SIZE as u64) * (LOCAL_SHADOW_SIZE as u64) * 4 * m.layers.len() as u64);
+        let cascades =
+            self.cascades.as_ref().map_or(0, |m| (m.size as u64) * (m.size as u64) * 4 * m.layers.len() as u64);
+        let local = self.local.as_ref().map_or(0, |m| (m.size as u64) * (m.size as u64) * 4 * m.layers.len() as u64);
         cascades.saturating_add(local)
     }
 
@@ -267,6 +262,7 @@ impl<B: OwnBackend> State<B> {
                 self.mesh_pool.seal(&self.device)?;
                 self.lm_mesh_pool.seal(&self.device)?;
                 self.update_streaming()?;
+                self.virtual_textures.policy.max_tiles_per_view = vp.config.vt_tiles_per_view.clamp(1, 128) as usize;
                 self.virtual_textures.update(&self.device)?;
 
                 let mut list = self.device.command_list()?;
@@ -284,7 +280,13 @@ impl<B: OwnBackend> State<B> {
         let mut probe_cb = FrameCb::zeroed();
         self.update_probes(db, vp, &mut probe_cb, &mut upload_list)?;
 
-        let lod_feedback = self.render_view(db, vp, rt, temporal_frame, upload_list, &probe_cb, None)?;
+        let prev_occ_min = self.occlusion.min_triangles;
+        if vp.config.occlusion_min_triangles != crate::pipeline::RenderConfig::default().occlusion_min_triangles {
+            self.occlusion.min_triangles = vp.config.occlusion_min_triangles;
+        }
+        let res = self.render_view(db, vp, rt, temporal_frame, upload_list, &probe_cb, None);
+        self.occlusion.min_triangles = prev_occ_min;
+        let lod_feedback = res?;
         if let Some(scene) = scene {
             crate::renderer::world::RenderWorld::apply_lod_feedback(scene, &lod_feedback);
         }
@@ -312,6 +314,7 @@ impl<B: OwnBackend> State<B> {
             self.mesh_pool.seal(&self.device)?;
             self.lm_mesh_pool.seal(&self.device)?;
             self.update_streaming()?;
+            self.virtual_textures.policy.max_tiles_per_view = vp.config.vt_tiles_per_view.clamp(1, 128) as usize;
             self.virtual_textures.update(&self.device)?;
 
             let mut list = self.device.command_list()?;
@@ -703,7 +706,14 @@ impl<B: OwnBackend> State<B> {
 
         // ---- shadows: the directional light's cascades, then the local lights' slices
         let mut f = FrameCb::zeroed();
-        let shadows = vp.shadows && !crate::program::no_shadow_maps();
+        let shadow_res =
+            crate::pipeline::clamp_resolution(vp.config.shadow_resolution, &crate::pipeline::SHADOW_RESOLUTIONS);
+        let local_shadow_res = crate::pipeline::clamp_resolution(
+            vp.config.local_shadow_resolution,
+            &crate::pipeline::LOCAL_SHADOW_RESOLUTIONS,
+        );
+        let max_local_slices = (vp.config.max_local_shadow_slices as usize).clamp(8, LOCAL_SHADOW_SLICES);
+        let shadows = vp.shadows && vp.config.shadows_enabled && !crate::program::no_shadow_maps();
         let do_shadow =
             shadows && lights.first().is_some_and(|l| l.light_type == 0 && l.shadows) && scene_bounds.is_valid();
         let cascades =
@@ -712,24 +722,26 @@ impl<B: OwnBackend> State<B> {
         let mut slice_count = 0;
         if shadows && scene_bounds.is_valid() {
             let holders = pass.holders.entry(vp.gi_view).or_default();
-            let chosen = frame::local_shadow_lights(&lights, &frustum, vp.camera_pos, holders);
+            let chosen = frame::local_shadow_lights(&lights, &frustum, vp.camera_pos, holders, max_local_slices);
             slice_count = frame::place_local_shadows(&pass.slices, &mut lights, &chosen);
             local_vp = vec![(Mat4::IDENTITY, None); slice_count];
             for (i, l) in lights.iter_mut().enumerate().filter(|(_, l)| l.slice >= 0) {
                 let s = l.slice as usize;
-                for (face, m) in frame::local_faces(l).into_iter().enumerate() {
+                for (face, m) in frame::local_faces(l, local_shadow_res).into_iter().enumerate() {
                     local_vp[s + face] = (m, Some(i));
                     pass.slices[s + face] = l.id;
                 }
             }
         }
-        if !cascades.is_empty() && pass.cascades.is_none() {
-            pass.cascades = Some(ShadowMap::new(device, SHADOW_SIZE, SHADOW_CASCADES)?);
+        if !cascades.is_empty() && pass.cascades.as_ref().is_none_or(|s| s.size != shadow_res) {
+            pass.cascades = Some(ShadowMap::new(device, shadow_res, SHADOW_CASCADES)?);
         }
-        if slice_count > 0 && pass.local.as_ref().is_none_or(|s| s.layers.len() < slice_count) {
-            // The map grows with what views ask for: 16 slices are 64 MB.
+        if slice_count > 0
+            && pass.local.as_ref().is_none_or(|s| s.layers.len() < slice_count || s.size != local_shadow_res)
+        {
+            // The map grows with what views ask for: 16 slices are 64 MB at 1024².
             let layers = slice_count.next_power_of_two().clamp(16, LOCAL_SHADOW_SLICES);
-            pass.local = Some(ShadowMap::new(device, LOCAL_SHADOW_SIZE, layers)?);
+            pass.local = Some(ShadowMap::new(device, local_shadow_res, layers)?);
             pass.slices = [None; LOCAL_SHADOW_SLICES];
             pass.drawn_slices = [Default::default(); LOCAL_SHADOW_SLICES];
             for l in lights.iter().filter(|l| l.slice >= 0) {
@@ -761,7 +773,8 @@ impl<B: OwnBackend> State<B> {
         }
         // The own backends have the light buffer and grid (WebGPU too: its stages are not WebGL's); without compute
         // the light rows hold only the view-projections of the local shadow slices.
-        let mut light_rows = frame::light_rows(&lights, do_shadow, !no_compute, slice_count * 4, &mut f);
+        let mut light_rows =
+            frame::light_rows(&lights, do_shadow, !no_compute, slice_count * 4, shadow_res, local_shadow_res, &mut f);
         f.shadow_params[1] = rt.width.max(1) as f32;
         f.shadow_params[2] = rt.height.max(1) as f32;
         let directional = lights.iter().filter(|l| l.light_type == 0).count();
@@ -908,6 +921,9 @@ impl<B: OwnBackend> State<B> {
             time: vp.time,
             camera_pos: vp.camera_pos,
             proj_y: vp.proj.m[1][1],
+            shadow_depth_bias: vp.config.shadow_depth_bias,
+            shadow_slope_bias_milli: vp.config.shadow_slope_bias_milli,
+            shadow_size: shadow_res,
         };
         let mut cmd_temps: FastMap<i32, RenderTarget> = FastMap::default();
         let cam_target_srgb = CmdTarget {
@@ -1034,7 +1050,10 @@ impl<B: OwnBackend> State<B> {
         };
         // With post-processing the scene is drawn into an HDR image (and the g-buffer of reflections and global
         // illumination, which also needs the indirect light apart and what bounced light multiplies).
-        let post_on = hdr_out.is_none() && (vp.post.enabled || temporal) && !capture.stop_before_post(capture_view);
+        let post_on = vp.config.post_processing_enabled
+            && hdr_out.is_none()
+            && (vp.post.enabled || temporal)
+            && !capture.stop_before_post(capture_view);
         let shaded = draw_mode == DrawMode::Shaded;
         let ssrtgi_on = vp.post.enabled && post_on && shaded && vp.post.ssrtgi;
         // Allocate G-buffer + indirect target whenever any screen-space lighting pass runs so SSAO/SSR/contact
@@ -1176,6 +1195,9 @@ impl<B: OwnBackend> State<B> {
                 height: rt.height,
             },
         });
+        let empty_items: Vec<Item> = Vec::new();
+        let opaque_items = if vp.config.opaque_enabled { &opaque } else { &empty_items };
+        let transparent_items = if vp.config.transparent_enabled { &transparent } else { &empty_items };
         let (occluding, main_span) = forward::record_main_pass(
             device,
             pipelines,
@@ -1189,8 +1211,8 @@ impl<B: OwnBackend> State<B> {
             &mut light_rows,
             &draws,
             draw_list,
-            &opaque,
-            &transparent,
+            opaque_items,
+            transparent_items,
             &lod.fade,
             &cover,
             &materials,
@@ -1217,26 +1239,28 @@ impl<B: OwnBackend> State<B> {
 
         // ---- sprites, particles, visual effects, debug lines
         let ov_span = timers.begin(&mut list, "GPU.Sprites");
-        overlays::draw_overlays(
-            &mut list,
-            device,
-            pipelines,
-            &pass.lit_sprite,
-            &pass.volumetric_light_2d,
-            &pass.sprite,
-            &pass.billboard,
-            pass.clamped,
-            white,
-            vp,
-            main_format,
-            g_format,
-            gi_on,
-            &sprites.verts,
-            &particle_instances,
-            &prepared_overlays,
-            capture,
-            stats,
-        )?;
+        if vp.config.overlays_enabled {
+            overlays::draw_overlays(
+                &mut list,
+                device,
+                pipelines,
+                &pass.lit_sprite,
+                &pass.volumetric_light_2d,
+                &pass.sprite,
+                &pass.billboard,
+                pass.clamped,
+                white,
+                vp,
+                main_format,
+                g_format,
+                gi_on,
+                &sprites.verts,
+                &particle_instances,
+                &prepared_overlays,
+                capture,
+                stats,
+            )?;
+        }
         timers.end(&mut list, ov_span);
         pass.particle_instances = particle_instances;
         if vp.particles {
@@ -1246,16 +1270,32 @@ impl<B: OwnBackend> State<B> {
         timers.end(&mut list, main_span);
 
         {
-            let graph_key = (!cascades.is_empty() || slice_count > 0, sky.is_some(), post_on, !temporal && spatial_aa);
+            let graph_key = [
+                !cascades.is_empty() || slice_count > 0,
+                sky.is_some() && vp.config.skybox_enabled,
+                vp.config.opaque_enabled,
+                vp.config.transparent_enabled,
+                vp.config.overlays_enabled,
+                post_on,
+                !temporal && spatial_aa,
+            ];
             thread_local! {
-                static LAST_GRAPH_KEY: std::cell::Cell<Option<(bool, bool, bool, bool)>> = const { std::cell::Cell::new(None) };
+                static LAST_GRAPH_KEY: std::cell::Cell<Option<[bool; 7]>> = const { std::cell::Cell::new(None) };
             }
             let need_graph = !vp.command_buffers.is_empty()
                 || last_graph.is_none()
                 || LAST_GRAPH_KEY.with(|k| k.get() != Some(graph_key));
             if need_graph
-                && let Ok(compiled) =
-                    build_view_graph(graph_key.0, graph_key.1, graph_key.2, graph_key.3, vp.command_buffers)
+                && let Ok(compiled) = build_view_graph(
+                    graph_key[0],
+                    graph_key[1],
+                    graph_key[2],
+                    graph_key[3],
+                    graph_key[4],
+                    graph_key[5],
+                    graph_key[6],
+                    vp.command_buffers,
+                )
             {
                 *last_graph = Some(compiled);
                 LAST_GRAPH_KEY.with(|k| k.set(vp.command_buffers.is_empty().then_some(graph_key)));
@@ -1698,9 +1738,13 @@ fn pass_stage_for(ev: CameraEvent) -> PassStage {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_view_graph(
     has_shadows: bool,
     has_sky: bool,
+    has_opaque: bool,
+    has_alpha: bool,
+    has_overlays: bool,
     post_on: bool,
     has_aa: bool,
     command_buffers: &[(CameraEvent, Arc<CommandBuffer>)],
@@ -1730,25 +1774,29 @@ fn build_view_graph(
         p.writes.push(main_target);
         graph.add_pass(p);
     }
-    let mut opaque = PassDecl::new("ForwardOpaque", PassStage::ForwardOpaque);
-    if has_shadows {
-        opaque.reads.push(shadow_map);
+    if has_opaque {
+        let mut opaque = PassDecl::new("ForwardOpaque", PassStage::ForwardOpaque);
+        if has_shadows {
+            opaque.reads.push(shadow_map);
+        }
+        opaque.writes.push(main_target);
+        graph.add_pass(opaque);
     }
-    opaque.writes.push(main_target);
-    graph.add_pass(opaque);
-
-    let mut alpha = PassDecl::new("ForwardAlpha", PassStage::ForwardAlpha);
-    if has_shadows {
-        alpha.reads.push(shadow_map);
+    if has_alpha {
+        let mut alpha = PassDecl::new("ForwardAlpha", PassStage::ForwardAlpha);
+        if has_shadows {
+            alpha.reads.push(shadow_map);
+        }
+        alpha.reads.push(main_target);
+        alpha.writes.push(main_target);
+        graph.add_pass(alpha);
     }
-    alpha.reads.push(main_target);
-    alpha.writes.push(main_target);
-    graph.add_pass(alpha);
-
-    let mut overlays = PassDecl::new("Overlays", PassStage::Overlays);
-    overlays.reads.push(main_target);
-    overlays.writes.push(main_target);
-    graph.add_pass(overlays);
+    if has_overlays {
+        let mut overlays = PassDecl::new("Overlays", PassStage::Overlays);
+        overlays.reads.push(main_target);
+        overlays.writes.push(main_target);
+        graph.add_pass(overlays);
+    }
 
     if post_on {
         let mut post = PassDecl::new("ImageEffects", PassStage::ImageEffects);

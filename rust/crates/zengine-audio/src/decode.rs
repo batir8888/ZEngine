@@ -58,6 +58,63 @@ impl Pcm {
     pub fn frames(&self) -> usize {
         self.samples.len().checked_div(self.channels).unwrap_or(0)
     }
+
+    /// Peak-normalizes the clip so its loudest sample hits 1.0 (no-op for silence).
+    pub fn normalize(&mut self) {
+        let peak = self.samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        if peak > 1e-6 && (peak - 1.0).abs() > 1e-4 {
+            let inv = 1.0 / peak;
+            for s in &mut self.samples {
+                *s *= inv;
+            }
+        }
+    }
+
+    /// Resamples interleaved PCM linearly to `target_rate` Hz (no-op if unchanged or invalid).
+    pub fn resample(&mut self, target_rate: u32) {
+        let target_rate = target_rate.clamp(8000, 192_000);
+        if self.channels == 0 || self.sample_rate == 0 || self.sample_rate == target_rate {
+            return;
+        }
+        let in_frames = self.frames();
+        if in_frames <= 1 {
+            self.sample_rate = target_rate;
+            return;
+        }
+        let ratio = target_rate as f64 / self.sample_rate as f64;
+        let out_frames = ((in_frames as f64) * ratio).round().max(1.0) as usize;
+        let mut out = Vec::with_capacity(out_frames * self.channels);
+        let ch = self.channels;
+        for f in 0..out_frames {
+            let pos = f as f64 / ratio;
+            let i0 = (pos.floor() as usize).min(in_frames - 1);
+            let i1 = (i0 + 1).min(in_frames - 1);
+            let t = (pos - i0 as f64) as f32;
+            for c in 0..ch {
+                let a = self.samples[i0 * ch + c];
+                let b = self.samples[i1 * ch + c];
+                out.push(a + (b - a) * t);
+            }
+        }
+        self.samples = out;
+        self.sample_rate = target_rate;
+    }
+}
+
+#[cfg(test)]
+mod pcm_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_and_resample_work() {
+        let mut p = Pcm { samples: vec![0.0, 0.25, -0.5, 0.25], channels: 1, sample_rate: 48_000 };
+        p.normalize();
+        assert!((p.samples[2] - -1.0).abs() < 1e-5);
+        assert!((p.samples[1] - 0.5).abs() < 1e-5);
+        p.resample(24_000);
+        assert_eq!(p.sample_rate, 24_000);
+        assert_eq!(p.frames(), 2);
+    }
 }
 
 /// Where an incremental decoder reads from (reopened to loop when the format cannot seek).

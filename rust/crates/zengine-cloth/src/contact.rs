@@ -488,7 +488,46 @@ impl Contacts {
         self.find(cluster, &world);
         for _ in 0..ITERATIONS {
             for &pair in &self.pairs {
-                resolve(cluster, &world, dt, pair);
+                resolve(cluster, &world, dt, pair, RELAXATION);
+            }
+        }
+    }
+
+    pub(crate) fn solve_coupled_tuned(
+        &mut self,
+        cluster: &mut [CoupledBody<'_>],
+        external: &[Surface<'_>],
+        dt: f32,
+        iterations: usize,
+        relaxation: f32,
+    ) {
+        if cluster.is_empty() {
+            return;
+        }
+        if self.neighbours.len() != cluster.len() {
+            self.neighbours.resize_with(cluster.len(), Neighbours::default);
+        }
+        for (nb, body) in self.neighbours.iter_mut().zip(cluster.iter()) {
+            if nb.starts.len() != body.topology.len() + 1 {
+                *nb = Neighbours::of(body.topology);
+            }
+        }
+        let mut moved = Vec3::ZERO;
+        let mut total_particles = 0usize;
+        for body in cluster.iter() {
+            for (&a, &b) in body.particles.positions.iter().zip(&body.particles.start) {
+                moved += a - b;
+            }
+            total_particles += body.particles.positions.len();
+        }
+        let drift = moved / total_particles.max(1) as f32;
+        let world = World { surfaces: external, drift };
+        self.find(cluster, &world);
+        let iters = iterations.clamp(1, 12);
+        let relax = relaxation.clamp(0.1, 1.0);
+        for _ in 0..iters {
+            for &pair in &self.pairs {
+                resolve(cluster, &world, dt, pair, relax);
             }
         }
     }
@@ -725,7 +764,7 @@ fn velocity(
     }
 }
 
-fn resolve(cluster: &mut [CoupledBody<'_>], world: &World, dt: f32, pair: Pair) {
+fn resolve(cluster: &mut [CoupledBody<'_>], world: &World, dt: f32, pair: Pair, relaxation: f32) {
     let h = pair.keep;
     // The particles of the contact with their share of the push (negative: the other way).
     let (push, members) = match pair {
@@ -769,7 +808,7 @@ fn resolve(cluster: &mut [CoupledBody<'_>], world: &World, dt: f32, pair: Pair) 
     if total <= 1e-6 {
         return;
     }
-    let scale = push.depth / total * RELAXATION;
+    let scale = push.depth / total * relaxation;
     // What each particle moves against: the velocity both sides share once they no longer close in on each other
     // (each side's before the push, the lighter giving more), so a contact takes speed away and returns none. A
     // side that cannot move, pinned or a one-sided cloth, sets that velocity alone.

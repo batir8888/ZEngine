@@ -14,8 +14,6 @@ use zengine_core::log_warn;
 use crate::decode::StreamDecoder;
 use crate::ring::{Consumer, Producer, ring};
 
-/// Seconds of decoded audio buffered ahead per voice.
-const AHEAD_SECONDS: f32 = 0.5;
 /// Seconds decoded on the main thread when a voice starts (the worker takes over from there).
 pub const PREFILL_SECONDS: f32 = 0.1;
 /// How often the worker tops the rings up (well under `AHEAD_SECONDS`).
@@ -59,11 +57,11 @@ pub struct StreamFeed {
     since_rewind: usize,
 }
 
-/// Splits an opened decoder into the voice's reader and the feed that decodes for it.
-pub fn open(decoder: StreamDecoder, looping: bool) -> (StreamReader, StreamFeed) {
+/// Splits an opened decoder with a custom ring buffer duration in seconds.
+pub fn open_with_ahead(decoder: StreamDecoder, looping: bool, ahead_seconds: f32) -> (StreamReader, StreamFeed) {
     let channels = decoder.channels.clamp(1, 2);
     let sample_rate = decoder.sample_rate;
-    let ahead = (sample_rate as f32 * AHEAD_SECONDS) as usize;
+    let ahead = (sample_rate as f32 * ahead_seconds.clamp(0.1, 5.0)) as usize;
     let (tx, rx) = ring(ahead.max(4096) * channels);
     let ended = Arc::new(AtomicBool::new(false));
     let reader = StreamReader { ring: rx, ended: ended.clone(), channels, sample_rate };

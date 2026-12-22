@@ -234,7 +234,7 @@ pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb
         let v_center = v_pts.iter().fold(Vec3::ZERO, |a, &p| a + p) * (1.0 / 8.0);
         let mut r = v_pts.iter().map(|&p| (p - v_center).length()).fold(0.0, f32::max);
         r = (r * 16.0).ceil() / 16.0;
-        let texel = 2.0 * r / SHADOW_SIZE as f32;
+        let texel = 2.0 * r / vp.config.shadow_resolution.max(256) as f32;
         // Stable cascades: the centre moves in whole shadow texels across the light's view plane.
         let mut lc = light_rot.transform_point(center);
         lc.x = (lc.x / texel).floor() * texel;
@@ -255,7 +255,7 @@ pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb
         prev = slice_far;
     }
     f.cascade_params[0] = count as f32;
-    f.cascade_params[1] = 0.15;
+    f.cascade_params[1] = vp.config.cascade_blend_fraction.clamp(0.0, 0.5);
     f.light_view_proj = f.cascade_vp[0];
     out
 }
@@ -282,7 +282,9 @@ pub(super) fn local_shadow_lights(
     frustum: &Frustum,
     camera: Vec3,
     holders: &mut FastSet<ObjectId>,
+    max_slices: usize,
 ) -> Vec<usize> {
+    let cap = max_slices.clamp(1, LOCAL_SHADOW_SLICES);
     let mut candidates: Vec<usize> = (0..lights.len())
         .filter(|&i| {
             let l = &lights[i];
@@ -301,7 +303,7 @@ pub(super) fn local_shadow_lights(
     let (mut held, mut chosen, mut budget) = (FastSet::default(), Vec::new(), 0);
     for i in candidates {
         let need = local_slices_of(&lights[i]);
-        if budget + need > LOCAL_SHADOW_SLICES {
+        if budget + need > cap {
             continue;
         }
         budget += need;
@@ -356,7 +358,8 @@ pub(super) fn place_local_shadows(
 
 /// The view-projections of the shadow faces of local light `l` (+X, -X, +Y, -Y, +Z, -Z of a point light; the cone of a
 /// spot light), with its `texel_per_dist` set.
-pub(super) fn local_faces(l: &mut LightInfo) -> SmallVec<[Mat4; 6]> {
+pub(super) fn local_faces(l: &mut LightInfo, local_shadow_size: u32) -> SmallVec<[Mat4; 6]> {
+    let size = local_shadow_size.max(64) as f32;
     const MARGIN: f32 = 1.02; // faces overlap a little so that filtering stays inside them
     if l.light_type == 1 {
         const DIRS: [Vec3; 6] = [
@@ -369,14 +372,14 @@ pub(super) fn local_faces(l: &mut LightInfo) -> SmallVec<[Mat4; 6]> {
         ];
         const UPS: [Vec3; 6] = [Vec3::UP, Vec3::UP, Vec3::new(0.0, 0.0, -1.0), Vec3::FORWARD, Vec3::UP, Vec3::UP];
         let proj = Mat4::perspective_fov_lh(2.0 * MARGIN.atan(), 1.0, 0.05, l.range);
-        l.texel_per_dist = 2.0 * MARGIN / LOCAL_SHADOW_SIZE as f32;
+        l.texel_per_dist = 2.0 * MARGIN / size;
         (0..6).map(|face| Mat4::look_at_lh(l.pos, l.pos + DIRS[face], UPS[face]) * proj).collect()
     } else {
         let dir = l.dir.normalize();
         let up = if dir.y.abs() > 0.98 { Vec3::RIGHT } else { Vec3::UP };
         let tan_half = l.spot_half.tan() * MARGIN;
         let proj = Mat4::perspective_fov_lh(2.0 * tan_half.atan(), 1.0, 0.05, l.range);
-        l.texel_per_dist = 2.0 * tan_half / LOCAL_SHADOW_SIZE as f32;
+        l.texel_per_dist = 2.0 * tan_half / size;
         smallvec![Mat4::look_at_lh(l.pos, l.pos + dir, up) * proj]
     }
 }
@@ -390,8 +393,12 @@ pub(super) fn light_rows(
     do_shadow: bool,
     grid: bool,
     extra: usize,
+    shadow_size: u32,
+    local_shadow_size: u32,
     f: &mut FrameCb,
 ) -> Vec<[f32; 4]> {
+    let s_size = shadow_size.max(64) as f32;
+    let ls_size = local_shadow_size.max(64) as f32;
     let mut light_rows: Vec<[f32; 4]> = Vec::with_capacity(lights.len() * light_clusters::LIGHT_ROWS + extra);
     for (i, l) in lights.iter().enumerate() {
         let d = l.dir.normalize();
@@ -410,7 +417,7 @@ pub(super) fn light_rows(
                 if l.light_type == 1 { 6.0 } else { 1.0 },
             ];
             // Near plane 0.05 and the light's range, as the local shadow maps are drawn.
-            soft = [l.soft, 0.05, l.range, l.texel_per_dist * LOCAL_SHADOW_SIZE as f32 * 0.5];
+            soft = [l.soft, 0.05, l.range, l.texel_per_dist * ls_size * 0.5];
         }
         let scale = 1.0 / (l.cos_inner - l.cos_half).max(1e-3);
         let cone = [scale, -l.cos_half * scale, if l.inverse_square { 1.0 } else { 0.0 }, 0.0];
@@ -430,11 +437,11 @@ pub(super) fn light_rows(
     }
     let directional = lights.iter().filter(|l| l.light_type == 0).count();
     let visit = if grid { directional } else { lights.len() };
-    f.params = [visit as f32, if do_shadow { 1.0 } else { 0.0 }, 1.0 / SHADOW_SIZE as f32, 0.0];
+    f.params = [visit as f32, if do_shadow { 1.0 } else { 0.0 }, 1.0 / s_size, 0.0];
     for s in &mut f.light_shadow[lights.len().min(cb::MAX_LIGHTS)..] {
         s[0] = -1.0;
     }
-    f.shadow_params[0] = 1.0 / LOCAL_SHADOW_SIZE as f32;
+    f.shadow_params[0] = 1.0 / ls_size;
     light_rows
 }
 
@@ -816,7 +823,8 @@ pub(super) fn post_constants(
     p.inv_view_proj = cb::mat(&view_proj.inverse());
     p.view_proj = cb::mat(&view_proj);
     p.prev_view_proj = cb::mat(&prev);
-    let ssr_steps = if post.ssr_half { 32.0 } else { 48.0 };
+    let ssr_base = vp.config.ssr_steps.clamp(8, 128) as f32;
+    let ssr_steps = if post.ssr_half { (ssr_base * (2.0 / 3.0)).round().max(8.0) } else { ssr_base };
     p.p10 = [post.ssr_intensity, post.ssr_max_distance.max(0.1), post.ssr_thickness.max(0.001), ssr_steps];
     p.p15 = [
         post.lens_distortion,
@@ -827,15 +835,11 @@ pub(super) fn post_constants(
     p.p16 = [
         flag(post.contact_shadows),
         post.contact_shadow_length.max(0.05),
-        0.06,
+        vp.config.contact_shadow_thickness.clamp(0.005, 1.0),
         post.contact_shadow_strength.clamp(0.0, 1.0),
     ];
     p
 }
-
-/// What rays of the screen-space pass bring back at most under automatic lighting, as a multiple of the light the pixel
-/// already has from the probes.
-const GI_BRIGHTEST: f32 = 4.0;
 
 /// One frame of screen-space global illumination's history (see [`gi_frame`]).
 pub(super) struct GiFrame {
@@ -905,7 +909,7 @@ pub(super) fn gi_constants(vp: &ViewParams<'_>, g: &GiFrame, (w, h): (u32, u32),
         w as f32,
         h as f32,
         spread,
-        if vp.auto_lighting { GI_BRIGHTEST } else { 0.0 },
+        if vp.auto_lighting { vp.config.gi_brightest_clamp.clamp(0.5, 64.0) } else { 0.0 },
     ]
 }
 

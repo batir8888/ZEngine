@@ -118,6 +118,8 @@ pub(super) struct VirtualTexturing<T> {
     reading: Option<Vec<(usize, u32, u32)>>,
     /// A virtual texture was bound since the last update (its feedback is worth reading).
     used: bool,
+    /// Maximum tiles uploaded per view (defaults to [`TILES_PER_VIEW`]).
+    pub(super) max_tiles_per_view: usize,
     tick: u64,
     stats: VirtualTextureStats,
 }
@@ -131,6 +133,7 @@ impl<T> Default for VirtualTexturing<T> {
             next_offset: 0,
             reading: None,
             used: false,
+            max_tiles_per_view: TILES_PER_VIEW,
             tick: 0,
             stats: VirtualTextureStats::default(),
         }
@@ -363,7 +366,8 @@ impl<T> VirtualTexturing<T> {
             }
         }
         missing.sort_by_key(|&(k, p)| (std::cmp::Reverse(p >> 26), k, p));
-        for (key, page) in missing.into_iter().take(TILES_PER_VIEW) {
+        let limit = if self.max_tiles_per_view > 0 { self.max_tiles_per_view } else { TILES_PER_VIEW };
+        for (key, page) in missing.into_iter().take(limit) {
             if self.load_tile(key, page, false, gpu).is_none() {
                 break;
             }

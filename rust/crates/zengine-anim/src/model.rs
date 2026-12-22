@@ -1309,6 +1309,15 @@ pub struct ModelImportSettings {
     pub materials: i32,
     /// Embedded material name -> external material reference.
     pub remap: BTreeMap<String, String>,
+    /// Generate secondary lightmap UVs during import / bake preparation.
+    pub generate_lightmap_uvs: bool,
+    /// Reorder/optimize imported mesh indices and vertices for GPU caches.
+    pub optimize_mesh: bool,
+    /// 0 import from file, 1 calculate (MikkTSpace-style), 2 none.
+    pub import_tangents: i32,
+    pub import_cameras: bool,
+    pub import_lights: bool,
+    pub preserve_hierarchy: bool,
 }
 
 impl Default for ModelImportSettings {
@@ -1324,6 +1333,12 @@ impl Default for ModelImportSettings {
             clips: Vec::new(),
             materials: 0,
             remap: BTreeMap::new(),
+            generate_lightmap_uvs: false,
+            optimize_mesh: false,
+            import_tangents: 0,
+            import_cameras: false,
+            import_lights: false,
+            preserve_hierarchy: true,
         }
     }
 }
@@ -1355,6 +1370,24 @@ impl ModelImportSettings {
         j.insert("clips".into(), Json::Array(clips));
         j.insert("materials".into(), self.materials.into());
         j.insert("remap".into(), Json::Object(remap));
+        if self.generate_lightmap_uvs {
+            j.insert("generateLightmapUVs".into(), true.into());
+        }
+        if self.optimize_mesh {
+            j.insert("optimizeMesh".into(), true.into());
+        }
+        if self.import_tangents != 0 {
+            j.insert("importTangents".into(), self.import_tangents.clamp(0, 2).into());
+        }
+        if self.import_cameras {
+            j.insert("importCameras".into(), true.into());
+        }
+        if self.import_lights {
+            j.insert("importLights".into(), true.into());
+        }
+        if !self.preserve_hierarchy {
+            j.insert("preserveHierarchy".into(), false.into());
+        }
         Json::Object(j)
     }
 
@@ -1375,6 +1408,12 @@ impl ModelImportSettings {
             looping: get_bool(c, "loop", true),
         }));
         s.materials = get_i32(o, "materials", 0).clamp(0, 1);
+        s.generate_lightmap_uvs = get_bool(o, "generateLightmapUVs", false);
+        s.optimize_mesh = get_bool(o, "optimizeMesh", false);
+        s.import_tangents = get_i32(o, "importTangents", 0).clamp(0, 2);
+        s.import_cameras = get_bool(o, "importCameras", false);
+        s.import_lights = get_bool(o, "importLights", false);
+        s.preserve_hierarchy = get_bool(o, "preserveHierarchy", true);
         if let Some(remap) = o.get("remap").and_then(Json::as_object) {
             for (k, v) in remap {
                 if let Some(v) = v.as_str().filter(|v| !v.is_empty()) {

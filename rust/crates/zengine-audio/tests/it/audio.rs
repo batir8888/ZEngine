@@ -265,6 +265,7 @@ fn audio_smoke() {
             load_type: LoadType::from_index(t),
             force_to_mono: t == 1,
             load_in_background: false,
+            ..Default::default()
         };
         assert!(set_audio_import_settings(&mut db, "Assets/stereo.wav", &s));
         assert_eq!(audio_import_settings(&db, "Assets/stereo.wav"), s);

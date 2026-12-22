@@ -41,24 +41,32 @@ const RENEWED_LIGHTS: f32 = 6.0;
 /// Rays a frame traces at most (scaled dynamically down to [`MIN_RAYS_PER_FRAME`] from `GPU.Probes` timing).
 pub(super) const RAYS_PER_FRAME: u32 = 1 << 18;
 const MIN_RAYS_PER_FRAME: u32 = 1 << 15;
+#[cfg(test)]
 const TARGET_PROBE_MS: f64 = 1.5;
 const SKY_TEXELS: usize = 512;
 const PROBE_STRIDE: usize = 6;
 /// Threads of a group of the kernels.
 const GROUP: u32 = 64;
 
-pub(crate) fn adapt_ray_budget(current: u32, gpu_ms: Option<f64>) -> u32 {
-    let Some(ms) = gpu_ms.filter(|&v| v > 0.0) else { return current };
-    if ms > TARGET_PROBE_MS * 1.15 {
-        let ratio = (TARGET_PROBE_MS / ms).clamp(0.5, 0.95);
+pub(crate) fn adapt_ray_budget_cfg(current: u32, gpu_ms: Option<f64>, max_rays: u32, target_ms: f64) -> u32 {
+    let max_r = (max_rays.max(MIN_RAYS_PER_FRAME) / GROUP) * GROUP;
+    let target = target_ms.clamp(0.25, 16.0);
+    let Some(ms) = gpu_ms.filter(|&v| v > 0.0) else { return current.clamp(MIN_RAYS_PER_FRAME, max_r) };
+    if ms > target * 1.15 {
+        let ratio = (target / ms).clamp(0.5, 0.95);
         let scaled = (((current as f64) * ratio) as u32 / GROUP) * GROUP;
-        scaled.clamp(MIN_RAYS_PER_FRAME, RAYS_PER_FRAME)
-    } else if ms < TARGET_PROBE_MS * 0.85 && current < RAYS_PER_FRAME {
+        scaled.clamp(MIN_RAYS_PER_FRAME, max_r)
+    } else if ms < target * 0.85 && current < max_r {
         let scaled = (((current as f64) * 1.15) as u32).div_ceil(GROUP) * GROUP;
-        scaled.clamp(MIN_RAYS_PER_FRAME, RAYS_PER_FRAME)
+        scaled.clamp(MIN_RAYS_PER_FRAME, max_r)
     } else {
-        current
+        current.clamp(MIN_RAYS_PER_FRAME, max_r)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn adapt_ray_budget(current: u32, gpu_ms: Option<f64>) -> u32 {
+    adapt_ray_budget_cfg(current, gpu_ms, RAYS_PER_FRAME, TARGET_PROBE_MS)
 }
 
 pub(crate) fn lights_significantly_changed(a: &[RtLight], b: &[RtLight]) -> bool {
@@ -699,7 +707,12 @@ impl<B: OwnBackend> Cascades<B> {
                 }
             }
             if timers.available() {
-                self.ray_budget = adapt_ray_budget(self.ray_budget, timers.last_ms("GPU.Probes"));
+                self.ray_budget = adapt_ray_budget_cfg(
+                    self.ray_budget,
+                    timers.last_ms("GPU.Probes"),
+                    vp.config.gi_max_rays_per_frame,
+                    vp.config.gi_target_ms as f64,
+                );
             }
             let span = timers.begin(list, "GPU.Probes");
             let done = self.step(device, list, key, draws, auto_sky, db, world, vp, lights, f);

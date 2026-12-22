@@ -181,6 +181,8 @@ pub struct ViewParams<'a> {
     pub occlusion_culling: bool,
     /// Attached scriptable command buffers scheduled at [`CameraEvent`] injection points.
     pub command_buffers: &'a [(CameraEvent, Arc<CommandBuffer>)],
+    /// Active render pipeline pass and quality configuration (defaults match legacy built-in constants).
+    pub config: crate::pipeline::RenderConfig,
 }
 
 impl Default for ViewParams<'_> {
@@ -220,6 +222,7 @@ impl Default for ViewParams<'_> {
             static_flags: 0,
             occlusion_culling: true,
             command_buffers: &[],
+            config: crate::pipeline::RenderConfig::default(),
         }
     }
 }

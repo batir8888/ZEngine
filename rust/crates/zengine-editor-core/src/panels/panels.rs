@@ -67,6 +67,7 @@ pub fn project_asset_color(t: AssetType) -> Color {
         AssetType::Model => gui::rgba(190, 130, 230, 255),
         AssetType::Custom => gui::rgba(120, 210, 170, 255),
         AssetType::ScriptableObject => gui::rgba(110, 190, 235, 255),
+        AssetType::RenderPipeline => gui::rgba(90, 210, 235, 255),
         _ => gui::rgba(150, 150, 160, 255),
     };
     gui::to_color(c)
@@ -356,6 +357,10 @@ pub struct State {
     pub cloth_brush_mode: i32,
     pub cloth_brush_radius: f32,
     pub cloth_curve_slot: i32,
+    /// RenderPipeline asset (`.rpipeline`) edited in the Inspector.
+    pub pipeline_path: String,
+    pub pipeline_doc: zengine_render::RenderPipelineAsset,
+    pub pipeline_applied: zengine_render::RenderPipelineAsset,
 }
 
 impl Default for State {
@@ -384,6 +389,9 @@ impl Default for State {
             cloth_brush_mode: 0,
             cloth_brush_radius: 0.15,
             cloth_curve_slot: 0,
+            pipeline_path: String::new(),
+            pipeline_doc: zengine_render::RenderPipelineAsset::default(),
+            pipeline_applied: zengine_render::RenderPipelineAsset::default(),
         }
     }
 }
@@ -921,6 +929,232 @@ impl EditorApp {
     /// Inspector of a ScriptableObject asset (.asset): the serialized fields of its class, written to the file on
     /// every edit (keys the class does not know are kept). Instances loaded from the asset (edit mode or a running
     /// game) take the new values at once.
+    fn draw_render_pipeline_inspector(&mut self, path: &str) {
+        if self.panels.pipeline_path != path {
+            self.panels.pipeline_path = path.to_owned();
+            let abs = self.db().absolute_path(path);
+            let parsed = zengine_core::files::read_text_file(&abs)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Json>(&t).ok())
+                .and_then(|j| zengine_render::RenderPipelineAsset::from_json(&j))
+                .unwrap_or_default();
+            self.panels.pipeline_doc = parsed.clone();
+            self.panels.pipeline_applied = parsed;
+        }
+        let doc = &mut self.panels.pipeline_doc;
+        ui::separator_text("Render Pipeline Asset");
+        ui::begin_field("Name");
+        ui::input_text("##rpname", &mut doc.name, 1);
+        ui::begin_field("Auto Lighting");
+        ui::checkbox("##rpauto", &mut doc.auto_lighting);
+
+        ui::separator_text("Passes");
+        ui::begin_field("Shadows");
+        ui::checkbox("##rp_sh", &mut doc.config.shadows_enabled);
+        ui::begin_field("Skybox");
+        ui::checkbox("##rp_sky", &mut doc.config.skybox_enabled);
+        ui::begin_field("Opaque");
+        ui::checkbox("##rp_op", &mut doc.config.opaque_enabled);
+        ui::begin_field("Transparent");
+        ui::checkbox("##rp_tr", &mut doc.config.transparent_enabled);
+        ui::begin_field("Overlays (Sprites/VFX)");
+        ui::checkbox("##rp_ov", &mut doc.config.overlays_enabled);
+        ui::begin_field("Post-processing");
+        ui::checkbox("##rp_pp", &mut doc.config.post_processing_enabled);
+
+        ui::separator_text("Shadows");
+        ui::begin_field("Cascades");
+        ui::slider_int("##rp_casc", &mut doc.shadow_cascades, 1, 4);
+        ui::begin_field("Distance");
+        ui::drag_float("##rp_sdist", &mut doc.shadow_distance, 1.0, 100_000.0);
+        ui::begin_field("Split Lambda (0 = auto)");
+        ui::slider_float("##rp_lam", &mut doc.shadow_split_lambda, 0.0, 1.0);
+        ui::begin_field("Directional Resolution");
+        let cur_res = doc.config.shadow_resolution;
+        if ui::begin_combo("##rp_sres", &format!("{cur_res}x{cur_res}")) {
+            for r in zengine_render::SHADOW_RESOLUTIONS {
+                if ui::selectable(&format!("{r}x{r}"), r == cur_res) {
+                    doc.config.shadow_resolution = r;
+                }
+            }
+            ui::end_combo();
+        }
+        ui::begin_field("Local Resolution");
+        let cur_lres = doc.config.local_shadow_resolution;
+        if ui::begin_combo("##rp_lres", &format!("{cur_lres}x{cur_lres}")) {
+            for r in zengine_render::LOCAL_SHADOW_RESOLUTIONS {
+                if ui::selectable(&format!("{r}x{r}"), r == cur_lres) {
+                    doc.config.local_shadow_resolution = r;
+                }
+            }
+            ui::end_combo();
+        }
+        let mut slices = doc.config.max_local_shadow_slices as i32;
+        ui::begin_field("Max Local Slices");
+        if ui::slider_int("##rp_slc", &mut slices, 8, 64) {
+            doc.config.max_local_shadow_slices = slices as u32;
+        }
+        ui::begin_field("Cascade Blend");
+        ui::slider_float("##rp_cb", &mut doc.config.cascade_blend_fraction, 0.0, 0.5);
+        ui::begin_field("Depth Bias");
+        ui::drag_int("##rp_db", &mut doc.config.shadow_depth_bias, 0, 100_000);
+
+        ui::separator_text("Quality & Post");
+        ui::begin_field("Anti-aliasing");
+        ui::combo("##rp_aa", &mut doc.antialiasing, &zengine_engine::ANTIALIASING_NAMES);
+        ui::begin_field("Upscaling");
+        ui::combo("##rp_up", &mut doc.upscaling, &zengine_engine::UPSCALING_NAMES);
+        ui::begin_field("Render Scale");
+        ui::slider_float("##rp_rs", &mut doc.render_scale, 0.25, 1.0);
+        ui::begin_field("FSR Sharpness");
+        ui::slider_float("##rp_fs", &mut doc.fsr_sharpness, 0.0, 1.0);
+        ui::begin_field("Dynamic Resolution");
+        ui::checkbox("##rp_dr", &mut doc.dynamic_resolution);
+        let mut bloom = doc.config.bloom_levels as i32;
+        ui::begin_field("Bloom Levels");
+        if ui::slider_int("##rp_bl", &mut bloom, 1, 6) {
+            doc.config.bloom_levels = bloom as u32;
+        }
+        let mut ssr = doc.config.ssr_steps as i32;
+        ui::begin_field("SSR Steps");
+        if ui::slider_int("##rp_ssr", &mut ssr, 8, 128) {
+            doc.config.ssr_steps = ssr as u32;
+        }
+        ui::begin_field("Contact Shadow Thickness");
+        ui::slider_float("##rp_cst", &mut doc.config.contact_shadow_thickness, 0.005, 1.0);
+        ui::begin_field("GI Brightest Clamp");
+        ui::drag_float("##rp_gib", &mut doc.config.gi_brightest_clamp, 0.5, 64.0);
+        ui::begin_field("LOD Bias");
+        ui::slider_float("##rp_lodb", &mut doc.config.lod_bias, 0.1, 8.0);
+        ui::begin_field("Anisotropy");
+        ui::slider_int("##rp_aniso", &mut doc.config.anisotropic_filtering, 1, 16);
+
+        ui::separator_text("Streaming & Virtual Textures");
+        ui::begin_field("Texture Streaming");
+        ui::checkbox("##rp_ts", &mut doc.texture_streaming);
+        ui::begin_field("Budget (MB)");
+        ui::drag_float("##rp_tsb", &mut doc.streaming_budget_mb, 0.0, 1_048_576.0);
+        ui::begin_field("Upload MB / View");
+        ui::drag_float("##rp_tsu", &mut doc.config.streaming_upload_mb_per_view, 1.0, 256.0);
+        let mut vt = doc.config.vt_tiles_per_view as i32;
+        ui::begin_field("VT Tiles / View");
+        if ui::slider_int("##rp_vt", &mut vt, 1, 128) {
+            doc.config.vt_tiles_per_view = vt as u32;
+        }
+
+        ui::separator_text("Renderer Features");
+        let events = [
+            "BeforeShadowMap",
+            "AfterShadowMap",
+            "BeforeForwardOpaque",
+            "AfterForwardOpaque",
+            "BeforeSkybox",
+            "AfterSkybox",
+            "BeforeForwardAlpha",
+            "AfterForwardAlpha",
+            "BeforeImageEffects",
+            "AfterImageEffects",
+            "AfterEverything",
+        ];
+        let mut remove_idx: Option<usize> = None;
+        for (i, feat) in doc.features.iter_mut().enumerate() {
+            ui::checkbox(&format!("##en_{i}"), &mut feat.enabled);
+            ui::same_line();
+            ui::input_text(&format!("##fn_{i}"), &mut feat.name, 1);
+            let mut ev_idx = feat.event as i32;
+            ui::begin_field("Stage");
+            if ui::combo(&format!("##fev_{i}"), &mut ev_idx, &events)
+                && let Some(ev) = zengine_render::CameraEvent::from_i32(ev_idx)
+            {
+                feat.event = ev;
+            }
+            let mut kind_idx = feat.kind.index();
+            ui::begin_field("Operation");
+            if ui::combo(&format!("##fk_{i}"), &mut kind_idx, &zengine_render::RendererFeatureKind::NAMES) {
+                feat.kind = match kind_idx {
+                    1 => zengine_render::RendererFeatureKind::DrawMesh {
+                        mesh: String::new(),
+                        material: String::new(),
+                        submesh: 0,
+                        pass: 0,
+                        matrix: zengine_math::Mat4::IDENTITY,
+                    },
+                    2 => zengine_render::RendererFeatureKind::SetGlobalFloat { name: String::new(), value: 0.0 },
+                    3 => zengine_render::RendererFeatureKind::SetGlobalVector { name: String::new(), value: [0.0; 4] },
+                    4 => zengine_render::RendererFeatureKind::CommandBuffer {
+                        buffer: zengine_render::CommandBuffer::new(feat.name.clone()),
+                    },
+                    _ => zengine_render::RendererFeatureKind::Blit { material: String::new(), pass: 0 },
+                };
+            }
+            match &mut feat.kind {
+                zengine_render::RendererFeatureKind::Blit { material, pass } => {
+                    ui::begin_field("Material");
+                    ui::input_text(&format!("##bmat_{i}"), material, 1);
+                    ui::begin_field("Pass");
+                    ui::drag_int(&format!("##bp_{i}"), pass, 0, 16);
+                }
+                zengine_render::RendererFeatureKind::DrawMesh { mesh, material, submesh, pass, .. } => {
+                    ui::begin_field("Mesh");
+                    ui::input_text(&format!("##dm_{i}"), mesh, 1);
+                    ui::begin_field("Material");
+                    ui::input_text(&format!("##dmat_{i}"), material, 1);
+                    ui::begin_field("Submesh");
+                    ui::drag_int(&format!("##ds_{i}"), submesh, 0, 64);
+                    ui::begin_field("Pass");
+                    ui::drag_int(&format!("##dp_{i}"), pass, 0, 16);
+                }
+                zengine_render::RendererFeatureKind::SetGlobalFloat { name, value } => {
+                    ui::begin_field("Property");
+                    ui::input_text(&format!("##gfn_{i}"), name, 1);
+                    ui::begin_field("Value");
+                    ui::drag_float(&format!("##gfv_{i}"), value, -10000.0, 10000.0);
+                }
+                zengine_render::RendererFeatureKind::SetGlobalVector { name, value } => {
+                    ui::begin_field("Property");
+                    ui::input_text(&format!("##gvn_{i}"), name, 1);
+                    ui::begin_field("Vector");
+                    ui::drag_float4(&format!("##gvv_{i}"), value, -10000.0, 10000.0);
+                }
+                zengine_render::RendererFeatureKind::CommandBuffer { buffer } => {
+                    ui::text_disabled(&format!("Embedded CommandBuffer ({} commands)", buffer.commands.len()));
+                }
+            }
+            if ui::button(&format!("Remove Feature##rm_{i}")) {
+                remove_idx = Some(i);
+            }
+            ui::separator();
+        }
+        if let Some(i) = remove_idx {
+            doc.features.remove(i);
+        }
+        if ui::button("Add Renderer Feature") {
+            doc.features.push(zengine_render::RendererFeature::default());
+        }
+
+        let dirty = self.panels.pipeline_doc != self.panels.pipeline_applied;
+        ui::begin_disabled(!dirty);
+        if ui::button("Revert") {
+            self.panels.pipeline_doc = self.panels.pipeline_applied.clone();
+        }
+        ui::same_line();
+        if ui::button("Apply") {
+            let text =
+                serde_json::to_string_pretty(&self.panels.pipeline_doc.to_json()).unwrap_or_else(|_| "{}".into());
+            write_text(&self.db().absolute_path(path), &format!("{text}\n"));
+            self.panels.pipeline_applied = self.panels.pipeline_doc.clone();
+            *self.engine.pipeline_asset_cache.borrow_mut() = None;
+            self.set_status(&format!("Saved render pipeline {path}"), 0);
+        }
+        ui::end_disabled();
+        if ui::button("Use As Active Pipeline") {
+            self.engine.settings_mut().render_pipeline = path.to_owned();
+            *self.engine.pipeline_asset_cache.borrow_mut() = None;
+            self.engine.save_project_settings();
+            self.set_status(&format!("Active render pipeline set to {path}"), 0);
+        }
+    }
+
     fn draw_scriptable_inspector(&mut self, path: &str) {
         let warn = Vec4::new(1.0, 0.6, 0.3, 1.0);
         let abs = self.db().absolute_path(path);
@@ -1605,6 +1839,7 @@ impl EditorApp {
             }
             AssetType::AssemblyDefinition => self.draw_assembly_definition_inspector(&rec.path),
             AssetType::ScriptableObject => self.draw_scriptable_inspector(&rec.path),
+            AssetType::RenderPipeline => self.draw_render_pipeline_inspector(&rec.path),
             AssetType::AudioMixer => self.draw_audio_mixer_inspector(&rec.path),
             AssetType::InputActions => self.draw_input_actions_inspector(&rec.path),
             AssetType::Audio => self.draw_audio_clip_inspector(&rec.path),
@@ -1918,6 +2153,18 @@ impl EditorApp {
             ],
         );
         s.compression = COMP_VALUES[comp_idx.clamp(0, 3) as usize];
+        ui::begin_field("Alpha Is Transparency");
+        ui::checkbox("##alphatrans", &mut s.alpha_is_transparency);
+        ui::begin_field("Read/Write Enabled");
+        ui::checkbox("##readable", &mut s.readable);
+        ui::begin_field("Mipmap Bias");
+        ui::slider_float("##mipbias", &mut s.mipmap_bias, -4.0, 4.0);
+        ui::begin_field("Compression Quality");
+        ui::slider_int("##compqual", &mut s.compression_quality, 0, 100);
+        if s.texture_type == TextureImportSettings::NORMAL_MAP {
+            ui::begin_field("Normal Strength");
+            ui::slider_float("##nrmstr", &mut s.normal_map_strength, 0.0, 4.0);
+        }
         let s = *s;
         if s.texture_type == TextureImportSettings::SPRITE {
             // Secondary textures: the normal map 2D lights read (written to the .meta right away).
@@ -2057,6 +2304,18 @@ impl EditorApp {
                 ui::checkbox("##mweld", &mut s.weld_vertices);
                 ui::begin_field("Generate Colliders");
                 ui::checkbox("##mcoll", &mut s.generate_colliders);
+                ui::begin_field("Generate Lightmap UVs");
+                ui::checkbox("##mlmuv", &mut s.generate_lightmap_uvs);
+                ui::begin_field("Optimize Mesh");
+                ui::checkbox("##mopt", &mut s.optimize_mesh);
+                ui::begin_field("Tangents");
+                ui::combo("##mtang", &mut s.import_tangents, &["Import", "Calculate", "None"]);
+                ui::begin_field("Import Cameras");
+                ui::checkbox("##mcam", &mut s.import_cameras);
+                ui::begin_field("Import Lights");
+                ui::checkbox("##mlight", &mut s.import_lights);
+                ui::begin_field("Preserve Hierarchy");
+                ui::checkbox("##mhier", &mut s.preserve_hierarchy);
                 ui::end_tab_item();
             }
             if ui::begin_tab_item("Rig") {
@@ -2453,6 +2712,18 @@ impl EditorApp {
                 let mut db = self.db();
                 let p = db.unique_path(&folder, "New Render Texture", ".renderTexture");
                 let text = r#"{"width": 256, "height": 256, "filterMode": 1, "wrapMode": 1}"#;
+                write_text(&db.absolute_path(&p), &format!("{text}\n"));
+                db.refresh();
+                p
+            };
+            self.select_new_asset(p);
+        }
+        if menu::menu_item("Render Pipeline Asset", None, false, true) {
+            let p = {
+                let mut db = self.db();
+                let p = db.unique_path(&folder, "New Render Pipeline", ".rpipeline");
+                let asset = zengine_render::RenderPipelineAsset::default();
+                let text = serde_json::to_string_pretty(&asset.to_json()).unwrap_or_else(|_| "{}".into());
                 write_text(&db.absolute_path(&p), &format!("{text}\n"));
                 db.refresh();
                 p

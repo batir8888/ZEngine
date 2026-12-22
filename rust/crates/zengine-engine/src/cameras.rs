@@ -39,6 +39,8 @@ pub fn camera_passes(
     let requested = std::mem::take(&mut *engine.camera_render_requests.borrow_mut());
     let scene = engine.scene().borrow();
     let mut db = engine.db().borrow_mut();
+    let (pipeline_cfg, pipeline_features) = engine.effective_pipeline();
+    let pipeline_asset = engine.active_pipeline_asset();
     let mut passes: Vec<(bool, i32, CameraPass)> = Vec::new();
     for &cid in scene.view::<Camera>().iter() {
         let Some(go) = scene.component_owner(cid) else { continue };
@@ -59,6 +61,14 @@ pub fn camera_passes(
         let rect = cam.pixel_rect(tw, th);
         let aspect = rect[2] as f32 / rect[3].max(1) as f32;
         let mut vp = base.clone();
+        vp.config = pipeline_cfg;
+        if let Some(a) = pipeline_asset.as_deref()
+            && vp.shadow_split_lambda == 0.0
+        {
+            vp.shadow_split_lambda = a.shadow_split_lambda;
+        } else {
+            vp.shadow_split_lambda = engine.settings().shadow_split_lambda;
+        }
         vp.temporal_upscale = target.is_none().then(|| engine.settings().temporal_upscale()).flatten();
         vp.view = camera_view(&scene, go);
         vp.proj = cam.projection(aspect);
@@ -91,7 +101,8 @@ pub fn camera_passes(
         vp.history = cid as u64 | 1 << 32;
         // Debug lines and gizmos belong to the game view.
         vp.draw_debug_lines &= target.is_none();
-        let command_buffers = engine.camera_command_buffers_for(cid);
+        let mut command_buffers = pipeline_features.clone();
+        command_buffers.extend(engine.camera_command_buffers_for(cid));
         passes.push((target.is_some(), cam.depth, CameraPass { camera: cid, go, target, vp, command_buffers }));
     }
     passes.sort_by_key(|(offscreen, depth, _)| (!offscreen, *depth)); // stable: scene order among equals

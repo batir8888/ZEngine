@@ -713,6 +713,7 @@ pub fn for_asset(t: AssetType, folder: bool) -> Id {
         AssetType::Font => Id::Font,
         AssetType::VisualTreeAsset | AssetType::StyleSheet => Id::Canvas,
         AssetType::ScriptableObject => Id::Script,
+        AssetType::RenderPipeline => Id::Shader,
         _ => Id::Asset,
     }
 }

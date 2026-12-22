@@ -22,11 +22,13 @@ pub struct TextureStreaming {
     pub budget_mb: f32,
     /// The most mip levels the budget may drop from a texture.
     pub max_level_reduction: u32,
+    /// Maximum megabytes of finer mip levels uploaded per view (default 16 MB).
+    pub upload_mb_per_view: f32,
 }
 
 impl Default for TextureStreaming {
     fn default() -> Self {
-        Self { budget_mb: 512.0, max_level_reduction: 2 }
+        Self { budget_mb: 512.0, max_level_reduction: 2, upload_mb_per_view: 16.0 }
     }
 }
 
@@ -262,7 +264,10 @@ impl Streaming {
             let e = &s.entries[k];
             (e.target <= e.loaded, std::cmp::Reverse(e.priority), e.bytes(e.target))
         });
-        let mut budget_left = UPLOAD_BYTES;
+        let upload_bytes = s
+            .settings
+            .map_or(UPLOAD_BYTES, |st| ((st.upload_mb_per_view.clamp(1.0, 256.0) as f64) * (1024.0 * 1024.0)) as u64);
+        let mut budget_left = upload_bytes;
         let mut uploaded_finer = false;
         let mut uploads = Vec::new();
         for k in order {

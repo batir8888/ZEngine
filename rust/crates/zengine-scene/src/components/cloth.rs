@@ -278,6 +278,10 @@ pub struct Cloth {
     pub paint_mask: Vec<u8>,
     /// When true, contacts separate rest-pose layer overlaps/crossings cleanly to `thickness`.
     pub resolve_rest_penetration: bool,
+    /// Number of cloth-vs-cloth / self-collision contact solver iterations per substep (default 3).
+    pub contact_iterations: i32,
+    /// Relaxation factor per contact solver pass (default 0.8).
+    pub contact_relaxation: f32,
     /// Optional depth curves overriding or shaping the scalar/tip pairs (empty: use linear pair).
     pub restoration_curve: DepthCurve,
     pub radius_curve: DepthCurve,
@@ -342,6 +346,8 @@ impl Default for Cloth {
             wind: 1.0,
             paint_mask: Vec::new(),
             resolve_rest_penetration: true,
+            contact_iterations: 3,
+            contact_relaxation: 0.8,
             restoration_curve: DepthCurve::default(),
             radius_curve: DepthCurve::default(),
             damping_curve: DepthCurve::default(),
@@ -482,6 +488,8 @@ impl Component for Cloth {
         ar.choice(&p("teleportMode"), &mut self.teleport_mode, CLOTH_TELEPORT_NAMES);
         ar.float(&p("wind"), &mut self.wind);
         ar.bool(&p("resolveRestPenetration"), &mut self.resolve_rest_penetration);
+        ar.int(&p_range("contactIterations", 1.0, 12.0), &mut self.contact_iterations);
+        ar.float(&p_range("contactRelaxation", 0.1, 1.0), &mut self.contact_relaxation);
 
         let mut mask_json = if !ar.reading() && !self.paint_mask.is_empty() {
             Json::Array(self.paint_mask.iter().map(|&v| Json::from(v)).collect())

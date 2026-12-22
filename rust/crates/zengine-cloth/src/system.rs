@@ -933,6 +933,10 @@ impl ClothSystem {
                 })
                 .collect();
             {
+                let contact_iters =
+                    members.iter().map(|m| m.cloth.contact_iterations.clamp(1, 12) as usize).max().unwrap_or(3);
+                let contact_relax =
+                    members.iter().map(|m| m.cloth.contact_relaxation.clamp(0.1, 1.0)).fold(0.8f32, f32::min);
                 let mut coupled: Vec<CoupledBody<'_>> = members
                     .iter_mut()
                     .map(|m| CoupledBody {
@@ -946,7 +950,7 @@ impl ClothSystem {
                         external_peers: &m.ext_peers,
                     })
                     .collect();
-                self.cluster_contacts.solve_coupled(&mut coupled, &ext_surfaces, h);
+                self.cluster_contacts.solve_coupled_tuned(&mut coupled, &ext_surfaces, h, contact_iters, contact_relax);
             }
             drop(ext_surfaces);
             for o in &mut ext_states {

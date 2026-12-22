@@ -114,6 +114,7 @@ impl Engine {
         {
             let mut p = self.physics.borrow_mut();
             p.gravity = settings.gravity;
+            p.set_tuning(settings.physics_tuning);
             p.set_collision_matrix(&settings.collision_matrix);
             p.initialize(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());
         }
@@ -134,10 +135,15 @@ impl Engine {
             self.scripts.begin_play(&self.scene);
         }
         self.navigation.borrow_mut().attach(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());
-        self.physics_2d.borrow_mut().begin_play(&self.scene.borrow(), settings.gravity_2d, &settings.collision_matrix);
+        {
+            let mut p2 = self.physics_2d.borrow_mut();
+            p2.set_tuning(settings.physics_tuning);
+            p2.begin_play(&self.scene.borrow(), settings.gravity_2d, &settings.collision_matrix);
+        }
         if self.config.borrow().audio {
             let db = self.db.borrow();
             let mut audio = self.audio.borrow_mut();
+            audio.set_config(settings.audio_config);
             audio.set_max_real_voices(settings.max_real_voices.max(1) as usize);
             audio.set_mixer(&zengine_audio::load_mixer(&db, &settings.audio_mixer));
             audio.begin_play(&self.scene.borrow(), &db);
@@ -155,6 +161,7 @@ impl Engine {
         self.screenshot_requests.borrow_mut().clear();
         self.camera_render_requests.borrow_mut().clear();
         self.camera_command_buffers.borrow_mut().clear();
+        self.pipeline_features.borrow_mut().clear();
         self.db.borrow_mut().clear_transient_textures(); // render textures scripts made
         self.db.borrow_mut().clear_transient_meshes(); // runtime procedural meshes scripts made
         zengine_tilemap::library::clear_transient(); // tiles created by scripts during play

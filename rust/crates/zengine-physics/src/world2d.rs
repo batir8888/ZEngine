@@ -360,12 +360,18 @@ struct Impl {
 pub struct Physics2DWorld {
     imp: Option<Box<Impl>>,
     gravity: Vec2,
+    tuning: crate::PhysicsTuning,
     stats: crate::PhysicsStats,
 }
 
 impl Default for Physics2DWorld {
     fn default() -> Self {
-        Self { imp: None, gravity: Vec2::new(0.0, -9.81), stats: crate::PhysicsStats::default() }
+        Self {
+            imp: None,
+            gravity: Vec2::new(0.0, -9.81),
+            tuning: crate::PhysicsTuning::default(),
+            stats: crate::PhysicsStats::default(),
+        }
     }
 }
 
@@ -1219,6 +1225,14 @@ impl Physics2DWorld {
         self.gravity
     }
 
+    pub fn set_tuning(&mut self, tuning: crate::PhysicsTuning) {
+        self.tuning = tuning.clamped();
+    }
+
+    pub fn tuning(&self) -> crate::PhysicsTuning {
+        self.tuning
+    }
+
     /// One fixed step: pushes moved transforms, steps, writes dynamic bodies back, appends contact / trigger events.
     pub fn step(&mut self, scene: &mut Scene, dt: f32, events: &mut Vec<PhysicsEvent>) {
         let Some(imp) = &mut self.imp else { return };
@@ -1233,6 +1247,12 @@ impl Physics2DWorld {
         }
         imp.apply_effectors(scene);
         imp.world.integration_parameters.dt = dt;
+        imp.world.integration_parameters.num_solver_iterations = self.tuning.solver_iterations.clamp(1, 32) as usize;
+        imp.world.integration_parameters.num_internal_pgs_iterations =
+            self.tuning.internal_pgs_iterations.clamp(1, 8) as usize;
+        imp.world.integration_parameters.max_ccd_substeps = self.tuning.max_ccd_substeps.clamp(1, 16) as usize;
+        imp.world.integration_parameters.normalized_allowed_linear_error =
+            self.tuning.normalized_allowed_linear_error.clamp(0.0001, 0.1);
         let mut before = std::mem::take(&mut imp.before_vel);
         before.clear();
         for (h, b) in imp.world.bodies.iter() {

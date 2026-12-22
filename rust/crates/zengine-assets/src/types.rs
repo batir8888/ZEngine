@@ -298,7 +298,7 @@ fn rotate_normal(n: Vec3, from: Vec3, to: Vec3) -> Vec3 {
 }
 
 /// Import settings of a texture file, stored in its .meta under "importer" (FR-AST-04).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextureImportSettings {
     /// 0 Default, 1 NormalMap, 2 Sprite, 3 SingleChannel.
     pub texture_type: i32,
@@ -324,6 +324,16 @@ pub struct TextureImportSettings {
     /// textures); textures with a higher priority keep their detail first under the memory budget.
     pub streaming_mipmaps: bool,
     pub streaming_priority: i32,
+    /// Whether alpha represents transparency (true) or a general mask/data channel.
+    pub alpha_is_transparency: bool,
+    /// Mipmap selection bias (-4..=4; negative = sharper, positive = blurrier).
+    pub mipmap_bias: f32,
+    /// Keep a CPU-readable copy of the decoded texture pixels.
+    pub readable: bool,
+    /// Encoder quality hint (0..=100, default 50).
+    pub compression_quality: i32,
+    /// Scale applied to decoded normal map XY gradients (default 1.0).
+    pub normal_map_strength: f32,
 }
 
 impl Default for TextureImportSettings {
@@ -341,6 +351,11 @@ impl Default for TextureImportSettings {
             sprite_border: [0; 4],
             streaming_mipmaps: false,
             streaming_priority: 0,
+            alpha_is_transparency: true,
+            mipmap_bias: 0.0,
+            readable: false,
+            compression_quality: 50,
+            normal_map_strength: 1.0,
         }
     }
 }
@@ -385,6 +400,21 @@ impl TextureImportSettings {
             j.insert("streamingMipmaps".into(), true.into());
             j.insert("streamingMipmapsPriority".into(), self.streaming_priority.into());
         }
+        if !self.alpha_is_transparency {
+            j.insert("alphaIsTransparency".into(), false.into());
+        }
+        if self.mipmap_bias.abs() > 1e-4 {
+            j.insert("mipmapBias".into(), self.mipmap_bias.clamp(-4.0, 4.0).into());
+        }
+        if self.readable {
+            j.insert("readable".into(), true.into());
+        }
+        if self.compression_quality != 50 {
+            j.insert("compressionQuality".into(), self.compression_quality.clamp(0, 100).into());
+        }
+        if (self.normal_map_strength - 1.0).abs() > 1e-4 {
+            j.insert("normalMapStrength".into(), self.normal_map_strength.clamp(0.0, 4.0).into());
+        }
         Json::Object(j)
     }
 
@@ -414,6 +444,12 @@ impl TextureImportSettings {
         }
         s.streaming_mipmaps = flag("streamingMipmaps", false);
         s.streaming_priority = int("streamingMipmapsPriority", 0).clamp(-128, 127);
+        s.alpha_is_transparency = flag("alphaIsTransparency", true);
+        s.mipmap_bias = o.get("mipmapBias").and_then(Json::as_f64).map_or(0.0, |v| (v as f32).clamp(-4.0, 4.0));
+        s.readable = flag("readable", false);
+        s.compression_quality = int("compressionQuality", 50).clamp(0, 100);
+        s.normal_map_strength =
+            o.get("normalMapStrength").and_then(Json::as_f64).map_or(1.0, |v| (v as f32).clamp(0.0, 4.0));
         s
     }
 
@@ -1235,6 +1271,8 @@ pub enum AssetType {
     LightingData,
     /// .vfx: a visual effect graph (GPU particles; zengine-render `vfx`).
     VisualEffect,
+    /// .rpipeline: a customizable render pipeline asset (zengine-render `pipeline`).
+    RenderPipeline,
 }
 
 impl AssetType {
@@ -1259,6 +1297,7 @@ impl AssetType {
             RenderTexture => "Render Texture",
             LightingData => "Lighting Data",
             VisualEffect => "Visual Effect",
+            RenderPipeline => "Render Pipeline",
             Audio => "Audio",
             Text => "Text",
             Animation => "Animation",
@@ -1299,6 +1338,7 @@ impl AssetType {
             ".rendertexture" => RenderTexture,
             ".lighting" => LightingData,
             ".vfx" => VisualEffect,
+            ".rpipeline" => RenderPipeline,
             ".wav" | ".ogg" | ".mp3" => Audio,
             ".txt" | ".json" | ".md" => Text,
             ".asmdef" | ".asmref" => AssemblyDefinition,
@@ -1313,7 +1353,16 @@ impl AssetType {
         use AssetType::*;
         matches!(
             self,
-            Scene | Prefab | Material | Animation | Controller | AudioMixer | InputActions | Text | ScriptableObject
+            Scene
+                | Prefab
+                | Material
+                | Animation
+                | Controller
+                | AudioMixer
+                | InputActions
+                | Text
+                | ScriptableObject
+                | RenderPipeline
         )
     }
 }
