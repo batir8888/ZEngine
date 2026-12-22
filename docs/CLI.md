@@ -62,7 +62,7 @@
 | `--timeout <SECONDS>` | предельное время дочернего editor/player, одного вызова живого редактора (по умолчанию 120 с) и ожидания `--wait` (код 9) |
 | `--log-file <PATH>` | файл журнала дочернего процесса |
 | `--editor <EXE>`, `--player <EXE>` | путь к `zengine-editor` / `zengine-player` (`ZENGINE_EDITOR`, `ZENGINE_PLAYER`); по умолчанию рядом с `zengine`, затем `PATH` |
-| `--live` | выполнить команду `scene`/`prefab`/`asset`/`project` в запущенном редакторе (его открытая сцена, несохранённое состояние); у других команд — `USAGE` |
+| `--live` | выполнить команду `scene`/`prefab`/`asset`/`model`/`project`/`scripts`/`cmd`/`schema`/`test list`/`profile` в запущенном редакторе (его открытая сцена, несохранённое состояние); у других команд — `USAGE` |
 | `--game` | выполнить команду `scene`/`prefab instantiate` в игре, запущенной `zengine run --remote` (её играющая сцена, ничего не сохраняется) |
 
 ## Команды
@@ -169,7 +169,7 @@
 | `shader check` | все `.shader`, `.shadergraph`, `.compute` проекта (файлы `.hlsl` проверяются через шейдеры, которые их включают) |
 | `shader cache clear [--dry-run]` | удаление кэша скомпилированных шейдеров (`%LOCALAPPDATA%\ZEngine\ShaderCache`) |
 | `lighting bake [SCENE] [--samples N] [--lightmap-samples N] [--bounces N] [--max-bounced L]` | Lighting > Generate Lighting без редактора: зонды ProbeVolume и лайтмапы статичных объектов сцены запекаются на GPU в `<папка сцены>/<имя сцены>/LightingData.lighting`, сцене ставится ссылка на файл. `--samples` — лучей на зонд (по умолчанию 2048), `--max-bounced` — предел отражённого света в луче зонда (0 — без предела). Нечего запекать — код 11 `NOT_FOUND`; открытый в редакторе проект — `PROJECT_LOCKED` |
-| `model new\|from-asset\|build\|op\|batch\|modifier\|sculpt\|remesh\|boolean\|uv\|bake\|lod\|rig\|describe\|check\|sheet\|pbr-sheet\|export` | 3D-моделирование `.zmodel` (offline и `--live` с мгновенным обновлением редактора, подробности в [MODELING.md](MODELING.md)): полигональные операции Edit Mode, модификаторы, скульпт, Voxel Remesh, CSG Boolean, LSCM UV, запекание карт highpoly → lowpoly, QEM LOD, риг/автоскиннинг/морфы, проверка топологии/контактов, CPU- и GPU PBR-листы видов, экспорт в `.glb` |
+| `model new\|from-asset\|build\|brush\|history\|op\|batch\|modifier\|sculpt\|remesh\|boolean\|uv\|bake\|lod\|rig\|describe\|calibrate\|fit\|inspect\|measure\|schema\|validate-recipe\|explain\|repair\|diff\|preview\|check\|sheet\|pbr-sheet\|export\|pack\|optimize` | 3D-моделирование `.zmodel` (offline и `--live` с автообновлением сцены редактора; см. [MODELING.md](MODELING.md), [MODELING-REVIEW.md](MODELING-REVIEW.md), [MODELING-ASSEMBLIES.md](MODELING-ASSEMBLIES.md), [MODELING-REFERENCES.md](MODELING-REFERENCES.md), [MODELING-ROADMAP.md](MODELING-ROADMAP.md)): BMesh-операции, процедурное моделирование, слои материалов, кисти, история, калибровка и подгонка по референсам, измерения, ремонт, дифф, предпросмотр, проверка, упаковка в бюджет draw calls/атласов (`pack`), оптимизация под бюджеты (`optimize`), CPU- и GPU PBR-листы, экспорт в `.glb` |
 
 Без DXC (`ZENGINE_DXC`, `dxc/` рядом с `zengine`, `rust/.dxc` в рабочей копии, `PATH`) шейдерные команды
 завершаются с `TOOL_MISSING`, а не с ошибкой компиляции.
@@ -245,6 +245,11 @@ zengine cmd run level.spawn --arg count=3 --arg start=1,0,0
 | `scene open <SCENE> [--save\|--force]` / `scene save [PATH]` | `scene.open/save` | открыть сцену / сохранить (или «сохранить как») |
 | `play start` / `stop` / `pause` / `resume` / `step [N]` / `status` | `play.*` | Play Mode; `play start` при ошибках компиляции — `COMPILE_ERRORS` |
 | `profile capture [--frames N] [--out CSV]` | `profile.capture` | выборки профайлера (CSV), после N кадров |
+| `profile trace --out JSON` | `profile.trace` | экспорт последних CPU- и GPU-пролётов в формат Chrome Trace / Perfetto JSON |
+| `profile recording --out JSON` | `profile.recording` | сохранение снимка истории профайлера в `.zprof.json` |
+| `profile compare <BASE> <NEW>` | — | офлайн-сравнение двух файлов `.zprof.json` (avg, p95, p99, GPU и дельты дорожек) |
+| `profile memory` | `memory.live` | живое потребление RAM, разбивка GPU-памяти по категориям и теги нативной памяти |
+| `profile rdoc-capture` | `render.rdoc_capture` | запуск захвата кадра в RenderDoc (если RenderDoc подключён к процессу) |
 
 Команды `scene`, `prefab`, `asset` и `project info/settings` с `--live` вызывают методы `scene.*`, `object.*`,
 `component.*`, `prefab.*`, `asset.*`, `project.*` (соответствие — поле `rpc` в `zengine commands --json`). Это тот же
@@ -263,8 +268,23 @@ zengine cmd run level.spawn --arg count=3 --arg start=1,0,0
   запросы с заголовком `Origin` (из браузера) отклоняются;
 * `result` = `{data, warnings, human}`; `error` = `{code, message, data: {token, exitCode, …}}`, где `token` и
   `exitCode` — те же, что у CLI (`code` = −32000 − exitCode, −32602 — неверные параметры, −32601 — нет метода);
-* `rpc.discover` — список методов с параметрами (по образцу OpenRPC); `editor.status` и `editor.logs` отвечают
+* `rpc.discover` — список методов с параметрами (по образцу OpenRPC, включая расширения для совместной работы агентов); `editor.status` и `editor.logs` отвечают
   и пока главный поток занят (компиляция, модальный диалог): `updatedMsAgo` показывает возраст снимка состояния.
+
+### Совместная работа нескольких агентов
+
+Если несколько агентов работают с одним редактором или проектом одновременно:
+* `ZENGINE_AGENT=<id>` — идентификатор агента (передаётся заголовком `X-ZEngine-Agent` или параметром `agentId`);
+* `ZENGINE_IF_MATCH_REV=<rev>` — оптимистичная проверка ревизии сцены (заголовок `X-ZEngine-If-Match-Rev` или параметр `ifMatchRev`);
+* `ZENGINE_SESSION=<имя>` — изоляция параллельных экземпляров плеера (`Temp/ZEngineRemote.player.<имя>.json`, `Logs/player.<имя>.log`);
+* методы JSON-RPC сервера управления:
+  * `batch.apply` — атомарный пакет до 256 операций над сценой (с `dryRun`, `deferSave`, `label`, `scene`);
+  * `lease.acquire` / `lease.renew` / `lease.release` / `lease.list` — временные блокировки областей (scope leases, TTL 5–3600 с);
+  * `agent.register` / `agent.heartbeat` / `agent.unregister` / `agent.list` — реестр активных агентов;
+  * `events.poll` — кольцевой поток событий (`since`, `limit`, `kinds`, `excludeSelf`);
+  * `scene.shard` / `scene.merge_shards` — разделение и слияние шардированных сцен;
+  * `scripts.compile` с `checkOnly: true` — изолированная проверка компиляции в `Temp/ScriptCheck/<agentId>` без замены живых сборок;
+  * выборочные `editor.undo` / `editor.redo` по `agentId` и ревизии по секциям в `project.settings.get`/`set`.
 
 ## Запущенная игра
 
@@ -279,8 +299,11 @@ zengine cmd run level.spawn --arg count=3 --arg start=1,0,0
 | `player logs [--level L] [--since SEQ] [--limit N]` | `player.logs` | журнал игры (без игры — конец `Logs/player.log`) |
 | `player screenshot <PNG>` | `player.screenshot` | снимок следующего кадра |
 | `player pause` / `resume` / `step [N]` | `player.pause/step` | пауза и пошаговое выполнение |
+| `player input [--key K] [--down true\|false] [--mouse-x X] [--mouse-y Y] [--mouse-delta-x DX] [--mouse-delta-y DY] [--mouse-button B] [--wheel W] [--text T] [--reset]` | `player.input` | ввод клавиатуры, мыши (включая относительную дельту для заблокированного курсора), колеса и текста в запущенную игру; без `--down` с `--key` — одиночное нажатие на кадр |
 | `player stop` | `player.quit` | выход (как `Application.Quit`), ждёт завершения процесса |
 | `scene tree/get/find/create/delete/rename/reparent/duplicate/set-active/set-tag/component …`, `prefab instantiate` с `--game` | `scene.tree`, `object.*`, `component.*`, `prefab.instantiate` | тот же код, что offline и в редакторе, на играющей сцене; ничего не сохраняется, Undo нет, `--dry-run` и `--scene` не поддерживаются |
+
+Сервер управления плеера также обрабатывает методы профайлинга `profile.capture`, `profile.trace`, `profile.recording`, `memory.live` и `render.rdoc_capture` напрямую по JSON-RPC (с флагом `--session` / `ZENGINE_SESSION` можно запускать несколько плееров параллельно).
 
 ## Примеры
 
@@ -355,8 +378,9 @@ zengine -p C:\Games\Demo editor stop --save
   (`diagnostics` у сборки и общий список для ошибок раскладки); текст для журнала — ошибки первыми, до 100 строк.
 * `tools/apidocs/apidump` вызывает дампер API из `ZEngine.dll` (`ZEngine.ApiDump`) — тот же, что `zengine schema api`.
 * `zengine-player --log-file <path>` и `--no-audio` (без аудиоустройства — тихие автоматические прогоны).
-* `zengine-player --remote [--remote-port N]`: сервер управления в игре и выделенном сервере (см. «Запущенная игра»).
-* `zengine-editor --build <dir> --build-target windows|linux --scripting-backend coreclr|aot --server-build`: цель, бэкенд и вид сборки вместо активного профиля Build Profiles.
+* `zengine-player --remote [--remote-port N] [--session <имя>]`: сервер управления в игре и выделенном сервере (см. «Запущенная игра»).
+* `zengine-player --fullscreen-mode exclusive|borderless|maximized|windowed` (или `0..3`): явный режим окна при старте игры.
+* `zengine-editor --build <dir> --build-target windows|linux|web --scripting-backend coreclr|aot --server-build`: цель, бэкенд и вид сборки вместо активного профиля Build Profiles.
 * `zengine_core::log::set_stdout(false)` выключает копию журнала движка в stdout. `zengine` вызывает её, чтобы
   stdout содержал только результат; предупреждения и ошибки движка, записанные во время команды, попадают
   в `warnings` с префиксом `engine:`.

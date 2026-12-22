@@ -8,10 +8,11 @@
 └──────────────────────────────────────┬─────────────────────────────────────────┘   └─────────┬──────────┘
                                        │ крейты cargo-воркспейса rust/                          │
 ┌──────────────────────────────── zengine-engine (Rust) ────────────────────────────────────────────────────┐
-│ Engine ── zengine-scene (Scene, компоненты, SceneSerializer) ── zengine-assets ── zengine-render (D3D12, Vulkan, -gi)  │
-│        ├─ zengine-physics (Rapier) ├─ zengine-audio (cpal)  ├─ zengine-script ── ManagedRuntime (hostfxr)       │
-│        ├─ zengine-anim            ├─ zengine-ui (UITK, шрифты) ├─ zengine-nav, zengine-tilemap ├─ Profiler        │
-│        ├─ zengine-cloth (частицы: ткань, волосы, jiggle-кости)                                                  │
+│ Engine ── zengine-scene (Scene, компоненты, шардинг) ── zengine-assets ── zengine-render (D3D12/Vk/Web)   │
+│        ├─ zengine-ecs (SoA-чанки 16 КБ, мост GO↔Entity) ├─ zengine-gi / -gi-data / -gi-gpu ├─ zengine-build│
+│        ├─ zengine-physics (Rapier 3D/2D) ├─ zengine-audio (cpal) ├─ zengine-script (hostfxr)              │
+│        ├─ zengine-anim ├─ zengine-ui (UITK, шрифты) ├─ zengine-nav, -tilemap, -cloth ├─ Profiler         │
+│        └─ zengine-model (только редактор/CLI; при сборке → GLB) ├─ zengine-remote (JSON-RPC)              │
 └─────────────────────────────────────────────────┬────────────────────────────────────────────────────────┘
                                                   │ таблицы указателей на функции (blittable ABI)
 ┌─────────────────────────── ZEngine.dll (C# 15, .NET 11, CoreCLR) ──────────────────────────────────┐
@@ -117,17 +118,22 @@
   чем их частицы. Контакты тканей (`contact.rs`) — частицы против треугольников и отрезки
   против отрезков, найденные хеш-сеткой на каждом шаге; сторона контакта берётся из начала шага. Другая ткань из
   списка коллайдеров считается раньше и сама не уступает. Один поток: веб-плеер других не имеет.
-* **Профайлер** (`zengine-platform`). Области `profile!("имя")` накапливаются за кадр, история хранится кольцом;
-  рендерер добавляет трассы `GPU.<проход>` (timestamp-запросы) и `CPU.<проход>`.
+* **Профайлер** (`zengine-platform`, `zengine-core::mem_track`, `zengine-render::renderdoc`, `zengine-editor-tools`).
+  Области `profile!("имя")` накапливаются за кадр, история хранится кольцом (600 кадров), рендерер добавляет трассы
+  `GPU.<проход>` (timestamp-запросы) и `CPU.<проход>`. Окно Profiler содержит вкладки `CPU`, `Timeline`, `GPU`, `GC`,
+  `Stats`, `Compare`, `Audit` (`project_audit.rs`) и `Shaders` (`shader_analysis.rs`). Доступны C# API `ZEngine.Profiling`
+  (`Profiler`, `ProfilerMarker`, `ProfilerRecorder`, `CustomSampler`), теги нативной памяти, RenderDoc Capture API,
+  снимки `.zprof.json`, экспорт Chrome Trace / Perfetto и удалённый съём через RPC (`profile.*`, `memory.live`, `render.rdoc_capture`).
 * **Модели** (`zengine-anim`, `zengine-model`, glTF, FBX, `.zmodel`). Загрузчики glTF и FBX (ufbx: оси и единицы приводятся к пространству glTF,
-  стеки анимации запекаются в ключи) и нативный редактор полигональных моделей `.zmodel` (`zengine-model`, см. [MODELING.md](MODELING.md); при сборке игры `.zmodel` компилируется в `.glb` внутри `game.pak`, поэтому плеер не линкует `zengine-model`) строят `ModelData` (узлы, меши, скины, материалы, клипы); пути
-  анимации — относительно создаваемого корня. Подресурсы адресуются как `"<guid>#m0.0"`, `"#mat1"`, `"#anim0"`.
+  стеки анимации запекаются в ключи) и нативный движок полигонального и процедурного моделирования `.zmodel` (`zengine-model`, см. [MODELING.md](MODELING.md) и [MODELING-ROADMAP.md](MODELING-ROADMAP.md): BMesh, процедурные графы и поля, стек слоёв материалов, скульптинг, ретопология, `pack`/`optimize`, генераторы коллайдеров/сокетов/префабов/импосторов; при сборке игры `.zmodel` компилируется в `.glb` внутри `game.pak`, поэтому плеер не линкует `zengine-model`). В редакторе изменения `.zmodel` на диске и через `model.*` RPC автоматически синхронизируются с объектами сцены (`sync_model_instances`, сохраняя `Transform` и пользовательские дочерние объекты). Подресурсы адресуются как `"<guid>#m0.0"`, `"#mat1"`, `"#anim0"`.
   Скиннинг выполняется в вершинном шейдере (матрицы костей = обратные bind‑матрицы × мировые матрицы объектов‑костей).
-* **Рендерер**. Проход непрозрачных/cutout‑объектов, затем прозрачные от дальних к ближним, спрайты (по порядку
-  сортировки), частицы (billboards), UI. При включённой постобработке сцена рисуется в `Rgba16Float`,
-  затем bloom (порог → размытие на половинном разрешении) и композиция с тонмаппингом в целевую sRGB‑поверхность.
+* **Рендерер**. Прямой кластерный пайплайн с Reversed-Z буфером глубины, MDI + bindless на D3D12 и Vulkan (с запасным путём для WebGPU/WebGL 2), HDR-зондами отражений (`RGBA16F`, бесшовная префильтрация GGX), импортом текстур `.hdr`, проходом непрозрачных/cutout‑объектов, затем прозрачные от дальних к ближним, спрайты (по порядку сортировки), частицы (billboards), UI. Постобработка работает в `Rgba16Float`: SSAO/SSRTGI, SSR с размытием, экранные контактные тени, specular AA, 6-уровневая пирамида bloom с подавлением firefly (Karis), сглаживание (SMAA, FXAA, `FastTAA`, TAA/FSR 3.1), экспоненциальный высотный туман с aerial perspective (`fog_mode = 3`) и тонмаппинг (`AgX` по умолчанию, `ACES Fitted`, `Reinhard`) в целевую sRGB‑поверхность. Для больших миров добавлены 4-слойный PBR-сплатмап Terrain с процедурным anti-tiling, смешиванием по наклону/высоте, geomipmap LOD и сшивкой швов, а также `FoliageInstancer` и потоковый `WorldStreamer`.
 
-## Подсистемы третьей вехи
+## Подсистемы третьей вехи и последующих обновлений
+
+* **Нативное ядро ECS** (`zengine-ecs`). 16 КБ SoA-чанки с `#[repr(C)]` раскладкой для доступа без копирования из C#/Jobs/Burst, переходы между архетипами, кэшированные запросы, нативный `EntityCommandBuffer`, иерархия трансформов, прямая отправка батчей в рендер и двусторонний мост `GameObject ↔ Entity` с шиной событий (`EventBus`).
+* **Мост C# ↔ движок по ключам**. Свойства компонентов и сервисы вызываются по интернированным ключам (`prop_key`/`prop_get_k`/`prop_set_k`, `service_key`/`service_k`), а горячие числовые пути идут через типизированные слоты (`ShaderOp`, `SceneOp`, `UiOp`, `P2dOp` и др.).
+* **Мультиагентный сервер управления** (`zengine-remote`, `zengine-scene::sharded`). Локальный JSON-RPC 2.0 поддерживает сессии плеера (`ZENGINE_SESSION`), заголовки `X-ZEngine-Agent` и `X-ZEngine-If-Match-Rev`, атомарный `batch.apply` (до 256 операций), TTL-блокировки областей (`lease.*`), реестр агентов (`agent.*`), поток событий (`events.poll`), шардированные сцены (`scene.shard` / `scene.merge_shards`), изолированную проверку скриптов (`scripts.compile` с `checkOnly`), выборочный per-agent undo/redo и ревизии по секциям `ProjectSettings.json`.
 
 * **Сериализация полей скриптов** (`ScriptHost.cs`). Описание поля рекурсивно: скаляр, `list` (схема элемента) или
   `struct` (схемы вложенных полей `[Serializable]`‑типа). Одно описание даёт JSON‑значения в сцене, схему для

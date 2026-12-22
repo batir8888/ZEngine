@@ -1489,10 +1489,11 @@ Burst-код в обычный управляемый. Замер (1 000 000 `fl
 
 ## ECS (`ZEngine.Entities`)
 
-ECS в духе Unity Entities 1.x: сущности (`Entity`), компоненты-данные (`IComponentData`, буферы `IBufferElementData`,
-теги — пустые структуры), архетипы и чанки по 16 КБ в нативной памяти (компоненты лежат столбцами), системы
-(`ISystem`, `SystemBase`), группы, запросы, задания по сущностям и буферы команд. Отличие от эталона — «ECS для всех»:
-GameObject становится сущностью мира по умолчанию без запекания и подсцен, а MonoBehaviour — её компонентом.
+ECS в духе Unity Entities 1.x поверх нативного Rust-ядра `zengine-ecs`: сущности (`Entity`), компоненты-данные
+(`IComponentData`, буферы `IBufferElementData`, теги — пустые структуры), архетипы и чанки по 16 КБ с `#[repr(C)]`
+раскладкой в нативной памяти (компоненты лежат столбцами, доступ без копирования), кэшированные запросы, нативный
+`EntityCommandBuffer`, шина событий, батчинг рендера, системы (`ISystem`, `SystemBase`) и группы. Отличие от эталона —
+«ECS для всех»: GameObject двусторонне связан с сущностью мира по умолчанию без запекания и подсцен, а MonoBehaviour — её компонентом.
 
 ```csharp
 using ZEngine;
@@ -2177,16 +2178,17 @@ public class Jumper : MonoBehaviour
   работает у источников с `normalMapQuality` не `Disabled` (`normalMapDistance` — высота источника над спрайтами).
   Тени: `ShadowCaster2D` на объекте (форма — прямоугольник его спрайта или `shapePath`) и `shadowsEnabled` /
   `shadowIntensity` у точечного или Freeform-источника (`ShadowCaster2D.SetShapePath` задаёт форму из скрипта); `selfShadows` — затенять ли объект собственной формой.
-* **Постобработка**: компонент `PostProcess` на объекте камеры (экспозиция, тонмаппинг, bloom, виньетка, цвет).
+* **Постобработка**: компонент `PostProcess` на объекте камеры (экспозиция, тонмаппинг AgX по умолчанию / ACES Fitted / Reinhard, 6-уровневая пирамида bloom с подавлением Karis, экранные контактные тени, виньетка, цвет).
 * **Сглаживание**: у камеры — `Camera.antiAliasing` (в инспекторе Antialiasing), по умолчанию `Default`: берётся
   настройка проекта (Project Settings → Graphics → Anti-aliasing, из скриптов `QualitySettings.antiAliasing`). Значения
   `AntiAliasingMode`:
   * `Default` у проекта (Auto) — SMAA у перспективных камер с автоматическим освещением, остальные без сглаживания;
   * `Off` — без сглаживания;
   * `FXAA` — самый дешёвый (0,12 мс GPU на 1080p, RTX 4050 Laptop), края объектов сглаживает слабее SMAA;
-  * `SMAA` — своя реализация SMAA 1x уровня Medium (без диагональных шаблонов): чище края объектов и тонкие детали,
+  * `SMAA` — своя реализация SMAA 1x уровня Medium (с поиском диагоналей и защитой мелкой шахматки): чище края объектов и тонкие детали,
     ровные участки не меняет (0,21 мс), но мелкую контрастную текстуру размывает сильнее FXAA, а на встроенной
     графике в браузере заметно дороже его; работает везде, годится для 2D;
+  * `FastTAA` — лёгкое однопроходное временное сглаживание (с параметром резкости);
   * `TAA` — временное: AMD FSR 3.1.6 при полном разрешении по кадрам со сдвигом, восстанавливает тонкие линии
     (2,25 мс), резкость — FSR Sharpness. Векторы движения есть у мешей, инстансов, костей и камеры: на поверхностях,
     которые двигает только вершинный шейдер, возможен шлейф. SMAA вместо него получают камеры с неполным `rect`,
@@ -2205,6 +2207,8 @@ public class Jumper : MonoBehaviour
   на GPU у текстуры только уровни, нужные объектам по их размеру на экране, в пределах бюджета памяти; из скриптов —
   `QualitySettings.streamingMipmapsActive`, `streamingMipmapsMemoryBudget` (МБ), `streamingMipmapsMaxLevelReduction`
   и счётчики `Texture.currentTextureMemory`, `Texture.streamingTextureCount` и другие (в байтах, по последнему виду).
+* **Режимы экрана и курсор**: `Screen.fullScreen`, `Screen.fullScreenMode` (`FullScreenMode`: `ExclusiveFullScreen`, `FullScreenWindow`, `MaximizedWindow`, `Windowed`), `Screen.currentResolution`, `Screen.resolutions`, `Screen.SetResolution(w, h, mode, refreshRate)` и `Cursor.lockState` / `Cursor.visible`.
+* **Профилирование (`ZEngine.Profiling`)**: `Profiler` (`BeginSample`/`EndSample`, `SetCounter`/`GetCounter`, `enabled`, `DeepEnabled`, счётчики управляемой кучи), `ProfilerMarker` (`Begin`/`End`/`Auto()`), `CustomSampler` и `ProfilerRecorder` (`StartNew(category, name)` — категории `Render`, `Scripts`, `Memory`, `Physics`, `Audio`, `Internal`, `Custom`).
 
 ```csharp
 using ZEngine;

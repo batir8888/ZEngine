@@ -15,7 +15,10 @@ use crate::output::Format;
     about = "ZEngine command line for developers and AI agents",
     long_about = "ZEngine command line for developers and AI agents.\n\n\
         Prints human text on a terminal and a JSON envelope {ok, command, data, errors, warnings} otherwise \
-        (--format). Exit codes and every command are listed by `zengine commands --json`.",
+        (--format). Exit codes and every command are listed by `zengine commands --json`.\n\n\
+        Environment variables: ZENGINE_PROJECT, ZENGINE_FORMAT, ZENGINE_EDITOR, ZENGINE_PLAYER, \
+        ZENGINE_MANAGED_DIR, ZENGINE_PLAYERS_DIR, ZENGINE_DXC, ZENGINE_SESSION (isolated player instance), \
+        ZENGINE_AGENT (X-ZEngine-Agent identity), ZENGINE_IF_MATCH_REV (optimistic scene revision check).",
     propagate_version = true,
     max_term_width = 110
 )]
@@ -52,8 +55,8 @@ pub struct Global {
     /// zengine-player executable (default: next to zengine, then PATH)
     #[arg(long, global = true, env = "ZENGINE_PLAYER", value_name = "EXE")]
     pub player: Option<PathBuf>,
-    /// Run a scene, prefab, asset or project command through the running editor (its open scene, unsaved state);
-    /// writes go through it anyway whenever it has the project open with its control server on
+    /// Run a scene, prefab, asset, model, project or script command through the running editor (its open scene,
+    /// unsaved state); writes go through it anyway whenever it has the project open with its control server on
     #[arg(long, global = true)]
     pub live: bool,
     /// Run a scene command in the game started with `zengine run --remote` (its playing scene; nothing is saved)
@@ -115,10 +118,10 @@ pub enum Cmd {
     /// The game started with `zengine run --remote`: status, log, screenshots, pause, step, stop
     #[command(subcommand)]
     Player(PlayerCmd),
-    /// Profiler of the running editor
+    /// Profiler of the running editor (and offline comparison of .zprof.json recordings)
     #[command(subcommand)]
     Profile(ProfileCmd),
-    /// Scenes: hierarchy, objects, components (offline, on the scene files)
+    /// Scenes: hierarchy, objects, components (offline on scene files, or live with --live/--game)
     #[command(subcommand)]
     Scene(SceneCmd),
     /// Prefab assets and instances
@@ -127,7 +130,7 @@ pub enum Cmd {
     /// Assets: list, inspect, create, move, delete, references, import settings, materials, packages
     #[command(subcommand)]
     Asset(AssetCmd),
-    /// 3D modeling for AI agents: BMesh edit ops, modifiers, sculpt, remesh, boolean, UV, bake, LOD, rig, sheets, GLB
+    /// 3D modeling for AI agents: BMesh edit ops, procedural ops, material layers, sculpt, remesh, UV, bake, LOD, rig, pack, optimize, GLB
     #[command(subcommand)]
     Model(ModelCmd),
     /// JSON Schemas of components and scene files
@@ -310,7 +313,7 @@ pub struct BuildArgs {
 pub enum BuildTarget {
     Windows,
     Linux,
-    /// WebGL 2 in the browser (WebAssembly; C# scripts on the Mono interpreter)
+    /// WebGPU or WebGL 2 in the browser (WebAssembly; C# scripts on the Mono interpreter)
     Web,
 }
 
@@ -773,7 +776,7 @@ pub enum ProfileCmd {
         #[arg(long, value_name = "JSON")]
         out: PathBuf,
     },
-    /// Save a .zprof.json recording from the running editor or player
+    /// Save a .zprof.json recording from the running editor (player supports profile.recording via RPC)
     Recording {
         /// Write recording JSON to this file
         #[arg(long, value_name = "JSON")]
@@ -781,6 +784,10 @@ pub enum ProfileCmd {
     },
     /// Compare two saved .zprof.json recordings and show regressions
     Compare { base: PathBuf, new: PathBuf },
+    /// Live process, GPU memory breakdown and native memory tag statistics from the running editor
+    Memory,
+    /// Trigger a RenderDoc frame capture when RenderDoc is attached to the running editor
+    RdocCapture,
 }
 
 impl ProfileCmd {
@@ -790,6 +797,8 @@ impl ProfileCmd {
             ProfileCmd::Trace { .. } => "trace",
             ProfileCmd::Recording { .. } => "recording",
             ProfileCmd::Compare { .. } => "compare",
+            ProfileCmd::Memory => "memory",
+            ProfileCmd::RdocCapture => "rdoc-capture",
         }
     }
 }

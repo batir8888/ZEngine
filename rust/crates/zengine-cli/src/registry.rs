@@ -408,6 +408,16 @@ pub const META: &[Meta] = &[
     Meta { path: "play step", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
     Meta { path: "play status", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
     Meta { path: "profile capture", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "profile trace", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "profile recording", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "profile compare", mode: Offline, writes: false, errors: &[NotFound] },
+    Meta { path: "profile memory", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta {
+        path: "profile rdoc-capture",
+        mode: Live,
+        writes: false,
+        errors: &[P, Unreachable, RemoteDisabled, Timeout],
+    },
 ];
 
 /// The control-server method of each command that runs live: always (mode `live`), or with `--live` and for
@@ -506,6 +516,8 @@ pub const RPC: &[(&str, &str)] = &[
     ("profile capture", "profile.capture"),
     ("profile trace", "profile.trace"),
     ("profile recording", "profile.recording"),
+    ("profile memory", "memory.live"),
+    ("profile rdoc-capture", "render.rdoc_capture"),
     ("player status", "player.status"),
     ("player logs", "player.logs"),
     ("player screenshot", "player.screenshot"),

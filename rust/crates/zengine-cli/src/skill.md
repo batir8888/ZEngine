@@ -89,10 +89,15 @@ zengine run --remote --headless --json    # the game with its control server; re
 zengine player status --json
 zengine scene tree --game --json          # the scene the game plays (changes are not saved)
 zengine scene component set Player Rigidbody mass 5 --game --json
+zengine player input --key W --down true --json
+zengine player input --mouse-delta-x 12 --mouse-delta-y -4 --json
 zengine player step 10 --json
+zengine player input --reset --json
 zengine player screenshot frame.png --json
 zengine player stop --json
 ```
+
+Use `ZENGINE_SESSION=<name>` to run isolated parallel player instances (`Temp/ZEngineRemote.player.<name>.json`, `Logs/player.<name>.log`).
 
 ## Baked lighting
 
@@ -165,12 +170,36 @@ For a worked character and garment pipeline, see `docs/MODELING-WORKFLOWS.md` an
   to merge compatible surfaces. Check draw calls, repeated texture uploads and skinning with
   `model check Hero.zmodel --opts '{"profile":{"gpu":true,"samples":7}}' --json`.
 - `bracket.json` combines a constrained sketch, an editable boolean stack and generated hardware.
+- Recipe validation, review & history: `model schema`, `model validate-recipe`, `model inspect`, `model measure`, `model diff`,
+  `model preview`, `model explain`, `model repair`, `model history`, `model calibrate`, `model fit`, `model brush`.
+- Procedural modeling, material stacks & game-asset finish (`docs/MODELING-ROADMAP.md`): `field`, `geo_graph`, `scatter`,
+  `panelize`, `architecture`, `foliage`, `route_cable`, `damage`, `quad_remesh`, `curve`/`curve_edit`/`curve_to_mesh`,
+  `material_layer`, `paint_path`, `proc_texture`, `smart_material`, `project_texture`, `trim_strip`, `uv_op`,
+  `photo_to_normal`, `build_brush`, `colliders`, `add_socket`, `set_pivot`, `bake_impostor`, plus
+  `model pack` (draw-call / atlas / LOD budget) and `model optimize` (poly / texture / error budget).
+  Open editors auto-sync `.zmodel` scene instances when files change on disk or via `model.*` RPC.
+
+## Multi-agent coordination
+
+When several agents share one running editor, set `ZENGINE_AGENT=<id>` (sent as `X-ZEngine-Agent`) and optionally
+`ZENGINE_IF_MATCH_REV=<rev>` (sent as `X-ZEngine-If-Match-Rev` for optimistic concurrency). The control server also
+exposes JSON-RPC methods `batch.apply`, `lease.acquire/renew/release/list`, `agent.register/heartbeat/unregister/list`,
+`events.poll`, `scene.shard`/`scene.merge_shards`, `scripts.compile` (`checkOnly: true`), and selective per-agent
+`editor.undo`/`editor.redo`. See `docs/CLI.md` for details.
 
 ## Performance
 
 `zengine bench run --scene Assets/Scenes/Main.scene --json` records frame times (avg, p95, p99, fps), load times,
 memory and managed allocations; `zengine bench compare <base> <new> --fail-on-worse --json` compares two runs
 (changes beyond 5 % are marked better or worse).
+
+Live editor profiling (the player also handles the same profiling RPC methods directly):
+- `zengine profile capture [--frames N] [--out CSV]` — recent profiler samples as CSV.
+- `zengine profile trace --out trace.json` — Chrome Trace / Perfetto JSON of CPU and GPU spans.
+- `zengine profile recording --out run.zprof.json` — snapshot profiler history.
+- `zengine profile compare base.zprof.json new.zprof.json` — offline regression diff (avg/p95/p99/GPU/tracks).
+- `zengine profile memory` — live RAM, GPU memory breakdown and native memory tags.
+- `zengine profile rdoc-capture` — trigger a RenderDoc frame capture when RenderDoc is attached.
 
 ## Pitfalls
 

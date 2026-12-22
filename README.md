@@ -27,16 +27,16 @@
 * Play/Pause/Step с откатом изменений при выходе, горячая перезагрузка скриптов.
 * Сцены и префабы в детерминированном текстовом JSON, удобном для VCS; вложенные префабы, варианты, переопределения.
 * Свои окна, инспекторы, меню и инструменты на C# в пространстве `ZEngineEditor`.
-* [Моделирование через CLI и C#](docs/MODELING.md) с построением по сечениям и объёмам, лепкой, покраской по поверхности и экспортом GLB. [Примеры персонажей, одежды и механических деталей](docs/MODELING-WORKFLOWS.md) включают интерактивную правку контуров и выкроек, анимацию, LOD и проверку на GPU.
-* Профайлеры CPU и памяти, Frame Debugger, Physics Debugger, Test Runner.
+* [Моделирование через CLI и C#](docs/MODELING.md) с построением по сечениям, объёмам и процедурному графу, лепкой, стеком слоёв материалов, покраской, автоупаковкой/оптимизацией (`model pack`/`optimize`), экспортом GLB и живой синхронизацией `.zmodel` со сценой редактора. Подробности: [сценарии](docs/MODELING-WORKFLOWS.md), [проверка и история](docs/MODELING-REVIEW.md), [дорожная карта](docs/MODELING-ROADMAP.md).
+* Профайлер (`CPU`/`Timeline`/`GPU`/`GC`/`Stats`/`Compare`/`Audit`/`Shaders`, экспорт `.zprof.json` и Chrome Trace, RenderDoc API), Memory Profiler, Frame Debugger, Physics Debugger, Test Runner.
 
 ### Графика
 
 * Один прямой (forward) пайплайн для всех проектов: PBR (металлик/шероховатость, GGX), линейное освещение, HDR.
 * Готовый свет без настройки: атмосфера, непрямой свет от зондов в реальном времени, отражения по экрану,
   автоэкспозиция (настройка проекта `autoLighting`).
-* Направленный, точечный и прожекторный свет, каскадные тени, зонды отражений, запекание lightmap на GPU или CPU.
-* Постобработка через объёмы (SSAO, SSR, TAA, SMAA, зерно плёнки и др.), временной апскейл AMD FSR 3.1 и пространственный FSR 1, LOD-группы, стриминг мипов, detail-карты.
+* Направленный, точечный и прожекторный свет, каскадные тени, HDR-зонды отражений (`RGBA16F`, префильтрация GGX), запекание lightmap на GPU или CPU, экспоненциальный высотный туман с aerial perspective, Reversed-Z буфер глубины.
+* Постобработка через объёмы (AgX по умолчанию, ACES Fitted и Reinhard, 6-уровневая пирамида bloom с подавлением Karis, SSAO, SSR с размытием, экранные контактные тени, specular AA, TAA/`FastTAA`/SMAA/FXAA, зерно плёнки и др.), временной апскейл AMD FSR 3.1 и пространственный FSR 1, LOD-группы, стриминг мипов, detail-карты.
 * GPU-морфинг (блендшейпы), многоматериальные скелетные меши, шейдеры на HLSL и Shader Graph, GPU-частицы VFX Graph и CPU-система частиц.
 * 2D: спрайты, тайлмапы, слои сортировки, свет `Light2D`.
 
@@ -46,21 +46,21 @@
 * **Анимация:** клипы, Animator, Playables, Timeline, скелетная анимация и блендшейпы из glTF и FBX.
 * **UI:** Canvas, собственный UI Toolkit (UXML/USS), IMGUI для инструментов редактора.
 * **Звук:** 2D и 3D, микшер с эффектами и снапшотами, зоны реверберации.
-* **Мир:** Terrain, навигация NavMesh.
+* **Мир:** Terrain (4-слойный PBR-сплатмап, процедурный anti-tiling, смешивание по наклону и высоте, geomipmap LOD со сшивкой границ), инстансинг растительности (`FoliageInstancer`), потоковая подгрузка чанков (`WorldStreamer`), навигация NavMesh.
 * **Ввод:** Input System с картами действий и классический `Input`, геймпады, сенсорный экран.
 
 ### Скрипты на C#
 
 * C# 15 на .NET 11 / CoreCLR, компиляция Roslyn прямо в редакторе, сборки `.asmdef`.
 * `MonoBehaviour`, корутины, события столкновений, сериализуемые поля и атрибуты Inspector, `ScriptableObject`.
-* Математика в стиле Unity.Mathematics (`float3`, `quaternion`, `math`), задачи Jobs, Native-коллекции, Burst и ECS (`ZEngine.Entities`).
+* Математика в стиле Unity.Mathematics (`float3`, `quaternion`, `math`), задачи Jobs, Native-коллекции, Burst и нативное Rust-ядро ECS (`zengine-ecs`, 16 КБ SoA-чанки и двусторонний мост `GameObject ↔ Entity`) с C#-фасадом `ZEngine.Entities`, API профилирования `ZEngine.Profiling`.
 * Тесты: `[Test]`, `[TestCase]`, `[ZEngineTest]`, запуск из окна или командной строки с отчётом NUnit XML.
 
 ### Ассеты и сборка
 
 * GUID в `.meta`, кэш импорта, текстуры, модели OBJ/glTF/FBX, звук, шрифты TTF, импортёры на C#, пакеты `Packages/manifest.json`.
 * Build Settings собирает автономную папку игры с рантаймом .NET: игрокам его ставить не нужно.
-* Скрипты в сборке работают на CoreCLR или NativeAOT, есть выделенный сервер и веб-сборки.
+* Скрипты в сборке работают на CoreCLR или NativeAOT; есть выделенный сервер и веб-сборки с обрезкой сборок по членам через `ILLink` (`panic=abort` в `dist`-профилях плеера).
 
 ## Быстрый старт
 
@@ -131,7 +131,10 @@ public class Bobbing : MonoBehaviour
 
 `zengine` работает с проектами без ручной правки JSON и рассчитан на разработчиков, CI и ИИ-агентов: сцены, объекты,
 компоненты, префабы и ассеты, компиляция C# с полной диагностикой, `scripts eval` и свои команды `[CliCommand]`, тесты,
-сборка, бенчмарки, управление запущенным редактором и игрой по локальному JSON-RPC, JSON-вывод и единые коды выхода.
+сборка, бенчмарки, профайлинг (`profile capture/trace/recording/compare/memory/rdoc-capture`), моделирование (`model …`),
+управление запущенным редактором и игрой (включая `player input`) по локальному JSON-RPC с поддержкой нескольких агентов
+(`ZENGINE_SESSION`, `ZENGINE_AGENT`, `ZENGINE_IF_MATCH_REV`, `batch.apply`, `lease.*`, `agent.*`, `events.poll`, шардинг сцен),
+JSON-вывод и единые коды выхода.
 
 ```bat
 zengine.exe -p C:\Games\MyGame scripts compile     rem ошибки C# с файлом и строкой
@@ -173,7 +176,7 @@ zengine.exe commands                               rem список всех к�
 | [Онлайн-вики C# API](https://gitflic.ru/project/batir2006/zengine/wiki) | справочник по всем публичным типам `ZEngine.dll` и руководства по скриптингу |
 | [BUILD.md](docs/BUILD.md) | сборка на Windows и Linux, поставка, NativeAOT, веб, тесты, бенчмарки |
 | [SCRIPTING.md](docs/SCRIPTING.md) | справочник по скриптам на C# |
-| [MODELING.md](docs/MODELING.md), [MODELING-STUDIO.md](docs/MODELING-STUDIO.md), [MODELING-WORKFLOWS.md](docs/MODELING-WORKFLOWS.md) | построение, скульптинг, покраска, выкройки одежды и сценарии моделирования (M-1–M-30) |
+| [MODELING.md](docs/MODELING.md), [MODELING-STUDIO.md](docs/MODELING-STUDIO.md), [MODELING-WORKFLOWS.md](docs/MODELING-WORKFLOWS.md), [MODELING-REVIEW.md](docs/MODELING-REVIEW.md), [MODELING-ASSEMBLIES.md](docs/MODELING-ASSEMBLIES.md), [MODELING-REFERENCES.md](docs/MODELING-REFERENCES.md), [MODELING-TEXTURING-PLAN.md](docs/MODELING-TEXTURING-PLAN.md), [MODELING-ROADMAP.md](docs/MODELING-ROADMAP.md) | полигональное и процедурное моделирование, скульптинг, стек материалов, покраска, выкройки, сборки, подгонка по референсам, проверка, упаковка/оптимизация игровых ассетов |
 | [CLI.md](docs/CLI.md), [CLI-REFERENCE.md](docs/CLI-REFERENCE.md) | руководство по `zengine` и справочник команд |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | устройство движка и принятые решения |
 | [TZ.md](docs/TZ.md), [COVERAGE.md](docs/COVERAGE.md) | функциональное ТЗ и покрытие его требований |
@@ -186,7 +189,7 @@ zengine.exe commands                               rem список всех к�
 | Путь | Что там |
 |---|---|
 | `rust/crates/zengine-core`, `-math`, `-platform` | базовые типы, математика, окно, ввод, задачи |
-| `zengine-scene`, `-assets`, `-project`, `-basisu`, `-basisu-encode` | сцены и компоненты, база ассетов, импорт и сжатие текстур, формат проекта |
+| `zengine-scene`, `-ecs`, `-assets`, `-project`, `-basisu`, `-basisu-encode` | сцены и компоненты, нативное ядро ECS, база ассетов, импорт и сжатие текстур, формат проекта |
 | `zengine-render`, `-shader-web`, `-gi`, `-gi-data`, `-gi-gpu`, `-ui`, `-anim` | рендер, трансляция шейдеров для веба, глобальное освещение, UI, анимация |
 | `zengine-physics`, `-cloth`, `-audio`, `-nav`, `-tilemap`, `-model` | физика, ткань, звук, навигация, тайлмапы, моделирование |
 | `zengine-script`, `-engine`, `-build` | хостинг .NET, рантайм, мост C# ↔ движок, сборка игр |

@@ -798,6 +798,10 @@ pub fn profile(g: &Global, c: &ProfileCmd) -> CliResult<Report> {
             Ok(Report::new(json!({"file": file.display().to_string()}))
                 .human(format!("Wrote recording {}", file.display())))
         }
+        ProfileCmd::Memory => client(g, &project::find(g.project.as_deref())?)?.call("memory.live", json!({})),
+        ProfileCmd::RdocCapture => {
+            client(g, &project::find(g.project.as_deref())?)?.call("render.rdoc_capture", json!({}))
+        }
         ProfileCmd::Capture { frames, out } => {
             let cl = client(g, &project::find(g.project.as_deref())?)?;
             let mut r = cl.call("profile.capture", json!({"frames": frames}))?;

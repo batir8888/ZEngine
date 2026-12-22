@@ -12,12 +12,14 @@
 
 [Кисти и покраска](MODELING-TEXTURING-PLAN.md) охватывают библиотеку, собственные отпечатки из PNG, матриц и C#, динамику мазка и [пример строчки на ремне](modeling/stitch.json).
 
+[Дорожная карта P1/P2](MODELING-ROADMAP.md) полностью реализована: процедурное моделирование (`field`, `geo_graph`, `scatter`, `panelize`, `architecture`, `foliage`, `route_cable`, `damage`), автоматическая квад-ретопология (`quad_remesh`), кривые Безье (`curve`, `curve_edit`, `curve_to_mesh`), локальное подразделение `multires`, редактируемый стек слоёв материалов (`material_layer`), кисти по путям (`paint_path`), процедурные текстуры/умные материалы/проекции/trim sheets/UV-операции/normal map по фото (`proc_texture`, `smart_material`, `project_texture`, `trim_strip`, `uv_op`, `photo_to_normal`, `build_brush`), упаковка и оптимизация игровых ассетов (`model pack`, `model optimize`), генераторы коллайдеров/сокетов/префабов/импосторов и автоматическая живая синхронизация `.zmodel` со сценой редактора.
+
 ## Архитектура и формат `.zmodel`
 
 - **Полигональное ядро (`BMesh`):** radial-edge граф с квадами, треугольниками и n-гонами, угловыми UV0/UV1, флагами рёбер (`crease`, `sharp`, `seam`), слотами материалов, именованными тегами, весами скиннинга и морф-таргетами (blend shapes), которые автоматически интерполируются при топологических операциях.
 - **Формат `.zmodel`:** регистрируется как `AssetType::Model`. Хранит части модели, стеки модификаторов, материалы, встроенные текстуры, скелет, клипы, настройки динамики, параметрические детали и опциональный декларативный JSON-рецепт. Тяжёлые сетки (>8192 вершин) автоматически сжимаются `deflate`.
 - **Чистый плеер и веб-сборки:** `zengine-player` (Desktop и Web/Wasm) не линкует `zengine-model`. При сборке игры (`build_pipeline`) каждый `.zmodel` компилируется в компактный бинарный `.glb` (кэшируется в `Library/BuildModels/`) и пакуется в `game.pak` под тем же путём/GUID.
-- **Живой редактор:** все команды `zengine model ...` и C# API `ZEngine.Modeling` при открытом редакторе обновляют ассет через `AssetDatabase::invalidate_asset` — модель во вьюпорте перерисовывается на следующем кадре.
+- **Живой редактор и синхронизация сцены:** все команды `zengine model ...` и C# API `ZEngine.Modeling` при открытом редакторе обновляют ассет через `AssetDatabase::invalidate_asset` и автоматически синхронизируют экземпляры `.zmodel` на сцене (`sync_model_instances`, `check_for_model_changes`) с сохранением `Transform` и пользовательских дочерних объектов. Инспектор `.zmodel` показывает сводку частей, материалов, слоёв, скелета и рецепта и содержит кнопки **Reload & Sync Scene** и **Export GLB**.
 
 ## Возможности ядра
 
@@ -54,6 +56,10 @@ zengine model export Assets/Models/Prop.zmodel Assets/Models/Prop.glb --json
 
 # 4. Проверка в реальном PBR-рендерере редактора
 zengine model pbr-sheet Assets/Models/Prop.zmodel Temp/prop_pbr.png --json
+
+# 5. Упаковка под бюджет draw calls/атласов и оптимизация под полигоны/текстуры
+zengine model pack Assets/Models/Prop.zmodel Assets/Models/PropPacked.glb --opts '{"max_draw_calls":2,"atlas_size":1024}' --json
+zengine model optimize Assets/Models/Prop.zmodel Assets/Models/PropOpt.glb --opts '{"max_tris":5000,"max_texture_size":1024}' --json
 ```
 
 ## Художественное моделирование

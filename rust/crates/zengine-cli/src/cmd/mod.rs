@@ -26,7 +26,8 @@ pub fn run(cli: &Cli, out: &Out) -> CliResult<Report> {
         return Err(crate::exit::CliError::new(
             Kind::Usage,
             format!(
-                "`{path}` does not run through the editor; --live is for scene, prefab, asset and project commands"
+                "`{path}` does not run through the editor; --live is for scene, prefab, asset, model, project, scripts, \
+                 cmd, schema, test list, and profile commands"
             ),
         ));
     }

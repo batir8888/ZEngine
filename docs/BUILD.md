@@ -224,7 +224,7 @@ scripts\player-web.cmd                                                 rem со�
 вдобавок нет теней, пробников отражений, compute-шейдеров (`SystemInfo.supportsComputeShaders` — false) и VFX Graph,
 а первая сборка программы с освещением занимает несколько секунд (ANGLE на Intel UHD — 5–7 с). Нет HTTP-запросов, геймпадов и буфера обмена; потоков нет — задачи (Jobs) и декодирование звука идут на основном потоке. Скрипты выполняет интерпретатор
 (без AOT), они не могут вызывать нативный код (`DllImport`, `[UnmanagedCallersOnly]`), сборки не выгружаются.
-Библиотека классов .NET не триммируется: сборка со скриптами весит около 42 МБ, без них — около 17 МБ. Исключения wasm —
+Библиотека классов .NET обрезается по членам через `ILLink` (кроме `coreAssembly`, чтобы сохранить токены icall; на демо-проекте `B3Smoke` `_framework` уменьшился с 12,73 до 10,19 МиБ, а сборки `.wasm.z` — с 5,41 до 2,88 МиБ, −46,7 %); без локальных инструментов или при `ZENGINE_WEB_IL_TRIM=0` работает откат на обрезку по графу сборок. Исключения wasm —
 стандартные (`exnref`, как у Mono в .NET 11): нужен Chrome или Edge 137+, Firefox 131+, Safari 18.4+.
 
 ## Профили cargo
@@ -235,8 +235,8 @@ scripts\player-web.cmd                                                 rem со�
 |---|---|---|
 | `dev` (`cargo build`) | повседневная разработка | свои крейты `opt-level = 1`, зависимости `opt-level = 3`; отладочная информация — только номера строк (бэктрейсы, крэш-репорты) |
 | `release` (`--release`) | редактор и `zengine` в `dist.ps1`, бенчмарки, тесты в release | обычный release без LTO, быстро пересобирается и линкуется |
-| `dist` (`--profile dist`) | плеер в `scripts\dist.ps1 -Config Release` и `players.ps1` (он уходит в игры) | fat LTO (с `codegen-units` по умолчанию, чтобы зависимости собирались параллельно): на 5–25% быстрее release |
-| `dist-thin` (`--profile dist-thin`) | плеер в `dist.ps1 -Fast` | thin LTO: линкуется в 2–3 раза быстрее fat, плеер на 1–9% медленнее fat |
+| `dist` (`--profile dist`) | плеер в `scripts\dist.ps1 -Config Release` и `players.ps1` (он уходит в игры) | fat LTO (с `codegen-units` по умолчанию, чтобы зависимости собирались параллельно), `strip = "symbols"`, `panic = "abort"` (`zengine-player.exe` 28,82 → 21,99 МБ, −23,7 %): на 5–25% быстрее release |
+| `dist-thin` (`--profile dist-thin`) | плеер в `dist.ps1 -Fast` | thin LTO, `strip = "symbols"`, `panic = "abort"`: линкуется в 2–3 раза быстрее fat, плеер на 1–9% медленнее fat |
 
 На Windows линкует `rust-lld` из тулчейна (быстрее `link.exe`). Чтобы пройти крейт отладчиком без «optimized out»,
 временно добавьте `[profile.dev.package.<крейт>]` с `opt-level = 0` и `debug = "full"`.
