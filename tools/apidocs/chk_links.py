@@ -17,10 +17,18 @@ for f in sorted(os.listdir(d)):
                 if bad < 30: print('NO_PREFIX', f, '->', t)
                 continue
             t = t[len(prefix):]
-        if ext and t.endswith(ext):
+        if ext:
+            if not t.endswith(ext):
+                bad += 1
+                if bad < 30: print('NO_EXT', f, '->', t)
+                continue
             t = t[:-len(ext)]
         if t not in names:
             bad += 1
             if bad < 30: print('BROKEN', f, '->', t)
+    no_inline = re.sub(r'`[^`]*`', '', txt)
+    for m in re.finditer(r'\[\[((?:(?!\]\]).)+)\]\]', no_inline):
+        bad += 1
+        if bad < 30: print('UNEXPANDED', f, '->', m.group(0))
 print('files', len(names), 'broken', bad)
 if bad: sys.exit(1)

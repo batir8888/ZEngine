@@ -682,7 +682,7 @@ def expand_links(text, ctx_ns='ZEngine'):
                 print('WARN unresolved link [[' + target + ']]')
                 return label or target
             return link(t['slug'], label or t['name'])
-        parts[i] = re.sub(r'\[\[([^\]]+)\]\]', rep, parts[i])
+        parts[i] = re.sub(r'\[\[((?:(?!\]\]).)+)\]\]', rep, parts[i])
     return ''.join(parts)
 
 
