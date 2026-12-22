@@ -10,8 +10,8 @@ sys.path.insert(0, S)
 import descparse
 
 OUT = sys.argv[1]
-LINK_PREFIX = os.environ.get('ZENGINE_WIKI_PREFIX', 'https://gitflic.ru/project/batir2006/zengine/wiki/')
-LINK_EXT = os.environ.get('ZENGINE_WIKI_EXT', '')   # '' -> [x](Page) ; '.md' -> [x](Page.md)
+LINK_PREFIX = os.environ.get('ZENGINE_WIKI_PREFIX', 'https://gitflic.ru/project/batir2006/zengine/wiki/page?file=')
+LINK_EXT = os.environ.get('ZENGINE_WIKI_EXT', '.md')   # '' -> [x](Page) ; '.md' -> [x](Page.md)
 REPO_NAME = 'ZEngine'
 
 api = json.load(open(os.path.join(S, 'api.json'), encoding='utf-8'))

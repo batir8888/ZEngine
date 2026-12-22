@@ -1,7 +1,7 @@
 import os, re, sys
 d = sys.argv[1]
-prefix = os.environ.get('ZENGINE_WIKI_PREFIX', 'https://gitflic.ru/project/batir2006/zengine/wiki/')
-ext = os.environ.get('ZENGINE_WIKI_EXT', '')
+prefix = os.environ.get('ZENGINE_WIKI_PREFIX', 'https://gitflic.ru/project/batir2006/zengine/wiki/page?file=')
+ext = os.environ.get('ZENGINE_WIKI_EXT', '.md')
 names = {f[:-3] for f in os.listdir(d) if f.endswith('.md')}
 bad = 0
 for f in sorted(os.listdir(d)):
