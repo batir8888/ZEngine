@@ -10,7 +10,7 @@ use bytemuck::Pod;
 use super::*;
 
 /// Batches below this many instances are drawn as chunks: a pass over them would cost more than it saves.
-pub(super) const MIN_INSTANCES: u32 = 4096;
+pub(super) const MIN_INSTANCES: u32 = 1024;
 
 pub(super) const WORKGROUP: u32 = 64;
 

@@ -266,13 +266,13 @@ Hit MakeHit(float t, uint inst, uint tri, float u, float v) {
     return h;
 }
 
-// Pushes the children of inner node `node` of `tree` that the ray meets before `maxT`, the nearer one on top (a macro:
+// Pushes the children of inner node `node` of `tree` that the ray (`rayO`, `rayInv`) meets before `maxT`, the nearer one on top (a macro:
 // a function would copy the stack in and out).
-#define PUSH_CHILDREN(tree, base, node, maxT) \
+#define PUSH_CHILDREN_AT(tree, base, node, rayO, rayInv, maxT) \
     if (sp + 2 <= STACK) { \
         uint left = node.first; \
-        float a = SlabBox(tree[(base) + left].lo, tree[(base) + left].hi, o, inv, maxT); \
-        float b = SlabBox(tree[(base) + left + 1].lo, tree[(base) + left + 1].hi, o, inv, maxT); \
+        float a = SlabBox(tree[(base) + left].lo, tree[(base) + left].hi, rayO, rayInv, maxT); \
+        float b = SlabBox(tree[(base) + left + 1].lo, tree[(base) + left + 1].hi, rayO, rayInv, maxT); \
         if (max(a, b) < FAR_T) { \
             stack[sp] = a < b ? left + 1 : left; \
             sp += 1; \
@@ -283,75 +283,8 @@ Hit MakeHit(float t, uint inst, uint tri, float u, float v) {
         } \
     }
 
-// Through the mesh of instance `inst` (`o`, `d` in its space): the nearest hit into `h0`, and the nearest at `from`
-// or further into `h1`, both closer than `h1.t`.
-void MeshClosest(uint inst, Instance i, float3 o, float3 d, float from, inout Hit h0, inout Hit h1) {
-    bool tested = AlphaTested(i);
-    float3 inv = InverseDir(d);
-    uint stack[STACK];
-    stack[0] = i.root;
-    uint sp = 1;
-    while (sp > 0) {
-        sp -= 1;
-        Node n = nodes[stack[sp]];
-        if (n.count > 0) {
-            for (uint k = n.first; k < n.first + n.count; k++) {
-                float3 r = Intersect(k, o, d);
-                if (r.x <= 0.0 || r.x >= h1.t || (r.x >= h0.t && r.x < from)) {
-                    continue;
-                }
-                // Not `tested && !Solid(...)`: in HLSL 2018 both sides of && and || run, and the map of an object
-                // without one is no map.
-                if (tested) {
-                    if (!Solid(i, k, r.y, r.z)) {
-                        continue;
-                    }
-                }
-                Hit h = MakeHit(r.x, inst, k, r.y, r.z);
-                if (r.x >= from) {
-                    h1 = h;
-                }
-                if (r.x < h0.t) {
-                    h0 = h;
-                }
-            }
-        } else {
-            PUSH_CHILDREN(nodes, 0, n, h1.t)
-        }
-    }
-}
-
-// Whether the mesh of instance `i` has a solid point along the ray before `maxT`.
-bool MeshAny(Instance i, float3 o, float3 d, float maxT) {
-    bool tested = AlphaTested(i);
-    float3 inv = InverseDir(d);
-    uint stack[STACK];
-    stack[0] = i.root;
-    uint sp = 1;
-    while (sp > 0) {
-        sp -= 1;
-        Node n = nodes[stack[sp]];
-        if (n.count > 0) {
-            for (uint k = n.first; k < n.first + n.count; k++) {
-                float3 r = Intersect(k, o, d);
-                if (r.x > 0.0 && r.x < maxT) {
-                    if (!tested) {
-                        return true;
-                    }
-                    if (Solid(i, k, r.y, r.z)) {
-                        return true;
-                    }
-                }
-            }
-        } else {
-            PUSH_CHILDREN(nodes, 0, n, maxT)
-        }
-    }
-    return false;
-}
-
 // The nearest hit closer than `maxT` (h0), and the nearest at `from` or further (h1); `inst` is NONE without one.
-// `fences`: alpha tested objects count.
+// `fences`: alpha tested objects count. Uses one shared BVH stack across top and mesh levels to halve register spill.
 void Closest(float3 o, float3 d, float from, float maxT, bool fences, out Hit h0, out Hit h1) {
     h0 = MakeHit(maxT, NONE, NONE, 0.0, 0.0);
     h1 = h0;
@@ -370,23 +303,116 @@ void Closest(float3 o, float3 d, float from, float maxT, bool fences, out Hit h0
         Node n = nodes[cbTopOffset + stack[sp]];
         if (n.count > 0) {
             for (uint k = n.first; k < n.first + n.count; k++) {
+                uint flags = instances[k].flags;
+                if (!fences && (flags & CUTOUT) != 0) {
+                    continue;
+                }
                 if (SlabBox(instances[k].lo, instances[k].hi, o, inv, h1.t) >= FAR_T) {
                     continue;
                 }
                 Instance i = instances[k];
-                if (!fences && (i.flags & CUTOUT) != 0) {
-                    continue;
-                }
+                bool tested = AlphaTested(i);
                 // The direction keeps its length: t means the same in the mesh's space.
-                MeshClosest(k, i, ToLocal(i, float4(o, 1.0)), ToLocal(i, float4(d, 0.0)), from, h0, h1);
+                float3 oL = ToLocal(i, float4(o, 1.0));
+                float3 dL = ToLocal(i, float4(d, 0.0));
+                float3 invL = InverseDir(dL);
+                uint meshBase = sp;
+                if (sp < STACK) {
+                    stack[sp] = i.root;
+                    sp += 1;
+                }
+                while (sp > meshBase) {
+                    sp -= 1;
+                    Node mn = nodes[stack[sp]];
+                    if (mn.count > 0) {
+                        for (uint tk = mn.first; tk < mn.first + mn.count; tk++) {
+                            float3 r = Intersect(tk, oL, dL);
+                            if (r.x <= 0.0 || r.x >= h1.t || (r.x >= h0.t && r.x < from)) {
+                                continue;
+                            }
+                            // Not `tested && !Solid(...)`: in HLSL 2018 both sides of && and || run.
+                            if (tested) {
+                                if (!Solid(i, tk, r.y, r.z)) {
+                                    continue;
+                                }
+                            }
+                            Hit h = MakeHit(r.x, k, tk, r.y, r.z);
+                            if (r.x >= from) {
+                                h1 = h;
+                            }
+                            if (r.x < h0.t) {
+                                h0 = h;
+                            }
+                        }
+                    } else {
+                        PUSH_CHILDREN_AT(nodes, 0, mn, oL, invL, h1.t)
+                    }
+                }
             }
         } else {
-            PUSH_CHILDREN(nodes, cbTopOffset, n, h1.t)
+            PUSH_CHILDREN_AT(nodes, cbTopOffset, n, o, inv, h1.t)
         }
     }
 }
 
+// Single-hit opaque-only closest query (skips cutout foliage and avoids tracking a second `from` hit).
+Hit FirstOpaque(float3 o, float3 d, float maxT) {
+    Hit h0 = MakeHit(maxT, NONE, NONE, 0.0, 0.0);
+    if (cbTopNodes == 0) {
+        return h0;
+    }
+    float3 inv = InverseDir(d);
+    if (SlabBox(nodes[cbTopOffset].lo, nodes[cbTopOffset].hi, o, inv, maxT) >= FAR_T) {
+        return h0;
+    }
+    uint stack[STACK];
+    stack[0] = 0;
+    uint sp = 1;
+    while (sp > 0) {
+        sp -= 1;
+        Node n = nodes[cbTopOffset + stack[sp]];
+        if (n.count > 0) {
+            for (uint k = n.first; k < n.first + n.count; k++) {
+                uint flags = instances[k].flags;
+                if ((flags & CUTOUT) != 0) {
+                    continue;
+                }
+                if (SlabBox(instances[k].lo, instances[k].hi, o, inv, h0.t) >= FAR_T) {
+                    continue;
+                }
+                Instance i = instances[k];
+                float3 oL = ToLocal(i, float4(o, 1.0));
+                float3 dL = ToLocal(i, float4(d, 0.0));
+                float3 invL = InverseDir(dL);
+                uint meshBase = sp;
+                if (sp < STACK) {
+                    stack[sp] = i.root;
+                    sp += 1;
+                }
+                while (sp > meshBase) {
+                    sp -= 1;
+                    Node mn = nodes[stack[sp]];
+                    if (mn.count > 0) {
+                        for (uint tk = mn.first; tk < mn.first + mn.count; tk++) {
+                            float3 r = Intersect(tk, oL, dL);
+                            if (r.x > 0.0 && r.x < h0.t) {
+                                h0 = MakeHit(r.x, k, tk, r.y, r.z);
+                            }
+                        }
+                    } else {
+                        PUSH_CHILDREN_AT(nodes, 0, mn, oL, invL, h0.t)
+                    }
+                }
+            }
+        } else {
+            PUSH_CHILDREN_AT(nodes, cbTopOffset, n, o, inv, h0.t)
+        }
+    }
+    return h0;
+}
+
 // Whether anything is along the ray before `maxT`; `walls`: of what can make a wall only (light gets through a fence).
+// Uses one shared BVH stack across top and mesh levels to halve register spill.
 bool Occluded(float3 o, float3 d, float maxT, bool walls) {
     if (cbTopNodes == 0) {
         return false;
@@ -403,19 +429,45 @@ bool Occluded(float3 o, float3 d, float maxT, bool walls) {
         Node n = nodes[cbTopOffset + stack[sp]];
         if (n.count > 0) {
             for (uint k = n.first; k < n.first + n.count; k++) {
+                uint flags = instances[k].flags;
+                if (walls && (flags & CUTOUT) != 0) {
+                    continue;
+                }
                 if (SlabBox(instances[k].lo, instances[k].hi, o, inv, maxT) >= FAR_T) {
                     continue;
                 }
                 Instance i = instances[k];
-                if (walls && (i.flags & CUTOUT) != 0) {
-                    continue;
+                bool tested = AlphaTested(i);
+                float3 oL = ToLocal(i, float4(o, 1.0));
+                float3 dL = ToLocal(i, float4(d, 0.0));
+                float3 invL = InverseDir(dL);
+                uint meshBase = sp;
+                if (sp < STACK) {
+                    stack[sp] = i.root;
+                    sp += 1;
                 }
-                if (MeshAny(i, ToLocal(i, float4(o, 1.0)), ToLocal(i, float4(d, 0.0)), maxT)) {
-                    return true;
+                while (sp > meshBase) {
+                    sp -= 1;
+                    Node mn = nodes[stack[sp]];
+                    if (mn.count > 0) {
+                        for (uint tk = mn.first; tk < mn.first + mn.count; tk++) {
+                            float3 r = Intersect(tk, oL, dL);
+                            if (r.x > 0.0 && r.x < maxT) {
+                                if (!tested) {
+                                    return true;
+                                }
+                                if (Solid(i, tk, r.y, r.z)) {
+                                    return true;
+                                }
+                            }
+                        }
+                    } else {
+                        PUSH_CHILDREN_AT(nodes, 0, mn, oL, invL, maxT)
+                    }
                 }
             }
         } else {
-            PUSH_CHILDREN(nodes, cbTopOffset, n, maxT)
+            PUSH_CHILDREN_AT(nodes, cbTopOffset, n, o, inv, maxT)
         }
     }
     return false;
@@ -651,8 +703,11 @@ void CSTrace(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     uint at = c * PROBES + min(slot, PROBES - 1);
     if (dir == 0) {
         int4 st = asint(light[at * PROBE_STRIDE + 4]);
-        gsStamp[local] = all(st.xyz == w) ? st : int4(w, 0);
-        gsMask[local] = 0;
+        bool isNew = !all(st.xyz == w) || st.w == 0;
+        gsStamp[local] = isNew ? int4(w, 0) : st;
+        float cwW = isNew ? -1.0 : light[at * PROBE_STRIDE + 5].w;
+        // Cached 8-bit coarse-grid visibility mask lives in bits 3..10 of cw.w (bits 0..2 hold flat axes, < 0: rescan).
+        gsMask[local] = cwW >= 0.0 ? ((uint(cwW) >> 3) & 255u) : 0u;
         for (uint a = 0; a < 3; a++) {
             gsWallSum[local][a] = 0;
             gsWallHits[local][a] = 0;
@@ -672,27 +727,25 @@ void CSTrace(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
             float3 u = float3(axis == 2, axis == 0, axis == 1);
             float3 v = float3(axis == 1, axis == 2, axis == 0);
             float3 start = p + (u * ((ray & 1) != 0 ? 0.75 : 0.25) + v * ((ray & 2) != 0 ? 0.75 : 0.25)) * spacing;
-            Hit h0;
-            Hit h1;
-            Closest(start, along, 0.0, spacing, false, h0, h1);
+            Hit h0 = FirstOpaque(start, along, spacing);
             if (h0.inst != NONE) {
                 InterlockedAdd(gsWallSum[local][axis], uint(h0.t / spacing * 65536.0));
                 InterlockedAdd(gsWallHits[local][axis], 1u);
                 InterlockedMin(gsWallNear[local][axis], asuint(h0.t));
                 InterlockedMax(gsWallFar[local][axis], asuint(h0.t));
             } else {
-                Closest(start, along, 0.0, FAR_T, true, h0, h1);
-                // In another wall, which this one meets in a corner.
+                h0 = FirstOpaque(start, along, FAR_T);
+                // In another wall, which this one meets in a corner (opaque meshes only; cutout hits were ignored).
                 if (h0.inst != NONE) {
-                    if ((instances[h0.inst].flags & CUTOUT) == 0 && Look(h0, start, along).back) {
+                    if (Look(h0, start, along).back) {
                         InterlockedAdd(gsWallHits[local][axis], 1u << 8);
                     }
                 }
             }
         }
     }
-    // Which of the next grid's probes around it its rays could reach.
-    if (active && c + 1 < CASCADES) {
+    // Which of the next grid's probes around it its rays could reach (only rescanned when walls are scanned).
+    if (lookForWalls && c + 1 < CASCADES) {
         float3 base = floor(float3(w) * (spacing / cbGrid[c + 1].x));
         for (uint k = dir; k < 8; k += dirs) {
             float3 to = (base + float3(k & 1, (k >> 1) & 1, k >> 2)) * cbGrid[c + 1].x - p;
@@ -723,7 +776,7 @@ void CSTrace(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
                 flat |= 1u << a;
             }
         }
-        found.w = float(flat);
+        found.w = float(flat | ((gsMask[local] & 255u) << 3));
         light[at * PROBE_STRIDE + 5] = found;
     }
 
@@ -975,7 +1028,7 @@ void CSTexels(uint3 id : SV_DispatchThreadID) {
     if (Traced(at, w)) {
         float4 cw = light[at * PROBE_STRIDE + 5];
         wall.xyz = cw.xyz;
-        uint flat = uint(cw.w < 0.0 ? max(-cw.w - 1.0, 0.0) : cw.w);
+        uint flat = uint(cw.w < 0.0 ? max(-cw.w - 1.0, 0.0) : cw.w) & 7u;
         float strength = 0.0;
         bool inner = all(cell + 1 < int3(NX, NY, NZ));
         for (uint axis = 0; axis < 3 && inner; axis++) {

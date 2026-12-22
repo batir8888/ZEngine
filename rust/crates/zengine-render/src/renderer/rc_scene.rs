@@ -40,6 +40,8 @@ pub(crate) const BOXES: usize = 8;
 const MOST_INSTANCES: usize = 20_000;
 /// Instances' object ids have this bit, the rest are the batch and the instance in it.
 const INSTANCE_ID: u64 = 1 << 63;
+/// Chunked custom-shader instances' object ids (disjoint from plain records and `INSTANCE_ID`).
+const CUSTOM_INSTANCE_ID: u64 = 1 << 62;
 /// Triangles of a mesh at most (larger ones are left out).
 const MAX_TRIANGLES: usize = 4_000_000;
 /// Triangles the pools keep for meshes no longer used before they are made again from those in use.
@@ -513,6 +515,21 @@ impl Gather {
                 tint: r.tint,
                 world: r.world,
             });
+        }
+        for (at, b) in draws.tail_rt_batches().iter().enumerate() {
+            let (albedo_map, emission_map) = b.mat.as_ref().map_or((None, None), |m| self.maps_of(db, m));
+            for (j, w) in b.matrices.iter().enumerate() {
+                let tint = b.tints.get(j).copied().unwrap_or(Color::WHITE);
+                out.push(RtObject {
+                    id: CUSTOM_INSTANCE_ID | (at as u64) << 32 | j as u64,
+                    mesh: b.mesh.clone(),
+                    material: b.mat.clone(),
+                    albedo_map: albedo_map.clone(),
+                    emission_map: emission_map.clone(),
+                    tint,
+                    world: *w,
+                });
+            }
         }
         self.add_instances(db, world, &mut out);
         out

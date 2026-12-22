@@ -113,6 +113,9 @@ pub(super) struct ScenePass<B: OwnBackend> {
     slices: [Option<ObjectId>; LOCAL_SHADOW_SLICES],
     /// What each slice was last drawn from.
     drawn_slices: [crate::renderer::LocalSlice; LOCAL_SHADOW_SLICES],
+    /// What each directional cascade was last drawn from (`view_proj`, draw-list version, map size, frame).
+    drawn_cascades: [([f32; 16], u64, u32, u64); SHADOW_CASCADES],
+    shadow_frame: u64,
     /// The sky of automatic lighting.
     auto_sky: Option<AutoSky>,
     /// The probe grids of the scene's baked lighting.
@@ -224,6 +227,8 @@ impl<B: OwnBackend> ScenePass<B> {
             holders: FastMap::default(),
             slices: [None; LOCAL_SHADOW_SLICES],
             drawn_slices: [Default::default(); LOCAL_SHADOW_SLICES],
+            drawn_cascades: [([0.0; 16], u64::MAX, 0, 0); SHADOW_CASCADES],
+            shadow_frame: 0,
             auto_sky: None,
             baked: None,
             probes: Default::default(),
@@ -405,6 +410,7 @@ impl<B: OwnBackend> State<B> {
             draws: draw_list,
             other_draws,
             gathers,
+            shaders,
             bindless_on,
             lightmap_stream_distance,
             ..
@@ -541,7 +547,24 @@ impl<B: OwnBackend> State<B> {
             }
             Some(buffers[k].clone())
         };
-        draw_list.update_tail(db, scene, (vp.camera_pos, vp.proj.m[1][1]), &mut gpu_mesh, Some(&mut upload_chunks));
+        let mut can_chunk_custom = |db: &mut AssetDatabase, m: &Material| -> bool {
+            shaders.load(db, &m.shader).is_some_and(|s| {
+                s.errors.is_empty()
+                    && !s.transparent()
+                    && s.instanced_forward()
+                    && !s.forward_reads_tint()
+                    && (!s.casts_shadows()
+                        || (s.shadow_caster().is_some_and(|(_, p)| p.instancing) && !s.shadow_reads_tint()))
+            })
+        };
+        draw_list.update_tail(
+            db,
+            scene,
+            (vp.camera_pos, vp.proj.m[1][1]),
+            &mut gpu_mesh,
+            Some(&mut upload_chunks),
+            &mut can_chunk_custom,
+        );
         for (buffer, mut data) in written {
             list.write_buffer(&buffer, 0, bytemuck::cast_slice(&data))?;
             data.clear();
@@ -994,6 +1017,8 @@ impl<B: OwnBackend> State<B> {
             pass.cascades.as_ref(),
             pass.local.as_ref(),
             &mut pass.drawn_slices,
+            &mut pass.drawn_cascades,
+            &mut pass.shadow_frame,
             &mut pass.cull,
             visible,
             timers,
@@ -1174,6 +1199,13 @@ impl<B: OwnBackend> State<B> {
             lm_inst,
             lit,
             skinned,
+            shadow: &pass.shadow,
+            shadow_cutout: &pass.shadow_cutout,
+            shadow_cutout_bindless: pass
+                .shadow_cutout_bindless
+                .as_ref()
+                .filter(|_| bindless_on && material_ids.is_some()),
+            cutouts: &cutouts,
             sky: &pass.sky,
             samplers: custom_samplers,
             white: &pass.white,

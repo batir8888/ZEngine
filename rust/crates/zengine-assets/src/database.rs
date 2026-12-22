@@ -752,6 +752,26 @@ impl AssetDatabase {
         mesh
     }
 
+    /// Returns the cached terrain mesh (LOD 0 or geomipmap LOD) without mutating the `Terrain` component.
+    pub fn cached_terrain_mesh(
+        &self,
+        component: ObjectId,
+        revision: u32,
+        mesh_dirty: bool,
+        lod: u32,
+        neighbor_lods: [u32; 4],
+    ) -> Option<Arc<Mesh>> {
+        if lod == 0 && neighbor_lods == [0; 4] {
+            if mesh_dirty {
+                return None;
+            }
+            self.terrain_meshes.get(&component).filter(|(rev, _)| *rev == revision).map(|(_, m)| m.clone())
+        } else {
+            let key = (component, lod, neighbor_lods);
+            self.terrain_lod_meshes.get(&key).filter(|(rev, _)| *rev == revision).map(|(_, m)| m.clone())
+        }
+    }
+
     /// Mesh of a Terrain component, rebuilt when its heights change (picking and bounds).
     pub fn terrain_mesh(&mut self, component: ObjectId, terrain: &mut zengine_scene::components::Terrain) -> Arc<Mesh> {
         if let Some((rev, m)) = self.terrain_meshes.get(&component)

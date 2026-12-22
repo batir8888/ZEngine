@@ -12,11 +12,11 @@ use super::super::timers::{Span, Timers};
 use super::super::*;
 use super::items::{Culling, Draw, Part, PoolKey, PooledLmRuns, PooledRuns};
 use super::resources::{
-    CustomSamplers, DrawList, MESH_SRVS, MaterialBinds, NO_PAGE, OwnLightmapMesh, OwnLightmaps, OwnMesh, SceneViews,
-    TextureSamplers, custom_binds,
+    CustomSamplers, CutoutBinds, DrawList, MESH_SRVS, MaterialBinds, NO_PAGE, OwnLightmapMesh, OwnLightmaps, OwnMesh,
+    SceneViews, TextureSamplers, custom_binds,
 };
 use super::shadows::multi_draw_casters;
-use crate::cb::InstanceData;
+use crate::cb::{InstanceData, ObjectCb};
 use crate::renderer::custom_material;
 use crate::renderer::frame::{self, Item};
 use crate::renderer::light_clusters;
@@ -53,6 +53,10 @@ pub(super) struct ForwardPrograms<'a, B: OwnBackend> {
     pub(super) lm_inst: Option<&'a Program>,
     pub(super) lit: &'a Program,
     pub(super) skinned: &'a Program,
+    pub(super) shadow: &'a Program,
+    pub(super) shadow_cutout: &'a Program,
+    pub(super) shadow_cutout_bindless: Option<&'a Program>,
+    pub(super) cutouts: &'a CutoutBinds<B>,
     pub(super) sky: &'a Program,
     pub(super) samplers: CustomSamplers<B>,
     pub(super) white: &'a View,
@@ -202,7 +206,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             let buffers = if c.lod_count > 1 {
                 cull.cull_multi_lod(list, device, r, view_proj, vp.camera_pos, vp.proj.m[1][1])?
             } else {
-                match occluding.as_mut().filter(|_| i < unculled_item) {
+                let occludable = it.shader.as_ref().is_none_or(|s| s.occludable(false));
+                match occluding.as_mut().filter(|_| occludable && i < unculled_item) {
                     Some(v) => v.batch(device, list, cull, r, r.index_count, view_proj)?,
                     None => cull.cull(list, device, r, r.index_count, view_proj)?,
                 }
@@ -221,6 +226,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         let r = draws[it.rec].r;
         r.skin.is_none() && r.gpu.uv1.is_some() && (it.mat.uv1_maps != 0 || it.mat.style.is_some_and(|s| s.flow_uv1))
     };
+    let mut forward_reads_tint: FastMap<usize, bool> = FastMap::default();
+    for it in opaque {
+        if let Some(s) = it.shader.as_ref() {
+            forward_reads_tint.entry(Arc::as_ptr(s) as usize).or_insert_with(|| s.forward_reads_tint());
+        }
+    }
     let same = |a: &Item, b: &Item| {
         let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
         match (&ra.instances, &rb.instances) {
@@ -244,10 +255,14 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                        ra: &crate::renderer::draw_list::Rec<super::resources::OwnDraws<B>>,
                        rb: &crate::renderer::draw_list::Rec<super::resources::OwnDraws<B>>| {
             ra.tint == rb.tint
-                || (a.shader.is_none()
-                    && b.shader.is_none()
-                    && cb::tint_packable(ra.tint)
-                    && cb::tint_packable(rb.tint))
+                || match (&a.shader, &b.shader) {
+                    (None, None) => cb::tint_packable(ra.tint) && cb::tint_packable(rb.tint),
+                    (Some(sa), Some(sb)) => {
+                        Arc::ptr_eq(sa, sb)
+                            && !forward_reads_tint.get(&(Arc::as_ptr(sa) as usize)).copied().unwrap_or(true)
+                    }
+                    _ => false,
+                }
         };
         !capturing
             && custom_material::share_run(a, b, ra, rb)
@@ -329,7 +344,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 Some(s) => {
                     let lightmap = lightmap.as_ref().map(|lm| lm.scale_offset);
                     custom_context.textures.streaming.hint = cover.hint(it.mat);
-                    custom_context.run(&main_targets, s, it.mat, r, run.len() > 1, lightmap)
+                    custom_context.run(&main_targets, s, it.mat, r, run.len() > 1 || r.instances.is_some(), lightmap)
                 }
                 None => Ok(None),
             }
@@ -341,6 +356,31 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             *lightmap = None;
         }
     }
+    let prepass_allowed = !overdraw && !capturing && targets.draw_mode == DrawMode::Shaded && !B::SUPPORTS_BUNDLES;
+    let zprepass_customs: Vec<Option<custom::CustomRun<B>>> = runs
+        .iter()
+        .zip(&lightmapped)
+        .zip(&customs)
+        .map(|((&(run, transparent), lightmap), custom)| {
+            if !prepass_allowed || transparent || lightmap.is_some() {
+                return Ok(None);
+            }
+            let (Some(c), r) = (custom.as_ref(), draws[run[0].rec].r) else { return Ok(None) };
+            if r.skin.is_some()
+                || r.deformed_vertices.is_some()
+                || !c.material.grabs.is_empty()
+                || c.material.feedback.is_some()
+                || !c.shader.zprepass_compatible()
+            {
+                return Ok(None);
+            }
+            let it = &run[0];
+            custom_context.textures.streaming.hint = StreamHint::Ignore;
+            let res = custom_context.caster(&c.shader, it.mat, r, run.len() > 1 || r.instances.is_some());
+            custom_context.textures.streaming.hint = StreamHint::Full;
+            res
+        })
+        .collect::<Result<_, String>>()?;
     // Instanced runs of built-in materials whose meshes lie in the pool: drawn from its page, so that neighbouring
     // runs of a material (or across materials when bindless is on) go by one multi-draw ([`PooledRuns`], backlog G-3).
     let mat_id_of = |run: &[Item]| -> Option<u32> { item_mat_id(&run[0]) };
@@ -533,13 +573,14 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                          overlay: bool| {
         let counted = *stats;
         // The draws come sorted by material: its state is bound when it changes, a mesh's buffers when that does.
-        let mut bound_mat: Option<(usize, bool, u8)> = None;
+        let mut bound_mat: Option<(usize, bool, u8, bool)> = None;
         let mut bound_lm_atlas: Option<usize> = None;
         let mut bound_mesh: Option<u64> = None;
         let (mut section, mut started) = (timers.begin(list, "GPU.Opaque"), std::time::Instant::now());
         let mut blending = false;
         let mut alpha_started = false;
         let mut waiting: Option<PooledRuns<'_, B>> = None;
+        let mut waiting_eq = false;
         let mut waiting_lm: Option<PooledLmRuns<'_, B>> = None;
 
         // WebGPU render bundle fast-path for the static opaque slice of `these`.
@@ -643,7 +684,295 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             }
         }
 
+        // Depth prepass: solid opaque geometry first (PS=None) to Early-Z cull alpha-cutout foliage drawn second,
+        // so overlapping leaves/grass shade each visible pixel once with Equal-Z.
+        let mut prepassed = vec![false; these.len()];
+        if prepass_allowed && !overlay && opaque_end > start_k {
+            let z_span = timers.begin(list, "GPU.ZPrepass");
+            let mut prepassed_batches: SmallVec<[(u32, u8); 4]> = SmallVec::new();
+            list.set_targets(&[], Some(targets.depth));
+            for pass_cutout in [false, true] {
+                for (k, &(run, _)) in these[..opaque_end].iter().enumerate().skip(start_k) {
+                    let (it, r) = (&run[0], draws[run[0].rec].r);
+                    let is_custom = zprepass_customs.get(k).and_then(Option::as_ref).is_some();
+                    let is_cutout = is_custom || it.mat.blend_mode == 1;
+                    if is_cutout != pass_cutout {
+                        continue;
+                    }
+                    let late = part == Part::Late && k < unculled;
+                    let chunked = r.instances.is_some();
+                    let batch = batch_of(run);
+                    if batch.is_some()
+                        && let Some(c) = r.instances.as_ref()
+                    {
+                        let key = (c.batch, c.lod);
+                        if prepassed_batches.contains(&key) {
+                            prepassed[k] = true;
+                            continue;
+                        }
+                        prepassed_batches.push(key);
+                    }
+                    let plan = plans.get(k).filter(|_| !chunked || batch.is_some() || k < unculled);
+                    let drawn = match (plan, batch) {
+                        (_, Some(_)) | (None, _) => true,
+                        (Some(Culling::Plain), _) => !late,
+                        (Some(Culling::Indirect(_, step, _)), _) => late || *step != Step::Late,
+                        (Some(Culling::Chunks(c)), _) => c.iter().any(|i| i.is_some() == late),
+                    };
+                    if !drawn {
+                        continue;
+                    }
+                    let lightmap = lightmapped[k].as_ref();
+                    if let Some(zc) = zprepass_customs.get(k).and_then(Option::as_ref) {
+                        list.set_constants(1, bytemuck::bytes_of(&zc.object))?;
+                        let props = zc.props.as_deref().unwrap_or(&zc.material.props);
+                        list.set_constants(2, bytemuck::cast_slice(props))?;
+                        let textures = zc.textures.as_ref().unwrap_or(&zc.material.textures);
+                        let black = programs.custom_black.as_own::<B>().ok_or("a texture of another renderer")?;
+                        let (binds, samplers) = custom_binds::<B>(&programs.samplers, black, textures)?;
+                        list.set_samplers(&samplers)?;
+                        list.set_resources(&binds)?;
+                        let mesh = &*r.gpu;
+                        list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+                        list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                        let n = run.len() as u32;
+                        let mut indirect = None;
+                        if batch.is_none()
+                            && !chunked
+                            && let Some(Culling::Indirect(offset, step, stream)) = plan
+                        {
+                            let view = view.expect("culling on");
+                            indirect = Some((view, if late && *step == Step::Both { offset + RECORD } else { *offset }));
+                            if *stream {
+                                list.set_vertex_buffer(1, view.output(), 0);
+                            }
+                        }
+                        if batch.is_none()
+                            && !chunked
+                            && n > 1
+                            && !matches!(plan, Some(Culling::Indirect(_, _, true)))
+                        {
+                            instances.clear();
+                            instances.extend(run.iter().map(|it| {
+                                let rr = draws[it.rec].r;
+                                InstanceData::new(&rr.world, Some(&rr.normal))
+                            }));
+                            list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                        }
+                        for p in &zc.material.passes {
+                            let mut pkey = p.key.clone();
+                            pkey.depth = Some(DEPTH_FORMAT);
+                            pkey.reversed_z = true;
+                            pkey.color = None;
+                            pkey.depth_only_fragment = true;
+                            pkey.depth_mode = DepthMode::TestWrite;
+                            pkey.depth_bias = 0;
+                            pkey.slope_bias_milli = 0;
+                            list.set_pipeline(pipelines.get(device, &p.program.program, &pkey)?);
+                            if let Some((visible, args)) = batch {
+                                let c = r.instances.as_ref().expect("chunk");
+                                let (vb_off, args_off) = if c.lod_count > 1 {
+                                    (
+                                        c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                        c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE,
+                                    )
+                                } else {
+                                    (0, if late { RECORD } else { 0 })
+                                };
+                                list.set_vertex_buffer(1, visible, vb_off);
+                                list.draw_indexed_indirect(args, args_off);
+                            } else {
+                                match plan {
+                                    None if chunked => {
+                                        draw_list
+                                            .chunk_runs(run.iter().map(|x| draws[x.rec].slot as usize), &mut chunk_runs);
+                                        for &(rec, first, count) in &chunk_runs {
+                                            let buffer = &draw_list[rec].instances.as_ref().expect("chunk").buffer;
+                                            list.set_vertex_buffer(
+                                                1,
+                                                buffer,
+                                                first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                            );
+                                            list.draw_indexed(mesh.indices, count, 0, 0, 0);
+                                        }
+                                    }
+                                    Some(Culling::Chunks(chunks)) => {
+                                        for (x, ind) in run.iter().zip(chunks).filter(|c| c.1.is_some() == late) {
+                                            let c = draws[x.rec].r.instances.as_ref().expect("a chunk");
+                                            list.set_vertex_buffer(
+                                                1,
+                                                &c.buffer,
+                                                c.first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                            );
+                                            match (ind, view) {
+                                                (Some(offset), Some(view)) => {
+                                                    list.draw_indexed_indirect(view.args(), *offset)
+                                                }
+                                                _ => list.draw_indexed(mesh.indices, c.count, 0, 0, 0),
+                                            }
+                                        }
+                                    }
+                                    _ => match indirect {
+                                        Some((view, offset)) => list.draw_indexed_indirect(view.args(), offset),
+                                        None => list.draw_indexed(r.index_count, n, r.first_index, 0, 0),
+                                    },
+                                }
+                            }
+                        }
+                        prepassed[k] = true;
+                        continue;
+                    }
+                    if customs.get(k).and_then(Option::as_ref).is_some()
+                        || lightmap.is_some()
+                        || r.skin.is_some()
+                        || r.deformed_vertices.is_some()
+                        || lod_fade.contains_key(&r.go)
+                        || uses_uv1(it)
+                        || it.mat.blend_mode == 2
+                    {
+                        continue;
+                    }
+                    let cutout = it.mat.blend_mode == 1;
+                    let mat_key = Arc::as_ptr(it.mat) as usize;
+                    let pool = pooled.get(k).copied().unwrap_or(false)
+                        && matches!(plan, None | Some(Culling::Plain | Culling::Indirect(_, Step::Both, true)));
+                    let bindless_id = if pool { mat_id_of(run) } else { None };
+                    let use_bindless_cutout = cutout
+                        && bindless_id.is_some()
+                        && programs.shadow_cutout_bindless.is_some()
+                        && scene_views.materials.is_some();
+                    if cutout && !use_bindless_cutout && !programs.cutouts.contains_key(&mat_key) {
+                        continue;
+                    }
+                    if cutout && !use_bindless_cutout && !run.iter().all(|x| Arc::ptr_eq(x.mat, it.mat)) {
+                        continue;
+                    }
+                    let per_instance_tint =
+                        !chunked && run.iter().all(|x| x.shader.is_none() && cb::tint_packable(draws[x.rec].r.tint));
+                    let program = if !cutout {
+                        programs.shadow
+                    } else if use_bindless_cutout {
+                        programs.shadow_cutout_bindless.expect("checked")
+                    } else {
+                        programs.shadow_cutout
+                    };
+                    let mut key = PipelineKey::with_id(program.id, VertexKind::MeshInstanced, None, Some(DEPTH_FORMAT));
+                    key.depth_only_fragment = cutout;
+                    key.depth_mode = DepthMode::TestWrite;
+                    key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
+                    list.set_pipeline(pipelines.get(device, program, &key)?);
+                    if cutout {
+                        let mut o = ObjectCb::zeroed();
+                        o.world = cb::mat(&Mat4::IDENTITY);
+                        o.tint = if per_instance_tint || use_bindless_cutout { [1.0; 4] } else { cb::color(r.tint) };
+                        list.set_constants(1, bytemuck::bytes_of(&o))?;
+                        if use_bindless_cutout {
+                            let (mat_buf, mat_range) = scene_views.materials.expect("checked");
+                            let mut binds: [OwnBind<'_, B>; MESH_SRVS] = [Bind::None; MESH_SRVS];
+                            binds[34] = Bind::Buffer(mat_buf, mat_range);
+                            list.set_resources(&binds)?;
+                            list.set_samplers(&[materials[&mat_key].sampler])?;
+                        } else {
+                            let (cb, albedo, sampler) = &programs.cutouts[&mat_key];
+                            list.set_constants(2, bytemuck::bytes_of(cb))?;
+                            let white_view = programs.white.as_own::<B>().ok_or("a texture of another renderer")?;
+                            let albedo =
+                                albedo.as_ref().and_then(View::as_own::<B>).map_or(white_view.as_ref(), |v| v.as_ref());
+                            list.set_resources(&[Bind::Texture(albedo)])?;
+                            list.set_samplers(&[*sampler])?;
+                        }
+                    }
+                    let mesh = &*r.gpu;
+                    let indirect_pooled = pool && matches!(plan, Some(Culling::Indirect(_, _, _)));
+                    list.set_vertex_buffer(0, &mesh.vb, if indirect_pooled { 0 } else { mesh.vb_offset() });
+                    list.set_index_buffer(&mesh.ib, if indirect_pooled { 0 } else { mesh.ib_offset() }, true);
+                    if let Some((visible, args)) = batch {
+                        let c = r.instances.as_ref().expect("chunk");
+                        let (vb_off, args_off) = if c.lod_count > 1 {
+                            (
+                                c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE,
+                            )
+                        } else {
+                            (0, if late { RECORD } else { 0 })
+                        };
+                        list.set_vertex_buffer(1, visible, vb_off);
+                        list.draw_indexed_indirect(args, args_off);
+                    } else {
+                        match plan {
+                            None if chunked => {
+                                draw_list.chunk_runs(run.iter().map(|x| draws[x.rec].slot as usize), &mut chunk_runs);
+                                for &(rec, first, count) in &chunk_runs {
+                                    let buffer = &draw_list[rec].instances.as_ref().expect("chunk").buffer;
+                                    list.set_vertex_buffer(
+                                        1,
+                                        buffer,
+                                        first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                    );
+                                    list.draw_indexed(mesh.indices, count, 0, 0, 0);
+                                }
+                            }
+                            Some(Culling::Chunks(chunks)) => {
+                                for (x, indirect) in run.iter().zip(chunks).filter(|c| c.1.is_some() == late) {
+                                    let c = draws[x.rec].r.instances.as_ref().expect("a chunk");
+                                    list.set_vertex_buffer(
+                                        1,
+                                        &c.buffer,
+                                        c.first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                    );
+                                    match (indirect, view) {
+                                        (Some(offset), Some(view)) => list.draw_indexed_indirect(view.args(), *offset),
+                                        _ => list.draw_indexed(mesh.indices, c.count, 0, 0, 0),
+                                    }
+                                }
+                            }
+                            Some(Culling::Indirect(offset, step, stream)) => {
+                                let view = view.expect("culling on");
+                                if *stream {
+                                    list.set_vertex_buffer(1, view.output(), 0);
+                                } else {
+                                    instances.clear();
+                                    instances.extend(run.iter().map(|x| {
+                                        let rr = draws[x.rec].r;
+                                        let tint = if per_instance_tint { rr.tint } else { Color::WHITE };
+                                        InstanceData::with_tint(&rr.world, None, tint)
+                                    }));
+                                    list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                                }
+                                let offset = if late && *step == Step::Both { offset + RECORD } else { *offset };
+                                list.draw_indexed_indirect(view.args(), offset);
+                            }
+                            _ => {
+                                instances.clear();
+                                if use_bindless_cutout {
+                                    instances.extend(run.iter().map(|x| {
+                                        let rr = draws[x.rec].r;
+                                        let mid = item_mat_id(x).unwrap_or(0);
+                                        let tint = if per_instance_tint { rr.tint } else { Color::WHITE };
+                                        InstanceData::with_material_tint(&rr.world, None, mid, tint)
+                                    }));
+                                } else {
+                                    instances.extend(run.iter().map(|x| {
+                                        let rr = draws[x.rec].r;
+                                        let tint = if per_instance_tint { rr.tint } else { Color::WHITE };
+                                        InstanceData::with_tint(&rr.world, None, tint)
+                                    }));
+                                }
+                                list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                                list.draw_indexed(r.index_count, run.len() as u32, r.first_index, 0, 0);
+                            }
+                        }
+                    }
+                    prepassed[k] = true;
+                }
+            }
+            timers.end(list, z_span);
+            set_main_targets::<B>(list, targets);
+        }
+
+        let mut drawn_batches: SmallVec<[(u32, u8); 4]> = SmallVec::new();
         for (k, &(run, transparent_pass)) in these.iter().enumerate().skip(start_k) {
+            let eq = prepassed[k];
             if (transparent_pass || k >= unculled) && part == Part::Early {
                 break;
             }
@@ -759,7 +1088,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     "Skinned mesh"
                 } else if shader.is_some() {
                     "Custom shader"
-                } else if bound_mat.is_some_and(|(m, _, _)| m != mat_ptr) {
+                } else if bound_mat.is_some_and(|(m, _, _, _)| m != mat_ptr) {
                     "Material changed"
                 } else if bound_mesh.is_some_and(|m| m != mesh_ptr as u64) {
                     "Mesh changed"
@@ -834,7 +1163,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 stats.triangles += tris * objects * passes;
                 stats.vertices += r.index_count as i32 * objects * passes;
                 let mat_ptr = Arc::as_ptr(it.mat) as usize;
-                if bound_mat.is_none_or(|(m, _, _)| m != mat_ptr) {
+                if bound_mat.is_none_or(|(m, _, _, _)| m != mat_ptr) {
                     stats.set_pass_calls += passes;
                 }
                 if r.skin.is_some() {
@@ -996,7 +1325,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 bound_mesh = None;
             }
             if let Some(w) = waiting.take() {
-                if pool && w.joins(pool_key, &pool_object, pool_args) {
+                if pool && waiting_eq == eq && w.joins(pool_key, &pool_object, pool_args) {
                     waiting = Some(w);
                 } else {
                     w.draw(list)?;
@@ -1020,6 +1349,15 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 continue;
             }
             if let Some(c) = custom {
+                if batch.is_some()
+                    && let Some(ir) = r.instances.as_ref()
+                {
+                    let key = (ir.batch, ir.lod);
+                    if drawn_batches.contains(&key) {
+                        continue;
+                    }
+                    drawn_batches.push(key);
+                }
                 list.set_constants(1, bytemuck::bytes_of(&c.object))?;
                 let props = c.props.as_deref().unwrap_or(&c.material.props);
                 list.set_constants(2, bytemuck::cast_slice(props))?;
@@ -1066,14 +1404,21 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
                 let n = run.len() as u32;
                 let mut indirect = None;
-                if let Some(Culling::Indirect(offset, step, stream)) = plan {
+                if batch.is_none()
+                    && !chunked
+                    && let Some(Culling::Indirect(offset, step, stream)) = plan
+                {
                     let view = view.expect("culling on");
                     indirect = Some((view, if late && *step == Step::Both { offset + RECORD } else { *offset }));
                     if *stream {
                         list.set_vertex_buffer(1, view.output(), 0);
                     }
                 }
-                if instanced && !matches!(plan, Some(Culling::Indirect(_, _, true))) {
+                if batch.is_none()
+                    && !chunked
+                    && instanced
+                    && !matches!(plan, Some(Culling::Indirect(_, _, true)))
+                {
                     instances.clear();
                     instances.extend(run.iter().map(|it| {
                         let r = draws[it.rec].r;
@@ -1081,10 +1426,10 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     }));
                     list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
                 }
-                for (k, p) in c.material.passes.iter().enumerate() {
+                for (pass_idx, p) in c.material.passes.iter().enumerate() {
                     // The view so far is copied before this pass (named grabs: for the first object only).
                     let mut copied = false;
-                    for grab in c.material.grabs.iter().filter(|g| g.before == k) {
+                    for grab in c.material.grabs.iter().filter(|g| g.before == pass_idx) {
                         if grab.each || !grabbed.contains(&grab.name) {
                             grabbed.push(grab.name.clone());
                             list.copy_texture(targets.target, &grab.texture);
@@ -1095,17 +1440,85 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         set_main_targets::<B>(list, targets);
                         list.set_resources(&binds)?;
                     }
-                    list.set_pipeline(pipelines.get(device, &p.program.program, &p.key)?);
+                    if eq {
+                        let mut pkey = p.key.clone();
+                        pkey.depth_mode = DepthMode::Compare(rhi::Compare::Equal, false);
+                        list.set_pipeline(pipelines.get(device, &p.program.program, &pkey)?);
+                    } else {
+                        list.set_pipeline(pipelines.get(device, &p.program.program, &p.key)?);
+                    }
                     list.set_stencil_reference(p.stencil);
-                    match indirect {
-                        Some((view, offset)) => list.draw_indexed_indirect(view.args(), offset),
-                        None => list.draw_indexed(r.index_count, n, r.first_index, 0, 0),
+                    if let Some((visible, args)) = batch {
+                        let ir = r.instances.as_ref().expect("chunk");
+                        let (vb_off, args_off) = if ir.lod_count > 1 {
+                            (
+                                ir.lod as u64 * ir.total as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                ir.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE,
+                            )
+                        } else {
+                            (0, if late { RECORD } else { 0 })
+                        };
+                        list.set_vertex_buffer(1, visible, vb_off);
+                        list.draw_indexed_indirect(args, args_off);
+                    } else {
+                        match plan {
+                            None if chunked => {
+                                draw_list.chunk_runs(run.iter().map(|it| draws[it.rec].slot as usize), &mut chunk_runs);
+                                for &(rec, first, count) in &chunk_runs {
+                                    let buffer = &draw_list[rec].instances.as_ref().expect("chunk").buffer;
+                                    list.set_vertex_buffer(
+                                        1,
+                                        buffer,
+                                        first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                    );
+                                    list.draw_indexed(mesh.indices, count, 0, 0, 0);
+                                    if pass_idx == 0 {
+                                        stats.draw_calls += passes;
+                                        stats.objects += count as i32;
+                                        stats.triangles += tris * count as i32 * passes;
+                                    }
+                                }
+                            }
+                            Some(Culling::Chunks(chunks)) => {
+                                for (it, ind) in run.iter().zip(chunks).filter(|c| c.1.is_some() == late) {
+                                    let ir = draws[it.rec].r.instances.as_ref().expect("a chunk");
+                                    list.set_vertex_buffer(
+                                        1,
+                                        &ir.buffer,
+                                        ir.first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                    );
+                                    match (ind, view) {
+                                        (Some(offset), Some(view)) => list.draw_indexed_indirect(view.args(), *offset),
+                                        _ => list.draw_indexed(mesh.indices, ir.count, 0, 0, 0),
+                                    }
+                                }
+                            }
+                            _ => match indirect {
+                                Some((view, offset)) => list.draw_indexed_indirect(view.args(), offset),
+                                None => list.draw_indexed(r.index_count, n, r.first_index, 0, 0),
+                            },
+                        }
                     }
                 }
                 if plan.is_none() {
-                    stats.draw_calls += passes;
-                    stats.objects += n as i32;
-                    stats.triangles += tris * n as i32 * passes;
+                    if batch.is_some() {
+                        let ir = r.instances.as_ref().expect("chunk");
+                        let count: i32 = if ir.lod == 0 {
+                            run.iter()
+                                .filter_map(|it| draws[it.rec].r.instances.as_ref())
+                                .map(|c| c.count as i32)
+                                .sum()
+                        } else {
+                            0
+                        };
+                        stats.draw_calls += passes;
+                        stats.objects += count;
+                        stats.triangles += tris * count * passes;
+                    } else if !chunked {
+                        stats.draw_calls += passes;
+                        stats.objects += n as i32;
+                        stats.triangles += tris * n as i32 * passes;
+                    }
                 }
                 (bound_mat, bound_lm_atlas, bound_mesh) = (None, None, None);
                 continue;
@@ -1120,6 +1533,9 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 );
                 (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
                 key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
+                if eq {
+                    key.depth_mode = DepthMode::Compare(rhi::Compare::Equal, false);
+                }
                 key.alpha_to_coverage = it.mat.blend_mode == 1 && targets.samples > 1;
                 key.wireframe = targets.draw_mode == DrawMode::Wireframe;
                 list.set_pipeline(pipelines.get(device, program, &key)?);
@@ -1141,6 +1557,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     per_instance_tint,
                 );
                 waiting = Some(w);
+                waiting_eq = eq;
                 bound_mesh = None;
                 if plan.is_none() {
                     stats.draw_calls += 1;
@@ -1152,7 +1569,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             // Between single and instanced draws of one material only the pipeline changes; a lightmapped draw
             // rebinds only when its material or lightmap atlas changes.
             let lm_atlas_ptr = lightmap.and_then(|lm| lm.atlas.as_own::<B>().map(|v| v as *const _ as usize));
-            let rebind = bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass))
+            let rebind = bound_mat.is_none_or(|(m, t, _, _)| (m, t) != (mat_key, transparent_pass))
                 || bound_lm_atlas != lm_atlas_ptr;
             let pose = r.skin.as_ref().filter(|_| lightmap.is_none());
             let use_uv1 = lightmap.is_none()
@@ -1166,8 +1583,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             } else {
                 instanced as u8
             };
-            if bound_mat != Some((mat_key, transparent_pass, kind)) {
-                bound_mat = Some((mat_key, transparent_pass, kind));
+            if bound_mat != Some((mat_key, transparent_pass, kind, eq)) {
+                bound_mat = Some((mat_key, transparent_pass, kind, eq));
                 let (program, vertex) = match kind {
                     3 => (programs.skinned, VertexKind::Skinned),
                     2 => (programs.lit, VertexKind::MeshLightmapped),
@@ -1190,6 +1607,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     if transparent_pass {
                         key.blend = Blend::Alpha;
                         key.depth_mode = DepthMode::Test; // depth test, no depth write
+                    } else if eq {
+                        key.depth_mode = DepthMode::Compare(rhi::Compare::Equal, false);
                     }
                     key.alpha_to_coverage = !transparent_pass && it.mat.blend_mode == 1 && targets.samples > 1;
                     key.wireframe = targets.draw_mode == DrawMode::Wireframe;
@@ -1238,6 +1657,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     per_instance_tint,
                 );
                 waiting = Some(w);
+                waiting_eq = eq;
                 bound_mesh = None;
                 if plan.is_none() {
                     stats.draw_calls += 1;

@@ -40,7 +40,7 @@ const RENEWED_OBJECTS: f32 = 4.0;
 const RENEWED_LIGHTS: f32 = 6.0;
 /// Rays a frame traces at most (scaled dynamically down to [`MIN_RAYS_PER_FRAME`] from `GPU.Probes` timing).
 pub(super) const RAYS_PER_FRAME: u32 = 1 << 18;
-const MIN_RAYS_PER_FRAME: u32 = 1 << 15;
+const MIN_RAYS_PER_FRAME: u32 = 1 << 12;
 #[cfg(test)]
 const TARGET_PROBE_MS: f64 = 1.5;
 const SKY_TEXELS: usize = 512;
@@ -627,6 +627,7 @@ pub(super) struct Cascades<B: OwnBackend> {
     gather: Gather,
     frame: u64,
     ray_budget: u32,
+    probe_ms_ema: Option<f64>,
 }
 
 impl<B: OwnBackend> Default for Cascades<B> {
@@ -639,6 +640,7 @@ impl<B: OwnBackend> Default for Cascades<B> {
             gather: Gather::default(),
             frame: 0,
             ray_budget: RAYS_PER_FRAME,
+            probe_ms_ema: None,
         }
     }
 }
@@ -707,9 +709,18 @@ impl<B: OwnBackend> Cascades<B> {
                 }
             }
             if timers.available() {
+                if let Some(ms) = timers.last_ms("GPU.Probes").filter(|&v| v > 0.0) {
+                    // Throttle down fast on heavy canopy probes, recover very slowly across brief empty-sky layers.
+                    let ema = match self.probe_ms_ema {
+                        Some(prev) if ms > prev => prev * 0.25 + ms * 0.75,
+                        Some(prev) => prev * 0.96 + ms * 0.04,
+                        None => ms,
+                    };
+                    self.probe_ms_ema = Some(ema);
+                }
                 self.ray_budget = adapt_ray_budget_cfg(
                     self.ray_budget,
-                    timers.last_ms("GPU.Probes"),
+                    self.probe_ms_ema,
                     vp.config.gi_max_rays_per_frame,
                     vp.config.gi_target_ms as f64,
                 );

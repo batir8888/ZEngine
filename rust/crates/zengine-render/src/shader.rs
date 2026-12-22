@@ -1103,6 +1103,145 @@ impl ShaderAsset {
             && self.forward_passes().all(|(_, p)| p.instancing)
     }
 
+    /// True when `pass` (or its shader includes) may read per-object `ObjectCB.tint`.
+    /// Conservatively returns true if any include other than `"ZEngine.hlsl"` is present.
+    pub fn pass_reads_tint(&self, pass: &ShaderPass) -> bool {
+        let includes = match &pass.origin {
+            Some((_, inc)) => inc.as_slice(),
+            None => self.includes.as_slice(),
+        };
+        for (_, code) in includes {
+            if Self::code_may_read_tint(code) {
+                return true;
+            }
+        }
+        Self::code_may_read_tint(&pass.program)
+    }
+
+    /// True when any forward pass of this shader may read `ObjectCB.tint`.
+    pub fn forward_reads_tint(&self) -> bool {
+        self.forward_passes().any(|(_, p)| self.pass_reads_tint(p))
+    }
+
+    /// True when the ShadowCaster pass of this shader may read `ObjectCB.tint`.
+    pub fn shadow_reads_tint(&self) -> bool {
+        self.shadow_caster().is_some_and(|(_, p)| self.pass_reads_tint(p))
+    }
+
+    /// True when this shader can safely populate the main depth prepass using its `ShadowCaster` pass
+    /// (opaque cutout pass with matching cull state, no stencil/grabs/bias, and identical vertex position logic).
+    pub fn zprepass_compatible(&self) -> bool {
+        if !self.errors.is_empty() || self.grabs() {
+            return false;
+        }
+        let mut fwds = self.forward_passes();
+        let Some((_, fwd)) = fwds.next() else { return false };
+        if fwds.next().is_some() {
+            return false;
+        }
+        let Some((_, sh)) = self.shadow_caster() else { return false };
+        if fwd.blend != 0
+            || fwd.ztest != 0
+            || !fwd.zwrite
+            || fwd.stencil.is_some()
+            || fwd.offset != [0.0, 0.0]
+            || sh.offset != [0.0, 0.0]
+            || sh.cull != fwd.cull
+        {
+            return false;
+        }
+        // Only prepass alpha-tested shaders where both passes clip and compute identical clip positions.
+        if !Self::code_contains_clip(&fwd.program) || !Self::code_contains_clip(&sh.program) {
+            return false;
+        }
+        let pos_fwd = Self::extract_vert_pos_lines(&fwd.program, &fwd.vertex_entry);
+        let pos_sh = Self::extract_vert_pos_lines(&sh.program, &sh.vertex_entry);
+        pos_fwd.is_some() && pos_fwd == pos_sh
+    }
+
+    fn code_contains_clip(code: &str) -> bool {
+        let bytes = code.as_bytes();
+        let n = bytes.len();
+        let mut i = 0;
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        while i < n {
+            if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(n);
+                continue;
+            }
+            if bytes[i..].starts_with(b"clip")
+                && (i == 0 || !is_ident(bytes[i - 1]))
+                && i + 4 < n
+                && !is_ident(bytes[i + 4])
+            {
+                let mut j = i + 4;
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'(' {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn extract_vert_pos_lines(code: &str, entry: &str) -> Option<Vec<String>> {
+        let start = code.find(&format!("{entry}("))?;
+        let brace = code[start..].find('{')? + start;
+        let mut depth = 0i32;
+        let mut end = brace;
+        for (off, ch) in code[brace..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = brace + off;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if end <= brace {
+            return None;
+        }
+        let body = &code[brace + 1..end];
+        let mut out = Vec::new();
+        for stmt in body.split(';') {
+            let s: String = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
+            if s.is_empty() {
+                continue;
+            }
+            if s.contains("ZEngineObjectToWorld(")
+                || s.contains("ZEngineWorldToClip(")
+                || s.contains("ZEngineObjectToClip(")
+                || s.contains(".pos=")
+                || s.contains(".pos =")
+                || s.contains("wp +=")
+                || s.contains("wp+=")
+                || s.contains("wp =")
+                || s.contains("wp=")
+                || s.contains("SV_POSITION")
+            {
+                out.push(s);
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// The ShadowCaster pass and its index.
     pub fn shadow_caster(&self) -> Option<(usize, &ShaderPass)> {
         self.passes.iter().enumerate().find(|(_, p)| p.is_shadow_caster())
@@ -1118,7 +1257,77 @@ impl ShaderAsset {
         self.keyword_sets.iter().flatten().filter(|w| *w != "_").cloned().collect()
     }
 
-    /// Active keywords for a material over the keyword sets of all passes: per set, the first enabled one (or the
+    /// True when HLSL source text (ignoring comments and strings) references the identifier `tint`
+/// or pulls in any include other than `"ZEngine.hlsl"`.
+fn code_may_read_tint(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    while i < n {
+        // Line comment
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            continue;
+        }
+        // String literal
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < n && bytes[i] != b'"' {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(n);
+            continue;
+        }
+        // Conservative check for non-engine #include directives
+        if bytes[i] == b'#' {
+            let line_start = i;
+            let mut line_end = i;
+            while line_end < n && bytes[line_end] != b'\n' {
+                line_end += 1;
+            }
+            let line = &code[line_start..line_end];
+            if let Some(rest) = line[1..].trim_start().strip_prefix("include") {
+                let inc = rest.trim();
+                let is_engine = inc.len() >= 2
+                    && (inc.starts_with('"') || inc.starts_with('<'))
+                    && inc[1..inc.len() - 1].eq_ignore_ascii_case("ZEngine.hlsl");
+                if !is_engine {
+                    return true;
+                }
+                i = line_end;
+                continue;
+            }
+        }
+        // Word-boundary identifier check for `tint`
+        if bytes[i] == b't'
+            && i + 4 <= n
+            && &bytes[i..i + 4] == b"tint"
+            && (i == 0 || !is_ident(bytes[i - 1]))
+            && (i + 4 == n || !is_ident(bytes[i + 4]))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Active keywords for a material over the keyword sets of all passes: per set, the first enabled one (or the
     /// set's default).
     pub fn resolve_keywords(&self, enabled: &BTreeSet<String>) -> Vec<String> {
         resolve_sets(&self.keyword_sets, enabled)
@@ -1685,4 +1894,90 @@ pub fn expand_includes(
     let mut out = String::new();
     go(source, file, first_line, 0, resolve, &mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod opt_tests {
+    use super::*;
+
+    fn minimal_pass(light_mode: &str, program: &str) -> ShaderPass {
+        ShaderPass {
+            light_mode: light_mode.to_owned(),
+            vertex_entry: "vert".to_owned(),
+            fragment_entry: "frag".to_owned(),
+            program: program.to_owned(),
+            zwrite: true,
+            ztest: 0,
+            blend: 0,
+            cull: 0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tint_detection_respects_comments_strings_includes_and_boundaries() {
+        assert!(!ShaderAsset::code_may_read_tint(
+            "// tint\n/* tint */ const char* s = \"tint\"; float4 tintColor = 1.0; #include \"ZEngine.hlsl\""
+        ));
+        assert!(ShaderAsset::code_may_read_tint("float4 c = tint * 2.0;"));
+        assert!(ShaderAsset::code_may_read_tint("#include \"CustomHelper.hlsl\""));
+
+        let mut s = ShaderAsset::default();
+        s.passes.push(minimal_pass("ForwardBase", "float4 frag() { return float4(1, 0, 0, 1); }"));
+        s.passes.push(minimal_pass("ShadowCaster", "float4 frag() { return tint; }"));
+        assert!(!s.forward_reads_tint());
+        assert!(s.shadow_reads_tint());
+    }
+
+    #[test]
+    fn zprepass_compatible_matches_cutout_wind_and_rejects_mismatch() {
+        let fwd_code = r#"
+            V2F vert(ZEngineAttributes v) {
+                V2F o;
+                float3 wp = ZEngineObjectToWorld(v.positionOS);
+                wp += ApplyWind(v.positionOS, wp);
+                o.wpos = wp;
+                o.pos = ZEngineWorldToClip(wp);
+                o.wnrm = ZEngineObjectToWorldNormal(v.normalOS);
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target {
+                clip(tex.a - _Cutoff);
+                return 1;
+            }
+        "#;
+        let sh_match = r#"
+            V2F vert(ZEngineAttributes v) {
+                V2F o;
+                float3 wp = ZEngineObjectToWorld(v.positionOS);
+                wp += ApplyWind(v.positionOS, wp);
+                o.wpos = wp;
+                o.pos = ZEngineWorldToClip(wp);
+                o.wnrm = float3(0, 1, 0);
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target {
+                clip(tex.a - _Cutoff);
+                return 0;
+            }
+        "#;
+        let mut s = ShaderAsset::default();
+        s.passes.push(minimal_pass("ForwardBase", fwd_code));
+        s.passes.push(minimal_pass("ShadowCaster", sh_match));
+        assert!(s.zprepass_compatible());
+
+        // Reject mismatched clip position expression.
+        s.passes[1].program = sh_match.replace("ApplyWind(v.positionOS, wp)", "0.0");
+        assert!(!s.zprepass_compatible());
+
+        // Reject non-matching cull mode.
+        s.passes[1].program = sh_match.to_owned();
+        s.passes[1].cull = 2;
+        assert!(!s.zprepass_compatible());
+
+        // Reject non-cutout pass missing clip().
+        s.passes[1].cull = 0;
+        s.passes[1].program = sh_match.replace("clip(tex.a - _Cutoff);", "");
+        assert!(!s.zprepass_compatible());
+    }
 }

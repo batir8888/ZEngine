@@ -154,6 +154,8 @@ pub(super) struct List<G: DrawGpu> {
     tail_has_cpu_lod: bool,
     tail_cpu_lod_camera: Option<(Vec3, f32)>,
     tail_plain: Vec<(usize, usize)>,
+    /// Chunked custom-shader instance batches kept so `rc_scene` includes their canopy geometry in GI probes.
+    tail_rt_batches: Vec<RtCustomBatch>,
     moved: Vec<(usize, u32, std::ops::Range<usize>)>,
     moved_data: Vec<InstanceData>,
     moved_world: Vec<(usize, u32, std::ops::Range<usize>)>,
@@ -197,6 +199,7 @@ impl<G: DrawGpu> Default for List<G> {
             tail_has_cpu_lod: false,
             tail_cpu_lod_camera: None,
             tail_plain: Vec::new(),
+            tail_rt_batches: Vec::new(),
             moved: Vec::new(),
             moved_data: Vec::new(),
             moved_world: Vec::new(),
@@ -214,6 +217,15 @@ impl<G: DrawGpu> Default for List<G> {
 /// Instances of a batch per chunk record: culled together, drawn from the batch's instance buffer, moved together
 /// (the scene stamps the moves of these chunks).
 const CHUNK_INSTANCES: usize = zengine_scene::INSTANCE_CHUNK;
+
+/// Instance data of a chunked custom-shader batch preserved for real-time GI probe ray tracing (`rc_scene`).
+pub(super) struct RtCustomBatch {
+    pub source: usize,
+    pub mesh: Arc<Mesh>,
+    pub mat: Option<Arc<Material>>,
+    pub matrices: Vec<Mat4>,
+    pub tints: Vec<Color>,
+}
 
 /// The instances a chunk record draws: `count` from `first` of its batch's buffer.
 #[derive(Clone, Debug)]
@@ -241,6 +253,10 @@ impl<G: DrawGpu> List<G> {
     /// Version of the scene's instance batches the tail records were made for.
     pub(super) fn tail_version(&self) -> u64 {
         self.tail_version
+    }
+    /// Chunked custom-shader batches to include in `rc_scene` ray-tracing BVHs (previously came from `live_records`).
+    pub(super) fn tail_rt_batches(&self) -> &[RtCustomBatch] {
+        &self.tail_rt_batches
     }
     /// The instance data of the chunks the last [`List::update_tail`] moved: into instance buffer, at instance.
     pub(super) fn moved_instances(&self) -> impl Iterator<Item = (&G::Instances, u32, &[InstanceData])> {
@@ -337,6 +353,7 @@ impl<G: DrawGpu> List<G> {
             self.recs.truncate(self.tail);
             self.seqs.truncate(self.tail);
             self.bounds.truncate(self.tail);
+            self.tail_rt_batches.clear();
             self.has_tail = false;
             self.tail_version = 0;
         }
@@ -346,6 +363,7 @@ impl<G: DrawGpu> List<G> {
         self.tail_version = 0;
         self.tail_foliage_stamp = 0;
         self.tail_foliage_sig = 0;
+        self.tail_rt_batches.clear();
         self.recs.clear();
         self.seqs.clear();
         self.bounds.clear();
@@ -750,16 +768,16 @@ impl<G: DrawGpu> List<G> {
         if touched.is_empty() {
             return;
         }
-        self.version += 1;
-        self.restructure();
         touched.sort_unstable();
         touched.dedup();
         let (mut freed, mut added) = (Vec::new(), Vec::new());
+        let mut changed = false;
         for go in touched {
             let seq = scene.get(go).map_or(0, |g| g.creation_index());
             let mut slots = self.index.remove(&go).unwrap_or_default();
             let mut used = 0;
             Self::draw_recs(db, scene, go, gpu_mesh, |r| {
+                changed = true;
                 if let Some(&i) = slots.get(used) {
                     self.bounds.set(i, &r.bounds);
                     self.recs[i] = Some(r);
@@ -771,6 +789,7 @@ impl<G: DrawGpu> List<G> {
                 used += 1;
             });
             for i in slots.drain(used..) {
+                changed = true;
                 self.recs[i] = None;
                 freed.push(i);
             }
@@ -778,6 +797,11 @@ impl<G: DrawGpu> List<G> {
                 self.index.insert(go, slots);
             }
         }
+        if !changed {
+            return;
+        }
+        self.version += 1;
+        self.restructure();
         let list = self;
         if !freed.is_empty() {
             let recs = &list.recs;
@@ -982,10 +1006,10 @@ impl<G: DrawGpu> List<G> {
     /// Makes the records of the scene's instance batches, without a game object (`go` 0). Batches of built-in
     /// opaque materials get one record per [`CHUNK_INSTANCES`] instances, bounded by them, with the instance data
     /// uploaded once per version: the passes cull the chunks and draw each batch's visible chunks as instance runs
-    /// of its buffer. Alpha-blended batches (sorted back to front per instance) and custom shaders (drawn per record
-    /// with the record's matrix) get one plain mesh record per instance, culled, sorted and shadowed like mesh
-    /// renderers. Without `chunks` (the backend's upload of a chunked batch, see [`ChunkUpload`]) every instance is a
-    /// plain record. Nothing to do while the batches keep their version.
+    /// of its buffer. Alpha-blended batches (sorted back to front per instance) and custom shaders that cannot be
+    /// chunk-instanced or read `ObjectCB.tint` get one plain mesh record per instance, culled, sorted and shadowed
+    /// like mesh renderers. Without `chunks` (the backend's upload of a chunked batch, see [`ChunkUpload`]) every
+    /// instance is a plain record. Nothing to do while the batches keep their version.
     pub(super) fn update_tail(
         &mut self,
         db: &mut AssetDatabase,
@@ -993,6 +1017,7 @@ impl<G: DrawGpu> List<G> {
         camera: (Vec3, f32),
         gpu_mesh: &mut GpuMeshOf<G>,
         mut chunks: Option<&mut ChunkUpload<G>>,
+        can_chunk_custom: &mut impl FnMut(&mut AssetDatabase, &Material) -> bool,
     ) {
         self.moved.clear();
         self.moved_world.clear();
@@ -1025,12 +1050,17 @@ impl<G: DrawGpu> List<G> {
         let mut has_cpu_lod = false;
         let foliage_batches = collect_foliage_batches(scene);
         let all_batches = scene.instances().iter().enumerate().chain(foliage_batches.iter().map(|b| (usize::MAX, b)));
+        let can_chunk_mat = |db: &mut AssetDatabase,
+                             mat: Option<&Arc<Material>>,
+                             can_chunk_custom: &mut dyn FnMut(&mut AssetDatabase, &Material) -> bool|
+         -> bool {
+            mat.is_none_or(|m| m.blend_mode != 2 && (!Material::is_custom_shader(&m.shader) || can_chunk_custom(db, m)))
+        };
         for (source, b) in all_batches {
             let Some(base_mesh) = db.load_mesh(&b.mesh) else { continue };
             let Some(base_gpu) = gpu_mesh(&base_mesh) else { continue };
             let base_mat = db.load_material(&b.material);
-            let per_instance_base =
-                base_mat.as_ref().is_some_and(|m| m.blend_mode == 2 || Material::is_custom_shader(&m.shader));
+            let mut per_instance_base = !can_chunk_mat(db, base_mat.as_ref(), can_chunk_custom);
             let is_gpu = is_gpu_batch(b.matrices.len(), &base_mesh.bounds);
             let explicit_shadow_proxy = if !b.shadow_proxy_mesh.is_empty() {
                 db.load_mesh(&b.shadow_proxy_mesh).and_then(|pm| gpu_mesh(&pm).map(|pg| (pm, pg, true)))
@@ -1069,11 +1099,18 @@ impl<G: DrawGpu> List<G> {
                     meta.impostors[l] = lod.impostor;
                     resolved.push((lm, lg, lmat));
                 }
+                if !resolved.iter().all(|(_, _, lmat)| can_chunk_mat(db, lmat.as_ref(), can_chunk_custom)) {
+                    per_instance_base = true;
+                }
                 let mut chunk_bounds = std::mem::take(&mut self.chunk_bounds);
                 let (buffers, scratch) = (&mut self.instance_buffers, &mut self.instance_scratch);
-                let buffer = chunks.as_mut().and_then(|upload| {
-                    upload(buffers, scratch, chunked, &b.matrices, &b.tints, &base_mesh.bounds, &mut chunk_bounds)
-                });
+                let buffer = if per_instance_base {
+                    None
+                } else {
+                    chunks.as_mut().and_then(|upload| {
+                        upload(buffers, scratch, chunked, &b.matrices, &b.tints, &base_mesh.bounds, &mut chunk_bounds)
+                    })
+                };
                 if let Some(buffer) = buffer {
                     let meta = Arc::new(meta);
                     let mut union_bounds = Aabb::default();
@@ -1179,6 +1216,15 @@ impl<G: DrawGpu> List<G> {
                         self.seqs.push(u64::MAX);
                         self.bounds.push(&union_bounds);
                     }
+                    if lmat0.as_ref().is_some_and(|m| m.blend_mode != 2 && Material::is_custom_shader(&m.shader)) {
+                        self.tail_rt_batches.push(RtCustomBatch {
+                            source,
+                            mesh: lm0.clone(),
+                            mat: lmat0.clone(),
+                            matrices: b.matrices.clone(),
+                            tints: b.tints.clone(),
+                        });
+                    }
                     self.chunk_bounds = chunk_bounds;
                     chunked += 1;
                     continue;
@@ -1222,8 +1268,7 @@ impl<G: DrawGpu> List<G> {
                         db.load_material(&lod.material).or_else(|| base_mat.clone())
                     };
                     let cast = b.cast_shadows && !lmat.as_ref().is_some_and(|m| m.blend_mode == 2);
-                    let per_inst =
-                        lmat.as_ref().is_some_and(|m| m.blend_mode == 2 || Material::is_custom_shader(&m.shader));
+                    let per_inst = !can_chunk_mat(db, lmat.as_ref(), can_chunk_custom);
                     let lod_shadow_proxy = explicit_shadow_proxy.clone().or_else(|| {
                         if shadow_lod_bias > 0 {
                             let target = (l as i32 + shadow_lod_bias).clamp(0, b.lods.len() as i32 - 1) as usize;
@@ -1292,6 +1337,15 @@ impl<G: DrawGpu> List<G> {
                             }));
                             self.seqs.push(u64::MAX);
                             self.bounds.push(&bounds);
+                        }
+                        if lmat.as_ref().is_some_and(|m| m.blend_mode != 2 && Material::is_custom_shader(&m.shader)) {
+                            self.tail_rt_batches.push(RtCustomBatch {
+                                source: usize::MAX,
+                                mesh: lm.clone(),
+                                mat: lmat.clone(),
+                                matrices: buckets_m[l].clone(),
+                                tints: buckets_t[l].clone(),
+                            });
                         }
                         self.chunk_bounds = chunk_bounds;
                         chunked += 1;
@@ -1395,6 +1449,15 @@ impl<G: DrawGpu> List<G> {
                     }));
                     list.seqs.push(u64::MAX);
                     list.bounds.push(&bounds);
+                }
+                if mat.as_ref().is_some_and(|m| m.blend_mode != 2 && Material::is_custom_shader(&m.shader)) {
+                    list.tail_rt_batches.push(RtCustomBatch {
+                        source,
+                        mesh: mesh.clone(),
+                        mat: mat.clone(),
+                        matrices: b.matrices.clone(),
+                        tints: b.tints.clone(),
+                    });
                 }
                 list.chunk_bounds = chunk_bounds;
                 chunked += 1;
@@ -1644,6 +1707,21 @@ impl<G: DrawGpu> List<G> {
                 }
             }
         }
+        for rt in &mut self.tail_rt_batches {
+            if rt.source < batches.len() {
+                let src = &batches[rt.source];
+                for (k, _) in scene.instance_stamps(rt.source).iter().enumerate().filter(|(_, s)| **s > since) {
+                    let end = ((k + 1) * CHUNK_INSTANCES).min(src.matrices.len()).min(rt.matrices.len());
+                    let start = (k * CHUNK_INSTANCES).min(end);
+                    rt.matrices[start..end].copy_from_slice(&src.matrices[start..end]);
+                    for j in start..end {
+                        if let Some(t) = rt.tints.get_mut(j) {
+                            *t = src.tint_at(j);
+                        }
+                    }
+                }
+            }
+        }
         self.version += 1;
         // Refresh union bounds of multi-LOD summary records (`lod > 0`) when any chunk of their batch moved.
         if !dirty_world.is_empty() {
@@ -1759,17 +1837,26 @@ impl<G: DrawGpu> List<G> {
         (lod, neighbor_lods): (u32, [u32; 4]),
         gpu_mesh: &mut GpuMeshOf<G>,
     ) -> bool {
-        let Some(terrain) = scene.get_as_mut::<Terrain>(tid) else { return false };
-        let mesh = if lod == 0 && neighbor_lods == [0; 4] {
-            db.terrain_mesh(tid, terrain)
-        } else {
-            db.terrain_mesh_lod(
-                tid,
-                terrain,
-                lod,
-                neighbor_lods,
-                zengine_scene::components::TerrainNeighbors::default(),
-            )
+        let cached = {
+            let Some(terrain) = scene.get_as::<Terrain>(tid) else { return false };
+            db.cached_terrain_mesh(tid, terrain.revision, terrain.mesh_dirty, lod, neighbor_lods)
+        };
+        let mesh = match cached {
+            Some(m) => m,
+            None => {
+                let Some(terrain) = scene.get_as_mut::<Terrain>(tid) else { return false };
+                if lod == 0 && neighbor_lods == [0; 4] {
+                    db.terrain_mesh(tid, terrain)
+                } else {
+                    db.terrain_mesh_lod(
+                        tid,
+                        terrain,
+                        lod,
+                        neighbor_lods,
+                        zengine_scene::components::TerrainNeighbors::default(),
+                    )
+                }
+            }
         };
         if !Arc::ptr_eq(&mesh, &self[i].mesh) {
             self.version += 1;

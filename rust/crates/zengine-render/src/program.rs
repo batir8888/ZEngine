@@ -1167,7 +1167,9 @@ impl RenderStates {
             let write_mask = key.color_mask & 15;
             targets.push(rhi::ColorTarget { format, blend: blend_state(key.blend), write_mask });
             if let Some(format) = key.gbuffer {
-                let writes = key.blend == Blend::Opaque && !key.wireframe && key.depth_mode == DepthMode::TestWrite;
+                let writes = key.blend == Blend::Opaque
+                    && !key.wireframe
+                    && matches!(key.depth_mode, DepthMode::TestWrite | DepthMode::Compare(rhi::Compare::Equal, false));
                 for index in 1..if key.gbuffer_gi { 4 } else { 2 } {
                     let write_mask = if writes && outputs.unwrap_or(0) > index { 15 } else { 0 };
                     targets.push(rhi::ColorTarget { format, blend: None, write_mask });
