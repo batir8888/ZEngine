@@ -10,7 +10,7 @@ sys.path.insert(0, S)
 import descparse
 
 OUT = sys.argv[1]
-LINK_PREFIX = os.environ.get('ZENGINE_WIKI_PREFIX', '/project/batir2006/zengine/wiki/')
+LINK_PREFIX = os.environ.get('ZENGINE_WIKI_PREFIX', 'https://gitflic.ru/project/batir2006/zengine/wiki/')
 LINK_EXT = os.environ.get('ZENGINE_WIKI_EXT', '')   # '' -> [x](Page) ; '.md' -> [x](Page.md)
 REPO_NAME = 'ZEngine'
 

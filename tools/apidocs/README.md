@@ -27,7 +27,7 @@ python -I tools/apidocs/gen_wiki.py ../repos/zengine.wiki
 python -I tools/apidocs/chk_links.py ../repos/zengine.wiki
 ```
 
-По умолчанию ссылки используют корневой префикс GitFlic `/project/batir2006/zengine/wiki/` (чтобы работали с `/wiki` без слэша на конце); для другой вики переопределите `ZENGINE_WIKI_PREFIX` (например, пустую строку) и `ZENGINE_WIKI_EXT` (например, `.md`).
+По умолчанию ссылки используют полный URL GitFlic `https://gitflic.ru/project/batir2006/zengine/wiki/` (GitFlic не поддерживает относительные и корневые `/project/...` пути со страницы `/wiki` без слэша на конце); для другой вики переопределите `ZENGINE_WIKI_PREFIX` (например, пустую строку) и `ZENGINE_WIKI_EXT` (например, `.md`).
 
 Формат файлов `desc/*.md`: `@@ Namespace.Type`, затем `summary:`, `remarks:`, `example:` (с блоком ```` ```csharp ````)
 и `members:` со строками `Имя: описание`. Строки `#` — комментарии с сигнатурами; `mkskel.py` создаёт заготовки
