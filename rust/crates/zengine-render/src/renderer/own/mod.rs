@@ -18,6 +18,7 @@ use zengine_gi_data::rt::{ProbeStats, RtObject};
 pub(super) mod command_buffer;
 mod compute;
 mod custom;
+mod ddgi;
 mod effects;
 mod instance_cull;
 mod light_probes;

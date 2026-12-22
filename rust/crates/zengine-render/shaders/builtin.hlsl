@@ -508,6 +508,104 @@ MeshGiTargets PSMeshGI(VSOut i, bool front : SV_IsFrontFace) {
     return o;
 }
 
+// Deferred+ G-buffer pass for the built-in Standard material (reusing bindless & non-bindless vertex paths).
+ZEngineGBuffer PSMeshGBuf(VSOut i, bool front : SV_IsFrontFace) {
+    if (lodFade.x < 0.999) {
+        uint2 q = uint2(i.pos.xy) & 3;
+        const float bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+        float d = (bayer[q.y * 4 + q.x] + 0.5) / 16.0;
+        if (lodFade.y > 0.5 ? d < 1.0 - lodFade.x : d >= lodFade.x) discard;
+    }
+#ifdef ZENGINE_BINDLESS
+    ZEngineBindlessMaterial bm = zengineMaterials[i.matId];
+    float4 mColor = bm.matColor;
+    float4 mEmission = bm.emission;
+    float4 mMisc = bm.misc;
+    float4 mTiling = bm.tiling;
+    float4 mMisc2 = bm.misc2;
+    float4 mMisc3 = bm.misc3;
+    float4 mMisc4 = bm.misc4;
+    float4 mMisc5 = bm.misc5;
+    #define ZE_UV(bit) MapUvWith(i, bit, mMisc2.z, mTiling)
+    #define ZE_SAMPLE(regTex, idx, uv) ZEngineSampleBindless(idx, uv, debugParams.w)
+#else
+    float4 mColor = matColor;
+    float4 mEmission = emission;
+    float4 mMisc = misc;
+    float4 mTiling = tiling;
+    float4 mMisc2 = misc2;
+    float4 mMisc3 = misc3;
+    float4 mMisc4 = misc4;
+    float4 mMisc5 = misc5;
+    #define ZE_UV(bit) MapUv(i, bit)
+    #define ZE_SAMPLE(regTex, idx, uv) regTex.SampleBias(samLinear, uv, debugParams.w)
+#endif
+    float3 N = normalize(i.nrm);
+    if (!front) N = -N;
+    if (mMisc3.x > 0.5) {
+        float2 nuv = ZE_UV(2u);
+        float3 tn = ZEngineUnpackNormal(ZE_SAMPLE(normalTex, bm.tex0.y, nuv));
+        tn.xy *= mMisc3.y;
+        float4 wtan = i.wtan;
+        if (!front) wtan.w = -wtan.w;
+        N = PerturbNormalWithTangent(N, wtan, tn);
+    }
+    float detailMask = 1.0;
+    if (mMisc2.w > 0.5 && (mMisc3.z > 0.5 || mMisc5.w > 0.5)) {
+        detailMask = ZEngineDetailMask(ZE_SAMPLE(detailMaskTex, bm.tex1.w, ZE_UV(1u)));
+    }
+    if (mMisc3.z > 0.5) {
+        float2 duv = ZE_UV(32u);
+        N = ZEngineApplyDetailNormal(
+            N, i.wpos, duv, ZE_SAMPLE(detailNormalTex, bm.tex1.z, duv), mMisc3.w, detailMask
+        );
+    }
+    float4 objTint = tint * i.instTint;
+    float3 albedo = ToLinear(mColor.rgb * objTint.rgb);
+    float alpha = mColor.a * objTint.a;
+    if (mMisc.w > 0.5) {
+        float4 t = ZE_SAMPLE(albedoTex, bm.tex0.x, ZE_UV(1u));
+        albedo *= t.rgb;
+        alpha *= t.a;
+    }
+    if (mMisc5.w > 0.5) {
+        albedo = ZEngineApplyDetailAlbedo(
+            albedo, ZE_SAMPLE(detailAlbedoTex, bm.tex1.y, ZE_UV(32u)).rgb, detailMask
+        );
+    }
+    if (mMisc2.x > 0.5 && mMisc2.x < 1.5) clip(alpha - mMisc2.y);
+    float3 em = ToLinear(mEmission.rgb);
+    if (mMisc5.z > 0.5) em *= ZE_SAMPLE(emissionTex, bm.tex1.x, ZE_UV(16u)).rgb;
+    if (mMisc.z > 0.5) {
+        return ZEnginePackGBufferUnlit(albedo + em);
+    }
+    float metallic = mMisc4.x, roughness = mMisc4.y, ao = 1.0;
+    if (mMisc5.x > 0.5) {
+        float3 mr = ZE_SAMPLE(metalRoughTex, bm.tex0.z, ZE_UV(4u)).rgb;
+        roughness *= mr.g;
+        metallic *= mr.b;
+    }
+    if (mMisc5.y > 0.5) ao = lerp(1.0, ZE_SAMPLE(occlusionTex, bm.tex0.w, ZE_UV(8u)).r, mMisc4.z);
+    bool receive = lodFade.z < 0.5;
+#ifdef ZENGINE_BINDLESS
+    bool isLm = i.lmTex != 0xffffffffu || lodFade.w > 0.5;
+    if (isLm) {
+        float3 lmAmb = i.lmTex != 0xffffffffu
+            ? ZEngineSampleBindlessProbe(i.lmTex, i.uv2)
+            : lightmapTex.Sample(samProbe, i.uv2).rgb;
+        return ZEnginePackGBufferLightmapped(albedo, ao, N, roughness, saturate(metallic), mMisc.x, lmAmb, receive);
+    }
+#else
+    if (lodFade.w > 0.5) {
+        float3 lmAmb = lightmapTex.Sample(samProbe, i.uv2).rgb;
+        return ZEnginePackGBufferLightmapped(albedo, ao, N, roughness, saturate(metallic), mMisc.x, lmAmb, receive);
+    }
+#endif
+    #undef ZE_UV
+    #undef ZE_SAMPLE
+    return ZEnginePackGBufferDefault(albedo, ao, N, roughness, saturate(metallic), mMisc.x, em, receive);
+}
+
 struct SkyOut { float4 pos : SV_POSITION; float2 ndc : TEXCOORD0; };
 SkyOut VSSky(uint id : SV_VertexID) {
     SkyOut o;
@@ -2087,6 +2185,7 @@ float4 PSRcas(FsOut i) : SV_Target {
 cbuffer Light2DCB : register(b5) {
     float4 l2dCount;        // x lights, y shadow map bins, z shadow rows, w cookie slots
     float4 l2dLit;          // sorting layers some light targets, 8 bits per component (layers 0..31)
+    float4 l2dRc;           // x: 1 when screen-space 2D Radiance Cascades GI (t36) is bound
 };
 Texture2D<float4> l2dData : register(t25);
 Texture2D<float2> l2dPolyTex : register(t26);
@@ -2100,6 +2199,7 @@ Texture2D l2dCookie4 : register(t32);
 Texture2D l2dCookie5 : register(t33);
 Texture2D l2dCookie6 : register(t34);
 Texture2D l2dCookie7 : register(t35);
+Texture2D l2dRcGi : register(t36);
 struct SpriteIn { float3 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; float4 axis : TEXCOORD1; };
 struct SpriteOut {
     float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; float4 axis : TEXCOORD1; float3 wpos : TEXCOORD2;
@@ -2225,7 +2325,14 @@ float4 PSSprite(SpriteOut i) : SV_Target {
             float2 up = float2(-right.y, right.x);
             N = normalize(float3(right * (n.x * i.axis.z) + up * (n.y * i.axis.w), max(n.z, 0.0)));
         }
-        c.rgb *= Light2DAt(i.wpos, N, normalMapped, tint.x, tint.y);
+        float3 lighting = Light2DAt(i.wpos, N, normalMapped, tint.x, tint.y);
+        if (l2dRc.x > 0.5) {
+            float4 clip = mul(float4(i.wpos, 1.0), viewProj);
+            float invW = 1.0 / max(abs(clip.w), 1e-4);
+            float2 rcUv = float2(clip.x * invW * 0.5 + 0.5, 0.5 - clip.y * invW * 0.5);
+            lighting += l2dRcGi.SampleLevel(samUI, saturate(rcUv), 0).rgb;
+        }
+        c.rgb *= lighting;
     }
     return c;
 }

@@ -972,6 +972,14 @@ pub enum DepthMode {
     Compare(rhi::Compare, bool),
 }
 
+/// Formats of the Deferred+ G-buffer targets (`GBuf0..GBuf3`):
+/// - `GBuf0` (`Rgba8Unorm`): linear `albedo.rgb`, `ao`
+/// - `GBuf1` (`Rgba16Float`): `octNormal.xy`, `specRough`, `metallic`
+/// - `GBuf2` (`Rgba8Unorm`): `shadingModel`, `subsurface`, `specularScale`, `flags`
+/// - `GBuf3` (`Rgba16Float`): `extra.rgb` (emission / SSS tint / baked lightmap / HDR unlit), `rawRoughness`
+pub const DEFERRED_GBUFFER_FORMATS: [rhi::Format; 4] =
+    [rhi::Format::Rgba8Unorm, rhi::Format::Rgba16Float, rhi::Format::Rgba8Unorm, rhi::Format::Rgba16Float];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PipelineKey {
     pub program: u64,
@@ -992,6 +1000,8 @@ pub struct PipelineKey {
     /// Two more g-buffer targets of the same format (screen-space global illumination), written by programs with
     /// four outputs under the same conditions.
     pub gbuffer_gi: bool,
+    /// Heterogeneous 4-target MRT pass for Deferred+ G-buffer ([`DEFERRED_GBUFFER_FORMATS`]).
+    pub deferred_gbuffer: bool,
     /// Channels of the colour target written: R 1, G 2, B 4, A 8 (ColorMask of shader passes).
     pub color_mask: u8,
     /// Without a colour target, the fragment stage still runs (shadow casters of shader passes that clip).
@@ -1073,6 +1083,7 @@ impl PipelineKey {
             slope_bias_milli: 0,
             gbuffer: None,
             gbuffer_gi: false,
+            deferred_gbuffer: false,
             color_mask: 15,
             depth_only_fragment: false,
             stencil: None,
@@ -1163,7 +1174,12 @@ impl RenderStates {
             },
         });
         let mut targets = Vec::new();
-        if let Some(format) = key.color {
+        if key.deferred_gbuffer {
+            for (index, &format) in DEFERRED_GBUFFER_FORMATS.iter().enumerate() {
+                let write_mask = if outputs.unwrap_or(0) > index as u32 { 15 } else { 0 };
+                targets.push(rhi::ColorTarget { format, blend: None, write_mask });
+            }
+        } else if let Some(format) = key.color {
             let write_mask = key.color_mask & 15;
             targets.push(rhi::ColorTarget { format, blend: blend_state(key.blend), write_mask });
             if let Some(format) = key.gbuffer {
@@ -1182,8 +1198,32 @@ impl RenderStates {
             topology: key.topology,
             cull: key.cull,
             wireframe: key.wireframe,
-            fragment: outputs.is_some() && (key.color.is_some() || key.depth_only_fragment),
-            alpha_to_coverage: key.alpha_to_coverage && outputs.is_some() && key.color.is_some(),
+            fragment: outputs.is_some() && (key.color.is_some() || key.deferred_gbuffer || key.depth_only_fragment),
+            alpha_to_coverage: key.alpha_to_coverage
+                && outputs.is_some()
+                && key.color.is_some()
+                && !key.deferred_gbuffer,
         }
+    }
+}
+
+#[cfg(test)]
+mod deferred_mrt_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_gbuffer_render_states_heterogeneous_mrt() {
+        let mut key = PipelineKey::with_id(42, VertexKind::Mesh, None, Some(crate::target::DEPTH_FORMAT));
+        key.deferred_gbuffer = true;
+        key.depth_mode = DepthMode::Compare(rhi::Compare::Equal, false);
+        let states = RenderStates::new(&key, Some(4), false);
+        assert!(states.fragment);
+        assert!(!states.alpha_to_coverage);
+        assert_eq!(states.targets.len(), 4);
+        assert_eq!(states.targets[0].format, rhi::Format::Rgba8Unorm);
+        assert_eq!(states.targets[1].format, rhi::Format::Rgba16Float);
+        assert_eq!(states.targets[2].format, rhi::Format::Rgba8Unorm);
+        assert_eq!(states.targets[3].format, rhi::Format::Rgba16Float);
+        assert!(states.targets.iter().all(|t| t.blend.is_none() && t.write_mask == 15));
     }
 }

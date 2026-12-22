@@ -4030,6 +4030,15 @@ impl CommandList {
     /// A bottom level acceleration structure of a triangle mesh (`positions`, 32-bit `indices`), opaque, built for
     /// fast tracing; complete for the builds and dispatches recorded after it. Needs [`Device::ray_queries`].
     pub fn build_blas(&mut self, positions: &[[f32; 3]], indices: &[u32]) -> Result<Arc<AccelStructure>, String> {
+        self.build_blas_ex(positions, indices, true)
+    }
+
+    pub fn build_blas_ex(
+        &mut self,
+        positions: &[[f32; 3]],
+        indices: &[u32],
+        opaque: bool,
+    ) -> Result<Arc<AccelStructure>, String> {
         let vertices = self.build_input(bytemuck::cast_slice(positions))?;
         let index = self.build_input(bytemuck::cast_slice(indices))?;
         let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
@@ -4042,7 +4051,7 @@ impl CommandList {
         let geometry = vk::AccelerationStructureGeometryKHR::default()
             .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
             .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
-            .flags(vk::GeometryFlagsKHR::OPAQUE);
+            .flags(if opaque { vk::GeometryFlagsKHR::OPAQUE } else { vk::GeometryFlagsKHR::empty() });
         let kind = vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL;
         self.build_accel(kind, geometry, (indices.len() / 3) as u32, Vec::new())
     }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
-use zengine_core::{FastMap, log_warn};
+use zengine_core::{FastMap, FastSet, log_warn};
 use zengine_gi_data::bvh::{Bvh, Triangle};
 use zengine_gi_data::rt::{RtLight, RtObject};
 use zengine_gi_data::scene::{Rgb, linear};
@@ -87,7 +87,7 @@ pub(crate) struct GpuTri {
 }
 
 const DOUBLE_SIDED: u32 = 1;
-const CUTOUT: u32 = 2;
+pub(crate) const CUTOUT: u32 = 2;
 const MIRRORED: u32 = 4;
 const MAPS: u32 = 8;
 const NONE: u32 = u32::MAX;
@@ -97,9 +97,9 @@ const NONE: u32 = u32::MAX;
 pub(crate) struct GpuInstance {
     inv: [[f32; 4]; 3],
     lo: [f32; 3],
-    root: u32,
+    pub(crate) root: u32,
     hi: [f32; 3],
-    flags: u32,
+    pub(crate) flags: u32,
     albedo: [f32; 3],
     albedo_tile: u32,
     emission: [f32; 3],
@@ -109,7 +109,8 @@ pub(crate) struct GpuInstance {
     plain_emission: [f32; 3],
     cutoff: f32,
     tiling: [f32; 2],
-    pad: [u32; 2],
+    /// `pad[0]` = `first_tri` (offset in `tris` for hardware `RayQuery` primitive indexing).
+    pub(crate) pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -154,6 +155,9 @@ struct PooledMesh {
     _mesh: Arc<Mesh>,
     /// Its root in the node pool.
     root: u32,
+    /// Its first triangle in `tris`, and triangle indices reordered into BVH leaf order for compact BLAS builds.
+    first_tri: u32,
+    blas_indices: Vec<u32>,
     /// In its own space.
     bounds: Aabb,
     triangles: usize,
@@ -176,12 +180,17 @@ pub(crate) struct RcScene {
     /// Counts up when the pools were made again.
     pub(crate) pools: u64,
     pub(crate) instances: Vec<GpuInstance>,
+    /// Row-major 3x4 object-to-world transforms matching `instances` order (for hardware TLAS builds).
+    pub(crate) world_3x4: Vec<[f32; 12]>,
     pub(crate) top: Vec<GpuNode>,
     /// Counts up when `instances` and `top` change.
     pub(crate) placed: u64,
     /// The ids of the objects of `instances`, in their order.
     ids: Vec<u64>,
     objects: Vec<RtObject>,
+    /// Object ids whose `mesh` is an opaque low-poly proxy (e.g. `shadow_proxy`): use real material's averaged
+    /// albedo/emission without alpha-testing or UV-mismatched texture sampling.
+    proxy_ids: FastSet<u64>,
     too_large: FastMap<usize, ()>,
 }
 
@@ -203,13 +212,23 @@ fn bounds_of(o: &RtObject) -> Aabb {
 
 impl RcScene {
     /// Takes the objects rays can hit; returned, the boxes of what changed (where an object was and where it is).
+    #[allow(dead_code)]
     pub(crate) fn set_objects(&mut self, objects: Vec<RtObject>) -> Vec<Aabb> {
+        self.set_objects_with_proxies(objects, FastSet::default())
+    }
+
+    /// Takes the objects rays can hit plus the ids backed by opaque proxy meshes (keeps averaged material albedo).
+    pub(crate) fn set_objects_with_proxies(
+        &mut self,
+        objects: Vec<RtObject>,
+        proxy_ids: FastSet<u64>,
+    ) -> Vec<Aabb> {
         let before: FastMap<u64, &RtObject> = self.objects.iter().map(|o| (o.id, o)).collect();
         let mut changed = Vec::new();
         let mut kept = 0;
         for o in &objects {
             match before.get(&o.id) {
-                Some(b) if same(b, o) => kept += 1,
+                Some(b) if same(b, o) && self.proxy_ids.contains(&o.id) == proxy_ids.contains(&o.id) => kept += 1,
                 Some(b) => {
                     kept += 1;
                     changed.push(bounds_of(b));
@@ -228,15 +247,16 @@ impl RcScene {
             return changed;
         }
         self.objects = objects;
+        self.proxy_ids = proxy_ids;
         self.place();
         changed
     }
 
     /// The tree of `mesh` in the pools, made on first use; None for a mesh rays leave out.
-    fn pooled(&mut self, mesh: &Arc<Mesh>) -> Option<(u32, Aabb)> {
+    fn pooled(&mut self, mesh: &Arc<Mesh>) -> Option<(u32, u32, Aabb)> {
         let key = Arc::as_ptr(mesh) as usize;
         if let Some(p) = self.meshes.get(&key) {
-            return Some((p.root, p.bounds));
+            return Some((p.root, p.first_tri, p.bounds));
         }
         let triangles = mesh.indices.len() / 3;
         if triangles == 0 {
@@ -259,8 +279,11 @@ impl RcScene {
             let first = if n.count > 0 { tri_base + n.first } else { node_base + n.first };
             self.nodes.push(GpuNode { lo: v3(n.bounds.min), first, hi: v3(n.bounds.max), count: n.count });
         }
+        let mut blas_indices = Vec::with_capacity(triangles * 3);
         for &i in bvh.order() {
-            let v = corners[i as usize].map(|k| &mesh.vertices[k as usize]);
+            let tri = corners[i as usize];
+            blas_indices.extend_from_slice(&tri);
+            let v = tri.map(|k| &mesh.vertices[k as usize]);
             let [p0, p1, p2] = [v[0].position, v[1].position, v[2].position];
             self.tris.push(GpuTri {
                 p0: v3(p0),
@@ -275,8 +298,11 @@ impl RcScene {
             });
         }
         let bounds = bvh.bounds();
-        self.meshes.insert(key, PooledMesh { _mesh: mesh.clone(), root: node_base, bounds, triangles });
-        Some((node_base, bounds))
+        self.meshes.insert(
+            key,
+            PooledMesh { _mesh: mesh.clone(), root: node_base, first_tri: tri_base, blas_indices, bounds, triangles },
+        );
+        Some((node_base, tri_base, bounds))
     }
 
     /// A map in the pools: its index and average, None without pixels here.
@@ -316,9 +342,10 @@ impl RcScene {
         self.compact();
         let objects = std::mem::take(&mut self.objects);
         let mut placed: Vec<GpuInstance> = Vec::with_capacity(objects.len());
+        let mut worlds: Vec<[f32; 12]> = Vec::with_capacity(objects.len());
         let mut ids = Vec::with_capacity(objects.len());
         for o in &objects {
-            let Some((root, local)) = self.pooled(&o.mesh) else { continue };
+            let Some((root, first_tri, local)) = self.pooled(&o.mesh) else { continue };
             let bounds = local.transformed(&o.world);
             let inverse = o.world.inverse();
             let w = &o.world.m;
@@ -339,31 +366,39 @@ impl RcScene {
                 plain_emission: [0.0; 3],
                 cutoff: 0.0,
                 tiling: [1.0; 2],
-                pad: [0; 2],
+                pad: [first_tri, 0],
             };
             if let Some(m) = &o.material {
                 let (albedo, emission) = (self.tile(&o.albedo_map), self.tile(&o.emission_map));
                 let of = |t: Option<(u32, Rgb)>| t.map_or([1.0; 3], |t| t.1);
                 let s = Surface::of(m, o.tint, of(albedo), of(emission));
                 (g.albedo, g.emission) = (s.albedo, s.emission);
-                if s.double_sided {
+                let is_proxy = self.proxy_ids.contains(&o.id);
+                if is_proxy {
+                    // Proxy crowns stand in for thin foliage cards: double-sided prevents canopy backfaces from
+                    // marking probes INSIDE a solid wall, and averaged albedo avoids alpha-test & UV mismatch.
                     g.flags |= DOUBLE_SIDED;
-                }
-                // Unlit surfaces glow with their map, which an average does well enough for light from afar.
-                if m.shader != "Unlit" && (albedo.is_some() || emission.is_some()) {
-                    let plain = Surface::of(m, o.tint, [1.0; 3], [1.0; 3]);
-                    (g.plain_albedo, g.plain_emission) = (plain.albedo, plain.emission);
-                    g.flags |= MAPS;
-                    g.albedo_tile = albedo.map_or(NONE, |t| t.0);
-                    g.emission_tile = emission.map_or(NONE, |t| t.0);
-                    g.tiling = [m.tiling.x, m.tiling.y];
-                    if m.blend_mode == 1 {
-                        g.flags |= CUTOUT;
-                        (g.alpha, g.cutoff) = (m.color.a * o.tint.a, m.cutoff);
+                } else {
+                    if s.double_sided {
+                        g.flags |= DOUBLE_SIDED;
+                    }
+                    // Unlit surfaces glow with their map, which an average does well enough for light from afar.
+                    if m.shader != "Unlit" && (albedo.is_some() || emission.is_some()) {
+                        let plain = Surface::of(m, o.tint, [1.0; 3], [1.0; 3]);
+                        (g.plain_albedo, g.plain_emission) = (plain.albedo, plain.emission);
+                        g.flags |= MAPS;
+                        g.albedo_tile = albedo.map_or(NONE, |t| t.0);
+                        g.emission_tile = emission.map_or(NONE, |t| t.0);
+                        g.tiling = [m.tiling.x, m.tiling.y];
+                        if m.blend_mode == 1 {
+                            g.flags |= CUTOUT;
+                            (g.alpha, g.cutoff) = (m.color.a * o.tint.a, m.cutoff);
+                        }
                     }
                 }
             }
             placed.push(g);
+            worlds.push(crate::raytracing::instance_transform(&o.world));
             ids.push(o.id);
         }
         self.objects = objects;
@@ -374,8 +409,18 @@ impl RcScene {
             split(&mut self.top, &mut order, &placed, 0);
         }
         self.instances = order.iter().map(|&i| placed[i as usize]).collect();
+        self.world_3x4 = order.iter().map(|&i| worlds[i as usize]).collect();
         self.ids = order.iter().map(|&i| ids[i as usize]).collect();
         self.placed += 1;
+    }
+
+    /// Geometry of the pooled mesh rooted at `root` for compact hardware BLAS construction:
+    /// returns `(positions, bvh_ordered_indices)`.
+    pub(crate) fn mesh_blas_geometry(&self, root: u32) -> Option<(Vec<[f32; 3]>, &[u32])> {
+        let pm = self.meshes.values().find(|m| m.root == root)?;
+        let pos: Vec<[f32; 3]> =
+            pm._mesh.vertices.iter().map(|v| [v.position.x, v.position.y, v.position.z]).collect();
+        Some((pos, &pm.blas_indices))
     }
 
     /// The ids of the objects behind the instances of the kernels, in their order.
@@ -486,17 +531,19 @@ impl Gather {
     }
 
     /// The rigid opaque objects of the draw list, and the world's instance batches drawn in chunks.
+    /// Returns `(objects, proxy_ids)` where `proxy_ids` identifies objects using opaque `shadow_proxy` meshes.
     pub(crate) fn rt_objects<G: DrawGpu>(
         &mut self,
         draws: &List<G>,
         db: &mut AssetDatabase,
         world: &RenderWorld,
-    ) -> Vec<RtObject> {
+    ) -> (Vec<RtObject>, FastSet<u64>) {
         if self.assets != db.resolve_epoch() {
             self.assets = db.resolve_epoch();
             self.maps.clear();
         }
         let mut out = Vec::new();
+        let mut proxy_ids = FastSet::default();
         for (i, r) in draws.live_records() {
             if !matches!(r.kind, DrawKind::Mesh | DrawKind::DeformedMesh(_) | DrawKind::Terrain(_))
                 || r.instances.is_some()
@@ -506,9 +553,17 @@ impl Gather {
                 continue;
             }
             let (albedo_map, emission_map) = r.mat.as_ref().map_or((None, None), |m| self.maps_of(db, m));
+            let (mesh, is_proxy) = match r.shadow_proxy.as_ref().filter(|p| p.2) {
+                Some(p) => (p.0.clone(), true),
+                None => (r.mesh.clone(), false),
+            };
+            let id = i as u64;
+            if is_proxy {
+                proxy_ids.insert(id);
+            }
             out.push(RtObject {
-                id: i as u64,
-                mesh: r.mesh.clone(),
+                id,
+                mesh,
                 material: r.mat.clone(),
                 albedo_map,
                 emission_map,
@@ -518,11 +573,19 @@ impl Gather {
         }
         for (at, b) in draws.tail_rt_batches().iter().enumerate() {
             let (albedo_map, emission_map) = b.mat.as_ref().map_or((None, None), |m| self.maps_of(db, m));
+            let (mesh, is_proxy) = match b.shadow_proxy.as_ref() {
+                Some(p) => (p.clone(), true),
+                None => (b.mesh.clone(), false),
+            };
             for (j, w) in b.matrices.iter().enumerate() {
                 let tint = b.tints.get(j).copied().unwrap_or(Color::WHITE);
+                let id = CUSTOM_INSTANCE_ID | (at as u64) << 32 | j as u64;
+                if is_proxy {
+                    proxy_ids.insert(id);
+                }
                 out.push(RtObject {
-                    id: CUSTOM_INSTANCE_ID | (at as u64) << 32 | j as u64,
-                    mesh: b.mesh.clone(),
+                    id,
+                    mesh: mesh.clone(),
                     material: b.mat.clone(),
                     albedo_map: albedo_map.clone(),
                     emission_map: emission_map.clone(),
@@ -532,7 +595,7 @@ impl Gather {
             }
         }
         self.add_instances(db, world, &mut out);
-        out
+        (out, proxy_ids)
     }
 
     /// Those of the batches that have no record of their own per instance.

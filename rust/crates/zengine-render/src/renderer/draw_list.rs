@@ -223,6 +223,7 @@ pub(super) struct RtCustomBatch {
     pub source: usize,
     pub mesh: Arc<Mesh>,
     pub mat: Option<Arc<Material>>,
+    pub shadow_proxy: Option<Arc<Mesh>>,
     pub matrices: Vec<Mat4>,
     pub tints: Vec<Color>,
 }
@@ -1221,6 +1222,7 @@ impl<G: DrawGpu> List<G> {
                             source,
                             mesh: lm0.clone(),
                             mat: lmat0.clone(),
+                            shadow_proxy: explicit_shadow_proxy.as_ref().filter(|p| p.2).map(|p| p.0.clone()),
                             matrices: b.matrices.clone(),
                             tints: b.tints.clone(),
                         });
@@ -1343,6 +1345,7 @@ impl<G: DrawGpu> List<G> {
                                 source: usize::MAX,
                                 mesh: lm.clone(),
                                 mat: lmat.clone(),
+                                shadow_proxy: lod_shadow_proxy.as_ref().filter(|p| p.2).map(|p| p.0.clone()),
                                 matrices: buckets_m[l].clone(),
                                 tints: buckets_t[l].clone(),
                             });
@@ -1455,6 +1458,7 @@ impl<G: DrawGpu> List<G> {
                         source,
                         mesh: mesh.clone(),
                         mat: mat.clone(),
+                        shadow_proxy: explicit_shadow_proxy.as_ref().filter(|p| p.2).map(|p| p.0.clone()),
                         matrices: b.matrices.clone(),
                         tints: b.tints.clone(),
                     });

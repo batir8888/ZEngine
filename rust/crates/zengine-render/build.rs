@@ -60,6 +60,9 @@ fn main() {
         "shaders/occlusion_instances.hlsl",
         "shaders/morph.hlsl",
         "shaders/radiance_cascades.hlsl",
+        "shaders/radiance_cascades_2d.hlsl",
+        "shaders/ddgi.hlsl",
+        "shaders/deferred_lighting.hlsl",
     ] {
         println!("cargo:rerun-if-changed={file}");
     }
@@ -102,6 +105,18 @@ fn main() {
         read("shaders/radiance_cascades.hlsl")
     );
     let radiance_cascades_hash = fnv1a_source_hash(&rc_src);
+    let radiance_cascades_2d_hash = fnv1a_source_hash(&read("shaders/radiance_cascades_2d.hlsl"));
+    let ddgi_src = format!(
+        "#define CASCADES 5\n#define NX 32\n#define NY 16\n#define NZ 32\n#define PROBES 16384\n#define BOXES 8\n{}",
+        read("shaders/ddgi.hlsl")
+    );
+    let ddgi_hash = fnv1a_source_hash(&ddgi_src);
+    let deferred_src = format!(
+        "#define ZENGINE_COMPUTE_LIGHTING 1\n{}{}",
+        read("shaders/zengine.hlsl"),
+        read("shaders/deferred_lighting.hlsl")
+    );
+    let deferred_lighting_hash = fnv1a_source_hash(&deferred_src);
 
     let hashes_rs = format!(
         "pub const BUILTIN_HASH: u64 = 0x{builtin_hash:016x};\n\
@@ -111,7 +126,10 @@ fn main() {
          pub const CULLING_ITEMS_HASH: u64 = 0x{culling_items_hash:016x};\n\
          pub const CULLING_INSTANCES_HASH: u64 = 0x{culling_instances_hash:016x};\n\
          pub const MORPH_HASH: u64 = 0x{morph_hash:016x};\n\
-         pub const RADIANCE_CASCADES_HASH: u64 = 0x{radiance_cascades_hash:016x};\n",
+         pub const RADIANCE_CASCADES_HASH: u64 = 0x{radiance_cascades_hash:016x};\n\
+         pub const RADIANCE_CASCADES_2D_HASH: u64 = 0x{radiance_cascades_2d_hash:016x};\n\
+         pub const DDGI_HASH: u64 = 0x{ddgi_hash:016x};\n\
+         pub const DEFERRED_LIGHTING_HASH: u64 = 0x{deferred_lighting_hash:016x};\n",
         fsr3_hashes.iter().map(|h| format!("    0x{h:016x},")).collect::<Vec<_>>().join("\n")
     );
     fs::write(out_dir.join("shader_hashes.rs"), hashes_rs).unwrap();

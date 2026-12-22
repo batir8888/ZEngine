@@ -168,8 +168,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     stats: &mut RendererStats,
     bundles: &mut BundleCache<B>,
     mut cmds: Option<ForwardCmds<'_, B>>,
+    mut deferred: Option<(&mut super::deferred::DeferredPass<B>, &super::deferred::DeferredPrograms, &[Arc<B::View>; 4])>,
 ) -> Result<(Option<ViewCulling<B>>, Span), String> {
     let overdraw = targets.draw_mode == DrawMode::Overdraw;
+    let is_deferred = deferred.is_some();
+    let deferred_progs = deferred.as_ref().map(|d| d.1);
+    let deferred_gbuf = deferred.as_ref().map(|d| d.2);
     // Occlusion culling of this camera's main pass: when the frustum leaves enough triangles.
     let triangles: u64 = opaque
         .iter()
@@ -220,6 +224,9 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     // back to front.
     let multi = multi_draw_casters() && !capturing && !overdraw;
     let item_mat_id = |it: &Item| -> Option<u32> {
+        if is_deferred && it.mat.style.is_some() {
+            return None;
+        }
         programs.inst_bindless.and(material_ids).and_then(|ids| ids.get(&(Arc::as_ptr(it.mat) as usize)).copied())
     };
     let uses_uv1 = |it: &Item| {
@@ -335,10 +342,60 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         list,
         virtual_textures,
     };
+    let gbuffer_customs: Vec<Option<custom::CustomRun<B>>> = if is_deferred {
+        runs.iter()
+            .zip(&lightmapped)
+            .map(|(&(run, transparent), lightmap)| {
+                if transparent {
+                    return Ok(None);
+                }
+                let (it, r) = (&run[0], draws[run[0].rec].r);
+                match it.shader.as_ref() {
+                    Some(s) if s.gbuffer_pass().is_some() => {
+                        let lightmap = lightmap.as_ref().map(|lm| lm.scale_offset);
+                        custom_context.textures.streaming.hint = cover.hint(it.mat);
+                        custom_context.gbuffer_run(s, it.mat, r, run.len() > 1 || r.instances.is_some(), lightmap)
+                    }
+                    _ => Ok(None),
+                }
+            })
+            .collect::<Result<_, String>>()?
+    } else {
+        Vec::new()
+    };
+    let gbuf_eligible: Vec<bool> = runs
+        .iter()
+        .zip(&lightmapped)
+        .enumerate()
+        .map(|(k, (&(run, transparent), lightmap))| {
+            if !is_deferred || transparent {
+                return false;
+            }
+            let it = &run[0];
+            if it.shader.is_some() {
+                return gbuffer_customs.get(k).and_then(Option::as_ref).is_some();
+            }
+            if it.mat.style.is_some() {
+                return false;
+            }
+            if lightmap.is_some() {
+                let em = it.mat.emission;
+                let has_em = em.r > 0.0 || em.g > 0.0 || em.b > 0.0 || !it.mat.emission_map.is_empty();
+                if has_em {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
     let customs: Vec<Option<custom::CustomRun<B>>> = runs
         .iter()
         .zip(&lightmapped)
-        .map(|(&(run, _), lightmap)| {
+        .enumerate()
+        .map(|(k, (&(run, _), lightmap))| {
+            if gbuf_eligible[k] {
+                return Ok(None);
+            }
             let (it, r) = (&run[0], draws[run[0].rec].r);
             match it.shader.as_ref().filter(|_| !overdraw && targets.draw_mode != DrawMode::Wireframe) {
                 Some(s) => {
@@ -351,8 +408,9 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         })
         .collect::<Result<_, String>>()?;
     custom_context.textures.streaming.hint = StreamHint::Full;
-    for (lightmap, custom) in lightmapped.iter_mut().zip(&customs) {
-        if custom.as_ref().is_some_and(|c| !c.lightmap) {
+    for (k, (lightmap, custom)) in lightmapped.iter_mut().zip(&customs).enumerate() {
+        let active_custom = if gbuf_eligible[k] { gbuffer_customs.get(k).and_then(Option::as_ref) } else { custom.as_ref() };
+        if active_custom.is_some_and(|c| !c.lightmap) {
             *lightmap = None;
         }
     }
@@ -361,11 +419,17 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         .iter()
         .zip(&lightmapped)
         .zip(&customs)
-        .map(|((&(run, transparent), lightmap), custom)| {
-            if !prepass_allowed || transparent || lightmap.is_some() {
+        .enumerate()
+        .map(|(k, ((&(run, transparent), lightmap), custom))| {
+            if !prepass_allowed || transparent || lightmap.is_some() || (is_deferred && !gbuf_eligible[k]) {
                 return Ok(None);
             }
-            let (Some(c), r) = (custom.as_ref(), draws[run[0].rec].r) else { return Ok(None) };
+            let active_custom = if gbuf_eligible[k] {
+                gbuffer_customs.get(k).and_then(Option::as_ref)
+            } else {
+                custom.as_ref()
+            };
+            let (Some(c), r) = (active_custom, draws[run[0].rec].r) else { return Ok(None) };
             if r.skin.is_some()
                 || r.deformed_vertices.is_some()
                 || !c.material.grabs.is_empty()
@@ -453,7 +517,11 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     };
     timers.end(list, span);
     list.bind_for_draws();
-    set_main_targets::<B>(list, targets);
+    if let Some(gbuf) = deferred_gbuf {
+        set_gbuf_targets::<B>(list, gbuf, targets.depth);
+    } else {
+        set_main_targets::<B>(list, targets);
+    }
     let main_span = timers.begin(list, "GPU.Main");
     debug_assert!(light_rows.len() <= light_clusters::LIGHT_ROWS_MAX);
     let active_light_rows = light_rows.len();
@@ -515,27 +583,38 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         stats,
         &mut cmds,
     )?;
-    if vp.use_skybox
-        && vp.config.skybox_enabled
-        && !vp.keep_color
-        && capture.record(|| crate::capture::sky_event(scene_views.sky.is_some()))
-    {
-        let sky_span = timers.begin(list, "GPU.Sky");
-        // A fullscreen triangle at the far plane, under everything.
-        let mut key =
-            PipelineKey::with_id(programs.sky.id, VertexKind::None, Some(targets.main_format), Some(DEPTH_FORMAT));
-        (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
-        key.depth_mode = DepthMode::Off;
-        key.cull = rhi::Cull::None;
-        list.set_pipeline(pipelines.get(device, programs.sky, &key)?);
-        let mut binds: [OwnBind<'_, B>; 4] = [Bind::None; 4];
-        if let Some(v) = scene_views.sky {
-            binds[3] = Bind::Texture(v);
+    let draw_sky = |list: &mut B::CommandList,
+                    pipelines: &mut B::PipelineCache,
+                    timers: &mut Timers<B>,
+                    capture: &mut Capture,
+                    depth_mode: DepthMode|
+     -> Result<(), String> {
+        if vp.use_skybox
+            && vp.config.skybox_enabled
+            && !vp.keep_color
+            && capture.record(|| crate::capture::sky_event(scene_views.sky.is_some()))
+        {
+            let sky_span = timers.begin(list, "GPU.Sky");
+            // A fullscreen triangle at the far plane, under everything (or only where depth == 0 in Deferred+).
+            let mut key =
+                PipelineKey::with_id(programs.sky.id, VertexKind::None, Some(targets.main_format), Some(DEPTH_FORMAT));
+            (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
+            key.depth_mode = depth_mode;
+            key.cull = rhi::Cull::None;
+            list.set_pipeline(pipelines.get(device, programs.sky, &key)?);
+            let mut binds: [OwnBind<'_, B>; 4] = [Bind::None; 4];
+            if let Some(v) = scene_views.sky {
+                binds[3] = Bind::Texture(v);
+            }
+            list.set_resources(&binds)?;
+            list.set_samplers(&[programs.samplers.linear])?;
+            list.draw(3, 1);
+            timers.end(list, sky_span);
         }
-        list.set_resources(&binds)?;
-        list.set_samplers(&[programs.samplers.linear])?;
-        list.draw(3, 1);
-        timers.end(list, sky_span);
+        Ok(())
+    };
+    if !is_deferred {
+        draw_sky(list, pipelines, timers, capture, DepthMode::Off)?;
     }
     fire_forward_event(
         CameraEvent::AfterSkybox,
@@ -562,21 +641,39 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
     // The runs of a part of the pass (see `Part`), with the view's culling; with `overlay`, `these` instead, as the
     // dark edges of the shaded wireframe view (without culling, lightmaps or statistics).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PassMode {
+        Forward,
+        GBufferOnly,
+        FallbackAndAlpha,
+    }
+    let mut prepassed = vec![false; runs.len()];
     let mut grabbed: Vec<String> = Vec::new();
     let mut draw_runs = |list: &mut B::CommandList,
+                         pipelines: &mut B::PipelineCache,
                          timers: &mut Timers<B>,
                          capture: &mut Capture,
                          cmds: &mut Option<ForwardCmds<'_, B>>,
                          part: Part,
                          view: Option<&ViewCulling<B>>,
                          these: &[(&[Item], bool)],
-                         overlay: bool| {
+                         overlay: bool,
+                         mode: PassMode| {
+        let in_gbuf = mode == PassMode::GBufferOnly;
+        let in_fallback = mode == PassMode::FallbackAndAlpha;
         let counted = *stats;
         // The draws come sorted by material: its state is bound when it changes, a mesh's buffers when that does.
         let mut bound_mat: Option<(usize, bool, u8, bool)> = None;
         let mut bound_lm_atlas: Option<usize> = None;
         let mut bound_mesh: Option<u64> = None;
-        let (mut section, mut started) = (timers.begin(list, "GPU.Opaque"), std::time::Instant::now());
+        let opaque_track = if in_gbuf {
+            "GPU.GBuffer"
+        } else if in_fallback {
+            "GPU.ForwardFallback"
+        } else {
+            "GPU.Opaque"
+        };
+        let (mut section, mut started) = (timers.begin(list, opaque_track), std::time::Instant::now());
         let mut blending = false;
         let mut alpha_started = false;
         let mut waiting: Option<PooledRuns<'_, B>> = None;
@@ -590,6 +687,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             && !overlay
             && !capturing
             && !overdraw
+            && !in_gbuf
+            && !in_fallback
             && matches!(part, Part::All | Part::Early)
             && opaque_end >= 4
             && these[..opaque_end].iter().enumerate().all(|(k, &(run, _))| {
@@ -686,13 +785,15 @@ pub(super) fn record_main_pass<B: OwnBackend>(
 
         // Depth prepass: solid opaque geometry first (PS=None) to Early-Z cull alpha-cutout foliage drawn second,
         // so overlapping leaves/grass shade each visible pixel once with Equal-Z.
-        let mut prepassed = vec![false; these.len()];
-        if prepass_allowed && !overlay && opaque_end > start_k {
+        if prepass_allowed && !overlay && !in_fallback && opaque_end > start_k {
             let z_span = timers.begin(list, "GPU.ZPrepass");
             let mut prepassed_batches: SmallVec<[(u32, u8); 4]> = SmallVec::new();
             list.set_targets(&[], Some(targets.depth));
             for pass_cutout in [false, true] {
                 for (k, &(run, _)) in these[..opaque_end].iter().enumerate().skip(start_k) {
+                    if in_gbuf && !gbuf_eligible[k] {
+                        continue;
+                    }
                     let (it, r) = (&run[0], draws[run[0].rec].r);
                     let is_custom = zprepass_customs.get(k).and_then(Option::as_ref).is_some();
                     let is_cutout = is_custom || it.mat.blend_mode == 1;
@@ -967,12 +1068,25 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
             }
             timers.end(list, z_span);
-            set_main_targets::<B>(list, targets);
+            if in_gbuf {
+                set_gbuf_targets::<B>(list, deferred_gbuf.expect("gbuf"), targets.depth);
+            } else {
+                set_main_targets::<B>(list, targets);
+            }
         }
 
         let mut drawn_batches: SmallVec<[(u32, u8); 4]> = SmallVec::new();
         for (k, &(run, transparent_pass)) in these.iter().enumerate().skip(start_k) {
-            let eq = prepassed[k];
+            if in_gbuf && (transparent_pass || !gbuf_eligible[k]) {
+                if transparent_pass {
+                    break;
+                }
+                continue;
+            }
+            if in_fallback && !transparent_pass && gbuf_eligible[k] {
+                continue;
+            }
+            let eq = if in_fallback && !transparent_pass { false } else { prepassed[k] };
             if (transparent_pass || k >= unculled) && part == Part::Early {
                 break;
             }
@@ -1134,12 +1248,24 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
             }
             // The second part of a split pass: what the culling lets through, then what it does not touch.
-            let late = part == Part::Late && !transparent_pass && k < unculled;
+            let late = if in_fallback && !transparent_pass {
+                false
+            } else {
+                part == Part::Late && !transparent_pass && k < unculled
+            };
             let chunked = draws[run[0].rec].r.instances.is_some();
             let batch = batch_of(run).filter(|_| !overlay);
             // Chunks after a shader that ends the culling are drawn as without it.
-            let plan = plans.get(k).filter(|_| !overlay && (!chunked || batch.is_some() || k < unculled));
-            let custom = customs.get(k).and_then(Option::as_ref).filter(|_| !overlay);
+            let plan = if in_fallback && !transparent_pass {
+                None
+            } else {
+                plans.get(k).filter(|_| !overlay && (!chunked || batch.is_some() || k < unculled))
+            };
+            let custom = if in_gbuf {
+                gbuffer_customs.get(k).and_then(Option::as_ref).filter(|_| !overlay)
+            } else {
+                customs.get(k).and_then(Option::as_ref).filter(|_| !overlay)
+            };
             let (it, instanced) = (&run[0], run.len() > 1 || chunked);
             let d = &draws[it.rec];
             let lightmap = if overlay { None } else { lightmapped[k].as_ref() };
@@ -1227,13 +1353,22 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 })
                 .and_then(|lm| {
                     if let (Some(prog), Some(mid), Some(aid)) = (
-                        programs.lm_bindless,
+                        if in_gbuf {
+                            deferred_progs.and_then(|dp| dp.lm_bindless.as_ref())
+                        } else {
+                            programs.lm_bindless
+                        },
                         item_mat_id(it),
                         lm.atlas.as_own::<B>().and_then(|v| device.bindless_index(v)),
                     ) {
                         Some((lm, prog, true, mid, aid))
                     } else if B::SUPPORTS_BUNDLES {
-                        programs.lm_inst.map(|prog| (lm, prog, false, 0, 0))
+                        (if in_gbuf {
+                            deferred_progs.and_then(|dp| dp.lm_inst.as_ref())
+                        } else {
+                            programs.lm_inst
+                        })
+                        .map(|prog| (lm, prog, false, 0, 0))
                     } else {
                         None
                     }
@@ -1281,10 +1416,15 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     let mut key = PipelineKey::with_id(
                         program.id,
                         VertexKind::MeshLightmappedInstanced,
-                        Some(targets.main_format),
+                        if in_gbuf { None } else { Some(targets.main_format) },
                         Some(DEPTH_FORMAT),
                     );
-                    (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
+                    if in_gbuf {
+                        key.deferred_gbuffer = true;
+                        key.reversed_z = true;
+                    } else {
+                        (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
+                    }
                     key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
                     key.wireframe = targets.draw_mode == DrawMode::Wireframe;
                     list.set_pipeline(pipelines.get(device, program, &key)?);
@@ -1524,19 +1664,28 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 continue;
             }
             if bindless_id.is_some() {
-                let program = programs.inst_bindless.expect("bindless program");
+                let program = if in_gbuf {
+                    deferred_progs.and_then(|dp| dp.inst_bindless.as_ref()).expect("deferred bindless program")
+                } else {
+                    programs.inst_bindless.expect("bindless program")
+                };
                 let mut key = PipelineKey::with_id(
                     program.id,
                     VertexKind::MeshInstanced,
-                    Some(targets.main_format),
+                    if in_gbuf { None } else { Some(targets.main_format) },
                     Some(DEPTH_FORMAT),
                 );
-                (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
+                if in_gbuf {
+                    key.deferred_gbuffer = true;
+                    key.reversed_z = true;
+                } else {
+                    (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
+                }
                 key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
                 if eq {
                     key.depth_mode = DepthMode::Compare(rhi::Compare::Equal, false);
                 }
-                key.alpha_to_coverage = it.mat.blend_mode == 1 && targets.samples > 1;
+                key.alpha_to_coverage = !in_gbuf && it.mat.blend_mode == 1 && targets.samples > 1;
                 key.wireframe = targets.draw_mode == DrawMode::Wireframe;
                 list.set_pipeline(pipelines.get(device, program, &key)?);
                 let mb = &materials[&mat_key];
@@ -1585,14 +1734,34 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             };
             if bound_mat != Some((mat_key, transparent_pass, kind, eq)) {
                 bound_mat = Some((mat_key, transparent_pass, kind, eq));
-                let (program, vertex) = match kind {
-                    3 => (programs.skinned, VertexKind::Skinned),
-                    2 => (programs.lit, VertexKind::MeshLightmapped),
-                    1 => (programs.inst, VertexKind::MeshInstanced),
-                    _ => (programs.single, VertexKind::Mesh),
+                let (program, vertex) = if in_gbuf {
+                    let dp = deferred_progs.expect("deferred progs");
+                    match kind {
+                        3 => (&dp.skinned, VertexKind::Skinned),
+                        2 => (&dp.lm, VertexKind::MeshLightmapped),
+                        1 => (&dp.inst, VertexKind::MeshInstanced),
+                        _ => (&dp.single, VertexKind::Mesh),
+                    }
+                } else {
+                    match kind {
+                        3 => (programs.skinned, VertexKind::Skinned),
+                        2 => (programs.lit, VertexKind::MeshLightmapped),
+                        1 => (programs.inst, VertexKind::MeshInstanced),
+                        _ => (programs.single, VertexKind::Mesh),
+                    }
                 };
-                let mut key = PipelineKey::with_id(program.id, vertex, Some(targets.main_format), Some(DEPTH_FORMAT));
-                (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
+                let mut key = PipelineKey::with_id(
+                    program.id,
+                    vertex,
+                    if in_gbuf { None } else { Some(targets.main_format) },
+                    Some(DEPTH_FORMAT),
+                );
+                if in_gbuf {
+                    key.deferred_gbuffer = true;
+                    key.reversed_z = true;
+                } else {
+                    (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
+                }
                 key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
                 if overdraw {
                     key.blend = Blend::Additive;
@@ -1610,7 +1779,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     } else if eq {
                         key.depth_mode = DepthMode::Compare(rhi::Compare::Equal, false);
                     }
-                    key.alpha_to_coverage = !transparent_pass && it.mat.blend_mode == 1 && targets.samples > 1;
+                    key.alpha_to_coverage =
+                        !in_gbuf && !transparent_pass && it.mat.blend_mode == 1 && targets.samples > 1;
                     key.wireframe = targets.draw_mode == DrawMode::Wireframe;
                 }
                 list.set_pipeline(pipelines.get(device, program, &key)?);
@@ -1792,7 +1962,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 list.set_constant_buffer(7, lb, 0);
             }
         }
-        if !overlay && part != Part::Early && !alpha_started {
+        if !overlay && !in_gbuf && part != Part::Early && !alpha_started {
             fire_forward_event(
                 CameraEvent::AfterForwardOpaque,
                 device,
@@ -1838,7 +2008,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 cmds,
             )?;
         }
-        if !overlay && part != Part::Early {
+        if !overlay && !in_gbuf && part != Part::Early {
             fire_forward_event(
                 CameraEvent::AfterForwardAlpha,
                 device,
@@ -1869,26 +2039,494 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         }
         Ok::<_, String>(())
     };
-    if split {
-        // Occlusion culling: first what was seen last frame, then what its depth does not hide.
-        draw_runs(list, timers, capture, &mut cmds, Part::Early, occluding.as_ref(), &runs, false)?;
-        let v = occluding.as_mut().expect("culling on");
-        let span = timers.begin(list, "GPU.Occlusion.Late");
-        occlusion.late(v, list, device, targets.depth_sampled, view_proj)?;
-        timers.end(list, span);
+    if is_deferred {
+        if split {
+            draw_runs(
+                list,
+                pipelines,
+                timers,
+                capture,
+                &mut cmds,
+                Part::Early,
+                occluding.as_ref(),
+                &runs,
+                false,
+                PassMode::GBufferOnly,
+            )?;
+            let v = occluding.as_mut().expect("culling on");
+            let span = timers.begin(list, "GPU.Occlusion.Late");
+            occlusion.late(v, list, device, targets.depth_sampled, view_proj)?;
+            timers.end(list, span);
+            set_gbuf_targets::<B>(list, deferred_gbuf.expect("gbuf"), targets.depth);
+            draw_runs(
+                list,
+                pipelines,
+                timers,
+                capture,
+                &mut cmds,
+                Part::Late,
+                occluding.as_ref(),
+                &runs,
+                false,
+                PassMode::GBufferOnly,
+            )?;
+        } else {
+            draw_runs(
+                list,
+                pipelines,
+                timers,
+                capture,
+                &mut cmds,
+                Part::All,
+                occluding.as_ref(),
+                &runs,
+                false,
+                PassMode::GBufferOnly,
+            )?;
+        }
+        drop(draw_runs);
+        if let Some((dp, _, gbuf)) = deferred.as_mut() {
+            dp.light(
+                device,
+                list,
+                f,
+                light_rows,
+                scene_views,
+                programs.samplers,
+                gbuf,
+                targets.depth_sampled,
+                targets.target,
+                targets.gbuffer,
+                targets.gi_targets,
+                rt.width,
+                rt.height,
+                timers,
+            )?;
+        }
+        list.bind_for_draws();
         set_main_targets::<B>(list, targets);
-        draw_runs(list, timers, capture, &mut cmds, Part::Late, occluding.as_ref(), &runs, false)?;
-    } else {
-        draw_runs(list, timers, capture, &mut cmds, Part::All, occluding.as_ref(), &runs, false)?;
-    }
-    if targets.draw_mode == DrawMode::ShadedWireframe {
-        // Dark edges over the shaded result: the opaque objects one at a time, with the overlay's frame block.
-        let mut edges = *f;
-        edges.debug_params[0] = 9.0;
-        list.set_constants(0, bytemuck::bytes_of(&edges))?;
-        let each: Vec<(&[Item], bool)> = opaque.chunks(1).map(|run| (run, false)).collect();
-        draw_runs(list, timers, capture, &mut cmds, Part::All, None, &each, true)?;
         list.set_constants(0, bytemuck::bytes_of(f))?;
+        list.set_constants(7, bytemuck::cast_slice(light_rows))?;
+        draw_sky(list, pipelines, timers, capture, DepthMode::Compare(rhi::Compare::Equal, false))?;
+        let mut draw_fallback = |list: &mut B::CommandList,
+                                 pipelines: &mut B::PipelineCache,
+                                 timers: &mut Timers<B>,
+                                 capture: &mut Capture,
+                                 cmds: &mut Option<ForwardCmds<'_, B>>|
+         -> Result<(), String> {
+            let mut bound_mat: Option<(usize, bool, u8, bool)> = None;
+            let mut bound_lm_atlas: Option<usize> = None;
+            let mut bound_mesh: Option<u64> = None;
+            let (mut section, mut started) = (timers.begin(list, "GPU.ForwardFallback"), std::time::Instant::now());
+            let mut blending = false;
+            let mut alpha_started = false;
+            let mut waiting: Option<PooledRuns<'_, B>> = None;
+            let mut waiting_lm: Option<PooledLmRuns<'_, B>> = None;
+            for (k, &(run, transparent_pass)) in runs.iter().enumerate() {
+                if !transparent_pass && gbuf_eligible[k] {
+                    continue;
+                }
+                if transparent_pass && !blending {
+                    if let Some(w) = waiting.take() {
+                        w.draw(list)?;
+                    }
+                    if let Some(w) = waiting_lm.take() {
+                        w.draw(list)?;
+                    }
+                    if !alpha_started {
+                        alpha_started = true;
+                        fire_forward_event(
+                            CameraEvent::AfterForwardOpaque,
+                            device,
+                            pipelines,
+                            list,
+                            db,
+                            vp,
+                            f,
+                            light_rows,
+                            scene_views,
+                            targets,
+                            programs,
+                            shaders,
+                            shader_errors,
+                            textures,
+                            customs_state,
+                            by_texture,
+                            virtual_textures,
+                            capture,
+                            stats,
+                            cmds,
+                        )?;
+                        fire_forward_event(
+                            CameraEvent::BeforeForwardAlpha,
+                            device,
+                            pipelines,
+                            list,
+                            db,
+                            vp,
+                            f,
+                            light_rows,
+                            scene_views,
+                            targets,
+                            programs,
+                            shaders,
+                            shader_errors,
+                            textures,
+                            customs_state,
+                            by_texture,
+                            virtual_textures,
+                            capture,
+                            stats,
+                            cmds,
+                        )?;
+                        (bound_mat, bound_lm_atlas, bound_mesh) = (None, None, None);
+                    }
+                    let mut copied_any = false;
+                    if let Some(snapshot) = targets.opaque_snapshot {
+                        list.copy_texture(targets.target, snapshot);
+                        copied_any = true;
+                    }
+                    if let Some(col_copy) = targets.opaque_color_copy {
+                        list.copy_texture(targets.target, col_copy);
+                        copied_any = true;
+                    }
+                    if let Some(dep_copy) = targets.opaque_depth_copy {
+                        list.copy_texture(targets.depth, dep_copy);
+                        copied_any = true;
+                    }
+                    if copied_any {
+                        set_main_targets::<B>(list, targets);
+                    }
+                    blending = true;
+                    timers.end(list, section);
+                    section = timers.begin(list, "GPU.Transparent");
+                    cpu_track("CPU.Opaque", started);
+                    started = std::time::Instant::now();
+                }
+                let it = &run[0];
+                let d = &draws[it.rec];
+                let r = d.r;
+                let lightmap = lightmapped[k].as_ref();
+                let mesh: &OwnMesh<B> = lightmap.map_or(&*r.gpu, |lm| &lm.mesh.mesh);
+                let custom = customs.get(k).and_then(Option::as_ref);
+                let tris = (r.index_count / 3) as i32;
+                let n = run.len() as u32;
+                let passes = custom.map_or(1, |c| c.material.passes.len() as i32);
+                stats.draw_calls += passes;
+                stats.objects += n as i32;
+                stats.triangles += tris * n as i32 * passes;
+                if let Some(c) = custom {
+                    list.set_constants(1, bytemuck::bytes_of(&c.object))?;
+                    let props = c.props.as_deref().unwrap_or(&c.material.props);
+                    list.set_constants(2, bytemuck::cast_slice(props))?;
+                    let textures = c.textures.as_ref().unwrap_or(&c.material.textures);
+                    let black = programs.custom_black.as_own::<B>().ok_or("a texture of another renderer")?;
+                    let (mut binds, mut samplers) = custom_binds::<B>(&programs.samplers, black, textures)?;
+                    scene_views.bind(&mut binds);
+                    for (i, grab) in c.material.grab_views.iter().enumerate() {
+                        let reg = crate::shader::GRAB_REGISTER as usize + i;
+                        binds[reg] = Bind::Texture(grab);
+                        samplers[reg] = programs.samplers.clamped;
+                    }
+                    if let Some(lm) = lightmap {
+                        binds[24] = Bind::Texture(lm.atlas.as_own::<B>().ok_or("a texture of another renderer")?);
+                        list.set_vertex_buffer(1, &lm.mesh.uv2, lm.mesh.uv2_offset());
+                    }
+                    if transparent_pass {
+                        if let Some(dep) = targets.opaque_depth_copy {
+                            binds[35] = Bind::Texture(dep);
+                        }
+                        if let Some(col) = targets.opaque_color_copy {
+                            binds[36] = Bind::Texture(col);
+                        }
+                    }
+                    list.set_samplers(&samplers)?;
+                    list.set_resources(&binds)?;
+                    let pose = r.skin.as_ref();
+                    let (vb, offset) = if let Some(p) = pose {
+                        p.vertices(mesh)
+                    } else if let Some((b, _)) = &r.deformed_vertices {
+                        (b.as_ref(), 0)
+                    } else {
+                        (&*mesh.vb, mesh.vb_offset())
+                    };
+                    list.set_vertex_buffer(0, vb, offset);
+                    list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                    if let Some(pose) = pose {
+                        list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
+                        list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
+                    }
+                    if n > 1 && r.instances.is_none() {
+                        instances.clear();
+                        instances.extend(run.iter().map(|it| {
+                            let rr = draws[it.rec].r;
+                            InstanceData::new(&rr.world, Some(&rr.normal))
+                        }));
+                        list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                    }
+                    for (pass_idx, p) in c.material.passes.iter().enumerate() {
+                        let mut copied = false;
+                        for grab in c.material.grabs.iter().filter(|g| g.before == pass_idx) {
+                            if grab.each || !grabbed.contains(&grab.name) {
+                                grabbed.push(grab.name.clone());
+                                list.copy_texture(targets.target, &grab.texture);
+                                copied = true;
+                            }
+                        }
+                        if copied {
+                            set_main_targets::<B>(list, targets);
+                            list.set_resources(&binds)?;
+                        }
+                        list.set_pipeline(pipelines.get(device, &p.program.program, &p.key)?);
+                        list.set_stencil_reference(p.stencil);
+                        if r.instances.is_some() {
+                            draw_list.chunk_runs(run.iter().map(|it| draws[it.rec].slot as usize), &mut chunk_runs);
+                            for &(rec, first, count) in &chunk_runs {
+                                let buffer = &draw_list[rec].instances.as_ref().expect("chunk").buffer;
+                                list.set_vertex_buffer(
+                                    1,
+                                    buffer,
+                                    first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                );
+                                list.draw_indexed(mesh.indices, count, 0, 0, 0);
+                            }
+                        } else {
+                            list.draw_indexed(r.index_count, n, r.first_index, 0, 0);
+                        }
+                    }
+                    (bound_mat, bound_lm_atlas, bound_mesh) = (None, None, None);
+                    continue;
+                }
+                let mat_key = Arc::as_ptr(it.mat) as usize;
+                let lm_atlas_ptr = lightmap.and_then(|lm| lm.atlas.as_own::<B>().map(|v| v as *const _ as usize));
+                let rebind = bound_mat.is_none_or(|(m, t, _, _)| (m, t) != (mat_key, transparent_pass))
+                    || bound_lm_atlas != lm_atlas_ptr;
+                let pose = r.skin.as_ref().filter(|_| lightmap.is_none());
+                let use_uv1 = lightmap.is_none()
+                    && pose.is_none()
+                    && mesh.uv1.is_some()
+                    && (it.mat.uv1_maps != 0 || it.mat.style.is_some_and(|s| s.flow_uv1));
+                let instanced = n > 1 || r.instances.is_some();
+                let kind = if lightmap.is_some() || use_uv1 {
+                    2
+                } else if pose.is_some() {
+                    3
+                } else {
+                    instanced as u8
+                };
+                if bound_mat != Some((mat_key, transparent_pass, kind, false)) {
+                    bound_mat = Some((mat_key, transparent_pass, kind, false));
+                    let (program, vertex) = match kind {
+                        3 => (programs.skinned, VertexKind::Skinned),
+                        2 => (programs.lit, VertexKind::MeshLightmapped),
+                        1 => (programs.inst, VertexKind::MeshInstanced),
+                        _ => (programs.single, VertexKind::Mesh),
+                    };
+                    let mut key = PipelineKey::with_id(program.id, vertex, Some(targets.main_format), Some(DEPTH_FORMAT));
+                    (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
+                    key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
+                    if transparent_pass {
+                        key.blend = Blend::Alpha;
+                        key.depth_mode = DepthMode::Test;
+                    }
+                    list.set_pipeline(pipelines.get(device, program, &key)?);
+                }
+                if rebind {
+                    bound_lm_atlas = lm_atlas_ptr;
+                    let mb = &materials[&mat_key];
+                    list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
+                    let [clamped, compare, point] =
+                        [programs.samplers.clamped, programs.samplers.compare, programs.samplers.point];
+                    list.set_samplers(&[mb.sampler, compare, point, clamped])?;
+                    let mut binds: [OwnBind<'_, B>; MESH_SRVS] = [Bind::None; MESH_SRVS];
+                    let white_view = programs.white.as_own::<B>().ok_or("a texture of another renderer")?;
+                    for reg in [0, 16, 17, 19] {
+                        binds[reg] = Bind::Texture(white_view);
+                    }
+                    for (reg, v) in &mb.views {
+                        binds[*reg] = Bind::Texture(v.as_own::<B>().ok_or("a texture of another renderer")?);
+                    }
+                    scene_views.bind(&mut binds);
+                    if let Some(lm) = lightmap {
+                        binds[24] = Bind::Texture(lm.atlas.as_own::<B>().ok_or("a texture of another renderer")?);
+                    }
+                    list.set_resources(&binds)?;
+                }
+                let st = lightmap.map(|lm| lm.scale_offset);
+                let mut o = frame::object_cb(instanced, &r.world, &r.normal, r.tint, (1.0, false), r.receive_shadows, st);
+                if use_uv1 {
+                    o.lightmap_st = [1.0, 1.0, 0.0, 0.0];
+                }
+                list.set_constants(1, bytemuck::bytes_of(&o))?;
+                let morphed = pose.is_some_and(|p| p.vertices.is_some()) || r.deformed_vertices.is_some();
+                if bound_mesh != Some(mesh.id) || morphed {
+                    bound_mesh = if morphed { None } else { Some(mesh.id) };
+                    let (vb, offset) = if let Some(p) = pose {
+                        p.vertices(mesh)
+                    } else if let Some((b, _)) = &r.deformed_vertices {
+                        (b.as_ref(), 0)
+                    } else {
+                        (&*mesh.vb, mesh.vb_offset())
+                    };
+                    list.set_vertex_buffer(0, vb, offset);
+                    list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                }
+                if let Some(lm) = lightmap {
+                    list.set_vertex_buffer(1, &lm.mesh.uv2, lm.mesh.uv2_offset());
+                } else if use_uv1 {
+                    list.set_vertex_buffer(1, mesh.uv1.as_ref().expect("uv1 buffer"), 0);
+                }
+                if let Some(pose) = pose {
+                    list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
+                    list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
+                }
+                if r.instances.is_some() {
+                    draw_list.chunk_runs(run.iter().map(|it| draws[it.rec].slot as usize), &mut chunk_runs);
+                    for &(rec, first, count) in &chunk_runs {
+                        let buffer = &draw_list[rec].instances.as_ref().expect("chunk").buffer;
+                        list.set_vertex_buffer(1, buffer, first as u64 * std::mem::size_of::<InstanceData>() as u64);
+                        list.draw_indexed(mesh.indices, count, 0, 0, 0);
+                    }
+                } else {
+                    if instanced {
+                        instances.clear();
+                        instances.extend(run.iter().map(|it| {
+                            let rr = draws[it.rec].r;
+                            InstanceData::with_tint(&rr.world, Some(&rr.normal), rr.tint)
+                        }));
+                        list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                    }
+                    list.draw_indexed(lightmap.map_or(r.index_count, |_| mesh.indices), n, r.first_index, 0, 0);
+                }
+            }
+            if !alpha_started {
+                fire_forward_event(
+                    CameraEvent::AfterForwardOpaque,
+                    device,
+                    pipelines,
+                    list,
+                    db,
+                    vp,
+                    f,
+                    light_rows,
+                    scene_views,
+                    targets,
+                    programs,
+                    shaders,
+                    shader_errors,
+                    textures,
+                    customs_state,
+                    by_texture,
+                    virtual_textures,
+                    capture,
+                    stats,
+                    cmds,
+                )?;
+                fire_forward_event(
+                    CameraEvent::BeforeForwardAlpha,
+                    device,
+                    pipelines,
+                    list,
+                    db,
+                    vp,
+                    f,
+                    light_rows,
+                    scene_views,
+                    targets,
+                    programs,
+                    shaders,
+                    shader_errors,
+                    textures,
+                    customs_state,
+                    by_texture,
+                    virtual_textures,
+                    capture,
+                    stats,
+                    cmds,
+                )?;
+            }
+            fire_forward_event(
+                CameraEvent::AfterForwardAlpha,
+                device,
+                pipelines,
+                list,
+                db,
+                vp,
+                f,
+                light_rows,
+                scene_views,
+                targets,
+                programs,
+                shaders,
+                shader_errors,
+                textures,
+                customs_state,
+                by_texture,
+                virtual_textures,
+                capture,
+                stats,
+                cmds,
+            )?;
+            timers.end(list, section);
+            cpu_track(if blending { "CPU.Transparent" } else { "CPU.Opaque" }, started);
+            Ok::<_, String>(())
+        };
+        draw_fallback(list, pipelines, timers, capture, &mut cmds)?;
+    } else {
+        if split {
+            // Occlusion culling: first what was seen last frame, then what its depth does not hide.
+            draw_runs(
+                list,
+                pipelines,
+                timers,
+                capture,
+                &mut cmds,
+                Part::Early,
+                occluding.as_ref(),
+                &runs,
+                false,
+                PassMode::Forward,
+            )?;
+            let v = occluding.as_mut().expect("culling on");
+            let span = timers.begin(list, "GPU.Occlusion.Late");
+            occlusion.late(v, list, device, targets.depth_sampled, view_proj)?;
+            timers.end(list, span);
+            set_main_targets::<B>(list, targets);
+            draw_runs(
+                list,
+                pipelines,
+                timers,
+                capture,
+                &mut cmds,
+                Part::Late,
+                occluding.as_ref(),
+                &runs,
+                false,
+                PassMode::Forward,
+            )?;
+        } else {
+            draw_runs(
+                list,
+                pipelines,
+                timers,
+                capture,
+                &mut cmds,
+                Part::All,
+                occluding.as_ref(),
+                &runs,
+                false,
+                PassMode::Forward,
+            )?;
+        }
+        if targets.draw_mode == DrawMode::ShadedWireframe {
+            // Dark edges over the shaded result: the opaque objects one at a time, with the overlay's frame block.
+            let mut edges = *f;
+            edges.debug_params[0] = 9.0;
+            list.set_constants(0, bytemuck::bytes_of(&edges))?;
+            let each: Vec<(&[Item], bool)> = opaque.chunks(1).map(|run| (run, false)).collect();
+            draw_runs(list, pipelines, timers, capture, &mut cmds, Part::All, None, &each, true, PassMode::Forward)?;
+            list.set_constants(0, bytemuck::bytes_of(f))?;
+        }
     }
     if transparent.is_empty()
         && let Some(snapshot) = targets.opaque_snapshot
@@ -1907,6 +2545,10 @@ fn set_main_targets<B: OwnBackend>(list: &mut B::CommandList, targets: &ForwardT
         (Some(g), None) => list.set_targets(&[targets.target, g], Some(targets.depth)),
         _ => list.set_targets(&[targets.target], Some(targets.depth)),
     }
+}
+
+fn set_gbuf_targets<B: OwnBackend>(list: &mut B::CommandList, gbuf: &[Arc<B::View>; 4], depth: &B::View) {
+    list.set_targets(&[gbuf[0].as_ref(), gbuf[1].as_ref(), gbuf[2].as_ref(), gbuf[3].as_ref()], Some(depth));
 }
 
 #[allow(clippy::too_many_arguments)]

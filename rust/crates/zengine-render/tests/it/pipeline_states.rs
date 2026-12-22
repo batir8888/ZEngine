@@ -22,6 +22,7 @@ fn key(color: Option<Format>, depth: Option<Format>) -> PipelineKey {
         slope_bias_milli: 0,
         gbuffer: None,
         gbuffer_gi: false,
+        deferred_gbuffer: false,
         color_mask: 15,
         depth_only_fragment: false,
         stencil: None,

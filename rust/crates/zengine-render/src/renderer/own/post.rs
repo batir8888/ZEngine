@@ -28,11 +28,12 @@ impl<B: OwnBackend> FastTaaHistory<B> {
     }
 }
 
-/// A texture of post-processing: HDR, drawn into and sampled.
+/// A texture of post-processing: HDR, drawn into and sampled (optionally also UAV-writable for Deferred+).
 struct PostTexture<B: OwnBackend> {
     view: Arc<B::View>,
     width: u32,
     height: u32,
+    storage: bool,
 }
 
 const BLOOM_LEVELS: usize = 6;
@@ -149,7 +150,7 @@ fn ensure<B: OwnBackend>(
     ensure_format::<B>(device, slot, w, h, Format::Rgba16Float)
 }
 
-/// The texture in `slot`, of `w` x `h` (a slot keeps one format).
+/// The texture in `slot`, of `w` x `h` (a slot keeps one format; recreated if `storage` UAV access is newly needed).
 fn ensure_format<B: OwnBackend>(
     device: &B::Device,
     slot: &mut Option<PostTexture<B>>,
@@ -157,12 +158,28 @@ fn ensure_format<B: OwnBackend>(
     h: u32,
     format: Format,
 ) -> Result<Arc<B::View>, String> {
+    ensure_format_usage::<B>(device, slot, w, h, format, false)
+}
+
+fn ensure_format_usage<B: OwnBackend>(
+    device: &B::Device,
+    slot: &mut Option<PostTexture<B>>,
+    w: u32,
+    h: u32,
+    format: Format,
+    storage: bool,
+) -> Result<Arc<B::View>, String> {
     let (w, h) = (w.max(1), h.max(1));
-    if slot.as_ref().is_none_or(|t| (t.width, t.height) != (w, h)) {
-        let desc = TextureDesc::d2(w, h, format, Usage::RENDER_TARGET | Usage::SAMPLED);
+    if slot.as_ref().is_none_or(|t| (t.width, t.height) != (w, h) || (storage && !t.storage)) {
+        let usage = if storage {
+            Usage::RENDER_TARGET | Usage::SAMPLED | Usage::STORAGE
+        } else {
+            Usage::RENDER_TARGET | Usage::SAMPLED
+        };
+        let desc = TextureDesc::d2(w, h, format, usage);
         let texture = device.create_texture(&desc)?;
         let view = Arc::new(device.create_view(&texture, &whole(&desc))?);
-        *slot = Some(PostTexture { view, width: w, height: h });
+        *slot = Some(PostTexture { view, width: w, height: h, storage });
     }
     Ok(slot.as_ref().expect("made").view.clone())
 }
@@ -305,21 +322,30 @@ impl<B: OwnBackend> PostPass<B> {
         Ok(())
     }
 
-    /// The scene pass's HDR image of `rt`'s size and, with `gbuffer`, its g-buffer.
+    /// The scene pass's HDR image of `rt`'s size and, with `gbuffer`, its g-buffer (with `storage` UAV usage when
+    /// running Deferred+ compute lighting).
     #[allow(clippy::type_complexity)]
-    pub(super) fn targets(
+    pub(super) fn targets_with_storage(
         &mut self,
         device: &B::Device,
         rt: &RenderTarget,
         gbuffer: bool,
         gi: bool,
+        storage: bool,
     ) -> Result<(Arc<B::View>, Option<Arc<B::View>>, Option<[Arc<B::View>; 2]>), String> {
         let t = &mut self.textures;
         let (w, h) = (rt.width, rt.height);
-        let hdr = ensure::<B>(device, &mut t.hdr, w, h)?;
-        let g = if gbuffer || gi { Some(ensure::<B>(device, &mut t.gbuffer, w, h)?) } else { None };
+        let hdr = ensure_format_usage::<B>(device, &mut t.hdr, w, h, Format::Rgba16Float, storage)?;
+        let g = if gbuffer || gi {
+            Some(ensure_format_usage::<B>(device, &mut t.gbuffer, w, h, Format::Rgba16Float, storage)?)
+        } else {
+            None
+        };
         let gi = if gi {
-            Some([ensure::<B>(device, &mut t.gi_indirect, w, h)?, ensure::<B>(device, &mut t.gi_diffuse, w, h)?])
+            Some([
+                ensure_format_usage::<B>(device, &mut t.gi_indirect, w, h, Format::Rgba16Float, storage)?,
+                ensure_format_usage::<B>(device, &mut t.gi_diffuse, w, h, Format::Rgba16Float, storage)?,
+            ])
         } else {
             None
         };

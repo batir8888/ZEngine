@@ -13,19 +13,32 @@ use crate::renderer::command_buffer::{CameraEvent, CommandBuffer, RenderTargetId
 pub enum PipelineRendererKind {
     #[default]
     Forward,
+    Deferred,
 }
 
 impl PipelineRendererKind {
-    pub const NAMES: [&'static str; 1] = ["Forward"];
+    pub const NAMES: [&'static str; 2] = ["Forward", "Deferred"];
 
     pub fn from_name(s: &str) -> Self {
-        let _ = s;
-        Self::Forward
+        if s.eq_ignore_ascii_case("Deferred") || s.eq_ignore_ascii_case("Deferred+") {
+            Self::Deferred
+        } else {
+            Self::Forward
+        }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Forward => "Forward",
+            Self::Deferred => "Deferred",
+        }
+    }
+
+    /// Falls back to `Forward` when compute shaders are unavailable (e.g. WebGL 2).
+    pub fn effective(self, has_compute: bool) -> Self {
+        match self {
+            Self::Deferred if !has_compute => Self::Forward,
+            other => other,
         }
     }
 }
@@ -296,6 +309,10 @@ pub struct RenderConfig {
     pub gi_brightest_clamp: f32,
     pub gi_max_rays_per_frame: u32,
     pub gi_target_ms: f32,
+    // ---- 2D Radiance Cascades (isolated from 3D DDGI, G-6.3) ----
+    pub rc2d_enabled: bool,
+    pub rc2d_cascades: u32,
+    pub rc2d_ray_count: u32,
     // ---- Streaming & VT ----
     pub vt_tiles_per_view: u32,
     pub streaming_upload_mb_per_view: f32,
@@ -327,6 +344,9 @@ impl Default for RenderConfig {
             gi_brightest_clamp: 4.0,
             gi_max_rays_per_frame: 1 << 18,
             gi_target_ms: 1.5,
+            rc2d_enabled: false,
+            rc2d_cascades: 4,
+            rc2d_ray_count: 4,
             vt_tiles_per_view: 32,
             streaming_upload_mb_per_view: 16.0,
         }
@@ -351,6 +371,12 @@ impl RenderConfig {
         self.gi_brightest_clamp = self.gi_brightest_clamp.clamp(0.5, 64.0);
         self.gi_max_rays_per_frame = self.gi_max_rays_per_frame.clamp(1 << 15, 1 << 19);
         self.gi_target_ms = self.gi_target_ms.clamp(0.25, 16.0);
+        self.rc2d_cascades = self.rc2d_cascades.clamp(2, 6);
+        self.rc2d_ray_count = match self.rc2d_ray_count {
+            0..=5 => 4,
+            6..=11 => 8,
+            _ => 16,
+        };
         self.vt_tiles_per_view = self.vt_tiles_per_view.clamp(1, 128);
         self.streaming_upload_mb_per_view = self.streaming_upload_mb_per_view.clamp(1.0, 256.0);
         self
@@ -453,6 +479,11 @@ impl RenderPipelineAsset {
                 "giBrightestClamp": c.gi_brightest_clamp,
                 "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
                 "giTargetMs": c.gi_target_ms,
+            },
+            "radianceCascades2d": {
+                "enabled": c.rc2d_enabled,
+                "cascades": c.rc2d_cascades,
+                "rayCount": c.rc2d_ray_count,
             },
             "streaming": {
                 "enabled": self.texture_streaming,
@@ -579,6 +610,17 @@ impl RenderPipelineAsset {
                 a.config.gi_target_ms = v as f32;
             }
         }
+        if let Some(rc) = o.get("radianceCascades2d").and_then(Json::as_object) {
+            if let Some(v) = rc.get("enabled").and_then(Json::as_bool) {
+                a.config.rc2d_enabled = v;
+            }
+            if let Some(v) = rc.get("cascades").and_then(Json::as_u64) {
+                a.config.rc2d_cascades = v as u32;
+            }
+            if let Some(v) = rc.get("rayCount").and_then(Json::as_u64) {
+                a.config.rc2d_ray_count = v as u32;
+            }
+        }
         if let Some(st) = o.get("streaming").and_then(Json::as_object) {
             if let Some(v) = st.get("enabled").and_then(Json::as_bool) {
                 a.texture_streaming = v;
@@ -636,6 +678,9 @@ mod tests {
         assert!((c.gi_brightest_clamp - 4.0).abs() < 1e-6);
         assert_eq!(c.gi_max_rays_per_frame, 1 << 18);
         assert!((c.gi_target_ms - 1.5).abs() < 1e-6);
+        assert!(!c.rc2d_enabled);
+        assert_eq!(c.rc2d_cascades, 4);
+        assert_eq!(c.rc2d_ray_count, 4);
         assert_eq!(c.vt_tiles_per_view, 32);
         assert!((c.streaming_upload_mb_per_view - 16.0).abs() < 1e-6);
     }
@@ -693,5 +738,29 @@ mod tests {
         assert_eq!(cbs[0].1.commands.len(), 4);
         assert_eq!(cbs[1].0, CameraEvent::BeforeImageEffects);
         assert_eq!(cbs[1].1.commands.len(), 1);
+    }
+
+    #[test]
+    fn pipeline_renderer_kind_roundtrips_deferred_and_falls_back() {
+        let mut asset = RenderPipelineAsset {
+            name: "Deferred Test".into(),
+            renderer_kind: PipelineRendererKind::Deferred,
+            ..Default::default()
+        };
+        asset.config.renderer_kind = PipelineRendererKind::Deferred;
+        let parsed = RenderPipelineAsset::from_json(&asset.to_json()).expect("parse deferred pipeline");
+        assert_eq!(parsed.renderer_kind, PipelineRendererKind::Deferred);
+        assert_eq!(parsed.config.renderer_kind, PipelineRendererKind::Deferred);
+        assert_eq!(parsed.renderer_kind.effective(true), PipelineRendererKind::Deferred);
+        assert_eq!(parsed.renderer_kind.effective(false), PipelineRendererKind::Forward);
+        assert_eq!(PipelineRendererKind::from_name("deferred+"), PipelineRendererKind::Deferred);
+        assert_eq!(PipelineRendererKind::from_name("Unknown"), PipelineRendererKind::Forward);
+        asset.config.rc2d_enabled = true;
+        asset.config.rc2d_cascades = 5;
+        asset.config.rc2d_ray_count = 8;
+        let parsed2 = RenderPipelineAsset::from_json(&asset.to_json()).expect("parse rc2d pipeline");
+        assert!(parsed2.config.rc2d_enabled);
+        assert_eq!(parsed2.config.rc2d_cascades, 5);
+        assert_eq!(parsed2.config.rc2d_ray_count, 8);
     }
 }

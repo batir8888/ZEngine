@@ -187,6 +187,7 @@ fn pipeline_cache_builds_keyed_pipelines_on_d3d12() {
         slope_bias_milli: 0,
         gbuffer: None,
         gbuffer_gi: false,
+        deferred_gbuffer: false,
         color_mask: 15,
         depth_only_fragment: false,
         stencil: None,

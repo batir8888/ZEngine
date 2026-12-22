@@ -380,6 +380,9 @@ impl QualityProfile {
             "giBrightestClamp": f(c.gi_brightest_clamp),
             "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
             "giTargetMs": f(c.gi_target_ms),
+            "rc2dEnabled": c.rc2d_enabled,
+            "rc2dCascades": c.rc2d_cascades,
+            "rc2dRayCount": c.rc2d_ray_count,
             "vtTilesPerView": c.vt_tiles_per_view,
             "streamingUploadMbPerView": f(c.streaming_upload_mb_per_view),
             "shadowsEnabled": c.shadows_enabled,
@@ -454,6 +457,13 @@ impl QualityProfile {
             c.gi_max_rays_per_frame = v as u32;
         }
         c.gi_target_ms = get_f32(j, "giTargetMs", c.gi_target_ms);
+        c.rc2d_enabled = get_bool(j, "rc2dEnabled", c.rc2d_enabled);
+        if let Some(v) = o.get("rc2dCascades").and_then(Json::as_u64) {
+            c.rc2d_cascades = v as u32;
+        }
+        if let Some(v) = o.get("rc2dRayCount").and_then(Json::as_u64) {
+            c.rc2d_ray_count = v as u32;
+        }
         if let Some(v) = o.get("vtTilesPerView").and_then(Json::as_u64) {
             c.vt_tiles_per_view = v as u32;
         }
@@ -1155,6 +1165,9 @@ impl ProjectSettings {
                     "giBrightestClamp": f(c.gi_brightest_clamp),
                     "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
                     "giTargetMs": f(c.gi_target_ms),
+                    "rc2dEnabled": c.rc2d_enabled,
+                    "rc2dCascades": c.rc2d_cascades,
+                    "rc2dRayCount": c.rc2d_ray_count,
                     "vtTilesPerView": c.vt_tiles_per_view,
                     "streamingUploadMbPerView": f(c.streaming_upload_mb_per_view),
                 }),
@@ -1485,6 +1498,15 @@ impl ProjectSettings {
             }
             if let Some(v) = rc.get("giTargetMs").and_then(Json::as_f64) {
                 c.gi_target_ms = v as f32;
+            }
+            if let Some(v) = rc.get("rc2dEnabled").and_then(Json::as_bool) {
+                c.rc2d_enabled = v;
+            }
+            if let Some(v) = rc.get("rc2dCascades").and_then(Json::as_u64) {
+                c.rc2d_cascades = v as u32;
+            }
+            if let Some(v) = rc.get("rc2dRayCount").and_then(Json::as_u64) {
+                c.rc2d_ray_count = v as u32;
             }
             if let Some(v) = rc.get("vtTilesPerView").and_then(Json::as_u64) {
                 c.vt_tiles_per_view = v as u32;

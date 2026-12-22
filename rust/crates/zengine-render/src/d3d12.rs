@@ -2969,12 +2969,21 @@ impl CommandList {
     /// A bottom level acceleration structure of a triangle mesh (`positions`, 32-bit `indices`), opaque, built for
     /// fast tracing; complete for the builds and dispatches recorded after it. Needs [`Device::ray_queries`].
     pub fn build_blas(&mut self, positions: &[[f32; 3]], indices: &[u32]) -> Result<Arc<AccelStructure>, String> {
+        self.build_blas_ex(positions, indices, true)
+    }
+
+    pub fn build_blas_ex(
+        &mut self,
+        positions: &[[f32; 3]],
+        indices: &[u32],
+        opaque: bool,
+    ) -> Result<Arc<AccelStructure>, String> {
         // Inputs may lie in upload memory, which is in a state builds read.
         let vertices = self.upload_aligned(bytemuck::cast_slice(positions), 16)?;
         let index = self.upload_aligned(bytemuck::cast_slice(indices), 16)?;
         let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Flags: if opaque { D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE } else { D3D12_RAYTRACING_GEOMETRY_FLAG_NONE },
             Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                 Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                     Transform3x4: 0,

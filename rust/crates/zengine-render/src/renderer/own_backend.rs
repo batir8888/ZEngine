@@ -115,6 +115,12 @@ pub(crate) trait OwnDevice<B: OwnBackend + ?Sized>: 'static {
 pub(crate) trait OwnCommandList<B: OwnBackend + ?Sized>: 'static {
     fn bind_for_draws(&mut self);
     fn build_blas(&mut self, positions: &[[f32; 3]], indices: &[u32]) -> Result<Arc<B::AccelStructure>, String>;
+    fn build_blas_ex(
+        &mut self,
+        positions: &[[f32; 3]],
+        indices: &[u32],
+        opaque: bool,
+    ) -> Result<Arc<B::AccelStructure>, String>;
     fn build_tlas(
         &mut self,
         instances: &[TlasInstance<'_, B::AccelStructure>],
@@ -395,6 +401,15 @@ macro_rules! impl_own_backend {
                 indices: &[u32],
             ) -> Result<Arc<crate::$m::AccelStructure>, String> {
                 Self::build_blas(self, positions, indices)
+            }
+            #[inline(always)]
+            fn build_blas_ex(
+                &mut self,
+                positions: &[[f32; 3]],
+                indices: &[u32],
+                opaque: bool,
+            ) -> Result<Arc<crate::$m::AccelStructure>, String> {
+                Self::build_blas_ex(self, positions, indices, opaque)
             }
             #[inline(always)]
             fn build_tlas(

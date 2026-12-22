@@ -300,10 +300,12 @@ pub const LIGHT2D_COOKIE_SLOTS: usize = 8;
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub struct Light2dCb {
-    /// x: light count, y: shadow map bins, z: shadow rows, w: reserved
+    /// x: light count, y: shadow map bins, z: shadow rows, w: cookie slots
     pub count: [f32; 4],
     /// Sorting layers targeted by at least one light (8 bits per float, layers 0..31).
     pub lit_layers: [f32; 4],
+    /// x: 1 when screen-space 2D Radiance Cascades GI (`l2dRcGi`, t36) is active, y/z/w reserved.
+    pub rc2d: [f32; 4],
 }
 
 /// pow(c, 2.2) for vertex colours (sprites, tiles, particles): a table with linear interpolation over [0, 1]

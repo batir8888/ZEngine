@@ -5,7 +5,7 @@ use super::super::*;
 use super::resources::{OwnMesh, upload_mesh};
 use crate::cb::{LIGHT2D_POLY_TEX_WIDTH, LIGHT2D_TEXELS_PER_LIGHT, ObjectCb, SpriteLitVertex, SpriteVertex};
 use crate::renderer::frame;
-use crate::renderer::lights2d::{self, COOKIE_SLOTS, Lights2dFrame, SHADOW_BINS};
+use crate::renderer::lights2d::{self, Lights2dFrame, SHADOW_BINS};
 use crate::renderer::sprite_quads::LitQuads;
 use crate::renderer::world::RenderWorld;
 use crate::rhi;
@@ -62,6 +62,9 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
     sprites: &mut crate::renderer::sprite_quads::SpriteQuads,
     effects: &mut super::super::effects::Effects<B>,
     lights_2d_tex: &mut Lights2dTextures,
+    rc2d: &mut super::super::radiance_cascades::RadianceCascades2d<B>,
+    target_size: (u32, u32),
+    view_proj: &Mat4,
     particle_instances: &mut Vec<crate::cb::ParticleInstance>,
     point_sampler: B::Sampler,
     clamped_sampler: B::Sampler,
@@ -178,6 +181,36 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
             list.write_texture_box(target, [0; 3], [SHADOW_BINS, n, 1], bytemuck::cast_slice(&l.rows.concat()))?;
             l.shadow = Some(view);
         }
+        // Optional screen-space 2D Radiance Cascades GI (WebGL 2 / no-compute falls back cleanly).
+        if vp.config.rc2d_enabled
+            && !crate::program::no_compute()
+            && let (Some(ld), Some(pv)) = (
+                l.light_data_view.as_ref().and_then(View::as_own::<B>),
+                l.poly_view.as_ref().and_then(View::as_own::<B>),
+            )
+        {
+            let inv_vp = view_proj.inverse();
+            match rc2d.render(
+                device,
+                list,
+                clamped_sampler,
+                target_size.0,
+                target_size.1,
+                &inv_vp,
+                ld,
+                pv,
+                l.light_count,
+                &l.occluder_segments,
+                vp.config.rc2d_cascades,
+                vp.config.rc2d_ray_count,
+            ) {
+                Ok(gi_view) => {
+                    l.rc2d_gi = Some(gi_view);
+                    l.cb.rc2d = [1.0, 0.0, 0.0, 0.0];
+                }
+                Err(e) => zengine_core::log_warn!("2D Radiance Cascades disabled for view: {e}"),
+            }
+        }
     } else {
         for (tex, point, count) in sprites.batches.drain(..) {
             let view = match &tex {
@@ -271,9 +304,10 @@ pub(super) fn draw_overlays<B: OwnBackend>(
         const L2D_POLY: usize = 26;
         const SHADOW: usize = 27;
         const COOKIES: usize = 28;
+        const RC2D_GI: usize = 36;
         let foreign = "a texture of another renderer";
         list.set_constants(5, bytemuck::bytes_of(&l.cb))?;
-        let mut shared_binds: [OwnBind<'_, B>; COOKIES + COOKIE_SLOTS] = [Bind::None; COOKIES + COOKIE_SLOTS];
+        let mut shared_binds: [OwnBind<'_, B>; RC2D_GI + 1] = [Bind::None; RC2D_GI + 1];
         if let Some(d) = &l.light_data_view {
             shared_binds[L2D_DATA] = Bind::Texture(d.as_own::<B>().ok_or(foreign)?);
         }
@@ -287,6 +321,9 @@ pub(super) fn draw_overlays<B: OwnBackend>(
             if let Some(c) = c {
                 shared_binds[COOKIES + i] = Bind::Texture(c.as_own::<B>().ok_or(foreign)?);
             }
+        }
+        if let Some(gi) = &l.rc2d_gi {
+            shared_binds[RC2D_GI] = Bind::Texture(gi.as_own::<B>().ok_or(foreign)?);
         }
         if !overlays.lit_verts.is_empty() {
             list.set_vertex_data(0, bytemuck::cast_slice(&overlays.lit_verts))?;

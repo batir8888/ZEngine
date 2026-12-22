@@ -794,7 +794,8 @@ void CSTrace(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
         float from = cbGrid[c].z;
         Hit h0;
         Hit h1;
-        Closest(p, d, from, cbGrid[c].y, true, h0, h1);
+        // Far cascades (spacing 4/8/16 m) skip sub-meter non-proxy cutout cards while keeping opaque tree proxies.
+        Closest(p, d, from, cbGrid[c].y, c < 2, h0, h1);
         float3 beyond = 0.0;
         // Ifs rather than ?: and &&, here and on: HLSL 2018 runs both sides, and the grid after the last is none.
         if (h1.inst == NONE) {

@@ -624,13 +624,21 @@ uint ZEngineLightCell(float3 wpos) {
     } }
 #endif
 
+#ifdef ZENGINE_COMPUTE_LIGHTING
+static bool zengineDeferredReceive = true;
+#endif
+
 // ZEngineLightRadiance; `facing`: the caller has no use for light from behind the surface, whose shadow is skipped.
 // Also outputs `NdL = saturate(dot(N, L))` so callers and local shadows avoid recomputing the dot product.
 float3 ZEngineLightRadianceNdl(int k, float3 N, float3 wpos, bool facing, out float3 L, out float NdL) {
     float4 lc = ZENGINE_LIGHT_COLOR(k);
     float type = lc.w;
     float att = 1.0, s = 1.0;
+#ifdef ZENGINE_COMPUTE_LIGHTING
+    bool receive = zengineDeferredReceive;
+#else
     bool receive = lodFade.z < 0.5;   // lodFade.z = 1: the renderer does not receive shadows
+#endif
     if (type < 0.5) {
         L = normalize(ZENGINE_LIGHT_POS(k).xyz);
         float ndlRaw = dot(N, L);
@@ -748,21 +756,35 @@ void ZEngineAddGrid(int k, float3 N, float3 wpos, inout float open, inout float4
         }
 #endif
         float3 q = saturate((samplePos - giMin[k].xyz) / size);
+        float chebWeight = 1.0;
 #ifndef ZENGINE_NO_REALTIME_PROBES
         if (giFirst[k].w > 0.5) {
-            // Real-time grids know where walls cross their cells: light comes from this side of them only.
+            // Real-time DDGI grids store wall planes in giR's second half, radial Chebyshev moments in giG's second
+            // half (meanDist, meanDist^2, backShare, valid), and probe relocation offset in giB's second half.
             float3 cells = round(size / giMin[k].w);
             float3 at = q * cells;
             float3 cell = min(floor(at), cells - 1.0);
             float3 f = at - cell;
-            float4 wall = giR.Load(int4(int3(cell) + int3((int)giFirst[k].w, 0, 0), 0));
+            int4 metaCoord = int4(int3(cell) + int3((int)giFirst[k].w, 0, 0), 0);
+            float4 wall = giR.Load(metaCoord);
             q = (cell + lerp(f, step(wall.xyz, f), step(wall.xyz, 1.5) * wall.w)) / cells;
+            float4 moments = giG.Load(metaCoord);
+            if (moments.w > 0.5 && moments.z > 0.15) {
+                float3 reloc = giB.Load(metaCoord).xyz;
+                float3 probeCenter = giMin[k].xyz + (cell + 0.5) * giMin[k].w + reloc;
+                float dist = length(wpos - probeCenter);
+                if (dist > moments.x + giMin[k].w * 0.5) {
+                    float d = dist - moments.x;
+                    float var = max(moments.y - moments.x * moments.x, 1e-4);
+                    chebWeight = clamp(var / (var + d * d), 0.35, 1.0);
+                }
+            }
         }
 #endif
         float3 uvw = giFirst[k].xyz + q * giExtent[k].xyz;
-        r += giR.SampleLevel(samProbe, uvw, 0) * w;
-        g += giG.SampleLevel(samProbe, uvw, 0) * w;
-        b += giB.SampleLevel(samProbe, uvw, 0) * w;
+        r += giR.SampleLevel(samProbe, uvw, 0) * (w * chebWeight);
+        g += giG.SampleLevel(samProbe, uvw, 0) * (w * chebWeight);
+        b += giB.SampleLevel(samProbe, uvw, 0) * (w * chebWeight);
         open -= w;
     }
 }
@@ -790,7 +812,11 @@ float3 ZEngineAmbientAt(float3 N, float3 wpos) {
 #ifdef ZENGINE_LIGHTMAP
     if (zengineLightmapped) {
         zenginePixelProbes = -1.0;
+#ifdef ZENGINE_COMPUTE_LIGHTING
+        return lightmapTex.SampleLevel(samProbe, zengineLightmapCoord, 0).rgb;
+#else
         return lightmapTex.Sample(samProbe, zengineLightmapCoord).rgb;
+#endif
     }
 #endif
     float4 r, g, b;
@@ -927,9 +953,138 @@ void ZEngineAddPBRLight(int i, float3 N, float3 V, float3 wpos, float a2, float 
 // Octahedral normal encoding (two 0..1 values) for the g-buffer.
 float2 ZEngineOctWrap(float2 v) { return (1.0 - abs(v.yx)) * select(v.xy >= 0.0, 1.0, -1.0); }
 float2 ZEngineEncodeNormal(float3 n) {
-    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    float len = max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    n /= len;
     n.xy = n.z >= 0.0 ? n.xy : ZEngineOctWrap(n.xy);
     return n.xy * 0.5 + 0.5;
+}
+float3 ZEngineDecodeNormal(float2 f) {
+    f = f * 2.0 - 1.0;
+    float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = saturate(-n.z);
+    n.xy += select(n.xy >= 0.0, -t, t);
+    return normalize(n);
+}
+
+// Deferred+ G-buffer shading model IDs and flag bits (GBuf2.r / GBuf2.a as normalized bytes).
+static const uint ZENGINE_SHADING_EMPTY = 0u;
+static const uint ZENGINE_SHADING_DEFAULT = 1u;
+static const uint ZENGINE_SHADING_FOLIAGE_SSS = 2u;
+static const uint ZENGINE_SHADING_CLEAR_COAT = 3u;
+static const uint ZENGINE_SHADING_UNLIT = 4u;
+static const uint ZENGINE_SHADING_LIGHTMAPPED = 5u;
+
+static const uint ZENGINE_GBUF_FLAG_RECEIVE_SHADOWS = 1u;
+static const uint ZENGINE_GBUF_FLAG_LIGHTMAPPED = 2u;
+
+// Kaplanyan-Hill geometric specular AA folded into perceptual roughness during the G-buffer pixel pass so
+// CSDeferredLighting matches Forward+ without screen-space derivatives.
+float ZEngineSpecRoughness(float roughness, float3 N) {
+    roughness = clamp(roughness, 0.0, 1.0);
+#ifdef ZENGINE_COMPUTE_LIGHTING
+    return roughness;
+#else
+    float3 dndu = ddx(N);
+    float3 dndv = ddy(N);
+    float specAA = min(max(dot(dndu, dndu), dot(dndv, dndv)) * 0.25, 0.18);
+    return sqrt(clamp(roughness * roughness + specAA, 0.0, 1.0));
+#endif
+}
+
+struct ZEngineGBuffer {
+    float4 g0 : SV_Target0;   // Rgba8Unorm: linear albedo.rgb, ao
+    float4 g1 : SV_Target1;   // Rgba16Float: octNormal.xy, specRough, metallic
+    float4 g2 : SV_Target2;   // Rgba8Unorm: shadingModel/255, subsurface*0.5, specularScale*0.5, flags/255
+    float4 g3 : SV_Target3;   // Rgba16Float: extra.rgb (emission / sssColor / lightmap / unlit), rawRoughness
+};
+
+struct ZEngineSurface {
+    float3 albedo;
+    float ao;
+    float3 N;
+    float specRough;
+    float roughness;
+    float metallic;
+    uint shadingModel;
+    float subsurface;
+    float specularScale;
+    uint flags;
+    float3 extra;
+};
+
+ZEngineGBuffer ZEnginePackGBuffer(
+    float3 albedo, float ao, float3 N, float roughness, float specRough, float metallic,
+    uint shadingModel, float subsurface, float specularScale, uint flags, float3 extra
+) {
+    ZEngineGBuffer o;
+    o.g0 = float4(saturate(albedo), saturate(ao));
+    o.g1 = float4(ZEngineEncodeNormal(N), saturate(specRough), saturate(metallic));
+    o.g2 = float4(
+        (float)shadingModel / 255.0,
+        saturate(subsurface * 0.5),
+        saturate(specularScale * 0.5),
+        (float)flags / 255.0
+    );
+    o.g3 = float4(extra, saturate(roughness));
+    return o;
+}
+
+ZEngineGBuffer ZEnginePackGBufferDefault(
+    float3 albedo, float ao, float3 N, float roughness, float metallic, float specularScale,
+    float3 emission, bool receiveShadows
+) {
+    uint flags = receiveShadows ? ZENGINE_GBUF_FLAG_RECEIVE_SHADOWS : 0u;
+    float specRough = ZEngineSpecRoughness(roughness, N);
+    return ZEnginePackGBuffer(
+        albedo, ao, N, roughness, specRough, metallic,
+        ZENGINE_SHADING_DEFAULT, 0.0, specularScale, flags, emission
+    );
+}
+
+ZEngineGBuffer ZEnginePackGBufferLightmapped(
+    float3 albedo, float ao, float3 N, float roughness, float metallic, float specularScale,
+    float3 bakedAmbient, bool receiveShadows
+) {
+    uint flags = (receiveShadows ? ZENGINE_GBUF_FLAG_RECEIVE_SHADOWS : 0u) | ZENGINE_GBUF_FLAG_LIGHTMAPPED;
+    float specRough = ZEngineSpecRoughness(roughness, N);
+    return ZEnginePackGBuffer(
+        albedo, ao, N, roughness, specRough, metallic,
+        ZENGINE_SHADING_LIGHTMAPPED, 0.0, specularScale, flags, bakedAmbient
+    );
+}
+
+ZEngineGBuffer ZEnginePackGBufferFoliageSSS(
+    float3 albedo, float ao, float3 N, float roughness, float subsurface, float3 sssColor, bool receiveShadows
+) {
+    uint flags = receiveShadows ? ZENGINE_GBUF_FLAG_RECEIVE_SHADOWS : 0u;
+    float specRough = ZEngineSpecRoughness(roughness, N);
+    return ZEnginePackGBuffer(
+        albedo, ao, N, roughness, specRough, 0.0,
+        ZENGINE_SHADING_FOLIAGE_SSS, subsurface, 0.16, flags, sssColor
+    );
+}
+
+ZEngineGBuffer ZEnginePackGBufferUnlit(float3 hdrColor) {
+    return ZEnginePackGBuffer(
+        0.0, 1.0, float3(0.0, 1.0, 0.0), 1.0, 1.0, 0.0,
+        ZENGINE_SHADING_UNLIT, 0.0, 0.0, 0u, hdrColor
+    );
+}
+
+ZEngineSurface ZEngineUnpackGBuffer(float4 g0, float4 g1, float4 g2, float4 g3) {
+    ZEngineSurface s;
+    s.albedo = g0.rgb;
+    s.ao = g0.a;
+    s.N = ZEngineDecodeNormal(g1.xy);
+    s.specRough = saturate(g1.z);
+    s.metallic = saturate(g1.w);
+    s.shadingModel = (uint)round(saturate(g2.r) * 255.0);
+    s.subsurface = g2.g * 2.0;
+    s.specularScale = g2.b * 2.0;
+    s.flags = (uint)round(saturate(g2.a) * 255.0);
+    s.extra = g3.rgb;
+    s.roughness = saturate(g3.a);
+    return s;
 }
 
 #ifdef ZENGINE_GBUFFER_TARGETS
@@ -939,20 +1094,14 @@ static float3 zengineSurfaceN, zengineSurfacePos, zengineSurfaceDiffuse, zengine
 static float zengineSurfaceRoughness, zengineSurfaceF0, zengineSurfaceSpecShare;
 #endif
 
-// Lit colour of a surface: albedo (linear), metallic and perceptual roughness in 0..1, ambient occlusion, dielectric
-// reflectance scale (0.25 = 4%) and a world-space normal. Also the indirect light in it and the share of the
-// environment's reflection in that (screen-space global illumination corrects them afterwards).
-float3 ZEnginePBRParts(float3 albedo, float metallic, float roughness, float ao, float specularScale, float3 N,
-                       float3 wpos, float3 ambientLight, out float3 indirect, out float specShare) {
+// Shared physically based shading kernel used by both Forward+ (`ZEnginePBRParts`) and Deferred+ (`CSDeferredLighting`).
+float3 ZEnginePBRCore(float3 albedo, float metallic, float roughness, float specRough, float ao, float specularScale,
+                      float3 N, float3 wpos, float3 ambientLight, out float3 indirect, out float specShare) {
     float3 V = normalize(cameraPos.xyz - wpos);
     float NdV = max(dot(N, V), 1e-3);
     roughness = clamp(roughness, 0.0, 1.0);
-    // Kaplanyan-Hill geometric specular AA: widen microfacet roughness where normals vary rapidly across a pixel
-    // so distant normal-mapped ripples, roofs and metals do not alias into flickering HDR fireflies.
-    float3 dndu = ddx(N);
-    float3 dndv = ddy(N);
-    float specAA = min(max(dot(dndu, dndu), dot(dndv, dndv)) * 0.25, 0.18);
-    float lr = max(sqrt(clamp(roughness * roughness + specAA, 0.0, 1.0)), 0.08);
+    specRough = clamp(specRough, roughness, 1.0);
+    float lr = max(specRough, 0.08);
     float a = lr * lr, a2 = a * a, a2Minus1 = a2 - 1.0;
     float k = (lr + 1.0) * (lr + 1.0) * 0.125;
     float invK = 1.0 - k;
@@ -963,7 +1112,6 @@ float3 ZEnginePBRParts(float3 albedo, float metallic, float roughness, float ao,
     ZENGINE_EACH_LIGHT_AT(wpos, ZENGINE_LIGHT)
 #undef ZENGINE_LIGHT
     float3 R = reflect(-V, N);
-    float specRough = sqrt(clamp(roughness * roughness + specAA, 0.0, 1.0));
     float specOcc = saturate(pow(NdV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
     float3 envRefl;
     if (roughness >= 0.85 && metallic < 0.05 && probeCount.x < 0.5) {
@@ -998,6 +1146,16 @@ float3 ZEnginePBRParts(float3 albedo, float metallic, float roughness, float ao,
     zengineSurfaceSpecShare = specShare;
 #endif
     return ambientDiffuse + albedo * (1.0 - metallic) * diffuse + spec + ambientSpec;
+}
+
+// Lit colour of a surface: albedo (linear), metallic and perceptual roughness in 0..1, ambient occlusion, dielectric
+// reflectance scale (0.25 = 4%) and a world-space normal. Also the indirect light in it and the share of the
+// environment's reflection in that (screen-space global illumination corrects them afterwards).
+float3 ZEnginePBRParts(float3 albedo, float metallic, float roughness, float ao, float specularScale, float3 N,
+                       float3 wpos, float3 ambientLight, out float3 indirect, out float specShare) {
+    float specRough = ZEngineSpecRoughness(roughness, N);
+    return ZEnginePBRCore(albedo, metallic, roughness, specRough, ao, specularScale, N, wpos, ambientLight,
+                          indirect, specShare);
 }
 
 float3 ZEnginePBRAmbient(float3 albedo, float metallic, float roughness, float ao, float specularScale, float3 N,

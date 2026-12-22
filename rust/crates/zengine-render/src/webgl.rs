@@ -1881,6 +1881,15 @@ impl CommandList {
         Err("WebGL 2 has no ray tracing".into())
     }
 
+    pub fn build_blas_ex(
+        &mut self,
+        _positions: &[[f32; 3]],
+        _indices: &[u32],
+        _opaque: bool,
+    ) -> Result<Arc<AccelStructure>, String> {
+        Err("WebGL 2 has no ray tracing".into())
+    }
+
     /// Fails: browsers have no ray tracing.
     pub fn build_tlas(
         &mut self,

@@ -12,6 +12,7 @@
 //! wireframe, dark edges over the shaded image, overdraw (every object alone, added up without depth). Materials with
 //! their own shaders draw their forward passes in the place of the built-in draw ([`super::custom`]).
 
+mod deferred;
 mod forward;
 mod items;
 mod motion;
@@ -87,6 +88,8 @@ pub(super) struct ScenePass<B: OwnBackend> {
     volumetric_light_2d: Program,
     /// GPU data textures for 2D lights (`l2dData`, `l2dPolyTex`, `l2dShadow`), grown as needed.
     lights_2d_tex: overlays::Lights2dTextures,
+    /// Lazy screen-space 2D Radiance Cascades GI pass (isolated from 3D DDGI).
+    rc2d: super::radiance_cascades::RadianceCascades2d<B>,
     /// Particle systems: a quad per instance, turned to the camera.
     billboard: Program,
     /// Scratch: the instances of a view's particle systems.
@@ -120,8 +123,8 @@ pub(super) struct ScenePass<B: OwnBackend> {
     auto_sky: Option<AutoSky>,
     /// The probe grids of the scene's baked lighting.
     baked: Option<GiVolume<ProbeViews<B>>>,
-    /// The real-time light probes of automatic lighting.
-    pub(super) probes: super::radiance_cascades::Cascades<B>,
+    /// The real-time DDGI 3D light probes of automatic lighting (separated from 2D Radiance Cascades).
+    pub(super) probes: super::ddgi::Ddgi<B>,
     /// The lightmaps of baked lighting.
     pub(super) lightmaps: LightmapState<OwnLightmapMesh<B>>,
     /// The last view-projection of each camera (`ViewParams::history`): motion blur.
@@ -141,6 +144,9 @@ pub(super) struct ScenePass<B: OwnBackend> {
     /// Lazy snapshots of opaque color (`t36`) & depth (`t35`) exposed to transparent custom shaders.
     opaque_color_copy: Option<(u32, u32, Format, B::View)>,
     opaque_depth_copy: Option<(u32, u32, B::View)>,
+    /// Lazy Deferred+ G-buffer targets and `CSDeferredLighting` compute pass (zero VRAM on `Forward`).
+    deferred: deferred::DeferredPass<B>,
+    deferred_progs: Option<deferred::DeferredPrograms>,
 }
 
 impl<B: OwnBackend> ScenePass<B> {
@@ -211,6 +217,7 @@ impl<B: OwnBackend> ScenePass<B> {
             lit_sprite: builtin_program::<B>("VSSprite", Some("PSSprite"))?,
             volumetric_light_2d: builtin_program::<B>("VSSprite", Some("PSLight2DVolumetric"))?,
             lights_2d_tex: overlays::Lights2dTextures::default(),
+            rc2d: super::radiance_cascades::RadianceCascades2d::default(),
             billboard: builtin_program::<B>("VSParticleBillboard", Some("PSParticle"))?,
             particle_instances: Vec::new(),
             linear: device.create_sampler(&linear)?,
@@ -242,6 +249,8 @@ impl<B: OwnBackend> ScenePass<B> {
             bundles: forward::BundleCache::default(),
             opaque_color_copy: None,
             opaque_depth_copy: None,
+            deferred: deferred::DeferredPass::default(),
+            deferred_progs: None,
         })
     }
 }
@@ -897,6 +906,9 @@ impl<B: OwnBackend> State<B> {
             sprites,
             effects,
             &mut pass.lights_2d_tex,
+            &mut pass.rc2d,
+            (rt.width, rt.height),
+            &view_proj,
             &mut particle_instances,
             pass.point,
             pass.clamped,
@@ -1074,13 +1086,25 @@ impl<B: OwnBackend> State<B> {
         } else {
             None
         };
-        // With post-processing the scene is drawn into an HDR image (and the g-buffer of reflections and global
-        // illumination, which also needs the indirect light apart and what bounced light multiplies).
-        let post_on = vp.config.post_processing_enabled
-            && hdr_out.is_none()
-            && (vp.post.enabled || temporal)
-            && !capture.stop_before_post(capture_view);
         let shaded = draw_mode == DrawMode::Shaded;
+        let requested_renderer = {
+            static OVERRIDE: std::sync::OnceLock<Option<crate::pipeline::PipelineRendererKind>> =
+                std::sync::OnceLock::new();
+            OVERRIDE
+                .get_or_init(|| match std::env::var("ZENGINE_RENDERER").ok().as_deref() {
+                    Some(v) => Some(crate::pipeline::PipelineRendererKind::from_name(v)),
+                    None => None,
+                })
+                .unwrap_or(vp.config.renderer_kind)
+        };
+        let use_deferred =
+            requested_renderer.effective(!crate::program::no_compute()) == crate::pipeline::PipelineRendererKind::Deferred
+                && shaded;
+        // With post-processing (or Deferred+ compute lighting) the scene draws into an HDR image (and the g-buffer of
+        // reflections and global illumination, which also needs the indirect light apart and what bounced light multiplies).
+        let post_on = (vp.config.post_processing_enabled && hdr_out.is_none() && (vp.post.enabled || temporal)
+            && !capture.stop_before_post(capture_view))
+            || (use_deferred && hdr_out.is_none());
         let ssrtgi_on = vp.post.enabled && post_on && shaded && vp.post.ssrtgi;
         // Allocate G-buffer + indirect target whenever any screen-space lighting pass runs so SSAO/SSR/contact
         // shadows can separate direct light, indirect diffuse and indirect specular cleanly.
@@ -1090,13 +1114,31 @@ impl<B: OwnBackend> State<B> {
             && (vp.post.ssrtgi || vp.post.ssao || vp.post.ssr || vp.post.contact_shadows);
         let (hdr, gbuffer, gi_targets) = match post.as_mut().filter(|_| post_on) {
             Some(p) => {
-                let (hdr, g, gi) = p.targets(device, rt, vp.post.enabled && shaded && vp.post.ssr, gi_on)?;
+                let (hdr, g, gi) = p.targets_with_storage(
+                    device,
+                    rt,
+                    vp.post.enabled && shaded && vp.post.ssr,
+                    gi_on,
+                    use_deferred,
+                )?;
                 if vp.keep_color {
                     p.copy_in(&mut list, device, pipelines, rt, &hdr)?;
                 }
                 (Some(hdr), g, gi)
             }
             None => (None, None, None),
+        };
+        let deferred_gbuf = if use_deferred && hdr.is_some() {
+            if pass.deferred_progs.is_none() {
+                pass.deferred_progs = Some(deferred::DeferredPrograms::new::<B>(device)?);
+            }
+            let gbuf = pass.deferred.prepare(device, rt.width, rt.height)?;
+            for g in &gbuf {
+                list.clear(g, [0.0; 4]);
+            }
+            Some(gbuf)
+        } else {
+            None
         };
         let main_format = if post_on || hdr_out.is_some() { HDR_FORMAT } else { COLOR_SRGB };
         let g_format = gbuffer.as_ref().map(|_| GBUFFER_FORMAT);
@@ -1268,6 +1310,10 @@ impl<B: OwnBackend> State<B> {
             stats,
             &mut pass.bundles,
             forward_cmds,
+            deferred_gbuf
+                .as_ref()
+                .zip(pass.deferred_progs.as_ref())
+                .map(|(gbuf, progs)| (&mut pass.deferred, progs, gbuf)),
         )?;
 
         // ---- sprites, particles, visual effects, debug lines
@@ -1311,9 +1357,10 @@ impl<B: OwnBackend> State<B> {
                 vp.config.overlays_enabled,
                 post_on,
                 !temporal && spatial_aa,
+                deferred_gbuf.is_some(),
             ];
             thread_local! {
-                static LAST_GRAPH_KEY: std::cell::Cell<Option<[bool; 7]>> = const { std::cell::Cell::new(None) };
+                static LAST_GRAPH_KEY: std::cell::Cell<Option<[bool; 8]>> = const { std::cell::Cell::new(None) };
             }
             let need_graph = !vp.command_buffers.is_empty()
                 || last_graph.is_none()
@@ -1327,6 +1374,7 @@ impl<B: OwnBackend> State<B> {
                     graph_key[4],
                     graph_key[5],
                     graph_key[6],
+                    graph_key[7],
                     vp.command_buffers,
                 )
             {
@@ -1780,10 +1828,12 @@ fn build_view_graph(
     has_overlays: bool,
     post_on: bool,
     has_aa: bool,
+    is_deferred: bool,
     command_buffers: &[(CameraEvent, Arc<CommandBuffer>)],
 ) -> Result<CompiledGraph, String> {
     let mut graph = RenderGraph::new();
     let shadow_map = graph.declare_resource("shadow_map", ResourceKind::ShadowMap, false);
+    let gbuffer_mrt = graph.declare_resource("gbuffer_mrt", ResourceKind::Color, false);
     let hdr_target = graph.declare_resource("hdr_target", ResourceKind::Color, false);
     let color_target = graph.declare_resource("color_target", ResourceKind::Color, false);
     let final_target = graph.declare_resource("camera_target", ResourceKind::External, true);
@@ -1802,18 +1852,38 @@ fn build_view_graph(
         p.writes.push(shadow_map);
         graph.add_pass(p);
     }
+    if is_deferred && has_opaque {
+        let mut gb = PassDecl::new("GBuffer", PassStage::GBuffer);
+        gb.writes.push(gbuffer_mrt);
+        graph.add_pass(gb);
+        let mut dl = PassDecl::new("DeferredLight", PassStage::DeferredLight);
+        dl.reads.push(gbuffer_mrt);
+        if has_shadows {
+            dl.reads.push(shadow_map);
+        }
+        dl.writes.push(main_target);
+        graph.add_pass(dl);
+    }
     if has_sky {
         let mut p = PassDecl::new("Skybox", PassStage::Skybox);
         p.writes.push(main_target);
         graph.add_pass(p);
     }
-    if has_opaque {
+    if has_opaque && !is_deferred {
         let mut opaque = PassDecl::new("ForwardOpaque", PassStage::ForwardOpaque);
         if has_shadows {
             opaque.reads.push(shadow_map);
         }
         opaque.writes.push(main_target);
         graph.add_pass(opaque);
+    } else if has_opaque && is_deferred {
+        let mut fb = PassDecl::new("ForwardFallback", PassStage::ForwardOpaque);
+        if has_shadows {
+            fb.reads.push(shadow_map);
+        }
+        fb.reads.push(main_target);
+        fb.writes.push(main_target);
+        graph.add_pass(fb);
     }
     if has_alpha {
         let mut alpha = PassDecl::new("ForwardAlpha", PassStage::ForwardAlpha);

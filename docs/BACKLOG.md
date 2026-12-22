@@ -29,6 +29,7 @@
 | Отладчик C# | отложено | Интеграцию отладчика CoreCLR сейчас не делаем |
 | Слои Terrain и мультиплеер | отложено | Добавлять по запросу конкретных игр |
 | Мост C# ↔ движок | решено | Свойства компонентов и сервисы вызываются по интернированным ключам (`prop_key`/`prop_get_k`/`prop_set_k`, `service_key`/`service_k`), горячие числовые пути — типизированными слотами (`ShaderOp`, `SceneOp`, `UiOp`, `P2dOp`, …); строковые/JSON-сервисы (UI Toolkit, тайлмапы, редактор) остаются строковыми по содержимому |
+| Deferred+, 3D DDGI и 2D Radiance Cascades | решено (выполнено 2026-12-22, R&D опционально) | Выполнены `G-4.0..G-4.6` (Deferred+ с `LightMode = "GBuffer"` и `CSDeferredLighting`), `G-5.0..G-5.5` (прокси-кроны, 3D DDGI с тестом Чебышёва и аппаратным `RayQuery` + прокси-BVH fallback), `G-6.1..G-6.3` (изолированные экранные 2D Radiance Cascades для `lights2d`) и `G-7.1..G-7.2`. Опциональные `G-4.7` (Visibility Buffer) и `G-5.6` (ReSTIR GI) остаются как R&D; итоги в [bench-log/2026-12.md](bench-log/2026-12.md) и [RENDER-DEFERRED-GI-PLAN.md](RENDER-DEFERRED-GI-PLAN.md) |
 
 ## Графика
 
@@ -37,6 +38,66 @@
 Статус: отложено (десктопный MDI + bindless завершён 2026-12-03). Сделаны: общий пул мешей и пул лайтмап-мешей (`mesh_pool.rs`), MDI для простых и bindless cutout-кастеров теней (`shadow_pass`), SIMD-подписи кастеров (`CasterKeys`), bindless-текстуры и таблица материалов (`t34`) для обычных (`PooledRuns`) и лайтмап-объектов (`PooledLmRuns`, `VSMeshLMInst`) на D3D12 и Vulkan с выровненной сортировкой `ListOrders` и запасным путём для старых GPU, WebGPU и WebGL 2 (`ZENGINE_BINDLESS=0` для A/B). На `Mats300` `CPU.Opaque` 0,594 → 0,091 мс (−84,8 %), `GPU.Opaque` 0,321 → 0,145 мс (−52,8 %); на `SnowLevel` (200 лайтмап-объектов) `CPU.Opaque` −45,9 % (D3D12) / −54,6 % (Vulkan); подробности в [bench-log/2026-12.md](bench-log/2026-12.md). Count buffer на GPU и WebGL `WEBGL_multi_draw` проверены и отклонены.
 
 - Отложено: исследование meshlets / mesh shaders / DGC / Work Graphs. (WebGPU Render Bundles и не-bindless батчинг лайтмап `VSMeshLMInst` реализованы 2026-12-06.)
+
+### G-4. Deferred+ (Clustered Deferred с compute-освещением)
+
+Статус: **выполнено 2026-12-22** (`G-4.0..G-4.6`, кроме опционального R&D `G-4.7`; замеры в [bench-log/2026-12.md](bench-log/2026-12.md)).
+
+- **G-4.7** *(опц., R&D).* Visibility Buffer для листвы и плотных мелких мешей (принимать при выигрыше ≥ 15 % по `GPU.Opaque`).
+
+### G-5. 3D Real-time GI: DDGI + DXR 1.1 `RayQuery` + прокси-BVH
+
+Статус: **выполнено 2026-12-22** (`G-5.0..G-5.5`, кроме опционального R&D `G-5.6`; `GPU.Probes` на `ConiferousForest` 720p: `1,31 → 0,228 мс`, пик `3,76 → 0,620 мс`).
+
+- **G-5.6** *(опц., RTX High).* Режим ReSTIR GI поверх `RayQuery` вместо `SSRTGI`.
+
+### G-6. 2D Radiance Cascades для `lights2d`
+
+Статус: **выполнено 2026-12-22** (`G-6.1..G-6.3`, GPU-тест на 128 источниках света, компиляция DXIL + SPIR-V, откат на WebGL 2 без compute).
+
+### G-8. Forward+, `ZPrepass` и лишние MRT / копии буферов
+
+Статус: открыто. По телеметрии `ConiferousForest` (`Renders/Benchmark60s/tour_telemetry.json`, 720p, RTX 4050 Laptop): кадр `5,77–6,19 мс`, из них `GPU.Opaque=4,34–4,74 мс` (75–78 %), `GPU.Probes=0,63–0,78 мс`, `GPU.PostProcess=0,41–0,55 мс`, `GPU.Shadows=0,13–0,15 мс`.
+
+- **G-8.1.** Не включать `gi_indirect` и `gi_diffuse` (4 полноэкранных MRT с двумя `Rgba16Float` целями) ради одного SSAO или контактных теней: в `renderer/own/scene/mod.rs` (`render_view`, стр. 1087–1091) условие `gi_on` сейчас включает `ssao || ssr || contact_shadows`, хотя раздельные `gi`-таргеты нужны только для `SSRTGI`.
+- **G-8.2.** Доработать `ZPrepass` (`renderer/own/scene/forward.rs`, `record_main_pass`, стр. 825–834 и 886–963): объединять пуловые прогоны через `PooledRuns`/`draw_indexed_multi` вместо поодиночных `set_vertex_data` + `draw_indexed`; не перепаковывать и не заливать `InstanceData` дважды (препасс + основной проход); расширить покрытие `ZPrepass` на лайтмап-объекты, скиннинг, деформируемые меши, `uv1` и LOD cross-fade; по возможности сократить двойное сэмплирование альбедо на cutout-листве (`PSShadowCutout` → `Equal-Z`).
+- **G-8.3.** Копировать полноразмерные `opaque_color_copy` и `opaque_depth_copy` (`renderer/own/scene/mod.rs`, `need_opaque_copies`, стр. 1144–1146; `forward.rs`, стр. 1052–1064) только если прозрачный кастомный шейдер действительно читает `zengineSceneColor` / `zengineSceneDepth`.
+
+### G-9. Горячие пути пиксельных шейдеров (`zengine.hlsl`, `builtin.hlsl`)
+
+Статус: открыто.
+
+- **G-9.1.** Ускорить PCSS/PCF (`SoftCascade`, `SoftLocal`, `SampleCascadeNdl` в `zengine.hlsl`, стр. 364–463, 531–553): использовать `SV_POSITION.xy` вместо повторного `mul(float4(wpos, 1.0), viewProj)` в `ZEngineShadowPhase`; заменить вызовы `sqrt`/`cos`/`sin` в `ZEngineVogelDisk` (до 20 тапов на пиксель в каскаде 0, ~34 на стыке каскадов, до 32 в `SoftLocal`) на предрасчитанные константы диска с одним поворотом `(cos φ, sin φ)`; перевести поиск блокеров в PCSS на `Gather` вместо одиночных `SampleLevel`.
+- **G-9.2.** Перенести `ToLinear` (`pow(..., 2.4)`, `zengine.hlsl`, стр. 241–244; `builtin.hlsl`, стр. 389–433) для константных цветов (`matColor`, `emission`, `fogColor`, `ambient`, `skyTop`/`skyHorizon`/`skyGround`) из пиксельного шейдера на CPU при сборке `FrameCb` и `MaterialCB`.
+- **G-9.3.** Убрать лишние расчёты в `ZEnginePBRParts`, `ZEngineLightCell` и `ShadeMesh`: брать экранные координаты из `SV_POSITION.xy` вместо `mul(wpos, viewProj)` в `ZEngineLightCell` (`zengine.hlsl`, стр. 610–616); нормализовать направления направленных ламп один раз на CPU; пропускать `specOcc` (`pow` + `exp2`, `zengine.hlsl`, стр. 967) при `ao == 1.0`; вынести `skyTex.GetDimensions` и по возможности упростить `atan2`/`acos` в `ZEngineEnvironment` (`zengine.hlsl`, стр. 821–832); вычислять `FogFactorAt` и `ZEngineFogColorAt` после раннего выхода для `unlit` (`mMisc.z > 0.5`, `builtin.hlsl`, стр. 432–434).
+- **G-9.4.** Сократить стоимость выборки real-time проб в `ZEngineAddGrid` (`zengine.hlsl`, стр. 733–768): уменьшить число зависимых 3D-чтений (`giR.Load` стенок + три отдельных `SampleLevel` из `giR`/`giG`/`giB` на каждый перекрывающийся каскад) и расчёт `length(toCam)`.
+
+### G-10. Пост-обработка и сглаживание (`post.rs`, `builtin.hlsl`)
+
+Статус: открыто.
+
+- **G-10.1.** Убрать безусловный `list.clear()` перед fullscreen-треугольниками в `Fullscreen::pass_with` (`renderer/own/post.rs`, стр. 211–214), которые полностью перезаписывают цель. На Vulkan (`vulkan.rs`, `clear`/`clear_depth`, стр. 3264–3320) каждый `clear` открывает отдельный `vkCmdBeginRendering(CLEAR) → End` перед вторым `LOAD → Draw → End`, удваивая число render pass'ов (~15–25 проходов за кадр).
+- **G-10.2.** Ускорить `PSSsao` и билатеральный `PSBlur` (`builtin.hlsl`, стр. 817–835, 1301–1343): в `PSSsao` заменить 17 вызовов `WorldFromDepth` (матрица 4×4 + `length`) и 16× `ZEngineVogelDisk` на реконструкцию позиции в view-space и предрасчитанный диск, а также читать half-res глубину вместо полноразмерного `depthTex`; в `PSBlur` заменить 10 вызовов `length(WorldFromDepth(...) - p7.yzw)` на `ViewDepth(d)`.
+- **G-10.3.** Оптимизировать SMAA (`builtin.hlsl`, стр. 865–1071; `renderer/own/post.rs`, стр. 683–708): заменить аналитический поиск (`SMAA_STEPS = 32`, `SMAA_DIAG_STEPS = 16`) на предрассчитанные `areaTex`/`searchTex` LUT и выводить `Composite` напрямую в `aa_src`, убрав лишний проход `copy_for_aa`.
+
+### G-11. Отсечение, Hi-Z, тени и обновление `rc_scene`
+
+Статус: открыто.
+
+- **G-11.1.** Перевести построение пирамиды Hi-Z (`renderer/own/occlusion.rs`, `late`, стр. 274–285; `shaders/hi_z.hlsl`) с 10–12 отдельных `dispatch` (по одному на mip-уровень) на однопроходный даунсемплер (SPD).
+- **G-11.2.** Устранить лишнее раздувание и пересчёт инстансов в `instance_cull.rs` и `occlusion.rs`: не разворачивать матрицы `64 Б → 112 Б` (`InstanceData` с нормальной матрицей) заново в каждом виде и каскаде теней; рассмотреть компактный буфер видимых индексов вместо выделения `lod_count × total × 112 Б` (обход `CSOcclusionBatch*` для multi-LOD зафиксирован в разделе «Огромные миры»).
+- **G-11.3.** Смягчить инвалидацию кэша каскадов и убрать лишнюю работу в `renderer/own/scene/shadows.rs`: учитывать пересечение изменившихся объектов с фрустумом каскада вместо глобального `draw_list.version()` (стр. 819–836); не отключать кэш ближних каскадов `c < 2` из-за кастомных кастеров вне каскада; заменить линейный поиск в `cut_buckets` (стр. 559) на хеш-таблицу и переиспользовать временные `Vec` (`bounds`, `shadow_dists`, `Mutex<SeenCasters>`, стр. 861–862, 893).
+- **G-11.4.** Заменить полную пересборку top-level BVH в `renderer/rc_scene.rs` (`set_objects_with_proxies` / `place`, стр. 215–247, 391–399) на инкрементальный refit без создания двух `FastMap` на все объекты (до 20 000); на fallback-пути без `RayQuery` убрать программное чтение `StructuredBuffer<float4> texels` (`TileAt` в `radiance_cascades.hlsl`, стр. 203–209) в пользу текстурного кэша/сэмплера и сократить давление на регистры от `stack[48]` и копирования 128-байтного `Instance` (переход на `DDGI` + `RayQuery` — в `G-5`).
+
+### G-12. GPU-бэкенды, барьеры и CPU-накладные расходы кадра
+
+Статус: открыто.
+
+- **G-12.1.** Сузить глобальные барьеры (`d3d12.rs`, `storage_barrier`, стр. 3089–3105: `UAV barrier (pResource: None)`; `vulkan.rs`, `storage_barrier`, стр. 4171–4194: глобальный `SHADER_STAGES → SHADER_STAGES`): перевести независимые вычисления (`CSMorph`, `CSInstanceCull`, независимые пачки `CSTrace`) на `set_unordered_storage` или точечные per-resource барьеры.
+- **G-12.2.** Исследовать async compute (вынос GI-зондов, Hi-Z, отсечения инстансов и сортировки VFX с основной графической очереди) и многопоточную запись командных списков.
+- **G-12.3.** Перевести `clear_buffer` на нативную заливку GPU: `vkCmdFillBuffer` в `vulkan.rs` (стр. 3821–3823; сейчас аллоцируется `vec![0; size]` в куче и гонится через upload-буфер) и аналогичный путь в `d3d12.rs` (стр. 2754–2765) без CPU-заполнения upload-памяти.
+- **G-12.4.** Кэшировать результат `prepare_materials` и таблицу `t34` (`BindlessMaterial`) в `renderer/own/scene/resources.rs` (стр. 701–891) по ревизии материалов/эпохе ассетов вместо пересоздания `FastMap`, повторных `db.load_texture` и полной перезаливки `t34` на каждый вид.
+- **G-12.5.** Убрать мелкие аллокации и копии на горячем пути CPU: `Vec::with_capacity` в `d3d12.rs` `set_targets` (стр. 2394), зануление 1,5 КБ массива `[[0u64; 4]; 48]` в `set_resources` (стр. 2509), `p.strides.clone()` в `set_pipeline` (стр. 2441), клонирование COM-сигнатуры на каждый indirect/multi-draw (стр. 3139, 3170), `vec![false; these.len()]` в `forward.rs` (стр. 689) и линейный `left_out.contains(&r.go)` в `items.rs` (стр. 298).
 
 ### G-13. Пайплайн `RenderThread`, `Vulkan::acquire` и накладные расходы GPU-бэкендов
 

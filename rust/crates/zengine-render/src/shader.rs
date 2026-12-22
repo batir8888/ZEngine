@@ -364,6 +364,10 @@ impl ShaderPass {
         ieq(&self.light_mode, "MotionVectors")
     }
 
+    pub fn is_gbuffer(&self) -> bool {
+        ieq(&self.light_mode, "GBuffer")
+    }
+
     /// Active keywords of this pass for the enabled ones: per set, the first enabled one (or the set's default).
     pub fn resolve_keywords(&self, enabled: &BTreeSet<String>) -> Vec<String> {
         resolve_sets(&self.keyword_sets, enabled)
@@ -1250,6 +1254,11 @@ impl ShaderAsset {
     /// Optional MotionVectors pass for shaders with procedural vertex displacement.
     pub fn motion_vectors(&self) -> Option<(usize, &ShaderPass)> {
         self.passes.iter().enumerate().find(|(_, p)| p.is_motion_vectors())
+    }
+
+    /// Optional Deferred+ G-buffer pass (`Tags { "LightMode" = "GBuffer" }`).
+    pub fn gbuffer_pass(&self) -> Option<(usize, &ShaderPass)> {
+        self.passes.iter().enumerate().find(|(_, p)| p.is_gbuffer())
     }
 
     /// Every keyword that selects a variant.

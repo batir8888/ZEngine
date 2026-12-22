@@ -38,6 +38,11 @@ pub fn takes_lightmap(s: &ShaderAsset, p: &ShaderPass) -> bool {
     p.is_forward() && own_code_has(s, p, LIGHTMAP_MACRO)
 }
 
+/// Whether pass `p` of `s` contains `ZENGINE_TRANSFER_LIGHTMAP` in its own code or HLSLINCLUDE blocks.
+pub fn own_code_has_lightmap(s: &ShaderAsset, p: &ShaderPass) -> bool {
+    own_code_has(s, p, LIGHTMAP_MACRO)
+}
+
 /// Whether `s` draws skinned renderers itself: every forward pass skins its vertices, its own code (as of
 /// [`takes_lightmap`]) having ZENGINE_SETUP_SKIN. Else the built-in material draws them.
 pub fn takes_skinning(s: &ShaderAsset) -> bool {

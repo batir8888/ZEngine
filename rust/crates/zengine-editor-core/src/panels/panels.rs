@@ -945,6 +945,17 @@ impl EditorApp {
         ui::separator_text("Render Pipeline Asset");
         ui::begin_field("Name");
         ui::input_text("##rpname", &mut doc.name, 1);
+        ui::begin_field("Renderer");
+        if ui::begin_combo("##rprenderer", doc.renderer_kind.name()) {
+            for name in zengine_render::PipelineRendererKind::NAMES {
+                let kind = zengine_render::PipelineRendererKind::from_name(name);
+                if ui::selectable(name, doc.renderer_kind == kind) {
+                    doc.renderer_kind = kind;
+                    doc.config.renderer_kind = kind;
+                }
+            }
+            ui::end_combo();
+        }
         ui::begin_field("Auto Lighting");
         ui::checkbox("##rpauto", &mut doc.auto_lighting);
 

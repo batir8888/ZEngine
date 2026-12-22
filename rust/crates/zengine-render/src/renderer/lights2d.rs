@@ -51,6 +51,10 @@ pub(super) struct Lights2dFrame<V> {
     /// Additive volumetric light beam quads (6 vertices per volumetric light; `axis.x = light index`,
     /// `axis.y = volume_intensity`, `axis.z = shadow_volume_intensity`).
     pub volumetric_verts: Vec<SpriteLitVertex>,
+    /// World-XY occluder line segments `[ax, ay, bx, by]` for screen-space 2D Radiance Cascades (empty unless enabled).
+    pub occluder_segments: Vec<[f32; 4]>,
+    /// Resolved screen-space 2D Radiance Cascades GI texture (`t36`), if enabled and computed.
+    pub rc2d_gi: Option<V>,
 }
 
 /// Sets bit `layer` of a mask with 8 bits per float.
@@ -397,6 +401,20 @@ pub(super) fn gather_lights2d<V>(
     poly_points.resize((poly_rows * LIGHT2D_POLY_TEX_WIDTH) as usize, [0.0, 0.0]);
 
     f.count = [light_count as f32, SHADOW_BINS as f32, rows.len() as f32, slots as f32];
+    let mut occluder_segments = Vec::new();
+    if vp.config.rc2d_enabled {
+        for (_, poly) in &casters {
+            if poly.len() < 2 {
+                continue;
+            }
+            let edges = if poly.len() == 2 { 1 } else { poly.len() };
+            for i in 0..edges {
+                let a = poly[i];
+                let b = poly[(i + 1) % poly.len()];
+                occluder_segments.push([a.x, a.y, b.x, b.y]);
+            }
+        }
+    }
     Some(Lights2dFrame {
         cb: f,
         light_data,
@@ -410,6 +428,8 @@ pub(super) fn gather_lights2d<V>(
         shadow: None,
         no_self_shadow,
         volumetric_verts,
+        occluder_segments,
+        rc2d_gi: None,
     })
 }
 
