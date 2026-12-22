@@ -230,7 +230,6 @@ impl ListOrders {
                 chunk: r.instances.is_some(),
                 skin: skinned(r),
                 deformed: deformed_mesh(r),
-                proxy: r.shadow_proxy.is_some(),
                 group: if cutout { (mat(r) as usize, r.tint.a.to_bits()) } else { (0, 0) },
             }
         };

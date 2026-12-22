@@ -42,8 +42,6 @@ pub(super) struct Caster {
     pub(super) skin: bool,
     /// Non-skinned deformed MeshRenderer: drawn on its own with its deformed vertex buffer.
     pub(super) deformed: bool,
-    /// Uses a substituted simplified shadow mesh (`shadow_proxy_mesh` or biased LOD mesh).
-    pub(super) proxy: bool,
     pub(super) group: (usize, u32),
 }
 
@@ -103,7 +101,6 @@ impl<B: OwnBackend> Casters<B> {
                 chunk: d.r.instances.is_some(),
                 skin: d.r.skin.is_some(),
                 deformed: matches!(d.r.kind, crate::renderer::draw_list::DrawKind::DeformedMesh(_)),
-                proxy: d.r.shadow_proxy.is_some(),
                 group: if cutout { (mat, d.r.tint.a.to_bits()) } else { (0, 0) },
             }
         };
@@ -154,7 +151,7 @@ impl<B: OwnBackend> Casters<B> {
             p.sort_by_key(|c| (c.mesh, c.two_sided, c.chunk, c.skin, c.deformed));
             let mut c: Vec<Caster> = of(CUT).collect();
             c.sort_by_key(|c| (c.group, c.mesh, c.chunk, c.skin, c.deformed));
-            let all = |c: &Caster| (c.draw, c.slot, c.mesh, c.two_sided, c.chunk, c.skin, c.deformed, c.proxy, c.group);
+            let all = |c: &Caster| (c.draw, c.slot, c.mesh, c.two_sided, c.chunk, c.skin, c.deformed, c.group);
             assert!(p.iter().map(all).eq(plain.iter().map(all)), "plain casters");
             assert!(c.iter().map(all).eq(cut.iter().map(all)), "cutout casters");
         }
