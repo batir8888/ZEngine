@@ -843,6 +843,7 @@ impl<B: OwnBackend> State<B> {
         };
 
         // ---- materials, sprites, particles, visual effects
+        pass.by_texture.set_global_aniso(vp.config.anisotropic_filtering);
         let (materials, cutouts) = resources::prepare_materials(
             device,
             db,

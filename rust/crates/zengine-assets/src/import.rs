@@ -507,24 +507,108 @@ pub fn compress_texture(t: &mut Texture) {
     compress_texture_with(t, 0, TextureImportSettings::COMPRESSION_NORMAL);
 }
 
+/// Scales tangent-space normal XY slope components by `strength` and renormalizes.
+pub fn apply_normal_strength(rgba: &mut [u8], strength: f32) {
+    let s = strength.clamp(0.0, 4.0);
+    if (s - 1.0).abs() <= 1e-4 {
+        return;
+    }
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let x = (px[0] as f32 * (2.0 / 255.0) - 1.0) * s;
+        let y = (px[1] as f32 * (2.0 / 255.0) - 1.0) * s;
+        let z = (px[2] as f32 * (2.0 / 255.0) - 1.0).max(0.0);
+        let len = (x * x + y * y + z * z).sqrt();
+        let (nx, ny, nz) = if len > 1e-6 { (x / len, y / len, z / len) } else { (0.0, 0.0, 1.0) };
+        px[0] = ((nx * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+        px[1] = ((ny * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+        px[2] = ((nz * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Dilates RGB from opaque pixels into adjacent zero-alpha pixels to prevent dark fringes under mipmapping.
+pub fn bleed_transparent_rgb(rgba: &mut [u8], w: usize, h: usize) {
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return;
+    }
+    let count = w * h;
+    let mut filled: Vec<bool> = (0..count).map(|i| rgba[i * 4 + 3] > 0).collect();
+    if filled.iter().all(|&f| f) || filled.iter().all(|&f| !f) {
+        return;
+    }
+    let mut next_rgb = vec![[0u8; 3]; count];
+    let mut next_filled = filled.clone();
+    for _ in 0..8 {
+        let mut changed = false;
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if filled[idx] {
+                    continue;
+                }
+                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+                for dy in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let (nx, ny) = (x as isize + dx, y as isize + dy);
+                        if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                            let ni = ny as usize * w + nx as usize;
+                            if filled[ni] {
+                                r += rgba[ni * 4] as u32;
+                                g += rgba[ni * 4 + 1] as u32;
+                                b += rgba[ni * 4 + 2] as u32;
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+                if let (Some(rn), Some(gn), Some(bn)) = (r.checked_div(n), g.checked_div(n), b.checked_div(n)) {
+                    next_rgb[idx] = [rn as u8, gn as u8, bn as u8];
+                    next_filled[idx] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        for idx in 0..count {
+            if next_filled[idx] && !filled[idx] {
+                rgba[idx * 4] = next_rgb[idx][0];
+                rgba[idx * 4 + 1] = next_rgb[idx][1];
+                rgba[idx * 4 + 2] = next_rgb[idx][2];
+                filled[idx] = true;
+            }
+        }
+    }
+}
+
 /// RGBA8 -> desktop BC mip chain chosen by `texture_type` and `compression` (only for sizes that are multiples of 4):
 /// - `NormalMap` -> BC5 (independent RG channels, mip normals renormalized)
 /// - `SingleChannel` -> BC4 (single R channel)
 /// - `Low` compression -> BC1 (opaque) / BC3 (alpha)
 /// - `Normal` / `High` compression -> BC7 when the BC7 encoder is registered, else BC1/BC3.
 pub fn compress_texture_with(t: &mut Texture, texture_type: i32, compression: i32) {
+    compress_texture_with_quality(t, texture_type, compression, 50);
+}
+
+/// Same as [`compress_texture_with`], applying an explicit `quality` (`0..=100`): values `<= 25` force fast BC1/BC3
+/// with low encoder effort, while `>= 75` enable high-quality encoding (for formats/encoders that support it).
+pub fn compress_texture_with_quality(t: &mut Texture, texture_type: i32, compression: i32, quality: i32) {
     if t.width % 4 != 0 || t.height % 4 != 0 || compression == TextureImportSettings::COMPRESSION_NONE {
         return;
     }
+    let q = quality.clamp(0, 100);
     let normal_map = texture_type == TextureImportSettings::NORMAL_MAP;
     let single_channel = texture_type == TextureImportSettings::SINGLE_CHANNEL;
-    let high_quality = compression == TextureImportSettings::COMPRESSION_HIGH;
+    let high_quality = q > 25 && (compression == TextureImportSettings::COMPRESSION_HIGH || q >= 75);
     let alpha = !normal_map && !single_channel && t.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
     let format = if normal_map {
         TextureFormat::Bc5
     } else if single_channel {
         TextureFormat::Bc4
-    } else if compression == TextureImportSettings::COMPRESSION_LOW {
+    } else if compression == TextureImportSettings::COMPRESSION_LOW || q <= 25 {
         if alpha { TextureFormat::Bc3 } else { TextureFormat::Bc1 }
     } else if has_block_encoder() {
         TextureFormat::Bc7
@@ -630,6 +714,8 @@ pub fn decode_texture_file(job: &mut TextureJob) -> bool {
             sprite_border: s.sprite_border,
             streaming_mipmaps: false,
             streaming_priority: s.streaming_priority,
+            mipmap_bias: s.mipmap_bias,
+            readable: s.readable,
             ..Default::default()
         };
         job.tex = Some(tex);
@@ -654,6 +740,11 @@ pub fn decode_texture_file(job: &mut TextureJob) -> bool {
         rgba: img.into_raw(),
         ..Default::default()
     };
+    if normal_map {
+        apply_normal_strength(&mut tex.rgba, s.normal_map_strength);
+    } else if s.alpha_is_transparency && !single_channel {
+        bleed_transparent_rgb(&mut tex.rgba, w as usize, h as usize);
+    }
     while w > s.max_size || h > s.max_size {
         halve_image_with(&mut tex.rgba, &mut w, &mut h, srgb, normal_map);
     }
@@ -667,8 +758,10 @@ pub fn decode_texture_file(job: &mut TextureJob) -> bool {
     tex.sprite_border = s.sprite_border;
     tex.streaming_mipmaps = s.streaming_mipmaps;
     tex.streaming_priority = s.streaming_priority;
+    tex.mipmap_bias = s.mipmap_bias;
+    tex.readable = s.readable;
     if s.compression != TextureImportSettings::COMPRESSION_NONE {
-        compress_texture_with(&mut tex, s.texture_type, s.compression);
+        compress_texture_with_quality(&mut tex, s.texture_type, s.compression, s.compression_quality);
     }
     job.tex = Some(tex);
     true
@@ -946,6 +1039,8 @@ pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bo
         sprite_border: job.settings.sprite_border,
         streaming_mipmaps: job.settings.streaming_mipmaps,
         streaming_priority: job.settings.streaming_priority,
+        mipmap_bias: job.settings.mipmap_bias,
+        readable: job.settings.readable,
         ..Default::default()
     };
     let levels = u32_at(64);
@@ -1131,5 +1226,58 @@ mod compressed_cache_tests {
         let back_mesh = read_mesh_cache(&pmesh, 0, "M").unwrap();
         assert_eq!(back_mesh.vertices.len(), 64);
         assert_eq!(back_mesh.indices, mesh.indices);
+    }
+
+    #[test]
+    fn texture_import_strength_alpha_bleed_quality_and_cache_fields() {
+        // Normal strength scales XY slope and renormalizes.
+        let mut nrm = vec![192, 128, 220, 255];
+        apply_normal_strength(&mut nrm, 0.0);
+        assert_eq!(nrm, vec![128, 128, 255, 255]);
+        let mut strong = vec![160, 128, 240, 255];
+        let before_x = strong[0];
+        apply_normal_strength(&mut strong, 2.0);
+        assert!(strong[0] > before_x);
+
+        // Alpha bleed copies opaque RGB into adjacent transparent pixels without touching alpha.
+        let mut img = vec![255, 0, 0, 255, 0, 0, 0, 0];
+        bleed_transparent_rgb(&mut img, 2, 1);
+        assert_eq!(&img[4..8], &[255, 0, 0, 0]);
+
+        // Quality <= 25 forces fast BC1 for opaque textures.
+        let mut tex = Texture {
+            width: 4,
+            height: 4,
+            srgb: true,
+            mipmaps: false,
+            rgba: [200u8, 150, 100, 255].repeat(16),
+            ..Default::default()
+        };
+        compress_texture_with_quality(&mut tex, 0, TextureImportSettings::COMPRESSION_NORMAL, 10);
+        assert_eq!(tex.format, TextureFormat::Bc1);
+
+        // Cache hit restores mipmap_bias and readable from job settings.
+        let dir = tempfile::tempdir().unwrap();
+        let src = Texture {
+            name: "T".into(),
+            width: 2,
+            height: 2,
+            srgb: true,
+            mipmaps: false,
+            rgba: vec![128u8; 2 * 2 * 4],
+            ..Default::default()
+        };
+        let ptex = dir.path().join("t.ptex");
+        std::fs::write(&ptex, texture_cache_bytes(&src, 11, 22)).unwrap();
+        let mut job = TextureJob {
+            name: "T".into(),
+            cache: ptex,
+            settings: TextureImportSettings { mipmap_bias: -0.75, readable: false, ..Default::default() },
+            ..Default::default()
+        };
+        assert!(read_texture_cache(&mut job, 11, 22));
+        let loaded = job.tex.unwrap();
+        assert!((loaded.mipmap_bias - -0.75).abs() < 1e-6);
+        assert!(!loaded.readable);
     }
 }

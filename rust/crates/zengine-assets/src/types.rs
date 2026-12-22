@@ -875,6 +875,10 @@ pub struct Texture {
     /// See [`TextureImportSettings::streaming_mipmaps`].
     pub streaming_mipmaps: bool,
     pub streaming_priority: i32,
+    /// Per-texture mipmap LOD bias applied in texture samplers (`-4.0..=4.0`).
+    pub mipmap_bias: f32,
+    /// Whether CPU pixel readback is permitted (from [`TextureImportSettings::readable`]).
+    pub readable: bool,
 }
 
 impl Default for Texture {
@@ -902,6 +906,8 @@ impl Default for Texture {
             normal_map: String::new(),
             streaming_mipmaps: false,
             streaming_priority: 0,
+            mipmap_bias: 0.0,
+            readable: true,
         }
     }
 }

@@ -772,7 +772,7 @@ impl AudioSystem {
     /// Decodes the decompress-on-load clips of the scene's audio sources on worker threads (scene loading) instead
     /// of at their first play (a hitch on the main thread).
     pub fn prefetch(&mut self, scene: &Scene, db: &AssetDatabase) {
-        let mut jobs: Vec<(PathBuf, bool, u32, bool, String)> = Vec::new();
+        let mut jobs: Vec<(PathBuf, bool, u32, bool, f32, String)> = Vec::new();
         let mut seen = HashSet::new();
         for (_, src) in scene.iter::<AudioSource>() {
             if src.clip.is_empty() {
@@ -794,21 +794,28 @@ impl AudioSystem {
             if import.normalize {
                 key.push_str("|norm");
             }
+            if import.quality < 0.999 {
+                let pct = (import.quality.clamp(0.0, 1.0) * 100.0).round() as u32;
+                key.push_str(&format!("|q{pct}"));
+            }
             if self.pcm_cache.contains_key(&key) || !seen.insert(key.clone()) {
                 continue;
             }
-            jobs.push((file, import.force_to_mono, import.sample_rate_override, import.normalize, key));
+            jobs.push((file, import.force_to_mono, import.sample_rate_override, import.normalize, import.quality, key));
         }
         if jobs.is_empty() {
             return;
         }
-        let decode_with = |file: &Path, mono: bool, sr: u32, norm: bool| {
+        let decode_with = |file: &Path, mono: bool, sr: u32, norm: bool, quality: f32| {
             let mut pcm = decode_file(file, mono)?;
             if sr > 0 {
                 pcm.resample(sr);
             }
             if norm {
                 pcm.normalize();
+            }
+            if quality < 0.999 {
+                pcm.quantize(quality);
             }
             Some(pcm)
         };
@@ -818,7 +825,7 @@ impl AudioSystem {
         let results: Vec<(usize, Option<Pcm>)> = if cfg!(target_os = "emscripten") {
             jobs.iter()
                 .enumerate()
-                .map(|(i, (file, mono, sr, norm, _))| (i, decode_with(file, *mono, *sr, *norm)))
+                .map(|(i, (file, mono, sr, norm, qual, _))| (i, decode_with(file, *mono, *sr, *norm, *qual)))
                 .collect()
         } else {
             std::thread::scope(|s| {
@@ -828,8 +835,8 @@ impl AudioSystem {
                             let mut out = Vec::new();
                             loop {
                                 let i = next.fetch_add(1, Ordering::Relaxed);
-                                let Some((file, mono, sr, norm, _)) = jobs.get(i) else { break };
-                                out.push((i, decode_with(file, *mono, *sr, *norm)));
+                                let Some((file, mono, sr, norm, qual, _)) = jobs.get(i) else { break };
+                                out.push((i, decode_with(file, *mono, *sr, *norm, *qual)));
                             }
                             out
                         })
@@ -840,7 +847,7 @@ impl AudioSystem {
         };
         for (i, pcm) in results {
             if let Some(pcm) = pcm {
-                self.pcm_cache.insert(jobs[i].4.clone(), Arc::new(pcm));
+                self.pcm_cache.insert(jobs[i].5.clone(), Arc::new(pcm));
             }
         }
     }
@@ -853,6 +860,10 @@ impl AudioSystem {
         if import.normalize {
             key.push_str("|norm");
         }
+        if import.quality < 0.999 {
+            let pct = (import.quality.clamp(0.0, 1.0) * 100.0).round() as u32;
+            key.push_str(&format!("|q{pct}"));
+        }
         if let Some(p) = self.pcm_cache.get(&key) {
             return Some(p.clone());
         }
@@ -862,6 +873,9 @@ impl AudioSystem {
         }
         if import.normalize {
             pcm.normalize();
+        }
+        if import.quality < 0.999 {
+            pcm.quantize(import.quality);
         }
         let pcm = Arc::new(pcm);
         self.pcm_cache.insert(key, pcm.clone());

@@ -99,6 +99,19 @@ impl Pcm {
         self.samples = out;
         self.sample_rate = target_rate;
     }
+
+    /// Quantizes samples when `quality < 0.999` (16-bit near `1.0` down to 6-bit at `0.0`).
+    pub fn quantize(&mut self, quality: f32) {
+        let q = quality.clamp(0.0, 1.0);
+        if q >= 0.999 {
+            return;
+        }
+        let bits = 6.0 + q * 10.0;
+        let half_levels = 2.0f32.powf(bits - 1.0).max(1.0);
+        for s in &mut self.samples {
+            *s = ((*s * half_levels).round() / half_levels).clamp(-1.0, 1.0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -114,6 +127,18 @@ mod pcm_tests {
         p.resample(24_000);
         assert_eq!(p.sample_rate, 24_000);
         assert_eq!(p.frames(), 2);
+
+        let mut lossless = Pcm { samples: vec![0.123456, -0.654321], channels: 1, sample_rate: 48_000 };
+        let orig = lossless.samples.clone();
+        lossless.quantize(1.0);
+        assert_eq!(lossless.samples, orig);
+
+        let mut low = Pcm { samples: vec![0.123456, -0.654321], channels: 1, sample_rate: 48_000 };
+        low.quantize(0.0);
+        assert!((low.samples[0] - orig[0]).abs() > 1e-3);
+        assert!((low.samples[1] - orig[1]).abs() > 1e-3);
+        // 6-bit signed => 32 steps per half-range.
+        assert!((low.samples[0] * 32.0 - (low.samples[0] * 32.0).round()).abs() < 1e-5);
     }
 }
 

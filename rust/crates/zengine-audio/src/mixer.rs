@@ -292,7 +292,7 @@ pub struct AudioImportSettings {
     pub load_in_background: bool,
     /// Optional target sample rate on decode (`0` = preserve source rate).
     pub sample_rate_override: u32,
-    /// Compression quality hint (`0..=1`, default `0.7`).
+    /// Decode/storage precision quality (`0..=1`, default `1.0` = full precision; lower values quantize PCM).
     pub quality: f32,
     /// Preload decoded audio data on scene load (default `true`).
     pub preload_audio_data: bool,
@@ -307,7 +307,7 @@ impl Default for AudioImportSettings {
             force_to_mono: false,
             load_in_background: false,
             sample_rate_override: 0,
-            quality: 0.7,
+            quality: 1.0,
             preload_audio_data: true,
             normalize: false,
         }
@@ -322,7 +322,7 @@ impl AudioImportSettings {
         if self.sample_rate_override > 0 {
             o.insert("sampleRateOverride".into(), json!(self.sample_rate_override));
         }
-        if (self.quality - 0.7).abs() > 1e-4 {
+        if self.quality < 0.999 {
             o.insert("quality".into(), json!(self.quality.clamp(0.0, 1.0)));
         }
         if !self.preload_audio_data {
@@ -349,7 +349,7 @@ impl AudioImportSettings {
             .get("sampleRateOverride")
             .and_then(Json::as_u64)
             .map_or(0, |v| if v == 0 { 0 } else { (v as u32).clamp(8000, 192_000) });
-        s.quality = j.get("quality").and_then(Json::as_f64).map_or(0.7, |v| (v as f32).clamp(0.0, 1.0));
+        s.quality = j.get("quality").and_then(Json::as_f64).map_or(1.0, |v| (v as f32).clamp(0.0, 1.0));
         s.preload_audio_data = j.get("preloadAudioData").and_then(Json::as_bool).unwrap_or(true);
         s.normalize = j.get("normalize").and_then(Json::as_bool).unwrap_or(false);
         s
@@ -383,6 +383,7 @@ mod tests {
         let def = AudioImportSettings::default();
         let j = def.to_json();
         assert!(j.get("sampleRateOverride").is_none());
+        assert!(j.get("quality").is_none());
         assert!(j.get("normalize").is_none());
         assert!(j.get("preloadAudioData").is_none());
         let custom = AudioImportSettings {

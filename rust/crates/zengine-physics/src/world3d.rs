@@ -17,8 +17,8 @@ use rapier3d::prelude::{
     ActiveCollisionTypes, ActiveEvents, CoefficientCombineRule, Collider, ColliderBuilder, ColliderHandle, ColliderSet,
     CollisionEvent, CollisionEventFlags, ContactPair, EventHandler, GenericJointBuilder, Group, ImpulseJointHandle,
     InteractionGroups, InteractionTestMode, JointAxesMask, JointAxis, LockedAxes, MotorModel, Pose, QueryFilter, Ray,
-    Real, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SharedShape, SoftBodySet, SoftBodyTearEvent,
-    TriMeshFlags, Vector,
+    Real, RigidBody, RigidBodyActivation, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SharedShape,
+    SoftBodySet, SoftBodyTearEvent, TriMeshFlags, Vector,
 };
 use rapier3d::rayon::{ThreadPool, ThreadPoolBuilder};
 use zengine_assets::{AssetDatabase, Mesh};
@@ -369,6 +369,19 @@ struct Sim {
     active_pairs: BTreeMap<(ObjectId, ObjectId, bool), i32>,
     /// User forces were added since the last step (Rapier keeps them until reset; Box3D clears them per step).
     forces: bool,
+    tuning: crate::PhysicsTuning,
+}
+
+fn apply_sleep_threshold(body: &mut RigidBody, scale: f32) {
+    let act = body.activation_mut();
+    if scale <= 0.0 {
+        act.normalized_linear_threshold = -1.0;
+        act.angular_threshold = -1.0;
+        body.wake_up(true);
+    } else {
+        act.normalized_linear_threshold = RigidBodyActivation::default_normalized_linear_threshold() * scale;
+        act.angular_threshold = RigidBodyActivation::default_angular_threshold() * scale;
+    }
 }
 
 fn groups(matrix: &CollisionMatrix, layer: i32) -> InteractionGroups {
@@ -424,7 +437,7 @@ thread_local! {
 }
 
 impl Sim {
-    fn new(gravity: Vec3) -> Self {
+    fn new(gravity: Vec3, tuning: crate::PhysicsTuning) -> Self {
         let mut w = RapierWorld::new();
         w.gravity = tv(gravity);
         let ground = w.insert_body(RigidBodyBuilder::fixed());
@@ -438,6 +451,7 @@ impl Sim {
             carried: HashMap::new(),
             active_pairs: BTreeMap::new(),
             forces: false,
+            tuning,
         }
     }
 
@@ -575,6 +589,9 @@ impl Sim {
                 .locked_axes(locks);
         }
         let handle = self.w.insert_body(bd);
+        if dynamic {
+            apply_sleep_threshold(&mut self.w.bodies[handle], self.tuning.sleep_threshold);
+        }
 
         let any_solid = terrain.is_some() || colliders.iter().any(|(b, _)| !b.is_trigger);
         let mut info = BodyInfo {
@@ -602,11 +619,15 @@ impl Sim {
             };
             // Mass comes from the shapes; sensors only contribute when the body has nothing else.
             let density = if base.is_trigger && any_solid { 0.0 } else { 1.0 };
+            let friction =
+                if (base.friction - 0.5).abs() < 1e-6 { self.tuning.default_friction } else { base.friction };
+            let restitution =
+                if base.bounciness.abs() < 1e-6 { self.tuning.default_restitution } else { base.bounciness };
             let mut cb = ColliderBuilder::new(shape)
                 .translation(tv(off))
                 .sensor(base.is_trigger)
-                .friction(base.friction)
-                .restitution(base.bounciness)
+                .friction(friction)
+                .restitution(restitution)
                 .restitution_combine_rule(CoefficientCombineRule::Max)
                 .density(density)
                 .collision_groups(groups(matrix, layer))
@@ -1016,6 +1037,31 @@ impl PhysicsWorld {
 
     pub fn set_tuning(&mut self, tuning: crate::PhysicsTuning) {
         self.tuning = tuning.clamped();
+        if let Some(sim) = &mut self.sim {
+            let old_f = sim.tuning.default_friction;
+            let old_r = sim.tuning.default_restitution;
+            let old_s = sim.tuning.sleep_threshold;
+            sim.tuning = self.tuning;
+            if (old_s - self.tuning.sleep_threshold).abs() > 1e-6 {
+                for (_, b) in sim.w.bodies.iter_mut() {
+                    if b.is_dynamic() {
+                        apply_sleep_threshold(b, self.tuning.sleep_threshold);
+                    }
+                }
+            }
+            if (old_f - self.tuning.default_friction).abs() > 1e-6
+                || (old_r - self.tuning.default_restitution).abs() > 1e-6
+            {
+                for (_, c) in sim.w.colliders.iter_mut() {
+                    if (c.friction() - old_f).abs() < 1e-6 {
+                        c.set_friction(self.tuning.default_friction);
+                    }
+                    if (c.restitution() - old_r).abs() < 1e-6 {
+                        c.set_restitution(self.tuning.default_restitution);
+                    }
+                }
+            }
+        }
     }
 
     pub fn tuning(&self) -> crate::PhysicsTuning {
@@ -1062,7 +1108,7 @@ impl PhysicsWorld {
 
     pub fn initialize(&mut self, db: &mut AssetDatabase, scene: &mut Scene) {
         self.shutdown();
-        let mut sim = Box::new(Sim::new(self.gravity));
+        let mut sim = Box::new(Sim::new(self.gravity, self.tuning));
         sim.sync_bodies(db, scene, &self.matrix);
         sim.structure_version = scene.active_version();
         // Queries see the bodies before the first step (Box3D creates its proxies immediately): the colliders go
@@ -1156,7 +1202,7 @@ impl PhysicsWorld {
             let body = &mut sim.w.bodies[info.handle];
             if info.kinematic {
                 body.set_next_kinematic_position(pose(p, r));
-            } else {
+            } else if !info.dynamic || self.tuning.auto_sync_transforms {
                 let moved = (p - info.last_pos).length() > 1e-4 || rotation_diff(r, info.last_rot) < 0.99999;
                 if moved {
                     body.set_position(pose(p, r), true);
@@ -1688,5 +1734,73 @@ impl PhysicsWorld {
             }
         }
         (bodies, contacts)
+    }
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+
+    #[test]
+    fn tuning_applies_defaults_sleep_threshold_and_auto_sync_3d() {
+        let mut db = AssetDatabase::default();
+        let mut scene = Scene::default();
+        let go = scene.create("Body", None);
+        scene.add(go, Rigidbody::default());
+        scene.add(go, BoxCollider::default());
+        let custom = scene.create("CustomMat", None);
+        scene.transform_mut(custom).local_position = Vec3::new(0.0, 0.0, 50.0);
+        scene.add(
+            custom,
+            BoxCollider {
+                base: ColliderBase { friction: 0.9, bounciness: 0.3, ..Default::default() },
+                ..Default::default()
+            },
+        );
+
+        let mut world = PhysicsWorld::new();
+        world.set_tuning(crate::PhysicsTuning {
+            default_friction: 0.8,
+            default_restitution: 0.65,
+            sleep_threshold: 0.0,
+            auto_sync_transforms: false,
+            ..Default::default()
+        });
+        world.initialize(&mut db, &mut scene);
+
+        let sim = world.sim.as_ref().unwrap();
+        let info = &sim.bodies[&go];
+        let b = &sim.w.bodies[info.handle];
+        assert!(b.activation().normalized_linear_threshold < 0.0, "sleep_threshold=0 must disable sleep");
+        let c = &sim.w.colliders[info.colliders[0]];
+        assert!((c.friction() - 0.8).abs() < 1e-5);
+        assert!((c.restitution() - 0.65).abs() < 1e-5);
+
+        let custom_info = &sim.bodies[&custom];
+        let cc = &sim.w.colliders[custom_info.colliders[0]];
+        assert!((cc.friction() - 0.9).abs() < 1e-5);
+        assert!((cc.restitution() - 0.3).abs() < 1e-5);
+
+        // Moving Transform of a dynamic body while auto_sync_transforms=false must not teleport the body.
+        scene.transform_mut(go).local_position = Vec3::new(10.0, 0.0, 0.0);
+        let mut events = Vec::new();
+        world.step(&mut db, &mut scene, 1.0 / 60.0, &mut events);
+        let pos = scene.position(go);
+        assert!(pos.x.abs() < 1e-3, "dynamic body should not sync transform when disabled, got {pos:?}");
+
+        // Updating sleep_threshold live wakes and applies scaled thresholds.
+        world.set_tuning(crate::PhysicsTuning {
+            default_friction: 0.2,
+            default_restitution: 0.1,
+            sleep_threshold: 2.0,
+            auto_sync_transforms: true,
+            ..Default::default()
+        });
+        let sim = world.sim.as_ref().unwrap();
+        let info = &sim.bodies[&go];
+        let expected_sleep = RigidBodyActivation::default_normalized_linear_threshold() * 2.0;
+        assert!((sim.w.bodies[info.handle].activation().normalized_linear_threshold - expected_sleep).abs() < 1e-5);
+        assert!((sim.w.colliders[info.colliders[0]].friction() - 0.2).abs() < 1e-5);
+        assert!((sim.w.colliders[info.colliders[0]].restitution() - 0.1).abs() < 1e-5);
     }
 }

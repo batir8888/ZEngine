@@ -48,23 +48,40 @@ pub(super) const CUSTOM_SAMPLERS: usize = 16;
 /// Registers of a mesh draw: t0..t34 (`t34` holds the bindless material table).
 pub(in super::super) const MESH_SRVS: usize = 37;
 
-/// Samplers of textures by their import settings: filter, wrap, anisotropy.
-pub(in super::super) struct TextureSamplers<B: OwnBackend>(FastMap<(i32, i32, i32), B::Sampler>);
+/// Samplers of textures by their import settings: filter, wrap, anisotropy, mipmap LOD bias (milli-levels).
+pub(in super::super) struct TextureSamplers<B: OwnBackend> {
+    map: FastMap<(i32, i32, i32, i16), B::Sampler>,
+    global_aniso: i32,
+}
 
 impl<B: OwnBackend> Default for TextureSamplers<B> {
     fn default() -> Self {
-        Self(FastMap::default())
+        Self { map: FastMap::default(), global_aniso: 8 }
     }
 }
 
+/// Computes the sampler cache key `(filter, wrap, aniso, mip_lod_bias_milli)` for a texture and global anisotropy.
+pub(in super::super) fn sampler_key_for(tex: &Texture, global_aniso: i32) -> (i32, i32, i32, i16) {
+    let filter = tex.filter_mode.clamp(0, 2);
+    let wrap = tex.wrap_mode.clamp(0, 2);
+    let aniso = if filter == 2 && global_aniso != 8 { global_aniso.clamp(1, 16) } else { tex.aniso_level.clamp(1, 16) };
+    let bias_milli = (tex.mipmap_bias.clamp(-4.0, 4.0) * 1000.0).round() as i16;
+    (filter, wrap, aniso, bias_milli)
+}
+
 impl<B: OwnBackend> TextureSamplers<B> {
+    /// Sets the view's global anisotropic filtering override (`8` = default, preserve per-texture setting).
+    pub(in super::super) fn set_global_aniso(&mut self, aniso: i32) {
+        self.global_aniso = aniso.clamp(1, 16);
+    }
+
     /// The sampler for a texture's import settings.
     pub(in super::super) fn get(&mut self, device: &B::Device, tex: &Texture) -> Result<B::Sampler, String> {
-        let key = (tex.filter_mode.clamp(0, 2), tex.wrap_mode.clamp(0, 2), tex.aniso_level.clamp(1, 16));
-        if let Some(s) = self.0.get(&key) {
+        let key = sampler_key_for(tex, self.global_aniso);
+        if let Some(s) = self.map.get(&key) {
             return Ok(*s);
         }
-        let (filter, wrap, aniso) = key;
+        let (filter, wrap, aniso, bias_milli) = key;
         let address = match wrap {
             1 => Address::Clamp,
             2 => Address::Mirror,
@@ -73,8 +90,9 @@ impl<B: OwnBackend> TextureSamplers<B> {
         let mut desc = SamplerDesc::new(if filter > 0 { Filter::Linear } else { Filter::Nearest }, address);
         desc.mip = if filter == 2 { Filter::Linear } else { Filter::Nearest };
         desc.anisotropy = if filter == 2 { aniso as u8 } else { 1 };
+        desc.mip_lod_bias_milli = bias_milli;
         let s = device.create_sampler(&desc)?;
-        self.0.insert(key, s);
+        self.map.insert(key, s);
         Ok(s)
     }
 }
@@ -870,4 +888,21 @@ pub(super) fn build_bindless_table<B: OwnBackend>(
     let range =
         BufferRange { offset: 0, size: bytes.len() as u64, stride: size_of::<crate::cb::BindlessMaterial>() as u32 };
     Ok(Some((ids, range)))
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+
+    #[test]
+    fn sampler_key_applies_global_aniso_and_mipmap_bias() {
+        let tex = Texture { filter_mode: 2, wrap_mode: 1, aniso_level: 4, mipmap_bias: -1.25, ..Default::default() };
+        // Global default (8) preserves per-texture aniso.
+        assert_eq!(sampler_key_for(&tex, 8), (2, 1, 4, -1250));
+        // Non-default global aniso overrides trilinear textures.
+        assert_eq!(sampler_key_for(&tex, 16), (2, 1, 16, -1250));
+        // Bilinear/point textures keep their own aniso slot untouched in the key.
+        let bilinear = Texture { filter_mode: 1, wrap_mode: 0, aniso_level: 4, mipmap_bias: 6.0, ..Default::default() };
+        assert_eq!(sampler_key_for(&bilinear, 16), (1, 0, 4, 4000));
+    }
 }

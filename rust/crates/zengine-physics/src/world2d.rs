@@ -11,8 +11,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rapier2d::dynamics::{
-    GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, LockedAxes, MotorModel, RigidBodyBuilder,
-    RigidBodyHandle, RigidBodyType,
+    GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, LockedAxes, MotorModel, RigidBody, RigidBodyActivation,
+    RigidBodyBuilder, RigidBodyHandle, RigidBodyType,
 };
 use rapier2d::geometry::{
     ActiveCollisionTypes, Collider, ColliderBuilder, ColliderHandle, Group, InteractionGroups, InteractionTestMode,
@@ -354,6 +354,19 @@ struct Impl {
     active_bodies: Vec<ObjectId>,
     active_colliders: Vec<ObjectId>,
     active_joints: Vec<ObjectId>,
+    tuning: crate::PhysicsTuning,
+}
+
+fn apply_sleep_threshold(body: &mut RigidBody, scale: f32) {
+    let act = body.activation_mut();
+    if scale <= 0.0 {
+        act.normalized_linear_threshold = -1.0;
+        act.angular_threshold = -1.0;
+        body.wake_up(true);
+    } else {
+        act.normalized_linear_threshold = RigidBodyActivation::default_normalized_linear_threshold() * scale;
+        act.angular_threshold = RigidBodyActivation::default_angular_threshold() * scale;
+    }
 }
 
 /// 2D physics world (C++ `Physics2DWorld`).
@@ -454,6 +467,9 @@ impl Impl {
             let handle = self
                 .world
                 .insert_body(RigidBodyBuilder::new(rapier_type).pose(Pose::new(v(p.p), p.angle)).user_data(go as u128));
+            if body_type == 0 {
+                apply_sleep_threshold(&mut self.world.bodies[handle], self.tuning.sleep_threshold);
+            }
             self.bodies.insert(
                 go,
                 BodyRec {
@@ -477,6 +493,9 @@ impl Impl {
         let body = &mut self.world.bodies[br.handle];
         if br.body_type != body_type {
             body.set_body_type(rapier_type, true);
+            if body_type == 0 {
+                apply_sleep_threshold(body, self.tuning.sleep_threshold);
+            }
             br.body_type = body_type;
             br.mass_dirty = true;
         }
@@ -658,11 +677,15 @@ impl Impl {
             if base.is_trigger {
                 types |= ActiveCollisionTypes::KINEMATIC_FIXED | ActiveCollisionTypes::KINEMATIC_KINEMATIC;
             }
+            let friction =
+                if (base.friction - 0.4).abs() < 1e-6 { self.tuning.default_friction } else { base.friction };
+            let restitution =
+                if base.bounciness.abs() < 1e-6 { self.tuning.default_restitution } else { base.bounciness };
             let collider = ColliderBuilder::new(shape)
                 .position(pose)
                 .density(1.0)
-                .friction(base.friction)
-                .restitution(base.bounciness)
+                .friction(friction)
+                .restitution(restitution)
                 .sensor(base.is_trigger)
                 .collision_groups(groups)
                 .active_hooks(hooks)
@@ -769,7 +792,7 @@ impl Impl {
         self.update_mass(scene);
         // Transforms moved by scripts or the editor since the last step.
         for (&go, br) in self.bodies.iter_mut() {
-            if !scene.is_alive(go) {
+            if !scene.is_alive(go) || (!self.tuning.auto_sync_transforms && br.body_type == 0) {
                 continue;
             }
             let p = pose_of(scene, go);
@@ -1197,6 +1220,7 @@ impl Physics2DWorld {
             active_bodies: Vec::new(),
             active_colliders: Vec::new(),
             active_joints: Vec::new(),
+            tuning: self.tuning,
         });
         imp.sync(scene);
         // Fill the broad phase so queries work before the first step (Box2D creates its proxies immediately).
@@ -1227,6 +1251,31 @@ impl Physics2DWorld {
 
     pub fn set_tuning(&mut self, tuning: crate::PhysicsTuning) {
         self.tuning = tuning.clamped();
+        if let Some(imp) = &mut self.imp {
+            let old_f = imp.tuning.default_friction;
+            let old_r = imp.tuning.default_restitution;
+            let old_s = imp.tuning.sleep_threshold;
+            imp.tuning = self.tuning;
+            if (old_s - self.tuning.sleep_threshold).abs() > 1e-6 {
+                for (_, b) in imp.world.bodies.iter_mut() {
+                    if b.is_dynamic() {
+                        apply_sleep_threshold(b, self.tuning.sleep_threshold);
+                    }
+                }
+            }
+            if (old_f - self.tuning.default_friction).abs() > 1e-6
+                || (old_r - self.tuning.default_restitution).abs() > 1e-6
+            {
+                for (_, c) in imp.world.colliders.iter_mut() {
+                    if (c.friction() - old_f).abs() < 1e-6 {
+                        c.set_friction(self.tuning.default_friction);
+                    }
+                    if (c.restitution() - old_r).abs() < 1e-6 {
+                        c.set_restitution(self.tuning.default_restitution);
+                    }
+                }
+            }
+        }
     }
 
     pub fn tuning(&self) -> crate::PhysicsTuning {
@@ -1970,5 +2019,74 @@ impl Physics2DWorld {
         } else if let Some(b) = imp.world.bodies.get_mut(h) {
             b.sleep();
         }
+    }
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+    use zengine_scene::components::{BoxCollider2D, Collider2DBase};
+
+    #[test]
+    fn tuning_applies_defaults_sleep_threshold_and_auto_sync_2d() {
+        let mut scene = Scene::default();
+        let go = scene.create("Body2D", None);
+        scene.add(go, Rigidbody2D::default());
+        scene.add(go, BoxCollider2D::default());
+        let custom = scene.create("Custom2D", None);
+        scene.transform_mut(custom).local_position = Vec3::new(0.0, 50.0, 0.0);
+        scene.add(
+            custom,
+            BoxCollider2D {
+                base: Collider2DBase { friction: 0.85, bounciness: 0.25, ..Default::default() },
+                ..Default::default()
+            },
+        );
+
+        let mut world = Physics2DWorld::new();
+        world.set_tuning(crate::PhysicsTuning {
+            default_friction: 0.75,
+            default_restitution: 0.55,
+            sleep_threshold: 0.0,
+            auto_sync_transforms: false,
+            ..Default::default()
+        });
+        world.begin_play(&scene, Vec2::new(0.0, -9.81), &[u32::MAX; 32]);
+
+        let imp = world.imp.as_ref().unwrap();
+        let br = &imp.bodies[&go];
+        let b = &imp.world.bodies[br.handle];
+        assert!(b.activation().normalized_linear_threshold < 0.0, "sleep_threshold=0 must disable sleep");
+        let ch = b.colliders()[0];
+        let c = &imp.world.colliders[ch];
+        assert!((c.friction() - 0.75).abs() < 1e-5);
+        assert!((c.restitution() - 0.55).abs() < 1e-5);
+
+        let c_custom = &imp.world.colliders[imp.world.bodies[imp.bodies[&custom].handle].colliders()[0]];
+        assert!((c_custom.friction() - 0.85).abs() < 1e-5);
+        assert!((c_custom.restitution() - 0.25).abs() < 1e-5);
+
+        // Moving Transform of a dynamic body while auto_sync_transforms=false must not teleport the body.
+        scene.transform_mut(go).local_position = Vec3::new(10.0, 0.0, 0.0);
+        let mut events = Vec::new();
+        world.step(&mut scene, 1.0 / 60.0, &mut events);
+        let pos = scene.position(go);
+        assert!(pos.x.abs() < 1e-3, "dynamic 2D body should not sync transform when disabled, got {pos:?}");
+
+        // Live set_tuning updates sleep threshold and default-material colliders.
+        world.set_tuning(crate::PhysicsTuning {
+            default_friction: 0.3,
+            default_restitution: 0.2,
+            sleep_threshold: 2.0,
+            auto_sync_transforms: true,
+            ..Default::default()
+        });
+        let imp = world.imp.as_ref().unwrap();
+        let br = &imp.bodies[&go];
+        let expected_sleep = RigidBodyActivation::default_normalized_linear_threshold() * 2.0;
+        assert!((imp.world.bodies[br.handle].activation().normalized_linear_threshold - expected_sleep).abs() < 1e-5);
+        let c = &imp.world.colliders[imp.world.bodies[br.handle].colliders()[0]];
+        assert!((c.friction() - 0.3).abs() < 1e-5);
+        assert!((c.restitution() - 0.2).abs() < 1e-5);
     }
 }

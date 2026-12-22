@@ -40,6 +40,7 @@ const FLAG_HAS_UV1: u32 = 1 << 1;
 const FLAG_HAS_SUBMESHES: u32 = 1 << 2;
 const FLAG_HAS_BIND_POSES: u32 = 1 << 3;
 const FLAG_HAS_BLEND_SHAPES: u32 = 1 << 4;
+const FLAG_HAS_TANGENTS: u32 = 1 << 5;
 
 fn fnv_u64(mut h: u64, v: u64) -> u64 {
     for b in v.to_le_bytes() {
@@ -123,6 +124,10 @@ struct CachedNode {
     skin: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     weights: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    camera: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    light: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -159,6 +164,10 @@ struct CachedMeta {
     lod_groups: Vec<ModelLods>,
     #[serde(default)]
     dynamics: crate::dynamics::Setup,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cameras: Vec<crate::model::ModelCamera>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lights: Vec<crate::model::ModelLight>,
 }
 
 // ------------------------------------------------------------------------------------------------ binary helpers
@@ -373,6 +382,9 @@ fn write_mesh(out: &mut Vec<u8>, m: &Mesh) {
     if !m.blend_shapes.is_empty() {
         flags |= FLAG_HAS_BLEND_SHAPES;
     }
+    if m.tangents.len() == nv && nv > 0 {
+        flags |= FLAG_HAS_TANGENTS;
+    }
     put_u32(out, nv as u32);
     put_u32(out, ni as u32);
     put_u32(out, flags);
@@ -443,6 +455,13 @@ fn write_mesh(out: &mut Vec<u8>, m: &Mesh) {
                 put_vec3_shuffled(out, &bs.normals[..n]);
             }
         }
+    }
+    if flags & FLAG_HAS_TANGENTS != 0 {
+        let mut flat = Vec::with_capacity(m.tangents.len() * 4);
+        for t in &m.tangents {
+            flat.extend_from_slice(t);
+        }
+        put_f32_shuffled(out, &flat);
     }
 }
 
@@ -531,6 +550,12 @@ fn read_mesh(r: &mut Reader<'_>) -> Option<Mesh> {
         }
     }
 
+    let mut tangents = Vec::new();
+    if flags & FLAG_HAS_TANGENTS != 0 {
+        let flat = r.f32_shuffled(nv * 4)?;
+        tangents = flat.as_chunks::<4>().0.to_vec();
+    }
+
     Some(Mesh {
         name,
         vertices,
@@ -541,7 +566,7 @@ fn read_mesh(r: &mut Reader<'_>) -> Option<Mesh> {
         bind_poses,
         uv1,
         blend_shapes,
-        tangents: Vec::new(),
+        tangents,
     })
 }
 
@@ -669,6 +694,8 @@ pub fn model_cache_bytes(model: &ModelData, stamp: u64, settings_hash: u64) -> O
                 mesh: n.mesh,
                 skin: n.skin,
                 weights: n.weights.clone(),
+                camera: n.camera,
+                light: n.light,
             })
             .collect(),
         roots: model.roots.clone(),
@@ -683,6 +710,8 @@ pub fn model_cache_bytes(model: &ModelData, stamp: u64, settings_hash: u64) -> O
         character: model.character.as_deref().cloned(),
         lod_groups: model.lod_groups.clone(),
         dynamics: model.dynamics.clone(),
+        cameras: model.cameras.clone(),
+        lights: model.lights.clone(),
     };
     let meta_json = serde_json::to_vec(&meta).ok()?;
 
@@ -877,6 +906,8 @@ pub fn decode_model_cache(d: &[u8], stamp: u64, settings_hash: u64) -> Option<Mo
             mesh: n.mesh,
             skin: n.skin,
             weights: n.weights,
+            camera: n.camera,
+            light: n.light,
         })
         .collect();
 
@@ -897,6 +928,8 @@ pub fn decode_model_cache(d: &[u8], stamp: u64, settings_hash: u64) -> Option<Mo
         character: meta.character.map(Arc::new),
         lod_groups: meta.lod_groups,
         dynamics: meta.dynamics,
+        cameras: meta.cameras,
+        lights: meta.lights,
     })
 }
 
@@ -1005,6 +1038,8 @@ mod tests {
             character: None,
             lod_groups: Vec::new(),
             dynamics: Default::default(),
+            cameras: Vec::new(),
+            lights: Vec::new(),
         };
 
         let raw = model_cache_bytes(&model, 12345, 67890).expect("encode PMDL");

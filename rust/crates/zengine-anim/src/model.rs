@@ -13,11 +13,35 @@ use serde_json::Map;
 use zengine_assets::import::decode_image_bytes;
 use zengine_assets::{AssetDatabase, AssetType, BlendShape, Material, Mesh, SkinWeight, Texture, Vertex};
 use zengine_core::{Json, ObjectId, files};
-use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
+use zengine_math::{Color, DEG2RAD, Mat4, Quat, RAD2DEG, Vec2, Vec3};
 use zengine_scene::Scene;
-use zengine_scene::components::{Animator, LodGroup, MeshCollider, MeshRenderer, SkinnedMeshRenderer};
+use zengine_scene::components::{Animator, Camera, Light, LodGroup, MeshCollider, MeshRenderer, SkinnedMeshRenderer};
 
 use crate::clip::{AnimationClip, KeyMode, Keyframe, get_bool, get_f32, get_i32, get_str};
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModelCamera {
+    pub orthographic: bool,
+    /// Vertical field of view in degrees (perspective).
+    pub field_of_view: f32,
+    /// Half-height (orthographic).
+    pub ortho_size: f32,
+    pub near_clip: f32,
+    pub far_clip: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModelLight {
+    /// 0 directional, 1 point, 2 spot (`LightType`).
+    pub light_type: i32,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+    /// Outer cone full angle in degrees (spot).
+    pub spot_angle: f32,
+    /// Inner cone full angle in degrees (spot, `< 0` uses default).
+    pub inner_spot_angle: f32,
+}
 
 #[derive(Clone, Debug)]
 pub struct ModelNode {
@@ -29,6 +53,8 @@ pub struct ModelNode {
     pub scale: Vec3,
     pub mesh: Option<usize>,
     pub skin: Option<usize>,
+    pub camera: Option<usize>,
+    pub light: Option<usize>,
     /// Morph target weights of this node's mesh instance (glTF `node.weights`); empty = the mesh's own.
     pub weights: Vec<f32>,
 }
@@ -44,6 +70,8 @@ impl Default for ModelNode {
             scale: Vec3::ONE,
             mesh: None,
             skin: None,
+            camera: None,
+            light: None,
             weights: Vec::new(),
         }
     }
@@ -173,6 +201,8 @@ pub struct ModelData {
     pub character: Option<Arc<crate::character::Character>>,
     pub lod_groups: Vec<ModelLods>,
     pub dynamics: crate::dynamics::Setup,
+    pub cameras: Vec<ModelCamera>,
+    pub lights: Vec<ModelLight>,
 }
 
 impl ModelData {
@@ -892,6 +922,64 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
         model.meshes.push(mm);
     }
 
+    // ---- cameras
+    for cj in array(doc, "cameras") {
+        let kind = get_str(obj(cj), "type", "perspective");
+        if kind == "orthographic"
+            && let Some(o) = cj.get("orthographic")
+        {
+            model.cameras.push(ModelCamera {
+                orthographic: true,
+                field_of_view: 60.0,
+                ortho_size: float(o, "ymag", 5.0).abs().max(1e-3),
+                near_clip: float(o, "znear", 0.1).max(1e-3),
+                far_clip: float(o, "zfar", 1000.0).max(0.1),
+            });
+        } else if let Some(p) = cj.get("perspective") {
+            let yfov = float(p, "yfov", std::f32::consts::FRAC_PI_3);
+            let near = float(p, "znear", 0.1).max(1e-3);
+            let far = float(p, "zfar", 1000.0).max(near + 0.1);
+            model.cameras.push(ModelCamera {
+                orthographic: false,
+                field_of_view: (yfov * RAD2DEG).clamp(1.0, 179.0),
+                ortho_size: 5.0,
+                near_clip: near,
+                far_clip: far,
+            });
+        } else {
+            model.cameras.push(ModelCamera {
+                orthographic: false,
+                field_of_view: 60.0,
+                ortho_size: 5.0,
+                near_clip: 0.1,
+                far_clip: 1000.0,
+            });
+        }
+    }
+
+    // ---- KHR_lights_punctual
+    if let Some(lights) = doc.pointer("/extensions/KHR_lights_punctual/lights").and_then(Json::as_array) {
+        for lj in lights {
+            let light_type = match get_str(obj(lj), "type", "point").as_str() {
+                "directional" => 0,
+                "spot" => 2,
+                _ => 1,
+            };
+            let color = floats(lj, "color", 3).map_or([1.0, 1.0, 1.0], |c| [c[0], c[1], c[2]]);
+            let intensity = float(lj, "intensity", 1.0).max(0.0);
+            let range = float(lj, "range", 10.0).max(0.01);
+            let (spot_angle, inner_spot_angle) = if let Some(sp) = lj.get("spot") {
+                let outer =
+                    (float(sp, "outerConeAngle", std::f32::consts::FRAC_PI_4) * 2.0 * RAD2DEG).clamp(1.0, 179.0);
+                let inner = (float(sp, "innerConeAngle", 0.0) * 2.0 * RAD2DEG).clamp(0.0, outer);
+                (outer, inner)
+            } else {
+                (45.0, -1.0)
+            };
+            model.lights.push(ModelLight { light_type, color, intensity, range, spot_angle, inner_spot_angle });
+        }
+    }
+
     // ---- nodes
     if let Some(nodes) = doc.get("nodes").and_then(Json::as_array) {
         model.nodes = vec![ModelNode::default(); nodes.len()];
@@ -900,6 +988,12 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
             n.name = get_str(obj(nj), "name", "");
             n.mesh = index(nj, "mesh");
             n.skin = index(nj, "skin");
+            n.camera = index(nj, "camera").filter(|&ci| ci < model.cameras.len());
+            n.light = nj
+                .get("extensions")
+                .and_then(|x| x.get("KHR_lights_punctual"))
+                .and_then(|x| index(x, "light"))
+                .filter(|&li| li < model.lights.len());
             n.weights = array(nj, "weights").iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect();
             if array(nj, "matrix").len() == 16 {
                 let m = floats(nj, "matrix", 16).unwrap_or_default();
@@ -1165,6 +1259,7 @@ fn load_primitive(r: &GltfReader, pj: &Json, mj: &Json, name: &str) -> Option<Me
     let nrm = read("NORMAL", 3);
     let uv = read("TEXCOORD_0", 2);
     let uv1 = read("TEXCOORD_1", 2);
+    let tan = read("TANGENT", 4);
     let skin = if attrs.get("JOINTS_0").is_some() && attrs.get("WEIGHTS_0").is_some() {
         read("JOINTS_0", 4).and_then(|j| read("WEIGHTS_0", 4).map(|w| (j, w)))
     } else {
@@ -1183,6 +1278,10 @@ fn load_primitive(r: &GltfReader, pj: &Json, mj: &Json, name: &str) -> Option<Me
     }
     if let Some(t) = &uv1 {
         mesh.uv1 = (0..count).map(|i| Vec2::new(t[i * 2], t[i * 2 + 1])).collect();
+    }
+    if let Some(t) = &tan {
+        // Mirroring X flips both tangent X and bitangent handedness W.
+        mesh.tangents = (0..count).map(|i| [-t[i * 4], t[i * 4 + 1], t[i * 4 + 2], -t[i * 4 + 3]]).collect();
     }
     // Morph targets: only the vertices a target moves are kept.
     let names = mj.get("extras").map_or(&[][..], |x| array(x, "targetNames"));
@@ -1510,6 +1609,153 @@ fn calculate_normals(m: &mut Mesh, angle: f32) {
     weld(m);
 }
 
+/// Generates a non-overlapping per-triangle box-projected UV1 atlas inside `[0, 1]^2`.
+fn generate_lightmap_uvs(m: &mut Mesh) {
+    let tri_count = m.indices.len() / 3;
+    let nv = m.vertices.len();
+    if tri_count == 0 || nv == 0 {
+        return;
+    }
+    if m.indices[..tri_count * 3].iter().any(|&i| i as usize >= nv) {
+        return;
+    }
+    let corners: Vec<u32> = m.indices[..tri_count * 3].to_vec();
+    m.reorder_vertices(&corners);
+    m.indices = (0..m.vertices.len() as u32).collect();
+    let cols = (tri_count as f32).sqrt().ceil().max(1.0) as usize;
+    let rows = tri_count.div_ceil(cols);
+    let cell_u = 1.0 / cols as f32;
+    let cell_v = 1.0 / rows as f32;
+    let pad_u = cell_u * 0.05;
+    let pad_v = cell_v * 0.05;
+    let span_u = (cell_u - 2.0 * pad_u).max(1e-6);
+    let span_v = (cell_v - 2.0 * pad_v).max(1e-6);
+    m.uv1 = vec![Vec2::new(0.0, 0.0); tri_count * 3];
+    for t in 0..tri_count {
+        let base = t * 3;
+        let p0 = m.vertices[base].position;
+        let p1 = m.vertices[base + 1].position;
+        let p2 = m.vertices[base + 2].position;
+        let n = (p1 - p0).cross(p2 - p0);
+        let (ax, ay, az) = (n.x.abs(), n.y.abs(), n.z.abs());
+        let proj = [p0, p1, p2].map(|p| {
+            if ax >= ay && ax >= az {
+                Vec2::new(p.z, p.y)
+            } else if ay >= az {
+                Vec2::new(p.x, p.z)
+            } else {
+                Vec2::new(p.x, p.y)
+            }
+        });
+        let min_u = proj[0].x.min(proj[1].x).min(proj[2].x);
+        let max_u = proj[0].x.max(proj[1].x).max(proj[2].x);
+        let min_v = proj[0].y.min(proj[1].y).min(proj[2].y);
+        let max_v = proj[0].y.max(proj[1].y).max(proj[2].y);
+        let du = (max_u - min_u).max(1e-6);
+        let dv = (max_v - min_v).max(1e-6);
+        let col = (t % cols) as f32;
+        let row = (t / cols) as f32;
+        let u0 = col * cell_u + pad_u;
+        let v0 = row * cell_v + pad_v;
+        for k in 0..3 {
+            m.uv1[base + k] =
+                Vec2::new(u0 + ((proj[k].x - min_u) / du) * span_u, v0 + ((proj[k].y - min_v) / dv) * span_v);
+        }
+    }
+}
+
+/// Reorders triangles using a greedy 32-entry FIFO vertex cache and compacts unused vertices in first-use order.
+fn optimize_mesh_cache(m: &mut Mesh) {
+    let nv = m.vertices.len();
+    let tri_count = m.indices.len() / 3;
+    if nv == 0 || tri_count == 0 {
+        return;
+    }
+    let tris: Vec<[u32; 3]> = m.indices[..tri_count * 3]
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .copied()
+        .filter(|t| (t[0] as usize) < nv && (t[1] as usize) < nv && (t[2] as usize) < nv)
+        .collect();
+    if tris.is_empty() {
+        m.indices.clear();
+        m.vertices.clear();
+        m.skin.clear();
+        m.uv1.clear();
+        m.tangents.clear();
+        return;
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for (ti, t) in tris.iter().enumerate() {
+        for &v in t {
+            adj[v as usize].push(ti);
+        }
+    }
+    const CACHE_CAP: usize = 32;
+    let mut cache: std::collections::VecDeque<u32> = std::collections::VecDeque::with_capacity(CACHE_CAP);
+    let mut used = vec![false; tris.len()];
+    let mut out_idx = Vec::with_capacity(tris.len() * 3);
+    let mut next_scan = 0usize;
+    for _ in 0..tris.len() {
+        let mut best = None;
+        let mut best_hits = 0usize;
+        for &v in &cache {
+            for &ti in &adj[v as usize] {
+                if used[ti] {
+                    continue;
+                }
+                let hits = tris[ti].iter().filter(|x| cache.contains(x)).count();
+                if hits > best_hits {
+                    best_hits = hits;
+                    best = Some(ti);
+                    if hits == 3 {
+                        break;
+                    }
+                }
+            }
+            if best_hits == 3 {
+                break;
+            }
+        }
+        let chosen = match best {
+            Some(ti) => ti,
+            None => {
+                while next_scan < tris.len() && used[next_scan] {
+                    next_scan += 1;
+                }
+                if next_scan >= tris.len() {
+                    break;
+                }
+                next_scan
+            }
+        };
+        used[chosen] = true;
+        for &v in &tris[chosen] {
+            out_idx.push(v);
+            if !cache.contains(&v) {
+                if cache.len() >= CACHE_CAP {
+                    cache.pop_front();
+                }
+                cache.push_back(v);
+            }
+        }
+    }
+    // Compact unused vertices and renumber in first-use order for linear vertex fetch.
+    let mut remap = vec![u32::MAX; nv];
+    let mut order = Vec::with_capacity(nv);
+    for idx in &mut out_idx {
+        let slot = &mut remap[*idx as usize];
+        if *slot == u32::MAX {
+            *slot = order.len() as u32;
+            order.push(*idx);
+        }
+        *idx = *slot;
+    }
+    m.indices = out_idx;
+    m.reorder_vertices(&order);
+}
+
 pub fn apply_model_import_settings(model: &mut ModelData, s: &ModelImportSettings) {
     // Meshes are shared by the primitives that use them: process each once (old -> new).
     let mut done: Vec<(Arc<Mesh>, Arc<Mesh>)> = Vec::new();
@@ -1541,6 +1787,17 @@ pub fn apply_model_import_settings(model: &mut ModelData, s: &ModelImportSetting
             calculate_normals(&mut m, s.smoothing_angle);
         } else if s.weld_vertices {
             weld(&mut m);
+        }
+        if s.generate_lightmap_uvs && m.uv1.is_empty() {
+            generate_lightmap_uvs(&mut m);
+        }
+        match s.import_tangents {
+            1 => m.tangents = m.compute_tangents(),
+            2 => m.tangents.clear(),
+            _ => {}
+        }
+        if s.optimize_mesh {
+            optimize_mesh_cache(&mut m);
         }
         m.recalculate_bounds();
         let new = Arc::new(m);
@@ -1663,26 +1920,106 @@ fn populate_model_container(
     container: ObjectId,
 ) {
     let mut node_objects: Vec<Option<ObjectId>> = vec![None; model.nodes.len()];
+    let flatten = !settings.preserve_hierarchy
+        && model.skins.is_empty()
+        && model.lod_groups.is_empty()
+        && model.dynamics.layers.is_empty()
+        && model.dynamics.colliders.is_empty();
 
-    fn build(scene: &mut Scene, model: &ModelData, objs: &mut [Option<ObjectId>], ni: usize, parent: ObjectId) {
-        if objs[ni].is_some() {
-            return; // a node listed twice (malformed file)
+    if flatten {
+        fn build_flat(
+            scene: &mut Scene,
+            model: &ModelData,
+            settings: &ModelImportSettings,
+            objs: &mut [Option<ObjectId>],
+            ni: usize,
+            parent_world: Mat4,
+            container: ObjectId,
+        ) {
+            if ni >= model.nodes.len() || objs[ni].is_some() {
+                return;
+            }
+            let n = &model.nodes[ni];
+            let world = Mat4::trs(n.translation, n.rotation, n.scale) * parent_world;
+            let has_content = n.mesh.is_some()
+                || (settings.import_cameras && n.camera.is_some())
+                || (settings.import_lights && n.light.is_some());
+            if has_content {
+                let go = scene.create(&n.name, Some(container));
+                let (pos, rot, scl) = world.decompose();
+                {
+                    let mut t = scene.transform_mut(go);
+                    t.local_position = pos;
+                    t.local_rotation = rot;
+                    t.local_scale = scl;
+                }
+                objs[ni] = Some(go);
+            }
+            for &c in &n.children {
+                build_flat(scene, model, settings, objs, c, world, container);
+            }
         }
-        let n = &model.nodes[ni];
-        let go = scene.create(&n.name, Some(parent));
-        {
-            let mut t = scene.transform_mut(go);
-            t.local_position = n.translation;
-            t.local_rotation = n.rotation;
-            t.local_scale = n.scale;
+        for &root in &model.roots {
+            build_flat(scene, model, settings, &mut node_objects, root, Mat4::IDENTITY, container);
         }
-        objs[ni] = Some(go);
-        for &c in &n.children {
-            build(scene, model, objs, c, go);
+    } else {
+        fn build(scene: &mut Scene, model: &ModelData, objs: &mut [Option<ObjectId>], ni: usize, parent: ObjectId) {
+            if objs[ni].is_some() {
+                return; // a node listed twice (malformed file)
+            }
+            let n = &model.nodes[ni];
+            let go = scene.create(&n.name, Some(parent));
+            {
+                let mut t = scene.transform_mut(go);
+                t.local_position = n.translation;
+                t.local_rotation = n.rotation;
+                t.local_scale = n.scale;
+            }
+            objs[ni] = Some(go);
+            for &c in &n.children {
+                build(scene, model, objs, c, go);
+            }
+        }
+        for &root in &model.roots {
+            build(scene, model, &mut node_objects, root, container);
         }
     }
-    for &root in &model.roots {
-        build(scene, model, &mut node_objects, root, container);
+
+    if settings.import_cameras || settings.import_lights {
+        for (ni, n) in model.nodes.iter().enumerate() {
+            let Some(go) = node_objects[ni] else { continue };
+            if settings.import_cameras
+                && let Some(cam) = n.camera.and_then(|ci| model.cameras.get(ci))
+            {
+                scene.add(
+                    go,
+                    Camera {
+                        orthographic: cam.orthographic,
+                        field_of_view: cam.field_of_view,
+                        ortho_size: cam.ortho_size,
+                        near_clip: cam.near_clip,
+                        far_clip: cam.far_clip,
+                        ..Default::default()
+                    },
+                );
+            }
+            if settings.import_lights
+                && let Some(lt) = n.light.and_then(|li| model.lights.get(li))
+            {
+                scene.add(
+                    go,
+                    Light {
+                        light_type: lt.light_type,
+                        color: Color::rgb(lt.color[0], lt.color[1], lt.color[2]),
+                        intensity: lt.intensity,
+                        range: lt.range,
+                        spot_angle: lt.spot_angle,
+                        inner_spot_angle: lt.inner_spot_angle,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
     }
 
     let mut renderers = vec![Vec::new(); model.nodes.len()];
@@ -2216,5 +2553,142 @@ mod tests {
         assert!(check_for_model_changes(&mut db, &mut scene, &mut stamps).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_import_tangents_uv1_optimize_flatten_and_gltf_cameras_lights() {
+        // Test tangents (0 keep, 1 compute, 2 clear), UV1 generation, and mesh optimization.
+        let mut raw_mesh = (*unit_tri(0.0)).clone();
+        // Add an unused stray vertex.
+        raw_mesh.vertices.push(Vertex {
+            position: Vec3::new(99.0, 99.0, 99.0),
+            normal: Vec3::UP,
+            uv: Vec2::new(0.0, 0.0),
+        });
+        raw_mesh.tangents = vec![[1.0, 0.0, 0.0, 1.0]; raw_mesh.vertices.len()];
+        let make_model = |m: &Mesh| ModelData {
+            name: "M".into(),
+            roots: vec![0],
+            nodes: vec![ModelNode { name: "N".into(), mesh: Some(0), ..Default::default() }],
+            meshes: vec![ModelMesh {
+                name: "M".into(),
+                primitives: vec![ModelPrimitive { mesh: Some(Arc::new(m.clone())), material: None }],
+            }],
+            ..Default::default()
+        };
+
+        let mut keep = make_model(&raw_mesh);
+        apply_model_import_settings(&mut keep, &ModelImportSettings { import_tangents: 0, ..Default::default() });
+        assert_eq!(keep.meshes[0].primitives[0].mesh.as_ref().unwrap().tangents.len(), 4);
+
+        let mut stripped = make_model(&raw_mesh);
+        apply_model_import_settings(&mut stripped, &ModelImportSettings { import_tangents: 2, ..Default::default() });
+        assert!(stripped.meshes[0].primitives[0].mesh.as_ref().unwrap().tangents.is_empty());
+
+        let mut full = make_model(&raw_mesh);
+        apply_model_import_settings(
+            &mut full,
+            &ModelImportSettings {
+                import_tangents: 1,
+                generate_lightmap_uvs: true,
+                optimize_mesh: true,
+                ..Default::default()
+            },
+        );
+        let pm = full.meshes[0].primitives[0].mesh.as_ref().unwrap();
+        assert_eq!(pm.vertices.len(), 3, "unused vertex should be compacted");
+        assert_eq!(pm.tangents.len(), 3);
+        assert_eq!(pm.uv1.len(), 3);
+        assert!(pm.uv1.iter().all(|u| (0.0..=1.0).contains(&u.x) && (0.0..=1.0).contains(&u.y)));
+
+        // Flatten hierarchy accumulates transforms directly under container.
+        let mut hier = ModelData {
+            name: "Hier".into(),
+            roots: vec![0],
+            nodes: vec![
+                ModelNode {
+                    name: "Parent".into(),
+                    translation: Vec3::new(1.0, 2.0, 3.0),
+                    children: vec![1],
+                    ..Default::default()
+                },
+                ModelNode {
+                    name: "Child".into(),
+                    parent: Some(0),
+                    translation: Vec3::new(4.0, 5.0, 6.0),
+                    mesh: Some(0),
+                    ..Default::default()
+                },
+            ],
+            meshes: vec![ModelMesh {
+                name: "Box".into(),
+                primitives: vec![ModelPrimitive { mesh: Some(unit_tri(0.0)), material: None }],
+            }],
+            ..Default::default()
+        };
+        let mut scene = Scene::default();
+        let container = scene.create("Root", None);
+        populate_model_container(
+            &mut scene,
+            &hier,
+            &ModelImportSettings { preserve_hierarchy: false, ..Default::default() },
+            "guid",
+            container,
+        );
+        let children = scene.get(container).unwrap().children().to_vec();
+        assert_eq!(children.len(), 1);
+        assert_eq!(scene.get(children[0]).unwrap().name, "Child");
+        assert!((scene.transform(children[0]).local_position - Vec3::new(5.0, 7.0, 9.0)).length() < 1e-4);
+
+        // Parse glTF cameras & KHR_lights_punctual and spawn components when enabled.
+        let gltf = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "cameras": [{ "type": "perspective", "perspective": { "yfov": 1.0, "znear": 0.2, "zfar": 500.0 } }],
+            "extensions": {
+                "KHR_lights_punctual": {
+                    "lights": [{ "type": "spot", "color": [1.0, 0.5, 0.25], "intensity": 3.0, "range": 15.0, "spot": { "outerConeAngle": 0.5, "innerConeAngle": 0.25 } }]
+                }
+            },
+            "nodes": [
+                { "name": "Cam", "camera": 0 },
+                { "name": "Lamp", "extensions": { "KHR_lights_punctual": { "light": 0 } } }
+            ],
+            "scenes": [{ "nodes": [0, 1] }],
+            "scene": 0
+        });
+        let loaded = load_gltf_bytes(gltf.to_string().as_bytes(), "CL", Path::new("."), "g").expect("parse gltf");
+        assert_eq!(loaded.cameras.len(), 1);
+        assert_eq!(loaded.lights.len(), 1);
+        let mut s2 = Scene::default();
+        let c2 = s2.create("Root", None);
+        populate_model_container(
+            &mut s2,
+            &loaded,
+            &ModelImportSettings { import_cameras: true, import_lights: true, ..Default::default() },
+            "g",
+            c2,
+        );
+        let spawned = s2.get(c2).unwrap().children().to_vec();
+        assert_eq!(spawned.len(), 2);
+        let cam = s2.get_component::<Camera>(spawned[0]).expect("Camera spawned");
+        assert!((cam.field_of_view - 1.0 * RAD2DEG).abs() < 1e-3);
+        let lt = s2.get_component::<Light>(spawned[1]).expect("Light spawned");
+        assert_eq!(lt.light_type, 2);
+        assert!((lt.intensity - 3.0).abs() < 1e-4);
+        assert!((lt.spot_angle - 1.0 * RAD2DEG).abs() < 1e-3);
+        hier.cameras = loaded.cameras;
+        hier.lights = loaded.lights;
+        hier.nodes[0].camera = Some(0);
+        hier.nodes[1].light = Some(0);
+        let mut cached_mesh = raw_mesh.clone();
+        cached_mesh.tangents = vec![[0.0, 1.0, 0.0, 1.0]; cached_mesh.vertices.len()];
+        hier.meshes[0].primitives[0].mesh = Some(Arc::new(cached_mesh));
+        let bytes = crate::cache::model_cache_bytes(&hier, 7, 9).expect("encode");
+        let back = crate::cache::decode_model_cache(&bytes, 7, 9).expect("decode");
+        assert_eq!(back.cameras.len(), 1);
+        assert_eq!(back.lights.len(), 1);
+        assert_eq!(back.nodes[0].camera, Some(0));
+        assert_eq!(back.nodes[1].light, Some(0));
+        assert_eq!(back.meshes[0].primitives[0].mesh.as_ref().unwrap().tangents.len(), 4);
     }
 }

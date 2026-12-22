@@ -1674,6 +1674,7 @@ impl Device {
             .max_anisotropy(anisotropy.max(1.0))
             .compare_enable(desc.compare.is_some())
             .compare_op(compare(desc.compare.unwrap_or(Compare::Never)))
+            .mip_lod_bias(desc.mip_lod_bias_milli as f32 / 1000.0)
             .min_lod(0.0)
             .max_lod(vk::LOD_CLAMP_NONE)
             .border_color(if white {

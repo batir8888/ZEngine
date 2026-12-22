@@ -288,6 +288,9 @@ impl EditorApp {
         ui::checkbox("##norm", &mut st.audio_settings.normalize);
         ui::begin_field("Quality");
         ui::slider_float("##aqual", &mut st.audio_settings.quality, 0.0, 1.0);
+        if ui::is_item_hovered() {
+            ui::set_tooltip("1.0 = full precision; lower values apply PCM quantization (16-bit down to 6-bit).");
+        }
         ui::begin_field("Sample Rate Override");
         let sr_label = if st.audio_settings.sample_rate_override == 0 {
             "Preserve".to_string()

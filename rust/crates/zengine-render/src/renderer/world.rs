@@ -632,11 +632,18 @@ impl RenderWorld {
         }
         let ortho = vp.proj.m[2][3].abs() < 1e-6;
         let proj_y = vp.proj.m[1][1].abs();
+        let lod_bias = vp.config.lod_bias.clamp(0.1, 8.0);
+        let max_lod = vp.config.max_lod_level.clamp(0, 7) as usize;
         let mut feedback = Vec::with_capacity(self.lod_groups.len());
         for lg in &self.lod_groups {
             let dist = (lg.center - vp.camera_pos).length().max(1e-3);
-            let rel = if ortho { lg.size * proj_y * 0.5 } else { lg.size * proj_y * 0.5 / dist };
-            let level = lg.heights.iter().position(|&h| rel >= h).map_or(-1, |i| i as i32);
+            let rel = if ortho { lg.size * proj_y * 0.5 } else { lg.size * proj_y * 0.5 / dist } * lod_bias;
+            let raw_level = lg.heights.iter().position(|&h| rel >= h).map_or(-1, |i| i as i32);
+            let level = if raw_level >= 0 && !lg.levels.is_empty() {
+                (raw_level as usize).max(max_lod.min(lg.levels.len() - 1)) as i32
+            } else {
+                raw_level
+            };
             feedback.push((lg.cid, rel, level));
             for lv in &lg.levels {
                 st.hidden.extend(lv.iter().copied());
@@ -744,5 +751,48 @@ impl DoubleBufferedWorld {
         let prev = std::mem::replace(self.back_mut(), next);
         self.swap();
         prev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_lods_applies_lod_bias_and_max_lod_level() {
+        let mut world = RenderWorld::default();
+        let o0 = 10 as ObjectId;
+        let o1 = 11 as ObjectId;
+        let o2 = 12 as ObjectId;
+        world.lod_groups.push(WorldLodGroup {
+            cid: 1 as ObjectId,
+            center: Vec3::new(0.0, 0.0, 10.0),
+            size: 2.0,
+            heights: vec![0.5, 0.2, 0.05],
+            levels: vec![vec![o0], vec![o1], vec![o2]],
+            cross_fade: false,
+            fade_width: 0.0,
+        });
+        let proj = Mat4::perspective_fov_lh(60.0 * std::f32::consts::PI / 180.0, 16.0 / 9.0, 0.1, 100.0);
+        let vp_base = ViewParams { proj, ..Default::default() };
+        let (_, fb_base) = world.compute_lods(&vp_base);
+        // At dist=10, size=2, proj_y~=1.732 => rel ~= 0.173 => level 2 (height >= 0.05)
+        assert_eq!(fb_base[0].2, 2);
+
+        let vp_boost = ViewParams {
+            proj,
+            config: crate::pipeline::RenderConfig { lod_bias: 4.0, ..Default::default() },
+            ..Default::default()
+        };
+        let (_, fb_boost) = world.compute_lods(&vp_boost);
+        assert_eq!(fb_boost[0].2, 0);
+
+        let vp_cap = ViewParams {
+            proj,
+            config: crate::pipeline::RenderConfig { lod_bias: 4.0, max_lod_level: 1, ..Default::default() },
+            ..Default::default()
+        };
+        let (_, fb_cap) = world.compute_lods(&vp_cap);
+        assert_eq!(fb_cap[0].2, 1);
     }
 }

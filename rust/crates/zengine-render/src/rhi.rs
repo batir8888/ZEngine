@@ -287,11 +287,21 @@ pub struct SamplerDesc {
     pub compare: Option<Compare>,
     /// 1: off.
     pub anisotropy: u8,
+    /// Mipmap LOD bias in thousandths of a mip level (integer so `SamplerDesc` stays `Eq + Hash`).
+    pub mip_lod_bias_milli: i16,
 }
 
 impl SamplerDesc {
     pub fn new(filter: Filter, address: Address) -> SamplerDesc {
-        SamplerDesc { min: filter, mag: filter, mip: filter, address: [address; 3], compare: None, anisotropy: 1 }
+        SamplerDesc {
+            min: filter,
+            mag: filter,
+            mip: filter,
+            address: [address; 3],
+            compare: None,
+            anisotropy: 1,
+            mip_lod_bias_milli: 0,
+        }
     }
 }
 

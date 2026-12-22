@@ -377,7 +377,7 @@ fn sampler_desc(s: &SamplerDesc) -> D3D12_SAMPLER_DESC {
         AddressU: address(s.address[0]),
         AddressV: address(s.address[1]),
         AddressW: address(s.address[2]),
-        MipLODBias: 0.0,
+        MipLODBias: s.mip_lod_bias_milli as f32 / 1000.0,
         MaxAnisotropy: s.anisotropy.max(1) as u32,
         ComparisonFunc: compare(s.compare.unwrap_or(Compare::Never)),
         BorderColor: if s.address.contains(&Address::BorderWhite) { [1.0; 4] } else { [0.0; 4] },
