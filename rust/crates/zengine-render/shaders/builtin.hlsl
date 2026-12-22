@@ -60,7 +60,7 @@ void ZEngineBindlessDims(uint idx, out uint w, out uint h, out uint levels) {
 }
 #endif
 #endif
-struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };
+struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; float4 tan : TANGENT0; };
 struct VSOut {
     float4 pos : SV_POSITION;
     float3 wpos : TEXCOORD0;
@@ -72,7 +72,13 @@ struct VSOut {
     nointerpolation uint lmTex : TEXCOORD5;
 #endif
     float4 instTint : TEXCOORD6;
+    float4 wtan : TEXCOORD7;
 };
+
+float4 TransformTangent(float4 tan, float3x3 m) {
+    float flip = determinant(m) < 0.0 ? -1.0 : 1.0;
+    return float4(mul(tan.xyz, m), tan.w * flip);
+}
 
 VSOut VSMesh(VSIn i) {
     VSOut o;
@@ -87,11 +93,14 @@ VSOut VSMesh(VSIn i) {
     o.lmTex = 0xffffffffu;
 #endif
     o.instTint = float4(1.0, 1.0, 1.0, 1.0);
+    o.wtan = TransformTangent(i.tan, (float3x3)world);
     return o;
 }
 
 // Lightmapped static objects: the lightmap UVs come as a second stream.
-struct VSInLM { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; float2 uv2 : TEXCOORD1; };
+struct VSInLM {
+    float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; float2 uv2 : TEXCOORD1; float4 tan : TANGENT0;
+};
 VSOut VSMeshLM(VSInLM i) {
     VSOut o;
     float4 wp = mul(float4(i.pos, 1.0), world);
@@ -105,6 +114,7 @@ VSOut VSMeshLM(VSInLM i) {
     o.lmTex = 0xffffffffu;
 #endif
     o.instTint = float4(1.0, 1.0, 1.0, 1.0);
+    o.wtan = TransformTangent(i.tan, (float3x3)world);
     return o;
 }
 
@@ -114,6 +124,7 @@ struct VSInInst {
     float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;
     float4 w0 : INSTWORLD0; float4 w1 : INSTWORLD1; float4 w2 : INSTWORLD2; float4 w3 : INSTWORLD3;
     float4 n0 : INSTNORMAL0; float4 n1 : INSTNORMAL1; float4 n2 : INSTNORMAL2;
+    float4 tan : TANGENT0;
 };
 VSOut VSMeshInst(VSInInst i) {
     VSOut o;
@@ -137,6 +148,7 @@ VSOut VSMeshInst(VSInInst i) {
         (float)((ba >> 8u) & 255u),
         (float)(ba & 255u)
     ) * (1.0 / 255.0);
+    o.wtan = TransformTangent(i.tan, (float3x3)w);
     return o;
 }
 
@@ -147,6 +159,7 @@ struct VSInLMInst {
     float4 w0 : INSTWORLD0; float4 w1 : INSTWORLD1; float4 w2 : INSTWORLD2; float4 w3 : INSTWORLD3;
     float4 n0 : INSTNORMAL0; float4 n1 : INSTNORMAL1; float4 n2 : INSTNORMAL2;
     float4 lmSt : INSTLMST0;
+    float4 tan : TANGENT0;
 };
 VSOut VSMeshLMInst(VSInLMInst i) {
     VSOut o;
@@ -163,12 +176,14 @@ VSOut VSMeshLMInst(VSInLMInst i) {
     o.lmTex = asuint(i.n1.w);
 #endif
     o.instTint = float4(1.0, 1.0, 1.0, 1.0);
+    o.wtan = TransformTangent(i.tan, (float3x3)w);
     return o;
 }
 
 struct VSInSkin {
     float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;
     uint4 joints : BLENDINDICES; float4 weights : BLENDWEIGHT; float2 uv1 : TEXCOORD1;
+    float4 tan : TANGENT0;
 };
 VSOut VSSkinned(VSInSkin i) {
     float4x4 m = bones[i.joints.x] * i.weights.x + bones[i.joints.y] * i.weights.y +
@@ -185,6 +200,7 @@ VSOut VSSkinned(VSInSkin i) {
     o.lmTex = 0xffffffffu;
 #endif
     o.instTint = float4(1.0, 1.0, 1.0, 1.0);
+    o.wtan = TransformTangent(i.tan, (float3x3)m);
     return o;
 }
 
@@ -354,7 +370,9 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
         float2 nuv = ZE_UV(2u);
         float3 tn = ZEngineUnpackNormal(ZE_SAMPLE(normalTex, bm.tex0.y, nuv));
         tn.xy *= mMisc3.y;
-        N = PerturbNormal(N, i.wpos, nuv, tn);
+        float4 wtan = i.wtan;
+        if (!front) wtan.w = -wtan.w;
+        N = PerturbNormalWithTangent(N, wtan, tn);
     }
     float detailMask = 1.0;
     if (mMisc2.w > 0.5 && (mMisc3.z > 0.5 || mMisc5.w > 0.5)) {
@@ -411,8 +429,9 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     }
     if (dm == 9) return float4(0.02, 0.02, 0.025, 1.0);                      // wireframe overlay lines
     if (dm == 4) { albedo = float3(0.75, 0.75, 0.75); em = 0; }              // lighting only
-    float fog = FogFactor(length(cameraPos.xyz - i.wpos));
-    if (mMisc.z > 0.5) return float4(lerp(albedo + em, ToLinear(fogColor.rgb), fog), outAlpha);
+    float fog = FogFactorAt(i.wpos);
+    float3 fogCol = ZEngineFogColorAt(i.wpos);
+    if (mMisc.z > 0.5) return float4(lerp(albedo + em, fogCol, fog), outAlpha);
 
     float metallic = mMisc4.x, roughness = mMisc4.y, ao = 1.0;
     if (mMisc5.x > 0.5) {
@@ -448,7 +467,7 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     #undef ZE_UV
     #undef ZE_SAMPLE
     #undef ZE_DIMS
-    return float4(lerp(lit, ToLinear(fogColor.rgb), fog), outAlpha);
+    return float4(lerp(lit, fogCol, fog), outAlpha);
 }
 
 // The shadow of a cutout material: light comes through its holes.
@@ -494,24 +513,32 @@ SkyOut VSSky(uint id : SV_VertexID) {
     SkyOut o;
     float2 p = float2((id << 1) & 2, id & 2);
     o.ndc = p * 2.0 - 1.0;
-    o.pos = float4(o.ndc, 1.0, 1.0);
+    // Reversed-Z: far plane sits at z = 0.0.
+    o.pos = float4(o.ndc, 0.0, 1.0);
     return o;
 }
 float4 PSSky(SkyOut i) : SV_Target {
-    float4 w = mul(float4(i.ndc, 1.0, 1.0), invViewProj);
+    float4 w = mul(float4(i.ndc, 0.0, 1.0), invViewProj);
     float3 dir = normalize(w.xyz / w.w - cameraPos.xyz);
     float t = dir.y;
+    float3 sky;
     if (skyParams.x > 0.5) {
         float u = atan2(dir.x, dir.z) / 6.2831853 + 0.5;
         float v = acos(clamp(dir.y, -1.0, 1.0)) / 3.1415927;
         // Level 0: derivatives jump where u wraps around.
-        float3 sky = skyTex.SampleLevel(samLinear, float2(u, v), 0.0).rgb * skyParams.y;
+        sky = skyTex.SampleLevel(samLinear, float2(u, v), 0.0).rgb * skyParams.y;
         if (skyParams.w > 1.5) sky += lightColor[0].rgb * 40.0 * smoothstep(0.99985, 0.99995, dot(dir, lightPos[0].xyz));
-        return float4(sky, 1.0);
+    } else {
+        float3 c = t > 0 ? lerp(skyHorizon.rgb, skyTop.rgb, pow(saturate(t), 0.55))
+                         : lerp(skyHorizon.rgb, skyGround.rgb, pow(saturate(-t), 0.45));
+        sky = ToLinear(c);
     }
-    float3 c = t > 0 ? lerp(skyHorizon.rgb, skyTop.rgb, pow(saturate(t), 0.55))
-                     : lerp(skyHorizon.rgb, skyGround.rgb, pow(saturate(-t), 0.45));
-    return float4(ToLinear(c), 1.0);
+    if (fogParams.x > 2.5) {
+        float3 hazeCol = ZEngineFogColorAt(cameraPos.xyz + dir * 1000.0);
+        float haze = pow(1.0 - saturate(abs(t)), 5.0) * saturate(fogParams.y * 85.0);
+        sky = lerp(sky, hazeCol, haze);
+    }
+    return float4(sky, 1.0);
 }
 
 struct LineIn { float3 pos : POSITION; float4 col : COLOR0; };
@@ -548,6 +575,8 @@ cbuffer PostCB : register(b3) {
     float4 p13;  // x occlusion intensity, y bounce intensity, z bent normals on, w history usable
     float4 p14;  // xy size of its textures, z spatial filter step
     float4 p15;  // lens distortion: x intensity (-1..1), y scale, zw center (0.5, 0.5)
+    float4 p16;  // contact shadows: x enabled, y length, z thickness, w strength
+    float4 p17;  // primary directional light direction toward light, w = 1 if present
 };
 Texture2D depthTex : register(t2);
 Texture2D aoTex : register(t3);
@@ -633,32 +662,157 @@ float4 PSSpriteMotion(SpriteMotionOut i) : SV_Target {
     return float4(MotionUV(i.previous) - MotionUV(i.current), 0, 1);
 }
 SamplerState samPostLin : register(s2);
-float3 BloomKarisTap(float2 uv, out float w) {
-    // Clamp extreme sub-pixel HDR specular spikes before Karis weighting so single-pixel glints cannot explode into
-    // flickering white bloom orbs.
-    float3 c = min(max(hdrTex.SampleLevel(samPostLin, saturate(uv), 0).rgb, 0.0), 8.0);
+Texture2D exposureTex : register(t6);   // PSComposite & PSBright: the state of PSExposure
+float3 EncodeSrgb(float3 c);
+float3 DecodeSrgb(float3 c);
+float GradientNoise(float2 p);
+float3 ApplyOutputDither(float3 linearCol, float2 px, float seed) {
+    float3 enc = EncodeSrgb(linearCol);
+    if (max(enc.r, max(enc.g, enc.b)) <= 1e-6 || min(enc.r, min(enc.g, enc.b)) >= 0.9999) return linearCol;
+    float n1 = GradientNoise(px + seed);
+    float n2 = GradientNoise(px + float2(47.0, 17.0) + seed * 1.7);
+    float tri = (n1 + n2 - 1.0) * (1.0 / 255.0);
+    return DecodeSrgb(saturate(enc + tri));
+}
+float PostAutoExposure() {
+    return p9.z > 0.5 ? clamp(0.22 * exp2(-exposureTex.Load(int3(0, 0, 0)).r), 0.4, 5.0) : 1.0;
+}
+#ifndef ZENGINE_GLES
+TextureCube srcCube : register(t0);
+float3 CubeFaceDir(int face, float2 uv) {
+    float2 st = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    if (face == 0) return normalize(float3( 1.0,  st.y, -st.x));
+    if (face == 1) return normalize(float3(-1.0,  st.y,  st.x));
+    if (face == 2) return normalize(float3( st.x,  1.0, -st.y));
+    if (face == 3) return normalize(float3( st.x, -1.0,  st.y));
+    if (face == 4) return normalize(float3( st.x,  st.y,  1.0));
+    return normalize(float3(-st.x,  st.y, -1.0));
+}
+float RadicalInverseVdC(uint bits) {
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return (float)bits * 2.3283064365386963e-10;
+}
+// Seamless 4-tap cube-face downsample: p0.x face, p0.y src mip, p0.z dst size.
+float4 PSCubeDown(FsOut i) : SV_Target {
+    int face = (int)(p0.x + 0.5);
+    float mip = p0.y;
+    float invDst = 0.5 / max(p0.z, 1.0);
+    float3 sum = 0.0;
+    sum += srcCube.SampleLevel(samPostLin, CubeFaceDir(face, i.uv + float2(-invDst, -invDst)), mip).rgb;
+    sum += srcCube.SampleLevel(samPostLin, CubeFaceDir(face, i.uv + float2( invDst, -invDst)), mip).rgb;
+    sum += srcCube.SampleLevel(samPostLin, CubeFaceDir(face, i.uv + float2(-invDst,  invDst)), mip).rgb;
+    sum += srcCube.SampleLevel(samPostLin, CubeFaceDir(face, i.uv + float2( invDst,  invDst)), mip).rgb;
+    return float4(max(sum * 0.25, 0.0), 1.0);
+}
+// GGX filtered-importance-sampled cubemap prefilter: p0.x face, p0.y roughness, p0.z base size, p0.w max mip.
+float4 PSPrefilterCube(FsOut i) : SV_Target {
+    int face = (int)(p0.x + 0.5);
+    float roughness = saturate(p0.y);
+    float3 N = CubeFaceDir(face, i.uv);
+    if (roughness < 0.01) {
+        return float4(max(srcCube.SampleLevel(samPostLin, N, 0.0).rgb, 0.0), 1.0);
+    }
+    float3 up = abs(N.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 tangent = normalize(cross(up, N));
+    float3 bitangent = cross(N, tangent);
+    float a = roughness * roughness;
+    float a2 = max(a * a, 1e-6);
+    float baseRes = max(p0.z, 1.0);
+    float saTexel = 4.0 * ZENGINE_PI / (6.0 * baseRes * baseRes);
+    const uint kSamples = 64u;
+    float3 acc = 0.0;
+    float totalW = 0.0;
+    for (uint s = 0u; s < kSamples; ++s) {
+        float2 xi = float2((float)s / (float)kSamples, RadicalInverseVdC(s));
+        float phi = 2.0 * ZENGINE_PI * xi.x;
+        float cosTheta = sqrt((1.0 - xi.y) / (1.0 + (a2 - 1.0) * xi.y));
+        float sinTheta = sqrt(saturate(1.0 - cosTheta * cosTheta));
+        float3 H = normalize(tangent * (cos(phi) * sinTheta) + bitangent * (sin(phi) * sinTheta) + N * cosTheta);
+        float3 L = normalize(2.0 * dot(N, H) * H - N);
+        float ndl = dot(N, L);
+        if (ndl > 0.0) {
+            float ndh = saturate(dot(N, H));
+            float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+            float pdf = (a2 / max(ZENGINE_PI * denom * denom, 1e-7)) * 0.25 + 1e-4;
+            float saSample = 1.0 / ((float)kSamples * pdf);
+            float mip = clamp(0.5 * log2(saSample / max(saTexel, 1e-7)), 0.0, p0.w);
+            float3 col = max(srcCube.SampleLevel(samPostLin, L, mip).rgb, 0.0);
+            acc += col * ndl;
+            totalW += ndl;
+        }
+    }
+    return float4(acc / max(totalW, 1e-4), 1.0);
+}
+#endif
+float3 BloomKarisTap(float2 uv, float totalExp, out float w) {
+    // Apply exposure before bloom thresholding, and smoothly compress extreme spikes instead of hard-clamping at 8.0.
+    float3 c = max(hdrTex.SampleLevel(samPostLin, saturate(uv), 0).rgb, 0.0) * totalExp;
     float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    if (luma > 24.0) {
+        float ex = luma - 24.0;
+        c *= (24.0 + ex / (1.0 + ex / 16.0)) / luma;
+        luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    }
     w = 1.0 / (1.0 + luma);
     return c;
 }
 float4 PSBright(FsOut i) : SV_Target {
-    // 5-tap Karis-averaged downsample + soft quadratic knee for temporally stable, firefly-free bloom.
+    // 5-tap Karis-averaged downsample + soft quadratic knee in post-exposure space.
+    float totalExp = p0.x * PostAutoExposure();
     float2 o = p2.xy;
     float w0, w1, w2, w3, w4;
-    float3 c0 = BloomKarisTap(i.uv, w0);
-    float3 c1 = BloomKarisTap(i.uv + float2(-o.x, -o.y), w1);
-    float3 c2 = BloomKarisTap(i.uv + float2( o.x, -o.y), w2);
-    float3 c3 = BloomKarisTap(i.uv + float2(-o.x,  o.y), w3);
-    float3 c4 = BloomKarisTap(i.uv + float2( o.x,  o.y), w4);
+    float3 c0 = BloomKarisTap(i.uv, totalExp, w0);
+    float3 c1 = BloomKarisTap(i.uv + float2(-o.x, -o.y), totalExp, w1);
+    float3 c2 = BloomKarisTap(i.uv + float2( o.x, -o.y), totalExp, w2);
+    float3 c3 = BloomKarisTap(i.uv + float2(-o.x,  o.y), totalExp, w3);
+    float3 c4 = BloomKarisTap(i.uv + float2( o.x,  o.y), totalExp, w4);
     float3 c = (c0 * (w0 * 0.5) + (c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) * 0.125)
              / max(w0 * 0.5 + (w1 + w2 + w3 + w4) * 0.125, 1e-4);
     float l = max(c.r, max(c.g, c.b));
     float threshold = max(p1.z, 0.0);
     float knee = max(threshold * 0.5, 0.1);
     float excess = max(l - threshold, 0.0);
-    // C1-smooth onset starting strictly at `threshold`: LDR colors <= threshold never bleed bloom.
     float contrib = (excess * excess) / max((excess + knee) * l, 1e-4);
     return float4(c * saturate(contrib), 1.0);
+}
+// Call of Duty 13-tap bloom downsample: p2.xy = 1 / src size.
+float4 PSBloomDown(FsOut i) : SV_Target {
+    float2 o = p2.xy;
+    float3 a = hdrTex.SampleLevel(samPostLin, i.uv + o * float2(-2.0, -2.0), 0).rgb;
+    float3 b = hdrTex.SampleLevel(samPostLin, i.uv + o * float2( 0.0, -2.0), 0).rgb;
+    float3 c = hdrTex.SampleLevel(samPostLin, i.uv + o * float2( 2.0, -2.0), 0).rgb;
+    float3 d = hdrTex.SampleLevel(samPostLin, i.uv + o * float2(-2.0,  0.0), 0).rgb;
+    float3 e = hdrTex.SampleLevel(samPostLin, i.uv, 0).rgb;
+    float3 f = hdrTex.SampleLevel(samPostLin, i.uv + o * float2( 2.0,  0.0), 0).rgb;
+    float3 g = hdrTex.SampleLevel(samPostLin, i.uv + o * float2(-2.0,  2.0), 0).rgb;
+    float3 h = hdrTex.SampleLevel(samPostLin, i.uv + o * float2( 0.0,  2.0), 0).rgb;
+    float3 ii = hdrTex.SampleLevel(samPostLin, i.uv + o * float2( 2.0,  2.0), 0).rgb;
+    float3 j = hdrTex.SampleLevel(samPostLin, i.uv + o * float2(-1.0, -1.0), 0).rgb;
+    float3 k = hdrTex.SampleLevel(samPostLin, i.uv + o * float2( 1.0, -1.0), 0).rgb;
+    float3 l = hdrTex.SampleLevel(samPostLin, i.uv + o * float2(-1.0,  1.0), 0).rgb;
+    float3 m = hdrTex.SampleLevel(samPostLin, i.uv + o * float2( 1.0,  1.0), 0).rgb;
+    float3 res = e * 0.125 + (a + c + g + ii) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
+    return float4(max(res, 0.0), 1.0);
+}
+// 9-tap tent bloom upsample blended over current mip (t1), energy-preserving across any mip depth.
+float4 PSBloomUp(FsOut i) : SV_Target {
+    float2 o = p2.xy * max(p2.z, 0.5);
+    float3 t =
+        hdrTex.SampleLevel(samPostLin, i.uv + o * float2(-1.0, -1.0), 0).rgb * 1.0 +
+        hdrTex.SampleLevel(samPostLin, i.uv + o * float2( 0.0, -1.0), 0).rgb * 2.0 +
+        hdrTex.SampleLevel(samPostLin, i.uv + o * float2( 1.0, -1.0), 0).rgb * 1.0 +
+        hdrTex.SampleLevel(samPostLin, i.uv + o * float2(-1.0,  0.0), 0).rgb * 2.0 +
+        hdrTex.SampleLevel(samPostLin, i.uv, 0).rgb * 4.0 +
+        hdrTex.SampleLevel(samPostLin, i.uv + o * float2( 1.0,  0.0), 0).rgb * 2.0 +
+        hdrTex.SampleLevel(samPostLin, i.uv + o * float2(-1.0,  1.0), 0).rgb * 1.0 +
+        hdrTex.SampleLevel(samPostLin, i.uv + o * float2( 0.0,  1.0), 0).rgb * 2.0 +
+        hdrTex.SampleLevel(samPostLin, i.uv + o * float2( 1.0,  1.0), 0).rgb * 1.0;
+    float3 base = max(bloomTex.SampleLevel(samPostLin, i.uv, 0).rgb, 0.0);
+    return float4(lerp(base, max(t * (1.0 / 16.0), 0.0), 0.65), 1.0);
 }
 float4 PSBlur(FsOut i) : SV_Target {
     float2 d = p2.zw * p2.xy;
@@ -912,6 +1066,7 @@ float4 PSSmaaBlend(FsOut i) : SV_Target {
         res = (a * w.x + b * w.y) / sum;
     }
     if (p5.y > 0.0) res = max(res + (Hash(i.uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0);
+    res = ApplyOutputDither(res, i.pos.xy, p5.z);
     return float4(res, 1.0);
 }
 // FXAA (after FXAA 3.11 "quality", Timothy Lottes): edge-directed anti-aliasing of the finished image in gamma
@@ -933,6 +1088,11 @@ float4 PSFxaa(FsOut i) : SV_Target {
         float3 res = rgbM;
         if (p5.y > 0.0) {
             res = EncodeSrgb(max(DecodeSrgb(res) + (Hash(uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0));
+        }
+        if (max(res.r, max(res.g, res.b)) > 1e-5 && min(res.r, min(res.g, res.b)) < 0.9999) {
+            float n1 = GradientNoise(i.pos.xy + p5.z);
+            float n2 = GradientNoise(i.pos.xy + float2(47.0, 17.0) + p5.z * 1.7);
+            res = saturate(res + (n1 + n2 - 1.0) * (1.0 / 255.0));
         }
         return float4(res, 1.0);
     }
@@ -987,6 +1147,11 @@ float4 PSFxaa(FsOut i) : SV_Target {
     if (p5.y > 0.0) {
         res = EncodeSrgb(max(DecodeSrgb(res) + (Hash(uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0));
     }
+    if (max(res.r, max(res.g, res.b)) > 1e-5 && min(res.r, min(res.g, res.b)) < 0.9999) {
+        float fn1 = GradientNoise(i.pos.xy + p5.z);
+        float fn2 = GradientNoise(i.pos.xy + float2(47.0, 17.0) + p5.z * 1.7);
+        res = saturate(res + (fn1 + fn2 - 1.0) * (1.0 / 255.0));
+    }
     return float4(res, 1.0);
 }
 
@@ -1013,11 +1178,11 @@ float4 PSTaa(FsOut i) : SV_Target {
     float3 cur = max(hdrTex.SampleLevel(samPostLin, uv, 0).rgb, 0.0);
     if (p0.x < 0.5) {
         if (p5.y > 0.0) cur = max(cur + (Hash(uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0);
-        return float4(cur, 1.0);
+        return float4(ApplyOutputDither(cur, i.pos.xy, p5.z), 1.0);
     }
-    // 3x3 neighborhood YCoCg mean & variance + closest depth for accurate silhouette reprojection.
+    // 3x3 neighborhood YCoCg mean & variance + closest depth (reversed-Z: largest d) for accurate silhouette reprojection.
     float3 m1 = 0.0, m2 = 0.0;
-    float bestD = 1.0;
+    float bestD = 0.0;
     float2 bestUv = uv;
     float3 nSum = 0.0;
     [unroll] for (int oy = -1; oy <= 1; ++oy) {
@@ -1029,7 +1194,7 @@ float4 PSTaa(FsOut i) : SV_Target {
             m2 += ycc * ycc;
             if ((ox == 0) != (oy == 0)) nSum += s;
             float sd = SceneDepth(suv);
-            if (sd < bestD) { bestD = sd; bestUv = suv; }
+            if (sd > bestD) { bestD = sd; bestUv = suv; }
         }
     }
     float3 mu = m1 / 9.0;
@@ -1039,7 +1204,7 @@ float4 PSTaa(FsOut i) : SV_Target {
 
     float2 prevUv = uv;
     bool valid = true;
-    if (bestD < 0.99999) {
+    if (bestD > 1e-5) {
         float3 wp = WorldFromDepth(bestUv, bestD);
         float4 prev = mul(float4(wp, 1.0), pPrevViewProj);
         if (prev.w > 1e-4) {
@@ -1071,45 +1236,110 @@ float4 PSTaa(FsOut i) : SV_Target {
     if (p5.y > 0.0) {
         res = max(res + (Hash(uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0);
     }
-    return float4(max(res, 0.0), 1.0);
+    return float4(ApplyOutputDither(max(res, 0.0), i.pos.xy, p5.z), 1.0);
 }
-float3 ACES(float3 x) { return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)); }
+// Stephen Hill ACES Fitted (sRGB -> AP1 RRT+ODT -> sRGB).
+float3 RRTAndODTFit(float3 v) {
+    float3 a = v * (v + 0.0245786) - 0.000090537;
+    float3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
+    return a / b;
+}
+float3 ACES(float3 x) {
+    x = max(x, 0.0);
+    float3 c = float3(
+        dot(x, float3(0.59719, 0.35458, 0.04823)),
+        dot(x, float3(0.07600, 0.90834, 0.01566)),
+        dot(x, float3(0.02840, 0.13383, 0.83777))
+    );
+    c = RRTAndODTFit(c);
+    float3 o = float3(
+        dot(c, float3( 1.60475, -0.53108, -0.07367)),
+        dot(c, float3(-0.10208,  1.10813, -0.00605)),
+        dot(c, float3(-0.00327, -0.07276,  1.07602))
+    );
+    return saturate(o);
+}
+// Troy Sobotka AgX with a mild punch look (linear sRGB -> linear sRGB for the sRGB render target).
+float3 AgxDefaultContrastApprox(float3 x) {
+    float3 x2 = x * x;
+    float3 x4 = x2 * x2;
+    return 15.5 * x4 * x2
+         - 40.14 * x4 * x
+         + 31.96 * x4
+         - 6.868 * x2 * x
+         + 0.4298 * x2
+         + 0.1191 * x
+         - 0.00232;
+}
+float3 AgX(float3 val) {
+    val = max(val, 0.0);
+    float3 c = float3(
+        dot(val, float3(0.842479062253094,  0.0784335999999992, 0.0792237451477643)),
+        dot(val, float3(0.0423282422610123, 0.878468636469772,  0.0791661274605434)),
+        dot(val, float3(0.0423756549057051, 0.0784336,          0.879142973793104))
+    );
+    const float minEv = -12.47393;
+    const float maxEv = 4.026069;
+    c = clamp(log2(max(c, 1e-10)), minEv, maxEv);
+    c = (c - minEv) / (maxEv - minEv);
+    c = max(AgxDefaultContrastApprox(c), 0.0);
+    float3 o = float3(
+        dot(c, float3( 1.19687900512017,  -0.0980208811401368, -0.0990297440797205)),
+        dot(c, float3(-0.0528968517574562, 1.15190312990417,   -0.0989611768448433)),
+        dot(c, float3(-0.0529716355144438, -0.0980434501171241, 1.15107367264116))
+    );
+    o = pow(max(o, 0.0), 1.05);
+    float luma = dot(o, float3(0.2126, 0.7152, 0.0722));
+    o = max(luma + (o - luma) * 1.15, 0.0);
+    return saturate(pow(o, 2.2));
+}
 
-// Screen-space ambient occlusion from depth only (normals from depth derivatives).
+Texture2D extraTex : register(t5);   // PSSsao/PSSsr/PSSsrBlur: g-buffer; PSScreenLighting: SSR; PSGiSpatial: giMarch
+float3 DecodeNormal(float2 f);
+float GradientNoise(float2 p);
+// Screen-space ambient occlusion using G-buffer normals (fallback to depth derivatives if empty).
 float4 PSSsao(FsOut i) : SV_Target {
     float d = SceneDepth(i.uv);
-    if (d >= 0.99999) return float4(1, 1, 1, 1);
+    if (d <= 1e-5) return float4(1, 1, 1, 1);
     float3 p = WorldFromDepth(i.uv, d);
-    float3 n = normalize(cross(ddy(p), ddx(p)));
-    if (dot(n, p7.yzw - p) < 0) n = -n;
+    uint2 gSize;
+    extraTex.GetDimensions(gSize.x, gSize.y);
+    float4 g = extraTex.Load(int3(clamp(i.uv, 0.0, 0.9999) * gSize, 0));
+    float3 n;
+    if (dot(g.xy, g.xy) > 1e-6 || g.z > 0.0 || g.w > 0.0) {
+        n = DecodeNormal(g.xy);
+    } else {
+        n = normalize(cross(ddy(p), ddx(p)));
+        if (dot(n, p7.yzw - p) < 0) n = -n;
+    }
     float3 t = normalize(abs(n.y) < 0.99 ? cross(n, float3(0, 1, 0)) : cross(n, float3(1, 0, 0)));
     float3 b = cross(n, t);
-    float rot = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715)))) * 6.2831853;
+    float rot = GradientNoise(i.pos.xy) * 6.2831853;
     float occ = 0;
     float valid = 0;
-    const int kSamples = 12;
+    const int kSamples = 16;
     float camDist = length(p - p7.yzw);
-    float bias = max(0.02 * p4.w, camDist * 0.0025);
+    float bias = max(0.018 * p4.w, camDist * 0.0022);
     [unroll] for (int k = 0; k < kSamples; ++k) {
-        float fk = (k + 0.5) / kSamples;
-        float a = rot + fk * 6.2831853 * 2.618;
-        float r = sqrt(fk);
-        float3 dir = normalize(t * cos(a) * r + b * sin(a) * r + n * (0.35 + 0.65 * sqrt(1.0 - fk)));
-        float3 s = p + dir * p4.w * (0.25 + 0.75 * fk * fk);
+        float2 disk = ZEngineVogelDisk(k, kSamples, rot);
+        float fk = ((float)k + 0.5) / (float)kSamples;
+        float nz = sqrt(saturate(1.0 - dot(disk, disk) * 0.92));
+        float3 dir = normalize(t * disk.x + b * disk.y + n * nz);
+        float3 s = p + dir * (p4.w * (0.2 + 0.8 * fk * fk));
         float4 clip = mul(float4(s, 1.0), pViewProj);
         if (clip.w <= 1e-4) continue;
         float2 suv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
         if (any(suv < 0.0) || any(suv > 1.0)) continue;
         float sd = SceneDepth(suv);
         valid += 1.0;
-        if (sd >= 0.99999) continue;
+        if (sd <= 1e-5) continue;
         float sceneDist = length(WorldFromDepth(suv, sd) - p7.yzw), sampleDist = length(s - p7.yzw);
         float range = smoothstep(p4.w * 2.0, p4.w * 0.25, abs(camDist - sceneDist));
         occ += (sceneDist < sampleDist - bias) ? range : 0.0;
     }
     float distFade = 1.0 - smoothstep(100.0, 220.0, camDist);
     float ao = 1.0 - (occ / max(valid, 1.0)) * distFade;
-    return float4(ao, ao, ao, 1);
+    return float4(saturate(ao), saturate(ao), saturate(ao), 1);
 }
 
 float3 HueShift(float3 c, float deg) {
@@ -1124,36 +1354,30 @@ float3 HueShift(float3 c, float deg) {
 // Output: the reflected colour and its weight (smoothness, Fresnel, fades at the screen edges and far along the ray).
 // p9.w: half resolution, where nothing is traced for a weight that could not show and the dither stays, since nothing
 // accumulates what an animated one would average out.
-Texture2D extraTex : register(t5);   // PSSsr: the g-buffer; PSComposite: the reflections; PSGiSpatial: half-res giMarch
 float ViewDepth(float d) { return p11.z > 0.5 ? (d - p11.y) / p11.x : p11.y / (d - p11.x); }
 float ClipViewDepth(float4 clip) { return p11.z > 0.5 ? (clip.z - p11.y) / p11.x : clip.w; }
 float GradientNoise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
 float4 PSSsr(FsOut i) : SV_Target {
     float d = SceneDepth(i.uv);
-    if (d >= 0.99999) return 0;
+    if (d <= 1e-5) return 0;
     uint2 materialSize;
     extraTex.GetDimensions(materialSize.x, materialSize.y);
     float4 g = extraTex.Load(int3(clamp(i.uv, 0.0, 0.9999) * materialSize, 0));
-    if (g.z < 0.05) return 0;
+    if (g.z < 0.35) return 0;
     float3 p = WorldFromDepth(i.uv, d);
     float3 n = DecodeNormal(g.xy);
     float3 v = normalize(p - p7.yzw);
     float3 r = reflect(v, n);
-    float ndv = saturate(dot(n, -v));
-    float f = g.w + (1.0 - g.w) * pow(1.0 - ndv, 5.0);
-    // A sharp mirror image is no likeness of what a rough surface shows: half resolution keeps it to polished ones.
-    float gloss = g.z * g.z * (p9.w > 0.5 ? smoothstep(0.55, 0.8, g.z) : 1.0);
-    // Early-out for reflections whose maximum possible contribution is below 8-bit visibility.
-    if (gloss * f * p10.x < (p9.w > 0.5 ? 0.02 : 0.008)) return 0;
+    float glossMask = smoothstep(0.35, 0.65, g.z);
+    if (glossMask * p10.x < 0.01) return 0;
     float rv = dot(r, v);
-    if (rv >= (p9.w > 0.5 ? 0.999 : 0.995)) return 0;
+    if (rv >= 0.997) return 0;
     int steps = max((int)p10.w, 1);
     float jitter = p14.z > 0.5
         ? frac(GradientNoise(i.pos.xy) + frac(p5.z * 60.0) * 0.61803399)
         : GradientNoise(i.pos.xy);
     float camDist = length(p - p7.yzw);
     float3 start = p + n * max(0.02, camDist * 0.003);
-    // Points along the reflected ray are linear in clip space and view depth: no 4x4 matrix or sqrt per step.
     float4 cStart = mul(float4(start, 1.0), pViewProj);
     float4 cDir = mul(float4(r, 0.0), pViewProj);
     float zStart = dot(start - p7.yzw, p8.xyz);
@@ -1162,7 +1386,6 @@ float4 PSSsr(FsOut i) : SV_Target {
     float hitT = -1;
     float prevT = 0.0, prevDiff = -1.0;
     for (int k = 1; k <= steps; ++k) {
-        // Steps grow along the ray (fine near the surface), jittered against banding.
         float s = (k - 1 + jitter) / steps;
         float t = p10.y * s * s + 0.02;
         float4 c = cStart + cDir * t;
@@ -1171,12 +1394,11 @@ float4 PSSsr(FsOut i) : SV_Target {
         if (any(uv < 0.0) || any(uv > 1.0)) break;
         float sd = SceneDepth(uv);
         float diff = (zStart + zDir * t) - ViewDepth(sd);
-        if (diff > 0.0 && prevDiff <= 0.0 && sd < 0.99999) {
-            // The ray went behind what is on screen: find where between the last two steps.
+        if (diff > 0.0 && prevDiff <= 0.0 && sd > 1e-5) {
             float lo = prevT, hi = t;
             float2 huv = uv;
             float hd = diff;
-            [unroll] for (int b = 0; b < 4; ++b) {
+            [unroll] for (int b = 0; b < 6; ++b) {
                 float mid = (lo + hi) * 0.5;
                 float4 mc = cStart + cDir * mid;
                 if (mc.w <= 1e-4) break;
@@ -1184,8 +1406,7 @@ float4 PSSsr(FsOut i) : SV_Target {
                 float md = (zStart + zDir * mid) - ViewDepth(SceneDepth(muv));
                 if (md > 0.0) { hi = mid; huv = muv; hd = md; } else lo = mid;
             }
-            // Behind by more than the thickness: the ray passed behind an object, not into it.
-            float thick = max(p10.z, hi * 0.03);
+            float thick = max(p10.z, hi * 0.035);
             if (hd < thick) {
                 hitUv = huv;
                 hitT = hi;
@@ -1197,13 +1418,47 @@ float4 PSSsr(FsOut i) : SV_Target {
     }
     if (hitT < 0.0) return 0;
     float2 edge = saturate(min(hitUv, 1.0 - hitUv) * 10.0);
-    // A ray along the view may be lost behind what is on screen, but it is also what a floor mirrors far away: half
-    // resolution lets it through until it is nearly parallel.
-    float grazing = p9.w > 0.5 ? 24.0 : 4.0;
+    float grazing = p9.w > 0.5 ? 20.0 : 8.0;
     float fade = edge.x * edge.y * saturate(1.0 - hitT / p10.y) * saturate((1.0 - rv) * grazing);
-    float w = saturate(gloss * f * fade * p10.x);
-    float3 refCol = min(max(hdrTex.SampleLevel(samPostLin, hitUv, 0).rgb, 0.0), 6.0);
+    float w = saturate(glossMask * fade * p10.x);
+    float3 refCol = min(max(hdrTex.SampleLevel(samPostLin, hitUv, 0).rgb, 0.0), 64.0);
     return float4(refCol, w);
+}
+// Roughness-aware bilateral separable blur for SSR (hdrTex: SSR, depthTex: depth, extraTex: gbuf).
+float4 PSSsrBlur(FsOut i) : SV_Target {
+    float4 center = hdrTex.SampleLevel(samPostLin, i.uv, 0);
+    float d = SceneDepth(i.uv);
+    if (d <= 1e-5) return 0;
+    uint2 gSize;
+    extraTex.GetDimensions(gSize.x, gSize.y);
+    float4 cg = extraTex.Load(int3(clamp(i.uv, 0.0, 0.9999) * gSize, 0));
+    float roughness = saturate(1.0 - cg.z);
+    if (roughness < 0.06) return center;
+    float3 cn = DecodeNormal(cg.xy);
+    float cz = ViewDepth(d);
+    float spread = lerp(0.35, 1.85, saturate(roughness * 1.6));
+    float2 stepUv = p2.zw * p2.xy * spread;
+    static const float offs[7] = { 0.0, -1.0, 1.0, -2.0, 2.0, -3.0, 3.0 };
+    static const float wts[7] = { 0.24, 0.18, 0.18, 0.12, 0.12, 0.08, 0.08 };
+    float3 sumRgb = center.rgb * center.a * wts[0];
+    float sumA = center.a * wts[0];
+    float totalW = wts[0];
+    [unroll] for (int k = 1; k < 7; ++k) {
+        float2 suv = saturate(i.uv + stepUv * offs[k]);
+        float sd = SceneDepth(suv);
+        if (sd <= 1e-5) continue;
+        float4 sg = extraTex.Load(int3(clamp(suv, 0.0, 0.9999) * gSize, 0));
+        float3 sn = DecodeNormal(sg.xy);
+        float sz = ViewDepth(sd);
+        float nw = pow(max(dot(cn, sn), 0.0), 8.0);
+        float zw = saturate(1.0 - abs(sz - cz) / (0.04 * cz + 0.05));
+        float w = wts[k] * nw * zw;
+        float4 s = hdrTex.SampleLevel(samPostLin, suv, 0);
+        sumRgb += s.rgb * s.a * w;
+        sumA += s.a * w;
+        totalW += w;
+    }
+    return float4(sumRgb / max(sumA, 1e-5), sumA / max(totalW, 1e-5));
 }
 
 // ---- screen-space ray-traced global illumination ----
@@ -1253,7 +1508,7 @@ float3 GiDecodeBent(float2 e) {
 float4 PSGiDepth(FsOut i) : SV_Target {
     int3 pixel = int3(min(i.uv * p9.xy, p9.xy - 1.0), 0);
     float d = depthTex.Load(pixel).r;
-    if (d >= 0.99999) return 0;
+    if (d <= 1e-5) return 0;
     float z = ViewDepth(d);
     float whole = floor(z), sign = GiHasSurface(giDiffuseTex.Load(pixel).a, z) ? 1.0 : -1.0;
     return float4(whole * sign, (z - whole) * sign, extraTex.Load(pixel).xy);
@@ -1265,7 +1520,7 @@ GiTargets PSGiTrace(FsOut i) {
     o.surface = float4(0.0, 0.0, 0.0, 1.0);
     int3 pixel = int3(min(i.uv * p9.xy, p9.xy - 1.0), 0);
     float d = depthTex.Load(pixel).r;
-    if (d < 0.99999 && GiHasSurface(giDiffuseTex.Load(pixel).a, ViewDepth(d))) {
+    if (d > 1e-5 && GiHasSurface(giDiffuseTex.Load(pixel).a, ViewDepth(d))) {
         float3 p = WorldFromDepth((pixel.xy + 0.5) / p9.xy, d);   // that pixel's centre: on the surface
         float3 n = DecodeNormal(extraTex.Load(pixel).xy);
         float3 t = normalize(abs(n.y) < 0.99 ? cross(n, float3(0, 1, 0)) : cross(n, float3(1, 0, 0)));
@@ -1427,7 +1682,7 @@ float4 PSGiResolve(FsOut i) : SV_Target {
     float3 result = hdr.rgb;
     float d = depthTex.Load(pixel).r;
     float z = ViewDepth(d);
-    if (d < 0.99999 && GiHasSurface(diffuse.a, z)) {
+    if (d > 1e-5 && GiHasSurface(diffuse.a, z)) {
         float2 q = i.uv * p14.xy - 0.5;
         float2 base = floor(q), fr = q - base;
         float4 gi = 0;
@@ -1502,14 +1757,11 @@ float4 PSExposure(FsOut i) : SV_Target {
     return float4(lerp(bloomTex.Load(int3(0, 0, 0)).r, sum / total, p2.x), 0.0, 0.0, 1.0);
 }
 
-Texture2D exposureTex : register(t6);   // PSComposite: the state of PSExposure
-
-// Reflections of half resolution at a pixel of the full one: of the four texels around it, those on its surface. Without
-// that, what is reflected on a floor would spill over what stands in front of it. Weighted by alpha, or the colour would
-// darken towards texels that found nothing.
 float4 SsrUpsampled(float2 uv) {
     if (extraTex.SampleLevel(samPostLin, uv, 0).a <= 0.0) return 0;
-    float centre = length(WorldFromDepth(uv, SceneDepth(uv)) - p7.yzw);
+    float cd = SceneDepth(uv);
+    if (cd <= 1e-5) return 0;
+    float centre = length(WorldFromDepth(uv, cd) - p7.yzw);
     float2 size = floor(p9.xy * 0.5);
     float2 at = uv * size - 0.5;
     int2 first = int2(floor(at));
@@ -1520,8 +1772,12 @@ float4 SsrUpsampled(float2 uv) {
         [unroll] for (int x = 0; x <= 1; ++x) {
             int2 texel = clamp(first + int2(x, y), int2(0, 0), int2(size) - 1);
             float2 tuv = (float2(texel) + 0.5) / size;
-            float apart = abs(length(WorldFromDepth(tuv, SceneDepth(tuv)) - p7.yzw) - centre);
-            float same = saturate(1.0 - apart / (0.02 * centre + 0.01));
+            float td = SceneDepth(tuv);
+            float same = 0.0;
+            if (td > 1e-5) {
+                float apart = abs(length(WorldFromDepth(tuv, td) - p7.yzw) - centre);
+                same = saturate(1.0 - apart / (0.02 * centre + 0.01));
+            }
             float w = (x == 0 ? 1.0 - share.x : share.x) * (y == 0 ? 1.0 - share.y : share.y) * max(same, 1e-3);
             float4 s = extraTex.Load(int3(texel, 0));
             colour += s.rgb * s.a * w;
@@ -1532,16 +1788,84 @@ float4 SsrUpsampled(float2 uv) {
     return float4(colour / max(alpha, 1e-5), alpha / max(total, 1e-5));
 }
 
-// Applies screen-space ambient occlusion and reflections to the HDR scene image before temporal anti-aliasing,
-// bloom, depth of field, motion blur and automatic exposure.
+// Screen-space contact shadow ray march along primary directional light L (returns 1 = lit, 0 = occluded).
+float TraceContactShadow(float3 wpos, float3 N, float3 L, float camDist, float2 px) {
+    float ndl = dot(N, L);
+    if (ndl <= 0.01) return 1.0;
+    float distFade = 1.0 - smoothstep(28.0, 65.0, camDist);
+    if (distFade <= 0.001) return 1.0;
+    float rayLen = max(p16.y, 0.05);
+    float thick = max(p16.z, 0.015);
+    float3 start = wpos + N * max(0.01, camDist * 0.0018);
+    float4 cStart = mul(float4(start, 1.0), pViewProj);
+    float4 cDir = mul(float4(L, 0.0), pViewProj);
+    float zStart = dot(start - p7.yzw, p8.xyz);
+    float zDir = dot(L, p8.xyz);
+    float jitter = GradientNoise(px + p5.z * 13.7);
+    const int kSteps = 12;
+    [unroll] for (int k = 0; k < kSteps; ++k) {
+        float t = ((float)k + jitter + 0.25) / (float)kSteps * rayLen;
+        float4 c = cStart + cDir * t;
+        if (c.w <= 1e-4) break;
+        float2 uv = c.xy / c.w * float2(0.5, -0.5) + 0.5;
+        if (any(uv < 0.0) || any(uv > 1.0)) break;
+        float sd = SceneDepth(uv);
+        if (sd <= 1e-5) continue;
+        float diff = (zStart + zDir * t) - ViewDepth(sd);
+        if (diff > max(0.006, t * 0.04) && diff < thick + t * 0.08) {
+            float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+            float edgeFade = saturate(edge * 16.0);
+            float rayFade = 1.0 - saturate(t / rayLen);
+            return 1.0 - edgeFade * rayFade * distFade;
+        }
+    }
+    return 1.0;
+}
+
+// Applies SSAO (indirect diffuse + specOcc only), SSR (replaces indirect specular only) and contact shadows
+// (direct light only). t0: hdr, t1: indirect, t2: depth, t3: ao, t4: gbuf, t5: ssr.
 float4 PSScreenLighting(FsOut i) : SV_Target {
     float3 base = hdrTex.SampleLevel(samPostLin, i.uv, 0).rgb;
-    if (p4.y > 0.5) base *= lerp(1.0, aoTex.SampleLevel(samPostLin, i.uv, 0).r, p4.z);
+    float d = SceneDepth(i.uv);
+    if (d <= 1e-5) return float4(base, 1.0);
+    uint2 gSize;
+    dofTex.GetDimensions(gSize.x, gSize.y);
+    float4 g = dofTex.Load(int3(clamp(i.uv, 0.0, 0.9999) * gSize, 0));
+    bool hasSurface = dot(g.xy, g.xy) > 1e-6 || g.z > 0.0 || g.w > 0.0;
+    if (!hasSurface) return float4(base, 1.0);
+
+    float4 indirect = bloomTex.SampleLevel(samPostLin, i.uv, 0);
+    float3 indirectRgb = max(indirect.rgb, 0.0);
+    float specShare = saturate(indirect.a);
+    float3 indirectDiff = indirectRgb * (1.0 - specShare);
+    float3 indirectSpec = indirectRgb * specShare;
+    float3 directPlusEm = max(base - indirectRgb, 0.0);
+
+    float3 wpos = WorldFromDepth(i.uv, d);
+    float3 toCam = p7.yzw - wpos;
+    float camDist = length(toCam);
+    float3 V = toCam / max(camDist, 1e-5);
+    float3 n = DecodeNormal(g.xy);
+    float ndv = saturate(dot(n, V));
+    float roughness = saturate(1.0 - g.z);
+    float ao = p4.y > 0.5 ? pow(saturate(aoTex.SampleLevel(samPostLin, i.uv, 0).r), max(p4.z, 0.0)) : 1.0;
+    float specOcc = p4.y > 0.5 ? saturate(pow(ndv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao) : 1.0;
+    if (p4.y > 0.5) {
+        indirectDiff *= ao;
+        indirectSpec *= specOcc;
+    }
     if (p8.w > 0.5) {
         float4 refl = p9.w > 0.5 ? SsrUpsampled(i.uv) : extraTex.SampleLevel(samPostLin, i.uv, 0);
-        base = lerp(base, refl.rgb, refl.a);
+        if (refl.a > 0.001) {
+            float3 envF = ZEngineEnvBRDF(g.w.xxx, roughness, ndv);
+            indirectSpec = lerp(indirectSpec, refl.rgb * envF * specOcc, saturate(refl.a));
+        }
     }
-    return float4(base, 1.0);
+    if (p16.x > 0.5 && p17.w > 0.5) {
+        float cs = TraceContactShadow(wpos, n, normalize(p17.xyz), camDist, i.pos.xy);
+        directPlusEm *= lerp(1.0, cs, saturate(p16.w));
+    }
+    return float4(directPlusEm + indirectDiff + indirectSpec, 1.0);
 }
 
 float4 PSComposite(FsOut i) : SV_Target {
@@ -1585,7 +1909,7 @@ float4 PSComposite(FsOut i) : SV_Target {
     }
     if (p3.x > 0.5) {   // depth of field: point-loaded depth prevents silhouette ringing; sky gets full far-field CoC
         float coc = p3.w;
-        if (rawD < 0.99999) {
+        if (rawD > 1e-5) {
             float3 w = WorldFromDepth(uv, rawD);
             float ld = dot(w - p7.yzw, p8.xyz);
             coc = saturate((abs(ld - p3.y) - p3.z) / max(p3.z, 1e-3)) * p3.w;
@@ -1593,11 +1917,13 @@ float4 PSComposite(FsOut i) : SV_Target {
         base = lerp(base, dofTex.SampleLevel(samPostLin, uv, 0).rgb, coc);
     }
 
-    float3 c = max(base, 0.0) * p0.x;
+    float totalExp = p0.x * PostAutoExposure();
+    float3 c = max(base, 0.0) * totalExp;
+    // Bloom is already in exposed space (PSBright applies exposure before thresholding).
     if (p1.w > 0.5) c += max(bloomTex.SampleLevel(samPostLin, uv, 0).rgb, 0.0) * p0.y;
-    if (p9.z > 0.5) c *= clamp(0.22 * exp2(-exposureTex.Load(int3(0, 0, 0)).r), 0.4, 5.0);
     c = max(c, 0.0);
-    if (p0.w > 1.5) c = c / (1.0 + c);
+    if (p0.w > 2.5) c = AgX(c);
+    else if (p0.w > 1.5) c = c / (1.0 + c);
     else if (p0.w > 0.5) c = ACES(c);
     // Color grading: filter, white balance, hue, saturation, contrast.
     c *= p6.rgb;
@@ -1610,7 +1936,9 @@ float4 PSComposite(FsOut i) : SV_Target {
     float2 d = uv - 0.5;
     c *= pow(saturate(1.0 - p0.z * dot(d, d) * 2.2), 1.35);
     if (p5.y > 0) c += (Hash(uv * p9.xy + p5.z) - 0.5) * p5.y * 0.15;   // film grain
-    return float4(max(c, 0.0), 1.0);
+    c = max(c, 0.0);
+    if (p14.w > 0.5) c = ApplyOutputDither(c, i.pos.xy, p5.z);
+    return float4(c, 1.0);
 }
 
 // ---- particles (world-space billboards, colours already linear) ----

@@ -165,6 +165,19 @@ impl Mat4 {
         r
     }
 
+    /// Reversed-Z perspective projection (`zn` maps to `1.0`, `zf` maps to `0.0`).
+    pub fn perspective_fov_lh_reversed(fov_y: f32, aspect: f32, zn: f32, zf: f32) -> Mat4 {
+        let ys = 1.0 / (fov_y * 0.5).tan();
+        let xs = ys / aspect;
+        let mut r = Mat4::ZERO;
+        r.m[0][0] = xs;
+        r.m[1][1] = ys;
+        r.m[2][2] = -zn / (zf - zn);
+        r.m[2][3] = 1.0;
+        r.m[3][2] = zn * zf / (zf - zn);
+        r
+    }
+
     pub fn ortho_lh(w: f32, h: f32, zn: f32, zf: f32) -> Mat4 {
         let mut r = Mat4::ZERO;
         r.m[0][0] = 2.0 / w;
@@ -172,6 +185,52 @@ impl Mat4 {
         r.m[2][2] = 1.0 / (zf - zn);
         r.m[3][2] = -zn / (zf - zn);
         r.m[3][3] = 1.0;
+        r
+    }
+
+    /// Reversed-Z orthographic projection (`zn` maps to `1.0`, `zf` maps to `0.0`).
+    pub fn ortho_lh_reversed(w: f32, h: f32, zn: f32, zf: f32) -> Mat4 {
+        let mut r = Mat4::ZERO;
+        r.m[0][0] = 2.0 / w;
+        r.m[1][1] = 2.0 / h;
+        r.m[2][2] = -1.0 / (zf - zn);
+        r.m[3][2] = zf / (zf - zn);
+        r.m[3][3] = 1.0;
+        r
+    }
+
+    /// Converts a standard `[0, 1]` LH projection matrix (perspective or orthographic) to Reversed-Z `[1, 0]` in f64
+    /// precision. Already-reversed projections are returned unchanged.
+    pub fn to_reversed_z(&self) -> Mat4 {
+        let mut r = *self;
+        let is_persp = (self.m[2][3] - 1.0).abs() < 1e-4 && self.m[3][3].abs() < 1e-4;
+        let is_ortho = self.m[2][3].abs() < 1e-4 && (self.m[3][3] - 1.0).abs() < 1e-4;
+        if is_persp {
+            let a = self.m[2][2] as f64;
+            let b = self.m[3][2] as f64;
+            if a <= 0.0 {
+                return r;
+            }
+            let denom = a - 1.0;
+            if denom.abs() < 1e-12 || a.abs() < 1e-12 {
+                return r;
+            }
+            let zn = -b / a;
+            let zf = -b / denom;
+            let span = zf - zn;
+            if span.abs() > 1e-9 {
+                r.m[2][2] = (-zn / span) as f32;
+                r.m[3][2] = (zn * zf / span) as f32;
+            }
+        } else if is_ortho {
+            let a = self.m[2][2] as f64;
+            let b = self.m[3][2] as f64;
+            if a <= 0.0 {
+                return r;
+            }
+            r.m[2][2] = (-a) as f32;
+            r.m[3][2] = (1.0 - b) as f32;
+        }
         r
     }
 

@@ -12,7 +12,7 @@ pub struct PostSettings {
     pub exposure: f32,
     /// The image adapts to how bright the view is; `exposure` then shifts the result.
     pub auto_exposure: bool,
-    /// 0 none, 1 ACES, 2 Reinhard.
+    /// 0 none, 1 ACES (Fitted), 2 Reinhard, 3 AgX.
     pub tonemap: i32,
     pub bloom: bool,
     pub bloom_threshold: f32,
@@ -77,6 +77,10 @@ pub struct PostSettings {
     pub lens_distortion_scale: f32,
     /// Lens distortion center in normalized UV space (default 0.5, 0.5).
     pub lens_distortion_center: Vec2,
+    /// Screen-space contact shadows from the primary directional light.
+    pub contact_shadows: bool,
+    pub contact_shadow_length: f32,
+    pub contact_shadow_strength: f32,
 }
 
 impl Default for PostSettings {
@@ -85,10 +89,10 @@ impl Default for PostSettings {
             enabled: false,
             exposure: 1.0,
             auto_exposure: false,
-            tonemap: 1,
+            tonemap: 3, // AgX
             bloom: true,
             bloom_threshold: 1.0,
-            bloom_intensity: 0.5,
+            bloom_intensity: 0.35,
             vignette: 0.0,
             saturation: 1.0,
             contrast: 1.0,
@@ -126,6 +130,9 @@ impl Default for PostSettings {
             lens_distortion: 0.0,
             lens_distortion_scale: 1.0,
             lens_distortion_center: Vec2::new(0.5, 0.5),
+            contact_shadows: false,
+            contact_shadow_length: 0.45,
+            contact_shadow_strength: 0.85,
         }
     }
 }
@@ -151,17 +158,20 @@ impl PostSettings {
     pub const SSR: u32 = 256;
     pub const SSRTGI: u32 = 512;
 
-    /// The effects of a 3D camera nobody configured: the out-of-the-box look, cheap enough for any frame.
+    /// The effects of a 3D camera nobody configured: clean out-of-the-box look without noisy quarter-res 1-ray SSRTGI.
     pub fn out_of_the_box() -> Self {
         Self {
             enabled: true,
             auto_exposure: true,
+            tonemap: 3, // AgX
             bloom_intensity: 0.25,
-            ssao: true, // where global illumination cannot run (OpenGL)
-            ssrtgi: true,
-            ssrtgi_preset: 0,
+            ssao: true,
+            ssao_radius: 0.65,
+            ssao_intensity: 1.0,
+            ssrtgi: false,
             ssr: true,
             ssr_half: true,
+            contact_shadows: true,
             ..Self::default()
         }
     }
@@ -188,7 +198,7 @@ impl PostSettings {
 
     /// Inspector/serialization of the effect parameters; `overrides` (Volume) adds one "override" flag per group.
     pub fn describe(&mut self, ar: &mut dyn Archive, mut overrides: Option<&mut u32>) {
-        const TONE: &[&str] = &["None", "ACES", "Reinhard"];
+        const TONE: &[&str] = &["None", "ACES", "Reinhard", "AgX"];
         let o = &mut overrides;
         group(ar, o, "overrideExposure", Self::EXPOSURE);
         ar.float(&p_range("exposure", 0.0, 8.0), &mut self.exposure);
@@ -219,6 +229,9 @@ impl PostSettings {
         ar.bool(&p("ambientOcclusion"), &mut self.ssao);
         ar.float(&p_range("aoRadius", 0.05, 4.0), &mut self.ssao_radius);
         ar.float(&p_range("aoIntensity", 0.0, 2.0), &mut self.ssao_intensity);
+        ar.bool(&p("contactShadows"), &mut self.contact_shadows);
+        ar.float(&p_range("contactShadowLength", 0.05, 2.0), &mut self.contact_shadow_length);
+        ar.float(&p_range("contactShadowStrength", 0.0, 1.0), &mut self.contact_shadow_strength);
         group(ar, o, "overrideScreenSpaceReflections", Self::SSR);
         ar.bool(&p("screenSpaceReflections"), &mut self.ssr);
         ar.float(&p_range("ssrIntensity", 0.0, 1.0), &mut self.ssr_intensity);

@@ -205,7 +205,7 @@ impl<B: OwnBackend> History<B> {
         let [w, h, dw, _] = self.size;
         self.jitter = fsr3::jitter(self.frame, fsr3::phases(w, dw));
         if self.frame == 0 {
-            self.prev_vp = vp.view * vp.proj;
+            self.prev_vp = vp.view * vp.proj.to_reversed_z();
             self.prev_jitter = self.jitter;
         }
         let mut view = vp.clone();

@@ -54,7 +54,7 @@ fn the_image_has_a_full_chain_of_half_float_levels() {
         assert_eq!(level.len(), w * h * 8);
         (w, h) = ((w / 2).max(1), (h / 2).max(1));
     }
-    assert_eq!(sky.mips.len(), 9); // 256 x 128
+    assert_eq!(sky.mips.len(), 10); // 512 x 256
 }
 
 #[test]
@@ -65,7 +65,8 @@ fn a_panorama_gives_what_it_shows() {
     rgba[w * h * 2..].iter_mut().enumerate().filter(|(i, _)| i % 4 != 3).for_each(|(_, v)| *v = 0);
     let t = Texture { width: w as i32, height: h as i32, srgb: false, rgba, ..Default::default() };
     let sky = SkyImage::panorama(&t, 2.0).unwrap();
-    assert!(sky.mips.is_empty(), "the renderer has the texture already");
+    assert!(!sky.mips.is_empty(), "panorama builds GGX-prefiltered HDR mip chain");
+    assert_eq!(sky.mips.len(), (w.max(h)).ilog2() as usize + 1);
     assert!((sky.sample(Vec3::UP)[0] - 2.0).abs() < 1e-3);
     assert!(sky.sample(Vec3::new(0.0, -1.0, 0.0))[0] < 1e-3);
     let (up, down) = (sky.ambient_at(Vec3::UP)[0], sky.ambient_at(Vec3::new(0.0, -1.0, 0.0))[0]);

@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use super::{OwnBackend, OwnCommandList, OwnDevice};
 use crate::rhi::BufferUsage;
 
-/// Bytes of a vertex of a mesh's first stream (`resources::mesh_vertex_bytes`).
-pub(super) const VERTEX_BYTES: u64 = 32;
+/// Bytes of a vertex of a mesh's first stream (`resources::mesh_vertex_bytes`: pos, nrm, uv, tangent).
+pub(super) const VERTEX_BYTES: u64 = 48;
 /// Bytes of a lightmap UV per vertex (two `f32` coordinates).
 pub(super) const UV2_BYTES: u64 = 8;
 /// Bytes of an index (32-bit indices).

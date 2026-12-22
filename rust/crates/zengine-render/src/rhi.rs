@@ -38,6 +38,7 @@ pub enum Format {
     Astc4x4Srgb,
     Depth32Float,
     Depth24Stencil8,
+    Depth32FloatStencil8,
 }
 
 impl Format {
@@ -54,7 +55,7 @@ impl Format {
             | Format::R32Uint
             | Format::Depth32Float
             | Format::Depth24Stencil8 => (4, 1),
-            Format::Rgba16Float | Format::Rg32Float => (8, 1),
+            Format::Rgba16Float | Format::Rg32Float | Format::Depth32FloatStencil8 => (8, 1),
             Format::Rgba32Float => (16, 1),
             Format::Bc1 | Format::Bc1Srgb | Format::Bc4 | Format::Etc2Rgb | Format::Etc2RgbSrgb | Format::EacR => {
                 (8, 4)
@@ -80,11 +81,11 @@ impl Format {
     }
 
     pub fn is_depth(self) -> bool {
-        matches!(self, Format::Depth32Float | Format::Depth24Stencil8)
+        matches!(self, Format::Depth32Float | Format::Depth24Stencil8 | Format::Depth32FloatStencil8)
     }
 
     pub fn has_stencil(self) -> bool {
-        self == Format::Depth24Stencil8
+        matches!(self, Format::Depth24Stencil8 | Format::Depth32FloatStencil8)
     }
 
     pub fn is_srgb(self) -> bool {

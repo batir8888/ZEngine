@@ -9,7 +9,9 @@ use zengine_core::files;
 use zengine_math::{Color, Mat4, Quat, Vec3};
 use zengine_render::precompile::{nearest_variant, pass_variants, precompile};
 use zengine_render::program::{add_shipped_cache, remove_shipped_cache, shipped_misses};
-use zengine_render::renderer::{BUILTIN_BINDLESS_STAGES, BUILTIN_STAGES, cascade_kernels, culling_kernels};
+use zengine_render::renderer::{
+    BUILTIN_BINDLESS_STAGES, BUILTIN_NATIVE_STAGES, BUILTIN_STAGES, cascade_kernels, culling_kernels,
+};
 use zengine_render::shader::ShaderAsset;
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
@@ -217,6 +219,7 @@ fn builds_ship_the_variants_their_materials_use() {
         |files: &[std::path::PathBuf]| files.iter().filter(|f| f.extension().is_some_and(|e| e == "dxil")).count();
     let stages = BUILTIN_STAGES.len()
         + BUILTIN_BINDLESS_STAGES.len()
+        + BUILTIN_NATIVE_STAGES.len()
         + zengine_render::vfx::VFX_STAGES.len()
         + culling_kernels().len()
         + cascade_kernels().count()

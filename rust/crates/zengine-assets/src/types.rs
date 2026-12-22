@@ -40,6 +40,9 @@ pub struct Mesh {
     /// Morph targets: position and normal deltas added to the rest pose before skinning, by the weights of the
     /// renderer that draws the mesh (`SkinnedMeshRenderer::blend_shape_weights`).
     pub blend_shapes: Vec<BlendShape>,
+    /// Optional per-vertex tangent (`xyz` unit tangent along +U, `w` handedness `±1` for +V bitangent).
+    /// When empty, renderers compute tangents via [`Mesh::compute_tangents`].
+    pub tangents: Vec<[f32; 4]>,
 }
 
 /// One morph target of a mesh: the vertices it moves (ascending) with their position and normal deltas.
@@ -67,6 +70,58 @@ impl Mesh {
         !self.skin.is_empty()
     }
 
+    /// Computes orthogonalized per-vertex tangents (`xyz` along +U, `w` handedness `±1` for +V bitangent) from
+    /// triangle positions, normals and UVs. Mirrors `PerturbNormal`'s OpenGL (+Y up, v-down) convention.
+    pub fn compute_tangents(&self) -> Vec<[f32; 4]> {
+        let nv = self.vertices.len();
+        if nv == 0 {
+            return Vec::new();
+        }
+        let mut tan1 = vec![Vec3::ZERO; nv];
+        let mut tan2 = vec![Vec3::ZERO; nv];
+        for tri in self.indices.as_chunks::<3>().0 {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= nv || i1 >= nv || i2 >= nv {
+                continue;
+            }
+            let (v0, v1, v2) = (&self.vertices[i0], &self.vertices[i1], &self.vertices[i2]);
+            let e1 = v1.position - v0.position;
+            let e2 = v2.position - v0.position;
+            let du1 = v1.uv.x - v0.uv.x;
+            let dv1 = v1.uv.y - v0.uv.y;
+            let du2 = v2.uv.x - v0.uv.x;
+            let dv2 = v2.uv.y - v0.uv.y;
+            let det = du1 * dv2 - du2 * dv1;
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let s = if det < 0.0 { -1.0 } else { 1.0 };
+            // Weighted by triangle area (`|det|`), avoiding blowup on sliver UVs.
+            let t = (e1 * dv2 - e2 * dv1) * s;
+            let b = (e2 * du1 - e1 * du2) * s;
+            for idx in [i0, i1, i2] {
+                tan1[idx] += t;
+                tan2[idx] += b;
+            }
+        }
+        let mut out = Vec::with_capacity(nv);
+        for i in 0..nv {
+            let n_raw = self.vertices[i].normal;
+            let n = if n_raw.dot(n_raw) > 1e-12 { n_raw.normalize() } else { Vec3::UP };
+            let t_raw = tan1[i] - n * n.dot(tan1[i]);
+            let (t, w) = if t_raw.dot(t_raw) > 1e-12 {
+                let t = t_raw.normalize();
+                let w = if n.cross(t).dot(tan2[i]) < 0.0 { -1.0 } else { 1.0 };
+                (t, w)
+            } else {
+                let ref_axis = if n.y.abs() < 0.99 { Vec3::UP } else { Vec3::RIGHT };
+                (ref_axis.cross(n).normalize(), 1.0)
+            };
+            out.push([t.x, t.y, t.z, w]);
+        }
+        out
+    }
+
     /// Rebuilds the per-vertex data in a new order: new vertex `i` is old vertex `order[i]` (vertices may repeat
     /// or drop out; indices are left to the caller). Skin weights, second UVs and morph deltas follow.
     pub fn reorder_vertices(&mut self, order: &[u32]) {
@@ -77,6 +132,9 @@ impl Mesh {
         }
         if self.uv1.len() == old_count {
             self.uv1 = order.iter().map(|&o| self.uv1[o as usize]).collect();
+        }
+        if self.tangents.len() == old_count {
+            self.tangents = order.iter().map(|&o| self.tangents[o as usize]).collect();
         }
         let mut at = vec![u32::MAX; old_count];
         for shape in &mut self.blend_shapes {
@@ -396,6 +454,8 @@ pub enum TextureFormat {
     BasisNormal = 12,
     /// A Basis Universal KTX2 single-channel mask in `mips[0]`; transcodes to BC4, EAC R11, or RGBA8.
     BasisSingle = 13,
+    /// Uncompressed HDR half-float RGBA (`Rgba16Float` mip chain in `mips`, linear).
+    Rgba16Float = 14,
 }
 
 impl TextureFormat {
@@ -414,6 +474,7 @@ impl TextureFormat {
             11 => TextureFormat::EacRg,
             12 => TextureFormat::BasisNormal,
             13 => TextureFormat::BasisSingle,
+            14 => TextureFormat::Rgba16Float,
             _ => TextureFormat::Rgba8,
         }
     }
@@ -1219,7 +1280,7 @@ impl AssetType {
             ".scene" => Scene,
             ".prefab" => Prefab,
             ".obj" => Mesh,
-            ".png" | ".jpg" | ".jpeg" | ".bmp" | ".tga" => Texture,
+            ".png" | ".jpg" | ".jpeg" | ".bmp" | ".tga" | ".hdr" => Texture,
             ".mat" => Material,
             ".anim" => Animation,
             ".controller" => Controller,

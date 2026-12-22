@@ -124,12 +124,20 @@ pub struct SceneSettings {
     /// Equirectangular panorama (texture asset reference), empty = gradient sky.
     pub sky_texture: String,
     pub sky_exposure: f32,
-    /// 0 off, 1 linear, 2 exponential squared.
+    /// 0 off, 1 linear, 2 exponential squared, 3 exponential height + aerial perspective.
     pub fog_mode: i32,
     pub fog_color: Color,
     pub fog_density: f32,
     pub fog_start: f32,
     pub fog_end: f32,
+    /// Height fog density falloff per meter above `fog_base_height` (`0.0` = uniform height).
+    pub fog_height_falloff: f32,
+    /// World Y height where height fog density equals `fog_density`.
+    pub fog_base_height: f32,
+    /// Directional sun in-scattering intensity into fog (aerial perspective).
+    pub fog_scatter_intensity: f32,
+    /// Directional sun in-scattering phase exponent (higher = tighter glow around sun).
+    pub fog_scatter_exponent: f32,
     /// Baked lighting of the scene (a `.lighting` asset reference; empty: none).
     pub lighting_data: String,
 }
@@ -151,6 +159,10 @@ impl Default for SceneSettings {
             fog_density: 0.02,
             fog_start: 20.0,
             fog_end: 120.0,
+            fog_height_falloff: 0.025,
+            fog_base_height: 0.0,
+            fog_scatter_intensity: 0.85,
+            fog_scatter_exponent: 6.0,
             lighting_data: String::new(),
         }
     }

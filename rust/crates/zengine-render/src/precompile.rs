@@ -30,7 +30,9 @@ use crate::program::{
     precompile_wgsl_stage_with, webgl_defines, webgpu_defines,
 };
 #[cfg(not(target_os = "emscripten"))]
-use crate::renderer::{BUILTIN_BINDLESS_STAGES, BUILTIN_STAGES, cascade_kernels, culling_kernels};
+use crate::renderer::{
+    BUILTIN_BINDLESS_STAGES, BUILTIN_NATIVE_STAGES, BUILTIN_STAGES, cascade_kernels, culling_kernels,
+};
 #[cfg(not(target_os = "emscripten"))]
 use crate::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use crate::shader::{ShaderAsset, resolve_set};
@@ -228,6 +230,10 @@ pub fn precompile_with_translators(
         let bindless = vec!["ZENGINE_BINDLESS=1".to_owned()];
         for (entry, stage) in BUILTIN_BINDLESS_STAGES {
             jobs.push((builtin.clone(), entry.to_owned(), stage, bindless.clone(), false));
+        }
+        // Native-only cubemap prefiltering stages (excluded from ZENGINE_GLES).
+        for (entry, stage) in BUILTIN_NATIVE_STAGES {
+            jobs.push((builtin.clone(), entry.to_owned(), stage, Vec::new(), false));
         }
     }
     for (source, entry) in culling_kernels().into_iter().chain(cascade_kernels()).chain(crate::renderer::fsr3_kernels())

@@ -116,6 +116,6 @@ pub(super) fn update_environment(
         let c = lights[i].color;
         lights[i].color = Color::rgba(c.r * t[0], c.g * t[1], c.b * t[2], c.a);
     }
-    f.sky_params[3] = if panorama.is_none() { 2.0 } else { 1.0 };
-    if panorama.is_some() { None } else { sky.view.clone() }
+    f.sky_params[3] = if panorama.is_some() { 1.0 } else { 2.0 };
+    sky.view.clone()
 }

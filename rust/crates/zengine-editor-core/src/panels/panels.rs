@@ -1969,6 +1969,7 @@ impl EditorApp {
                     TextureFormat::Basis => "Basis KTX2",
                     TextureFormat::BasisNormal => "Basis Normal",
                     TextureFormat::BasisSingle => "Basis Single",
+                    TextureFormat::Rgba16Float => "RGBA16F (HDR)",
                     TextureFormat::Rgba8 => "RGBA8",
                 };
                 ui::text_disabled(&format!("{f}, {} mip levels", tex.mips.len()));
@@ -2282,7 +2283,7 @@ impl EditorApp {
     /// (as a drop from the file manager); a single file gets selected.
     pub fn import_new_assets(&mut self) {
         const MODELS: &[&str] = &["fbx", "gltf", "glb", "obj", "zmodel"];
-        const TEXTURES: &[&str] = &["png", "jpg", "jpeg", "bmp", "tga"];
+        const TEXTURES: &[&str] = &["png", "jpg", "jpeg", "bmp", "tga", "hdr"];
         const AUDIO: &[&str] = &["wav", "ogg", "mp3"];
         const OTHER: &[&str] =
             &["ttf", "otf", "cs", "hlsl", "shader", "compute", "uxml", "uss", "txt", "json", "md", "zenginepackage"];

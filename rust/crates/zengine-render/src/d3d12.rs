@@ -302,6 +302,7 @@ fn dxgi(f: Format) -> DXGI_FORMAT {
         | Format::Astc4x4Srgb => DXGI_FORMAT_UNKNOWN,
         Format::Depth32Float => DXGI_FORMAT_D32_FLOAT,
         Format::Depth24Stencil8 => DXGI_FORMAT_D24_UNORM_S8_UINT,
+        Format::Depth32FloatStencil8 => DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
     }
 }
 
@@ -317,6 +318,7 @@ fn resource_format(desc: &TextureDesc) -> DXGI_FORMAT {
             Format::Bc7 | Format::Bc7Srgb => return DXGI_FORMAT_BC7_TYPELESS,
             Format::Depth32Float => return DXGI_FORMAT_R32_TYPELESS,
             Format::Depth24Stencil8 => return DXGI_FORMAT_R24G8_TYPELESS,
+            Format::Depth32FloatStencil8 => return DXGI_FORMAT_R32G8X24_TYPELESS,
             _ => {}
         }
     }
@@ -328,6 +330,7 @@ fn srv_format(f: Format) -> DXGI_FORMAT {
     match f {
         Format::Depth32Float => DXGI_FORMAT_R32_FLOAT,
         Format::Depth24Stencil8 => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        Format::Depth32FloatStencil8 => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
         f => dxgi(f),
     }
 }

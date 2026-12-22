@@ -649,6 +649,7 @@ fn grab_pass_reads_what_is_behind() {
             ..Default::default()
         };
         vp.post.enabled = post.get();
+        vp.post.tonemap = 0;
         let mut rt = r.create_render_target(SIZE as u32, SIZE as u32);
         r.render_scene(db, &mut sc, &vp, &mut rt);
         for name in ["Invert", "Named"] {

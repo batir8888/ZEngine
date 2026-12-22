@@ -152,6 +152,7 @@ fn format(f: Format) -> WGPUTextureFormat {
         Format::Astc4x4Srgb => WGPUTextureFormat_ASTC4x4UnormSrgb,
         Format::Depth32Float => WGPUTextureFormat_Depth32Float,
         Format::Depth24Stencil8 => WGPUTextureFormat_Depth24PlusStencil8,
+        Format::Depth32FloatStencil8 => WGPUTextureFormat_Depth32FloatStencil8,
     }
 }
 
@@ -982,11 +983,8 @@ impl Device {
         desc.mips = if desc.dimension == Dimension::D1 { 1 } else { desc.mips.max(1) };
         let f = desc.format;
         // Every texture can be uploaded to, copied and read back, but depth with stencil.
-        let mut usage = if f == Format::Depth24Stencil8 {
-            WGPUTextureUsage_None
-        } else {
-            WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst
-        };
+        let mut usage =
+            if f.has_stencil() { WGPUTextureUsage_None } else { WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst };
         if desc.usage.contains(Usage::SAMPLED) {
             usage |= WGPUTextureUsage_TextureBinding;
         }
@@ -1046,9 +1044,18 @@ impl Device {
         let make =
             |dim: WGPUTextureViewDimension, aspect: WGPUTextureAspect, mips: Range<u32>, layers: Range<u32>, usage| {
                 // A view of the depth of a depth-stencil texture has the depth's format.
-                let depth_of_stencil = aspect == WGPUTextureAspect_DepthOnly && f == Format::Depth24Stencil8;
+                let depth_of_stencil = aspect == WGPUTextureAspect_DepthOnly && f.has_stencil();
+                let view_format = if depth_of_stencil {
+                    if f == Format::Depth32FloatStencil8 {
+                        WGPUTextureFormat_Depth32Float
+                    } else {
+                        WGPUTextureFormat_Depth24Plus
+                    }
+                } else {
+                    format(f)
+                };
                 let desc = WGPUTextureViewDescriptor {
-                    format: if depth_of_stencil { WGPUTextureFormat_Depth24Plus } else { format(f) },
+                    format: view_format,
                     dimension: dim,
                     baseMipLevel: mips.start,
                     mipLevelCount: mips.len() as u32,

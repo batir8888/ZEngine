@@ -9,8 +9,8 @@ use crate::rhi;
 
 pub const COLOR_FORMAT: rhi::Format = rhi::Format::Rgba8Unorm;
 pub const COLOR_SRGB: rhi::Format = rhi::Format::Rgba8UnormSrgb;
-/// Depth and stencil (Stencil blocks of shader passes) of the views.
-pub const DEPTH_FORMAT: rhi::Format = rhi::Format::Depth24Stencil8;
+/// Depth and stencil (Stencil blocks of shader passes) of the views (Reversed-Z 32-bit float depth).
+pub const DEPTH_FORMAT: rhi::Format = rhi::Format::Depth32FloatStencil8;
 
 /// What the denoiser of screen-space global illumination accumulated for one camera in a target: two pairs of
 /// textures, one read and one written per frame.

@@ -223,6 +223,9 @@ fn pbr_metallic_roughness() {
         assert!(db.save_material(&mat_ref, &m));
         let mut sc = Scene::new();
         sc.settings.ambient = Color::BLACK;
+        sc.settings.sky_top = Color::BLACK;
+        sc.settings.sky_horizon = Color::BLACK;
+        sc.settings.sky_ground = Color::BLACK;
         pbr_quad(&mut sc, &mat_ref);
         let l = sc.create("Light", None);
         let id = sc.add_component(l, "Light").unwrap();

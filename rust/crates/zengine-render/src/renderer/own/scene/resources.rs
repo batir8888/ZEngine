@@ -289,7 +289,7 @@ impl<B: OwnBackend> Morphs<B> {
         }
         let vcount = mesh.vertices.len();
         let scount = mesh.blend_shapes.len();
-        let base_bytes = resources::vertex_bytes(&mesh.vertices);
+        let base_bytes = resources::mesh_vertex_bytes(mesh);
         let base = Arc::new(device.create_buffer(base_bytes.len() as u64, BufferUsage::READ).ok()?);
         self.writes.push((base.clone(), base_bytes));
         // Dense pairs of float4s: (dpos.xyz, 0), (dnrm.xyz, 0) per (shape, vertex).

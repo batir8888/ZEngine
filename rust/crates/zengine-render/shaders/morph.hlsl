@@ -1,7 +1,6 @@
 // Applies up to 64 blend shapes to a mesh's base vertices on the GPU, avoiding per-frame CPU vertex buffer
-// uploads whenever blend shape weights animate. Vertices (32 B: pos.xyz, nrm.xyz, uv.xy) and per-shape deltas
-// (32 B: dpos.xyz, 0, dnrm.xyz, 0) are stored as pairs of float4s so the layout is identical across D3D12,
-// Vulkan, and WGSL/WebGPU.
+// uploads whenever blend shape weights animate. Vertices (48 B: pos.xyz, nrm.xyz, uv.xy, tan.xyzw) and per-shape deltas
+// (32 B: dpos.xyz, 0, dnrm.xyz, 0) are stored as float4s so the layout is identical across D3D12, Vulkan, and WGSL/WebGPU.
 
 [[vk::binding(0)]] cbuffer MorphParams : register(b0) {
     uint vertexCount;
@@ -21,10 +20,12 @@ void CSMorph(uint3 id : SV_DispatchThreadID) {
     if (v >= vertexCount) {
         return;
     }
-    float4 a = baseVerts[v * 2u];
-    float4 b = baseVerts[v * 2u + 1u];
+    float4 a = baseVerts[v * 3u];
+    float4 b = baseVerts[v * 3u + 1u];
+    float4 c = baseVerts[v * 3u + 2u];
     float3 pos = a.xyz;
     float3 nrm = float3(a.w, b.xy);
+    float3 tan = c.xyz;
     bool movedNormal = false;
     for (uint s = 0u; s < shapeCount; ++s) {
         float w = weights[s >> 2u][s & 3u];
@@ -45,7 +46,13 @@ void CSMorph(uint3 id : SV_DispatchThreadID) {
         if (len2 > 1e-12) {
             nrm *= rsqrt(len2);
         }
+        float3 tOrtho = tan - nrm * dot(nrm, tan);
+        float tLen2 = dot(tOrtho, tOrtho);
+        if (tLen2 > 1e-12) {
+            tan = tOrtho * rsqrt(tLen2);
+        }
     }
-    outVerts[v * 2u] = float4(pos, nrm.x);
-    outVerts[v * 2u + 1u] = float4(nrm.yz, b.zw);
+    outVerts[v * 3u] = float4(pos, nrm.x);
+    outVerts[v * 3u + 1u] = float4(nrm.yz, b.zw);
+    outVerts[v * 3u + 2u] = float4(tan, c.w);
 }

@@ -236,12 +236,32 @@ impl<M> LightmapState<M> {
                 if uvs.remap.iter().any(|&v| v as usize >= mesh.vertices.len()) || uvs.indices.is_empty() {
                     return None;
                 }
-                let mut vertices = Vec::with_capacity(uvs.remap.len() * 32);
+                let src_tangents;
+                let tangents = if mesh.tangents.len() == mesh.vertices.len() {
+                    mesh.tangents.as_slice()
+                } else {
+                    src_tangents = mesh.compute_tangents();
+                    src_tangents.as_slice()
+                };
+                let mut vertices = Vec::with_capacity(uvs.remap.len() * 48);
                 for &v in &uvs.remap {
-                    let v = &mesh.vertices[v as usize];
-                    for f in
-                        [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.uv.x, v.uv.y]
-                    {
+                    let vi = v as usize;
+                    let vert = &mesh.vertices[vi];
+                    let tan = tangents[vi];
+                    for f in [
+                        vert.position.x,
+                        vert.position.y,
+                        vert.position.z,
+                        vert.normal.x,
+                        vert.normal.y,
+                        vert.normal.z,
+                        vert.uv.x,
+                        vert.uv.y,
+                        tan[0],
+                        tan[1],
+                        tan[2],
+                        tan[3],
+                    ] {
                         vertices.extend_from_slice(&f.to_le_bytes());
                     }
                 }

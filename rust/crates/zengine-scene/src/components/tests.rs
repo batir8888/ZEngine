@@ -181,10 +181,10 @@ fn json_matches_cpp_layout() {
         &["isGlobal", "priority", "weight", "blendDistance", "size", "overrideExposure", "exposure", "autoExposure"]
     );
     // 5 volume fields, 10 override flags (screen-space reflections and global illumination added to the C++ 8),
-    // 42 effect parameters.
-    assert_eq!(keys.len(), 5 + 10 + 42);
+    // 45 effect parameters (including 3 contact shadow fields).
+    assert_eq!(keys.len(), 5 + 10 + 45);
     // PostProcess has no override flags.
-    assert_eq!(write(&mut PostProcess::default()).as_object().expect("object").len(), 42);
+    assert_eq!(write(&mut PostProcess::default()).as_object().expect("object").len(), 45);
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn defaults_match_cpp() {
     let a = AudioSource::default();
     assert_eq!((a.priority, a.max_distance), (128, 50.0));
     let s = PostSettings::default();
-    assert!(!s.enabled && s.bloom && s.tonemap == 1 && s.ssao_radius == 0.6);
+    assert!(!s.enabled && s.bloom && s.tonemap == 3 && s.ssao_radius == 0.6);
 }
 
 #[test]
@@ -567,7 +567,7 @@ fn post_settings_resolve() {
     let s = resolve_post_settings(&scene, Some(cam), Vec3::ZERO);
     assert!(s.enabled);
     assert_eq!(s.exposure, 3.0);
-    assert_eq!(s.tonemap, 1); // weight 0.5 does not dominate
+    assert_eq!(s.tonemap, 3); // weight 0.5 does not dominate
 }
 
 #[test]
@@ -575,7 +575,7 @@ fn out_of_the_box_effects_of_a_camera() {
     let mut scene = Scene::new();
     let cam = scene.create("Camera", None);
     let s = resolve_camera_post(&scene, Some(cam), Vec3::ZERO, true);
-    assert!(s.enabled && s.auto_exposure && s.ssrtgi && s.bloom);
+    assert!(s.enabled && s.auto_exposure && s.ssao && s.ssr && s.contact_shadows && !s.ssrtgi && s.bloom);
     assert!(!resolve_camera_post(&scene, Some(cam), Vec3::ZERO, false).enabled);
     // A camera with its own component keeps exactly that, a disabled one has no effects at all.
     let id = scene.add(cam, PostProcess::default()).unwrap();

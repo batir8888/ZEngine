@@ -589,6 +589,7 @@ impl Inner {
             Format::Astc4x4Srgb => vk::Format::ASTC_4X4_SRGB_BLOCK,
             Format::Depth32Float => vk::Format::D32_SFLOAT,
             Format::Depth24Stencil8 => self.depth_stencil,
+            Format::Depth32FloatStencil8 => vk::Format::D32_SFLOAT_S8_UINT,
         }
     }
 
@@ -1500,7 +1501,9 @@ impl Device {
     ) -> Result<Texture, String> {
         let subresources = desc.mips * if desc.dimension == Dimension::D3 { 1 } else { desc.layers };
         let aspect = match desc.format {
-            Format::Depth24Stencil8 => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            Format::Depth24Stencil8 | Format::Depth32FloatStencil8 => {
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+            }
             Format::Depth32Float => vk::ImageAspectFlags::DEPTH,
             _ => vk::ImageAspectFlags::COLOR,
         };

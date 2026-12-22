@@ -8,8 +8,8 @@ use zengine_math::{Vec3, f16_bits};
 use crate::scene::{Rgb, to_linear};
 
 /// Size of the image the atmosphere is drawn into.
-pub const SKY_WIDTH: u32 = 256;
-pub const SKY_HEIGHT: u32 = 128;
+pub const SKY_WIDTH: u32 = 512;
+pub const SKY_HEIGHT: u32 = 256;
 /// Size of what rays read.
 /// Texels per row and rows of what rays read ([`SkyImage::coarse`]).
 pub const COARSE_WIDTH: usize = 32;
@@ -83,6 +83,122 @@ fn rows(pixels: &[Rgb]) -> Vec<u8> {
     bytes
 }
 
+/// Converts an IEEE-754 binary16 bit pattern to f32.
+fn f16_to_f32(h: u16) -> f32 {
+    let s = ((h >> 15) & 1) as u32;
+    let e = ((h >> 10) & 0x1f) as i32;
+    let m = (h & 0x3ff) as u32;
+    let bits = if e == 0 {
+        if m == 0 {
+            s << 31
+        } else {
+            let mut mm = m;
+            let mut ee = -14i32;
+            while (mm & 0x400) == 0 {
+                mm <<= 1;
+                ee -= 1;
+            }
+            mm &= 0x3ff;
+            (s << 31) | (((ee + 127) as u32) << 23) | (mm << 13)
+        }
+    } else if e == 31 {
+        (s << 31) | 0x7f80_0000 | (m << 13)
+    } else {
+        (s << 31) | (((e - 15 + 127) as u32) << 23) | (m << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Bilinear equirectangular sample with horizontal wrap and vertical clamp.
+fn sample_equirect(src: &[Rgb], w: usize, h: usize, dir: Vec3) -> Rgb {
+    let u = (dir.x.atan2(dir.z) / std::f32::consts::TAU + 0.5).rem_euclid(1.0) * w as f32 - 0.5;
+    let v = (dir.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI) * h as f32 - 0.5;
+    let x0 = u.floor() as isize;
+    let y0 = (v.floor() as isize).clamp(0, h as isize - 1);
+    let x1 = (x0 + 1).rem_euclid(w as isize) as usize;
+    let x0 = x0.rem_euclid(w as isize) as usize;
+    let y1 = (y0 + 1).clamp(0, h as isize - 1) as usize;
+    let y0 = y0 as usize;
+    let fx = u - u.floor();
+    let fy = (v - v.floor()).clamp(0.0, 1.0);
+    let a = src[y0 * w + x0];
+    let b = src[y0 * w + x1];
+    let c = src[y1 * w + x0];
+    let d = src[y1 * w + x1];
+    [0, 1, 2].map(|k| {
+        let top = a[k] + (b[k] - a[k]) * fx;
+        let bot = c[k] + (d[k] - c[k]) * fx;
+        top + (bot - top) * fy
+    })
+}
+
+/// Radical inverse base 2 (Van der Corput) for Hammersley sequence.
+fn radical_inverse_vdc(mut bits: u32) -> f32 {
+    bits = bits.rotate_right(16);
+    bits = ((bits & 0x5555_5555) << 1) | ((bits & 0xAAAA_AAAA) >> 1);
+    bits = ((bits & 0x3333_3333) << 2) | ((bits & 0xCCCC_CCCC) >> 2);
+    bits = ((bits & 0x0F0F_0F0F) << 4) | ((bits & 0xF0F0_F0F0) >> 4);
+    bits = ((bits & 0x00FF_00FF) << 8) | ((bits & 0xFF00_FF00) >> 8);
+    bits as f32 * 2.328_306_4e-10
+}
+
+/// GGX-prefiltered equirectangular mip level for `roughness` in (0, 1], reading from the base mip chain.
+fn prefilter_ggx_level(chain: &[(Vec<Rgb>, usize, usize)], nw: usize, nh: usize, roughness: f32) -> Vec<Rgb> {
+    let a = (roughness * roughness).max(1e-3);
+    let a2 = a * a;
+    let samples: u32 = if roughness < 0.25 {
+        16
+    } else if roughness < 0.65 {
+        24
+    } else {
+        32
+    };
+    let (base_w, base_h) = (chain[0].1, chain[0].2);
+    let src_max_mip = (chain.len() - 1) as f32;
+    let sa_texel = 4.0 * std::f32::consts::PI / (base_w * base_h).max(1) as f32;
+    let mut out = vec![[0.0f32; 3]; nw * nh];
+    for y in 0..nh {
+        for x in 0..nw {
+            let n = direction(x, y, nw, nh);
+            let up = if n.y.abs() < 0.999 { Vec3::UP } else { Vec3::RIGHT };
+            let tangent = up.cross(n).normalize();
+            let bitangent = n.cross(tangent);
+            let mut sum = [0.0f32; 3];
+            let mut total_w = 0.0f32;
+            for i in 0..samples {
+                let u1 = i as f32 / samples as f32;
+                let u2 = radical_inverse_vdc(i);
+                let phi = std::f32::consts::TAU * u1;
+                let cos_theta = ((1.0 - u2) / (1.0 + (a2 - 1.0) * u2)).max(0.0).sqrt();
+                let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+                let hx = phi.cos() * sin_theta;
+                let hy = phi.sin() * sin_theta;
+                let hz = cos_theta;
+                let h = (tangent * hx + bitangent * hy + n * hz).normalize();
+                let ndh = cos_theta.max(1e-4);
+                let l = (h * (2.0 * ndh) - n).normalize();
+                let ndl = n.dot(l);
+                if ndl <= 0.0 {
+                    continue;
+                }
+                let d_denom = ndh * ndh * (a2 - 1.0) + 1.0;
+                let ndf = a2 / (std::f32::consts::PI * d_denom * d_denom).max(1e-6);
+                let pdf = (ndf * ndh / (4.0 * ndh)).max(1e-5);
+                let sa_sample = 1.0 / (samples as f32 * pdf).max(1e-6);
+                let mip = (0.5 * (sa_sample / sa_texel).log2()).clamp(0.0, src_max_mip) as usize;
+                let (src, sw, sh) = (&chain[mip].0, chain[mip].1, chain[mip].2);
+                let c = sample_equirect(src, sw, sh, l);
+                for k in 0..3 {
+                    sum[k] += c[k].min(1000.0) * ndl;
+                }
+                total_w += ndl;
+            }
+            out[y * nw + x] = if total_w > 1e-5 { sum.map(|v| v / total_w) } else { [0.0; 3] };
+        }
+    }
+    out
+}
+
 impl SkyImage {
     fn new(pixels: Vec<Rgb>, width: usize, height: usize, with_mips: bool) -> SkyImage {
         // Ambient light: mean(L) + 2 mean(L dir) . n over the sphere, as baked probes have it.
@@ -111,7 +227,7 @@ impl SkyImage {
                 (2.0 * s[3] / total) as f32,
             ]
         });
-        let mut mips = Vec::new();
+        let mut box_chain: Vec<(Vec<Rgb>, usize, usize)> = Vec::new();
         let (mut level, mut w, mut h) = (pixels, width, height);
         let mut coarse = Vec::new();
         loop {
@@ -122,13 +238,23 @@ impl SkyImage {
                 }
                 coarse = resized(&c, cw, ch);
             }
-            if with_mips {
-                mips.push(rows(&level));
-            }
+            box_chain.push((level.clone(), w, h));
             if w == 1 && h == 1 {
                 break;
             }
             (level, w, h) = halved(&level, w, h);
+        }
+        let mut mips = Vec::new();
+        if with_mips {
+            let max_mip = (box_chain.len() - 1).max(1) as f32;
+            for (i, (box_px, mw, mh)) in box_chain.iter().enumerate() {
+                if i == 0 || (*mw <= 2 && *mh <= 2) {
+                    mips.push(rows(box_px));
+                } else {
+                    let roughness = (i as f32 / max_mip).clamp(0.0, 1.0);
+                    mips.push(rows(&prefilter_ggx_level(&box_chain, *mw, *mh, roughness)));
+                }
+            }
         }
         SkyImage { width: width as u32, height: height as u32, coarse, ambient, mips }
     }
@@ -160,24 +286,50 @@ impl SkyImage {
         SkyImage::new(pixels, w, h, false)
     }
 
-    /// What a panorama shows (None: its pixels are not on the CPU).
+    /// What a panorama shows (supports both HDR `Rgba16Float` and LDR `Rgba8` textures), with GGX-prefiltered mips.
     pub fn panorama(t: &Texture, exposure: f32) -> Option<SkyImage> {
         let (w, h) = (t.width.max(0) as usize, t.height.max(0) as usize);
-        if t.rgba.len() < w * h * 4 || w == 0 || h == 0 {
+        if w == 0 || h == 0 {
             return None;
         }
-        let pixels = t.rgba.as_chunks::<4>().0.iter().map(|p| {
-            [0, 1, 2].map(|c| {
-                let v = p[c] as f32 / 255.0;
-                (if t.srgb { to_linear(v) } else { v }) * exposure
-            })
-        });
-        // Far smaller is plenty for what rays and the ambient light read.
-        let (mut level, mut lw, mut lh) = (pixels.collect::<Vec<Rgb>>(), w, h);
-        while lw > 128 && lh > 1 {
+        let pixels: Vec<Rgb> = if t.format == zengine_assets::TextureFormat::Rgba16Float && !t.mips.is_empty() {
+            let raw = &t.mips[0];
+            if raw.len() < w * h * 8 {
+                return None;
+            }
+            raw.as_chunks::<8>()
+                .0
+                .iter()
+                .take(w * h)
+                .map(|p| {
+                    [
+                        f16_to_f32(u16::from_le_bytes([p[0], p[1]])).max(0.0) * exposure,
+                        f16_to_f32(u16::from_le_bytes([p[2], p[3]])).max(0.0) * exposure,
+                        f16_to_f32(u16::from_le_bytes([p[4], p[5]])).max(0.0) * exposure,
+                    ]
+                })
+                .collect()
+        } else {
+            if t.rgba.len() < w * h * 4 {
+                return None;
+            }
+            t.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| {
+                    [0, 1, 2].map(|c| {
+                        let v = p[c] as f32 / 255.0;
+                        (if t.srgb { to_linear(v) } else { v }) * exposure
+                    })
+                })
+                .collect()
+        };
+        let (mut level, mut lw, mut lh) = (pixels, w, h);
+        while lw > SKY_WIDTH as usize && lh > 1 {
             (level, lw, lh) = halved(&level, lw, lh);
         }
-        Some(SkyImage::new(level, lw, lh, false))
+        Some(SkyImage::new(level, lw, lh, true))
     }
 
     /// What comes from `dir`, blurred (what diffuse bounces see).

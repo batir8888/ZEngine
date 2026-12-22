@@ -185,7 +185,12 @@ fn studio_uses_actual_skinned_bounds_and_pose_controls_and_runs_cloth() {
     assert_eq!(renderer.stats(), &total);
     assert_eq!(base.dimensions(), (768, 384));
     let bg = *base.get_pixel(0, 0);
-    assert!((0..768).all(|x| *base.get_pixel(x, 1) == bg && *base.get_pixel(x, 382) == bg));
+    // Allow ±1 LSB from final-pass triangular IGN output dithering on the mid-dark slate studio background.
+    let is_bg = |p: &image::Rgba<u8>| (0..4).all(|c| p[c].abs_diff(bg[c]) <= 1);
+    assert!(
+        (0..768).all(|x| is_bg(base.get_pixel(x, 1)) && is_bg(base.get_pixel(x, 382))),
+        "background margin changed beyond dithering tolerance (bg={bg:?})"
+    );
     opts.sheet.time = 0.25;
     let blink = render(&mut renderer, &mut db, &guid, &opts).unwrap();
     assert_ne!(base, blink);

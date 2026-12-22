@@ -271,7 +271,7 @@ impl<B: OwnBackend> State<B> {
         let mut probe_cb = FrameCb::zeroed();
         self.update_probes(db, vp, &mut probe_cb, &mut upload_list)?;
 
-        let lod_feedback = self.render_view(db, vp, rt, temporal_frame, upload_list, &probe_cb)?;
+        let lod_feedback = self.render_view(db, vp, rt, temporal_frame, upload_list, &probe_cb, None)?;
         if let Some(scene) = scene {
             crate::renderer::world::RenderWorld::apply_lod_feedback(scene, &lod_feedback);
         }
@@ -571,6 +571,7 @@ impl<B: OwnBackend> State<B> {
 
     /// Renders view `vp` into `rt` purely from the extracted [`crate::renderer::world::RenderWorld`] and GPU draw list
     /// without borrowing `Scene` (backlog A-7). Returns LOD inspector feedback `(cid, relative_height, level)`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_view(
         &mut self,
         db: &mut AssetDatabase,
@@ -579,6 +580,7 @@ impl<B: OwnBackend> State<B> {
         mut temporal_frame: Option<(&mut super::temporal::History<B>, &mut RenderTarget, &ViewParams<'_>)>,
         upload_list: Option<B::CommandList>,
         probe_cb: &FrameCb,
+        hdr_out: Option<&Arc<B::View>>,
     ) -> Result<Vec<(ObjectId, f32, i32)>, String> {
         let (Some(color), Some(depth)) = (rt.srgb_view.as_own::<B>().cloned(), rt.depth_target.as_own::<B>().cloned())
         else {
@@ -588,6 +590,8 @@ impl<B: OwnBackend> State<B> {
         if self.scene.is_none() {
             self.scene = Some(ScenePass::new(&self.device)?);
         }
+        let vp_rev = ViewParams { proj: vp.proj.to_reversed_z(), ..vp.clone() };
+        let vp = &vp_rev;
         let temporal = temporal_frame.is_some();
         let spatial_aa = vp.antialiasing != Antialiasing::Off;
         if (vp.post.enabled || spatial_aa || temporal || !vp.command_buffers.is_empty()) && self.post.is_none() {
@@ -758,15 +762,25 @@ impl<B: OwnBackend> State<B> {
         }
         f.fog_color = cb::color(st.fog_color);
         f.fog_params = [if vp.fog { st.fog_mode as f32 } else { 0.0 }, st.fog_density, st.fog_start, st.fog_end];
+        f.fog_height_params =
+            [st.fog_height_falloff, st.fog_base_height, st.fog_scatter_intensity, st.fog_scatter_exponent];
+        f.contact_shadow_params = [
+            if vp.post.contact_shadows { 1.0 } else { 0.0 },
+            vp.post.contact_shadow_length,
+            0.06,
+            vp.post.contact_shadow_strength,
+        ];
         for a in &mut f.ambient[..3] {
             *a *= st.ambient_intensity;
         }
         let sky_tex = if st.sky_texture.is_empty() { None } else { db.load_texture(&st.sky_texture.clone()) };
-        let sky = match &sky_tex {
-            Some(t) => upload::<B>(device, textures, t)?.map(|(v, _)| v),
-            None => None,
-        }
-        .or(atmosphere);
+        let sky = match atmosphere {
+            Some(v) => Some(v),
+            None => match &sky_tex {
+                Some(t) => upload::<B>(device, textures, t)?.map(|(v, _)| v),
+                None => None,
+            },
+        };
         f.sky_params = [if sky.is_some() { 1.0 } else { 0.0 }, st.sky_exposure, st.ambient_intensity, f.sky_params[3]];
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         f.debug_params[0] = draw_mode as i32 as f32;
@@ -1007,9 +1021,15 @@ impl<B: OwnBackend> State<B> {
         };
         // With post-processing the scene is drawn into an HDR image (and the g-buffer of reflections and global
         // illumination, which also needs the indirect light apart and what bounced light multiplies).
-        let post_on = (vp.post.enabled || temporal) && !capture.stop_before_post(capture_view);
+        let post_on = hdr_out.is_none() && (vp.post.enabled || temporal) && !capture.stop_before_post(capture_view);
         let shaded = draw_mode == DrawMode::Shaded;
-        let gi_on = vp.post.enabled && post_on && shaded && vp.post.ssrtgi;
+        let ssrtgi_on = vp.post.enabled && post_on && shaded && vp.post.ssrtgi;
+        // Allocate G-buffer + indirect target whenever any screen-space lighting pass runs so SSAO/SSR/contact
+        // shadows can separate direct light, indirect diffuse and indirect specular cleanly.
+        let gi_on = vp.post.enabled
+            && post_on
+            && shaded
+            && (vp.post.ssrtgi || vp.post.ssao || vp.post.ssr || vp.post.contact_shadows);
         let (hdr, gbuffer, gi_targets) = match post.as_mut().filter(|_| post_on) {
             Some(p) => {
                 let (hdr, g, gi) = p.targets(device, rt, vp.post.enabled && shaded && vp.post.ssr, gi_on)?;
@@ -1020,9 +1040,9 @@ impl<B: OwnBackend> State<B> {
             }
             None => (None, None, None),
         };
-        let main_format = if post_on { HDR_FORMAT } else { COLOR_SRGB };
+        let main_format = if post_on || hdr_out.is_some() { HDR_FORMAT } else { COLOR_SRGB };
         let g_format = gbuffer.as_ref().map(|_| GBUFFER_FORMAT);
-        let target = hdr.as_ref().unwrap_or(&color);
+        let target = hdr_out.or(hdr.as_ref()).unwrap_or(&color);
         // The target is sRGB, so the clear colour is linear: convert from authored sRGB.
         let lin = |c: f32| c.max(0.0).powf(2.2);
         let cc = vp.clear_color;
@@ -1033,7 +1053,7 @@ impl<B: OwnBackend> State<B> {
             list.clear(g, [0.0; 4]);
         }
         if !vp.keep_depth {
-            list.clear_depth(&depth, 1.0, 0);
+            list.clear_depth(&depth, 0.0, 0);
         }
         let cascade_map = pass.cascades.as_ref().filter(|_| do_shadow).map(|m| &m.array);
         let local_map = pass.local.as_ref().filter(|_| slice_count > 0).map(|m| &m.array);
@@ -1079,7 +1099,7 @@ impl<B: OwnBackend> State<B> {
             }
             let need_dep = pass.opaque_depth_copy.as_ref().is_none_or(|(w, h, _)| (*w, *h) != (rt.width, rt.height));
             if need_dep {
-                let desc = TextureDesc::d2(rt.width, rt.height, Format::Depth24Stencil8, Usage::DEPTH | Usage::SAMPLED);
+                let desc = TextureDesc::d2(rt.width, rt.height, DEPTH_FORMAT, Usage::DEPTH | Usage::SAMPLED);
                 let tex = device.create_texture(&desc)?;
                 let view = device.create_view(&tex, &whole(&desc))?;
                 pass.opaque_depth_copy = Some((rt.width, rt.height, view));
@@ -1285,15 +1305,23 @@ impl<B: OwnBackend> State<B> {
             .then(|| timers.begin(&mut list, "GPU.PostProcess"))
             .flatten();
         if keep_post && let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
-            let gi = gi_targets.as_ref().map(|[indirect, diffuse]| super::post::GiInputs::<B> {
+            let gi_indirect = gi_targets.as_ref().map(|[indirect, _]| indirect.as_ref());
+            let gi = gi_targets.as_ref().filter(|_| ssrtgi_on).map(|[indirect, diffuse]| super::post::GiInputs::<B> {
                 indirect: indirect.as_ref(),
                 diffuse: diffuse.as_ref(),
                 frame: &f,
                 probes: probes.as_deref(),
             });
+            let primary_dir = if f.params[0] > 0.5 && f.light_color[0][3] < 0.5 {
+                let d = Vec3::new(f.light_pos[0][0], f.light_pos[0][1], f.light_pos[0][2]).normalize();
+                [d.x, d.y, d.z, 1.0]
+            } else {
+                [0.0; 4]
+            };
             if let Some((history, dst, original)) = temporal_frame.take() {
                 let programs = temporal_programs.as_ref().expect("temporal pipelines");
-                let original_vp = original.view * original.proj;
+                let original_proj = original.proj.to_reversed_z();
+                let original_vp = original.view * original_proj;
                 let mut motion_extras = motion::MotionExtras {
                     db,
                     textures,
@@ -1332,7 +1360,9 @@ impl<B: OwnBackend> State<B> {
                     rt,
                     hdr,
                     gbuffer.as_deref(),
+                    gi_indirect,
                     gi.as_ref(),
+                    primary_dir,
                     true,
                 )?;
                 let output = history.resolve(
@@ -1341,7 +1371,7 @@ impl<B: OwnBackend> State<B> {
                     lit.as_deref().unwrap_or(hdr),
                     hdr,
                     &depth_sampled,
-                    &original.proj,
+                    &original_proj,
                 )?;
                 let full = dst.srgb_view.as_own::<B>().cloned().ok_or("invalid temporal target")?;
                 let full_depth = dst.depth_target.as_own::<B>().cloned().ok_or("invalid depth target")?;
@@ -1400,7 +1430,9 @@ impl<B: OwnBackend> State<B> {
                     rt,
                     hdr,
                     gbuffer.as_deref(),
+                    gi_indirect,
                     gi.as_ref(),
+                    primary_dir,
                     false,
                 )?;
                 p.run(&mut list, device, pipelines, vp, rt, lit.as_deref().unwrap_or(hdr), spatial_aa)?;

@@ -26,6 +26,7 @@ fn key(color: Option<Format>, depth: Option<Format>) -> PipelineKey {
         depth_only_fragment: false,
         stencil: None,
         alpha_to_coverage: false,
+        reversed_z: false,
     }
 }
 
@@ -151,10 +152,15 @@ fn depth_only_passes() {
 fn vertex_layouts_of_each_kind() {
     let a = |location, format, offset| VertexAttribute { location, format, offset };
     let mesh = VertexKind::MeshInstanced.buffers();
-    assert_eq!((mesh.len(), mesh[0].stride, mesh[0].instance), (2, 32, false));
+    assert_eq!((mesh.len(), mesh[0].stride, mesh[0].instance), (2, 48, false));
     assert_eq!(
         mesh[0].attributes,
-        [a(0, VertexFormat::Float32x3, 0), a(1, VertexFormat::Float32x3, 12), a(2, VertexFormat::Float32x2, 24)]
+        [
+            a(0, VertexFormat::Float32x3, 0),
+            a(1, VertexFormat::Float32x3, 12),
+            a(2, VertexFormat::Float32x2, 24),
+            a(10, VertexFormat::Float32x4, 32),
+        ]
     );
     assert_eq!((mesh[1].stride, mesh[1].instance, mesh[1].attributes.len()), (112, true, 7));
     assert_eq!(mesh[1].attributes[6], a(9, VertexFormat::Float32x4, 96));
@@ -170,8 +176,8 @@ fn vertex_layouts_of_each_kind() {
     assert!(particles[0].instance);
     assert!(VertexKind::None.buffers().is_empty());
     for (kind, stride, attributes) in [
-        (VertexKind::Mesh, 32, 3),
-        (VertexKind::MeshLightmapped, 32, 3),
+        (VertexKind::Mesh, 48, 4),
+        (VertexKind::MeshLightmapped, 48, 4),
         (VertexKind::Line, 28, 2),
         (VertexKind::Particle, 36, 3),
         (VertexKind::Sprite, 52, 4),

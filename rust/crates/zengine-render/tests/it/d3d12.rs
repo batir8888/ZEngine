@@ -191,6 +191,7 @@ fn pipeline_cache_builds_keyed_pipelines_on_d3d12() {
         depth_only_fragment: false,
         stencil: None,
         alpha_to_coverage: false,
+        reversed_z: false,
     };
     let (hdr, depth, shadow) = (Some(T::Rgba16Float), Some(T::Depth24Stencil8), Some(T::Depth32Float));
     let cases: Vec<(&str, Option<&str>, PipelineKey)> = vec![
@@ -1325,9 +1326,9 @@ fn culling_kernels_run_on_d3d12() {
     assert!((scaled[21] - 2.0).abs() < 1e-5, "n1.y = {}", scaled[21]);
     assert!((scaled[26] - 0.25).abs() < 1e-5, "n2.z = {}", scaled[26]);
 
-    // Level 0: the farthest of each 2 x 2 block; texel (0, 1) holds the 1.5 times deeper pixel 13 (x 1, y 3).
-    assert_eq!(floats(device.read_back(&level0).unwrap()), [0.5, 0.3, 0.75, 0.3]);
-    assert_eq!(floats(device.read_back(&level1).unwrap()), [0.75]);
+    // Level 0: the farthest (smallest in reversed-Z) of each 2 x 2 block.
+    assert_eq!(floats(device.read_back(&level0).unwrap()), [0.1, 0.2, 0.1, 0.2]);
+    assert_eq!(floats(device.read_back(&level1).unwrap()), [0.1]);
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }

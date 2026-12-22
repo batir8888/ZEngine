@@ -40,10 +40,10 @@ bool BoxSeen(float4 rows[4], Texture2D<float> hiZ, float3 center, float3 extent)
     int2 texels = int2(width, height);
     int2 a = min(int2(uvLo * float2(texels)), texels - 1);
     int2 b = min(int2(uvHi * float2(texels)), texels - 1);
-    float far = max(
-        max(hiZ.Load(int3(a, level)), hiZ.Load(int3(b.x, a.y, level))),
-        max(hiZ.Load(int3(a.x, b.y, level)), hiZ.Load(int3(b, level))));
-    return lo.z <= far + DEPTH_MARGIN;
+    float far = min(
+        min(hiZ.Load(int3(a, level)), hiZ.Load(int3(b.x, a.y, level))),
+        min(hiZ.Load(int3(a.x, b.y, level)), hiZ.Load(int3(b, level))));
+    return hi.z >= far - DEPTH_MARGIN;
 }
 
 // DrawIndexedIndirect records of 5 words (RECORD bytes): index count, instance count, first index, base vertex, first

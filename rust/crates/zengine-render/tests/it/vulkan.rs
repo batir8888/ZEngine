@@ -1005,6 +1005,7 @@ fn pipeline_cache_builds_keyed_pipelines_and_persists_to_disk() {
         depth_only_fragment: false,
         stencil: None,
         alpha_to_coverage: false,
+        reversed_z: false,
     };
     let _p1 = cache.get(&device, &prog, &key).unwrap();
     assert_eq!(cache.created(), 1);

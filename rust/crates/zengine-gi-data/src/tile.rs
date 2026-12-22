@@ -65,7 +65,8 @@ impl Tile {
                 | TextureFormat::Etc2Rgba
                 | TextureFormat::EacR
                 | TextureFormat::EacRg
-                | TextureFormat::Astc4x4 => return None,
+                | TextureFormat::Astc4x4
+                | TextureFormat::Rgba16Float => return None,
             };
             let block_bytes = bc.block_bytes();
             // The first mip that still has as many pixels as the tile has texels: what it shows is averaged already.

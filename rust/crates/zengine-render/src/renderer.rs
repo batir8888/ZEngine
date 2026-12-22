@@ -463,7 +463,7 @@ const EXPOSURE_SPEED: f32 = 1.5;
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 49] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 52] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSMeshLMInst", Stage::Vertex),
@@ -490,6 +490,8 @@ pub const BUILTIN_STAGES: [(&str, Stage); 49] = [
     ("PSParticle", Stage::Fragment),
     ("PSUI", Stage::Fragment),
     ("PSBright", Stage::Fragment),
+    ("PSBloomDown", Stage::Fragment),
+    ("PSBloomUp", Stage::Fragment),
     ("PSBlur", Stage::Fragment),
     ("PSSsao", Stage::Fragment),
     ("PSExposure", Stage::Fragment),
@@ -498,6 +500,7 @@ pub const BUILTIN_STAGES: [(&str, Stage); 49] = [
     ("PSEncode", Stage::Fragment),
     ("PSDecode", Stage::Fragment),
     ("PSSsr", Stage::Fragment),
+    ("PSSsrBlur", Stage::Fragment),
     ("PSScreenLighting", Stage::Fragment),
     ("PSGiDepth", Stage::Fragment),
     ("PSGiTrace", Stage::Fragment),
@@ -524,6 +527,10 @@ pub const BUILTIN_BINDLESS_STAGES: [(&str, Stage); 6] = [
     ("PSMeshGI", Stage::Fragment),
     ("PSShadowCutout", Stage::Fragment),
 ];
+
+/// Entry points of native-only built-in stages excluded from `ZENGINE_GLES` (WebGL 2) builds.
+pub const BUILTIN_NATIVE_STAGES: [(&str, Stage); 2] =
+    [("PSCubeDown", Stage::Fragment), ("PSPrefilterCube", Stage::Fragment)];
 
 /// The compute kernels of GPU culling and morphing ([`occlusion`], [`instance_cull`], `CSMorph`): HLSL sources and
 /// their entry points, compiled without defines when first used (and precompiled by builds).

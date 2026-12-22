@@ -558,6 +558,83 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
 
 pub fn decode_texture_file(job: &mut TextureJob) -> bool {
     let Ok(bytes) = files::read_binary_file(&job.file) else { return false };
+    let is_hdr = job.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("hdr"));
+    if is_hdr {
+        let img = match image::load_from_memory_with_format(&bytes, image::ImageFormat::Hdr) {
+            Ok(i) => i.into_rgb32f(),
+            Err(e) => {
+                job.error = e.to_string();
+                return false;
+            }
+        };
+        let s = job.settings;
+        let (mut w, mut h) = (img.width() as usize, img.height() as usize);
+        let mut pixels: Vec<[f32; 4]> =
+            img.pixels().map(|p| [p[0].max(0.0), p[1].max(0.0), p[2].max(0.0), 1.0]).collect();
+        let src_w = w as i32;
+        let src_h = h as i32;
+        let max_size = s.max_size.max(1) as usize;
+        let downsample_f32 = |src: &[[f32; 4]], sw: usize, sh: usize| -> (Vec<[f32; 4]>, usize, usize) {
+            let (nw, nh) = ((sw / 2).max(1), (sh / 2).max(1));
+            let mut dst = Vec::with_capacity(nw * nh);
+            for y in 0..nh {
+                let y0 = (y * 2).min(sh - 1);
+                let y1 = (y0 + 1).min(sh - 1);
+                for x in 0..nw {
+                    let x0 = (x * 2).min(sw - 1);
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let a = src[y0 * sw + x0];
+                    let b = src[y0 * sw + x1];
+                    let c = src[y1 * sw + x0];
+                    let d = src[y1 * sw + x1];
+                    dst.push([0, 1, 2, 3].map(|k| 0.25 * (a[k] + b[k] + c[k] + d[k])));
+                }
+            }
+            (dst, nw, nh)
+        };
+        while w > max_size || h > max_size {
+            (pixels, w, h) = downsample_f32(&pixels, w, h);
+        }
+        let pack_f16 = |src: &[[f32; 4]]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(src.len() * 8);
+            for p in src {
+                for v in *p {
+                    out.extend_from_slice(&zengine_math::f16_bits(v.min(65504.0)).to_le_bytes());
+                }
+            }
+            out
+        };
+        let mut mips = Vec::new();
+        let (mut lw, mut lh, mut level) = (w, h, pixels);
+        loop {
+            mips.push(pack_f16(&level));
+            if !s.mipmaps || (lw == 1 && lh == 1) {
+                break;
+            }
+            (level, lw, lh) = downsample_f32(&level, lw, lh);
+        }
+        let tex = Texture {
+            name: job.name.clone(),
+            width: w as i32,
+            height: h as i32,
+            source_width: src_w,
+            source_height: src_h,
+            srgb: false,
+            mipmaps: s.mipmaps,
+            wrap_mode: s.wrap,
+            filter_mode: s.filter,
+            aniso_level: s.aniso,
+            rgba: Vec::new(),
+            format: TextureFormat::Rgba16Float,
+            mips,
+            sprite_border: s.sprite_border,
+            streaming_mipmaps: false,
+            streaming_priority: s.streaming_priority,
+            ..Default::default()
+        };
+        job.tex = Some(tex);
+        return true;
+    }
     let img = match image::load_from_memory(&bytes) {
         Ok(i) => i.into_rgba8(),
         Err(e) => {

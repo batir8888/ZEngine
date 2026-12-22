@@ -531,7 +531,18 @@ fn read_mesh(r: &mut Reader<'_>) -> Option<Mesh> {
         }
     }
 
-    Some(Mesh { name, vertices, indices, sub_meshes, bounds: Aabb { min, max }, skin, bind_poses, uv1, blend_shapes })
+    Some(Mesh {
+        name,
+        vertices,
+        indices,
+        sub_meshes,
+        bounds: Aabb { min, max },
+        skin,
+        bind_poses,
+        uv1,
+        blend_shapes,
+        tangents: Vec::new(),
+    })
 }
 
 fn write_clip(out: &mut Vec<u8>, clip: &AnimationClip) {

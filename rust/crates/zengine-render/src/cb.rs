@@ -114,6 +114,11 @@ pub struct FrameCb {
     /// The light grid (native builds): x depth its slices start from, y slices per doubling of depth, z point and spot
     /// lights, w row of the first shadow view-projection in the light buffer.
     pub light_grid: [f32; 4],
+    /// Height fog & aerial perspective: x height falloff (0 = uniform), y base height, z sun scatter intensity,
+    /// w scatter exponent.
+    pub fog_height_params: [f32; 4],
+    /// Screen-space contact shadows: x enabled (0/1), y length (world), z thickness (world), w strength.
+    pub contact_shadow_params: [f32; 4],
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -169,6 +174,10 @@ pub struct PostCb {
     pub gi: [f32; 16],
     /// p15 (lens distortion: intensity, scale, center.x, center.y)
     pub p15: [f32; 4],
+    /// p16 (contact shadows: x enabled, y length, z thickness, w strength)
+    pub p16: [f32; 4],
+    /// p17 (primary directional light direction toward light, w = 1 if directional light present)
+    pub p17: [f32; 4],
 }
 
 /// One instance of an instanced draw (VSMeshInst): world rows, then the first three rows of the inverse transpose.

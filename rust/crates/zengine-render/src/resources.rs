@@ -243,18 +243,52 @@ impl<A, G> Cache<A, G> {
     }
 }
 
-/// The vertex stream of `mesh` on every backend: 32 bytes per vertex (position, normal, UV).
+/// The vertex stream of `mesh` on every backend: 48 bytes per vertex (position, normal, UV, tangent xyz + sign w).
 pub fn mesh_vertex_bytes(mesh: &Mesh) -> Vec<u8> {
-    vertex_bytes(&mesh.vertices)
+    let computed;
+    let tangents = if mesh.tangents.len() == mesh.vertices.len() {
+        mesh.tangents.as_slice()
+    } else {
+        computed = mesh.compute_tangents();
+        computed.as_slice()
+    };
+    vertex_bytes_with_tangents(&mesh.vertices, tangents)
 }
 
-/// The vertex stream of `vertices` ([`mesh_vertex_bytes`]).
+/// The vertex stream of `vertices` paired with `tangents` ([`mesh_vertex_bytes`]).
+pub fn vertex_bytes_with_tangents(vertices: &[Vertex], tangents: &[[f32; 4]]) -> Vec<u8> {
+    let mut vbytes = vec![0; vertices.len() * 48];
+    for ((out, v), t) in vbytes.as_chunks_mut::<48>().0.iter_mut().zip(vertices).zip(tangents) {
+        let floats = [
+            v.position.x,
+            v.position.y,
+            v.position.z,
+            v.normal.x,
+            v.normal.y,
+            v.normal.z,
+            v.uv.x,
+            v.uv.y,
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+        ];
+        for (o, f) in out.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
+            *o = f.to_le_bytes();
+        }
+    }
+    vbytes
+}
+
+/// The vertex stream of `vertices` with default tangents (for dynamic deformers without recomputed tangents).
 pub fn vertex_bytes(vertices: &[Vertex]) -> Vec<u8> {
-    // Filled in place: deformed meshes are written every frame, and appending float by float cost twice the
-    // deformation.
-    let mut vbytes = vec![0; vertices.len() * 32];
-    for (out, v) in vbytes.as_chunks_mut::<32>().0.iter_mut().zip(vertices) {
-        let floats = [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.uv.x, v.uv.y];
+    let mut vbytes = vec![0; vertices.len() * 48];
+    for (out, v) in vbytes.as_chunks_mut::<48>().0.iter_mut().zip(vertices) {
+        let n = v.normal;
+        let ref_axis = if n.y.abs() < 0.99 { zengine_math::Vec3::UP } else { zengine_math::Vec3::RIGHT };
+        let t_raw = ref_axis.cross(n);
+        let t = if t_raw.dot(t_raw) > 1e-12 { t_raw.normalize() } else { zengine_math::Vec3::RIGHT };
+        let floats = [v.position.x, v.position.y, v.position.z, n.x, n.y, n.z, v.uv.x, v.uv.y, t.x, t.y, t.z, 1.0];
         for (o, f) in out.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
             *o = f.to_le_bytes();
         }
@@ -306,6 +340,7 @@ pub fn level_format(tex: &Texture) -> Option<rhi::Format> {
         TextureFormat::EacR => Some(rhi::Format::EacR),
         TextureFormat::EacRg => Some(rhi::Format::EacRg),
         TextureFormat::Astc4x4 => Some(rhi::Format::Astc4x4),
+        TextureFormat::Rgba16Float => Some(rhi::Format::Rgba16Float),
         TextureFormat::Basis | TextureFormat::BasisNormal | TextureFormat::BasisSingle => None,
     }
 }

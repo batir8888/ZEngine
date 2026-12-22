@@ -154,7 +154,8 @@ impl EffectSim {
             c.depth_view_proj = bytemuck::cast(vpm.m);
             c.depth_inv_view_proj = bytemuck::cast(vpm.inverse().m);
             c.depth_info = [w as f32, h as f32, 1.0, 0.0];
-            let cam = vpm.inverse().transform_point(zengine_math::Vec3::new(0.0, 0.0, 0.0));
+            // Reversed-Z: near plane sits at NDC z = 1.0 (project handles both perspective and orthographic views).
+            let cam = vpm.inverse().project(zengine_math::Vec3::new(0.0, 0.0, 1.0));
             c.cam_pos = [cam.x, cam.y, cam.z, 0.0];
         }
         self.head = ((self.head as u64 + n as u64) % self.capacity as u64) as u32;

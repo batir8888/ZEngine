@@ -72,6 +72,7 @@ pub(super) fn post_effect_names(post: &PostSettings, lit: bool, gi: bool, ssr: b
         (post.dof, ", depth of field"),
         (post.motion_blur, ", motion blur"),
         (lit && ssr, ", SSR"),
+        (lit && post.contact_shadows, ", contact shadows"),
     ] {
         if on {
             effects += name;
@@ -175,12 +176,14 @@ pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb
     let mut far_c = [Vec3::ZERO; 4];
     let mut view_near = [Vec3::ZERO; 4];
     let mut view_far = [Vec3::ZERO; 4];
+    let reversed = vp.proj.m[2][2] <= 0.0;
+    let (zn, zf) = if reversed { (1.0, 0.0) } else { (0.0, 1.0) };
     for i in 0..4 {
         let (x, y) = (if i & 1 != 0 { 1.0 } else { -1.0 }, if i & 2 != 0 { 1.0 } else { -1.0 });
-        near_c[i] = inv_vp.project(Vec3::new(x, y, 0.0));
-        far_c[i] = inv_vp.project(Vec3::new(x, y, 1.0));
-        view_near[i] = inv_proj.project(Vec3::new(x, y, 0.0));
-        view_far[i] = inv_proj.project(Vec3::new(x, y, 1.0));
+        near_c[i] = inv_vp.project(Vec3::new(x, y, zn));
+        far_c[i] = inv_vp.project(Vec3::new(x, y, zf));
+        view_near[i] = inv_proj.project(Vec3::new(x, y, zn));
+        view_far[i] = inv_proj.project(Vec3::new(x, y, zf));
     }
     let fwd =
         ((far_c[0] + far_c[1] + far_c[2] + far_c[3]) - (near_c[0] + near_c[1] + near_c[2] + near_c[3])).normalize();
@@ -819,6 +822,12 @@ pub(super) fn post_constants(
         post.lens_distortion_scale.max(0.01),
         post.lens_distortion_center.x,
         post.lens_distortion_center.y,
+    ];
+    p.p16 = [
+        flag(post.contact_shadows),
+        post.contact_shadow_length.max(0.05),
+        0.06,
+        post.contact_shadow_strength.clamp(0.0, 1.0),
     ];
     p
 }

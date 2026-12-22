@@ -73,8 +73,8 @@ pub fn input_semantics(words: &[u32]) -> Vec<(String, u32)> {
     out
 }
 
-/// Locations of POSITION, NORMAL and TEXCOORD0 in a vertex shader's inputs (255: not read), or the semantic
-/// that a mesh does not provide.
+/// Locations of POSITION, NORMAL, TEXCOORD0 (and optional TANGENT0) in a vertex shader's inputs (255: not read),
+/// or the semantic that a mesh does not provide.
 pub fn mesh_input_locations(semantics: &[(String, u32)]) -> Result<[u8; 3], String> {
     let mut loc = [255u8; 3];
     for (sem, l) in semantics {
@@ -85,6 +85,7 @@ pub fn mesh_input_locations(semantics: &[(String, u32)]) -> Result<[u8; 3], Stri
             "POSITION" | "POSITION0" => 0,
             "NORMAL" | "NORMAL0" => 1,
             "TEXCOORD" | "TEXCOORD0" => 2,
+            "TANGENT" | "TANGENT0" => continue,
             other => return Err(format!("the vertex input must use POSITION, NORMAL and TEXCOORD0 (found {other})")),
         };
         loc[slot] = *l as u8;
@@ -829,56 +830,56 @@ impl VertexKind {
         use rhi::VertexFormat::{Float32, Float32x2, Float32x3, Float32x4, Uint8x4, Uint32};
         let stream = |stride, instance, attributes| rhi::VertexBufferLayout { stride, instance, attributes };
         let vertex = |stride, attributes| stream(stride, false, attributes);
-        let mesh = || packed(&[(0, Float32x3), (1, Float32x3), (2, Float32x2)]);
+        let mesh = |tan_loc| packed(&[(0, Float32x3), (1, Float32x3), (2, Float32x2), (tan_loc, Float32x4)]);
         let mapped = |loc| mapped_attributes(loc);
         match self {
             VertexKind::None => Vec::new(),
-            VertexKind::Mesh => vec![vertex(32, mesh())],
-            VertexKind::MeshMapped(loc) => vec![vertex(32, mapped(loc))],
+            VertexKind::Mesh => vec![vertex(48, mesh(3))],
+            VertexKind::MeshMapped(loc) => vec![vertex(48, mapped(loc))],
             VertexKind::MeshInstanced => {
                 let rows: Vec<_> = (3..10).map(|location| (location, Float32x4)).collect();
-                vec![vertex(32, mesh()), stream(112, true, packed(&rows))]
+                vec![vertex(48, mesh(10)), stream(112, true, packed(&rows))]
             }
             VertexKind::MotionInstanced => {
                 let columns: Vec<_> = (1..=6).map(|location| (location, Float32x4)).collect();
-                vec![vertex(32, packed(&[(0, Float32x3)])), stream(96, true, packed(&columns))]
+                vec![vertex(48, packed(&[(0, Float32x3)])), stream(96, true, packed(&columns))]
             }
             VertexKind::MotionDeformed => {
                 let columns: Vec<_> = (1..=6).map(|location| (location, Float32x4)).collect();
                 vec![
-                    vertex(32, packed(&[(0, Float32x3)])),
+                    vertex(48, packed(&[(0, Float32x3)])),
                     stream(96, true, packed(&columns)),
-                    vertex(32, packed(&[(7, Float32x3)])),
+                    vertex(48, packed(&[(7, Float32x3)])),
                 ]
             }
             VertexKind::MotionSkinned => {
                 let skin = packed(&[(1, Uint8x4), (2, Float32x4)]);
                 vec![
-                    vertex(32, packed(&[(0, Float32x3)])),
+                    vertex(48, packed(&[(0, Float32x3)])),
                     vertex(crate::resources::SKIN_STRIDE, skin),
-                    vertex(32, packed(&[(3, Float32x3)])),
+                    vertex(48, packed(&[(3, Float32x3)])),
                 ]
             }
             VertexKind::SpriteMotion => {
                 vec![vertex(32, packed(&[(0, Float32x3), (1, Float32x3), (2, Float32x2)]))]
             }
             VertexKind::MeshMappedInstanced(loc, inst) => {
-                vec![vertex(32, mapped(loc)), stream(112, true, mapped_instance_attributes(inst))]
+                vec![vertex(48, mapped(loc)), stream(112, true, mapped_instance_attributes(inst))]
             }
             VertexKind::Skinned => {
                 let skin = packed(&[(3, Uint8x4), (4, Float32x4), (5, Float32x2)]);
-                vec![vertex(32, mesh()), vertex(crate::resources::SKIN_STRIDE, skin)]
+                vec![vertex(48, mesh(6)), vertex(crate::resources::SKIN_STRIDE, skin)]
             }
-            VertexKind::MeshLightmapped => vec![vertex(32, mesh()), vertex(8, packed(&[(3, Float32x2)]))],
+            VertexKind::MeshLightmapped => vec![vertex(48, mesh(4)), vertex(8, packed(&[(3, Float32x2)]))],
             VertexKind::MeshLightmappedInstanced => {
                 let rows: Vec<_> = (4..12).map(|location| (location, Float32x4)).collect();
-                vec![vertex(32, mesh()), vertex(8, packed(&[(3, Float32x2)])), stream(128, true, packed(&rows))]
+                vec![vertex(48, mesh(12)), vertex(8, packed(&[(3, Float32x2)])), stream(128, true, packed(&rows))]
             }
             VertexKind::MeshMappedLightmapped(loc, uv2) => {
-                vec![vertex(32, mapped(loc)), vertex(8, packed(&[(uv2 as u32, Float32x2)]))]
+                vec![vertex(48, mapped(loc)), vertex(8, packed(&[(uv2 as u32, Float32x2)]))]
             }
             VertexKind::MeshMappedSkinned(loc, skin) => {
-                vec![vertex(32, mapped(loc)), vertex(crate::resources::SKIN_STRIDE, mapped_skin_attributes(skin))]
+                vec![vertex(48, mapped(loc)), vertex(crate::resources::SKIN_STRIDE, mapped_skin_attributes(skin))]
             }
             VertexKind::Line => vec![vertex(28, packed(&[(0, Float32x3), (1, Float32x4)]))],
             VertexKind::Particle => vec![vertex(36, packed(&[(0, Float32x3), (1, Float32x2), (2, Float32x4)]))],
@@ -999,6 +1000,8 @@ pub struct PipelineKey {
     pub stencil: Option<StencilKey>,
     /// Enable hardware alpha-to-coverage when rendering cutout materials into an MSAA target.
     pub alpha_to_coverage: bool,
+    /// Use Reversed-Z depth comparisons and bias signs (main camera depth buffer: near = 1, far = 0).
+    pub reversed_z: bool,
 }
 
 /// The stencil state of a pipeline (front and back faces alike).
@@ -1074,6 +1077,7 @@ impl PipelineKey {
             depth_only_fragment: false,
             stencil: None,
             alpha_to_coverage: false,
+            reversed_z: depth == Some(crate::target::DEPTH_FORMAT),
         }
     }
 }
@@ -1109,6 +1113,13 @@ impl RenderStates {
     /// The states of `key` for a program whose fragment stage writes `outputs` colour targets (None: no fragment
     /// stage); `no_bias_clamp` is a device that cannot clamp depth bias.
     pub fn new(key: &PipelineKey, outputs: Option<u32>, no_bias_clamp: bool) -> RenderStates {
+        let flip_compare = |c: rhi::Compare| match c {
+            rhi::Compare::Less => rhi::Compare::Greater,
+            rhi::Compare::LessEqual => rhi::Compare::GreaterEqual,
+            rhi::Compare::Greater => rhi::Compare::Less,
+            rhi::Compare::GreaterEqual => rhi::Compare::LessEqual,
+            other => other,
+        };
         let depth = key.depth.map(|format| rhi::DepthState {
             format,
             write: matches!(
@@ -1117,8 +1128,20 @@ impl RenderStates {
             ),
             compare: match key.depth_mode {
                 DepthMode::Off | DepthMode::AlwaysWrite => rhi::Compare::Always,
-                DepthMode::Compare(f, _) => f,
-                _ => rhi::Compare::LessEqual,
+                DepthMode::Compare(f, _) => {
+                    if key.reversed_z {
+                        flip_compare(f)
+                    } else {
+                        f
+                    }
+                }
+                _ => {
+                    if key.reversed_z {
+                        rhi::Compare::GreaterEqual
+                    } else {
+                        rhi::Compare::LessEqual
+                    }
+                }
             },
             stencil: key.stencil.filter(StencilKey::enabled).map(|s| rhi::StencilState {
                 compare: s.compare,
@@ -1128,9 +1151,16 @@ impl RenderStates {
                 read_mask: s.read_mask,
                 write_mask: s.write_mask,
             }),
-            bias: key.depth_bias,
-            slope_bias: key.slope_bias_milli as f32 / 1000.0,
-            bias_clamp: if key.depth_bias > 0 && !no_bias_clamp { 0.01 } else { 0.0 },
+            bias: if key.reversed_z { -key.depth_bias } else { key.depth_bias },
+            slope_bias: {
+                let s = key.slope_bias_milli as f32 / 1000.0;
+                if key.reversed_z { -s } else { s }
+            },
+            bias_clamp: if key.depth_bias > 0 && !no_bias_clamp {
+                if key.reversed_z { -0.01 } else { 0.01 }
+            } else {
+                0.0
+            },
         });
         let mut targets = Vec::new();
         if let Some(format) = key.color {

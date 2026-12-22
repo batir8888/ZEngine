@@ -19,10 +19,10 @@ void CSHiZFromDepth(uint3 id : SV_DispatchThreadID) {
     depth.GetDimensions(source.x, source.y);
     uint2 fromPx = id.xy * source / size;
     uint2 toPx = ((id.xy + 1) * source + size - 1) / size;
-    float far = 0.0;
+    float far = 1.0;
     for (uint y = fromPx.y; y < toPx.y; y++) {
         for (uint x = fromPx.x; x < toPx.x; x++) {
-            far = max(far, depth.Load(int3(x, y, 0)));
+            far = min(far, depth.Load(int3(x, y, 0)));
         }
     }
     level[id.xy] = far;
@@ -40,8 +40,8 @@ void CSHiZDownsample(uint3 id : SV_DispatchThreadID) {
     last -= 1;
     uint2 a = min(id.xy * 2, last);
     uint2 b = min(id.xy * 2 + 1, last);
-    float far = max(
-        max(below.Load(int3(a, 0)), below.Load(int3(b.x, a.y, 0))),
-        max(below.Load(int3(a.x, b.y, 0)), below.Load(int3(b, 0))));
+    float far = min(
+        min(below.Load(int3(a, 0)), below.Load(int3(b.x, a.y, 0))),
+        min(below.Load(int3(a.x, b.y, 0)), below.Load(int3(b, 0))));
     level[id.xy] = far;
 }

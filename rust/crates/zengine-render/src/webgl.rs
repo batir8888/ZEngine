@@ -169,6 +169,9 @@ fn gl_format(f: Format) -> (u32, Option<(u32, u32)>) {
         Format::R32Uint => plain(glow::R32UI, glow::RED_INTEGER, glow::UNSIGNED_INT),
         Format::Depth32Float => plain(glow::DEPTH_COMPONENT32F, glow::DEPTH_COMPONENT, glow::FLOAT),
         Format::Depth24Stencil8 => plain(glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL, glow::UNSIGNED_INT_24_8),
+        Format::Depth32FloatStencil8 => {
+            plain(glow::DEPTH32F_STENCIL8, glow::DEPTH_STENCIL, glow::FLOAT_32_UNSIGNED_INT_24_8_REV)
+        }
         Format::Bc1 => (RGBA_S3TC_DXT1, None),
         Format::Bc1Srgb => (SRGB_ALPHA_S3TC_DXT1, None),
         Format::Bc3 => (RGBA_S3TC_DXT5, None),

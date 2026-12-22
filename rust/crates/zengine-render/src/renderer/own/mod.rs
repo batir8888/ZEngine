@@ -962,9 +962,9 @@ fn render_target<B: OwnBackend>(device: &B::Device, width: u32, height: u32) -> 
     let view = |format| ViewDesc { dimension: ViewDimension::D2, format: Some(format), mips: 0..1, layers: 0..1 };
     let srgb_view = View::own(Arc::new(device.create_view(&color, &view(Format::Rgba8UnormSrgb))?));
     let unorm_view = View::own(Arc::new(device.create_view(&color, &view(Format::Rgba8Unorm))?));
-    let depth = TextureDesc::d2(w, h, Format::Depth24Stencil8, Usage::DEPTH | Usage::SAMPLED);
+    let depth = TextureDesc::d2(w, h, DEPTH_FORMAT, Usage::DEPTH | Usage::SAMPLED);
     let depth = Arc::new(device.create_texture(&depth)?);
-    let depth_view = View::own(Arc::new(device.create_view(&depth, &view(Format::Depth24Stencil8))?));
+    let depth_view = View::own(Arc::new(device.create_view(&depth, &view(DEPTH_FORMAT))?));
     let (color, depth) = (BackendTexture::own(color), BackendTexture::own(depth));
     Ok(RenderTarget::from_own((w, h), color, srgb_view, unorm_view, depth, depth_view))
 }

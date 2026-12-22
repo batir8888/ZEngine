@@ -40,7 +40,7 @@ cbuffer FrameCB : register(b0) {
     float4 params;          // x: lights to visit (native: the directional ones, the grid has the others),
                             // y: shadows enabled, z: 1/shadow size
     float4 fogColor;
-    float4 fogParams;       // x: mode (0 off, 1 linear, 2 exp2), y: density, z: start, w: end
+    float4 fogParams;       // x: mode (0 off, 1 linear, 2 exp2, 3 height + aerial), y: density, z: start, w: end
     float4 skyParams;       // x: has sky texture, y: exposure, z: reflection intensity, w: 1 ambient light from the sky,
                             // 2 and a sun disc along light 0
     float4 debugParams;     // x: draw mode (see DrawMode)
@@ -80,6 +80,11 @@ cbuffer FrameCB : register(b0) {
     // x: depth the light grid's slices start from, y: slices per doubling of depth, z: point and spot lights,
     // w: row of the first shadow view-projection in zengineLightData.
     float4 lightGrid;
+    // Height fog & aerial perspective: x height falloff (0 = uniform), y base height, z sun scatter intensity,
+    // w scatter exponent.
+    float4 fogHeightParams;
+    // Screen-space contact shadows: x enabled (0/1), y length (world), z thickness (world), w strength.
+    float4 contactShadowParams;
 };
 cbuffer ObjectCB : register(b1) {
 #if defined(ZENGINE_INSTANCING) || defined(ZENGINE_SKINNED)
@@ -233,7 +238,10 @@ SamplerState samProbe : register(s3);
 #define _WorldSpaceCameraPos (cameraPos.xyz)
 #define TRANSFORM_TEX(uv, name) ((uv) * name##_ST.xy + name##_ST.zw)
 
-float3 ToLinear(float3 c) { return pow(max(c, 0.0), 2.2); }
+float3 ToLinear(float3 c) {
+    c = max(c, 0.0);
+    return select(c <= 0.04045, c / 12.92, pow((c + 0.055) / 1.055, 2.4));
+}
 
 struct ZEngineAttributes {
     float3 positionOS : POSITION; float3 normalOS : NORMAL; float2 uv : TEXCOORD0; ZENGINE_INSTANCE_INPUT ZENGINE_LIGHTMAP_INPUT ZENGINE_SKIN_INPUT
@@ -260,7 +268,7 @@ float3 ZEngineUnpackNormal(float4 s) {
     return float3(xy, sqrt(saturate(1.0 - dot(xy, xy))));
 }
 
-// Cotangent frame from screen-space derivatives (no tangents in the vertex format).
+// Cotangent frame from screen-space derivatives (fallback for custom shaders without vertex tangents).
 float3 PerturbNormal(float3 N, float3 p, float2 uv, float3 tn) {
     float3 dp1 = ddx(p), dp2 = ddy(p);
     float2 duv1 = ddx(uv), duv2 = ddy(uv);
@@ -270,6 +278,21 @@ float3 PerturbNormal(float3 N, float3 p, float2 uv, float3 tn) {
     float invmax = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
     // Image rows run top-down (v grows downwards) while normal maps use +Y up (OpenGL convention), so flip B.
     return normalize(T * invmax * tn.x - B * invmax * tn.y + N * tn.z);
+}
+
+// Normal perturbation from orthogonalized world-space vertex tangent (xyz along +U, w handedness +-1 for +V).
+float3 PerturbNormalWithTangent(float3 N, float4 worldTan, float3 tn) {
+    float3 tRaw = worldTan.xyz;
+    float len2 = dot(tRaw, tRaw);
+    if (len2 < 1e-8) return N;
+    float3 T = tRaw - N * dot(N, tRaw);
+    float tLen2 = dot(T, T);
+    if (tLen2 < 1e-8) return N;
+    T *= rsqrt(tLen2);
+    float handedness = worldTan.w < 0.0 ? -1.0 : 1.0;
+    float3 B = cross(N, T) * handedness;
+    // B follows +V (top-down image rows) while normal maps use OpenGL +Y up, so negate B.
+    return normalize(T * tn.x - B * tn.y + N * tn.z);
 }
 
 // Detail map helpers (shared by Standard and custom shaders).
@@ -291,9 +314,50 @@ float3 ZEngineApplyDetailNormal(
 }
 
 float FogFactor(float dist) {
+    if (fogParams.x > 2.5) return saturate(1.0 - exp(-max(dist * fogParams.y, 0.0)));
     if (fogParams.x > 1.5) { float d = dist * fogParams.y; return saturate(1.0 - exp(-d * d)); }
     if (fogParams.x > 0.5) return saturate((dist - fogParams.z) / max(fogParams.w - fogParams.z, 1e-3));
     return 0.0;
+}
+
+// Analytical exponential height fog factor along the ray from camera to wpos (falls back to distance modes 1/2).
+float FogFactorAt(float3 wpos) {
+    float dist = length(wpos - cameraPos.xyz);
+    if (fogParams.x > 2.5) {
+        float k = max(fogHeightParams.x, 0.0);
+        float optical;
+        if (k > 1e-5) {
+            float h0 = cameraPos.y - fogHeightParams.y;
+            float dy = wpos.y - cameraPos.y;
+            float e0 = exp(-clamp(k * h0, -40.0, 40.0));
+            float kdy = k * dy;
+            float factor = abs(kdy) < 1e-4 ? (1.0 - 0.5 * kdy) : (1.0 - exp(-clamp(kdy, -40.0, 40.0))) / kdy;
+            optical = fogParams.y * dist * e0 * max(factor, 0.0);
+        } else {
+            optical = fogParams.y * dist;
+        }
+        return saturate(1.0 - exp(-max(optical, 0.0)));
+    }
+    return FogFactor(dist);
+}
+
+// Fog colour with Mie sun in-scattering (aerial perspective) when height fog mode (3) is active.
+float3 ZEngineFogColorAt(float3 wpos) {
+    float3 baseFog = ToLinear(fogColor.rgb);
+    if (fogParams.x > 2.5 && fogHeightParams.z > 0.0 && params.x > 0.5 && ZENGINE_LIGHT_COLOR(0).w < 0.5) {
+        float3 delta = wpos - cameraPos.xyz;
+        float len2 = dot(delta, delta);
+        if (len2 > 1e-6) {
+            float3 viewDir = delta * rsqrt(len2);
+            float3 sunDir = normalize(ZENGINE_LIGHT_POS(0).xyz);
+            float cosTheta = saturate(dot(viewDir, sunDir));
+            float mie = pow(cosTheta, max(fogHeightParams.w, 1.0));
+            float horizon = exp(-max(viewDir.y, 0.0) * 4.0);
+            float3 sunTint = ZENGINE_LIGHT_COLOR(0).rgb * (0.28 + 0.72 * horizon);
+            return baseFog + sunTint * (mie * fogHeightParams.z * 0.22);
+        }
+    }
+    return baseFog;
 }
 
 // ---- shadow filtering: screen-space Interleaved Gradient Noise + golden-angle Vogel disk PCF / PCSS.
@@ -773,7 +837,8 @@ float3 ZEngineReflection(float3 dir, float roughness, float3 wpos) {
         float w = saturate(depth / max(probeParams[i].y, 1e-3)) * (1.0 - covered);
         float3 d = dir;
         if (probeParams[i].z > 0.5) {   // box projection: where the ray leaves the box, seen from the capture point
-            float3 t = max((hi - wpos) / dir, (lo - wpos) / dir);
+            float3 safeDir = select(abs(dir) < 1e-5, select(dir >= 0.0, 1e-5, -1e-5), dir);
+            float3 t = max((hi - wpos) / safeDir, (lo - wpos) / safeDir);
             d = wpos + dir * min(t.x, min(t.y, t.z)) - probePos[i].xyz;
         }
         float3 c = probeTex.SampleLevel(samProbe, float4(d, probeParams[i].x), roughness * probeParams[i].w).rgb;
@@ -795,14 +860,19 @@ float3 ZEngineReflection(float3 dir, float roughness, float3 wpos) {
 #endif
 }
 
-// Split-sum environment BRDF (analytic fit): scale and bias applied to F0.
+// Split-sum environment BRDF (analytic fit) with Fdez-Agüera multi-scattering GGX energy compensation.
 float3 ZEngineEnvBRDF(float3 F0, float roughness, float NdV) {
     const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
     const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
     float4 r = roughness * c0 + c1;
     float a004 = min(r.x * r.x, exp2(-9.28 * NdV)) * r.x + r.y;
     float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
-    return F0 * ab.x + ab.y;
+    float Ess = saturate(ab.x + ab.y);
+    float3 FssEss = F0 * ab.x + ab.y;
+    float Ems = max(1.0 - Ess, 0.0);
+    float3 Favg = F0 + (1.0 - F0) * (1.0 / 21.0);
+    float3 FmsEms = (FssEss * Favg) / max(1.0 - Favg * Ems, 1e-4) * Ems;
+    return FssEss + FmsEms;
 }
 
 // Fast inner PBR light step with loop-invariant terms hoisted (`a2Minus1 = a2 - 1`, `invK = 1 - k`,
@@ -874,8 +944,10 @@ float3 ZEnginePBRParts(float3 albedo, float metallic, float roughness, float ao,
     ZENGINE_EACH_LIGHT_AT(wpos, ZENGINE_LIGHT)
 #undef ZENGINE_LIGHT
     float3 R = reflect(-V, N);
+    float specRough = sqrt(clamp(roughness * roughness + specAA, 0.0, 1.0));
     float specOcc = saturate(pow(NdV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
-    float3 ambientSpec = ZEngineReflection(R, roughness, wpos) * skyParams.z * ZEngineEnvBRDF(F0, roughness, NdV) * specOcc;
+    float3 ambientSpec =
+        ZEngineReflection(R, specRough, wpos) * skyParams.z * ZEngineEnvBRDF(F0, roughness, NdV) * specOcc;
     float3 ambientDiffuse = albedo * (1.0 - metallic) * ambientLight * ao;
     indirect = ambientDiffuse + ambientSpec;
     const float3 luma = float3(0.2126, 0.7152, 0.0722);
@@ -913,7 +985,7 @@ float3 ZEngineLit(float3 albedo, float3 N, float3 wpos, float specular, float sh
 }
 
 float3 ZEngineApplyFog(float3 color, float3 wpos) {
-    return lerp(color, ToLinear(fogColor.rgb), FogFactor(length(cameraPos.xyz - wpos)));
+    return lerp(color, ZEngineFogColorAt(wpos), FogFactorAt(wpos));
 }
 
 // Screen-space UV (0..1) of the current pixel from SV_Position.
@@ -922,10 +994,10 @@ float2 ZEngineScreenUV(float4 svPos) {
     return svPos.xy / dims;
 }
 
-// Raw hardware depth (0..1, 1 = sky) of the opaque scene behind a transparent fragment.
+// Raw hardware depth (0..1, reversed-Z: 0 = sky, 1 = near) of the opaque scene behind a transparent fragment.
 float ZEngineSampleSceneDepth(float2 screenUV) {
 #ifdef ZENGINE_GLES
-    return 1.0;
+    return 0.0;
 #else
     return zengineSceneDepth.SampleLevel(samRaw, saturate(screenUV), 0);
 #endif
@@ -950,7 +1022,7 @@ float3 ZEngineWorldPosFromDepth(float2 screenUV, float rawDepth) {
 // Distance in world units from the camera to the opaque surface behind `screenUV` (1e5 for sky).
 float ZEngineSceneEyeDepth(float2 screenUV) {
     float d = ZEngineSampleSceneDepth(screenUV);
-    if (d >= 0.99999) return 1e5;
+    if (d <= 1e-5) return 1e5;
     return length(ZEngineWorldPosFromDepth(screenUV, d) - cameraPos.xyz);
 }
 
@@ -964,7 +1036,7 @@ void ZEngineSurfaceTargets(out float4 gbuf, out float4 indirect, out float4 diff
     indirect = 0;
     diffuse = 0;
     if (zengineSurfaceCalls != 1) return;
-    float fog = FogFactor(length(cameraPos.xyz - zengineSurfacePos));
+    float fog = FogFactorAt(zengineSurfacePos);
     gbuf = float4(ZEngineEncodeNormal(zengineSurfaceN), (1.0 - zengineSurfaceRoughness) * (1.0 - fog), zengineSurfaceF0);
     indirect = float4(zengineSurfaceIndirect * (1.0 - fog), zengineSurfaceSpecShare);
     // The view depth, negative when the ambient light came from a lightmap (as the built-in materials write it).

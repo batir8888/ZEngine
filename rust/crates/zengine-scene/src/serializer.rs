@@ -135,6 +135,10 @@ impl SceneSerializer {
         st.insert("fogDensity".into(), s.fog_density.into());
         st.insert("fogStart".into(), s.fog_start.into());
         st.insert("fogEnd".into(), s.fog_end.into());
+        st.insert("fogHeightFalloff".into(), s.fog_height_falloff.into());
+        st.insert("fogBaseHeight".into(), s.fog_base_height.into());
+        st.insert("fogScatterIntensity".into(), s.fog_scatter_intensity.into());
+        st.insert("fogScatterExponent".into(), s.fog_scatter_exponent.into());
         if !s.lighting_data.is_empty() {
             st.insert("lightingData".into(), s.lighting_data.clone().into());
         }
@@ -358,6 +362,10 @@ impl SceneSerializer {
             st.fog_density = get_f32(s, "fogDensity", 0.02);
             st.fog_start = get_f32(s, "fogStart", 20.0);
             st.fog_end = get_f32(s, "fogEnd", 120.0);
+            st.fog_height_falloff = get_f32(s, "fogHeightFalloff", 0.025);
+            st.fog_base_height = get_f32(s, "fogBaseHeight", 0.0);
+            st.fog_scatter_intensity = get_f32(s, "fogScatterIntensity", 0.85);
+            st.fog_scatter_exponent = get_f32(s, "fogScatterExponent", 6.0);
             st.lighting_data = get_str(s, "lightingData", "");
         }
     }

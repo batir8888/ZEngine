@@ -823,7 +823,7 @@ void VfxDepthCollide(inout float3 position, inout float3 velocity, float bounce,
     int2 size = int2(vfxDepthInfo.xy);
     int2 px = int2((ndc.x * 0.5 + 0.5) * size.x, (0.5 - ndc.y * 0.5) * size.y);
     float d = vfxDepth.Load(int3(clamp(px, int2(0, 0), size - 1), 0));
-    if (ndc.z <= d || d >= 1.0) return;   // in front of the surface, or nothing drawn there
+    if (ndc.z >= d || d <= 0.0) return;   // reversed-Z: in front of the surface (larger z), or nothing drawn there (0)
     float3 surface = VfxDepthWorld(px);
     if (distance(surface, position) > thickness) return;
     float3 n = normalize(cross(VfxDepthWorld(px + int2(0, 1)) - surface, VfxDepthWorld(px + int2(1, 0)) - surface));

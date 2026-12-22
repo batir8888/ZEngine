@@ -35,18 +35,21 @@ struct PostTexture<B: OwnBackend> {
     height: u32,
 }
 
+const BLOOM_LEVELS: usize = 6;
+
 /// What post-processing draws into, made on first use and remade at another size.
 pub(super) struct PostTextures<B: OwnBackend> {
     /// The scene pass's image and g-buffer.
     hdr: Option<PostTexture<B>>,
     gbuffer: Option<PostTexture<B>>,
     ssr: Option<PostTexture<B>>,
+    ssr_blur: Option<PostTexture<B>>,
     ao_a: Option<PostTexture<B>>,
     ao_b: Option<PostTexture<B>>,
     dof_a: Option<PostTexture<B>>,
     dof_b: Option<PostTexture<B>>,
-    bloom_a: Option<PostTexture<B>>,
-    bloom_b: Option<PostTexture<B>>,
+    bloom_down: [Option<PostTexture<B>>; BLOOM_LEVELS],
+    bloom_up: [Option<PostTexture<B>>; BLOOM_LEVELS - 1],
     /// Global illumination: the scene pass's indirect light and what bounced light multiplies; at the trace's size
     /// the depth and normals it steps over, its result and a scratch pair of the filter; the corrected image.
     gi_indirect: Option<PostTexture<B>>,
@@ -55,7 +58,7 @@ pub(super) struct PostTextures<B: OwnBackend> {
     gi_trace: [Option<PostTexture<B>>; 2],
     gi_filter: [Option<PostTexture<B>>; 2],
     gi_resolved: Option<PostTexture<B>>,
-    /// HDR scene after screen-space ambient occlusion and reflections (before TAA / bloom / DoF / tonemap).
+    /// HDR scene after screen-space ambient occlusion, reflections and contact shadows.
     lighting_resolved: Option<PostTexture<B>>,
     /// SMAA: the edges found and how neighbours blend across them.
     smaa_edges: Option<PostTexture<B>>,
@@ -68,12 +71,13 @@ impl<B: OwnBackend> Default for PostTextures<B> {
             hdr: None,
             gbuffer: None,
             ssr: None,
+            ssr_blur: None,
             ao_a: None,
             ao_b: None,
             dof_a: None,
             dof_b: None,
-            bloom_a: None,
-            bloom_b: None,
+            bloom_down: std::array::from_fn(|_| None),
+            bloom_up: std::array::from_fn(|_| None),
             gi_indirect: None,
             gi_diffuse: None,
             gi_depth: None,
@@ -99,6 +103,8 @@ pub(super) struct GiInputs<'a, B: OwnBackend> {
 /// The programs and state of post-processing.
 pub(super) struct PostPass<B: OwnBackend> {
     bright: Program,
+    bloom_down: Program,
+    bloom_up: Program,
     blur: Program,
     ssao: Program,
     exposure: Program,
@@ -108,6 +114,7 @@ pub(super) struct PostPass<B: OwnBackend> {
     easu: Program,
     rcas: Program,
     ssr: Program,
+    ssr_blur: Program,
     screen_lighting: Program,
     fxaa: Program,
     taa: Program,
@@ -225,6 +232,8 @@ impl<B: OwnBackend> PostPass<B> {
         let program = |ps: &str| builtin_program::<B>("VSFull", Some(ps));
         Ok(PostPass {
             bright: program("PSBright")?,
+            bloom_down: program("PSBloomDown")?,
+            bloom_up: program("PSBloomUp")?,
             blur: program("PSBlur")?,
             ssao: program("PSSsao")?,
             exposure: program("PSExposure")?,
@@ -233,6 +242,7 @@ impl<B: OwnBackend> PostPass<B> {
             easu: program("PSEasu")?,
             rcas: program("PSRcas")?,
             ssr: program("PSSsr")?,
+            ssr_blur: program("PSSsrBlur")?,
             screen_lighting: program("PSScreenLighting")?,
             fxaa: program("PSFxaa")?,
             taa: program("PSTaa")?,
@@ -401,8 +411,8 @@ impl<B: OwnBackend> PostPass<B> {
     }
 
     /// Screen-space lighting in HDR before temporal anti-aliasing and post-processing: global illumination (SSRTGI),
-    /// ambient occlusion (SSAO with depth-aware blur) and screen-space reflections (SSR). Returns `Some` when any of
-    /// those modified the HDR image.
+    /// ambient occlusion (SSAO with G-buffer normals and depth-aware blur), screen-space reflections (SSR with
+    /// roughness-aware bilateral blur) and directional contact shadows. Returns `Some` when any pass modified `hdr`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn screen_lighting(
         &mut self,
@@ -413,10 +423,16 @@ impl<B: OwnBackend> PostPass<B> {
         rt: &mut RenderTarget,
         hdr: &B::View,
         gbuffer: Option<&B::View>,
+        indirect: Option<&B::View>,
         gi: Option<&GiInputs<'_, B>>,
+        primary_dir: [f32; 4],
         temporal: bool,
     ) -> Result<Option<Arc<B::View>>, String> {
-        self.time += 1.0 / 60.0;
+        if vp.time > 0.0 {
+            self.time = vp.time;
+        } else {
+            self.time += 1.0 / 60.0;
+        }
         if !vp.post.enabled {
             return Ok(None);
         }
@@ -431,45 +447,80 @@ impl<B: OwnBackend> PostPass<B> {
         let t = &mut self.textures;
         let none = (false, false, false);
         let half = (rt.width / 2, rt.height / 2);
-        // Ambient occlusion (half resolution, depth-aware blur); global illumination has its own.
-        let ao = if vp.post.ssao && gi.is_none() {
-            let a = ensure::<B>(device, &mut t.ao_a, half.0, half.1)?;
-            let b = ensure::<B>(device, &mut t.ao_b, half.0, half.1)?;
-            let c = frame::post_constants(vp, rt, none, (0.0, 0.0, 0.0, 0.0), time, false);
-            fs.pass(list, &self.ssao, &a, HDR_FORMAT, &c, &[None, None, Some(&depth)])?;
-            let (tx, ty) = (1.0 / half.0.max(1) as f32, 1.0 / half.1.max(1) as f32);
-            let mut ch = frame::post_constants(vp, rt, none, (tx, ty, 1.0, 0.0), time, false);
-            ch.gi[14] = 1.0;
-            fs.pass(list, &self.blur, &b, HDR_FORMAT, &ch, &[Some(&a), None, Some(&depth)])?;
-            let mut cv = frame::post_constants(vp, rt, none, (tx, ty, 0.0, 1.0), time, false);
-            cv.gi[14] = 1.0;
-            fs.pass(list, &self.blur, &a, HDR_FORMAT, &cv, &[Some(&b), None, Some(&depth)])?;
-            Some(a)
-        } else {
-            None
+        let pm = &vp.proj.m;
+        let ortho = if pm[2][3] == 0.0 { 1.0 } else { 0.0 };
+        let set_proj = |c: &mut PostCb| {
+            c.gi[0] = pm[2][2];
+            c.gi[1] = pm[3][2];
+            c.gi[2] = ortho;
         };
-        // Screen-space reflections: traced in the native HDR/depth/g-buffer space so TAA/FSR3 smooths them too.
-        let ssr = match gbuffer.filter(|_| vp.post.ssr) {
+        // Ambient occlusion (half resolution, G-buffer normals, depth-aware blur); global illumination has its own.
+        let ao = match gbuffer.filter(|_| vp.post.ssao && gi.is_none()) {
             Some(g) => {
-                let div = if vp.post.ssr_half { 2 } else { 1 };
-                let a = ensure::<B>(device, &mut t.ssr, rt.width / div, rt.height / div)?;
-                let mut c = frame::post_constants(vp, rt, none, (0.0, 0.0, 0.0, 0.0), time, false);
-                let pm = &vp.proj.m;
-                c.gi[0] = pm[2][2];
-                c.gi[1] = pm[3][2];
-                c.gi[2] = if pm[2][3] == 0.0 { 1.0 } else { 0.0 };
-                c.gi[14] = f32::from(u8::from(temporal));
-                fs.pass(list, &self.ssr, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth), None, None, Some(g)])?;
+                let a = ensure::<B>(device, &mut t.ao_a, half.0, half.1)?;
+                let b = ensure::<B>(device, &mut t.ao_b, half.0, half.1)?;
+                let c = frame::post_constants(vp, rt, none, (0.0, 0.0, 0.0, 0.0), time, false);
+                fs.pass(list, &self.ssao, &a, HDR_FORMAT, &c, &[None, None, Some(&depth), None, None, Some(g)])?;
+                let (tx, ty) = (1.0 / half.0.max(1) as f32, 1.0 / half.1.max(1) as f32);
+                let mut ch = frame::post_constants(vp, rt, none, (tx, ty, 1.0, 0.0), time, false);
+                ch.gi[14] = 1.0;
+                fs.pass(list, &self.blur, &b, HDR_FORMAT, &ch, &[Some(&a), None, Some(&depth)])?;
+                let mut cv = frame::post_constants(vp, rt, none, (tx, ty, 0.0, 1.0), time, false);
+                cv.gi[14] = 1.0;
+                fs.pass(list, &self.blur, &a, HDR_FORMAT, &cv, &[Some(&b), None, Some(&depth)])?;
                 Some(a)
             }
             None => None,
         };
-        if ao.is_none() && ssr.is_none() {
+        // Screen-space reflections + roughness-aware bilateral blur (keeps chrome sharp and softens rough surfaces).
+        let ssr = match gbuffer.filter(|_| vp.post.ssr) {
+            Some(g) => {
+                let div = if vp.post.ssr_half { 2 } else { 1 };
+                let (sw, sh) = ((rt.width / div).max(1), (rt.height / div).max(1));
+                let a = ensure::<B>(device, &mut t.ssr, sw, sh)?;
+                let b = ensure::<B>(device, &mut t.ssr_blur, sw, sh)?;
+                let mut c = frame::post_constants(vp, rt, none, (0.0, 0.0, 0.0, 0.0), time, false);
+                set_proj(&mut c);
+                c.gi[14] = f32::from(u8::from(temporal));
+                fs.pass(list, &self.ssr, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth), None, None, Some(g)])?;
+                let (tx, ty) = (1.0 / sw as f32, 1.0 / sh as f32);
+                let mut ch = frame::post_constants(vp, rt, none, (tx, ty, 1.0, 0.0), time, false);
+                set_proj(&mut ch);
+                fs.pass(
+                    list,
+                    &self.ssr_blur,
+                    &b,
+                    HDR_FORMAT,
+                    &ch,
+                    &[Some(&a), None, Some(&depth), None, None, Some(g)],
+                )?;
+                let mut cv = frame::post_constants(vp, rt, none, (tx, ty, 0.0, 1.0), time, false);
+                set_proj(&mut cv);
+                fs.pass(
+                    list,
+                    &self.ssr_blur,
+                    &a,
+                    HDR_FORMAT,
+                    &cv,
+                    &[Some(&b), None, Some(&depth), None, None, Some(g)],
+                )?;
+                Some(a)
+            }
+            None => None,
+        };
+        let use_contact = vp.post.contact_shadows && primary_dir[3] > 0.5;
+        let (Some(g), Some(ind)) = (gbuffer, indirect) else {
+            return Ok(corrected);
+        };
+        if ao.is_none() && ssr.is_none() && !use_contact {
             return Ok(corrected);
         }
         let lit = ensure::<B>(device, &mut t.lighting_resolved, rt.width, rt.height)?;
-        let c = frame::post_constants(vp, rt, (false, ao.is_some(), false), (0.0, 0.0, 0.0, 0.0), time, ssr.is_some());
-        let srcs = [Some(hdr), None, Some(&*depth), ao.as_deref(), None, ssr.as_deref()];
+        let mut c =
+            frame::post_constants(vp, rt, (false, ao.is_some(), false), (0.0, 0.0, 0.0, 0.0), time, ssr.is_some());
+        set_proj(&mut c);
+        c.p17 = primary_dir;
+        let srcs = [Some(hdr), Some(ind), Some(&*depth), ao.as_deref(), Some(g), ssr.as_deref()];
         fs.pass(list, &self.screen_lighting, &lit, HDR_FORMAT, &c, &srcs)?;
         Ok(Some(lit))
     }
@@ -550,21 +601,46 @@ impl<B: OwnBackend> PostPass<B> {
         } else {
             None
         };
+        let adapted = match rt.exposure.as_ref().filter(|_| vp.post.auto_exposure) {
+            Some(e) => Some(e.textures[e.current].as_own::<B>().ok_or("a texture of another renderer")?),
+            None => None,
+        };
         let bloom = if vp.post.bloom {
-            let a = ensure::<B>(device, &mut t.bloom_a, half.0, half.1)?;
-            let b = ensure::<B>(device, &mut t.bloom_b, half.0, half.1)?;
-            let flags = (false, false, dof.is_some());
-            let c = params(rt, flags, texel.0, texel.1, 0.0, 0.0);
-            fs.pass(list, &self.bright, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth)])?;
-            // Progressive multi-radius separable blur for a wide, silky bloom halo without tight flickering dots.
-            let (tx, ty) = (1.0 / half.0.max(1) as f32, 1.0 / half.1.max(1) as f32);
-            for scale in [1.0f32, 1.75, 2.75] {
-                let ch = params(rt, flags, tx * scale, ty * scale, 1.0, 0.0);
-                fs.pass(list, &self.blur, &b, HDR_FORMAT, &ch, &[Some(&a), None, Some(&depth)])?;
-                let cv = params(rt, flags, tx * scale, ty * scale, 0.0, 1.0);
-                fs.pass(list, &self.blur, &a, HDR_FORMAT, &cv, &[Some(&b), None, Some(&depth)])?;
+            let mut sizes = Vec::with_capacity(BLOOM_LEVELS);
+            let (mut bw, mut bh) = ((rt.width / 2).max(1), (rt.height / 2).max(1));
+            for k in 0..BLOOM_LEVELS {
+                sizes.push((bw, bh));
+                if k + 1 < BLOOM_LEVELS && bw <= 4 && bh <= 4 {
+                    break;
+                }
+                bw = (bw / 2).max(1);
+                bh = (bh / 2).max(1);
             }
-            Some(a)
+            let levels = sizes.len();
+            let mut down = Vec::with_capacity(levels);
+            for (k, &(w, h)) in sizes.iter().enumerate() {
+                down.push(ensure::<B>(device, &mut t.bloom_down[k], w, h)?);
+            }
+            let flags = (false, false, dof.is_some());
+            // Apply exposure before bloom thresholding using adapted exposure (t6).
+            let c = params(rt, flags, texel.0, texel.1, 0.0, 0.0);
+            let bright_srcs = [Some(hdr), None, Some(&depth), None, None, None, adapted.map(|v| &**v)];
+            fs.pass(list, &self.bright, &down[0], HDR_FORMAT, &c, &bright_srcs)?;
+            for k in 1..levels {
+                let (sw, sh) = sizes[k - 1];
+                let cd = params(rt, flags, 1.0 / sw as f32, 1.0 / sh as f32, 0.0, 0.0);
+                fs.pass(list, &self.bloom_down, &down[k], HDR_FORMAT, &cd, &[Some(&down[k - 1])])?;
+            }
+            let mut cur = down[levels - 1].clone();
+            for k in (0..levels - 1).rev() {
+                let (sw, sh) = sizes[k + 1];
+                let (dw, dh) = sizes[k];
+                let dst = ensure::<B>(device, &mut t.bloom_up[k], dw, dh)?;
+                let cu = params(rt, flags, 1.0 / sw as f32, 1.0 / sh as f32, 1.0, 0.0);
+                fs.pass(list, &self.bloom_up, &dst, HDR_FORMAT, &cu, &[Some(&cur), Some(&down[k])])?;
+                cur = dst;
+            }
+            Some(cur)
         } else {
             None
         };
@@ -572,11 +648,9 @@ impl<B: OwnBackend> PostPass<B> {
         if defer_grain {
             c.v[21] = 0.0;
         }
+        // Apply triangular IGN output dithering only in the final output pass.
+        c.gi[15] = if defer_grain { 0.0 } else { 1.0 };
         let target = rt.srgb_view.as_own::<B>().ok_or("a target of another renderer")?;
-        let adapted = match rt.exposure.as_ref().filter(|_| vp.post.auto_exposure) {
-            Some(e) => Some(e.textures[e.current].as_own::<B>().ok_or("a texture of another renderer")?),
-            None => None,
-        };
         let srcs = [Some(hdr), bloom.as_deref(), Some(&*depth), None, dof.as_deref(), None, adapted.map(|v| &**v)];
         fs.pass(list, &self.composite, target, COLOR_SRGB, &c, &srcs)
     }
