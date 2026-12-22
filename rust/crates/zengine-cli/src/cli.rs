@@ -59,9 +59,18 @@ pub struct Global {
     /// unsaved state); writes go through it anyway whenever it has the project open with its control server on
     #[arg(long, global = true)]
     pub live: bool,
-    /// Run a scene command in the game started with `zengine run --remote` (its playing scene; nothing is saved)
+    /// Run a scene or profile command in the game started with `zengine run --remote` (scene edits are not saved)
     #[arg(long, global = true, conflicts_with = "live")]
     pub game: bool,
+    /// Isolated player session name (Temp/ZEngineRemote.player.<NAME>.json, Logs/player.<NAME>.log)
+    #[arg(long, global = true, env = "ZENGINE_SESSION", value_name = "NAME")]
+    pub session: Option<String>,
+    /// Agent identifier sent via X-ZEngine-Agent for leases, events, selective undo, and check-only compiles
+    #[arg(long, global = true, env = "ZENGINE_AGENT", value_name = "ID")]
+    pub agent: Option<String>,
+    /// Optimistic concurrency check: expected scene revision (sent via X-ZEngine-If-Match-Rev)
+    #[arg(long, global = true, env = "ZENGINE_IF_MATCH_REV", value_name = "REV")]
+    pub if_match_rev: Option<u64>,
 }
 
 impl Global {
@@ -118,9 +127,15 @@ pub enum Cmd {
     /// The game started with `zengine run --remote`: status, log, screenshots, pause, step, stop
     #[command(subcommand)]
     Player(PlayerCmd),
-    /// Profiler of the running editor (and offline comparison of .zprof.json recordings)
+    /// Profiler of the running editor or game (`--game`), plus offline comparison of .zprof.json recordings
     #[command(subcommand)]
     Profile(ProfileCmd),
+    /// Multi-agent directory and event stream on the running editor
+    #[command(subcommand)]
+    Agent(AgentCmd),
+    /// TTL scope leases on the running editor for multi-agent coordination
+    #[command(subcommand)]
+    Lease(LeaseCmd),
     /// Scenes: hierarchy, objects, components (offline on scene files, or live with --live/--game)
     #[command(subcommand)]
     Scene(SceneCmd),
@@ -171,6 +186,8 @@ impl Cmd {
             Cmd::Play(c) => ("play", Some(c.name())),
             Cmd::Player(c) => ("player", Some(c.name())),
             Cmd::Profile(c) => ("profile", Some(c.name())),
+            Cmd::Agent(c) => ("agent", Some(c.name())),
+            Cmd::Lease(c) => ("lease", Some(c.name())),
             Cmd::Scene(c) => ("scene", Some(c.name())),
             Cmd::Prefab(c) => ("prefab", Some(c.name())),
             Cmd::Asset(c) => ("asset", Some(c.name())),
@@ -399,6 +416,9 @@ pub enum ScriptsCmd {
         /// Warnings fail too (exit 5)
         #[arg(long)]
         strict: bool,
+        /// Isolated multi-agent check: compile into Temp/ScriptCheck/<agent> without replacing live assemblies
+        #[arg(long)]
+        check_only: bool,
     },
     /// Run C# in the editor and print the value: an expression, or statements whose last line is an expression or
     /// that return a value (ZEngine, ZEngineEditor, System.Linq are imported; the project's types are the live ones)
@@ -594,10 +614,18 @@ pub enum EditorCmd {
         #[arg(allow_hyphen_values = true)]
         command: String,
     },
-    /// Undo the last scene change
-    Undo,
-    /// Redo the last undone scene change
-    Redo,
+    /// Undo the last scene change (with --agent: selective undo when commuting)
+    Undo {
+        /// Target cached or open scene (Assets/... path or GUID)
+        #[arg(long, value_name = "SCENE")]
+        scene: Option<String>,
+    },
+    /// Redo the last undone scene change (with --agent: selective redo when commuting)
+    Redo {
+        /// Target cached or open scene (Assets/... path or GUID)
+        #[arg(long, value_name = "SCENE")]
+        scene: Option<String>,
+    },
     /// Save the open scene (or the prefab being edited)
     Save {
         /// Also the project settings
@@ -631,8 +659,8 @@ impl EditorCmd {
             EditorCmd::Logs { .. } => "logs",
             EditorCmd::Screenshot { .. } => "screenshot",
             EditorCmd::Command { .. } => "command",
-            EditorCmd::Undo => "undo",
-            EditorCmd::Redo => "redo",
+            EditorCmd::Undo { .. } => "undo",
+            EditorCmd::Redo { .. } => "redo",
             EditorCmd::Save { .. } => "save",
             EditorCmd::Select { .. } => "select",
             EditorCmd::Script { .. } => "script",
@@ -761,22 +789,22 @@ impl PlayerCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum ProfileCmd {
-    /// Profiler samples of the recent frames as CSV
+    /// Profiler samples of the recent frames as CSV (supports --game)
     Capture {
-        /// Wait this many frames first
+        /// Wait this many frames first (editor only)
         #[arg(long, value_name = "N", default_value_t = 0)]
         frames: u32,
         /// Write the CSV to this file instead of printing it
         #[arg(long, value_name = "CSV")]
         out: Option<PathBuf>,
     },
-    /// Export Chrome Trace / Perfetto JSON of recent CPU and GPU spans
+    /// Export Chrome Trace / Perfetto JSON of recent CPU and GPU spans (supports --game)
     Trace {
         /// Write Chrome Trace JSON to this file
         #[arg(long, value_name = "JSON")]
         out: PathBuf,
     },
-    /// Save a .zprof.json recording from the running editor (player supports profile.recording via RPC)
+    /// Save a .zprof.json recording from the running editor or game (`--game`)
     Recording {
         /// Write recording JSON to this file
         #[arg(long, value_name = "JSON")]
@@ -784,9 +812,9 @@ pub enum ProfileCmd {
     },
     /// Compare two saved .zprof.json recordings and show regressions
     Compare { base: PathBuf, new: PathBuf },
-    /// Live process, GPU memory breakdown and native memory tag statistics from the running editor
+    /// Live process, GPU memory breakdown and native memory tag statistics (supports --game)
     Memory,
-    /// Trigger a RenderDoc frame capture when RenderDoc is attached to the running editor
+    /// Trigger a RenderDoc frame capture when RenderDoc is attached (supports --game)
     RdocCapture,
 }
 
@@ -799,6 +827,135 @@ impl ProfileCmd {
             ProfileCmd::Compare { .. } => "compare",
             ProfileCmd::Memory => "memory",
             ProfileCmd::RdocCapture => "rdoc-capture",
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ agent, lease
+
+#[derive(Subcommand, Debug)]
+pub enum AgentCmd {
+    /// Register or update this agent in the running editor's directory (uses --agent / ZENGINE_AGENT)
+    Register {
+        /// Agent role (e.g. level, code, qa)
+        #[arg(long, value_name = "ROLE")]
+        role: Option<String>,
+        /// Short task summary visible to peer agents
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        /// Scope this agent intends to work on (repeatable)
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// Registration TTL in seconds (10..3600, default 120)
+        #[arg(long, value_name = "SECS")]
+        ttl: Option<u64>,
+    },
+    /// Refresh registration TTL and note for this agent (uses --agent / ZENGINE_AGENT)
+    Heartbeat {
+        /// Updated task summary
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        /// Updated working scope (repeatable)
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// New TTL in seconds (10..3600, default 120)
+        #[arg(long, value_name = "SECS")]
+        ttl: Option<u64>,
+    },
+    /// Remove this agent from the active directory (uses --agent / ZENGINE_AGENT)
+    Unregister,
+    /// List active registered agents
+    List {
+        /// Filter by agent role
+        #[arg(long, value_name = "ROLE")]
+        role: Option<String>,
+    },
+    /// Poll workspace change events since a sequence cursor
+    Events {
+        /// Return events with seq > SINCE
+        #[arg(long, value_name = "SEQ")]
+        since: Option<u64>,
+        /// Maximum events returned (1..500, default 100)
+        #[arg(long, value_name = "N")]
+        limit: Option<u64>,
+        /// Filter by event kind (repeatable)
+        #[arg(long = "kind", value_name = "KIND")]
+        kinds: Vec<String>,
+        /// Exclude events emitted by this agent (--agent / ZENGINE_AGENT)
+        #[arg(long)]
+        exclude_self: bool,
+    },
+}
+
+impl AgentCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            AgentCmd::Register { .. } => "register",
+            AgentCmd::Heartbeat { .. } => "heartbeat",
+            AgentCmd::Unregister => "unregister",
+            AgentCmd::List { .. } => "list",
+            AgentCmd::Events { .. } => "events",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LeaseCmd {
+    /// Acquire or renew a TTL scope lease (scene:<path>[#<obj>], asset:<path>, settings[:<key>], scripts)
+    Acquire {
+        scope: String,
+        /// Lease TTL in seconds (5..3600, default 60)
+        #[arg(long, value_name = "SECS")]
+        ttl: Option<u64>,
+        /// Short description shown to conflicting agents
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
+    /// Extend the TTL of an existing lease held by this agent
+    Renew {
+        /// Lease id returned by `lease acquire`
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Exact scope string of the lease
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// New TTL in seconds (5..3600, default 60)
+        #[arg(long, value_name = "SECS")]
+        ttl: Option<u64>,
+    },
+    /// Release one lease (by --id/--scope) or all leases held by this agent (--all)
+    Release {
+        /// Lease id to release
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Scope to release
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// Release all leases owned by this agent
+        #[arg(long)]
+        all: bool,
+        /// Force-release another agent's lease
+        #[arg(long)]
+        force: bool,
+    },
+    /// List active TTL scope leases
+    List {
+        /// Filter by owner agentId
+        #[arg(long, value_name = "AGENT")]
+        owner: Option<String>,
+        /// Filter by overlapping scope
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+    },
+}
+
+impl LeaseCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            LeaseCmd::Acquire { .. } => "acquire",
+            LeaseCmd::Renew { .. } => "renew",
+            LeaseCmd::Release { .. } => "release",
+            LeaseCmd::List { .. } => "list",
         }
     }
 }
@@ -986,6 +1143,39 @@ pub enum SceneCmd {
         #[command(flatten)]
         s: SceneOpt,
     },
+    /// Apply up to 256 scene operations atomically on the running editor (`batch.apply`)
+    Batch {
+        /// JSON array of {method, params?}, file path, or @file.json
+        ops: String,
+        /// Custom undo step label
+        #[arg(long, value_name = "TEXT")]
+        label: Option<String>,
+        /// Keep edits to a non-open cached scene in memory until `scene save`
+        #[arg(long)]
+        defer_save: bool,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Export a scene into per-root-subtree shards (<scene>.d/) on the running editor
+    Shard {
+        /// Do not delete obsolete shard files for removed roots
+        #[arg(long)]
+        no_prune: bool,
+        #[command(flatten)]
+        s: SceneOpt,
+    },
+    /// Reassemble a scene from its <scene>.d/ root shards on the running editor
+    MergeShards {
+        /// Do not write the merged .scene file to disk
+        #[arg(long)]
+        no_save: bool,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
 }
 
 impl SceneCmd {
@@ -1009,6 +1199,9 @@ impl SceneCmd {
             SceneCmd::Component(ComponentCmd::Remove { .. }) => "component remove",
             SceneCmd::Component(ComponentCmd::Set { .. }) => "component set",
             SceneCmd::Validate { .. } => "validate",
+            SceneCmd::Batch { .. } => "batch",
+            SceneCmd::Shard { .. } => "shard",
+            SceneCmd::MergeShards { .. } => "merge-shards",
         }
     }
 }
@@ -2102,5 +2295,18 @@ mod tests {
             r#"{"maxSize":256}"#,
         ]);
         assert!(parsed.is_ok(), "{parsed:?}");
+        for argv in [
+            vec!["zengine", "--agent", "a1", "--if-match-rev", "4", "scene", "batch", "[]"],
+            vec!["zengine", "scene", "shard", "--no-prune"],
+            vec!["zengine", "scene", "merge-shards", "--dry-run", "--no-save"],
+            vec!["zengine", "--agent", "a1", "agent", "register", "--role", "qa", "--scope", "scripts"],
+            vec!["zengine", "--agent", "a1", "agent", "events", "--since", "10", "--exclude-self"],
+            vec!["zengine", "--agent", "a1", "lease", "acquire", "scene:Main.scene", "--ttl", "120"],
+            vec!["zengine", "--game", "--session", "s1", "profile", "memory"],
+            vec!["zengine", "scripts", "compile", "--check-only"],
+            vec!["zengine", "--agent", "a1", "editor", "undo", "--scene", "Assets/Scenes/Main.scene"],
+        ] {
+            assert!(Cli::try_parse_from(&argv).is_ok(), "failed to parse {argv:?}");
+        }
     }
 }

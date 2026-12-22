@@ -617,6 +617,12 @@ OverlapPoint: Возвращает один коллайдер, содержащ
 CircleCast: Протягивает круг радиуса `radius` вдоль `direction` и возвращает ближайшее попадание (`distance` — путь центра круга).
 # public static RaycastHit2D BoxCast(float2 origin, float2 size, float angle, float2 direction, float distance = Infinityf, int layerMask = -5)
 BoxCast: Протягивает прямоугольник (`size`, `angle` в градусах) вдоль `direction` и возвращает ближайшее попадание.
+CircleCastAll: Возвращает все попадания вдоль движения круга `CircleCast`.
+BoxCastAll: Возвращает все попадания вдоль движения прямоугольника `BoxCast`.
+GetLayerCollisionMask: Возвращает битовую маску слоёв, с которыми сталкивается указанный слой.
+IgnoreLayerCollision: Включает или отключает столкновения между двумя слоями.
+GetIgnoreLayerCollision: Возвращает `true`, если столкновения между указанными слоями отключены.
+IgnoreCollision: Включает или отключает столкновения между двумя конкретными `Collider2D`.
 
 @@ ZEngine.Rigidbody2D
 # sealed class Rigidbody2D : Behaviour
@@ -689,6 +695,8 @@ IsAwake: Возвращает true, если тело бодрствует, а �
 WakeUp: Пробуждает тело.
 # public void Sleep()
 Sleep: Усыпляет тело (оно перестанет участвовать в расчёте до воздействия).
+constraints: Флаги заморозки перемещения и вращения (`RigidbodyConstraints2D`).
+interpolation: Режим интерполяции позиции тела между шагами физики (`RigidbodyInterpolation2D`).
 
 @@ ZEngine.Collider2D
 # class Collider2D : Behaviour

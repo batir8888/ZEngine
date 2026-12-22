@@ -1,0 +1,4 @@
+interface:
+  display_name: "UI в ZEngine"
+  short_description: "UI Toolkit (UXML/USS), Canvas-UI (включая Dropdown), UI Builder и Debugger"
+  default_prompt: "Используй $zengine-ui, чтобы собрать главное меню на UI Toolkit (.uxml/.uss) и HUD со шкалой здоровья и Dropdown."

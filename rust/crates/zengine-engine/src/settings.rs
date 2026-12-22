@@ -384,7 +384,7 @@ impl ProjectSettings {
     }
 
     /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
-    pub const KEYS: [&'static str; 44] = [
+    pub const KEYS: [&'static str; 45] = [
         "productName",
         "companyName",
         "version",
@@ -429,6 +429,7 @@ impl ProjectSettings {
         "defaultCursorVisible",
         "layers",
         "collisionMatrix",
+        "diagnostics",
     ];
 
     /// The renderer's texture streaming (None when off).

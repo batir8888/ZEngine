@@ -32,13 +32,17 @@ pub fn run(cli: &Cli, out: &Out) -> CliResult<Report> {
         ));
     }
     if cli.global.game
-        && !crate::registry::rpc(&path).is_some_and(|m| zengine_remote::methods::PLAYER_SCENE_METHODS.contains(&m))
+        && !crate::registry::rpc(&path).is_some_and(|m| {
+            zengine_remote::methods::PLAYER_SCENE_METHODS.contains(&m)
+                || zengine_remote::methods::PLAYER_PROFILE_METHODS.contains(&m)
+        })
     {
         return Err(crate::exit::CliError::new(
             Kind::Usage,
             format!(
                 "`{path}` does not run in the game; --game is for scene tree/get/find/create/delete/rename/reparent/\
-                 duplicate/set-active/set-tag/component and prefab instantiate"
+                 duplicate/set-active/set-tag/component, prefab instantiate, and profile \
+                 capture/trace/recording/memory/rdoc-capture"
             ),
         ));
     }
@@ -76,6 +80,8 @@ fn dispatch(cli: &Cli, out: &Out) -> CliResult<Report> {
         Cmd::Play(c) => live::play(g, c),
         Cmd::Player(c) => live::player(g, c, out),
         Cmd::Profile(c) => live::profile(g, c),
+        Cmd::Agent(c) => live::agent(g, c),
+        Cmd::Lease(c) => live::lease(g, c),
         Cmd::Scene(c) => scene::run(g, c, out),
         Cmd::Prefab(c) => prefab::run(g, c),
         Cmd::Asset(c) => asset::run(g, c),

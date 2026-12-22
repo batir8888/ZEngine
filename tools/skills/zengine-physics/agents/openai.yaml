@@ -1,0 +1,4 @@
+interface:
+  display_name: "Физика и ткань ZEngine"
+  short_description: "Rapier 3D/2D, запросы, слои, эффекторы и симуляция Cloth"
+  default_prompt: "Используй $zengine-physics, чтобы настроить контроллер персонажа, триггеры, Raycast-проверку земли и плащ на Cloth."

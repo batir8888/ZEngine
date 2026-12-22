@@ -42,6 +42,8 @@ CreateFolder: Создаёт папку `newFolderName` внутри `parentFold
 GetAllAssetPaths: Возвращает пути всех ассетов базы, кроме папок.
 # public static string[] FindAssets(string filter, string[]? searchInFolders = null)
 FindAssets: Ищет ассеты и возвращает их GUID. `filter` — слова через пробел (все должны входить в имя файла без расширения, без учёта регистра) и токены `t:Тип` (`Scene`, `Material`, `Script`, `Prefab`, `Texture2D` …); `searchInFolders` ограничивает поиск перечисленными папками и их вложенными папками.
+CreateAsset: Сохраняет ассет (например, `ScriptableObject`) в файл по пути `path` и создаёт `.meta`.
+LoadAssetAtPath: Загружает ассет указанного типа `T` по проектному пути `path`.
 
 @@ ZEngineEditor.AssetImporters.AssetImportContext
 # sealed class AssetImportContext
@@ -293,6 +295,7 @@ anisoLevel: Уровень анизотропной фильтрации. По �
 maxTextureSize: Максимальный размер текстуры в пикселях; большие текстуры уменьшаются. По умолчанию 8192.
 # public float4 spriteBorder { get; set; }
 spriteBorder: Рамка спрайта для 9-slice в пикселях исходного изображения: `x` — слева, `y` — снизу, `z` — справа, `w` — сверху (как `Sprite.border` в Unity). Её используют `Image` типов `Sliced` и `Tiled`. По умолчанию нулевая.
+textureCompression: Уровень сжатия текстуры (`TextureImporterCompression`).
 
 @@ ZEngineEditor.AssetImporters.TextureImporterType
 # enum TextureImporterType
@@ -304,6 +307,7 @@ Default: Обычная текстура. Значение по умолчани
 NormalMap: Карта нормалей.
 # Sprite = 2
 Sprite: Спрайт для 2D.
+SingleChannel: Одноканальная текстура (например, маска или карта высот).
 
 @@ ZEngineEditor.CanEditMultipleObjects
 # sealed class CanEditMultipleObjects : Attribute
@@ -877,6 +881,7 @@ OpenWithDefaultApp: Открывает файл программой по умо
 OpenFolderPanel: Показывает диалог выбора папки и возвращает выбранный путь или пустую строку при отмене. Параметры `folder` и `defaultName` не используются.
 # public static void FocusProjectWindow()
 FocusProjectWindow: Заглушка: ничего не делает.
+EntityIdToObject: Возвращает объект сцены по его идентификатору `EntityId` или `null`.
 
 @@ ZEngineEditor.EditorWindow
 # abstract class EditorWindow

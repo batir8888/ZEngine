@@ -1,0 +1,4 @@
+interface:
+  display_name: "Звук в ZEngine"
+  short_description: "AudioSource/Listener, 3D-звук, реверберация и AudioMixer со снапшотами"
+  default_prompt: "Используй $zengine-audio, чтобы настроить AudioMixer с группами Music и SFX, снапшот паузы и 3D-звук шагов."

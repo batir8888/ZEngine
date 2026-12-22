@@ -181,11 +181,17 @@ For a worked character and garment pipeline, see `docs/MODELING-WORKFLOWS.md` an
 
 ## Multi-agent coordination
 
-When several agents share one running editor, set `ZENGINE_AGENT=<id>` (sent as `X-ZEngine-Agent`) and optionally
-`ZENGINE_IF_MATCH_REV=<rev>` (sent as `X-ZEngine-If-Match-Rev` for optimistic concurrency). The control server also
-exposes JSON-RPC methods `batch.apply`, `lease.acquire/renew/release/list`, `agent.register/heartbeat/unregister/list`,
-`events.poll`, `scene.shard`/`scene.merge_shards`, `scripts.compile` (`checkOnly: true`), and selective per-agent
-`editor.undo`/`editor.redo`. See `docs/CLI.md` for details.
+When several agents share one running editor, pass `--agent <id>` (or `ZENGINE_AGENT`) and optionally
+`--if-match-rev <rev>` (or `ZENGINE_IF_MATCH_REV`) for optimistic concurrency, and `--session <name>`
+(`ZENGINE_SESSION`) for isolated players:
+- `zengine agent register --role level --note "building hub" --scope scene:Assets/Scenes/Main.scene --json`
+- `zengine agent heartbeat`, `zengine agent list`, `zengine agent unregister`
+- `zengine agent events --since 0 --exclude-self --json`
+- `zengine lease acquire scene:Assets/Scenes/Main.scene#Props --ttl 120 --json`, `lease renew/release/list`
+- `zengine scene batch @ops.json --label "Build Props" --json` (atomic batch, up to 256 ops)
+- `zengine scene shard --json` / `zengine scene merge-shards --json`
+- `zengine scripts compile --check-only --json` (isolated check in `Temp/ScriptCheck/<agent>`)
+- `zengine editor undo --scene Assets/Scenes/Main.scene --json` (selective per-agent undo when commuting)
 
 ## Performance
 
@@ -193,13 +199,15 @@ exposes JSON-RPC methods `batch.apply`, `lease.acquire/renew/release/list`, `age
 memory and managed allocations; `zengine bench compare <base> <new> --fail-on-worse --json` compares two runs
 (changes beyond 5 % are marked better or worse).
 
-Live editor profiling (the player also handles the same profiling RPC methods directly):
+Live profiling (add `--game` to target a game started with `zengine run --remote`):
 - `zengine profile capture [--frames N] [--out CSV]` — recent profiler samples as CSV.
 - `zengine profile trace --out trace.json` — Chrome Trace / Perfetto JSON of CPU and GPU spans.
 - `zengine profile recording --out run.zprof.json` — snapshot profiler history.
 - `zengine profile compare base.zprof.json new.zprof.json` — offline regression diff (avg/p95/p99/GPU/tracks).
 - `zengine profile memory` — live RAM, GPU memory breakdown and native memory tags.
 - `zengine profile rdoc-capture` — trigger a RenderDoc frame capture when RenderDoc is attached.
+
+Domain-specific skills (CLI, scripting, graphics, physics, UI, animation, audio, world, build, modeling) live in `tools/skills/`.
 
 ## Pitfalls
 

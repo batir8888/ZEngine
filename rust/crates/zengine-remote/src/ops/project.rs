@@ -323,7 +323,7 @@ fn lookup_mut<'a>(mut j: &'a mut Json, path: &[Seg]) -> Option<&'a mut Json> {
 /// Logical section of `ProjectSettings.json` for a dotted key path (e.g. `"gravity.1"` -> `"physics"`).
 ///
 /// Agents working on independent sections (`physics`, `tags_layers`, `graphics`, `audio`, `scripting`, `build`,
-/// `scenes`, `navigation`, `app`) track independent section revisions and leases so concurrent edits never conflict.
+/// `scenes`, `navigation`, `diagnostics`, `app`) track independent section revisions and leases so concurrent edits never conflict.
 pub fn setting_section(key: &str) -> &'static str {
     let top = key.split('.').next().unwrap_or("");
     match top {
@@ -358,6 +358,7 @@ pub fn setting_section(key: &str) -> &'static str {
         | "streamingMipmaps"
         | "streamingMipmapsMemoryBudget"
         | "streamingMipmapsMaxLevelReduction" => "graphics",
+        "diagnostics" => "diagnostics",
         _ => "general",
     }
 }

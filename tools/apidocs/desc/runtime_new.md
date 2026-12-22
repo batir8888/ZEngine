@@ -249,3 +249,122 @@ summary: Регистрирует статический метод C# как п
 
 @@ ZEngineEditor.AssetImporters.TextureImporterCompression
 summary: Уровень сжатия текстуры при импорте и сборке игры (`Uncompressed`, `LowQuality`, `Normal`, `HighQuality`).
+
+@@ ZEngine.FullScreenMode
+summary: Режим отображения окна игры (`Screen.fullScreenMode`).
+members:
+ExclusiveFullScreen: Эксклюзивный полноэкранный режим.
+FullScreenWindow: Полноэкранное окно без рамки на весь монитор.
+MaximizedWindow: Развёрнутое окно с рамкой.
+Windowed: Обычное оконное отображение.
+
+@@ ZEngine.Resolution
+summary: Разрешение экрана и частота обновления монитора (`Screen.currentResolution`, `Screen.resolutions`).
+members:
+.ctor: Создаёт описание разрешения с заданной шириной, высотой и частотой обновления (по умолчанию 60 Гц).
+width: Ширина в пикселях.
+height: Высота в пикселях.
+refreshRate: Частота обновления в Гц.
+Equals: Сравнивает два разрешения по ширине, высоте и частоте.
+GetHashCode: Возвращает хеш-код разрешения.
+operator ==: Проверяет равенство двух разрешений.
+operator !=: Проверяет неравенство двух разрешений.
+ToString: Форматирует разрешение в виде `width x height @ refreshRateHz`.
+
+@@ ZEngine.Entities.EntityBridgeExtensions
+summary: Методы расширения для двусторонней связи нативных ECS-сущностей `Entity` с объектами сцены `GameObject`.
+members:
+HasGameObject: Возвращает `true`, если с сущностью связан объект сцены `GameObject`.
+TryGetGameObject: Пытается получить связанный `GameObject` для сущности.
+GetGameObject: Возвращает связанный `GameObject` либо `null`.
+GetComponent: Возвращает компонент типа `T` со связанного `GameObject`.
+AttachGameObject: Связывает сущность с существующим объектом сцены `GameObject`.
+HydrateToGameObject: Создаёт новый `GameObject` и привязывает его к сущности.
+
+@@ ZEngine.UI.Dropdown
+summary: Выпадающий список Canvas-UI с кнопкой, текстом текущего пункта и всплывающим меню вариантов.
+members:
+gameObject: Объект сцены, на котором размещён выпадающий список.
+rectTransform: `RectTransform` корневого элемента списка.
+button: Кнопка открытия и закрытия списка.
+captionText: Текстовый компонент, отображающий выбранный пункт.
+options: Список строк вариантов только для чтения.
+isExpanded: `true`, если выпадающее меню сейчас открыто.
+value: Индекс выбранного варианта (отсчёт с нуля).
+onValueChanged: Событие, вызываемое при смене выбранного индекса.
+SetValueWithoutNotify: Устанавливает индекс выбранного пункта без вызова `onValueChanged`.
+SetOptions: Заменяет список вариантов и выбирает указанный индекс.
+RefreshShownValue: Обновляет подпись кнопки по текущему индексу `value`.
+Show: Раскрывает меню вариантов.
+Hide: Скрывает меню вариантов.
+Toggle: Переключает состояние раскрытия меню.
+Create: Создаёт готовый иерархический `Dropdown` под указанным родителем `Transform`.
+
+@@ ZEngine.Profiling.ProfilerCategory
+summary: Категория выборки или счётчика профайлера (`Render`, `Scripts`, `Memory`, `Physics`, `Audio`, `Internal`, `Custom`).
+members:
+.ctor: Создаёт категорию с указанным именем (по умолчанию `"Custom"`).
+Render: Категория проходов и ресурсов рендера.
+Scripts: Категория пользовательских C#-скриптов.
+Memory: Категория потребления памяти и аллокаций.
+Physics: Категория шагов и запросов физики.
+Audio: Категория аудиосистемы.
+Internal: Внутренние подсистемы движка.
+Custom: Пользовательские маркеры и счётчики.
+Name: Имя категории.
+Equals: Сравнивает две категории по имени.
+GetHashCode: Возвращает хеш-код имени категории.
+ToString: Возвращает имя категории.
+
+@@ ZEngine.Profiling.ProfilerMarker
+summary: Лёгкий маркер участка кода для профайлера CPU (`using var _ = marker.Auto();`).
+members:
+.ctor: Создаёт маркер с именем и необязательной категорией `ProfilerCategory` (по умолчанию `Scripts`).
+Name: Имя маркера.
+Category: Категория маркера.
+Begin: Начинает измерение участка.
+End: Завершает измерение участка.
+Auto: Возвращает `AutoScope` для автоматического завершения блока через `using`.
+
+@@ ZEngine.Profiling.ProfilerMarker.AutoScope
+summary: Область автоматического закрытия `ProfilerMarker` при выходе из блока `using`.
+members:
+Dispose: Вызывает `End()` у связанного маркера.
+
+@@ ZEngine.Profiling.CustomSampler
+summary: Именованный сэмплер пользовательского кода, совместимый с профайлером CPU/GPU.
+members:
+Name: Имя сэмплера.
+Create: Создаёт сэмплер с заданным именем.
+Begin: Начинает замер (опционально с привязкой к `Object`).
+End: Завершает замер.
+
+@@ ZEngine.Profiling.ProfilerRecorder
+summary: Считывает числовой счётчик профайлера по имени и категории в реальном времени.
+members:
+Name: Имя счётчика.
+Category: Категория счётчика.
+Valid: `true`, если рекордер активен и не освобождён.
+LastValue: Последнее значение счётчика, округлённое до `long`.
+CurrentValue: Текущее значение счётчика (`LastValue`).
+CurrentValueAsDouble: Текущее значение счётчика с плавающей точкой `double`.
+StartNew: Создаёт и запускает наблюдение за счётчиком по категории и имени.
+Dispose: Останавливает наблюдение и помечает рекордер недействительным.
+
+@@ ZEngine.Profiling.Profiler
+summary: Статическое API профилирования CPU, глубокого профилирования скриптов, счётчиков и памяти управляемой кучи.
+members:
+enabled: Включает или выключает сбор пользовательских выборок.
+DeepEnabled: Включает глубокое профилирование вызовов методов жизненного цикла скриптов.
+BeginSample: Начинает именованную выборку профайлера (опционально с `Object`).
+EndSample: Завершает последнюю открытую выборку.
+BeginThreadProfiling: Обозначает начало профилирования именованного рабочего потока.
+EndThreadProfiling: Завершает профилирование рабочего потока.
+SetCounter: Устанавливает пользовательский числовой счётчик по имени.
+GetCounter: Возвращает последнее значение счётчика по имени.
+GetTotalAllocatedMemoryLong: Возвращает оценённый объём занятой управляемой памяти в байтах (`GC.GetTotalMemory(false)`).
+GetMonoUsedSizeLong: Возвращает текущий размер используемой управляемой кучи в байтах.
+GetMonoHeapSizeLong: Возвращает общий размер кучи GC в байтах.
+GetTotalReservedMemoryLong: Возвращает объём зарезервированной (committed) памяти GC в байтах.
+GetTotalUnusedReservedMemoryLong: Возвращает объём свободной памяти внутри зарезервированной кучи GC в байтах.
+GetAllocatedBytesForCurrentThread: Возвращает число байт, аллоцированных текущим потоком.

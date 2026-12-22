@@ -17,7 +17,7 @@ use zengine_remote::methods;
 use zengine_remote::ops;
 use zengine_remote::{Client, discovery};
 
-use crate::cli::{EditorCmd, EditorView, Global, PlayCmd, PlayerCmd, ProfileCmd};
+use crate::cli::{AgentCmd, EditorCmd, EditorView, Global, LeaseCmd, PlayCmd, PlayerCmd, ProfileCmd};
 use crate::exit::{CliError, CliResult, Kind, err};
 use crate::output::{Out, Report};
 use crate::project;
@@ -33,36 +33,20 @@ fn wait_timeout(g: &Global, default: u64) -> Duration {
     Duration::from_secs(g.timeout.unwrap_or(default))
 }
 
-/// Optional player session name from `ZENGINE_SESSION` (multi-agent isolated player instances).
-fn env_session() -> Option<String> {
-    std::env::var("ZENGINE_SESSION").ok().and_then(|s| discovery::sanitize_session(&s))
+/// Optional player session name from `--session` / `ZENGINE_SESSION`.
+fn opt_session(g: &Global) -> Option<String> {
+    g.session.as_deref().and_then(discovery::sanitize_session)
 }
 
-/// Optional agent identity from `ZENGINE_AGENT` (sent as `X-ZEngine-Agent`).
-fn env_agent() -> Option<String> {
-    std::env::var("ZENGINE_AGENT").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+/// Attaches `--agent` / `ZENGINE_AGENT` and `--if-match-rev` / `ZENGINE_IF_MATCH_REV` to a client.
+fn with_meta(c: Client, g: &Global) -> Client {
+    let agent = g.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    c.with_agent(agent).with_if_match_rev(g.if_match_rev)
 }
 
-/// Optional optimistic concurrency precondition from `ZENGINE_IF_MATCH_REV` (sent as `X-ZEngine-If-Match-Rev`).
-fn env_if_match_rev() -> CliResult<Option<u64>> {
-    let Ok(raw) = std::env::var("ZENGINE_IF_MATCH_REV") else { return Ok(None) };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    trimmed
-        .parse::<u64>()
-        .map(Some)
-        .map_err(|_| CliError::new(Kind::Usage, format!("ZENGINE_IF_MATCH_REV='{raw}' must be a non-negative integer")))
-}
-
-fn with_env_meta(c: Client) -> CliResult<Client> {
-    Ok(c.with_agent(env_agent()).with_if_match_rev(env_if_match_rev()?))
-}
-
-/// The control server of the game started with `zengine run --remote` (respects `ZENGINE_SESSION`).
+/// The control server of the game started with `zengine run --remote` (respects `--session` / `ZENGINE_SESSION`).
 pub fn game_client(g: &Global, root: &Path) -> CliResult<Client> {
-    let session = env_session();
+    let session = opt_session(g);
     let c = Client::find_session(root, "player", session.as_deref(), call_timeout(g)).ok_or_else(|| {
         let suffix = match &session {
             Some(s) => format!(" for session '{s}'"),
@@ -75,7 +59,7 @@ pub fn game_client(g: &Global, root: &Path) -> CliResult<Client> {
             ),
         )
     })?;
-    with_env_meta(c)
+    Ok(with_meta(c, g))
 }
 
 /// The control server of the project's editor (with `--game`: of the running game).
@@ -84,7 +68,7 @@ pub fn client(g: &Global, root: &Path) -> CliResult<Client> {
         return game_client(g, root);
     }
     if let Some(c) = Client::find(root, call_timeout(g)) {
-        return with_env_meta(c);
+        return Ok(with_meta(c, g));
     }
     match project::editor_pid(root) {
         Some(pid) => err(
@@ -149,7 +133,7 @@ pub fn run_method(g: &Global, method: &str, mut params: Json) -> CliResult<Repor
                 ),
             );
         };
-        let c = with_env_meta(c)?;
+        let c = with_meta(c, g);
         let mut r = live_call(&c, method, params)?;
         r.warnings.push(format!(
             "The project is open in the editor (process {}): the change was made there{}",
@@ -186,7 +170,7 @@ pub fn run_scripts_method(g: &Global, method: &str, params: Json, out: &Out) -> 
                 ),
             );
         };
-        let c = with_env_meta(c)?;
+        let c = with_meta(c, g);
         out.progress(&format!("Running {method} in the open editor (process {})", c.discovery.pid));
         return live_call(&c, method, params);
     }
@@ -293,8 +277,20 @@ pub fn editor(g: &Global, e: &EditorCmd, out: &Out) -> CliResult<Report> {
             client(g, &root()?)?.call("editor.screenshot", json!({"path": path.display().to_string(), "view": view}))
         }
         EditorCmd::Command { command } => client(g, &root()?)?.call("editor.command", json!({"command": command})),
-        EditorCmd::Undo => client(g, &root()?)?.call("editor.undo", json!({})),
-        EditorCmd::Redo => client(g, &root()?)?.call("editor.redo", json!({})),
+        EditorCmd::Undo { scene } => {
+            let mut p = serde_json::Map::new();
+            if let Some(s) = scene {
+                p.insert("scene".into(), json!(s));
+            }
+            client(g, &root()?)?.call("editor.undo", Json::Object(p))
+        }
+        EditorCmd::Redo { scene } => {
+            let mut p = serde_json::Map::new();
+            if let Some(s) = scene {
+                p.insert("scene".into(), json!(s));
+            }
+            client(g, &root()?)?.call("editor.redo", Json::Object(p))
+        }
         EditorCmd::Save { all } => client(g, &root()?)?.call("editor.save", json!({"all": all})),
         EditorCmd::Select { objects } => client(g, &root()?)?.call("editor.select", json!({"objects": objects})),
     }
@@ -537,7 +533,7 @@ pub fn start_game(
     port: Option<u16>,
     log: &Path,
 ) -> CliResult<Report> {
-    let session = env_session();
+    let session = opt_session(g);
     if let Some(d) = discovery::find_session(root, "player", session.as_deref()) {
         let label = match &session {
             Some(s) => format!(" (session '{s}', process {})", d.pid),
@@ -610,7 +606,7 @@ fn game_status_text(d: &Json) -> String {
 
 pub fn player(g: &Global, c: &PlayerCmd, out: &Out) -> CliResult<Report> {
     let root = project::find(g.project.as_deref())?;
-    let session = env_session();
+    let session = opt_session(g);
     if let PlayerCmd::Logs { level, limit, .. } = c
         && discovery::find_session(&root, "player", session.as_deref()).is_none()
     {
@@ -805,6 +801,11 @@ pub fn profile(g: &Global, c: &ProfileCmd) -> CliResult<Report> {
         ProfileCmd::Capture { frames, out } => {
             let cl = client(g, &project::find(g.project.as_deref())?)?;
             let mut r = cl.call("profile.capture", json!({"frames": frames}))?;
+            if g.game && *frames > 0 {
+                r.warnings.push(
+                    "The running player returns profiler samples immediately without waiting for --frames".into(),
+                );
+            }
             let Some(file) = out else {
                 r.human = Some(r.data["csv"].as_str().unwrap_or("").to_owned());
                 return Ok(r);
@@ -817,11 +818,127 @@ pub fn profile(g: &Global, c: &ProfileCmd) -> CliResult<Report> {
             std::fs::write(&file, &csv)
                 .map_err(|e| CliError::new(Kind::Internal, format!("Cannot write {}: {e}", file.display())))?;
             let rows = r.data["rows"].clone();
-            Ok(Report::new(json!({"file": file.display().to_string(), "rows": rows, "frames": frames})).human(format!(
-                "Wrote {} ({} rows)",
-                file.display(),
-                rows
-            )))
+            let mut out = Report::new(json!({"file": file.display().to_string(), "rows": rows, "frames": frames}))
+                .human(format!("Wrote {} ({} rows)", file.display(), rows));
+            out.warnings = r.warnings;
+            Ok(out)
         }
     }
+}
+
+pub fn agent(g: &Global, c: &AgentCmd) -> CliResult<Report> {
+    let cl = client(g, &project::find(g.project.as_deref())?)?;
+    let (method, p) = match c {
+        AgentCmd::Register { role, note, scopes, ttl } => {
+            let mut m = serde_json::Map::new();
+            if let Some(v) = role {
+                m.insert("role".into(), json!(v));
+            }
+            if let Some(v) = note {
+                m.insert("note".into(), json!(v));
+            }
+            if !scopes.is_empty() {
+                m.insert("scopes".into(), json!(scopes));
+            }
+            if let Some(v) = ttl {
+                m.insert("ttlSecs".into(), json!(v));
+            }
+            ("agent.register", m)
+        }
+        AgentCmd::Heartbeat { note, scopes, ttl } => {
+            let mut m = serde_json::Map::new();
+            if let Some(v) = note {
+                m.insert("note".into(), json!(v));
+            }
+            if !scopes.is_empty() {
+                m.insert("scopes".into(), json!(scopes));
+            }
+            if let Some(v) = ttl {
+                m.insert("ttlSecs".into(), json!(v));
+            }
+            ("agent.heartbeat", m)
+        }
+        AgentCmd::Unregister => ("agent.unregister", serde_json::Map::new()),
+        AgentCmd::List { role } => {
+            let mut m = serde_json::Map::new();
+            if let Some(v) = role {
+                m.insert("role".into(), json!(v));
+            }
+            ("agent.list", m)
+        }
+        AgentCmd::Events { since, limit, kinds, exclude_self } => {
+            let mut m = serde_json::Map::new();
+            if let Some(v) = since {
+                m.insert("since".into(), json!(v));
+            }
+            if let Some(v) = limit {
+                m.insert("limit".into(), json!(v));
+            }
+            if !kinds.is_empty() {
+                m.insert("kinds".into(), json!(kinds));
+            }
+            if *exclude_self {
+                m.insert("excludeSelf".into(), json!(true));
+            }
+            ("events.poll", m)
+        }
+    };
+    cl.call(method, Json::Object(p))
+}
+
+pub fn lease(g: &Global, c: &LeaseCmd) -> CliResult<Report> {
+    let cl = client(g, &project::find(g.project.as_deref())?)?;
+    let (method, p) = match c {
+        LeaseCmd::Acquire { scope, ttl, reason } => {
+            let mut m = serde_json::Map::new();
+            m.insert("scope".into(), json!(scope));
+            if let Some(v) = ttl {
+                m.insert("ttlSecs".into(), json!(v));
+            }
+            if let Some(v) = reason {
+                m.insert("reason".into(), json!(v));
+            }
+            ("lease.acquire", m)
+        }
+        LeaseCmd::Renew { id, scope, ttl } => {
+            let mut m = serde_json::Map::new();
+            if let Some(v) = id {
+                m.insert("leaseId".into(), json!(v));
+            }
+            if let Some(v) = scope {
+                m.insert("scope".into(), json!(v));
+            }
+            if let Some(v) = ttl {
+                m.insert("ttlSecs".into(), json!(v));
+            }
+            ("lease.renew", m)
+        }
+        LeaseCmd::Release { id, scope, all, force } => {
+            let mut m = serde_json::Map::new();
+            if let Some(v) = id {
+                m.insert("leaseId".into(), json!(v));
+            }
+            if let Some(v) = scope {
+                m.insert("scope".into(), json!(v));
+            }
+            if *all {
+                m.insert("all".into(), json!(true));
+            }
+            if *force {
+                m.insert("force".into(), json!(true));
+            }
+            ("lease.release", m)
+        }
+        LeaseCmd::List { owner, scope } => {
+            let mut m = serde_json::Map::new();
+            if let Some(v) = owner {
+                m.insert("owner".into(), json!(v));
+            }
+            if let Some(v) = scope {
+                m.insert("scope".into(), json!(v));
+            }
+            ("lease.list", m)
+        }
+    };
+    cl.call(method, Json::Object(p))
 }

@@ -93,6 +93,8 @@ FindObjectOfType: Возвращает первый найденный комп�
 # public static T[] FindObjectsOfType<T>() where T : Component
 # public static T[] FindObjectsOfType<T>(bool includeInactive) where T : Component
 FindObjectsOfType: Возвращает все компоненты типа `T` в сцене (без сортировки). По умолчанию неактивные объекты не учитываются; `includeInactive: true` включает их.
+GetEntityId: Возвращает типизированный идентификатор `EntityId` объекта.
+DontDestroyOnLoad: Помечает объект так, чтобы он не уничтожался при загрузке новой сцены в режиме `LoadSceneMode.Single`.
 
 @@ ZEngine.GameObject
 # sealed class GameObject : Object
@@ -875,7 +877,11 @@ height: Высота игрового экрана в пикселях.
 # public static bool fullScreen { set; }
 fullScreen: Включает или выключает полноэкранный режим (только запись). Действует в автономном плеере; Game view редактора это значение игнорирует.
 # public static void SetResolution(int width, int height, bool fullscreen)
-SetResolution: Запрашивает разрешение окна `width`×`height` и полноэкранный режим. Действует в автономном плеере; в редакторе игнорируется.
+SetResolution: Запрашивает разрешение окна `width`×`height` и полноэкранный режим (`bool` или `FullScreenMode`). Действует в автономном плеере; в редакторе игнорируется.
+safeArea: Безопасная прямоугольная область экрана в пикселях.
+fullScreenMode: Режим окна игры (`ExclusiveFullScreen`, `FullScreenWindow`, `MaximizedWindow`, `Windowed`).
+currentResolution: Текущее разрешение и частота обновления активного монитора.
+resolutions: Список поддерживаемых разрешений монитора.
 
 @@ ZEngine.Cursor
 # static class Cursor
@@ -979,6 +985,9 @@ supportsComputeShaders: `true`, если поддерживаются вычис
 operatingSystem: Строка версии операционной системы.
 # public static int processorCount { get; }
 processorCount: Количество логических процессоров.
+supportsRayTracing: `true`, если графическое устройство поддерживает трассировку лучей.
+supportsInlineRayTracing: `true`, если устройство поддерживает inline ray tracing (`RayQuery` / `TraceRayInline`).
+supportsRayTracingShaders: `true`, если поддерживаются шейдеры `.raytrace`.
 
 @@ ZEngine.QualitySettings
 # static class QualitySettings
@@ -986,6 +995,10 @@ summary: Настройки качества, доступные из скрип
 members:
 # public static int vSyncCount { get; set; }
 vSyncCount: Вертикальная синхронизация: 0 — выключена, любое другое значение — включена (по умолчанию 1).
+antiAliasing: Глобальный режим сглаживания проекта (`Off`, `FXAA`, `SMAA`, `FastTAA`, `TAA` или `Default`).
+streamingMipmapsActive: Включает или выключает стриминг мип-уровней текстур.
+streamingMipmapsMemoryBudget: Бюджет памяти GPU для стриминга мип-уровней в мегабайтах.
+streamingMipmapsMaxLevelReduction: Максимальное число отбрасываемых старших мип-уровней при нехватке бюджета.
 
 @@ ZEngine.Input
 # static class Input

@@ -104,7 +104,7 @@ public class Particles : MonoBehaviour
 }
 ```
 
-> `ComputeBuffer` требует GPU-устройство (в batch mode недоступен) и освобождается вызовом `Release()`/`Dispose()`.
+> `ComputeBuffer` требует GPU-устройство (в batch mode недоступен) и освобождается вызовом `Release()`/`Dispose()`. В веб-сборках чтение синхронным `GetData` недоступно — используйте [[Rendering-AsyncGPUReadback|AsyncGPUReadback]].
 
 ## Звук
 
@@ -149,7 +149,9 @@ public class HeroAnimation : MonoBehaviour
   ([[ParticleSystem]]).
 * **Тайлмапы**: [[ZEngine.Tilemaps]]. Ячейки слоя хранятся в пространстве его объекта.
 * **Навигация**: [[ZEngine.AI]]; **Timeline**: [[ZEngine.Timeline]].
-* **Постобработка**: компонент `PostProcess` на объекте камеры (экспозиция, тонмаппинг, bloom, виньетка, цвет).
+* **Постобработка**: компонент `PostProcess` (и [[Rendering-Volume|Volume]]) — экспозиция, тонмаппинг (`AgX` по умолчанию, `ACES Fitted`, `Reinhard`), 6-уровневая пирамида bloom с подавлением Karis, SSAO, SSR с размытием, SSRTGI, экранные контактные тени, виньетка, искажение линзы, цвет; сглаживание `Off`/`FXAA`/`SMAA`/`FastTAA`/`TAA` (FSR 3.1).
+* **Экран и курсор**: `Screen.fullScreenMode` ([[FullScreenMode]]), `Screen.resolutions` ([[Resolution]]), `Cursor.lockState`.
+* **Профилирование**: [[ZEngine.Profiling]] (`Profiler`, `ProfilerMarker`, `ProfilerRecorder`, `CustomSampler`).
 
 ```csharp
 using ZEngine;

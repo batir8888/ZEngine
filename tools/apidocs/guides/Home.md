@@ -54,6 +54,7 @@ public class Spinner : MonoBehaviour
 | ECS и трансформации | [[ZEngine.Entities]] | [[Entities-World\|World]] · [[Entities-EntityManager\|EntityManager]] · [[Entities-SystemBase\|SystemBase]] · [[Transforms-LocalTransform\|LocalTransform]] |
 | Jobs, Burst, коллекции | [[ZEngine.Jobs]] | [[Jobs-IJob\|IJob]] · [[Jobs-IJobParallelFor\|IJobParallelFor]] · [[Collections-NativeArray-T\|NativeArray&lt;T&gt;]] · [[Burst-BurstCompileAttribute\|BurstCompile]] |
 | Моделирование | [[ZEngine.Modeling]] | [[Modeling-ModelSession\|ModelSession]] · [[Modeling-ModelTools\|ModelTools]] |
+| Профилирование | [[ZEngine.Profiling]] | [[Profiling-Profiler\|Profiler]] · [[Profiling-ProfilerMarker\|ProfilerMarker]] · [[Profiling-ProfilerRecorder\|ProfilerRecorder]] · [[Profiling-CustomSampler\|CustomSampler]] |
 | Навигация | [[ZEngine.AI]] | [[AI-NavMeshAgent\|NavMeshAgent]] · [[AI-NavMesh\|NavMesh]] · [[AI-NavMeshSurface\|NavMeshSurface]] |
 | Тайлмапы | [[ZEngine.Tilemaps]] | [[Tilemaps-Tilemap\|Tilemap]] · [[TileBase]] · [[Grid]] |
 | Input System | [[ZEngine.InputSystem]] | [[InputSystem-InputAction\|InputAction]] · [[InputSystem-InputActionAsset\|InputActionAsset]] |

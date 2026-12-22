@@ -608,7 +608,7 @@ pub fn run_player(g: &Global, r: &RunArgs, out: &Out) -> CliResult<Report> {
     if let Some(f) = r.fps {
         args.extend(["--fps".into(), f.to_string().into()]);
     }
-    let session = std::env::var("ZENGINE_SESSION").ok().and_then(|s| zengine_remote::discovery::sanitize_session(&s));
+    let session = g.session.as_deref().and_then(zengine_remote::discovery::sanitize_session);
     let log_file = g.log_file.as_deref().map(abs).unwrap_or_else(|| {
         let base = if r.server { "server" } else { "player" };
         let name = match &session {

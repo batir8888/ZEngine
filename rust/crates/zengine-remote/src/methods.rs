@@ -44,6 +44,10 @@ pub const PLAYER_SCENE_METHODS: &[&str] = &[
     "prefab.instantiate",
 ];
 
+/// Profiling and diagnostic methods a running game answers (`zengine profile ... --game`).
+pub const PLAYER_PROFILE_METHODS: &[&str] =
+    &["profile.capture", "profile.trace", "profile.recording", "memory.live", "render.rdoc_capture"];
+
 pub struct Param {
     pub name: &'static str,
     /// JSON type: string, boolean, integer, object, array, any.

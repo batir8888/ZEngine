@@ -82,6 +82,62 @@ pub fn run(g: &Global, cmd: &SceneCmd, _out: &Out) -> CliResult<Report> {
         }
         SceneCmd::Component(c) => component(c)?,
         SceneCmd::Validate { file, s } => ("scene.validate", json!({"scene": file.as_deref().or(s.scene.as_deref())})),
+        SceneCmd::Batch { ops, label, defer_save, s, w } => {
+            let text = if ops.trim_start().starts_with('[') {
+                ops.clone()
+            } else {
+                let path = ops.strip_prefix('@').unwrap_or(ops.as_str());
+                std::fs::read_to_string(path).map_err(|e| {
+                    crate::exit::CliError::new(Kind::NotFound, format!("Cannot read batch ops file '{path}': {e}"))
+                })?
+            };
+            let parsed: Json = serde_json::from_str(&text)
+                .map_err(|e| crate::exit::CliError::new(Kind::Usage, format!("Invalid batch ops JSON: {e}")))?;
+            if !parsed.is_array() {
+                return err(Kind::Usage, "batch ops must be a JSON array of {method, params?}");
+            }
+            let mut p = Map::new();
+            p.insert("ops".into(), parsed);
+            if let Some(sc) = &s.scene {
+                p.insert("scene".into(), json!(sc));
+            }
+            if let Some(lb) = label {
+                p.insert("label".into(), json!(lb));
+            }
+            if *defer_save {
+                p.insert("deferSave".into(), json!(true));
+            }
+            if w.dry_run {
+                p.insert("dryRun".into(), json!(true));
+            }
+            let root = crate::project::find(g.project.as_deref())?;
+            return crate::cmd::live::client(g, &root)?.call("batch.apply", Json::Object(p));
+        }
+        SceneCmd::Shard { no_prune, s } => {
+            let mut p = Map::new();
+            if let Some(sc) = &s.scene {
+                p.insert("scene".into(), json!(sc));
+            }
+            if *no_prune {
+                p.insert("prune".into(), json!(false));
+            }
+            let root = crate::project::find(g.project.as_deref())?;
+            return crate::cmd::live::client(g, &root)?.call("scene.shard", Json::Object(p));
+        }
+        SceneCmd::MergeShards { no_save, s, w } => {
+            let mut p = Map::new();
+            if let Some(sc) = &s.scene {
+                p.insert("scene".into(), json!(sc));
+            }
+            if *no_save {
+                p.insert("save".into(), json!(false));
+            }
+            if w.dry_run {
+                p.insert("dryRun".into(), json!(true));
+            }
+            let root = crate::project::find(g.project.as_deref())?;
+            return crate::cmd::live::client(g, &root)?.call("scene.merge_shards", Json::Object(p));
+        }
     };
     run_method(g, method, params)
 }

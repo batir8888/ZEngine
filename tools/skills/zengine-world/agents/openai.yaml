@@ -1,0 +1,4 @@
+interface:
+  display_name: "Мир, Terrain, NavMesh и 2D"
+  short_description: "Terrain со сплатмапом/LOD, FoliageInstancer, WorldStreamer, NavMesh, Tilemap и Light2D"
+  default_prompt: "Используй $zengine-world, чтобы настроить Terrain с 4-слойным сплатмапом, FoliageInstancer, WorldStreamer и запечь NavMesh."

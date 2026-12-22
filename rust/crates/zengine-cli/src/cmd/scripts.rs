@@ -15,8 +15,12 @@ use super::{batch, live};
 
 pub fn run(g: &Global, s: &ScriptsCmd, out: &Out) -> CliResult<Report> {
     match s {
-        ScriptsCmd::Compile { platform, strict } => {
-            live::run_scripts_method(g, "scripts.compile", json!({"platform": platform.name(), "strict": strict}), out)
+        ScriptsCmd::Compile { platform, strict, check_only } => {
+            let mut params = json!({"platform": platform.name(), "strict": strict});
+            if *check_only {
+                params["checkOnly"] = json!(true);
+            }
+            live::run_scripts_method(g, "scripts.compile", params, out)
         }
         ScriptsCmd::Eval { code, file } => {
             let code = match (code, file) {

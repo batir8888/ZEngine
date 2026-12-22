@@ -208,6 +208,24 @@ pub const META: &[Meta] = &[
         errors: &[P, ProjectInvalid, NotFound, ValidationFailed],
     },
     Meta {
+        path: "scene batch",
+        mode: Live,
+        writes: true,
+        errors: &[P, Unreachable, RemoteDisabled, NotFound, ValidationFailed, Timeout],
+    },
+    Meta {
+        path: "scene shard",
+        mode: Live,
+        writes: true,
+        errors: &[P, Unreachable, RemoteDisabled, NotFound, Timeout],
+    },
+    Meta {
+        path: "scene merge-shards",
+        mode: Live,
+        writes: true,
+        errors: &[P, Unreachable, RemoteDisabled, NotFound, ValidationFailed, Timeout],
+    },
+    Meta {
         path: "prefab create",
         mode: Offline,
         writes: true,
@@ -418,6 +436,15 @@ pub const META: &[Meta] = &[
         writes: false,
         errors: &[P, Unreachable, RemoteDisabled, Timeout],
     },
+    Meta { path: "agent register", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "agent heartbeat", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "agent unregister", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "agent list", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "agent events", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "lease acquire", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "lease renew", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "lease release", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "lease list", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
 ];
 
 /// The control-server method of each command that runs live: always (mode `live`), or with `--live` and for
@@ -536,9 +563,25 @@ pub const RPC: &[(&str, &str)] = &[
     ("schema api", "schema.api"),
 ];
 
+/// Multi-agent control-server methods exposed via `discover_with_multi_agent()` rather than `methods::METHODS`.
+pub const MULTI_AGENT_RPC: &[(&str, &str)] = &[
+    ("scene batch", "batch.apply"),
+    ("scene shard", "scene.shard"),
+    ("scene merge-shards", "scene.merge_shards"),
+    ("agent register", "agent.register"),
+    ("agent heartbeat", "agent.heartbeat"),
+    ("agent unregister", "agent.unregister"),
+    ("agent list", "agent.list"),
+    ("agent events", "events.poll"),
+    ("lease acquire", "lease.acquire"),
+    ("lease renew", "lease.renew"),
+    ("lease release", "lease.release"),
+    ("lease list", "lease.list"),
+];
+
 /// The control-server method of a command.
 pub fn rpc(path: &str) -> Option<&'static str> {
-    RPC.iter().find(|(p, _)| *p == path).map(|(_, m)| *m)
+    RPC.iter().chain(MULTI_AGENT_RPC.iter()).find(|(p, _)| *p == path).map(|(_, m)| *m)
 }
 
 #[cfg(test)]
@@ -781,6 +824,13 @@ mod tests {
             if m.name != "rpc.discover" {
                 assert!(RPC.iter().any(|(_, x)| *x == m.name), "method {} has no command", m.name);
             }
+        }
+        let doc = zengine_remote::server::discover_with_multi_agent();
+        let all: Vec<&str> =
+            doc["methods"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str()).collect();
+        for (path, method) in MULTI_AGENT_RPC {
+            assert!(meta(path).is_some(), "MULTI_AGENT_RPC entry `{path}` is not a command");
+            assert!(all.contains(method), "`{path}` calls unknown multi-agent method {method}");
         }
     }
 }

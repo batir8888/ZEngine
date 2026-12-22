@@ -12,7 +12,7 @@
 ## Canvas-UI
 
 Элементы — обычные объекты с `RectTransform` под `Canvas`. Меню **GameObject → UI** создаёт Canvas, Panel, Text,
-Image, Button, Toggle, Slider. Canvas масштабируется по размеру экрана (`ScaleWithScreenSize`).
+Image, Button, Toggle, Slider, Dropdown. Canvas масштабируется по размеру экрана (`ScaleWithScreenSize`).
 Текст рисуется встроенным шрифтом (Latin + кириллица) или любым `.ttf` из проекта.
 
 ```csharp
@@ -38,7 +38,7 @@ public class HudMenu : MonoBehaviour
 ```
 
 Типы: [[UI-Canvas|Canvas]], [[UI-RectTransform|RectTransform]], [[UI-Text|Text]], [[UI-Image|Image]],
-[[UI-Button|Button]], [[UI-Toggle|Toggle]], [[UI-Slider|Slider]], [[UI-EventSystem|EventSystem]].
+[[UI-Button|Button]], [[UI-Toggle|Toggle]], [[UI-Slider|Slider]], [[UI-Dropdown|Dropdown]], [[UI-EventSystem|EventSystem]].
 
 ## UI Toolkit
 

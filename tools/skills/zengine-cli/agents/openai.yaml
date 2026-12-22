@@ -1,0 +1,4 @@
+interface:
+  display_name: "CLI ZEngine"
+  short_description: "Управление проектами, сценами, кодом, агентами и профайлингом через zengine"
+  default_prompt: "Используй $zengine-cli, чтобы проверить сцены и скрипты проекта, скомпилировать код и снять скриншот в headless-запуске."

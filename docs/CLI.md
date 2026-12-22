@@ -11,8 +11,7 @@
 План и его история — в [CLI-PLAN.md](CLI-PLAN.md) (реализованы все пять этапов). Справочник всех команд и флагов —
 [CLI-REFERENCE.md](CLI-REFERENCE.md): он генерируется `zengine commands --markdown`, тест проверяет, что он актуален.
 Агентам: `zengine skill show` печатает инструкцию, `zengine skill install` кладёт её в проект.
-Для создания и проверки 3D-ассетов в Codex есть отдельный [скилл zengine-modeling](../tools/skills/zengine-modeling/SKILL.md)
-с рецептом полой вазы и скриптом, который проверяет сетку и рендерит листы видов.
+Для создания и проверки 3D-ассетов и других подсистем есть набор скиллов в [tools/skills/](../tools/skills/README.md) (CLI, скриптинг/ECS, графика, физика, UI, анимация, звук, мир/навигация/тайлмапы, сборка/тесты/профайлинг, [моделирование](../tools/skills/zengine-modeling/SKILL.md)).
 
 ## Контракт вывода
 
@@ -63,7 +62,10 @@
 | `--log-file <PATH>` | файл журнала дочернего процесса |
 | `--editor <EXE>`, `--player <EXE>` | путь к `zengine-editor` / `zengine-player` (`ZENGINE_EDITOR`, `ZENGINE_PLAYER`); по умолчанию рядом с `zengine`, затем `PATH` |
 | `--live` | выполнить команду `scene`/`prefab`/`asset`/`model`/`project`/`scripts`/`cmd`/`schema`/`test list`/`profile` в запущенном редакторе (его открытая сцена, несохранённое состояние); у других команд — `USAGE` |
-| `--game` | выполнить команду `scene`/`prefab instantiate` в игре, запущенной `zengine run --remote` (её играющая сцена, ничего не сохраняется) |
+| `--game` | выполнить команду `scene`/`prefab instantiate`/`profile` в игре, запущенной `zengine run --remote` (правка сцены не сохраняется) |
+| `--session <NAME>` | имя изолированной сессии плеера (`ZENGINE_SESSION`, `Temp/ZEngineRemote.player.<NAME>.json`, `Logs/player.<NAME>.log`) |
+| `--agent <ID>` | идентификатор агента (`ZENGINE_AGENT`, заголовок `X-ZEngine-Agent` для блокировок, событий, выборочного undo и `checkOnly`) |
+| `--if-match-rev <REV>` | оптимистичная проверка ревизии сцены (`ZENGINE_IF_MATCH_REV`, заголовок `X-ZEngine-If-Match-Rev`) |
 
 ## Команды
 
@@ -192,7 +194,7 @@ CLI запускает скрытый `zengine-editor --project P --rpc <мет�
 
 | Команда | Метод | Что делает |
 |---|---|---|
-| `scripts compile [--platform editor\|windows\|linux] [--strict]` | `scripts.compile` | компиляция; `data.diagnostics` — **все** ошибки и предупреждения `{file, line, col, endLine, endCol, severity, id, message, assembly}`, ошибки первыми (текст журнала обрезается на 100, список — нет); ошибки также в `errors[]`; код 5. Предупреждения сборок, не изменившихся с прошлой компиляции, тоже входят в список, поэтому `--strict` (предупреждения — ошибки) стабилен. `editor` — сборки редактора (в живом редакторе — фоновая компиляция, ответ после загрузки нового кода; в Play Mode — `USAGE`); `windows`/`linux` — define-символы плеера, в `Temp/ScriptCheck/<платформа>`, сборки редактора не трогаются |
+| `scripts compile [--platform editor\|windows\|linux] [--strict] [--check-only]` | `scripts.compile` | компиляция; `data.diagnostics` — **все** ошибки и предупреждения `{file, line, col, endLine, endCol, severity, id, message, assembly}`, ошибки первыми (текст журнала обрезается на 100, список — нет); ошибки также в `errors[]`; код 5. Предупреждения сборок, не изменившихся с прошлой компиляции, тоже входят в список, поэтому `--strict` (предупреждения — ошибки) стабилен. `editor` — сборки редактора (в живом редакторе — фоновая компиляция, ответ после загрузки нового кода; в Play Mode — `USAGE`); `--check-only` проверяет сборку в `Temp/ScriptCheck/<agentId>` без замены живых сборок; `windows`/`linux` — define-символы плеера, в `Temp/ScriptCheck/<платформа>`, сборки редактора не трогаются |
 | `scripts eval <CODE>` / `--file F` | `scripts.eval` | C# в редакторе на главном потоке. Выражение (`1 + 2`) или операторы, последняя строка которых — выражение без `;` или которые делают `return`; ведущие `using` допустимы, `ZEngine`, `ZEngineEditor`, `System.Linq` и др. подключены. Типы проекта — те самые, что загрузил редактор (`FindObjectsByType<MyScript>` находит живые объекты). `data.result` — значение в JSON (объекты движка — `{type, name, id}`), `data.type`, `data.text`; записи журнала — в stderr (`data.logs` в живом режиме). Ошибка компиляции фрагмента — код 5, место — `eval(строка,колонка)`; исключение — `RUN_FAILED` с `data.exception` |
 | `scripts new <NAME> [--template T] [--dir DIR] [--dry-run]` | `scripts.new` | скрипт из шаблона Create > Scripting: `monobehaviour` (по умолчанию), `empty`, `interface`, `edit-mode-test`, `play-mode-test`, `scriptableobject`, `assembly-definition`, `test-assembly` или шаблон `Assets/ScriptTemplates`; файл и `.meta`, по умолчанию в `Assets/Scripts` (тесты Edit Mode — в `Assets/Editor/Tests`, чтобы `test run` их запускал; Play Mode — в `Assets/Tests`) |
 | `scripts solution` | — | `.csproj` на каждую сборку скриптов, `.sln` и `.slnx` для IDE (offline; нужен `ZEngine.dll`) |
@@ -241,15 +243,19 @@ zengine cmd run level.spawn --arg count=3 --arg start=1,0,0
 | `editor logs [--follow] [--level L] [--since SEQ] [--limit N]` | `editor.logs` | записи журнала с номерами `seq` (`data.last` — для следующего `--since`); `--follow` печатает новые до выхода редактора или `--timeout`; без редактора — конец `Logs/editor.log` |
 | `editor screenshot <PNG> [--view scene\|game]` | `editor.screenshot` | снимок окна редактора после следующего кадра |
 | `editor command "<CMD>"` | `editor.command` | команда автоматизации (`play`, `save`, `open-scene:…`, `tool:…` — как шаг `command` у `editor script`); без структурированного результата, неизвестная — `NOT_FOUND` |
-| `editor undo` / `redo` / `save [--all]` / `select <OBJ>…` | `editor.undo/redo/save/select` | `--all` сохраняет и настройки проекта |
+| `editor undo [--scene S]` / `redo [--scene S]` / `save [--all]` / `select <OBJ>…` | `editor.undo/redo/save/select` | `--all` сохраняет и настройки проекта; с `--agent` `undo`/`redo` выборочно откатывают правку этого агента, `--scene` выбирает сцену из кэша |
 | `scene open <SCENE> [--save\|--force]` / `scene save [PATH]` | `scene.open/save` | открыть сцену / сохранить (или «сохранить как») |
+| `scene batch <OPS\|@FILE> [--scene S] [--label L] [--defer-save] [--dry-run]` | `batch.apply` | атомарно выполнить до 256 операций `{method, params?}` над сценой одним шагом Undo |
+| `scene shard [--scene S] [--no-prune]` / `scene merge-shards [--scene S] [--no-save] [--dry-run]` | `scene.shard` / `scene.merge_shards` | разделить сцену на шарды подкорней (`<scene>.d/`) или собрать обратно с проверкой уникальности ID |
+| `agent register/heartbeat/unregister/list/events` | `agent.*` / `events.poll` | реестр активных агентов и поток событий изменений рабочей области (работает вне главного потока) |
+| `lease acquire/renew/release/list` | `lease.*` | TTL-блокировки областей (`scene:<path>[#<obj>]`, `asset:<path>`, `settings[:<key>]`, `scripts`) |
 | `play start` / `stop` / `pause` / `resume` / `step [N]` / `status` | `play.*` | Play Mode; `play start` при ошибках компиляции — `COMPILE_ERRORS` |
-| `profile capture [--frames N] [--out CSV]` | `profile.capture` | выборки профайлера (CSV), после N кадров |
-| `profile trace --out JSON` | `profile.trace` | экспорт последних CPU- и GPU-пролётов в формат Chrome Trace / Perfetto JSON |
-| `profile recording --out JSON` | `profile.recording` | сохранение снимка истории профайлера в `.zprof.json` |
+| `profile capture [--frames N] [--out CSV]` | `profile.capture` | выборки профайлера (CSV); работает в редакторе и с `--game` в плеере (плеер возвращает текущие выборки сразу) |
+| `profile trace --out JSON` | `profile.trace` | экспорт последних CPU- и GPU-пролётов в формат Chrome Trace / Perfetto JSON (редактор и `--game`) |
+| `profile recording --out JSON` | `profile.recording` | сохранение снимка истории профайлера в `.zprof.json` (редактор и `--game`) |
 | `profile compare <BASE> <NEW>` | — | офлайн-сравнение двух файлов `.zprof.json` (avg, p95, p99, GPU и дельты дорожек) |
-| `profile memory` | `memory.live` | живое потребление RAM, разбивка GPU-памяти по категориям и теги нативной памяти |
-| `profile rdoc-capture` | `render.rdoc_capture` | запуск захвата кадра в RenderDoc (если RenderDoc подключён к процессу) |
+| `profile memory` | `memory.live` | живое потребление RAM, разбивка GPU-памяти по категориям и теги нативной памяти (редактор и `--game`) |
+| `profile rdoc-capture` | `render.rdoc_capture` | запуск захвата кадра в RenderDoc (если RenderDoc подключён к процессу; редактор и `--game`) |
 
 Команды `scene`, `prefab`, `asset` и `project info/settings` с `--live` вызывают методы `scene.*`, `object.*`,
 `component.*`, `prefab.*`, `asset.*`, `project.*` (соответствие — поле `rpc` в `zengine commands --json`). Это тот же
@@ -274,17 +280,17 @@ zengine cmd run level.spawn --arg count=3 --arg start=1,0,0
 ### Совместная работа нескольких агентов
 
 Если несколько агентов работают с одним редактором или проектом одновременно:
-* `ZENGINE_AGENT=<id>` — идентификатор агента (передаётся заголовком `X-ZEngine-Agent` или параметром `agentId`);
-* `ZENGINE_IF_MATCH_REV=<rev>` — оптимистичная проверка ревизии сцены (заголовок `X-ZEngine-If-Match-Rev` или параметр `ifMatchRev`);
-* `ZENGINE_SESSION=<имя>` — изоляция параллельных экземпляров плеера (`Temp/ZEngineRemote.player.<имя>.json`, `Logs/player.<имя>.log`);
-* методы JSON-RPC сервера управления:
-  * `batch.apply` — атомарный пакет до 256 операций над сценой (с `dryRun`, `deferSave`, `label`, `scene`);
-  * `lease.acquire` / `lease.renew` / `lease.release` / `lease.list` — временные блокировки областей (scope leases, TTL 5–3600 с);
-  * `agent.register` / `agent.heartbeat` / `agent.unregister` / `agent.list` — реестр активных агентов;
-  * `events.poll` — кольцевой поток событий (`since`, `limit`, `kinds`, `excludeSelf`);
-  * `scene.shard` / `scene.merge_shards` — разделение и слияние шардированных сцен;
-  * `scripts.compile` с `checkOnly: true` — изолированная проверка компиляции в `Temp/ScriptCheck/<agentId>` без замены живых сборок;
-  * выборочные `editor.undo` / `editor.redo` по `agentId` и ревизии по секциям в `project.settings.get`/`set`.
+* `--agent <ID>` / `ZENGINE_AGENT=<id>` — идентификатор агента (передаётся заголовком `X-ZEngine-Agent` или параметром `agentId`);
+* `--if-match-rev <REV>` / `ZENGINE_IF_MATCH_REV=<rev>` — оптимистичная проверка ревизии сцены (заголовок `X-ZEngine-If-Match-Rev` или параметр `ifMatchRev`);
+* `--session <NAME>` / `ZENGINE_SESSION=<имя>` — изоляция параллельных экземпляров плеера (`Temp/ZEngineRemote.player.<имя>.json`, `Logs/player.<имя>.log`);
+* готовые команды CLI и соответствующие методы JSON-RPC сервера управления:
+  * `scene batch <OPS|@FILE>` (`batch.apply`) — атомарный пакет до 256 операций над сценой (с `--dry-run`, `--defer-save`, `--label`, `--scene`);
+  * `lease acquire/renew/release/list` (`lease.*`) — временные блокировки областей (TTL 5–3600 с);
+  * `agent register/heartbeat/unregister/list` (`agent.*`) — реестр активных агентов;
+  * `agent events` (`events.poll`) — кольцевой поток событий (`--since`, `--limit`, `--kind`, `--exclude-self`);
+  * `scene shard` / `scene merge-shards` (`scene.shard` / `scene.merge_shards`) — разделение и слияние шардированных сцен;
+  * `scripts compile --check-only` (`checkOnly: true`) — изолированная проверка компиляции в `Temp/ScriptCheck/<agentId>` без замены живых сборок;
+  * `editor undo/redo [--scene S]` с `--agent` — выборочный откат/повтор по агенту; ревизии по секциям в `project.settings.get`/`set`.
 
 ## Запущенная игра
 
@@ -303,7 +309,7 @@ zengine cmd run level.spawn --arg count=3 --arg start=1,0,0
 | `player stop` | `player.quit` | выход (как `Application.Quit`), ждёт завершения процесса |
 | `scene tree/get/find/create/delete/rename/reparent/duplicate/set-active/set-tag/component …`, `prefab instantiate` с `--game` | `scene.tree`, `object.*`, `component.*`, `prefab.instantiate` | тот же код, что offline и в редакторе, на играющей сцене; ничего не сохраняется, Undo нет, `--dry-run` и `--scene` не поддерживаются |
 
-Сервер управления плеера также обрабатывает методы профайлинга `profile.capture`, `profile.trace`, `profile.recording`, `memory.live` и `render.rdoc_capture` напрямую по JSON-RPC (с флагом `--session` / `ZENGINE_SESSION` можно запускать несколько плееров параллельно).
+Сервер управления плеера также обрабатывает команды профайлинга напрямую (`zengine profile capture/trace/recording/memory/rdoc-capture --game`; с `--session` / `ZENGINE_SESSION` можно запускать несколько плееров параллельно).
 
 ## Примеры
 

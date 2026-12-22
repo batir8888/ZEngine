@@ -1,0 +1,4 @@
+interface:
+  display_name: "Скриптинг в ZEngine"
+  short_description: "C# 15, жизненный цикл, сериализация, Jobs/Burst, ECS и ZEngineEditor"
+  default_prompt: "Используй $zengine-scripting, чтобы написать MonoBehaviour и ECS-систему на C# для ZEngine и проверить компиляцию."

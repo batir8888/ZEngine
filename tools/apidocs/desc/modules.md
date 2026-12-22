@@ -183,6 +183,7 @@ Move: Сдвигает агента на `offset` (мировые координ
 CompleteOffMeshLink: Завершает проход по `OffMeshLink`: переносит агента в конец связи и продолжает путь. Нужен при `autoTraverseOffMeshLink = false`.
 # public void SetAreaCost(int areaIndex, float cost)
 SetAreaCost: Задаёт стоимость области `areaIndex`; вызывает `NavMesh.SetAreaCost` и действует глобально, а не только для этого агента.
+updateUpAxis: Ориентирует ось вверх агента по нормали поверхности (для 2D-режима или наклонов).
 
 @@ ZEngine.AI.NavMeshHit
 # struct NavMeshHit
@@ -316,6 +317,8 @@ BuildNavMesh: Запекает сетку этой поверхности сей
 UpdateNavMesh: Перестраивает сетку; то же, что `BuildNavMesh()`, но без результата.
 # public void RemoveData()
 RemoveData: Удаляет запечённые данные поверхности (сетка в памяти и ссылка на `.navmesh` очищаются).
+cellSize: Размер вокселя/ячейки при построении навмеша.
+is2D: Включает режим построения навмеша в плоскости XY для 2D-игр.
 
 @@ ZEngine.AI.OffMeshLink
 # sealed class OffMeshLink : Component
@@ -611,6 +614,7 @@ totalTimeMs: Время сборки, мс, на момент вызова ко�
 totalWarnings: Число предупреждений; в текущей реализации не заполняется и остаётся 0.
 # public string[] scenes
 scenes: Сцены сборки в порядке индексов из Build Settings (пути относительно проекта).
+profile: Имя профиля сборки из Build Profiles.
 
 @@ ZEngine.Build.IOrderedCallback
 # interface IOrderedCallback
