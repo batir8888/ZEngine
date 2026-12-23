@@ -2409,6 +2409,10 @@ impl Device {
         self.inner.compact_storage
     }
 
+    pub fn supports_indirect_first_instance(&self) -> bool {
+        self.inner.max_draws > 1
+    }
+
     pub fn bindless_index(&self, v: &View) -> Option<u32> {
         let bindless = self.inner.bindless.as_ref()?;
         if v.inner.sampled == vk::ImageView::null() || v.desc().dimension != Dimension::D2 || v.inner.layers.len() != 1

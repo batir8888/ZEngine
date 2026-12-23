@@ -301,12 +301,83 @@ impl<B: OwnBackend> Grown<B> {
     }
 }
 
+const TEXEL_ATLAS_WIDTH: u32 = 512;
+
+/// 512-wide `Rgba16Float` 2D texture holding sky (row 0, 512 texels) and material tiles (rows 1+) for L1 texture
+/// cache access on the GPU (G-11.4), uploaded incrementally by dirty rows.
+struct TexelAtlas<B: OwnBackend> {
+    view: Option<Arc<B::View>>,
+    rows: u32,
+    written: usize,
+    stage: Vec<[u16; 4]>,
+}
+
+impl<B: OwnBackend> Default for TexelAtlas<B> {
+    fn default() -> Self {
+        Self { view: None, rows: 0, written: 0, stage: Vec::new() }
+    }
+}
+
+impl<B: OwnBackend> TexelAtlas<B> {
+    fn ensure_rows(&mut self, device: &B::Device, total_texels: usize) -> Result<bool, String> {
+        let need_rows = (total_texels as u32).div_ceil(TEXEL_ATLAS_WIDTH).max(1);
+        if self.view.is_some() && need_rows <= self.rows {
+            return Ok(false);
+        }
+        let rows = need_rows.next_power_of_two();
+        let desc = TextureDesc::d2(TEXEL_ATLAS_WIDTH, rows, Format::Rgba16Float, Usage::SAMPLED);
+        let tex = device.create_texture(&desc)?;
+        let view = Arc::new(device.create_view(&tex, &whole(&desc))?);
+        self.view = Some(view);
+        self.rows = rows;
+        self.written = 0;
+        Ok(true)
+    }
+
+    fn upload_sky(&mut self, list: &mut B::CommandList, sky: &[[f32; 4]]) -> Result<(), String> {
+        let Some(view) = self.view.as_ref() else { return Ok(()) };
+        self.stage.clear();
+        self.stage.resize(TEXEL_ATLAS_WIDTH as usize, [0; 4]);
+        for (dst, src) in self.stage.iter_mut().zip(sky.iter().take(TEXEL_ATLAS_WIDTH as usize)) {
+            *dst = src.map(zengine_math::f16_bits);
+        }
+        list.write_texture_box(view, [0, 0, 0], [TEXEL_ATLAS_WIDTH, 1, 1], bytemuck::cast_slice(&self.stage))
+    }
+
+    fn upload_tiles(&mut self, list: &mut B::CommandList, texels: &[[f32; 4]], from: usize) -> Result<(), String> {
+        if from >= texels.len() {
+            return Ok(());
+        }
+        let Some(view) = self.view.as_ref() else { return Ok(()) };
+        let w = TEXEL_ATLAS_WIDTH as usize;
+        let first_tile_row = from / w;
+        let end_tile_row = texels.len().div_ceil(w);
+        let row_count = end_tile_row - first_tile_row;
+        let start_idx = first_tile_row * w;
+        self.stage.clear();
+        self.stage.resize(row_count * w, [0; 4]);
+        for (dst, src) in self.stage.iter_mut().zip(&texels[start_idx..]) {
+            *dst = src.map(zengine_math::f16_bits);
+        }
+        list.write_texture_box(
+            view,
+            [0, 1 + first_tile_row as u32, 0],
+            [TEXEL_ATLAS_WIDTH, row_count as u32, 1],
+            bytemuck::cast_slice(&self.stage),
+        )
+    }
+
+    fn bind(&self) -> OwnBind<'_, B> {
+        self.view.as_deref().map_or(Bind::None, Bind::Texture)
+    }
+}
+
 struct SceneRays<B: OwnBackend> {
     data: RcScene,
     nodes: Grown<B>,
     tris: Grown<B>,
     tile_info: Grown<B>,
-    texels: Grown<B>,
+    texels: TexelAtlas<B>,
     instances: Grown<B>,
     lights: Grown<B>,
     /// Cached per-mesh hardware BLASes keyed by `(mesh_root, opaque)`.
@@ -337,7 +408,7 @@ impl<B: OwnBackend> Default for SceneRays<B> {
             nodes: Grown::default(),
             tris: Grown::default(),
             tile_info: Grown::default(),
-            texels: Grown::default(),
+            texels: TexelAtlas::default(),
             instances: Grown::default(),
             lights: Grown::default(),
             blas_cache: FastMap::default(),
@@ -392,8 +463,8 @@ impl<B: OwnBackend> SceneRays<B> {
     fn upload(&mut self, device: &B::Device, list: &mut B::CommandList, want_tlas: bool) -> Result<(), String> {
         use crate::renderer::rc_scene::GpuNode;
         if self.pending.is_some() {
-            if self.sky_dirty && self.texels.buffer.is_some() {
-                self.texels.write_at(list, 0, &self.sky_texels)?;
+            if self.sky_dirty && self.texels.view.is_some() {
+                self.texels.upload_sky(list, &self.sky_texels)?;
                 self.sky_dirty = false;
             }
             return Ok(());
@@ -408,12 +479,7 @@ impl<B: OwnBackend> SceneRays<B> {
         let (from_n, from_t, from_ti, from_tx) = if rebuilt {
             (0, 0, 0, 0)
         } else {
-            (
-                self.nodes.written,
-                self.tris.written,
-                self.tile_info.written,
-                self.texels.written.saturating_sub(SKY_TEXELS),
-            )
+            (self.nodes.written, self.tris.written, self.tile_info.written, self.texels.written)
         };
         let top_changed = self.placed != d.placed || self.top_nodes != d.top.len() as u32;
         if rebuilt || from_n < d.nodes.len() || top_changed || self.nodes.buffer.is_none() {
@@ -434,14 +500,14 @@ impl<B: OwnBackend> SceneRays<B> {
         self.tile_info.upload(device, list, &d.tile_info, from_ti)?;
 
         let total_texels = SKY_TEXELS + d.texels.len();
-        let grown_tx = self.texels.ensure_capacity::<[f32; 4]>(device, total_texels, SKY_TEXELS)?;
+        let grown_tx = self.texels.ensure_rows(device, total_texels)?;
         if grown_tx || rebuilt || self.sky_dirty {
-            self.texels.write_at(list, 0, &self.sky_texels)?;
+            self.texels.upload_sky(list, &self.sky_texels)?;
             self.sky_dirty = false;
         }
         let from_tx = if grown_tx { 0 } else { from_tx };
         if from_tx < d.texels.len() {
-            self.texels.write_at(list, SKY_TEXELS + from_tx, &d.texels[from_tx..])?;
+            self.texels.upload_tiles(list, &d.texels, from_tx)?;
         }
         self.texels.written = d.texels.len();
         self.pools = d.pools;
@@ -504,7 +570,7 @@ impl<B: OwnBackend> SceneRays<B> {
             self.tris.bind::<GpuTri>(),
             self.instances.bind::<GpuInstance>(),
             self.tile_info.bind::<[u32; 4]>(),
-            self.texels.bind::<[f32; 4]>(),
+            self.texels.bind(),
             self.lights.bind::<GpuLight>(),
             Bind::None,
             if include_tlas { self.tlas.as_deref().map_or(Bind::None, Bind::Accel) } else { Bind::None },

@@ -89,7 +89,9 @@ StructuredBuffer<Node> nodes : register(t0);
 StructuredBuffer<Tri> tris : register(t1);
 StructuredBuffer<Instance> instances : register(t2);
 StructuredBuffer<uint4> tiles : register(t3);
-StructuredBuffer<float4> texels : register(t4);
+// Sky (row 0: 32 x 16 = 512 texels) followed by albedo/emission tile texels in a 512-wide Rgba16Float Texture2D
+// for L1 texture-cache hits and half bandwidth (G-11.4).
+Texture2D<float4> texels : register(t4);
 StructuredBuffer<Light> lights : register(t5);
 StructuredBuffer<float4> rays : register(t6);
 #ifdef ZENGINE_RAY_QUERY
@@ -121,7 +123,7 @@ static const float FLAT_WITHIN = 0.02;
 static const float2 WALL_RATIO = float2(1.25, 2.5);
 static const float2 FLAT_WALL_RATIO = float2(1.15, 1.5);
 static const int MOST_ROUNDS = 32;
-static const uint STACK = 48;
+static const uint STACK = 32;
 static const uint GROUP = 64;
 
 float3 InverseDir(float3 d) {
@@ -169,26 +171,39 @@ float3 ToLocal(Instance i, float4 v) {
     return float3(dot(v, i.inv0), dot(v, i.inv1), dot(v, i.inv2));
 }
 
+float3 ToLocalRows(float4 inv0, float4 inv1, float4 inv2, float4 v) {
+    return float3(dot(v, inv0), dot(v, inv1), dot(v, inv2));
+}
+
 float4 TileAt(uint tile, float2 uv) {
     uint4 t = tiles[tile];
     float2 f = uv - floor(uv);
     uint x = min(uint(f.x * float(t.y)), t.y - 1);
     uint y = min(uint(f.y * float(t.z)), t.z - 1);
-    return texels[SKY_TEXELS + t.x + y * t.y + x];
+    uint idx = SKY_TEXELS + t.x + y * t.y + x;
+    return texels.Load(int3(idx & 511u, idx >> 9u, 0));
+}
+
+float2 UvAtTiling(float2 tiling, uint tri, float u, float v) {
+    Tri t = tris[tri];
+    float w = 1.0 - u - v;
+    return (t.uv01.xy * w + t.uv01.zw * u + t.uv2 * v) * tiling;
 }
 
 float2 UvAt(Instance i, uint tri, float u, float v) {
-    Tri t = tris[tri];
-    float w = 1.0 - u - v;
-    return (t.uv01.xy * w + t.uv01.zw * u + t.uv2 * v) * i.tiling;
+    return UvAtTiling(i.tiling, tri, u, v);
 }
 
 bool AlphaTested(Instance i) {
     return (i.flags & CUTOUT) != 0 && i.albedoTile != NONE;
 }
 
+bool SolidTile(uint albedoTile, float2 tiling, float alpha, float cutoff, uint tri, float u, float v) {
+    return TileAt(albedoTile, UvAtTiling(tiling, tri, u, v)).a * alpha >= cutoff;
+}
+
 bool Solid(Instance i, uint tri, float u, float v) {
-    return TileAt(i.albedoTile, UvAt(i, tri, u, v)).a * i.alpha >= i.cutoff;
+    return SolidTile(i.albedoTile, i.tiling, i.alpha, i.cutoff, tri, u, v);
 }
 
 float3 Intersect(uint i, float3 o, float3 d) {
@@ -391,14 +406,17 @@ void Closest(float3 o, float3 d, float from, float maxT, bool fences, out Hit h0
                 if (SlabBox(instances[k].lo, instances[k].hi, o, inv, h1.t) >= FAR_T) {
                     continue;
                 }
-                Instance i = instances[k];
-                bool tested = AlphaTested(i);
-                float3 oL = ToLocal(i, float4(o, 1.0));
-                float3 dL = ToLocal(i, float4(d, 0.0));
+                uint albedoTile = instances[k].albedoTile;
+                bool tested = (flags & CUTOUT) != 0 && albedoTile != NONE;
+                float4 inv0 = instances[k].inv0;
+                float4 inv1 = instances[k].inv1;
+                float4 inv2 = instances[k].inv2;
+                float3 oL = ToLocalRows(inv0, inv1, inv2, float4(o, 1.0));
+                float3 dL = ToLocalRows(inv0, inv1, inv2, float4(d, 0.0));
                 float3 invL = InverseDir(dL);
                 uint meshBase = sp;
                 if (sp < STACK) {
-                    stack[sp] = i.root;
+                    stack[sp] = instances[k].root;
                     sp += 1;
                 }
                 while (sp > meshBase) {
@@ -411,7 +429,7 @@ void Closest(float3 o, float3 d, float from, float maxT, bool fences, out Hit h0
                                 continue;
                             }
                             if (tested) {
-                                if (!Solid(i, tk, r.y, r.z)) {
+                                if (!SolidTile(albedoTile, instances[k].tiling, instances[k].alpha, instances[k].cutoff, tk, r.y, r.z)) {
                                     continue;
                                 }
                             }
@@ -458,13 +476,15 @@ Hit FirstOpaque(float3 o, float3 d, float maxT) {
                 if (SlabBox(instances[k].lo, instances[k].hi, o, inv, h0.t) >= FAR_T) {
                     continue;
                 }
-                Instance i = instances[k];
-                float3 oL = ToLocal(i, float4(o, 1.0));
-                float3 dL = ToLocal(i, float4(d, 0.0));
+                float4 inv0 = instances[k].inv0;
+                float4 inv1 = instances[k].inv1;
+                float4 inv2 = instances[k].inv2;
+                float3 oL = ToLocalRows(inv0, inv1, inv2, float4(o, 1.0));
+                float3 dL = ToLocalRows(inv0, inv1, inv2, float4(d, 0.0));
                 float3 invL = InverseDir(dL);
                 uint meshBase = sp;
                 if (sp < STACK) {
-                    stack[sp] = i.root;
+                    stack[sp] = instances[k].root;
                     sp += 1;
                 }
                 while (sp > meshBase) {
@@ -512,14 +532,17 @@ bool Occluded(float3 o, float3 d, float maxT, bool walls) {
                 if (SlabBox(instances[k].lo, instances[k].hi, o, inv, maxT) >= FAR_T) {
                     continue;
                 }
-                Instance i = instances[k];
-                bool tested = AlphaTested(i);
-                float3 oL = ToLocal(i, float4(o, 1.0));
-                float3 dL = ToLocal(i, float4(d, 0.0));
+                uint albedoTile = instances[k].albedoTile;
+                bool tested = (flags & CUTOUT) != 0 && albedoTile != NONE;
+                float4 inv0 = instances[k].inv0;
+                float4 inv1 = instances[k].inv1;
+                float4 inv2 = instances[k].inv2;
+                float3 oL = ToLocalRows(inv0, inv1, inv2, float4(o, 1.0));
+                float3 dL = ToLocalRows(inv0, inv1, inv2, float4(d, 0.0));
                 float3 invL = InverseDir(dL);
                 uint meshBase = sp;
                 if (sp < STACK) {
-                    stack[sp] = i.root;
+                    stack[sp] = instances[k].root;
                     sp += 1;
                 }
                 while (sp > meshBase) {
@@ -532,7 +555,7 @@ bool Occluded(float3 o, float3 d, float maxT, bool walls) {
                                 if (!tested) {
                                     return true;
                                 }
-                                if (Solid(i, tk, r.y, r.z)) {
+                                if (SolidTile(albedoTile, instances[k].tiling, instances[k].alpha, instances[k].cutoff, tk, r.y, r.z)) {
                                     return true;
                                 }
                             }
@@ -595,7 +618,7 @@ float3 Sky(float3 d) {
     float v = acos(clamp(d.y, -1.0, 1.0)) / PI;
     uint x = min(uint(u * 32.0), 31u);
     uint y = min(uint(v * 16.0), 15u);
-    return texels[y * 32 + x].rgb;
+    return texels.Load(int3(y * 32u + x, 0, 0)).rgb;
 }
 
 float3 Towards(float4 r, float4 g, float4 b, float3 n) {

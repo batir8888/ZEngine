@@ -1320,6 +1320,10 @@ impl Device {
         false
     }
 
+    pub fn supports_indirect_first_instance(&self) -> bool {
+        false
+    }
+
     pub fn bindless_index(&self, _v: &View) -> Option<u32> {
         None
     }

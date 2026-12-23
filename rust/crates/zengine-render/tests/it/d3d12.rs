@@ -1263,19 +1263,20 @@ fn culling_kernels_run_on_d3d12() {
     params.extend(f32s(&[0.0, 0.0, 0.0, 0.0])); // camera
     params.extend(f32s(&[0.0; 4])); // lodMaxDist
     params.extend(f32s(&[0.0; 4])); // lodMinScreen
-    params.extend(u32s(&[xs.len() as u32, 1, 0, 0])); // count, lodCount, _pad
+    params.extend(u32s(&[xs.len() as u32, 1, 0, 0, 0, 0, 0, 0])); // count, lodCount, lodBias, maxDist, compactLod, pad
     let worlds: Vec<f32> = xs
         .iter()
         .flat_map(|&x| if x == 0.0 { world_at(x, 2.0, 0.5, 4.0) } else { world_at(x, 1.0, 1.0, 1.0) })
         .collect();
     let input = device.create_buffer(worlds.len() as u64 * 4, BufferUsage::READ).unwrap();
     let visible_bytes = xs.len() as u64 * 112;
+    let expanded = device.create_buffer(visible_bytes, BufferUsage::STORAGE).unwrap();
     let visible = device.create_buffer(visible_bytes, BufferUsage::STORAGE).unwrap();
     let args = device.create_buffer(20, BufferUsage::STORAGE | BufferUsage::INDIRECT).unwrap();
     let visible_back = device.create_buffer(visible_bytes, BufferUsage::MAP_READ).unwrap();
     let args_back = device.create_buffer(20, BufferUsage::MAP_READ).unwrap();
 
-    // The depth pyramid of a 4 x 4 depth image: 2 x 2, then 1 x 1.
+    // The depth pyramid of a 4 x 4 depth image: 2 x 2, then 1 x 1 (both written in 1 SPD dispatch).
     let depth: Vec<f32> = (0..16).map(|i| [0.1, 0.5, 0.3, 0.2][i % 4] * if i == 13 { 1.5 } else { 1.0 }).collect();
     let usage = Usage::SAMPLED;
     let depth_image = device.create_texture(&TextureDesc::d2(4, 4, Format::R32Float, usage)).unwrap();
@@ -1287,16 +1288,26 @@ fn culling_kernels_run_on_d3d12() {
         device.create_view(&pyramid, &dims).unwrap()
     };
     let (level0, level1) = (level(0), level(1));
+    let dummy_tex = || device.create_texture(&TextureDesc::d2(1, 1, Format::R32Float, Usage::STORAGE)).unwrap();
+    let dummies = [dummy_tex(), dummy_tex(), dummy_tex(), dummy_tex()];
 
     let mut list = device.command_list().unwrap();
     list.write_buffer(&input, 0, &f32s(&worlds)).unwrap();
     list.write_buffer(&args, 0, &u32s(&[36, 0, 0, 0, 0])).unwrap();
     list.write_texture(&depth_image, 0, 0, &f32s(&depth)).unwrap();
+    let in_range = BufferRange { offset: 0, size: input.size, stride: 64 };
+    let inst_range = BufferRange { offset: 0, size: visible.size, stride: 112 };
+    list.set_pipeline(&pipelines["CSExpandInstances"]);
+    list.set_constants(0, &params).unwrap();
+    list.set_resources(&[Bind::Buffer(&input, in_range)]).unwrap();
+    list.set_storage(&[Bind::Buffer(&expanded, inst_range)]).unwrap();
+    list.dispatch(1, 1, 1);
+
     list.set_pipeline(&pipelines["CSInstanceCull"]);
     list.set_constants(0, &params).unwrap();
-    list.set_resources(&[Bind::Buffer(&input, BufferRange { offset: 0, size: input.size, stride: 64 })]).unwrap();
+    list.set_resources(&[Bind::Buffer(&input, in_range), Bind::Buffer(&expanded, inst_range)]).unwrap();
     list.set_storage(&[
-        Bind::Buffer(&visible, BufferRange { offset: 0, size: visible.size, stride: 112 }),
+        Bind::Buffer(&visible, inst_range),
         Bind::Buffer(&args, BufferRange { offset: 0, size: 20, stride: 0 }),
     ])
     .unwrap();
@@ -1305,12 +1316,17 @@ fn culling_kernels_run_on_d3d12() {
     list.copy_buffer(&args, 0, &args_back, 0, 20);
 
     list.set_pipeline(&pipelines["CSHiZFromDepth"]);
+    list.set_constants(0, &u32s(&[2, 0, 0, 0])).unwrap();
     list.set_textures(&[Some(&depth_image)]).unwrap();
-    list.set_storage(&[Bind::Texture(&level0)]).unwrap();
-    list.dispatch(1, 1, 1);
-    list.set_pipeline(&pipelines["CSHiZDownsample"]);
-    list.set_textures(&[None, Some(&level0)]).unwrap();
-    list.set_storage(&[Bind::Texture(&level1)]).unwrap();
+    list.set_storage(&[
+        Bind::Texture(&level0),
+        Bind::Texture(&level1),
+        Bind::Texture(&dummies[0]),
+        Bind::Texture(&dummies[1]),
+        Bind::Texture(&dummies[2]),
+        Bind::Texture(&dummies[3]),
+    ])
+    .unwrap();
     list.dispatch(1, 1, 1);
     device.submit(list).unwrap();
 
@@ -1353,9 +1369,11 @@ fn instance_cull_shadow_distance_and_lod_bias_on_d3d12() {
     params.extend(f32s(&[0.0; 4])); // lodMinScreen
     params.extend(u32s(&[xs.len() as u32, 3, 1u32])); // count=3, lodCount=3, lodBias=1
     params.extend(f32s(&[30.0])); // maxDist=30 -> culls x=60, keeps x=5 (L0+1->L1) and x=25 (L1+1->L2)
+    params.extend(u32s(&[0, 0, 0, 0])); // compactLod=0, pad
 
     let worlds: Vec<f32> = xs.iter().flat_map(|&x| world_at(x, 1.0, 1.0, 1.0)).collect();
     let input = device.create_buffer(worlds.len() as u64 * 4, BufferUsage::READ).unwrap();
+    let expanded = device.create_buffer(xs.len() as u64 * 112, BufferUsage::STORAGE).unwrap();
     let visible_bytes = (3 * xs.len()) as u64 * 112;
     let visible = device.create_buffer(visible_bytes, BufferUsage::STORAGE).unwrap();
     let args = device.create_buffer(60, BufferUsage::STORAGE | BufferUsage::INDIRECT).unwrap();
@@ -1366,7 +1384,11 @@ fn instance_cull_shadow_distance_and_lod_bias_on_d3d12() {
     list.write_buffer(&args, 0, &u32s(&[36, 0, 0, 0, 0, 18, 0, 0, 0, 0, 6, 0, 0, 0, 0])).unwrap();
     list.set_pipeline(&pipeline);
     list.set_constants(0, &params).unwrap();
-    list.set_resources(&[Bind::Buffer(&input, BufferRange { offset: 0, size: input.size, stride: 64 })]).unwrap();
+    list.set_resources(&[
+        Bind::Buffer(&input, BufferRange { offset: 0, size: input.size, stride: 64 }),
+        Bind::Buffer(&expanded, BufferRange { offset: 0, size: expanded.size, stride: 112 }),
+    ])
+    .unwrap();
     list.set_storage(&[
         Bind::Buffer(&visible, BufferRange { offset: 0, size: visible.size, stride: 112 }),
         Bind::Buffer(&args, BufferRange { offset: 0, size: 60, stride: 0 }),

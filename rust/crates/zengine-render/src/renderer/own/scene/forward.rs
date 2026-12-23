@@ -996,10 +996,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                             if let Some((visible, args)) = batch {
                                 let c = r.instances.as_ref().expect("chunk");
                                 let (vb_off, args_off) = if c.lod_count > 1 {
-                                    (
-                                        c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64,
-                                        c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE,
-                                    )
+                                    let off = if device.supports_indirect_first_instance() {
+                                        0
+                                    } else {
+                                        c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64
+                                    };
+                                    (off, c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE)
                                 } else {
                                     (0, if late { RECORD } else { 0 })
                                 };
@@ -1346,10 +1348,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     if let Some((visible, args)) = batch {
                         let c = r.instances.as_ref().expect("chunk");
                         let (vb_off, args_off) = if c.lod_count > 1 {
-                            (
-                                c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64,
-                                c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE,
-                            )
+                            let off = if device.supports_indirect_first_instance() {
+                                0
+                            } else {
+                                c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64
+                            };
+                            (off, c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE)
                         } else {
                             (0, if late { RECORD } else { 0 })
                         };
@@ -2289,10 +2293,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 // A big batch: all its instances culled on the GPU (single-LOD occlusion or multi-LOD buckets).
                 let c = r.instances.as_ref().expect("chunk");
                 let (vb_off, args_off) = if c.lod_count > 1 {
-                    (
-                        c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64,
-                        c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE,
-                    )
+                    let off = if device.supports_indirect_first_instance() {
+                        0
+                    } else {
+                        c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64
+                    };
+                    (off, c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE)
                 } else {
                     (0, if late { RECORD } else { 0 })
                 };

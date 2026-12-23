@@ -1925,6 +1925,10 @@ impl Device {
         true
     }
 
+    pub fn supports_indirect_first_instance(&self) -> bool {
+        true
+    }
+
     pub fn bindless_index(&self, v: &View) -> Option<u32> {
         if !self.bindless() || v.desc().dimension != Dimension::D2 || v.layers.len() != 1 {
             return None;

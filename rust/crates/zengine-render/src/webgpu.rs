@@ -1763,6 +1763,11 @@ impl Device {
         false
     }
 
+    /// Core WebGPU forbids non-zero `firstInstance` in `drawIndexedIndirect` without `indirect-first-instance`.
+    pub fn supports_indirect_first_instance(&self) -> bool {
+        false
+    }
+
     pub fn bindless_index(&self, _v: &View) -> Option<u32> {
         None
     }

@@ -593,7 +593,7 @@ pub const BUILTIN_NATIVE_STAGES: [(&str, Stage); 5] = [
 /// The compute kernels of GPU culling and morphing ([`occlusion`], [`instance_cull`], `CSMorph`): HLSL sources and
 /// their entry points, compiled without defines when first used (and precompiled by builds).
 #[cfg(not(target_os = "emscripten"))]
-pub fn culling_kernels() -> [(String, &'static str); 8] {
+pub fn culling_kernels() -> [(String, &'static str); 10] {
     let test = include_str!("../shaders/occlusion_test.hlsl");
     let hi_z = include_str!("../shaders/hi_z.hlsl");
     let cull = include_str!("../shaders/instance_cull.hlsl");
@@ -603,7 +603,9 @@ pub fn culling_kernels() -> [(String, &'static str); 8] {
     [
         (hi_z.to_owned(), "CSHiZFromDepth"),
         (hi_z.to_owned(), "CSHiZDownsample"),
+        (cull.to_owned(), "CSExpandInstances"),
         (cull.to_owned(), "CSInstanceCull"),
+        (cull.to_owned(), "CSInstancePack"),
         (items.clone(), "CSOcclusionItemsEarly"),
         (items, "CSOcclusionItemsLate"),
         (instances.clone(), "CSOcclusionBatchEarly"),

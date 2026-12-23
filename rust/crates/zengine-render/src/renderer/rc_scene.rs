@@ -188,6 +188,14 @@ pub(crate) struct RcScene {
     /// The ids of the objects of `instances`, in their order.
     ids: Vec<u64>,
     objects: Vec<RtObject>,
+    /// Persistent lookup `object_id -> index in self.objects` and `object_id -> index in self.instances` (G-11.4),
+    /// eliminating two 20k-entry `FastMap` allocations per update and enabling in-place TLAS BVH refits.
+    obj_index: FastMap<u64, usize>,
+    inst_index: FastMap<u64, usize>,
+    seen_gen: Vec<u32>,
+    diff_gen: u32,
+    refit_count: u32,
+    initial_top_area: f32,
     /// Object ids whose `mesh` is an opaque low-poly proxy (e.g. `shadow_proxy`): use real material's averaged
     /// albedo/emission without alpha-testing or UV-mismatched texture sampling.
     proxy_ids: FastSet<u64>,
@@ -218,34 +226,180 @@ impl RcScene {
     }
 
     /// Takes the objects rays can hit plus the ids backed by opaque proxy meshes (keeps averaged material albedo).
+    /// Diffs against persistent `obj_index` + `seen_gen` (zero per-call `FastMap` allocations) and performs an
+    /// incremental bottom-up TLAS BVH refit when only existing objects moved or changed material (G-11.4).
     pub(crate) fn set_objects_with_proxies(&mut self, objects: Vec<RtObject>, proxy_ids: FastSet<u64>) -> Vec<Aabb> {
-        let before: FastMap<u64, &RtObject> = self.objects.iter().map(|o| (o.id, o)).collect();
+        self.diff_gen = self.diff_gen.wrapping_add(1);
+        if self.diff_gen == 0 {
+            self.seen_gen.fill(0);
+            self.diff_gen = 1;
+        }
+        let stamp = self.diff_gen;
+        if self.seen_gen.len() < self.objects.len() {
+            self.seen_gen.resize(self.objects.len(), 0);
+        }
         let mut changed = Vec::new();
-        let mut kept = 0;
-        for o in &objects {
-            match before.get(&o.id) {
-                Some(b) if same(b, o) && self.proxy_ids.contains(&o.id) == proxy_ids.contains(&o.id) => kept += 1,
-                Some(b) => {
-                    kept += 1;
+        let mut dirty_existing: Vec<usize> = Vec::new();
+        let mut kept = 0usize;
+        let mut added = 0usize;
+        for (new_idx, o) in objects.iter().enumerate() {
+            if let Some(&old_idx) = self.obj_index.get(&o.id) {
+                self.seen_gen[old_idx] = stamp;
+                kept += 1;
+                let b = &self.objects[old_idx];
+                if !same(b, o) || self.proxy_ids.contains(&o.id) != proxy_ids.contains(&o.id) {
                     changed.push(bounds_of(b));
                     changed.push(bounds_of(o));
+                    dirty_existing.push(new_idx);
                 }
-                None => changed.push(bounds_of(o)),
+            } else {
+                added += 1;
+                changed.push(bounds_of(o));
             }
         }
-        if kept != self.objects.len() {
-            let ids: FastMap<u64, ()> = objects.iter().map(|o| (o.id, ())).collect();
-            changed.extend(self.objects.iter().filter(|o| !ids.contains_key(&o.id)).map(bounds_of));
+        let removed = self.objects.len().saturating_sub(kept);
+        if removed > 0 {
+            for (idx, o) in self.objects.iter().enumerate() {
+                if self.seen_gen[idx] != stamp {
+                    changed.push(bounds_of(o));
+                }
+            }
         }
-        drop(before);
         changed.retain(|b| b.is_valid());
-        if changed.is_empty() && kept == self.objects.len() && kept == objects.len() && self.placed > 0 {
+        if changed.is_empty() && added == 0 && removed == 0 && self.placed > 0 {
             return changed;
         }
-        self.objects = objects;
-        self.proxy_ids = proxy_ids;
+        // Incremental bottom-up TLAS BVH refit when the object set is unchanged and only a subset moved/edited.
+        let refit_limit = (self.instances.len() / 4).max(64);
+        if added == 0
+            && removed == 0
+            && self.placed > 0
+            && !self.top.is_empty()
+            && self.refit_count < 64
+            && dirty_existing.len() <= refit_limit
+        {
+            self.proxy_ids = proxy_ids;
+            let mut can_refit = true;
+            for &new_idx in &dirty_existing {
+                let o = &objects[new_idx];
+                let Some(&inst_idx) = self.inst_index.get(&o.id) else {
+                    can_refit = false;
+                    break;
+                };
+                let Some(g) = self.build_instance(o) else {
+                    can_refit = false;
+                    break;
+                };
+                self.instances[inst_idx] = g;
+                self.world_3x4[inst_idx] = crate::raytracing::instance_transform(&o.world);
+            }
+            if can_refit {
+                self.objects = objects;
+                self.obj_index.clear();
+                for (i, o) in self.objects.iter().enumerate() {
+                    self.obj_index.insert(o.id, i);
+                }
+                let area = self.refit_top();
+                self.refit_count += 1;
+                if self.initial_top_area <= 0.0 || area <= self.initial_top_area * 2.0 {
+                    self.placed += 1;
+                    return changed;
+                }
+                // Tree surface area grew >2x (large teleports): fall through to full rebuild.
+            } else {
+                self.objects = objects;
+            }
+        } else {
+            self.objects = objects;
+            self.proxy_ids = proxy_ids;
+        }
         self.place();
         changed
+    }
+
+    fn build_instance(&mut self, o: &RtObject) -> Option<GpuInstance> {
+        let (root, first_tri, local) = self.pooled(&o.mesh)?;
+        let bounds = local.transformed(&o.world);
+        let inverse = o.world.inverse();
+        let w = &o.world.m;
+        let det = Vec3::new(w[0][0], w[0][1], w[0][2])
+            .dot(Vec3::new(w[1][0], w[1][1], w[1][2]).cross(Vec3::new(w[2][0], w[2][1], w[2][2])));
+        let mut g = GpuInstance {
+            inv: std::array::from_fn(|j| std::array::from_fn(|i| inverse.m[i][j])),
+            lo: v3(bounds.min),
+            root,
+            hi: v3(bounds.max),
+            flags: if det < 0.0 { MIRRORED } else { 0 },
+            albedo: [0.8; 3],
+            albedo_tile: NONE,
+            emission: [0.0; 3],
+            emission_tile: NONE,
+            plain_albedo: [0.0; 3],
+            alpha: 1.0,
+            plain_emission: [0.0; 3],
+            cutoff: 0.0,
+            tiling: [1.0; 2],
+            pad: [first_tri, 0],
+        };
+        if let Some(m) = &o.material {
+            let (albedo, emission) = (self.tile(&o.albedo_map), self.tile(&o.emission_map));
+            let of = |t: Option<(u32, Rgb)>| t.map_or([1.0; 3], |t| t.1);
+            let s = Surface::of(m, o.tint, of(albedo), of(emission));
+            (g.albedo, g.emission) = (s.albedo, s.emission);
+            let is_proxy = self.proxy_ids.contains(&o.id);
+            if is_proxy {
+                // Proxy crowns stand in for thin foliage cards: double-sided prevents canopy backfaces from
+                // marking probes INSIDE a solid wall, and averaged albedo avoids alpha-test & UV mismatch.
+                g.flags |= DOUBLE_SIDED;
+            } else {
+                if s.double_sided {
+                    g.flags |= DOUBLE_SIDED;
+                }
+                // Unlit surfaces glow with their map, which an average does well enough for light from afar.
+                if m.shader != "Unlit" && (albedo.is_some() || emission.is_some()) {
+                    let plain = Surface::of(m, o.tint, [1.0; 3], [1.0; 3]);
+                    (g.plain_albedo, g.plain_emission) = (plain.albedo, plain.emission);
+                    g.flags |= MAPS;
+                    g.albedo_tile = albedo.map_or(NONE, |t| t.0);
+                    g.emission_tile = emission.map_or(NONE, |t| t.0);
+                    g.tiling = [m.tiling.x, m.tiling.y];
+                    if m.blend_mode == 1 {
+                        g.flags |= CUTOUT;
+                        (g.alpha, g.cutoff) = (m.color.a * o.tint.a, m.cutoff);
+                    }
+                }
+            }
+        }
+        Some(g)
+    }
+
+    /// Bottom-up TLAS BVH refit: since `split` always appends children after their parent, reverse index order
+    /// updates every child before its parent in one linear pass and returns total node surface area.
+    fn refit_top(&mut self) -> f32 {
+        let mut total_area = 0.0f32;
+        for idx in (0..self.top.len()).rev() {
+            let (first, count) = (self.top[idx].first as usize, self.top[idx].count as usize);
+            let bounds = if count > 0 {
+                let mut b = Aabb::default();
+                for g in &self.instances[first..first + count] {
+                    b.encapsulate(&instance_bounds(g));
+                }
+                b
+            } else {
+                let l = &self.top[first];
+                let r = &self.top[first + 1];
+                Aabb {
+                    min: Vec3::new(l.lo[0].min(r.lo[0]), l.lo[1].min(r.lo[1]), l.lo[2].min(r.lo[2])),
+                    max: Vec3::new(l.hi[0].max(r.hi[0]), l.hi[1].max(r.hi[1]), l.hi[2].max(r.hi[2])),
+                }
+            };
+            (self.top[idx].lo, self.top[idx].hi) = (v3(bounds.min), v3(bounds.max));
+            let s = bounds.max - bounds.min;
+            if s.x >= 0.0 && s.y >= 0.0 && s.z >= 0.0 {
+                total_area += s.x * s.y + s.y * s.z + s.z * s.x;
+            }
+        }
+        total_area
     }
 
     /// The tree of `mesh` in the pools, made on first use; None for a mesh rays leave out.
@@ -341,63 +495,16 @@ impl RcScene {
         let mut worlds: Vec<[f32; 12]> = Vec::with_capacity(objects.len());
         let mut ids = Vec::with_capacity(objects.len());
         for o in &objects {
-            let Some((root, first_tri, local)) = self.pooled(&o.mesh) else { continue };
-            let bounds = local.transformed(&o.world);
-            let inverse = o.world.inverse();
-            let w = &o.world.m;
-            let det = Vec3::new(w[0][0], w[0][1], w[0][2])
-                .dot(Vec3::new(w[1][0], w[1][1], w[1][2]).cross(Vec3::new(w[2][0], w[2][1], w[2][2])));
-            let mut g = GpuInstance {
-                inv: std::array::from_fn(|j| std::array::from_fn(|i| inverse.m[i][j])),
-                lo: v3(bounds.min),
-                root,
-                hi: v3(bounds.max),
-                flags: if det < 0.0 { MIRRORED } else { 0 },
-                albedo: [0.8; 3],
-                albedo_tile: NONE,
-                emission: [0.0; 3],
-                emission_tile: NONE,
-                plain_albedo: [0.0; 3],
-                alpha: 1.0,
-                plain_emission: [0.0; 3],
-                cutoff: 0.0,
-                tiling: [1.0; 2],
-                pad: [first_tri, 0],
-            };
-            if let Some(m) = &o.material {
-                let (albedo, emission) = (self.tile(&o.albedo_map), self.tile(&o.emission_map));
-                let of = |t: Option<(u32, Rgb)>| t.map_or([1.0; 3], |t| t.1);
-                let s = Surface::of(m, o.tint, of(albedo), of(emission));
-                (g.albedo, g.emission) = (s.albedo, s.emission);
-                let is_proxy = self.proxy_ids.contains(&o.id);
-                if is_proxy {
-                    // Proxy crowns stand in for thin foliage cards: double-sided prevents canopy backfaces from
-                    // marking probes INSIDE a solid wall, and averaged albedo avoids alpha-test & UV mismatch.
-                    g.flags |= DOUBLE_SIDED;
-                } else {
-                    if s.double_sided {
-                        g.flags |= DOUBLE_SIDED;
-                    }
-                    // Unlit surfaces glow with their map, which an average does well enough for light from afar.
-                    if m.shader != "Unlit" && (albedo.is_some() || emission.is_some()) {
-                        let plain = Surface::of(m, o.tint, [1.0; 3], [1.0; 3]);
-                        (g.plain_albedo, g.plain_emission) = (plain.albedo, plain.emission);
-                        g.flags |= MAPS;
-                        g.albedo_tile = albedo.map_or(NONE, |t| t.0);
-                        g.emission_tile = emission.map_or(NONE, |t| t.0);
-                        g.tiling = [m.tiling.x, m.tiling.y];
-                        if m.blend_mode == 1 {
-                            g.flags |= CUTOUT;
-                            (g.alpha, g.cutoff) = (m.color.a * o.tint.a, m.cutoff);
-                        }
-                    }
-                }
-            }
+            let Some(g) = self.build_instance(o) else { continue };
             placed.push(g);
             worlds.push(crate::raytracing::instance_transform(&o.world));
             ids.push(o.id);
         }
         self.objects = objects;
+        self.obj_index.clear();
+        for (i, o) in self.objects.iter().enumerate() {
+            self.obj_index.insert(o.id, i);
+        }
         let mut order: Vec<u32> = (0..placed.len() as u32).collect();
         self.top.clear();
         if !placed.is_empty() {
@@ -407,6 +514,21 @@ impl RcScene {
         self.instances = order.iter().map(|&i| placed[i as usize]).collect();
         self.world_3x4 = order.iter().map(|&i| worlds[i as usize]).collect();
         self.ids = order.iter().map(|&i| ids[i as usize]).collect();
+        self.inst_index.clear();
+        for (i, &id) in self.ids.iter().enumerate() {
+            self.inst_index.insert(id, i);
+        }
+        self.refit_count = 0;
+        self.initial_top_area = self
+            .top
+            .iter()
+            .map(|n| {
+                let dx = (n.hi[0] - n.lo[0]).max(0.0);
+                let dy = (n.hi[1] - n.lo[1]).max(0.0);
+                let dz = (n.hi[2] - n.lo[2]).max(0.0);
+                dx * dy + dy * dz + dz * dx
+            })
+            .sum();
         self.placed += 1;
     }
 

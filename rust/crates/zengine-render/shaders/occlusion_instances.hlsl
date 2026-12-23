@@ -1,9 +1,8 @@
-// The two steps of occlusion_items.hlsl for the instances of a big batch, which only the GPU goes over: bounds and
-// normal matrices come from the raw world matrix (64 B), and the frustum is tested here too.
-//
-// [[vk::binding]] keeps the bindings of wgpu's layout (occlusion.rs); the registers fit the D3D12 root signature.
+// The two steps of occlusion_items.hlsl for the instances of a big batch, which only the GPU goes over:
+// frustum planes are CPU-normalized (0 sqrt per plane) and visible instances copy pre-expanded InstanceData from
+// `expanded` (t2) instead of recomputing normal matrices per frame (G-11.2).
 
-[[vk::binding(0)]] cbuffer BatchParams : register(b0) {
+cbuffer BatchParams : register(b0) {
     float4 rows[4];
     float4 planes[6];
     // The mesh's bounds in object space: their centre with the radius of a sphere around them, and half their size.
@@ -31,12 +30,13 @@ struct Instance {
     float4 n2;
 };
 
-[[vk::binding(1)]] StructuredBuffer<WorldMatrix> input : register(t0);
-[[vk::binding(2)]] RWStructuredBuffer<Instance> visible : register(u0);
+StructuredBuffer<WorldMatrix> input : register(t0);
+Texture2D<float> hiZ : register(t1);
+StructuredBuffer<Instance> expanded : register(t2);
+RWStructuredBuffer<Instance> visible : register(u0);
 // The early and the late draw.
-[[vk::binding(3)]] RWByteAddressBuffer args : register(u1);
-[[vk::binding(4)]] RWByteAddressBuffer history : register(u2);
-[[vk::binding(5)]] Texture2D<float> hiZ : register(t1);
+RWByteAddressBuffer args : register(u1);
+RWByteAddressBuffer history : register(u2);
 
 float3 WorldCenter(WorldMatrix w) {
     return center.x * w.r0.xyz + center.y * w.r1.xyz + center.z * w.r2.xyz + w.r3.xyz;
@@ -47,37 +47,11 @@ bool InFrustum(WorldMatrix w, float3 c) {
     float radius = center.w * sqrt(scale);
     for (int i = 0; i < 6; i++) {
         float4 p = planes[i];
-        if (dot(p.xyz, c) + p.w < -radius * length(p.xyz)) {
+        if (dot(p.xyz, c) + p.w < -radius) {
             return false;
         }
     }
     return true;
-}
-
-Instance ToInstance(WorldMatrix w) {
-    float3 a = w.r0.xyz;
-    float3 b = w.r1.xyz;
-    float3 c = w.r2.xyz;
-    float3 bc = cross(b, c);
-    float det = dot(a, bc);
-    float tintRG = w.r0.w != 0.0 ? w.r1.w : 65535.0;
-    float tintBA = w.r0.w != 0.0 ? w.r2.w : 65535.0;
-    Instance o;
-    o.r0 = float4(a, 0.0);
-    o.r1 = float4(b, 0.0);
-    o.r2 = float4(c, 0.0);
-    o.r3 = float4(w.r3.xyz, 1.0);
-    if (abs(det) < 1e-20) {
-        o.n0 = float4(1.0, 0.0, 0.0, 0.0);
-        o.n1 = float4(0.0, 1.0, 0.0, tintRG);
-        o.n2 = float4(0.0, 0.0, 1.0, tintBA);
-    } else {
-        float id = 1.0 / det;
-        o.n0 = float4(bc * id, 0.0);
-        o.n1 = float4(cross(c, a) * id, tintRG);
-        o.n2 = float4(cross(a, b) * id, tintBA);
-    }
-    return o;
 }
 
 [numthreads(64, 1, 1)]
@@ -90,7 +64,7 @@ void CSOcclusionBatchEarly(uint3 id : SV_DispatchThreadID) {
     }
     WorldMatrix w = input[id.x];
     if (InFrustum(w, WorldCenter(w))) {
-        visible[AtomicAdd(args, INSTANCE_COUNT, 1)] = ToInstance(w);
+        visible[AtomicAdd(args, INSTANCE_COUNT, 1)] = expanded[id.x];
     }
 }
 
@@ -115,7 +89,7 @@ void CSOcclusionBatchLate(uint3 id : SV_DispatchThreadID) {
         // After the instances of the early draw.
         uint first = AtomicLoad(args, INSTANCE_COUNT);
         AtomicStore(args, RECORD + FIRST_INSTANCE, first);
-        visible[first + AtomicAdd(args, RECORD + INSTANCE_COUNT, 1)] = ToInstance(w);
+        visible[first + AtomicAdd(args, RECORD + INSTANCE_COUNT, 1)] = expanded[id.x];
     } else if (!seen && drawn) {
         history.InterlockedAnd(word, ~mask, previous);
     }

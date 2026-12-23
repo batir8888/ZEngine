@@ -163,6 +163,7 @@ pub(super) struct ScenePass<B: OwnBackend> {
     /// What each directional cascade was last drawn from (`view_proj`, scene uid, draw-list version, map size, frame).
     drawn_cascades: [DrawnCascade; SHADOW_CASCADES],
     shadow_frame: u64,
+    shadow_scratch: shadows::ShadowScratch,
     /// The sky of automatic lighting.
     auto_sky: Option<AutoSky>,
     /// The probe grids of the scene's baked lighting.
@@ -285,6 +286,7 @@ impl<B: OwnBackend> ScenePass<B> {
             drawn_slices: [Default::default(); LOCAL_SHADOW_SLICES],
             drawn_cascades: [DrawnCascade::default(); SHADOW_CASCADES],
             shadow_frame: 0,
+            shadow_scratch: shadows::ShadowScratch::default(),
             auto_sky: None,
             baked: None,
             probes: Default::default(),
@@ -642,6 +644,7 @@ impl<B: OwnBackend> State<B> {
         for (buffer, first, worlds) in draw_list.moved_world_instances() {
             let at = first as u64 * std::mem::size_of::<[f32; 16]>() as u64;
             list.write_buffer(buffer, at, bytemuck::cast_slice(worlds))?;
+            pass.cull.mark_buffer_dirty(buffer);
         }
         pass.morphs.flush(device, list)?;
         if let Some(e) = upload_failed {
@@ -1093,6 +1096,7 @@ impl<B: OwnBackend> State<B> {
             &mut pass.drawn_slices,
             &mut pass.drawn_cascades,
             &mut pass.shadow_frame,
+            &mut pass.shadow_scratch,
             &mut pass.cull,
             visible,
             timers,

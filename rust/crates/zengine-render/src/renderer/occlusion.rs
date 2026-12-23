@@ -25,13 +25,13 @@
 //! triangles ([`MIN_TRIANGLES`]).
 
 use bytemuck::Pod;
-use zengine_math::{Frustum, Mat4};
+use zengine_math::Mat4;
 
 use super::draw_list::{DrawGpu, Rec};
 use super::*;
 
 pub(super) const WORKGROUP: u32 = 64;
-pub(super) const HI_Z_WORKGROUP: u32 = 8;
+pub(super) const HI_Z_TILE: u32 = 32;
 const NO_SOURCE: u32 = u32::MAX;
 const DRAWN: u32 = 1;
 /// Bytes of indirect arguments of one draw: the early record, then the late one.
@@ -87,7 +87,7 @@ impl BatchParams {
         let (center, half) = (bounds.center(), bounds.extents());
         BatchParams {
             rows: cb::mat(view_proj),
-            planes: Frustum::from_view_proj(view_proj).planes.map(|p| [p.x, p.y, p.z, p.w]),
+            planes: super::instance_cull::normalized_planes(view_proj),
             center: [center.x, center.y, center.z, half.length()],
             half: [half.x, half.y, half.z, 0.0],
             count: total,

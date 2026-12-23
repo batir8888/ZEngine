@@ -127,6 +127,11 @@ pub(super) struct List<G: DrawGpu> {
     stamp: u64,
     /// Grows when a record appears, goes, moves or changes.
     version: u64,
+    /// Version at which a full invalidation (rebuild, tail drop, or dirty-log overflow) occurred (G-11.3).
+    full_invalidation: u64,
+    /// Bounded journal of `(version, world_aabb)` for changed/moved/removed objects so shadow cascades only
+    /// invalidate when an edit intersects their frustum (G-11.3).
+    dirty_log: Vec<(u64, Aabb)>,
     recs: Vec<Option<Rec<G>>>,
     /// Creation order of each slot's object (kept out of the records: the passes stream those).
     seqs: Vec<u64>,
@@ -183,6 +188,8 @@ impl<G: DrawGpu> Default for List<G> {
             assets: 0,
             stamp: 0,
             version: 0,
+            full_invalidation: 0,
+            dirty_log: Vec::new(),
             recs: Vec::new(),
             seqs: Vec::new(),
             bounds: AabbSoa::default(),
@@ -276,6 +283,39 @@ impl<G: DrawGpu> List<G> {
     #[cfg_attr(target_os = "emscripten", allow(dead_code))]
     pub(super) fn version(&self) -> u64 {
         self.version
+    }
+    /// Returns true if any draw record changed since `since_version` whose old or new bounds intersect `frustum`
+    /// (G-11.3). Falls back to `true` after a full rebuild/tail rebuild or dirty-log overflow.
+    #[cfg_attr(target_os = "emscripten", allow(dead_code))]
+    pub(super) fn changed_in_frustum(&self, since_version: u64, frustum: &Frustum) -> bool {
+        if since_version >= self.version {
+            return false;
+        }
+        if since_version < self.full_invalidation {
+            return true;
+        }
+        self.dirty_log.iter().any(|(v, b)| *v > since_version && frustum.intersects_aabb(b))
+    }
+
+    fn mark_full_invalidation(&mut self) {
+        self.full_invalidation = self.version;
+        self.dirty_log.clear();
+    }
+
+    fn record_dirty_bounds(&mut self, version: u64, bounds: Aabb) {
+        const DIRTY_LOG_CAP: usize = 512;
+        if !bounds.is_valid() {
+            self.full_invalidation = self.full_invalidation.max(version);
+            self.dirty_log.clear();
+            return;
+        }
+        if self.dirty_log.len() >= DIRTY_LOG_CAP {
+            let drop_n = DIRTY_LOG_CAP / 2;
+            let dropped_ver = self.dirty_log[drop_n - 1].0;
+            self.full_invalidation = self.full_invalidation.max(dropped_ver);
+            self.dirty_log.drain(..drop_n);
+        }
+        self.dirty_log.push((version, bounds));
     }
     /// The records (renderers and instance batches) with their slots.
     #[cfg_attr(target_os = "emscripten", allow(dead_code))]
@@ -726,11 +766,15 @@ impl<G: DrawGpu> List<G> {
             let place = |list: &mut Self, i: usize| {
                 let r = list.rec_mut(i);
                 if matches!(r.kind, DrawKind::Mesh | DrawKind::DeformedMesh(_)) {
+                    let old_b = r.bounds;
                     r.world = scene.world_at_slot(r.slot);
                     r.normal = scene.normal_at_slot(r.slot);
                     let b = mesh_bounds(&r.mesh, &r.world);
                     list.set_bounds(i, b);
                     list.version += 1;
+                    let v = list.version;
+                    list.record_dirty_bounds(v, old_b);
+                    list.record_dirty_bounds(v, b);
                 }
             };
             match scene.changes_since::<Transform>(since) {
@@ -772,6 +816,18 @@ impl<G: DrawGpu> List<G> {
         touched.sort_unstable();
         touched.dedup();
         let (mut freed, mut added) = (Vec::new(), Vec::new());
+        let mut dirty_boxes: SmallVec<[Aabb; 16]> = SmallVec::new();
+        let mut overflow = false;
+        let mut push_box = |b: Aabb| {
+            if !overflow {
+                if !b.is_valid() || dirty_boxes.len() >= 128 {
+                    overflow = true;
+                    dirty_boxes.clear();
+                } else {
+                    dirty_boxes.push(b);
+                }
+            }
+        };
         let mut changed = false;
         for go in touched {
             let seq = scene.get(go).map_or(0, |g| g.creation_index());
@@ -779,7 +835,11 @@ impl<G: DrawGpu> List<G> {
             let mut used = 0;
             Self::draw_recs(db, scene, go, gpu_mesh, |r| {
                 changed = true;
+                push_box(r.bounds);
                 if let Some(&i) = slots.get(used) {
+                    if let Some(old) = &self.recs[i] {
+                        push_box(old.bounds);
+                    }
                     self.bounds.set(i, &r.bounds);
                     self.recs[i] = Some(r);
                 } else {
@@ -791,6 +851,9 @@ impl<G: DrawGpu> List<G> {
             });
             for i in slots.drain(used..) {
                 changed = true;
+                if let Some(old) = &self.recs[i] {
+                    push_box(old.bounds);
+                }
                 self.recs[i] = None;
                 freed.push(i);
             }
@@ -802,6 +865,14 @@ impl<G: DrawGpu> List<G> {
             return;
         }
         self.version += 1;
+        if overflow {
+            self.mark_full_invalidation();
+        } else {
+            let v = self.version;
+            for b in dirty_boxes {
+                self.record_dirty_bounds(v, b);
+            }
+        }
         self.restructure();
         let list = self;
         if !freed.is_empty() {
@@ -814,6 +885,7 @@ impl<G: DrawGpu> List<G> {
 
     fn rebuild(&mut self, db: &mut AssetDatabase, scene: &mut Scene, gpu_mesh: &mut GpuMeshOf<G>) {
         self.version += 1;
+        self.mark_full_invalidation();
         self.restructure();
         let mut objects: Vec<(u64, ObjectId)> = Vec::new();
         let mut add = |pairs: Vec<(ObjectId, ObjectId)>| {
@@ -1043,6 +1115,7 @@ impl<G: DrawGpu> List<G> {
             return;
         }
         self.version += 1;
+        self.mark_full_invalidation();
         self.restructure();
         self.drop_tail();
         self.tail_plain.clear();
@@ -1727,6 +1800,7 @@ impl<G: DrawGpu> List<G> {
             }
         }
         self.version += 1;
+        self.mark_full_invalidation();
         // Refresh union bounds of multi-LOD summary records (`lod > 0`) when any chunk of their batch moved.
         if !dirty_world.is_empty() {
             let mut moved_batches: SmallVec<[u32; 4]> = SmallVec::new();
@@ -1862,8 +1936,11 @@ impl<G: DrawGpu> List<G> {
                 }
             }
         };
+        let old_b = self[i].bounds;
+        let mut mesh_changed = false;
         if !Arc::ptr_eq(&mesh, &self[i].mesh) {
             self.version += 1;
+            mesh_changed = true;
             self.restructure();
             let Some(gpu) = gpu_mesh(&mesh) else { return false };
             let r = self.rec_mut(i);
@@ -1876,6 +1953,11 @@ impl<G: DrawGpu> List<G> {
         r.normal = scene.normal_at_slot(r.slot);
         let b = mesh_bounds(&r.mesh, &r.world);
         self.set_bounds(i, b);
+        if mesh_changed {
+            let v = self.version;
+            self.record_dirty_bounds(v, old_b);
+            self.record_dirty_bounds(v, b);
+        }
         true
     }
 }

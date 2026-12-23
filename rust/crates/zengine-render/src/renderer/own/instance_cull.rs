@@ -7,29 +7,51 @@
 use super::scene::{DrawList, OwnDraws};
 use super::*;
 use crate::renderer::draw_list::Rec;
-use crate::renderer::instance_cull::{CullParams, INDIRECT_STRIDE, MAX_LODS, MIN_INSTANCES, WORKGROUP};
+use crate::renderer::instance_cull::{
+    CullParams, INDIRECT_STRIDE, MAX_LODS, MIN_INSTANCES, WORKGROUP, normalized_planes,
+};
 use crate::rhi::{BufferRange, BufferUsage};
 
 /// What a batch's draw reads after its culling: the visible instances (vertex buffer 1) and the indirect arguments.
 pub(super) type Culled<B> = (Arc<<B as OwnBackend>::Buffer>, Arc<<B as OwnBackend>::Buffer>);
 
+/// Buffers returned by [`InstanceCull::ensure_expanded`].
+pub(super) struct ExpandedBatch<B: OwnBackend> {
+    pub(super) expanded: Arc<B::Buffer>,
+    pub(super) visible: Arc<B::Buffer>,
+    pub(super) args: Arc<B::Buffer>,
+    pub(super) lod_ids: Option<Arc<B::Buffer>>,
+}
+
 /// The buffers of a batch's culling, made again when its instance buffer changes or grows for more LODs.
 struct CullBatch<B: OwnBackend> {
     input: Arc<B::Buffer>,
+    /// Pre-expanded 112-byte `InstanceData` computed once per batch update (`CSExpandInstances`, G-11.2).
+    expanded: Arc<B::Buffer>,
+    expanded_dirty: bool,
+    /// Compact `total * 112 B` when `compact_lod` is supported, else `lod_count * total * 112 B`.
     visible: Arc<B::Buffer>,
+    /// Temporary 4-byte visible indices per LOD bucket (`lod_count * total * 4 B`) for `CSInstancePack`.
+    lod_ids: Option<Arc<B::Buffer>>,
     /// Two records for single-LOD occlusion culling, or `lod_count` 20-byte records for multi-LOD GPU culling.
     args: Arc<B::Buffer>,
 }
 
-/// The kernel (made on first use) and the buffers of each batch, by batch.
+struct Pipelines<B: OwnBackend> {
+    expand: B::Pipeline,
+    cull: B::Pipeline,
+    pack: B::Pipeline,
+}
+
+/// The kernels (made on first use) and the buffers of each batch, by batch.
 pub(super) struct InstanceCull<B: OwnBackend> {
-    pipeline: Option<B::Pipeline>,
+    pipelines: Option<Pipelines<B>>,
     batches: Vec<Option<CullBatch<B>>>,
 }
 
 impl<B: OwnBackend> Default for InstanceCull<B> {
     fn default() -> Self {
-        Self { pipeline: None, batches: Vec::new() }
+        Self { pipelines: None, batches: Vec::new() }
     }
 }
 
@@ -58,49 +80,129 @@ pub(super) fn big_in_view<B: OwnBackend>(
 }
 
 impl<B: OwnBackend> InstanceCull<B> {
-    fn ensure_pipeline(&mut self, device: &B::Device) -> Result<(), String> {
-        if self.pipeline.is_none() {
+    /// Marks any cached expanded buffer backed by `input` dirty after raw world matrices were updated in place.
+    pub(super) fn mark_buffer_dirty(&mut self, input: &Arc<B::Buffer>) {
+        for slot in self.batches.iter_mut().flatten() {
+            if Arc::ptr_eq(&slot.input, input) {
+                slot.expanded_dirty = true;
+            }
+        }
+    }
+
+    fn ensure_pipelines(&mut self, device: &B::Device) -> Result<(), String> {
+        if self.pipelines.is_none() {
             #[cfg(target_os = "emscripten")]
-            let (dxil, _) = B::compile_stage_hashed(
-                crate::program::shader_hashes::CULLING_INSTANCE_HASH,
-                "CSInstanceCull",
-                Stage::Compute,
-                &[],
-            )?;
-            #[cfg(not(target_os = "emscripten"))]
-            let (dxil, _) = {
-                let (source, entry) =
-                    culling_kernels().into_iter().find(|k| k.1 == "CSInstanceCull").expect("a kernel");
-                B::compile_stage(&source, entry, Stage::Compute, &[])?
+            let make = |entry: &str| -> Result<B::Pipeline, String> {
+                let (code, _) = B::compile_stage_hashed(
+                    crate::program::shader_hashes::CULLING_INSTANCE_HASH,
+                    entry,
+                    Stage::Compute,
+                    &[],
+                )?;
+                device.create_compute_pipeline(&code)
             };
-            self.pipeline = Some(device.create_compute_pipeline(&dxil)?);
+            #[cfg(not(target_os = "emscripten"))]
+            let kernels = culling_kernels();
+            #[cfg(not(target_os = "emscripten"))]
+            let make = |entry: &str| -> Result<B::Pipeline, String> {
+                let (source, entry) = kernels.iter().find(|k| k.1 == entry).expect("a kernel");
+                let (code, _) = B::compile_stage(source, entry, Stage::Compute, &[])?;
+                device.create_compute_pipeline(&code)
+            };
+            self.pipelines = Some(Pipelines {
+                expand: make("CSExpandInstances")?,
+                cull: make("CSInstanceCull")?,
+                pack: make("CSInstancePack")?,
+            });
         }
         Ok(())
     }
 
-    /// The buffers of the batch of chunk `r` (see [`on_gpu`]) that its draw reads, made again when its instance buffer
-    /// changes or needs more LOD capacity.
-    pub(super) fn buffers(&mut self, device: &B::Device, r: &Rec<OwnDraws<B>>) -> Result<Culled<B>, String> {
+    /// Ensures the batch's buffers exist and its pre-expanded `InstanceData` buffer (`total * 112 B`) is up to date
+    /// (running `CSExpandInstances` at most once per batch update instead of once per view/cascade, G-11.2).
+    pub(super) fn ensure_expanded(
+        &mut self,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        r: &Rec<OwnDraws<B>>,
+    ) -> Result<ExpandedBatch<B>, String> {
+        self.ensure_pipelines(device)?;
         let range = r.instances.as_ref().expect("a chunk");
         let batch = range.batch as usize;
         if self.batches.len() <= batch {
             self.batches.resize_with(batch + 1, || None);
         }
         let lod_count = (range.lod_count as usize).clamp(1, MAX_LODS);
+        let compact_lod = lod_count > 1 && device.supports_indirect_first_instance();
         let input = &range.buffer;
-        let visible_size =
-            (lod_count as u64 * range.total as u64 * std::mem::size_of::<InstanceData>() as u64).next_power_of_two();
+        let stride = std::mem::size_of::<InstanceData>() as u64;
+        let expanded_size = (range.total as u64 * stride).max(stride);
+        let visible_slots = if compact_lod { 1 } else { lod_count };
+        // Exact multiple of 256 bytes (no `.next_power_of_two()` doubling of 40+ MiB buffers).
+        let visible_size = ((visible_slots as u64 * range.total as u64 * stride).max(stride)).next_multiple_of(256);
+        let lod_ids_size =
+            if compact_lod { ((lod_count as u64 * range.total as u64 * 4).max(4)).next_multiple_of(256) } else { 0 };
         let args_size = (lod_count as u64 * INDIRECT_STRIDE).max(40);
-        if self.batches[batch].as_ref().is_none_or(|c| {
-            !Arc::ptr_eq(&c.input, input) || c.visible.size() < visible_size || c.args.size() < args_size
-        }) {
+        let recreate = self.batches[batch].as_ref().is_none_or(|c| {
+            !Arc::ptr_eq(&c.input, input)
+                || c.expanded.size() < expanded_size
+                || c.visible.size() < visible_size
+                || c.args.size() < args_size
+                || (compact_lod && c.lod_ids.as_ref().is_none_or(|b| b.size() < lod_ids_size))
+        });
+        if recreate {
+            let expanded = device.create_buffer(expanded_size.next_multiple_of(256), BufferUsage::STORAGE)?;
             let visible = device.create_buffer(visible_size, BufferUsage::VERTEX | BufferUsage::STORAGE)?;
+            let lod_ids = if compact_lod {
+                Some(Arc::new(device.create_buffer(lod_ids_size, BufferUsage::STORAGE)?))
+            } else {
+                None
+            };
             let args = device.create_buffer(args_size, BufferUsage::INDIRECT | BufferUsage::STORAGE)?;
-            self.batches[batch] =
-                Some(CullBatch { input: input.clone(), visible: Arc::new(visible), args: Arc::new(args) });
+            self.batches[batch] = Some(CullBatch {
+                input: input.clone(),
+                expanded: Arc::new(expanded),
+                expanded_dirty: true,
+                visible: Arc::new(visible),
+                lod_ids,
+                args: Arc::new(args),
+            });
         }
-        let c = self.batches[batch].as_ref().expect("just made");
-        Ok((c.visible.clone(), c.args.clone()))
+        let c = self.batches[batch].as_mut().expect("just made");
+        if c.expanded_dirty {
+            let params = CullParams {
+                planes: [[0.0; 4]; 6],
+                sphere: [0.0; 4],
+                camera: [0.0; 4],
+                lod_max_dist: [0.0; 4],
+                lod_min_screen: [0.0; 4],
+                count: range.total,
+                lod_count: lod_count as u32,
+                lod_bias: 0,
+                max_dist: 0.0,
+                compact_lod: 0,
+                _pad: [0; 3],
+            };
+            let world_stride = std::mem::size_of::<[f32; 16]>();
+            let world_range = BufferRange {
+                offset: 0,
+                size: (range.total as usize * world_stride) as u64,
+                stride: world_stride as u32,
+            };
+            let exp_range = BufferRange { offset: 0, size: expanded_size, stride: stride as u32 };
+            list.set_pipeline(&self.pipelines.as_ref().expect("made").expand);
+            list.set_constants(0, bytemuck::bytes_of(&params))?;
+            list.set_resources(&[Bind::Buffer(&c.input, world_range)])?;
+            list.set_storage(&[Bind::Buffer(&c.expanded, exp_range)])?;
+            list.dispatch(range.total.div_ceil(WORKGROUP), 1, 1);
+            c.expanded_dirty = false;
+        }
+        Ok(ExpandedBatch {
+            expanded: c.expanded.clone(),
+            visible: c.visible.clone(),
+            args: c.args.clone(),
+            lod_ids: c.lod_ids.clone(),
+        })
     }
 
     /// Records single-LOD frustum culling of the batch of chunk `r` (see [`on_gpu`]), a mesh of `indices` indices,
@@ -221,13 +323,12 @@ impl<B: OwnBackend> InstanceCull<B> {
     ) -> Result<Culled<B>, String> {
         let range = r.instances.as_ref().expect("a chunk");
         let lod_count = index_counts.len().clamp(1, MAX_LODS);
-        self.ensure_pipeline(device)?;
-        let (visible, args) = self.buffers(device, r)?;
+        let ExpandedBatch { expanded, visible, args, lod_ids } = self.ensure_expanded(list, device, r)?;
+        let compact_lod = lod_count > 1 && lod_ids.is_some();
         let input = &range.buffer;
         let (center, radius) = (r.mesh.bounds.center(), r.mesh.bounds.extents().length());
-        let planes = Frustum::from_view_proj(view_proj).planes.map(|p| [p.x, p.y, p.z, p.w]);
         let params = CullParams {
-            planes,
+            planes: normalized_planes(view_proj),
             sphere: [center.x, center.y, center.z, radius],
             camera: [camera_pos.x, camera_pos.y, camera_pos.z, proj_y],
             lod_max_dist,
@@ -236,6 +337,8 @@ impl<B: OwnBackend> InstanceCull<B> {
             lod_count: lod_count as u32,
             lod_bias,
             max_dist,
+            compact_lod: u32::from(compact_lod),
+            _pad: [0; 3],
         };
         // Reset every LOD bucket's indirect arguments (instance count starts from zero, view after view).
         let mut init_args = [0u32; MAX_LODS * 5];
@@ -243,18 +346,44 @@ impl<B: OwnBackend> InstanceCull<B> {
             init_args[l * 5] = ic;
         }
         list.write_buffer(&args, 0, bytemuck::cast_slice(&init_args[..lod_count * 5]))?;
-        list.set_pipeline(self.pipeline.as_ref().expect("made"));
-        list.set_constants(0, bytemuck::bytes_of(&params))?;
+        let pipes = self.pipelines.as_ref().expect("made");
         let world_stride = std::mem::size_of::<[f32; 16]>();
         let world_range =
             BufferRange { offset: 0, size: (range.total as usize * world_stride) as u64, stride: world_stride as u32 };
         let stride = std::mem::size_of::<InstanceData>();
-        let instances =
-            BufferRange { offset: 0, size: (lod_count * range.total as usize * stride) as u64, stride: stride as u32 };
-        list.set_resources(&[Bind::Buffer(input, world_range)])?;
-        let all = BufferRange { offset: 0, size: args.size(), stride: 0 };
-        list.set_storage(&[Bind::Buffer(&visible, instances), Bind::Buffer(&args, all)])?;
-        list.dispatch(range.total.div_ceil(WORKGROUP), 1, 1);
+        let exp_range = BufferRange { offset: 0, size: (range.total as usize * stride) as u64, stride: stride as u32 };
+        let all_args = BufferRange { offset: 0, size: args.size(), stride: 0 };
+
+        list.set_pipeline(&pipes.cull);
+        list.set_constants(0, bytemuck::bytes_of(&params))?;
+        if let Some(ids_buf) = lod_ids.as_ref().filter(|_| compact_lod) {
+            let ids_range = BufferRange { offset: 0, size: (lod_count * range.total as usize * 4) as u64, stride: 4 };
+            let vis_range =
+                BufferRange { offset: 0, size: (range.total as usize * stride) as u64, stride: stride as u32 };
+            list.set_resources(&[Bind::Buffer(input, world_range), Bind::Buffer(&expanded, exp_range)])?;
+            list.set_storage(&[
+                Bind::Buffer(&visible, vis_range),
+                Bind::Buffer(&args, all_args),
+                Bind::Buffer(ids_buf, ids_range),
+            ])?;
+            list.dispatch(range.total.div_ceil(WORKGROUP), 1, 1);
+
+            // Pack visible LOD buckets contiguously into `total * 112 B` and write `first_instance` into `args`.
+            list.set_pipeline(&pipes.pack);
+            list.set_constants(0, bytemuck::bytes_of(&params))?;
+            list.set_resources(&[Bind::None, Bind::Buffer(&expanded, exp_range), Bind::Buffer(ids_buf, ids_range)])?;
+            list.set_storage(&[Bind::Buffer(&visible, vis_range), Bind::Buffer(&args, all_args)])?;
+            list.dispatch(range.total.div_ceil(WORKGROUP), 1, 1);
+        } else {
+            let vis_range = BufferRange {
+                offset: 0,
+                size: (lod_count * range.total as usize * stride) as u64,
+                stride: stride as u32,
+            };
+            list.set_resources(&[Bind::Buffer(input, world_range), Bind::Buffer(&expanded, exp_range)])?;
+            list.set_storage(&[Bind::Buffer(&visible, vis_range), Bind::Buffer(&args, all_args)])?;
+            list.dispatch(range.total.div_ceil(WORKGROUP), 1, 1);
+        }
         Ok((visible, args))
     }
 }

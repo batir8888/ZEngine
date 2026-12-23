@@ -9,7 +9,7 @@ use super::*;
 use crate::cb::InstanceData;
 use crate::renderer::draw_list::Rec;
 use crate::renderer::occlusion::{
-    BatchParams, CullItem, Gather, HI_Z_WORKGROUP, ItemParams, MIN_TRIANGLES, RECORD, VIEWS_PER_TARGET, WORKGROUP,
+    BatchParams, CullItem, Gather, HI_Z_TILE, ItemParams, MIN_TRIANGLES, RECORD, VIEWS_PER_TARGET, WORKGROUP,
     add_counts,
 };
 use crate::rhi::{BufferRange, BufferUsage};
@@ -44,6 +44,8 @@ struct HiZ<B: OwnBackend> {
     all: B::Texture,
     /// Each level, written from the depth buffer or from the level below.
     levels: Vec<B::View>,
+    /// Five unique 1x1 dummy UAV views for unused trailing SPD slots (`u1..u5`, G-11.1).
+    dummy: [B::View; 5],
 }
 
 impl<B: OwnBackend> HiZ<B> {
@@ -55,7 +57,13 @@ impl<B: OwnBackend> HiZ<B> {
         let levels = (0..desc.mips)
             .map(|i| device.create_view(&all, &ViewDesc { mips: i..i + 1, ..whole(&desc) }))
             .collect::<Result<_, _>>()?;
-        Ok(HiZ { size, all, levels })
+        let make_dummy = || -> Result<B::View, String> {
+            let d = TextureDesc::d2(1, 1, Format::R32Float, Usage::STORAGE);
+            let t = device.create_texture(&d)?;
+            device.create_view(&t, &whole(&d))
+        };
+        let dummy = [make_dummy()?, make_dummy()?, make_dummy()?, make_dummy()?, make_dummy()?];
+        Ok(HiZ { size, all, levels, dummy })
     }
 }
 
@@ -79,6 +87,7 @@ struct BatchCulling<B: OwnBackend> {
 struct QueuedBatch<B: OwnBackend> {
     params: BatchParams,
     input: Arc<B::Buffer>,
+    expanded: Arc<B::Buffer>,
     visible: Arc<B::Buffer>,
     args: Arc<B::Buffer>,
     history: Arc<B::Buffer>,
@@ -271,17 +280,39 @@ impl<B: OwnBackend> Occlusion<B> {
     ) -> Result<(), String> {
         let k = self.kernels.as_ref().expect("made");
         let hi_z = &view.hi_z;
-        for (i, level) in hi_z.levels.iter().enumerate() {
-            if i == 0 {
-                list.set_pipeline(&k.from_depth);
-                list.set_resources(&[Bind::Texture(depth)])?;
-            } else {
-                list.set_pipeline(&k.downsample);
-                list.set_resources(&[Bind::None, Bind::Texture(&hi_z.levels[i - 1])])?;
+        // Multi-level SPD depth pyramid (G-11.1): 6 mip levels per dispatch (2 dispatches at 1024x512 instead of 11).
+        let slot = |start: usize, idx: usize| -> OwnBind<'_, B> {
+            match hi_z.levels.get(start + idx) {
+                Some(v) => Bind::Texture(v),
+                None => Bind::Texture(&hi_z.dummy[idx - 1]),
             }
-            list.set_storage(&[Bind::Texture(level)])?;
-            let (w, h) = ((hi_z.size.0 >> i).max(1), (hi_z.size.1 >> i).max(1));
-            list.dispatch(w.div_ceil(HI_Z_WORKGROUP), h.div_ceil(HI_Z_WORKGROUP), 1);
+        };
+        let first_count = hi_z.levels.len().min(6);
+        let first_writes = [slot(0, 0), slot(0, 1), slot(0, 2), slot(0, 3), slot(0, 4), slot(0, 5)];
+        list.set_pipeline(&k.from_depth);
+        list.set_constants(0, bytemuck::cast_slice(&[first_count as u32, 0, 0, 0]))?;
+        list.set_resources(&[Bind::Texture(depth)])?;
+        list.set_storage(&first_writes)?;
+        list.dispatch(hi_z.size.0.div_ceil(HI_Z_TILE), hi_z.size.1.div_ceil(HI_Z_TILE), 1);
+
+        let mut written = first_count;
+        while written < hi_z.levels.len() {
+            let count = (hi_z.levels.len() - written).min(6);
+            let writes = [
+                slot(written, 0),
+                slot(written, 1),
+                slot(written, 2),
+                slot(written, 3),
+                slot(written, 4),
+                slot(written, 5),
+            ];
+            let (w, h) = ((hi_z.size.0 >> written).max(1), (hi_z.size.1 >> written).max(1));
+            list.set_pipeline(&k.downsample);
+            list.set_constants(0, bytemuck::cast_slice(&[count as u32, 0, 0, 0]))?;
+            list.set_resources(&[Bind::None, Bind::Texture(&hi_z.levels[written - 1])])?;
+            list.set_storage(&writes)?;
+            list.dispatch(w.div_ceil(HI_Z_TILE), h.div_ceil(HI_Z_TILE), 1);
+            written += count;
         }
         if !view.gather.items.is_empty() {
             view.dispatch_items(list, &k.items_late, view_proj)?;
@@ -328,7 +359,8 @@ impl<B: OwnBackend> ViewCulling<B> {
         view_proj: &Mat4,
     ) -> Result<Culled<B>, String> {
         let range = r.instances.as_ref().expect("a chunk");
-        let (visible, args) = cull.buffers(device, r)?;
+        let super::instance_cull::ExpandedBatch { expanded, visible, args, .. } =
+            cull.ensure_expanded(list, device, r)?;
         let batch = range.batch as usize;
         if self.batches.len() <= batch {
             self.batches.resize_with(batch + 1, || None);
@@ -344,6 +376,7 @@ impl<B: OwnBackend> ViewCulling<B> {
         self.queued.push(QueuedBatch {
             params: BatchParams::new(view_proj, &r.mesh.bounds, range.total),
             input: range.buffer.clone(),
+            expanded,
             visible: visible.clone(),
             args: args.clone(),
             history: culling.history.clone(),
@@ -385,7 +418,11 @@ impl<B: OwnBackend> ViewCulling<B> {
             let worlds =
                 BufferRange { offset: 0, size: q.count as u64 * world_stride as u64, stride: world_stride as u32 };
             let instances = BufferRange { offset: 0, size: q.count as u64 * INSTANCE as u64, stride: INSTANCE as u32 };
-            list.set_resources(&[Bind::Buffer(&q.input, worlds), Bind::Texture(hi_z)])?;
+            list.set_resources(&[
+                Bind::Buffer(&q.input, worlds),
+                Bind::Texture(hi_z),
+                Bind::Buffer(&q.expanded, instances),
+            ])?;
             list.set_storage(&[
                 Bind::Buffer(&q.visible, instances),
                 Bind::Buffer(&q.args, all::<B>(&q.args, 0)),

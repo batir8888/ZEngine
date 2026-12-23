@@ -97,6 +97,7 @@ pub(crate) trait OwnDevice<B: OwnBackend + ?Sized>: 'static {
     fn ray_queries(&self) -> bool;
     fn bindless(&self) -> bool;
     fn compact_storage(&self) -> bool;
+    fn supports_indirect_first_instance(&self) -> bool;
     fn bindless_index(&self, v: &B::View) -> Option<u32>;
     fn last_submitted_fence(&self) -> u64;
     fn reached(&self, value: u64) -> bool;
@@ -343,6 +344,10 @@ macro_rules! impl_own_backend {
             #[inline(always)]
             fn compact_storage(&self) -> bool {
                 Self::compact_storage(self)
+            }
+            #[inline(always)]
+            fn supports_indirect_first_instance(&self) -> bool {
+                Self::supports_indirect_first_instance(self)
             }
             #[inline(always)]
             fn bindless_index(&self, v: &crate::$m::View) -> Option<u32> {
