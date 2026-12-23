@@ -15,7 +15,7 @@ namespace ZEngine
         {
             if (instance == null) throw new InvalidOperationException("StartCoroutine called on a script that is not running");
             var co = new Coroutine(routine);
-            instance.Coroutines.Add(co);
+            (instance.Coroutines ??= new List<Coroutine>(2)).Add(co);
             ScriptHost.RegisterCoroutineHost(instance);
             return co;
         }
@@ -27,8 +27,9 @@ namespace ZEngine
 
         public void StopAllCoroutines()
         {
-            if (instance == null) return;
-            foreach (Coroutine c in instance.Coroutines) c.Stopped = true;
+            if (instance?.Coroutines == null) return;
+            List<Coroutine> list = instance.Coroutines;
+            for (int i = 0; i < list.Count; i++) list[i].Stopped = true;
         }
 
         Dictionary<string, List<Coroutine>>? _invokes;
@@ -51,20 +52,21 @@ namespace ZEngine
 
         IEnumerator InvokeRoutine(string methodName, float time, float rate, bool repeat)
         {
-            var m = GetType().GetMethod(methodName, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public |
-                                                    System.Reflection.BindingFlags.NonPublic);
+            var m = ScriptHost.FindZeroArgMethod(GetType(), methodName);
             if (m == null)
             {
                 Debug.LogError($"Failed to invoke '{methodName}' on {GetType().Name}: no such method");
                 yield break;
             }
-            yield return new WaitForSeconds(time);
+            var wait = new WaitForSeconds(time);
+            yield return wait;
             while (true)
             {
                 try { m.Invoke(this, null); }
                 catch (Exception e) { Debug.ReportException(e); }
                 if (!repeat) yield break;
-                yield return new WaitForSeconds(rate);
+                wait.remaining = rate;
+                yield return wait;
             }
         }
 
@@ -180,12 +182,16 @@ namespace ZEngine
     internal sealed class ScriptInstance
     {
         public MonoBehaviour Target = null!;
+        public ScriptHost.ScriptType Type = null!;
+#if ZENGINE_AOT
         public Action? Awake, OnEnable, Start, Update, LateUpdate, FixedUpdate, OnDisable, OnDestroy;
         public Action<Collision>? OnCollisionEnter, OnCollisionStay, OnCollisionExit;
         public Action<Collider>? OnTriggerEnter, OnTriggerStay, OnTriggerExit;
         public Action<Collision2D>? OnCollisionEnter2D, OnCollisionStay2D, OnCollisionExit2D;
         public Action<Collider2D>? OnTriggerEnter2D, OnTriggerStay2D, OnTriggerExit2D;
-        public readonly List<Coroutine> Coroutines = new();
+#endif
+        public List<Coroutine>? Coroutines;
         public bool Destroyed;
+        public bool ActiveInPlay;
     }
 }

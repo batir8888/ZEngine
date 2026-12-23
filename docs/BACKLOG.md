@@ -57,14 +57,6 @@
 
 ## Скриптинг C# и мост FFI
 
-### S-2. Диспетчеризация жизненного цикла, коллбэки и ECS-фасад
-
-Статус: открыто.
-
-- **S-2.1.** Батчить `Update`/`FixedUpdate`/`LateUpdate` и сузить инвалидацию `ordered_scripts` (`zengine-script/src/system.rs`, `snap`/`ordered_scripts`/`prepare`/`send_all`/`edit_update`, стр. 316–342, 1026–1112, 1186–1204, 1331–1388, 1434–1451; `ScriptHost.cs`, стр. 559–608): проверять `message_mask` и `enabled` до `active_in_hierarchy`, батчить вызовы по фазе вместо FFI на каждый скрипт, не сбрасывать `ordered_scripts` при нескриптовых мутациях сцены, убрать тройной обход всей сцены в `prepare` и клонирование `script_type`/пропуск `message_mask` в `edit_update`.
-- **S-2.2.** Оптимизировать коллбэки физики, создание экземпляров, корутины, UI-события и `Invoke` (`ScriptHost.cs`, стр. 126–222, 465–509, 610–656; `Core/Physics.cs:246-258`; `Core/Physics2D.cs:406-415`; `Core/MonoBehaviour.cs`, стр. 42–69, 188; `system.rs`, стр. 1208–1245, 1501–1567): убрать аллокации `Collision` + `ContactPoint[1]` и FFI-скан `GetComponent<Collider>()` в `OnTrigger*` (передавать ID коллайдера из физики) и аллокации `PointerEventData` + `scripts.ToArray()` на каждого предка в `DispatchPointerEvent`; объединить FFI в `create_instance`, пропускать пустой JSON `"{}"`, кэшировать open-делегаты на `ScriptType` и лениво создавать `List<Coroutine>`; кэшировать методы в `Invoke`/`InvokeRepeating`/`SendMessage`, не аллоцировать `WaitForSeconds` на каждый тик и вынести `Time.deltaTime` из цикла `StepCoroutines`.
-- **S-2.3.** Убрать оверхед `Lifecycle.FrameUpdate` и C#-фасада ECS (`Lifecycle.cs`, стр. 96–120; `Collections/Memory.cs`, стр. 159–179; `Jobs/JobScheduler.cs`, стр. 632–637; `Entities/Transforms.cs`, стр. 107–124; `Entities/NativeEcsBridge.cs`, стр. 97–107; `Entities/World.cs`, стр. 210–247; `EntitiesRuntime.cs:46-67`; `Entities/Hybrid.cs`, стр. 260–298): не сканировать все трекаемые контейнеры/слоты под lock на каждом кадре и не дёргать FFI/lock при 0 активных действиях/запросах/таймлайнах; не планировать пустые джобы `LocalToWorldSystem` (с `AlignedAlloc` и замыканиями); убрать безусловные `2× Stopwatch.GetTimestamp()` в `World.UpdateSystem` и аллокацию `new[]` в `World.Update()`; сделать `ReadEvents<T>` без 2 FFI и аллокации `T[]`, убрать двойной вызов `step_frame()` (`EntitiesRuntime.cs:66` + `play.rs:356`) и ускорить `Companions.Link`.
-
 ### S-3. Горячие Unity-подобные C# API
 
 Статус: открыто.

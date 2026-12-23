@@ -106,21 +106,27 @@ namespace ZEngine.Transforms
 
         public void OnUpdate(ref SystemState state)
         {
-            var roots = new RootJob
+            if (!_roots.IsEmpty)
             {
-                Local = state.GetComponentTypeHandle<LocalTransform>(true),
-                World = state.GetComponentTypeHandle<LocalToWorld>(),
-            };
-            roots.ScheduleParallel(_roots);
-            var children = new ChildJob
+                var roots = new RootJob
+                {
+                    Local = state.GetComponentTypeHandle<LocalTransform>(true),
+                    World = state.GetComponentTypeHandle<LocalToWorld>(),
+                };
+                roots.ScheduleParallel(_roots);
+            }
+            if (!_children.IsEmpty)
             {
-                Local = state.GetComponentTypeHandle<LocalTransform>(true),
-                Parents = state.GetComponentTypeHandle<Parent>(true),
-                World = state.GetComponentTypeHandle<LocalToWorld>(),
-                LocalLookup = state.GetComponentLookup<LocalTransform>(true),
-                ParentLookup = state.GetComponentLookup<Parent>(true),
-            };
-            children.ScheduleParallel(_children);
+                var children = new ChildJob
+                {
+                    Local = state.GetComponentTypeHandle<LocalTransform>(true),
+                    Parents = state.GetComponentTypeHandle<Parent>(true),
+                    World = state.GetComponentTypeHandle<LocalToWorld>(),
+                    LocalLookup = state.GetComponentLookup<LocalTransform>(true),
+                    ParentLookup = state.GetComponentLookup<Parent>(true),
+                };
+                children.ScheduleParallel(_children);
+            }
         }
 
         struct RootJob : IJobChunk

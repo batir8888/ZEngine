@@ -53,6 +53,7 @@ namespace ZEngine.Interop
                 m->MessageMask = &MessageMask;
                 m->AnimationEvent = &AnimationEvent;
                 m->EditorTick = &EditorTick;
+                m->InvokeBatch = &InvokeBatch;
                 return 1;
             }
             catch (Exception)
@@ -79,6 +80,13 @@ namespace ZEngine.Interop
         static int Invoke(nint handle, int message)
         {
             try { return ScriptHost.Invoke(handle, message); }
+            catch (Exception e) { Report(e); return 1; }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int InvokeBatch(nint* handles, int count, int message)
+        {
+            try { return ScriptHost.InvokeBatch(handles, count, message); }
             catch (Exception e) { Report(e); return 1; }
         }
 

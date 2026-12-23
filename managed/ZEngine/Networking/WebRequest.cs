@@ -339,12 +339,21 @@ namespace ZEngine.Networking
     internal static class WebRequestPump
     {
         static readonly List<WebRequest> s_active = new();
+        static int s_activeCount;
         static int s_frame = -1;
 
-        internal static void Track(WebRequest r) { lock (s_active) s_active.Add(r); }
+        internal static void Track(WebRequest r)
+        {
+            lock (s_active)
+            {
+                s_active.Add(r);
+                System.Threading.Volatile.Write(ref s_activeCount, s_active.Count);
+            }
+        }
 
         internal static void Pump()
         {
+            if (System.Threading.Volatile.Read(ref s_activeCount) == 0) return;
             int frame = Time.frameCount;
             if (frame == s_frame) return;
             s_frame = frame;
@@ -354,12 +363,17 @@ namespace ZEngine.Networking
         // Also used by blocking waits (tests, editor tools).
         internal static void Poll()
         {
+            if (System.Threading.Volatile.Read(ref s_activeCount) == 0) return;
             WebRequest[] list;
             lock (s_active) { if (s_active.Count == 0) return; list = s_active.ToArray(); }
             foreach (WebRequest r in list)
             {
                 if (!r.isDone && !r.Update()) continue;
-                lock (s_active) s_active.Remove(r);
+                lock (s_active)
+                {
+                    s_active.Remove(r);
+                    System.Threading.Volatile.Write(ref s_activeCount, s_active.Count);
+                }
                 try { r.Operation?.FireCompleted(); }
                 catch (Exception e) { Debug.LogException(e); }
             }

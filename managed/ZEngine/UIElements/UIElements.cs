@@ -187,6 +187,7 @@ namespace ZEngine.UIElements
         static int s_frame = -1;
         internal static void Pump()
         {
+            if (Scheduler.IsEmpty) return;
             int frame = Time.frameCount;
             if (frame == s_frame) return;
             s_frame = frame;
@@ -477,8 +478,11 @@ namespace ZEngine.UIElements
             public void ExecuteLater(long d) { due = Now + d / 1000.0; Resume(); }
         }
         static readonly List<Item> s_items = new();
+        static readonly List<Item> s_tickCopy = new();
         static readonly System.Diagnostics.Stopwatch s_clock = System.Diagnostics.Stopwatch.StartNew();
         static double Now => s_clock.Elapsed.TotalSeconds;
+
+        internal static bool IsEmpty => s_items.Count == 0;
 
         internal static IVisualElementScheduledItem Add(VisualElement e, Action a)
         {
@@ -486,12 +490,16 @@ namespace ZEngine.UIElements
             s_items.Add(it);
             return it;
         }
-        internal static void Clear() => s_items.Clear();
+        internal static void Clear() { s_items.Clear(); s_tickCopy.Clear(); }
         internal static void Tick()
         {
+            if (s_items.Count == 0) return;
             double now = Now;
-            foreach (var it in s_items.ToArray())
+            s_tickCopy.Clear();
+            s_tickCopy.AddRange(s_items);
+            for (int i = 0; i < s_tickCopy.Count; i++)
             {
+                Item it = s_tickCopy[i];
                 if (!it.isActive || it.due > now) continue;
                 if (it.until != null && it.until()) { s_items.Remove(it); continue; }
                 try { it.action(); }
@@ -499,6 +507,7 @@ namespace ZEngine.UIElements
                 if (it.interval > 0) it.due = now + it.interval / 1000.0;
                 else s_items.Remove(it);
             }
+            s_tickCopy.Clear();
         }
     }
 

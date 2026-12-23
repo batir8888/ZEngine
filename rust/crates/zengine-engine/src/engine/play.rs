@@ -28,6 +28,8 @@ fn collision_event(e: &PhysicsEvent) -> CollisionEvent {
         is_2d: e.is_2d,
         a: e.a,
         b: e.b,
+        collider_a: e.collider_a,
+        collider_b: e.collider_b,
         normal: e.normal,
         point: e.point,
         relative_velocity: e.relative_velocity,

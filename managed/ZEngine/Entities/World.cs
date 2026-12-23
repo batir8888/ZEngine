@@ -53,6 +53,8 @@ namespace ZEngine.Entities
 
         // ---- zero-GC bidirectional event bus (GameObject <-> Entities) ------------------------------------------------
 
+        internal bool IsNative => _nativeWorldId >= 0;
+
         public void SendEvent<T>(in T evt) where T : unmanaged
         {
             int ti = TypeManager.GetTypeIndex<T>();
@@ -66,10 +68,22 @@ namespace ZEngine.Entities
             return _nativeWorldId >= 0 ? NativeEcsBridge.ReadEvents<T>(_nativeWorldId, ti, false) : _managedEvents.Read<T>(ti, false);
         }
 
+        public ReadOnlySpan<T> ReadEventsSpan<T>() where T : unmanaged
+        {
+            int ti = TypeManager.GetTypeIndex<T>();
+            return _nativeWorldId >= 0 ? NativeEcsBridge.ReadEventsSpan<T>(_nativeWorldId, ti, false) : _managedEvents.Read<T>(ti, false);
+        }
+
         public T[] ReadPreviousEvents<T>() where T : unmanaged
         {
             int ti = TypeManager.GetTypeIndex<T>();
             return _nativeWorldId >= 0 ? NativeEcsBridge.ReadEvents<T>(_nativeWorldId, ti, true) : _managedEvents.Read<T>(ti, true);
+        }
+
+        public ReadOnlySpan<T> ReadPreviousEventsSpan<T>() where T : unmanaged
+        {
+            int ti = TypeManager.GetTypeIndex<T>();
+            return _nativeWorldId >= 0 ? NativeEcsBridge.ReadEventsSpan<T>(_nativeWorldId, ti, true) : _managedEvents.Read<T>(ti, true);
         }
 
         public void StepEvents()
@@ -227,9 +241,16 @@ namespace ZEngine.Entities
             }
             EntityManager.BumpGlobalSystemVersion();
             s.Dependency = default;
-            long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            Invoke(s, Callback.Update);
-            s._updateTicks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+            if (ZEngine.Profiling.Profiler.DeepEnabled)
+            {
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                Invoke(s, Callback.Update);
+                s._updateTicks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+            }
+            else
+            {
+                Invoke(s, Callback.Update);
+            }
             s.LastSystemVersion = EntityManager.GlobalSystemVersion;
             // Jobs of this update may record into command buffers it made: their playback waits for them.
             if (s._commandBufferSystems is { Count: > 0 } ecbSystems)
@@ -239,11 +260,18 @@ namespace ZEngine.Entities
             }
         }
 
+        static readonly Type[] s_defaultGroups =
+        {
+            typeof(InitializationSystemGroup),
+            typeof(SimulationSystemGroup),
+            typeof(PresentationSystemGroup),
+        };
+
         // Updates the initialization, simulation and presentation groups (the fixed step group is the engine's).
         public void Update()
         {
-            foreach (Type root in new[] { typeof(InitializationSystemGroup), typeof(SimulationSystemGroup), typeof(PresentationSystemGroup) })
-                GetExistingSystemManaged(root)?.Update();
+            for (int i = 0; i < s_defaultGroups.Length; i++)
+                GetExistingSystemManaged(s_defaultGroups[i])?.Update();
         }
 
         void CheckCreated()

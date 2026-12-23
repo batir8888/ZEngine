@@ -394,24 +394,44 @@ namespace ZEngine
 
     public sealed class Collision2D
     {
-        public GameObject gameObject { get; }
-        public Transform transform => gameObject.transform;
-        public Collider2D? collider => gameObject.GetComponent<Collider2D>();
-        public Rigidbody2D? rigidbody => collider?.attachedRigidbody;
-        public float2 relativeVelocity { get; }
-        public ContactPoint2D[] contacts { get; }
-        public int contactCount => contacts.Length;
-        public ContactPoint2D GetContact(int index) => contacts[index];
+        uint _otherColliderId;
+        bool _hasContact;
+        ContactPoint2D _contact0;
+        ContactPoint2D[]? _contacts;
 
-        internal unsafe Collision2D(GameObject other, float* data)
+        public GameObject gameObject { get; private set; } = null!;
+        public Transform transform => gameObject.transform;
+        public Collider2D? collider => (_otherColliderId != 0 ? Component.FromId(_otherColliderId) as Collider2D : null) ?? gameObject.GetComponent<Collider2D>();
+        public Rigidbody2D? rigidbody => collider?.attachedRigidbody;
+        public float2 relativeVelocity { get; private set; }
+        public ContactPoint2D[] contacts => _contacts ??= _hasContact ? new[] { _contact0 } : Array.Empty<ContactPoint2D>();
+        public int contactCount => _hasContact ? 1 : 0;
+        public ContactPoint2D GetContact(int index) => index == 0 && _hasContact ? _contact0 : throw new ArgumentOutOfRangeException(nameof(index));
+
+        internal unsafe Collision2D(GameObject other, float* data, uint otherColliderId = 0)
+        {
+            Reset(other, data, otherColliderId);
+        }
+
+        internal Collision2D() { }
+
+        internal unsafe void Reset(GameObject other, float* data, uint otherColliderId)
         {
             gameObject = other;
+            _otherColliderId = otherColliderId;
+            _contacts = null;
             if (data != null)
             {
                 relativeVelocity = new float2(data[6], data[7]);
-                contacts = new[] { new ContactPoint2D { normal = new float2(data[0], data[1]), point = new float2(data[3], data[4]) } };
+                _contact0 = new ContactPoint2D { normal = new float2(data[0], data[1]), point = new float2(data[3], data[4]) };
+                _hasContact = true;
             }
-            else contacts = Array.Empty<ContactPoint2D>();
+            else
+            {
+                relativeVelocity = default;
+                _contact0 = default;
+                _hasContact = false;
+            }
         }
     }
 

@@ -1125,10 +1125,12 @@ impl Impl {
                 ..Touch::default()
             });
         }
-        let ev = |kind, t: &Touch| PhysicsEvent {
+        let ev = |kind, k: &(ObjectId, ObjectId), t: &Touch| PhysicsEvent {
             kind,
             a: t.a,
             b: t.b,
+            collider_a: k.0,
+            collider_b: k.1,
             normal: Vec3::new(t.normal.x, t.normal.y, 0.0),
             point: Vec3::new(t.point.x, t.point.y, 0.0),
             relative_velocity: Vec3::new(t.relative_velocity.x, t.relative_velocity.y, 0.0),
@@ -1139,9 +1141,9 @@ impl Impl {
         let alive = |k: &(ObjectId, ObjectId)| shapes.contains_key(&k.0) && shapes.contains_key(&k.1);
         for (k, t) in &contacts {
             if !self.contacts.contains_key(k) {
-                events.push(ev(PhysicsEventKind::CollisionEnter, t));
+                events.push(ev(PhysicsEventKind::CollisionEnter, k, t));
             } else {
-                events.push(ev(PhysicsEventKind::CollisionStay, t));
+                events.push(ev(PhysicsEventKind::CollisionStay, k, t));
             }
         }
         for (k, t) in &self.contacts {
@@ -1149,20 +1151,20 @@ impl Impl {
                 events.push(PhysicsEvent {
                     normal: Vec3::ZERO,
                     point: Vec3::ZERO,
-                    ..ev(PhysicsEventKind::CollisionExit, t)
+                    ..ev(PhysicsEventKind::CollisionExit, k, t)
                 });
             }
         }
         for (k, t) in &sensors {
             if !self.sensor_overlaps.contains_key(k) {
-                events.push(ev(PhysicsEventKind::TriggerEnter, t));
+                events.push(ev(PhysicsEventKind::TriggerEnter, k, t));
             } else {
-                events.push(ev(PhysicsEventKind::TriggerStay, t));
+                events.push(ev(PhysicsEventKind::TriggerStay, k, t));
             }
         }
         for (k, t) in &self.sensor_overlaps {
             if !sensors.contains_key(k) && alive(k) {
-                events.push(ev(PhysicsEventKind::TriggerExit, t));
+                events.push(ev(PhysicsEventKind::TriggerExit, k, t));
             }
         }
         self.next_contacts = std::mem::replace(&mut self.contacts, contacts);

@@ -30,6 +30,9 @@ pub struct PhysicsEvent {
     /// Both participants (each receives the event with the other as "other").
     pub a: ObjectId,
     pub b: ObjectId,
+    /// Collider component ids of `a` and `b` (0 when unavailable, e.g. CharacterController or Terrain).
+    pub collider_a: ObjectId,
+    pub collider_b: ObjectId,
     pub normal: Vec3,
     pub point: Vec3,
     pub relative_velocity: Vec3,
@@ -39,7 +42,17 @@ pub struct PhysicsEvent {
 
 impl PhysicsEvent {
     pub fn new(kind: PhysicsEventKind, a: ObjectId, b: ObjectId) -> Self {
-        Self { kind, a, b, normal: Vec3::ZERO, point: Vec3::ZERO, relative_velocity: Vec3::ZERO, is_2d: false }
+        Self {
+            kind,
+            a,
+            b,
+            collider_a: 0,
+            collider_b: 0,
+            normal: Vec3::ZERO,
+            point: Vec3::ZERO,
+            relative_velocity: Vec3::ZERO,
+            is_2d: false,
+        }
     }
 }
 

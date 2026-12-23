@@ -619,6 +619,12 @@ impl Scene {
         self.uid
     }
 
+    /// Monotonic version of component family `family` (bumped only when components of that family change or on
+    /// `bump_structure`).
+    pub fn family_version(&self, family: &'static str) -> u64 {
+        self.family_versions.get(family).copied().unwrap_or(0)
+    }
+
     /// Starts logging changes for [`Scene::changes_since`]: mutable access to components of type `T`, or with
     /// `T` = [`GameObject`] mutable access to objects, with `T` = [`Transform`] objects whose world transform
     /// changed (the object ids, children included), and with [`StructureChange`] / [`SubtreeChange`] structural

@@ -66,7 +66,10 @@ fn hash_u(h: u64, v: u64) -> u64 {
 const HASH_SEED: u64 = 1469598103934665603;
 
 fn go_of(c: &Collider) -> ObjectId {
-    c.user_data as u64 as ObjectId
+    (c.user_data & 0xFFFF_FFFF) as ObjectId
+}
+fn collider_id_of(c: &Collider) -> ObjectId {
+    ((c.user_data >> 32) & 0xFFFF_FFFF) as ObjectId
 }
 fn is_character_shape(c: &Collider) -> bool {
     c.user_data & CHARACTER_SHAPE != 0
@@ -295,6 +298,8 @@ struct ContactRecord {
     sensor: bool,
     a: ObjectId,
     b: ObjectId,
+    collider_a: ObjectId,
+    collider_b: ObjectId,
     body_a: Option<RigidBodyHandle>,
     body_b: Option<RigidBodyHandle>,
     normal: Vec3,
@@ -325,6 +330,8 @@ impl EventHandler for Collector {
             sensor: flags.contains(CollisionEventFlags::SENSOR),
             a: go_of(c1),
             b: go_of(c2),
+            collider_a: collider_id_of(c1),
+            collider_b: collider_id_of(c2),
             body_a: c1.parent(),
             body_b: c2.parent(),
             normal: Vec3::ZERO,
@@ -337,6 +344,7 @@ impl EventHandler for Collector {
                 (true, false) => {}
                 (false, true) => {
                     std::mem::swap(&mut rec.a, &mut rec.b);
+                    std::mem::swap(&mut rec.collider_a, &mut rec.collider_b);
                     std::mem::swap(&mut rec.body_a, &mut rec.body_b);
                 }
                 _ => return,
@@ -539,7 +547,7 @@ impl Sim {
                 continue;
             }
             if let Some(c) = collider_of(scene, cid) {
-                colliders.push(c);
+                colliders.push((cid, c));
             } else if terrain.is_none() && scene.get_as::<Terrain>(cid).is_some() {
                 terrain = Some(cid);
             }
@@ -593,7 +601,7 @@ impl Sim {
             apply_sleep_threshold(&mut self.w.bodies[handle], self.tuning.sleep_threshold);
         }
 
-        let any_solid = terrain.is_some() || colliders.iter().any(|(b, _)| !b.is_trigger);
+        let any_solid = terrain.is_some() || colliders.iter().any(|(_, (b, _))| !b.is_trigger);
         let mut info = BodyInfo {
             handle,
             dynamic,
@@ -613,7 +621,7 @@ impl Sim {
             colliders: Vec::new(),
         };
         let mut densities = Vec::new();
-        for (base, shape) in &colliders {
+        for (cid, (base, shape)) in &colliders {
             let Some((shape, off)) = Self::collider_shape(db, scene, go, shape, base.center, scale, moving) else {
                 continue;
             };
@@ -632,7 +640,7 @@ impl Sim {
                 .density(density)
                 .collision_groups(groups(matrix, layer))
                 .active_events(ActiveEvents::COLLISION_EVENTS)
-                .user_data(go as u128);
+                .user_data(go as u128 | ((*cid as u128) << 32));
             if base.is_trigger {
                 cb = cb.active_collision_types(sensor_types());
             }
@@ -1309,6 +1317,8 @@ impl PhysicsWorld {
                 if *n == 1 {
                     let kind = if r.sensor { PhysicsEventKind::TriggerEnter } else { PhysicsEventKind::CollisionEnter };
                     let mut e = PhysicsEvent::new(kind, r.a, r.b);
+                    e.collider_a = r.collider_a;
+                    e.collider_b = r.collider_b;
                     if !r.sensor {
                         e.normal = r.normal;
                         e.point = r.point;
@@ -1321,7 +1331,10 @@ impl PhysicsWorld {
                 if *n <= 0 {
                     sim.active_pairs.remove(&key);
                     let kind = if r.sensor { PhysicsEventKind::TriggerExit } else { PhysicsEventKind::CollisionExit };
-                    events.push(PhysicsEvent::new(kind, r.a, r.b));
+                    let mut e = PhysicsEvent::new(kind, r.a, r.b);
+                    e.collider_a = r.collider_a;
+                    e.collider_b = r.collider_b;
+                    events.push(e);
                 }
             }
         }

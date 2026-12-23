@@ -602,6 +602,8 @@ public class Plain : MonoBehaviour
         is_2d,
         a: owner,
         b: other,
+        collider_a: 0,
+        collider_b: 0,
         normal: Vec3::new(0.0, 1.0, 0.0),
         point: Vec3::ZERO,
         relative_velocity: Vec3::new(0.0, -2.0, 0.0),

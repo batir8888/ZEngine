@@ -257,30 +257,51 @@ namespace ZEngine.Entities
 
         // ---- linking -------------------------------------------------------------------------------------------------
 
+        [ThreadStatic] static List<ComponentType>? t_linkTypes;
+        [ThreadStatic] static List<Component>? t_linkCompanions;
+        [ThreadStatic] static List<MonoBehaviour>? t_linkBehaviours;
+
         internal static Entity Link(GameObject go)
         {
             World w = LinkWorld() ?? throw new InvalidOperationException("GameObjects become entities in Play mode only (there is no default world)");
             if (TryGet(go.id, out Entity existing)) return existing;
             if (!go.Exists) throw new InvalidOperationException("The GameObject was destroyed");
             EntityManager m = w.EntityManager;
-            // The engine components come as CompanionComponent<T>: one archetype for all of it, made at once.
-            var types = new List<ComponentType> { ComponentType.ReadWrite<CompanionLink>(), ComponentType.ReadWrite<LocalTransform>(), ComponentType.ReadWrite<LocalToWorld>() };
-            List<Component>? companions = null;
-            foreach (Component c in go.GetComponents<Component>())
+            // Single component scan: collect companion components and MonoBehaviours together into reusable scratch lists.
+            List<ComponentType> types = t_linkTypes ??= new List<ComponentType>(8);
+            List<Component> companions = t_linkCompanions ??= new List<Component>(4);
+            List<MonoBehaviour> behaviours = t_linkBehaviours ??= new List<MonoBehaviour>(4);
+            types.Clear();
+            companions.Clear();
+            behaviours.Clear();
+            types.Add(ComponentType.ReadWrite<CompanionLink>());
+            types.Add(ComponentType.ReadWrite<LocalTransform>());
+            types.Add(ComponentType.ReadWrite<LocalToWorld>());
+            uint id = go.id;
+            int compCount = Native.Api.GoComponentCount(id);
+            for (int i = 1; i < compCount; i++)   // index 0 is Transform (skipped by IsCompanion)
             {
-                if (!IsCompanion(c)) continue;
-                var companion = new ComponentType { TypeIndex = CompanionType(c.GetType()) };
-                if (types.Contains(companion)) continue;
-                types.Add(companion);
-                (companions ??= new List<Component>()).Add(c);
+                Component? c = Component.FromId(Native.Api.GoComponentAt(id, i));
+                if (c == null) continue;
+                if (c is MonoBehaviour mb)
+                {
+                    behaviours.Add(mb);
+                }
+                else if (IsCompanion(c))
+                {
+                    var companion = new ComponentType { TypeIndex = CompanionType(c.GetType()) };
+                    if (!types.Contains(companion))
+                    {
+                        types.Add(companion);
+                        companions.Add(c);
+                    }
+                }
             }
             Entity e = m.CreateEntity(types.ToArray());
-            if (companions != null)
-                foreach (Component c in companions) SetCompanion(m, e, c);
-            s_byGameObject[go.id] = e;
+            for (int i = 0; i < companions.Count; i++) SetCompanion(m, e, companions[i]);
+            s_byGameObject[id] = e;
             m.AddComponentObject(e, go);
             m.SetName(e, go.name);
-            uint id = go.id;
             LocalTransform t = LocalTransform.Identity;
             byte state;
             Native.Api.TfReadMany(&id, 1, (float*)&t, &state);
@@ -289,11 +310,15 @@ namespace ZEngine.Entities
             m.SetComponentData(e, new LocalToWorld { Value = t.ToMatrix() });
             if (state == 2) m.AddComponent<Disabled>(e);
             // Its MonoBehaviours become components and run their bakers (pending ones are handled here).
-            foreach (MonoBehaviour mb in go.GetComponents<MonoBehaviour>())
+            for (int i = 0; i < behaviours.Count; i++)
             {
+                MonoBehaviour mb = behaviours[i];
                 s_pending.Remove(mb);
                 AddBehaviour(e, mb);
             }
+            types.Clear();
+            companions.Clear();
+            behaviours.Clear();
             return e;
         }
 

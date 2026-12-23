@@ -94,16 +94,31 @@ namespace ZEngine.Entities
                 Native.Api.EcsOp(OpEventSend, worldId, typeIndex, 0, null, (byte*)p, sizeof(T), null, 0);
         }
 
+        [ThreadStatic] static byte[]? t_eventBuf;
+
+        // Single-FFI zero-allocation read into a thread-local buffer (valid until the next ReadEvents* call on this thread).
+        internal static ReadOnlySpan<T> ReadEventsSpan<T>(int worldId, int typeIndex, bool previousFrame) where T : unmanaged
+        {
+            if (!IsAvailable || worldId < 0) return ReadOnlySpan<T>.Empty;
+            byte[] buf = t_eventBuf ??= new byte[4096];
+            long bytes;
+            fixed (byte* dst = buf)
+                bytes = Native.Api.EcsOp(OpEventRead, worldId, typeIndex, previousFrame ? 1 : 0, null, null, 0, dst, buf.Length);
+            if (bytes <= 0) return ReadOnlySpan<T>.Empty;
+            if (bytes > buf.Length)
+            {
+                buf = t_eventBuf = new byte[(int)bytes];
+                fixed (byte* dst = buf)
+                    bytes = Native.Api.EcsOp(OpEventRead, worldId, typeIndex, previousFrame ? 1 : 0, null, null, 0, dst, buf.Length);
+            }
+            int count = (int)(bytes / sizeof(T));
+            return count <= 0 ? ReadOnlySpan<T>.Empty : MemoryMarshal.Cast<byte, T>(buf.AsSpan(0, count * sizeof(T)));
+        }
+
         internal static T[] ReadEvents<T>(int worldId, int typeIndex, bool previousFrame) where T : unmanaged
         {
-            if (!IsAvailable || worldId < 0) return Array.Empty<T>();
-            long bytes = Native.Api.EcsOp(OpEventRead, worldId, typeIndex, previousFrame ? 1 : 0, null, null, 0, null, 0);
-            int count = (int)(bytes / sizeof(T));
-            if (count <= 0) return Array.Empty<T>();
-            var arr = new T[count];
-            fixed (T* dst = arr)
-                Native.Api.EcsOp(OpEventRead, worldId, typeIndex, previousFrame ? 1 : 0, null, null, 0, (byte*)dst, count * sizeof(T));
-            return arr;
+            ReadOnlySpan<T> span = ReadEventsSpan<T>(worldId, typeIndex, previousFrame);
+            return span.IsEmpty ? Array.Empty<T>() : span.ToArray();
         }
 
         internal static void StepEvents(int worldId)

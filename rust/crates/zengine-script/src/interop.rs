@@ -550,6 +550,8 @@ pub struct ManagedApi {
     /// Editor frame (the "editorTick" command without JSON). flags: 1 selection, 2 hierarchy, 4 project changed.
     /// Writes {"windows":[...]} to reply and returns its length; 0 when no script windows are open.
     pub editor_tick: Option<unsafe extern "C" fn(flags: i32, reply: Buf, reply_cap: i32) -> i32>,
+    /// Invokes a lifecycle message (Update/LateUpdate/FixedUpdate) on a batch of handles in one FFI crossing.
+    pub invoke_batch: Option<unsafe extern "C" fn(handles: *const isize, count: i32, message: i32) -> i32>,
 }
 
 impl ManagedApi {
@@ -574,7 +576,7 @@ const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
 // The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
 const _: () = assert!(size_of::<NativeApi>() == (8 + 144 * P).next_multiple_of(8));
-const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
+const _: () = assert!(size_of::<ManagedApi>() == 8 + 21 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
 const _: () = assert!(offset_of!(NativeApi, input_key_down) == 8 + 8 * P);
@@ -626,4 +628,5 @@ const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);
 const _: () = assert!(offset_of!(ManagedApi, call) == 8 + 15 * P);
 const _: () = assert!(offset_of!(ManagedApi, editor_tick) == 8 + 19 * P);
+const _: () = assert!(offset_of!(ManagedApi, invoke_batch) == 8 + 20 * P);
 const _: () = assert!(size_of::<PhysicsMessage>() == 4 && size_of::<ScriptMessage>() == 4);

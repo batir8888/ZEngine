@@ -668,6 +668,7 @@ namespace ZEngine.InputSystem
         // Called by the engine once per frame (before Update): evaluates every enabled action and fires its events.
         internal static void Update()
         {
+            if (s_rebinds.Count == 0 && s_enabled.Count == 0) return;
             float now = Time.time;
             for (int i = s_rebinds.Count - 1; i >= 0; i--)
                 if (s_rebinds[i].Poll()) s_rebinds.RemoveAt(Math.Min(i, s_rebinds.Count - 1));

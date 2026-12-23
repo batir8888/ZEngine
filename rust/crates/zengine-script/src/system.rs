@@ -125,6 +125,9 @@ pub struct CollisionEvent {
     pub is_2d: bool,
     pub a: ObjectId,
     pub b: ObjectId,
+    /// Collider component ids of `a` and `b` (0 when unavailable).
+    pub collider_a: ObjectId,
+    pub collider_b: ObjectId,
     /// Contact normal as seen from `a`.
     pub normal: Vec3,
     pub point: Vec3,
@@ -248,9 +251,11 @@ struct State {
     order_overrides: BTreeMap<String, i32>,
     /// Bumped when execution orders change (settings, reloaded code).
     order_generation: u64,
-    /// Script components in execution order, cached for (scene, structure version, order generation).
+    /// Script components in execution order, cached for `(scene uid, script family version, order generation)`.
     ordered: Rc<[ObjectId]>,
-    ordered_key: Option<(usize, u64, u64)>,
+    ordered_key: Option<(u64, u64, u64)>,
+    /// Cached `ManagedApi::message_mask` per script class name (cleared on assembly reload).
+    type_masks: FastMap<String, i32>,
     /// Component -> edit-mode instance of an [ExecuteAlways] script.
     edit_instances: BTreeMap<ObjectId, EditInstance>,
     /// Handles destroyed without the scene at hand (code reload in edit mode): their components are reset the
@@ -281,6 +286,7 @@ impl Default for State {
             order_generation: 0,
             ordered: Rc::from([]),
             ordered_key: None,
+            type_masks: FastMap::default(),
             edit_instances: BTreeMap::new(),
             stale_handles: FastSet::default(),
             editor: false,
@@ -305,8 +311,6 @@ struct Snap {
     started: bool,
     enabled_called: bool,
     failed: bool,
-    mask: i32,
-    enabled: bool,
     /// The owner is active in hierarchy (Awake may run).
     object_active: bool,
     /// enabled && active in hierarchy
@@ -326,8 +330,6 @@ fn snap(scene: &RefCell<Scene>, id: ObjectId) -> Option<Snap> {
         started: sc.started,
         enabled_called: sc.enabled_called,
         failed: sc.failed,
-        mask: sc.message_mask,
-        enabled: e.enabled,
         object_active,
         active: e.enabled && object_active,
     })
@@ -467,6 +469,8 @@ pub struct ScriptSystem {
     shared: Rc<Shared>,
     /// Reply buffer of [`ScriptSystem::call`] (reused; nested calls use their own).
     call_buffer: Cell<Vec<u8>>,
+    /// Reusable handle batch buffer for `ManagedApi::invoke_batch` (reentrant calls use their own).
+    batch_handles: Cell<Vec<isize>>,
 }
 
 impl Default for ScriptSystem {
@@ -482,6 +486,7 @@ impl ScriptSystem {
             st: RefCell::new(State::default()),
             shared: Rc::new(Shared::default()),
             call_buffer: Cell::new(Vec::new()),
+            batch_handles: Cell::new(Vec::new()),
         }
     }
 
@@ -507,6 +512,7 @@ impl ScriptSystem {
         st.types = Rc::from(Vec::new());
         st.scriptable = Rc::from(Vec::new());
         st.descriptors.clear();
+        st.type_masks.clear();
     }
 
     pub fn ready(&self) -> bool {
@@ -906,6 +912,7 @@ impl ScriptSystem {
         st.types = Rc::from(Vec::new());
         st.scriptable = Rc::from(Vec::new());
         st.descriptors.clear();
+        st.type_masks.clear();
     }
 
     fn refresh_types(&self) {
@@ -914,6 +921,7 @@ impl ScriptSystem {
             st.order_generation += 1; // [DefaultExecutionOrder] may have changed with the code
             st.types = Rc::from(Vec::new());
             st.descriptors.clear();
+            st.type_masks.clear();
             st.warned_missing.clear();
         }
         let Some(api) = self.managed_api() else { return };
@@ -1039,12 +1047,21 @@ impl ScriptSystem {
         let instances: Vec<(ObjectId, EditInstance)> =
             self.st.borrow().edit_instances.iter().map(|(k, v)| (*k, *v)).collect();
         for (id, inst) in instances {
-            let current = snap(scene, id).filter(|s| s.handle == inst.handle);
-            let keep = current.is_some() && script_type_of(scene, id).is_some_and(|t| self.executes_always(&t));
+            let (current, keep) = {
+                let s = scene.borrow();
+                let st = self.st.borrow();
+                match s.get_as::<ScriptComponent>(id) {
+                    Some(sc) if sc.managed_handle == inst.handle => {
+                        let runs = st.type_info.get(&sc.script_type).is_some_and(|t| t.execute_always);
+                        (true, runs)
+                    }
+                    _ => (false, false),
+                }
+            };
             if keep {
                 continue;
             }
-            if current.is_some() {
+            if current {
                 self.destroy_instance(scene, id);
             } else {
                 invoke(&api, inst.handle, ScriptMessage::OnDisable);
@@ -1053,12 +1070,19 @@ impl ScriptSystem {
             }
             self.st.borrow_mut().edit_instances.remove(&id);
         }
-        let ids: Vec<ObjectId> = self
-            .ordered_scripts(scene)
-            .iter()
-            .copied()
-            .filter(|&id| script_type_of(scene, id).is_some_and(|t| self.executes_always(&t)))
-            .collect();
+        let ordered = self.ordered_scripts(scene);
+        let ids: Vec<ObjectId> = {
+            let s = scene.borrow();
+            let st = self.st.borrow();
+            ordered
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    s.get_as::<ScriptComponent>(id)
+                        .is_some_and(|sc| st.type_info.get(&sc.script_type).is_some_and(|t| t.execute_always))
+                })
+                .collect()
+        };
         if ids.is_empty() {
             return;
         }
@@ -1088,25 +1112,49 @@ impl ScriptSystem {
             }
         }
         for msg in [ScriptMessage::Update, ScriptMessage::LateUpdate] {
-            for &id in &ids {
-                if let Some(s) = snap(scene, id)
-                    && s.created
-                    && s.started
-                    && s.enabled_called
-                {
-                    invoke(&api, s.handle, msg);
+            let bit = 1i32 << msg as i32;
+            let mut handles = self.batch_handles.take();
+            handles.clear();
+            {
+                let s = scene.borrow();
+                for &id in &ids {
+                    if let Some(e) = s.component(id)
+                        && e.enabled
+                        && let Some(sc) = e.data.downcast_ref::<ScriptComponent>()
+                        && (sc.message_mask & bit != 0)
+                        && sc.created
+                        && sc.started
+                        && sc.enabled_called
+                        && sc.managed_handle != 0
+                        && s.active_in_hierarchy(e.owner)
+                    {
+                        handles.push(sc.managed_handle);
+                    }
                 }
             }
+            if !handles.is_empty() {
+                if let Some(f) = api.invoke_batch {
+                    // SAFETY: `handles` is a valid slice of live managed script handles for the duration of the call.
+                    unsafe { f(handles.as_ptr(), handles.len() as i32, msg as i32) };
+                } else {
+                    for &h in &handles {
+                        invoke(&api, h, msg);
+                    }
+                }
+            }
+            handles.clear();
+            self.batch_handles.set(handles);
         }
         // Remember the flags of the edit instances (for a teardown without the scene).
+        let s = scene.borrow();
         let mut st = self.st.borrow_mut();
         for &id in &ids {
-            if let Some(s) = snap(scene, id)
+            if let Some(sc) = s.get_as::<ScriptComponent>(id)
                 && let Some(e) = st.edit_instances.get_mut(&id)
-                && e.handle == s.handle
+                && e.handle == sc.managed_handle
             {
-                e.awoken = s.awoken;
-                e.enabled_called = s.enabled_called;
+                e.awoken = sc.awoken;
+                e.enabled_called = sc.enabled_called;
             }
         }
     }
@@ -1181,11 +1229,11 @@ impl ScriptSystem {
     // ------------------------------------------------------------------ ordering
 
     /// Script components in execution order (Script Execution Order / [DefaultExecutionOrder]), then scene order.
-    /// Cached until the scene's structure or the execution order changes; returns a snapshot (scripts may change the
-    /// scene while it is walked).
+    /// Cached until the scene's script family or the execution order changes; returns a snapshot (scripts may change
+    /// the scene while it is walked).
     fn ordered_scripts(&self, scene: &RefCell<Scene>) -> Rc<[ObjectId]> {
         let s = scene.borrow();
-        let key = (scene.as_ptr() as usize, s.structure_version(), self.st.borrow().order_generation);
+        let key = (s.uid(), s.family_version("Script"), self.st.borrow().order_generation);
         if self.st.borrow().ordered_key == Some(key) {
             return self.st.borrow().ordered.clone();
         }
@@ -1207,14 +1255,16 @@ impl ScriptSystem {
 
     fn create_instance(&self, scene: &RefCell<Scene>, id: ObjectId) {
         let Some(api) = self.managed_api() else { return };
-        let Some(s) = snap(scene, id) else { return };
-        if s.created || s.failed {
-            return;
-        }
-        let Some((ty, fields)) =
-            scene.borrow().get_as::<ScriptComponent>(id).map(|sc| (sc.script_type.clone(), sc.fields.to_string()))
-        else {
-            return;
+        let (owner, ty, fields) = {
+            let s = scene.borrow();
+            let Some(e) = s.component(id) else { return };
+            let Some(sc) = e.data.downcast_ref::<ScriptComponent>() else { return };
+            if sc.created || sc.failed {
+                return;
+            }
+            let has_fields = sc.fields.as_object().is_some_and(|m| !m.is_empty());
+            let fields = has_fields.then(|| sc.fields.to_string());
+            (e.owner, sc.script_type.clone(), fields)
         };
         if ty.is_empty() {
             with_sc(scene, id, |sc| sc.failed = true);
@@ -1222,7 +1272,7 @@ impl ScriptSystem {
         }
         let t = cstring(&ty);
         // SAFETY: managed entry point with a NUL-terminated type name.
-        let h = api.create_script.map_or(0, |f| unsafe { f(s.owner, id, t.as_ptr()) });
+        let h = api.create_script.map_or(0, |f| unsafe { f(owner, id, t.as_ptr()) });
         if h == 0 {
             with_sc(scene, id, |sc| sc.failed = true);
             if self.st.borrow_mut().warned_missing.insert(ty.clone()) {
@@ -1230,14 +1280,24 @@ impl ScriptSystem {
             }
             return;
         }
+        let cached_mask = self.st.borrow().type_masks.get(&ty).copied();
+        let mask = match cached_mask {
+            Some(m) => m,
+            None => {
+                // SAFETY: managed entry point; valid handle.
+                let m = api.message_mask.map_or(!0, |f| unsafe { f(h) });
+                self.st.borrow_mut().type_masks.insert(ty, m);
+                m
+            }
+        };
         with_sc(scene, id, |sc| {
             sc.managed_handle = h;
             sc.created = true;
+            sc.message_mask = mask;
         });
-        // SAFETY: managed entry point; valid handle.
-        let mask = api.message_mask.map_or(!0, |f| unsafe { f(h) });
-        with_sc(scene, id, |sc| sc.message_mask = mask);
-        if let Some(f) = api.apply_fields {
+        if let Some(fields) = fields
+            && let Some(f) = api.apply_fields
+        {
             let fields = cstring(&fields);
             // SAFETY: managed entry point; NUL-terminated JSON.
             unsafe { f(h, fields.as_ptr()) };
@@ -1334,55 +1394,84 @@ impl ScriptSystem {
             return;
         }
         let Some(api) = self.managed_api() else { return };
-        // Single-pass steady-state check: in most frames all scripts are already created, awoken, enabled and started.
         let after_scene_load = self.st.borrow().after_scene_load_pending;
         let list = self.ordered_scripts(scene);
-        if !after_scene_load {
+        // Single-pass collection of only scripts needing Create / Awake / OnEnable / OnDisable / Start.
+        let mut to_create: Vec<ObjectId> = Vec::new();
+        let mut to_awake_enable: Vec<ObjectId> = Vec::new();
+        let mut to_start: Vec<ObjectId> = Vec::new();
+        {
             let s = scene.borrow();
-            let any_pending = list.iter().any(|&id| {
-                let Some(e) = s.component(id) else { return false };
-                let Some(sc) = e.data.downcast_ref::<ScriptComponent>() else { return false };
+            for &id in list.iter() {
+                let Some(e) = s.component(id) else { continue };
+                let Some(sc) = e.data.downcast_ref::<ScriptComponent>() else { continue };
                 if !sc.created {
-                    return !sc.failed;
+                    if !sc.failed {
+                        to_create.push(id);
+                        to_awake_enable.push(id);
+                        to_start.push(id);
+                    }
+                    continue;
                 }
                 let obj_active = s.active_in_hierarchy(e.owner);
                 let active = e.enabled && obj_active;
-                (!sc.awoken && obj_active)
+                if (!sc.awoken && obj_active)
                     || (active && sc.awoken && !sc.enabled_called)
                     || (!active && sc.enabled_called)
-                    || (!sc.started && active)
-            });
-            if !any_pending {
-                return;
+                {
+                    to_awake_enable.push(id);
+                }
+                if !sc.started && active {
+                    to_start.push(id);
+                }
             }
         }
-        // Pass 0: create managed instances, so that Awake can resolve sibling scripts. Scripts on inactive objects
-        // and disabled scripts get one too (GetComponent finds them, as in Unity); their messages wait.
-        for &id in list.iter() {
-            if snap(scene, id).is_some_and(|s| !s.created) {
-                self.create_instance(scene, id);
-            }
+        if !after_scene_load && to_create.is_empty() && to_awake_enable.is_empty() && to_start.is_empty() {
+            return;
+        }
+        // Pass 0: create managed instances, so that Awake can resolve sibling scripts.
+        for &id in &to_create {
+            self.create_instance(scene, id);
         }
         // Pass 1: Awake, then OnEnable/OnDisable transitions.
-        let list = self.ordered_scripts(scene);
-        for &id in list.iter() {
+        for &id in &to_awake_enable {
             self.awake_and_enable(scene, &api, id);
         }
-        let after_scene_load = std::mem::take(&mut self.st.borrow_mut().after_scene_load_pending);
-        if after_scene_load {
+        let ran_after_scene_load = std::mem::take(&mut self.st.borrow_mut().after_scene_load_pending);
+        if ran_after_scene_load {
             // AfterSceneLoad: after Awake/OnEnable of the first scene, before Start.
             self.run_runtime_init(0);
         }
-        // Pass 2: Start.
-        let list = self.ordered_scripts(scene);
-        for &id in list.iter() {
-            if let Some(s) = snap(scene, id)
-                && s.created
-                && !s.started
-                && s.active
-            {
-                with_sc(scene, id, |sc| sc.started = true);
-                invoke(&api, s.handle, ScriptMessage::Start);
+        // Pass 2: Start. If Awake/OnEnable/AfterSceneLoad changed the script list, scan freshly so newly spawned
+        // active scripts start in execution order; otherwise walk only `to_start`.
+        let list_changed = ran_after_scene_load || {
+            let s = scene.borrow();
+            let cur_key = (s.uid(), s.family_version("Script"), self.st.borrow().order_generation);
+            self.st.borrow().ordered_key != Some(cur_key) || !self.shared.pending.borrow().is_empty()
+        };
+        if list_changed {
+            self.flush_pending(scene);
+            let fresh = self.ordered_scripts(scene);
+            for &id in fresh.iter() {
+                if let Some(s) = snap(scene, id)
+                    && s.created
+                    && !s.started
+                    && s.active
+                {
+                    with_sc(scene, id, |sc| sc.started = true);
+                    invoke(&api, s.handle, ScriptMessage::Start);
+                }
+            }
+        } else {
+            for &id in &to_start {
+                if let Some(s) = snap(scene, id)
+                    && s.created
+                    && !s.started
+                    && s.active
+                {
+                    with_sc(scene, id, |sc| sc.started = true);
+                    invoke(&api, s.handle, ScriptMessage::Start);
+                }
             }
         }
     }
@@ -1438,16 +1527,41 @@ impl ScriptSystem {
         }
         let Some(api) = self.managed_api() else { return };
         let bit = 1i32 << msg as i32;
-        for &id in self.ordered_scripts(scene).iter() {
-            if let Some(s) = snap(scene, id)
-                && (s.mask & bit != 0)
-                && s.created
-                && s.started
-                && s.active
-            {
-                invoke(&api, s.handle, msg);
+        let ordered = self.ordered_scripts(scene);
+        if ordered.is_empty() {
+            return;
+        }
+        let mut handles = self.batch_handles.take();
+        handles.clear();
+        {
+            let s = scene.borrow();
+            for &id in ordered.iter() {
+                if let Some(e) = s.component(id)
+                    && e.enabled
+                    && let Some(sc) = e.data.downcast_ref::<ScriptComponent>()
+                    && (sc.message_mask & bit != 0)
+                    && sc.created
+                    && sc.started
+                    && sc.enabled_called
+                    && sc.managed_handle != 0
+                    && s.active_in_hierarchy(e.owner)
+                {
+                    handles.push(sc.managed_handle);
+                }
             }
         }
+        if !handles.is_empty() {
+            if let Some(f) = api.invoke_batch {
+                // SAFETY: `handles` holds `len` live script handles valid for this call.
+                unsafe { f(handles.as_ptr(), handles.len() as i32, msg as i32) };
+            } else {
+                for &h in &handles {
+                    invoke(&api, h, msg);
+                }
+            }
+        }
+        handles.clear();
+        self.batch_handles.set(handles);
     }
 
     pub fn update(&self, scene: &RefCell<Scene>) {
@@ -1504,7 +1618,7 @@ impl ScriptSystem {
             return;
         }
         let Some(f) = self.managed_api().and_then(|a| a.invoke_collision) else { return };
-        let mut comps: Vec<ObjectId> = Vec::new();
+        let mut handles: Vec<isize> = Vec::new();
         for e in events {
             let msg = match (e.kind, e.is_2d) {
                 (PhysicsMessage::CollisionEnter, false) => 0,
@@ -1522,20 +1636,26 @@ impl ScriptSystem {
             };
             let phys_bit = 1i32 << (8 + msg);
             for side in 0..2 {
-                let (me, other) = if side == 0 { (e.a, e.b) } else { (e.b, e.a) };
-                comps.clear();
+                let (me, other, other_col) =
+                    if side == 0 { (e.a, e.b, e.collider_b) } else { (e.b, e.a, e.collider_a) };
+                handles.clear();
                 {
                     let s = scene.borrow();
                     let Some(go) = s.get(me) else { continue };
                     for &c in go.components() {
-                        if let Some(sc) = s.get_as::<ScriptComponent>(c)
+                        if let Some(entry) = s.component(c)
+                            && entry.enabled
+                            && let Some(sc) = entry.data.downcast_ref::<ScriptComponent>()
+                            && sc.created
+                            && sc.awoken
+                            && sc.managed_handle != 0
                             && (sc.message_mask & phys_bit != 0)
                         {
-                            comps.push(c);
+                            handles.push(sc.managed_handle);
                         }
                     }
                 }
-                if comps.is_empty() {
+                if handles.is_empty() {
                     continue;
                 }
                 let sign = if side == 0 { 1.0 } else { -1.0 };
@@ -1549,18 +1669,11 @@ impl ScriptSystem {
                     e.relative_velocity.x * sign,
                     e.relative_velocity.y * sign,
                     e.relative_velocity.z * sign,
+                    f32::from_bits(other_col),
                 ];
-                for &cid in &comps {
-                    if let Some(s) = snap(scene, cid)
-                        && s.created
-                        && s.awoken
-                        && s.handle != 0
-                        && s.enabled
-                        && (s.mask & phys_bit != 0)
-                    {
-                        // SAFETY: managed entry point; `data` holds 9 floats.
-                        unsafe { f(s.handle, msg, other, data.as_ptr()) };
-                    }
+                for &h in &handles {
+                    // SAFETY: managed entry point; `data` holds 10 floats (`data[9]` = other collider id bits).
+                    unsafe { f(h, msg, other, data.as_ptr()) };
                 }
             }
         }

@@ -419,6 +419,8 @@ namespace ZEngine.Jobs
             foreach (JobData j in b) yield return j;
         }
 
+        static int s_activeSlots;
+
         static void AllocSlot(JobData job)
         {
             int slot;
@@ -435,6 +437,7 @@ namespace ZEngine.Jobs
             s_slots[slot] = job;
             s_versions[slot]++;
             job.Slot = slot;
+            Interlocked.Increment(ref s_activeSlots);
         }
 
         // Hooks the job to its dependencies; it becomes ready when they have all finished.
@@ -601,6 +604,7 @@ namespace ZEngine.Jobs
                     s_slots[j.Slot] = null;
                     s_versions[j.Slot]++;
                     s_freeSlots.Push(j.Slot);
+                    Interlocked.Decrement(ref s_activeSlots);
                 }
             }
         }
@@ -631,6 +635,7 @@ namespace ZEngine.Jobs
         // Frame boundary (main thread): exceptions of finished jobs nobody completed yet are logged.
         internal static void OnFrame()
         {
+            if (Volatile.Read(ref s_activeSlots) == 0) return;
             lock (s_lock)
                 for (int i = 1; i < s_slotCount; i++)
                     if (s_slots[i] is { State: 2 } j) LogError(j);

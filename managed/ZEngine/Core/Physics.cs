@@ -236,24 +236,43 @@ namespace ZEngine
 
     public sealed class Collision
     {
-        public GameObject gameObject { get; }
-        public Transform transform => gameObject.transform;
-        public Collider? collider => gameObject.GetComponent<Collider>();
-        public Rigidbody? rigidbody => gameObject.GetComponent<Rigidbody>();
-        public float3 relativeVelocity { get; }
-        public ContactPoint[] contacts { get; }
+        uint _otherColliderId;
+        bool _hasContact;
+        ContactPoint _contact0;
+        ContactPoint[]? _contacts;
 
-        internal unsafe Collision(GameObject other, float* data)
+        public GameObject gameObject { get; private set; } = null!;
+        public Transform transform => gameObject.transform;
+        public Collider? collider => (_otherColliderId != 0 ? Component.FromId(_otherColliderId) as Collider : null) ?? gameObject.GetComponent<Collider>();
+        public Rigidbody? rigidbody => gameObject.GetComponent<Rigidbody>();
+        public float3 relativeVelocity { get; private set; }
+        public int contactCount => _hasContact ? 1 : 0;
+        public ContactPoint GetContact(int index) => index == 0 && _hasContact ? _contact0 : throw new ArgumentOutOfRangeException(nameof(index));
+        public ContactPoint[] contacts => _contacts ??= _hasContact ? new[] { _contact0 } : Array.Empty<ContactPoint>();
+
+        internal unsafe Collision(GameObject other, float* data, uint otherColliderId = 0)
+        {
+            Reset(other, data, otherColliderId);
+        }
+
+        internal Collision() { }
+
+        internal unsafe void Reset(GameObject other, float* data, uint otherColliderId)
         {
             gameObject = other;
+            _otherColliderId = otherColliderId;
+            _contacts = null;
             if (data != null)
             {
                 relativeVelocity = new float3(data[6], data[7], data[8]);
-                contacts = new[] { new ContactPoint { normal = new float3(data[0], data[1], data[2]), point = new float3(data[3], data[4], data[5]) } };
+                _contact0 = new ContactPoint { normal = new float3(data[0], data[1], data[2]), point = new float3(data[3], data[4], data[5]) };
+                _hasContact = true;
             }
             else
             {
-                contacts = Array.Empty<ContactPoint>();
+                relativeVelocity = default;
+                _contact0 = default;
+                _hasContact = false;
             }
         }
     }

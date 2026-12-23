@@ -45,6 +45,9 @@ impl Component for ScriptComponent {
     fn type_name(&self) -> &'static str {
         "Script"
     }
+    fn family(&self) -> Option<&'static str> {
+        Some("Script")
+    }
     fn clone_serialized(&self) -> Option<Box<dyn Component>> {
         Some(Box::new(ScriptComponent {
             script_type: self.script_type.clone(),

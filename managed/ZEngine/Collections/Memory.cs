@@ -64,7 +64,10 @@ namespace ZEngine.Collections
 
         static readonly object s_lock = new();
         static readonly Dictionary<nint, Block> s_tracked = new();          // TempJob, Persistent
+        static readonly Dictionary<nint, Block> s_tempJobs = new();         // TempJob subset for O(tempJob) age check
         static readonly List<Block> s_mainTemp = new();                      // Temp on non-worker threads
+        static int s_mainTempCount;
+        static int s_tempJobCount;
         [ThreadStatic] static List<Block>? t_workerTemp;                     // Temp inside a job on a worker
         static int s_frame;
         static int s_playSession;
@@ -92,13 +95,21 @@ namespace ZEngine.Collections
             if (allocator == Allocator.Temp)
             {
                 if (JobsUtility.IsExecutingJob) (t_workerTemp ??= new List<Block>()).Add(b);
-                else lock (s_lock) s_mainTemp.Add(b);
+                else lock (s_lock) { s_mainTemp.Add(b); Volatile.Write(ref s_mainTempCount, s_mainTemp.Count); }
             }
             else
             {
                 if (NativeLeakDetection.Mode == NativeLeakDetectionMode.EnabledWithStackTrace)
                     b.Stack = new System.Diagnostics.StackTrace(2, true).ToString();
-                lock (s_lock) s_tracked[b.Ptr] = b;
+                lock (s_lock)
+                {
+                    s_tracked[b.Ptr] = b;
+                    if (allocator == Allocator.TempJob)
+                    {
+                        s_tempJobs[b.Ptr] = b;
+                        Volatile.Write(ref s_tempJobCount, s_tempJobs.Count);
+                    }
+                }
             }
             return p;
         }
@@ -112,13 +123,19 @@ namespace ZEngine.Collections
                 List<Block>? list = JobsUtility.IsExecutingJob ? t_workerTemp : null;
                 if (list != null && RemoveBlock(list, (nint)p)) { NativeMemory.AlignedFree(p); return; }
                 lock (s_lock)
-                    if (RemoveBlock(s_mainTemp, (nint)p)) { NativeMemory.AlignedFree(p); return; }
+                    if (RemoveBlock(s_mainTemp, (nint)p))
+                    {
+                        Volatile.Write(ref s_mainTempCount, s_mainTemp.Count);
+                        NativeMemory.AlignedFree(p);
+                        return;
+                    }
                 if (t_workerTemp != null && RemoveBlock(t_workerTemp, (nint)p)) { NativeMemory.AlignedFree(p); return; }
                 return;   // already freed with its frame
             }
             lock (s_lock)
             {
                 if (!s_tracked.Remove((nint)p)) throw new InvalidOperationException("Freeing native memory that was not allocated or is already freed");
+                if (s_tempJobs.Remove((nint)p)) Volatile.Write(ref s_tempJobCount, s_tempJobs.Count);
                 s_warnedOld.Remove((nint)p);
             }
             NativeMemory.AlignedFree(p);
@@ -155,23 +172,29 @@ namespace ZEngine.Collections
         }
 
         // Frame boundary (main thread): Temp memory of the previous frame goes, TempJob memory older than 4 frames is
-        // reported once.
+        // reported once. Zero lock and zero container scan when neither main-thread Temp nor TempJob blocks exist.
         internal static void OnFrame()
         {
+            int frame = Interlocked.Increment(ref s_frame);
+            bool checkTemp = Volatile.Read(ref s_mainTempCount) != 0;
+            bool checkTempJob = NativeLeakDetection.Mode != NativeLeakDetectionMode.Disabled && Volatile.Read(ref s_tempJobCount) != 0;
+            if (!checkTemp && !checkTempJob) return;
             List<Block>? old = null;
-            int frame;
             lock (s_lock)
             {
-                frame = ++s_frame;
-                for (int i = s_mainTemp.Count - 1; i >= 0; i--)
-                    if (s_mainTemp[i].Frame < frame - 1)
-                    {
-                        (old ??= new List<Block>()).Add(s_mainTemp[i]);
-                        s_mainTemp.RemoveAt(i);
-                    }
-                if (NativeLeakDetection.Mode != NativeLeakDetectionMode.Disabled)
-                    foreach (Block b in s_tracked.Values)
-                        if (b.Allocator == Allocator.TempJob && frame - b.Frame > 4 && s_warnedOld.Add(b.Ptr))
+                if (s_mainTemp.Count > 0)
+                {
+                    for (int i = s_mainTemp.Count - 1; i >= 0; i--)
+                        if (s_mainTemp[i].Frame < frame - 1)
+                        {
+                            (old ??= new List<Block>()).Add(s_mainTemp[i]);
+                            s_mainTemp.RemoveAt(i);
+                        }
+                    Volatile.Write(ref s_mainTempCount, s_mainTemp.Count);
+                }
+                if (checkTempJob && s_tempJobs.Count > 0)
+                    foreach (Block b in s_tempJobs.Values)
+                        if (frame - b.Frame > 4 && s_warnedOld.Add(b.Ptr))
                             Debug.LogWarning($"A TempJob allocation of {b.Size} bytes is more than 4 frames old: TempJob memory must be " +
                                              "disposed within 4 frames (use Allocator.Persistent for longer lifetimes)." + StackText(b));
             }
@@ -197,7 +220,12 @@ namespace ZEngine.Collections
                 s_inPlay = false;
                 leaked = new List<Block>();
                 foreach (Block b in s_tracked.Values) if (b.PlaySession == s_playSession) leaked.Add(b);
-                foreach (Block b in leaked) s_tracked.Remove(b.Ptr);
+                foreach (Block b in leaked)
+                {
+                    s_tracked.Remove(b.Ptr);
+                    s_tempJobs.Remove(b.Ptr);
+                }
+                Volatile.Write(ref s_tempJobCount, s_tempJobs.Count);
             }
             ReportAndFree(leaked, "when Play mode ended");
         }
@@ -210,9 +238,12 @@ namespace ZEngine.Collections
             {
                 leaked = new List<Block>(s_tracked.Values);
                 s_tracked.Clear();
+                s_tempJobs.Clear();
+                Volatile.Write(ref s_tempJobCount, 0);
                 s_warnedOld.Clear();
                 temp = new List<Block>(s_mainTemp);
                 s_mainTemp.Clear();
+                Volatile.Write(ref s_mainTempCount, 0);
             }
             foreach (Block b in temp) Release(b);
             ReportAndFree(leaked, "when scripts were reloaded");
