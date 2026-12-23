@@ -55,15 +55,6 @@
 
 Статус: **выполнено 2026-12-22** (`G-6.1..G-6.3`, GPU-тест на 128 источниках света, компиляция DXIL + SPIR-V, откат на WebGL 2 без compute).
 
-### G-9. Горячие пути пиксельных шейдеров (`zengine.hlsl`, `builtin.hlsl`)
-
-Статус: открыто.
-
-- **G-9.1.** Ускорить PCSS/PCF (`SoftCascade`, `SoftLocal`, `SampleCascadeNdl` в `zengine.hlsl`, стр. 364–463, 531–553): использовать `SV_POSITION.xy` вместо повторного `mul(float4(wpos, 1.0), viewProj)` в `ZEngineShadowPhase`; заменить вызовы `sqrt`/`cos`/`sin` в `ZEngineVogelDisk` (до 20 тапов на пиксель в каскаде 0, ~34 на стыке каскадов, до 32 в `SoftLocal`) на предрасчитанные константы диска с одним поворотом `(cos φ, sin φ)`; перевести поиск блокеров в PCSS на `Gather` вместо одиночных `SampleLevel`.
-- **G-9.2.** Перенести `ToLinear` (`pow(..., 2.4)`, `zengine.hlsl`, стр. 241–244; `builtin.hlsl`, стр. 389–433) для константных цветов (`matColor`, `emission`, `fogColor`, `ambient`, `skyTop`/`skyHorizon`/`skyGround`) из пиксельного шейдера на CPU при сборке `FrameCb` и `MaterialCB`.
-- **G-9.3.** Убрать лишние расчёты в `ZEnginePBRParts`, `ZEngineLightCell` и `ShadeMesh`: брать экранные координаты из `SV_POSITION.xy` вместо `mul(wpos, viewProj)` в `ZEngineLightCell` (`zengine.hlsl`, стр. 610–616); нормализовать направления направленных ламп один раз на CPU; пропускать `specOcc` (`pow` + `exp2`, `zengine.hlsl`, стр. 967) при `ao == 1.0`; вынести `skyTex.GetDimensions` и по возможности упростить `atan2`/`acos` в `ZEngineEnvironment` (`zengine.hlsl`, стр. 821–832); вычислять `FogFactorAt` и `ZEngineFogColorAt` после раннего выхода для `unlit` (`mMisc.z > 0.5`, `builtin.hlsl`, стр. 432–434).
-- **G-9.4.** Сократить стоимость выборки real-time проб в `ZEngineAddGrid` (`zengine.hlsl`, стр. 733–768): уменьшить число зависимых 3D-чтений (`giR.Load` стенок + три отдельных `SampleLevel` из `giR`/`giG`/`giB` на каждый перекрывающийся каскад) и расчёт `length(toCam)`.
-
 ### G-10. Пост-обработка и сглаживание (`post.rs`, `builtin.hlsl`)
 
 Статус: открыто.

@@ -118,10 +118,10 @@ pub(super) fn view_constants(f: &mut FrameCb, vp: &ViewParams<'_>, st: &SceneSet
     let fwd = vp.view.inverse().transform_dir(Vec3::FORWARD).normalize();
     f.camera_fwd = [fwd.x, fwd.y, fwd.z, 0.0];
     f.camera_pos = [vp.camera_pos.x, vp.camera_pos.y, vp.camera_pos.z, 1.0];
-    f.ambient = cb::color(st.ambient);
-    f.sky_top = cb::color(st.sky_top);
-    f.sky_horizon = cb::color(st.sky_horizon);
-    f.sky_ground = cb::color(st.sky_ground);
+    f.ambient = cb::color_linear(st.ambient);
+    f.sky_top = cb::color_sqrt_linear(st.sky_top);
+    f.sky_horizon = cb::color_sqrt_linear(st.sky_horizon);
+    f.sky_ground = cb::color_sqrt_linear(st.sky_ground);
 }
 
 /// Computes normalized cascade split fractions in `(0, 1]` for `count` cascades spanning `[d0, max_d]`.
@@ -590,8 +590,8 @@ pub(super) fn material_cb(mat: &Material) -> MaterialCb {
     if let Some(style) = mat.style {
         m.style = style.uniforms();
     }
-    m.color = cb::color(mat.color);
-    m.emission = cb::color(mat.emission);
+    m.color = cb::color_linear(mat.color);
+    m.emission = cb::color_linear(mat.emission);
     m.misc = [mat.specular, mat.shininess, if mat.shader == "Unlit" { 1.0 } else { 0.0 }, 0.0];
     m.tiling = [mat.tiling.x, mat.tiling.y, mat.detail_tiling.x, mat.detail_tiling.y];
     m.misc2 = [mat.blend_mode as f32, mat.cutoff, mat.uv1_maps as f32, 0.0];

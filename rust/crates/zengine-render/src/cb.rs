@@ -48,6 +48,26 @@ pub fn color(c: Color) -> [f32; 4] {
     [c.r, c.g, c.b, c.a]
 }
 
+/// Exact sRGB -> linear transfer matching HLSL `ToLinear` (used on CPU to pre-linearize FrameCb/MaterialCb colors).
+#[inline]
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.max(0.0);
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Converts authored sRGB RGB channels to linear while preserving linear alpha.
+#[inline]
+pub fn color_linear(c: Color) -> [f32; 4] {
+    [srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b), c.a]
+}
+
+/// Converts authored sRGB RGB channels to `sqrt(linear)` so perceptual sky gradients interpolate accurately and
+/// convert to linear with a single `c * c` multiply instead of `ToLinear` (`pow(..., 2.4)`).
+#[inline]
+pub fn color_sqrt_linear(c: Color) -> [f32; 4] {
+    [srgb_to_linear(c.r).sqrt(), srgb_to_linear(c.g).sqrt(), srgb_to_linear(c.b).sqrt(), c.a]
+}
+
 pub const MAX_LIGHTS: usize = 8;
 /// Slices of the point and spot lights' shadow map at most (grown to what a view needs).
 pub const LOCAL_SHADOW_SLICES: usize = 64;

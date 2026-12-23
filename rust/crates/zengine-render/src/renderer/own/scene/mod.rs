@@ -874,7 +874,7 @@ impl<B: OwnBackend> State<B> {
             light_rows.clear();
             frame::shadow_rows(&slices, &mut light_rows, &mut f);
         }
-        f.fog_color = cb::color(st.fog_color);
+        f.fog_color = cb::color_linear(st.fog_color);
         f.fog_params = [if vp.fog { st.fog_mode as f32 } else { 0.0 }, st.fog_density, st.fog_start, st.fog_end];
         f.fog_height_params =
             [st.fog_height_falloff, st.fog_base_height, st.fog_scatter_intensity, st.fog_scatter_exponent];
@@ -884,9 +884,13 @@ impl<B: OwnBackend> State<B> {
             0.06,
             vp.post.contact_shadow_strength,
         ];
-        for a in &mut f.ambient[..3] {
-            *a *= st.ambient_intensity;
-        }
+        // Pre-linearize `ambient * ambient_intensity` on CPU (matching prior `ToLinear(ambient * intensity)`).
+        f.ambient = cb::color_linear(Color::rgba(
+            st.ambient.r * st.ambient_intensity,
+            st.ambient.g * st.ambient_intensity,
+            st.ambient.b * st.ambient_intensity,
+            st.ambient.a,
+        ));
         let sky_tex = if st.sky_texture.is_empty() { None } else { db.load_texture(&st.sky_texture.clone()) };
         let sky = match atmosphere {
             Some(v) => Some(v),
@@ -895,6 +899,8 @@ impl<B: OwnBackend> State<B> {
                 None => None,
             },
         };
+        f.shadow_params[3] =
+            sky.as_ref().and_then(View::as_own::<B>).map_or(0.0, |v| v.desc().mips.saturating_sub(1) as f32);
         f.sky_params = [if sky.is_some() { 1.0 } else { 0.0 }, st.sky_exposure, st.ambient_intensity, f.sky_params[3]];
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         f.debug_params[0] = draw_mode as i32 as f32;

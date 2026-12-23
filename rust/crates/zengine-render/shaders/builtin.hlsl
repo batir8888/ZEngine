@@ -330,6 +330,8 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     gbuf = 0;
     indirect = 0;
     diffuse = 0;
+    zengineHasScreenPos = true;
+    zengineScreenPos = i.pos.xy;
     if (lodFade.x < 0.999) {   // LOD cross-fade: ordered dither, the two levels use complementary patterns
         uint2 q = uint2(i.pos.xy) & 3;
         const float bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
@@ -384,9 +386,9 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
             N, i.wpos, duv, ZE_SAMPLE(detailNormalTex, bm.tex1.z, duv), mMisc3.w, detailMask
         );
     }
-    float3 V = normalize(cameraPos.xyz - i.wpos);
     float4 objTint = tint * i.instTint;
-    float3 albedo = ToLinear(mColor.rgb * objTint.rgb);
+    float3 albedo = mColor.rgb;
+    if (any(objTint.rgb != 1.0)) albedo *= ToLinear(objTint.rgb);
     float alpha = mColor.a * objTint.a;
     if (mMisc.w > 0.5) {
         float4 t = ZE_SAMPLE(albedoTex, bm.tex0.x, ZE_UV(1u));
@@ -400,7 +402,7 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     }
     if (mMisc2.x > 0.5 && mMisc2.x < 1.5) clip(alpha - mMisc2.y);
     float outAlpha = mMisc2.x > 1.5 ? saturate(alpha) : 1.0;
-    float3 em = ToLinear(mEmission.rgb);
+    float3 em = mEmission.rgb;
     if (mMisc5.z > 0.5) em *= ZE_SAMPLE(emissionTex, bm.tex1.x, ZE_UV(16u)).rgb;
     // Scene view draw modes.
     int dm = (int)(debugParams.x + 0.5);
@@ -429,9 +431,15 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     }
     if (dm == 9) return float4(0.02, 0.02, 0.025, 1.0);                      // wireframe overlay lines
     if (dm == 4) { albedo = float3(0.75, 0.75, 0.75); em = 0; }              // lighting only
-    float fog = FogFactorAt(i.wpos);
-    float3 fogCol = ZEngineFogColorAt(i.wpos);
-    if (mMisc.z > 0.5) return float4(lerp(albedo + em, fogCol, fog), outAlpha);
+    if (mMisc.z > 0.5) {
+        float3 col = albedo + em;
+        if (fogParams.x > 0.5) {
+            col = lerp(col, ZEngineFogColorAt(i.wpos), FogFactorAt(i.wpos));
+        }
+        return float4(col, outAlpha);
+    }
+    float fog = fogParams.x > 0.5 ? FogFactorAt(i.wpos) : 0.0;
+    float3 fogCol = fog > 0.0 ? ZEngineFogColorAt(i.wpos) : 0.0;
 
     float metallic = mMisc4.x, roughness = mMisc4.y, ao = 1.0;
     if (mMisc5.x > 0.5) {
@@ -589,7 +597,8 @@ ZEngineGBuffer ShadeMeshGBuf(VSOut i, bool front) {
         );
     }
     float4 objTint = tint * i.instTint;
-    float3 albedo = ToLinear(mColor.rgb * objTint.rgb);
+    float3 albedo = mColor.rgb;
+    if (any(objTint.rgb != 1.0)) albedo *= ToLinear(objTint.rgb);
     float alpha = mColor.a * objTint.a;
     if (mMisc.w > 0.5) {
         float4 t = ZE_SAMPLE(albedoTex, bm.tex0.x, ZE_UV(1u));
@@ -602,7 +611,7 @@ ZEngineGBuffer ShadeMeshGBuf(VSOut i, bool front) {
         );
     }
     if (mMisc2.x > 0.5 && mMisc2.x < 1.5) clip(alpha - mMisc2.y);
-    float3 em = ToLinear(mEmission.rgb);
+    float3 em = mEmission.rgb;
     if (mMisc5.z > 0.5) em *= ZE_SAMPLE(emissionTex, bm.tex1.x, ZE_UV(16u)).rgb;
     if (mMisc.z > 0.5) {
         return ZEnginePackGBufferUnlit(albedo + em);
@@ -666,7 +675,7 @@ float4 PSSky(SkyOut i) : SV_Target {
     } else {
         float3 c = t > 0 ? lerp(skyHorizon.rgb, skyTop.rgb, pow(saturate(t), 0.55))
                          : lerp(skyHorizon.rgb, skyGround.rgb, pow(saturate(-t), 0.45));
-        sky = ToLinear(c);
+        sky = c * c;
     }
     if (fogParams.x > 2.5) {
         float3 hazeCol = ZEngineFogColorAt(cameraPos.xyz + dir * 1000.0);

@@ -342,14 +342,15 @@ float FogFactorAt(float3 wpos) {
 }
 
 // Fog colour with Mie sun in-scattering (aerial perspective) when height fog mode (3) is active.
+// `fogColor.rgb` is pre-linearized on the CPU in FrameCb.
 float3 ZEngineFogColorAt(float3 wpos) {
-    float3 baseFog = ToLinear(fogColor.rgb);
+    float3 baseFog = fogColor.rgb;
     if (fogParams.x > 2.5 && fogHeightParams.z > 0.0 && params.x > 0.5 && ZENGINE_LIGHT_COLOR(0).w < 0.5) {
         float3 delta = wpos - cameraPos.xyz;
         float len2 = dot(delta, delta);
         if (len2 > 1e-6) {
             float3 viewDir = delta * rsqrt(len2);
-            float3 sunDir = normalize(ZENGINE_LIGHT_POS(0).xyz);
+            float3 sunDir = ZENGINE_LIGHT_POS(0).xyz;
             float cosTheta = saturate(dot(viewDir, sunDir));
             float mie = pow(cosTheta, max(fogHeightParams.w, 1.0));
             float horizon = exp(-max(viewDir.y, 0.0) * 4.0);
@@ -360,12 +361,43 @@ float3 ZEngineFogColorAt(float3 wpos) {
     return baseFog;
 }
 
-// ---- shadow filtering: screen-space Interleaved Gradient Noise + golden-angle Vogel disk PCF / PCSS.
+// Per-pixel screen coordinates seeded from SV_POSITION.xy (PS) or DispatchThreadID.xy + 0.5 (CS) so
+// ZEngineShadowPhase and ZEngineLightCell skip redundant `mul(wpos, viewProj)` transforms (backlog G-9.1 / G-9.3).
+static bool zengineHasScreenPos = false;
+static float2 zengineScreenPos = float2(0.0, 0.0);
+
+// ---- shadow filtering: screen-space Interleaved Gradient Noise + precomputed golden-angle Vogel disks.
+static const float2 kVogel2[2] = { float2(0.500000, 0.000000), float2(-0.638580, 0.584992) };
+static const float2 kVogel3[3] = { float2(0.408248, 0.000000), float2(-0.521399, 0.477644), float2(0.079808, -0.909376) };
+static const float2 kVogel4[4] = { float2(0.353553, 0.000000), float2(-0.451544, 0.413652), float2(0.069116, -0.787542), float2(0.569142, 0.742346) };
+static const float2 kVogel5[5] = { float2(0.316228, 0.000000), float2(-0.403874, 0.369981), float2(0.061819, -0.704399), float2(0.509056, 0.663974), float2(-0.934181, -0.165244) };
+static const float2 kVogel6[6] = { float2(0.288675, 0.000000), float2(-0.368684, 0.337745), float2(0.056433, -0.643026), float2(0.464703, 0.606123), float2(-0.852787, -0.150846), float2(0.807834, -0.513878) };
+static const float2 kVogel8[8] = { float2(0.250000, 0.000000), float2(-0.319290, 0.292496), float2(0.048872, -0.556877), float2(0.402444, 0.524918), float2(-0.738535, -0.130636), float2(0.699605, -0.445031), float2(-0.234004, 0.870484), float2(-0.446271, -0.859268) };
+static const float2 kVogel9[9] = { float2(0.235702, 0.000000), float2(-0.301030, 0.275768), float2(0.046077, -0.525028), float2(0.379428, 0.494897), float2(-0.696298, -0.123165), float2(0.659594, -0.419580), float2(-0.220621, 0.820700), float2(-0.420749, -0.810126), float2(0.912856, 0.333374) };
+static const float2 kVogel12[12] = { float2(0.204124, 0.000000), float2(-0.260699, 0.238822), float2(0.039904, -0.454688), float2(0.328595, 0.428593), float2(-0.603011, -0.106664), float2(0.571225, -0.363367), float2(-0.191064, 0.710747), float2(-0.364379, -0.701590), float2(0.790557, 0.288710), float2(-0.822442, 0.339492), float2(0.396472, -0.847237), float2(0.292982, 0.934074) };
+static const float2 kVogel16[16] = { float2(0.176777, 0.000000), float2(-0.225772, 0.206826), float2(0.034558, -0.393771), float2(0.284571, 0.371173), float2(-0.522223, -0.092374), float2(0.494695, -0.314685), float2(-0.165466, 0.615525), float2(-0.315561, -0.607594), float2(0.684642, 0.250030), float2(-0.712256, 0.294009), float2(0.343354, -0.733729), float2(0.253730, 0.808932), float2(-0.764746, -0.443186), float2(0.897134, -0.197232), float2(-0.547507, 0.778772), float2(-0.126487, -0.976090) };
+
+float2 ZEngineRot(float2 p, float2 cs) {
+    return float2(p.x * cs.x - p.y * cs.y, p.x * cs.y + p.y * cs.x);
+}
+
 float ZEngineShadowPhase(float3 wpos) {
-    float4 c = mul(float4(wpos, 1.0), viewProj);
-    float2 dims = shadowParams.y > 0.5 ? shadowParams.yz : float2(1280.0, 720.0);
-    float2 px = (c.xy / max(abs(c.w), 1e-4) * float2(0.5, -0.5) + 0.5) * dims;
+    float2 px;
+    if (zengineHasScreenPos) {
+        px = zengineScreenPos;
+    } else {
+        float4 c = mul(float4(wpos, 1.0), viewProj);
+        float2 dims = shadowParams.y > 0.5 ? shadowParams.yz : float2(1280.0, 720.0);
+        px = (c.xy / max(abs(c.w), 1e-4) * float2(0.5, -0.5) + 0.5) * dims;
+    }
     return frac(52.9829189 * frac(dot(floor(px), float2(0.06711056, 0.00583715)))) * 6.2831853;
+}
+
+float2 ZEngineShadowRot(float3 wpos) {
+    float phi = ZEngineShadowPhase(wpos);
+    float s, c;
+    sincos(phi, s, c);
+    return float2(c, s);
 }
 
 float2 ZEngineVogelDisk(int idx, int count, float phi) {
@@ -375,58 +407,91 @@ float2 ZEngineVogelDisk(int idx, int count, float phi) {
 }
 
 // Directional light PCSS (orthographic cascade c): depths are linear over cascadeDepth, uv over cascadeExtent.
-// Uses cascade-adaptive tap counts (8/6/4 blocker + 12/8/6 PCF) with screen-space IGN golden-angle rotation.
+// Uses Gather blocker search (non-GLES) + precomputed Vogel disks with a single (cos, sin) rotation per pixel.
 float SoftCascade(int c, float2 uv, float z, float bias, float tanHalfAngle, float3 wpos) {
     float texel = params.z;   // 1 / shadow map size
-    float phi = ZEngineShadowPhase(wpos);
+    float2 cs = ZEngineShadowRot(wpos);
+    // Rotate by +1.17 rad (cos=0.39015116, sin=0.92075082) without a second sincos.
+    float2 cs2 = float2(cs.x * 0.39015116 - cs.y * 0.92075082, cs.x * 0.92075082 + cs.y * 0.39015116);
     float uvPerDepth = cascadeDepth[c] * tanHalfAngle / max(cascadeExtent[c], 1e-4);
     float maxWorldSearch = min(cascadeDepth[c] * 0.35, 35.0);
     float search = clamp(maxWorldSearch * tanHalfAngle / max(cascadeExtent[c], 1e-4), 1.5 * texel, 36.0 * texel);
     // Slightly widen blocker threshold with search radius so sloped terrain never self-blocks.
     float blockerBias = bias * (1.0 + (search / max(texel, 1e-5)) * 0.12);
+    float zThresh = z - blockerBias;
     float blocker = 0.0, found = 0.0;
     if (c == 0) {
+#ifdef ZENGINE_GLES
         [unroll] for (int i = 0; i < 8; ++i) {
-            float2 q = saturate(uv + ZEngineVogelDisk(i, 8, phi) * search);
+            float2 q = saturate(uv + ZEngineRot(kVogel8[i], cs) * search);
             float d = shadowMapRaw.SampleLevel(samRaw, float3(q, c), 0);
-            if (d < z - blockerBias) { blocker += d; found += 1.0; }
+            if (d < zThresh) { blocker += d; found += 1.0; }
         }
+#else
+        [unroll] for (int i = 0; i < 4; ++i) {
+            float2 q = saturate(uv + ZEngineRot(kVogel4[i], cs) * search);
+            float4 ds = shadowMapRaw.Gather(samRaw, float3(q, c));
+            float4 hit = select(ds < zThresh, 1.0, 0.0);
+            blocker += dot(ds, hit);
+            found += dot(hit, 1.0);
+        }
+#endif
         if (found < 0.5) return 1.0;
         float radius = clamp((z - blocker / found) * uvPerDepth, 1.25 * texel, 48.0 * texel);
         float sum = 0.0;
         [unroll] for (int k = 0; k < 12; ++k) {
-            float2 q = uv + ZEngineVogelDisk(k, 12, phi + 1.17) * radius;
+            float2 q = uv + ZEngineRot(kVogel12[k], cs2) * radius;
             sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z - bias);
         }
-        return sum / 12.0;
+        return sum * (1.0 / 12.0);
     } else if (c == 1) {
+#ifdef ZENGINE_GLES
         [unroll] for (int i = 0; i < 6; ++i) {
-            float2 q = saturate(uv + ZEngineVogelDisk(i, 6, phi) * search);
+            float2 q = saturate(uv + ZEngineRot(kVogel6[i], cs) * search);
             float d = shadowMapRaw.SampleLevel(samRaw, float3(q, c), 0);
-            if (d < z - blockerBias) { blocker += d; found += 1.0; }
+            if (d < zThresh) { blocker += d; found += 1.0; }
         }
+#else
+        [unroll] for (int i = 0; i < 3; ++i) {
+            float2 q = saturate(uv + ZEngineRot(kVogel3[i], cs) * search);
+            float4 ds = shadowMapRaw.Gather(samRaw, float3(q, c));
+            float4 hit = select(ds < zThresh, 1.0, 0.0);
+            blocker += dot(ds, hit);
+            found += dot(hit, 1.0);
+        }
+#endif
         if (found < 0.5) return 1.0;
         float radius = clamp((z - blocker / found) * uvPerDepth, 1.25 * texel, 40.0 * texel);
         float sum = 0.0;
         [unroll] for (int k = 0; k < 8; ++k) {
-            float2 q = uv + ZEngineVogelDisk(k, 8, phi + 1.17) * radius;
+            float2 q = uv + ZEngineRot(kVogel8[k], cs2) * radius;
             sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z - bias);
         }
-        return sum / 8.0;
+        return sum * 0.125;
     } else {
+#ifdef ZENGINE_GLES
         [unroll] for (int i = 0; i < 4; ++i) {
-            float2 q = saturate(uv + ZEngineVogelDisk(i, 4, phi) * search);
+            float2 q = saturate(uv + ZEngineRot(kVogel4[i], cs) * search);
             float d = shadowMapRaw.SampleLevel(samRaw, float3(q, c), 0);
-            if (d < z - blockerBias) { blocker += d; found += 1.0; }
+            if (d < zThresh) { blocker += d; found += 1.0; }
         }
+#else
+        [unroll] for (int i = 0; i < 2; ++i) {
+            float2 q = saturate(uv + ZEngineRot(kVogel2[i], cs) * search);
+            float4 ds = shadowMapRaw.Gather(samRaw, float3(q, c));
+            float4 hit = select(ds < zThresh, 1.0, 0.0);
+            blocker += dot(ds, hit);
+            found += dot(hit, 1.0);
+        }
+#endif
         if (found < 0.5) return 1.0;
         float radius = clamp((z - blocker / found) * uvPerDepth, 1.25 * texel, 32.0 * texel);
         float sum = 0.0;
         [unroll] for (int k = 0; k < 6; ++k) {
-            float2 q = uv + ZEngineVogelDisk(k, 6, phi + 1.17) * radius;
+            float2 q = uv + ZEngineRot(kVogel6[k], cs2) * radius;
             sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z - bias);
         }
-        return sum / 6.0;
+        return sum * (1.0 / 6.0);
     }
 }
 
@@ -442,28 +507,28 @@ float SampleCascadeNdl(int c, float3 wpos, float3 N, float ndl) {
     return shadowMap.SampleCmpLevelZero(samShadow, float3(uv, c), ls.z - bias);
 #else
     if (lightSoft[0].x > 0.0) return SoftCascade(c, uv, ls.z, bias, lightSoft[0].x, wpos);
-    float phi = ZEngineShadowPhase(wpos);
+    float2 cs = ZEngineShadowRot(wpos);
     float radius = params.z * 1.35;
     float z = ls.z - bias;
     float sum = 0.0;
     if (c < 2) {
         [unroll] for (int k = 0; k < 9; ++k) {
-            float2 q = uv + ZEngineVogelDisk(k, 9, phi) * radius;
+            float2 q = uv + ZEngineRot(kVogel9[k], cs) * radius;
             sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z);
         }
-        return sum / 9.0;
+        return sum * (1.0 / 9.0);
     } else {
         [unroll] for (int k = 0; k < 5; ++k) {
-            float2 q = uv + ZEngineVogelDisk(k, 5, phi) * radius;
+            float2 q = uv + ZEngineRot(kVogel5[k], cs) * radius;
             sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z);
         }
-        return sum / 5.0;
+        return sum * 0.2;
     }
 #endif
 }
 
 float SampleCascade(int c, float3 wpos, float3 N) {
-    float3 L = normalize(ZENGINE_LIGHT_POS(0).xyz);
+    float3 L = ZENGINE_LIGHT_POS(0).xyz;
     return SampleCascadeNdl(c, wpos, N, saturate(dot(N, L)));
 }
 
@@ -513,7 +578,7 @@ float SampleShadow(float3 wpos, float3 N) {
 #ifdef ZENGINE_NO_SHADOW_MAPS
     return 1.0;
 #else
-    float3 L = normalize(ZENGINE_LIGHT_POS(0).xyz);
+    float3 L = ZENGINE_LIGHT_POS(0).xyz;
     return SampleShadowNdl(wpos, N, saturate(dot(N, L)));
 #endif
 }
@@ -530,26 +595,41 @@ int ZEngineCubeFace(float3 d) {
 // radius R behind a blocker at distance b casts a penumbra (d - b) R / b wide at a receiver at distance d.
 float SoftLocal(int slice, float2 uv, float z, float4 soft, float3 wpos) {
     float texel = shadowParams.x;   // 1 / local shadow map size
-    float phi = ZEngineShadowPhase(wpos);
+    float2 cs = ZEngineShadowRot(wpos);
+    float2 cs2 = float2(cs.x * 0.39015116 - cs.y * 0.92075082, cs.x * 0.92075082 + cs.y * 0.39015116);
     float zn = soft.y, zf = soft.z;
     float d = zn * zf / max(zf - z * (zf - zn), 1e-5);
     float uvPerWorld = 1.0 / max(2.0 * soft.w * d, 1e-5);
     float search = clamp(soft.x * uvPerWorld * 2.0, 2.0 * texel, 64.0 * texel);
+    float zThresh = z - 0.00005;
     float blocker = 0.0, found = 0.0;
+#ifdef ZENGINE_GLES
     [unroll] for (int i = 0; i < 16; ++i) {
-        float2 q = saturate(uv + ZEngineVogelDisk(i, 16, phi) * search);
+        float2 q = saturate(uv + ZEngineRot(kVogel16[i], cs) * search);
         float bz = localShadowMapRaw.SampleLevel(samRaw, float3(q, slice), 0);
-        if (bz < z - 0.00005) { blocker += zn * zf / max(zf - bz * (zf - zn), 1e-5); found += 1.0; }
+        if (bz < zThresh) { blocker += zn * zf / max(zf - bz * (zf - zn), 1e-5); found += 1.0; }
     }
+#else
+    [unroll] for (int i = 0; i < 4; ++i) {
+        float2 q = saturate(uv + ZEngineRot(kVogel4[i], cs) * search);
+        float4 ds = localShadowMapRaw.Gather(samRaw, float3(q, slice));
+        float4 hit = select(ds < zThresh, 1.0, 0.0);
+        if (any(hit > 0.0)) {
+            float4 bd = (zn * zf) / max(zf - ds * (zf - zn), 1e-5);
+            blocker += dot(bd, hit);
+            found += dot(hit, 1.0);
+        }
+    }
+#endif
     if (found < 0.5) return 1.0;
     float b = blocker / found;
     float radius = clamp((d - b) * soft.x / max(b, 1e-3) * uvPerWorld, 1.25 * texel, 48.0 * texel);
     float sum = 0.0;
     [unroll] for (int k = 0; k < 16; ++k) {
-        float2 q = uv + ZEngineVogelDisk(k, 16, phi + 1.17) * radius;
-        sum += localShadowMap.SampleCmpLevelZero(samShadow, float3(q, slice), z - 0.00005);
+        float2 q = uv + ZEngineRot(kVogel16[k], cs2) * radius;
+        sum += localShadowMap.SampleCmpLevelZero(samShadow, float3(q, slice), zThresh);
     }
-    return sum / 16.0;
+    return sum * 0.0625;
 }
 
 // Shadow of a spot or point light k (1 = lit). L points from the surface to the light; `ndl = saturate(dot(N, L))`.
@@ -576,15 +656,15 @@ float ZEngineLocalShadowNdl(int k, float3 wpos, float3 N, float3 L, float dist, 
 #else
     float4 soft = ZENGINE_LIGHT_SOFT(k);
     if (soft.x > 0.0) return lerp(1.0, SoftLocal(slice, uv, ndc.z, soft, wpos), ls.y);
-    float phi = ZEngineShadowPhase(wpos);
+    float2 cs = ZEngineShadowRot(wpos);
     float radius = shadowParams.x;
     float z = ndc.z - 0.00005;
     float sum = 0.0;
     [unroll] for (int t = 0; t < 9; ++t) {
-        float2 q = uv + ZEngineVogelDisk(t, 9, phi) * radius;
+        float2 q = uv + ZEngineRot(kVogel9[t], cs) * radius;
         sum += localShadowMap.SampleCmpLevelZero(samShadow, float3(q, slice), z);
     }
-    return lerp(1.0, sum / 9.0, ls.y);
+    return lerp(1.0, sum * (1.0 / 9.0), ls.y);
 #endif
 #endif
 }
@@ -608,8 +688,15 @@ float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
 #else
 // The light grid's cell of a point: the screen tile and the depth slice it is in.
 uint ZEngineLightCell(float3 wpos) {
-    float4 c = mul(float4(wpos, 1.0), viewProj);
-    float2 uv = saturate(c.xy / max(c.w, 1e-4) * 0.5 + 0.5);
+    float2 uv;
+    if (zengineHasScreenPos) {
+        float2 dims = shadowParams.y > 0.5 ? shadowParams.yz : float2(1280.0, 720.0);
+        // LightGrid rows increase with NDC +Y (bottom=0, top=8), opposite SV_POSITION.y.
+        uv = float2(saturate(zengineScreenPos.x / dims.x), saturate(1.0 - zengineScreenPos.y / dims.y));
+    } else {
+        float4 c = mul(float4(wpos, 1.0), viewProj);
+        uv = saturate(c.xy / max(c.w, 1e-4) * 0.5 + 0.5);
+    }
     float z = dot(wpos - cameraPos.xyz, cameraFwd.xyz);
     uint s = (uint)clamp(log2(max(z, lightGrid.x) / lightGrid.x) * lightGrid.y, 0.0, 23.0);
     return min((uint)(uv.x * 16.0), 15u) + 16u * (min((uint)(uv.y * 9.0), 8u) + 9u * s);
@@ -640,7 +727,8 @@ float3 ZEngineLightRadianceNdl(int k, float3 N, float3 wpos, bool facing, out fl
     bool receive = lodFade.z < 0.5;   // lodFade.z = 1: the renderer does not receive shadows
 #endif
     if (type < 0.5) {
-        L = normalize(ZENGINE_LIGHT_POS(k).xyz);
+        // Directional light vectors are pre-normalized on CPU in FrameCb / LightRowsCB (G-9.3).
+        L = ZENGINE_LIGHT_POS(k).xyz;
         float ndlRaw = dot(N, L);
 #ifndef ZENGINE_GLES
         if (facing && ndlRaw <= 0.0) {
@@ -733,47 +821,49 @@ float3 ZEngineAmbient(float3 N) {
         return max(float3(dot(skyAmbient[0], n), dot(skyAmbient[1], n), dot(skyAmbient[2], n)), 0.0);
     }
     float hemi = N.y * 0.5 + 0.5;
-    return ToLinear(ambient.rgb) * (0.6 + 0.4 * hemi);
+    return ambient.rgb * (0.6 + 0.4 * hemi);
 }
 
 // Grid k's share of what the finer grids left open: all of it in its box, fading out over one probe spacing outside.
 // Sampled off the surface towards N, so that probes behind a wall count less.
-void ZEngineAddGrid(int k, float3 N, float3 wpos, inout float open, inout float4 r, inout float4 g, inout float4 b) {
+void ZEngineAddGrid(int k, float3 N, float3 wpos, float3 viewDir, inout float open, inout float4 r, inout float4 g, inout float4 b) {
+    float spacing = giMin[k].w;
+    float invSpacing = giMax[k].w > 0.0 ? giMax[k].w : (1.0 / max(spacing, 1e-3));
     float3 inside = min(wpos - giMin[k].xyz, giMax[k].xyz - wpos);
-    float w = saturate(1.0 + min(inside.x, min(inside.y, inside.z)) / max(giMin[k].w, 1e-3)) * open;
+    float w = saturate(1.0 + min(inside.x, min(inside.y, inside.z)) * invSpacing) * open;
     if (w > 0.0) {
         float3 size = max(giMax[k].xyz - giMin[k].xyz, 1e-4);
         float3 samplePos = wpos + N * giBias[k].xyz;
 #ifndef ZENGINE_NO_REALTIME_PROBES
-        if (giFirst[k].w > 0.5) {
+        bool isRealtime = giFirst[k].w > 0.5;
+        if (isRealtime) {
             // Pull slightly towards the camera so pixels on a wall-floor junction (where N is parallel to the wall)
             // stay on the camera's side of the cell's wall plane instead of snapping to the lit exterior.
-            float3 toCam = cameraPos.xyz - wpos;
-            float camLen = length(toCam);
-            if (camLen > 1e-4) {
-                samplePos += (toCam / camLen) * (giMin[k].w * 0.05);
-            }
+            samplePos += viewDir * (spacing * 0.05);
         }
 #endif
         float3 q = saturate((samplePos - giMin[k].xyz) / size);
         float chebWeight = 1.0;
 #ifndef ZENGINE_NO_REALTIME_PROBES
-        if (giFirst[k].w > 0.5) {
+        if (isRealtime) {
             // Real-time DDGI grids store wall planes in giR's second half, radial Chebyshev moments in giG's second
             // half (meanDist, meanDist^2, backShare, valid), and probe relocation offset in giB's second half.
-            float3 cells = round(size / giMin[k].w);
+            float3 cells = round(size * invSpacing);
             float3 at = q * cells;
             float3 cell = min(floor(at), cells - 1.0);
             float3 f = at - cell;
             int4 metaCoord = int4(int3(cell) + int3((int)giFirst[k].w, 0, 0), 0);
+            // Issue wall and moments loads back-to-back so the GPU hides latency across both 3D reads.
             float4 wall = giR.Load(metaCoord);
-            q = (cell + lerp(f, step(wall.xyz, f), step(wall.xyz, 1.5) * wall.w)) / cells;
-            float4 moments = giG.Load(metaCoord);
+            float4 moments = w >= 0.02 ? giG.Load(metaCoord) : 0.0;
+            if (wall.w > 0.0) {
+                q = (cell + lerp(f, step(wall.xyz, f), step(wall.xyz, 1.5) * wall.w)) / cells;
+            }
             if (moments.w > 0.5 && moments.z > 0.15) {
                 float3 reloc = giB.Load(metaCoord).xyz;
-                float3 probeCenter = giMin[k].xyz + (cell + 0.5) * giMin[k].w + reloc;
+                float3 probeCenter = giMin[k].xyz + (cell + 0.5) * spacing + reloc;
                 float dist = length(wpos - probeCenter);
-                if (dist > moments.x + giMin[k].w * 0.5) {
+                if (dist > moments.x + spacing * 0.5) {
                     float d = dist - moments.x;
                     float var = max(moments.y - moments.x * moments.x, 1e-4);
                     chebWeight = clamp(var / (var + d * d), 0.35, 1.0);
@@ -782,9 +872,10 @@ void ZEngineAddGrid(int k, float3 N, float3 wpos, inout float open, inout float4
         }
 #endif
         float3 uvw = giFirst[k].xyz + q * giExtent[k].xyz;
-        r += giR.SampleLevel(samProbe, uvw, 0) * (w * chebWeight);
-        g += giG.SampleLevel(samProbe, uvw, 0) * (w * chebWeight);
-        b += giB.SampleLevel(samProbe, uvw, 0) * (w * chebWeight);
+        float ww = w * chebWeight;
+        r += giR.SampleLevel(samProbe, uvw, 0) * ww;
+        g += giG.SampleLevel(samProbe, uvw, 0) * ww;
+        b += giB.SampleLevel(samProbe, uvw, 0) * ww;
         open -= w;
     }
 }
@@ -796,9 +887,20 @@ float ZEngineProbes(float3 N, float3 wpos, out float4 r, out float4 g, out float
     g = 0;
     b = 0;
     float open = 1.0;
-#define ZENGINE_GRID(k) ZEngineAddGrid(k, N, wpos, open, r, g, b)
-    ZENGINE_EACH_LIGHT((int)giCount.x, ZENGINE_GRID)
+    int count = (int)giCount.x;
+    if (count <= 0) return 0.0;
+    float3 toCam = cameraPos.xyz - wpos;
+    float camLen2 = dot(toCam, toCam);
+    float3 viewDir = camLen2 > 1e-8 ? toCam * rsqrt(camLen2) : 0.0;
+#ifdef ZENGINE_GLES
+#define ZENGINE_GRID(k) if (open > 0.001) ZEngineAddGrid(k, N, wpos, viewDir, open, r, g, b);
+    ZENGINE_EACH_LIGHT(count, ZENGINE_GRID)
 #undef ZENGINE_GRID
+#else
+    for (int k = 0; k < count && open > 0.001; ++k) {
+        ZEngineAddGrid(k, N, wpos, viewDir, open, r, g, b);
+    }
+#endif
     return 1.0 - open;
 }
 
@@ -843,25 +945,40 @@ float3 ZEngineAmbientRatio(float3 to, float3 from, float3 wpos) {
 // ---- physically based shading (metallic / roughness, GGX) -----------------------------------------------
 static const float ZENGINE_PI = 3.14159265;
 
+// Fast polynomial acos (<7e-5 rad max error) and atan2 (<1.5e-4 rad max error) for IBL sky lookups (G-9.3).
+float ZEngineFastAcos(float x) {
+    float ax = abs(x);
+    float r = ((-0.0187293 * ax + 0.0742610) * ax - 0.2121144) * ax + 1.5707288;
+    r *= sqrt(saturate(1.0 - ax));
+    return x < 0.0 ? 3.1415927 - r : r;
+}
+
+float ZEngineFastAtan2(float y, float x) {
+    float ax = abs(x), ay = abs(y);
+    float mn = min(ax, ay);
+    float mx = max(ax, ay);
+    float a = mn / max(mx, 1e-8);
+    float s = a * a;
+    float r = ((-0.0464964749 * s + 0.15931422) * s - 0.327622764) * s * a + a;
+    if (ay > ax) r = 1.57079633 - r;
+    if (x < 0.0) r = 3.14159265 - r;
+    return y < 0.0 ? -r : r;
+}
+
 // What the sky looks like in direction dir, blurred with roughness (linear colour).
+// `shadowParams.w` holds `skyMaxMip` (`levels - 1`) precomputed on CPU; skyTop/skyHorizon/skyGround are linear.
 float3 ZEngineEnvironment(float3 dir, float roughness) {
     if (skyParams.x > 0.5) {
-        float u = atan2(dir.x, dir.z) / 6.2831853 + 0.5;
-        float v = acos(clamp(dir.y, -1.0, 1.0)) / 3.1415927;
-        uint w, h, levels;
-#ifdef ZENGINE_GLES   // GLSL ES 3.0 has no textureQueryLevels: a full mip chain (sampling clamps to the last)
-        skyTex.GetDimensions(w, h);
-        levels = (uint)floor(log2((float)max(max(w, h), 1u))) + 1;
-#else
-        skyTex.GetDimensions(0, w, h, levels);
-#endif
-        return skyTex.SampleLevel(samLinear, float2(u, v), roughness * (levels - 1)).rgb * skyParams.y;
+        float u = ZEngineFastAtan2(dir.x, dir.z) * (1.0 / 6.2831853) + 0.5;
+        float v = ZEngineFastAcos(clamp(dir.y, -1.0, 1.0)) * (1.0 / 3.1415927);
+        return skyTex.SampleLevel(samLinear, float2(u, v), roughness * shadowParams.w).rgb * skyParams.y;
     }
     float t = dir.y;
     float3 c = t > 0 ? lerp(skyHorizon.rgb, skyTop.rgb, pow(saturate(t), 0.55))
                      : lerp(skyHorizon.rgb, skyGround.rgb, pow(saturate(-t), 0.45));
     float3 avg = (skyTop.rgb + skyHorizon.rgb + skyGround.rgb) * (1.0 / 3.0);
-    return ToLinear(lerp(c, avg, roughness * roughness));
+    float3 r = lerp(c, avg, roughness * roughness);
+    return r * r;
 }
 
 // Reflected light at wpos: the reflection probes whose boxes contain it (blended in from their faces, the best
@@ -1112,7 +1229,7 @@ float3 ZEnginePBRCore(float3 albedo, float metallic, float roughness, float spec
     ZENGINE_EACH_LIGHT_AT(wpos, ZENGINE_LIGHT)
 #undef ZENGINE_LIGHT
     float3 R = reflect(-V, N);
-    float specOcc = saturate(pow(NdV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
+    float specOcc = ao < 0.999 ? saturate(pow(NdV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao) : 1.0;
     float3 envRefl;
     if (roughness >= 0.85 && metallic < 0.05 && probeCount.x < 0.5) {
         float3 ambR = ZEngineAmbient(R);

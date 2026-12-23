@@ -89,8 +89,9 @@ pub(super) fn update_gi<P: ProbeGpu>(
         let s = g.spacing();
         let column = gi.columns[i].unwrap_or(0);
         let [w, h, d] = gi.size.map(|v| v as f32);
-        f.gi_min[at] = [g.bounds.min.x, g.bounds.min.y, g.bounds.min.z, s.x.min(s.y).min(s.z)];
-        f.gi_max[at] = [g.bounds.max.x, g.bounds.max.y, g.bounds.max.z, 0.0];
+        let min_s = s.x.min(s.y).min(s.z);
+        f.gi_min[at] = [g.bounds.min.x, g.bounds.min.y, g.bounds.min.z, min_s];
+        f.gi_max[at] = [g.bounds.max.x, g.bounds.max.y, g.bounds.max.z, 1.0 / min_s.max(1e-3)];
         f.gi_bias[at] = normal_bias(probe_biases, g);
         f.gi_first[at] = [(column as f32 + 0.5) / w, 0.5 / h, 0.5 / d, 0.0];
         f.gi_extent[at] =

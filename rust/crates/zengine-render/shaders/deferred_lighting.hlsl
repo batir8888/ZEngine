@@ -37,10 +37,12 @@ void CSDeferredLighting(uint3 tid : SV_DispatchThreadID) {
     );
     if (s.shadingModel == ZENGINE_SHADING_EMPTY) return;
 
-    float2 uv = (float2(tid.xy) + 0.5) / float2(w, h);
+    zengineHasScreenPos = true;
+    zengineScreenPos = float2(tid.xy) + 0.5;
+    float2 uv = zengineScreenPos / float2(w, h);
     float3 wpos = ZEngineWorldPosFromDepth(uv, rawDepth);
-    float fog = FogFactorAt(wpos);
-    float3 fogCol = ZEngineFogColorAt(wpos);
+    float fog = fogParams.x > 0.5 ? FogFactorAt(wpos) : 0.0;
+    float3 fogCol = fog > 0.0 ? ZEngineFogColorAt(wpos) : 0.0;
     bool writeGbuf = (deferredParams.z & 1u) != 0u;
     bool writeGi = (deferredParams.z & 2u) != 0u;
 
@@ -84,7 +86,7 @@ void CSDeferredLighting(uint3 tid : SV_DispatchThreadID) {
 
     if (s.shadingModel == ZENGINE_SHADING_FOLIAGE_SSS) {
         if (params.x > 0.5 && ZENGINE_LIGHT_COLOR(0).w < 0.5) {
-            float3 L = normalize(ZENGINE_LIGHT_POS(0).xyz);
+            float3 L = ZENGINE_LIGHT_POS(0).xyz;
             float3 V = normalize(cameraPos.xyz - wpos);
             float back = pow(saturate(dot(V, -L)), 2.8);
             float wrap = saturate((-dot(N, L) + 0.55) / 1.55);

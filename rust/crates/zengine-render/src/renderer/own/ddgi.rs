@@ -862,7 +862,7 @@ impl<B: OwnBackend> Ddgi<B> {
             let o = Vec3::new(corner[0] as f32, corner[1] as f32, corner[2] as f32) * s;
             let top = o + Vec3::new(nx - 1.0, ny - 1.0, nz - 1.0) * s;
             f.gi_min[k] = [o.x, o.y, o.z, s];
-            f.gi_max[k] = [top.x, top.y, top.z, 0.0];
+            f.gi_max[k] = [top.x, top.y, top.z, 1.0 / s.max(1e-3)];
             f.gi_bias[k] = [s * GI_BIAS, s * GI_BIAS, s * GI_BIAS, 0.0];
             f.gi_first[k] = [(k as f32 * nx + 0.5) / width, 0.5 / ny, 0.5 / nz, (k + CASCADES) as f32 * nx];
             f.gi_extent[k] = [(nx - 1.0) / width, (ny - 1.0) / ny, (nz - 1.0) / nz, 0.0];
