@@ -331,6 +331,8 @@ pub struct Scene {
     tag_index: RefCell<(u64, FastMap<String, Vec<ObjectId>>)>,
     structure_version: u64,
     active_version: u64,
+    /// Monotonic version bumped on any scene content edit (structure, active, meta, transform, component mutation).
+    content_version: u64,
     /// Monotonic revision incremented on structural edits and explicit [`Scene::bump_revision`] calls
     /// (used for optimistic concurrency checks by multi-agent RPC clients).
     revision: u64,
@@ -432,6 +434,7 @@ impl Scene {
             tag_index: RefCell::new((0, FastMap::default())),
             structure_version: 0,
             active_version: 0,
+            content_version: 1,
             revision: 0,
             change_logs: FastMap::default(),
             change_stamp: 0,
@@ -589,6 +592,11 @@ impl Scene {
     pub fn active_version(&self) -> u64 {
         self.active_version
     }
+    /// Monotonic version incremented on any scene edit (structure, metadata, active state, transform, or component).
+    #[inline]
+    pub fn content_version(&self) -> u64 {
+        self.content_version
+    }
     /// Monotonic revision of the scene (incremented on structural edits and explicit [`Scene::bump_revision`]).
     pub fn revision(&self) -> u64 {
         self.revision
@@ -596,6 +604,7 @@ impl Scene {
     /// Advances and returns [`Scene::revision`] (for property-only edits such as `component.set`).
     pub fn bump_revision(&mut self) -> u64 {
         self.revision += 1;
+        self.content_version = self.content_version.wrapping_add(1).max(1);
         self.revision
     }
     /// For structural changes made without the scene's knowledge: caches derived from the scene rebuild (the
@@ -616,6 +625,7 @@ impl Scene {
         self.structure_version += 1;
         self.active_version += 1;
         self.revision += 1;
+        self.content_version = self.content_version.wrapping_add(1).max(1);
     }
     #[inline]
     fn bump_family(&mut self, family: Option<&'static str>) {
@@ -666,6 +676,7 @@ impl Scene {
         if let Some(v) = self.column_versions.get_mut(col as usize) {
             *v = v.wrapping_add(1).max(1);
         }
+        self.content_version = self.content_version.wrapping_add(1).max(1);
     }
 
     /// Starts logging changes for [`Scene::changes_since`]: mutable access to components of type `T`, or with
@@ -1104,6 +1115,7 @@ impl Scene {
     pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut GameObject> {
         self.record_before(id);
         self.meta_version = self.meta_version.wrapping_add(1).max(1);
+        self.content_version = self.content_version.wrapping_add(1).max(1);
         self.note_change(TypeId::of::<GameObject>(), id);
         self.objects.get_mut(&id)
     }
@@ -1150,6 +1162,7 @@ impl Scene {
                 go.active_self = active;
             }
             self.active_version += 1;
+            self.content_version = self.content_version.wrapping_add(1).max(1);
             self.note_change(TypeId::of::<SubtreeChange>(), id);
         }
     }
@@ -1954,6 +1967,7 @@ impl Scene {
     pub fn mark_dirty(&mut self, go: ObjectId) {
         let Some(g) = self.objects.get(&go) else { return };
         let s = g.slot as usize;
+        self.content_version = self.content_version.wrapping_add(1).max(1);
         self.tf.any_dirty.set(true);
         self.tf.version[s] = self.tf.version[s].wrapping_add(1);
         // A dirty transform's descendants are dirty already (cleaned only after their parent), and logged

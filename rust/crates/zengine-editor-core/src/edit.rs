@@ -86,14 +86,17 @@ impl EditorApp {
 
     /// Selection is written in many places, so changes are found by comparing it with the last frame's.
     pub fn track_selection_history(&mut self) {
+        if self.selected == self.selection_now.object
+            && self.extra_selection == self.selection_now.extra
+            && self.selected_asset == self.selection_now.asset
+        {
+            return;
+        }
         let now = SelectionSnapshot {
             object: self.selected,
             extra: self.extra_selection.clone(),
             asset: self.selected_asset.clone(),
         };
-        if now == self.selection_now {
-            return;
-        }
         if !self.selection_navigating && !self.selection_now.is_empty() {
             self.selection_back.push(self.selection_now.clone());
             if self.selection_back.len() > 50 {
@@ -291,15 +294,32 @@ impl EditorApp {
         if !self.editing() {
             self.particle_preview_id = 0;
             self.particle_preview_live = false;
+            self.particle_preview_struct_ver = u64::MAX;
+            self.particle_preview_ps_ver = u64::MAX;
             return;
         }
         let sel = self.selected_object();
         let id = sel.unwrap_or(0);
         let changed = id != self.particle_preview_id;
-        let gravity = self.engine.physics().borrow().gravity;
+        let (struct_ver, ps_ver, any_ps) = {
+            let scene = self.scene();
+            (
+                scene.structure_version(),
+                scene.component_type_version::<ParticleSystem>(),
+                !scene.view::<ParticleSystem>().is_empty(),
+            )
+        };
+        if !changed
+            && !self.particle_preview_live
+            && (!any_ps || (struct_ver == self.particle_preview_struct_ver && ps_ver == self.particle_preview_ps_ver))
+        {
+            return;
+        }
         let mut scene = self.scene_mut();
         let mut systems = Vec::new();
-        if let Some(root) = sel {
+        if let Some(root) = sel
+            && any_ps
+        {
             let mut stack = vec![root];
             while let Some(g) = stack.pop() {
                 if let Some(c) = scene.find_component::<ParticleSystem>(g) {
@@ -308,12 +328,14 @@ impl EditorApp {
                 stack.extend(scene.transform(g).children().iter().copied());
             }
         }
-        if changed {
+        if changed && (self.particle_preview_live || !systems.is_empty()) {
             // Selection changed: silence systems that were previewed, start the new ones.
-            let all: Vec<ObjectId> = scene.view::<ParticleSystem>().to_vec();
-            for c in all {
-                if let Some(ps) = scene.get_as_mut::<ParticleSystem>(c) {
-                    ps.stop(true);
+            if self.particle_preview_live {
+                let all: Vec<ObjectId> = scene.view::<ParticleSystem>().to_vec();
+                for c in all {
+                    if let Some(ps) = scene.get_as_mut::<ParticleSystem>(c) {
+                        ps.stop(true);
+                    }
                 }
             }
             for &(c, g) in &systems {
@@ -326,17 +348,22 @@ impl EditorApp {
             }
         }
         let live = !systems.is_empty();
-        let wind = WindZone::collect(&scene);
-        let dt = self.delta_time;
-        for (c, g) in systems {
-            let emitter = EmitterTransform::of(&scene, g);
-            if let Some(ps) = scene.get_as_mut::<ParticleSystem>(c) {
-                ps.simulate(dt, gravity, Some(&wind), Some(&emitter));
+        if live {
+            let gravity = self.engine.physics().borrow().gravity;
+            let wind = WindZone::collect(&scene);
+            let dt = self.delta_time;
+            for (c, g) in systems {
+                let emitter = EmitterTransform::of(&scene, g);
+                if let Some(ps) = scene.get_as_mut::<ParticleSystem>(c) {
+                    ps.simulate(dt, gravity, Some(&wind), Some(&emitter));
+                }
             }
         }
         drop(scene);
         self.particle_preview_id = id;
         self.particle_preview_live = live;
+        self.particle_preview_struct_ver = struct_ver;
+        self.particle_preview_ps_ver = ps_ver;
     }
 
     /// Duplicates the selection (each copy right below its original); the copies become the selection.
@@ -946,9 +973,9 @@ impl EditorApp {
     }
 
     pub fn backup_scene(&mut self) {
-        let (path, name) = {
+        let (path, name, ver) = {
             let s = self.scene();
-            (s.path.clone(), s.name.clone())
+            (s.path.clone(), s.name.clone(), s.content_version())
         };
         let time =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -957,6 +984,42 @@ impl EditorApp {
             self.recovery_file(),
             &serde_json::to_string(&doc).unwrap_or_default(),
         );
+        self.last_backup_version = ver;
+    }
+
+    /// Periodic 30-second crash-recovery backup: skips unchanged dirty scenes and performs JSON stringification
+    /// and disk write on a worker thread so large scenes never stall the main thread.
+    pub fn backup_scene_async(&mut self) {
+        use std::sync::atomic::Ordering;
+        let (path, name, ver) = {
+            let s = self.scene();
+            (s.path.clone(), s.name.clone(), s.content_version())
+        };
+        if ver == self.last_backup_version {
+            return;
+        }
+        if self.backup_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let time =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let snapshot = self.scene_snapshot();
+        let recovery_path = self.recovery_file();
+        let in_flight = self.backup_in_flight.clone();
+        self.last_backup_version = ver;
+        std::thread::spawn(move || {
+            struct Reset(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = Reset(in_flight);
+            let doc = serde_json::json!({"path": path, "name": name, "time": time, "scene": snapshot});
+            if let Ok(text) = serde_json::to_string(&doc) {
+                let _ = zengine_core::files::write_text_file(recovery_path, &text);
+            }
+        });
     }
 
     pub fn clear_scene_backup(&self) {

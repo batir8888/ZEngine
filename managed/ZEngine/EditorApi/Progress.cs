@@ -31,6 +31,9 @@ namespace ZEngineEditor
         static readonly object s_lock = new();
         static readonly Dictionary<int, Item> s_items = new();
         static int s_next = 1;
+        static int s_hasItems;
+
+        internal static bool HasItems => System.Threading.Volatile.Read(ref s_hasItems) != 0;
 
         public static int Start(string name, string? description = null, Options options = Options.None, int parentId = -1)
         {
@@ -39,6 +42,7 @@ namespace ZEngineEditor
                 var it = new Item { id = s_next++, parent = parentId, name = name ?? "", description = description ?? "", options = options };
                 if ((options & Options.Indefinite) != 0) it.progress = -1;
                 s_items[it.id] = it;
+                System.Threading.Volatile.Write(ref s_hasItems, 1);
                 return it.id;
             }
         }
@@ -75,7 +79,12 @@ namespace ZEngineEditor
 
         public static int Remove(int id)
         {
-            lock (s_lock) return s_items.Remove(id) ? id : -1;
+            lock (s_lock)
+            {
+                bool removed = s_items.Remove(id);
+                if (s_items.Count == 0) System.Threading.Volatile.Write(ref s_hasItems, 0);
+                return removed ? id : -1;
+            }
         }
 
         public static bool Exists(int id) { lock (s_lock) return s_items.ContainsKey(id); }
@@ -116,6 +125,7 @@ namespace ZEngineEditor
 
         internal static string ListJson()
         {
+            if (!HasItems) return "[]";
             var now = DateTime.UtcNow;
             using var ms = new MemoryStream();
             using (var w = new Utf8JsonWriter(ms))
@@ -125,6 +135,7 @@ namespace ZEngineEditor
                 {
                     foreach (int dead in s_items.Values.Where(i => i.status != Status.Running && (i.options & Options.Sticky) == 0 && (now - i.end).TotalSeconds > 8).Select(i => i.id).ToList())
                         s_items.Remove(dead);
+                    if (s_items.Count == 0) System.Threading.Volatile.Write(ref s_hasItems, 0);
                     foreach (Item it in s_items.Values.OrderBy(i => i.id))
                     {
                         w.WriteStartObject();

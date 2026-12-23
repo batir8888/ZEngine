@@ -205,13 +205,6 @@ pub fn editor_sheet() -> Rc<StyleSheet> {
 /// ("ZENGINE_GO" with an ObjectId, "ZENGINE_ASSET" with a NUL-terminated path).
 pub type DragPayload = gui::Payload;
 
-struct EmitBatch {
-    clip_min: Vec2,
-    clip_max: Vec2,
-    texture: Option<Arc<Texture>>,
-    vertices: Vec<zengine_render::UiVertex>,
-}
-
 #[derive(Default)]
 struct TipState {
     text: String,
@@ -226,8 +219,8 @@ pub struct UiHost {
     panel: Panel,
     list: DrawList,
     overlay_list: DrawList,
-    batches: Vec<EmitBatch>,
-    overlay_batches: Vec<EmitBatch>,
+    cached_vertices: Vec<zengine_render::UiVertex>,
+    overlay_vertices: Vec<zengine_render::UiVertex>,
     batch_origin: Vec2,
     batches_valid: bool,
     imm_handles: Vec<u32>,
@@ -270,8 +263,8 @@ impl UiHost {
             panel,
             list: DrawList::default(),
             overlay_list: DrawList::default(),
-            batches: Vec::new(),
-            overlay_batches: Vec::new(),
+            cached_vertices: Vec::new(),
+            overlay_vertices: Vec::new(),
             batch_origin: Vec2::new(-1e9, -1e9),
             batches_valid: false,
             imm_handles: Vec::new(),
@@ -405,7 +398,7 @@ impl UiHost {
         // How far the popups' shadows reach past them (the popup window paints that much more).
         let mut shadow_margin = 0.0f32;
         let overlay = p.overlay();
-        let popup_window = format!("##uitkpopup_{id}{:p}", self as *const UiHost);
+        let mut popup_window = String::new();
         if overlay.child_count() > 0 {
             let first = overlay.child_at(0).handle();
             if first != self.overlay_first {
@@ -442,6 +435,7 @@ impl UiHost {
                     || popup_rect.right() > ps.x + 0.5
                     || popup_rect.bottom() > ps.y + 0.5);
             if escaping {
+                popup_window = format!("##uitkpopup_{id}{:p}", self as *const UiHost);
                 let a = Vec2::new(origin.x + popup_rect.x * scale, origin.y + popup_rect.y * scale);
                 let sz = Vec2::new(popup_rect.w * scale, popup_rect.h * scale);
                 let m = (shadow_margin * scale).ceil();
@@ -519,30 +513,33 @@ impl UiHost {
             p.update(io.delta_time);
         }
         // Repaint when something marked the panel dirty (input that changes the picture does) or when it draws live
-        // content; otherwise last frame's vertices are reused.
+        // content; otherwise last frame's indexed vertices are reused directly.
         if p.needs_repaint() || p.has_live_content() || !self.batches_valid {
             let _s = zengine_platform::profiler::Scope::new("UITK.Paint");
             self.list.clear();
             p.paint_root(&mut self.list);
-            build_batches(&self.list, origin, &mut self.batches);
+            convert_vertices(&self.list, origin, &mut self.cached_vertices);
             self.batch_origin = origin;
             self.batches_valid = true;
         } else if origin.x != self.batch_origin.x || origin.y != self.batch_origin.y {
-            build_batches(&self.list, origin, &mut self.batches);
+            convert_vertices(&self.list, origin, &mut self.cached_vertices);
             self.batch_origin = origin;
         }
         // Toolkit content never paints outside its panel (escaping popups go to their own window).
         gui::push_clip_rect(origin, Vec2::new(origin.x + size.x, origin.y + size.y));
-        submit_batches(&self.batches);
+        submit_draw_list(&self.cached_vertices, &self.list, origin);
         let popup = overlay.child_count() > 0;
         if popup && !escaping {
             self.overlay_list.clear();
             p.paint_overlay(&mut self.overlay_list);
-            build_batches(&self.overlay_list, origin, &mut self.overlay_batches);
-            submit_batches(&self.overlay_batches);
+            convert_vertices(&self.overlay_list, origin, &mut self.overlay_vertices);
+            submit_draw_list(&self.overlay_vertices, &self.overlay_list, origin);
         }
         gui::pop_clip_rect();
         if popup && escaping {
+            if popup_window.is_empty() {
+                popup_window = format!("##uitkpopup_{id}{:p}", self as *const UiHost);
+            }
             let a = Vec2::new(origin.x + popup_rect.x * scale, origin.y + popup_rect.y * scale);
             let m = (shadow_margin * scale).ceil();
             gui::set_next_window_pos(a - Vec2::new(m, m));
@@ -550,8 +547,8 @@ impl UiHost {
             gui::begin(&popup_window, gui::flags::TOPMOST | gui::flags::NO_FOCUS_ON_APPEARING);
             self.overlay_list.clear();
             p.paint_overlay(&mut self.overlay_list);
-            build_batches(&self.overlay_list, origin, &mut self.overlay_batches);
-            submit_batches(&self.overlay_batches);
+            convert_vertices(&self.overlay_list, origin, &mut self.overlay_vertices);
+            submit_draw_list(&self.overlay_vertices, &self.overlay_list, origin);
             gui::end();
         }
         self.draw_debug_overlay(origin, hovered);
@@ -744,52 +741,22 @@ pub fn payload_json(p: &gui::Payload) -> Json {
     }
 }
 
-/// The panel's draw list converted to window-layer vertices at `origin`, one batch per draw command.
-fn build_batches(list: &DrawList, origin: Vec2, out: &mut Vec<EmitBatch>) {
-    let mut n = 0;
-    for c in &list.commands {
-        if c.index_count == 0 {
-            continue;
-        }
-        if n == out.len() {
-            out.push(EmitBatch {
-                clip_min: Vec2::default(),
-                clip_max: Vec2::default(),
-                texture: None,
-                vertices: Vec::new(),
-            });
-        }
-        let b = &mut out[n];
-        n += 1;
-        b.clip_min = Vec2::new(origin.x + c.clip.x, origin.y + c.clip.y);
-        b.clip_max = Vec2::new(origin.x + c.clip.right(), origin.y + c.clip.bottom());
-        b.texture = c.texture.clone();
-        b.vertices.clear();
-        b.vertices.reserve(c.index_count as usize);
-        for i in c.first_index..c.first_index + c.index_count {
-            let dv = &list.vertices[list.indices[i as usize] as usize];
-            b.vertices.push(zengine_render::UiVertex {
-                pos: [origin.x + dv.x, origin.y + dv.y],
-                uv: [dv.u, dv.v],
-                color: [dv.r, dv.g, dv.b, dv.a],
-            });
-        }
+/// Converts the panel's indexed draw-list vertices to window-layer [`zengine_render::UiVertex`] at `origin`
+/// without de-indexing or duplicating per-batch vertex buffers.
+fn convert_vertices(list: &DrawList, origin: Vec2, out: &mut Vec<zengine_render::UiVertex>) {
+    out.clear();
+    out.reserve(list.vertices.len());
+    for dv in &list.vertices {
+        out.push(zengine_render::UiVertex {
+            pos: [origin.x + dv.x, origin.y + dv.y],
+            uv: [dv.u, dv.v],
+            color: [dv.r, dv.g, dv.b, dv.a],
+        });
     }
-    out.truncate(n);
 }
 
-fn submit_batches(batches: &[EmitBatch]) {
-    for b in batches {
-        gui::push_clip_rect(b.clip_min, b.clip_max);
-        // Render targets shown in the panel (looked up every frame: the view may change).
-        let view = b.texture.as_ref().and_then(external_view);
-        if view.is_some() {
-            gui::add_ui_triangles(&b.vertices, None, view.as_ref());
-        } else {
-            gui::add_ui_triangles(&b.vertices, b.texture.as_ref(), None);
-        }
-        gui::pop_clip_rect();
-    }
+fn submit_draw_list(vertices: &[zengine_render::UiVertex], list: &DrawList, origin: Vec2) {
+    gui::add_draw_list_indexed(vertices, &list.indices, &list.commands, origin, external_view);
 }
 
 // ------------------------------------------------------------------ tooltips

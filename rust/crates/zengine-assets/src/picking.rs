@@ -683,3 +683,44 @@ pub fn raycast(
     }
     hit
 }
+
+/// Raycasts a single `Terrain` GameObject using direct 2D-DDA heightfield traversal (avoids scanning every mesh in
+/// the scene during terrain brush hover/sculpting).
+pub fn raycast_terrain(scene: &mut Scene, go: ObjectId, ray: &Ray, max_distance: f32) -> Option<RaycastHit> {
+    if !scene.is_alive(go) || !scene.active_in_hierarchy(go) {
+        return None;
+    }
+    let tid = scene.find_component::<Terrain>(go)?;
+    if !scene.component(tid).is_some_and(|e| e.enabled) {
+        return None;
+    }
+    let best = if max_distance > 0.0 { max_distance } else { 1e30 };
+    let world = scene.local_to_world(go);
+    let terrain = scene.get_as_mut::<Terrain>(tid)?;
+    terrain.ensure_data();
+    let local_bounds = Aabb { min: Vec3::ZERO, max: terrain.size };
+    let wb = local_bounds.transformed(&world);
+    if ray_aabb(ray, &wb).is_none_or(|tb| tb > best) {
+        return None;
+    }
+    let ray_dir_len = ray.dir.length().max(1e-12);
+    let inv = world.inverse();
+    let mut local = Ray { origin: inv.transform_point(ray.origin), dir: inv.transform_dir(ray.dir) };
+    let scale = local.dir.length();
+    if scale < 1e-12 {
+        return None;
+    }
+    local.dir = local.dir / scale;
+    let max_local = if best < 1e29 { (best * scale / ray_dir_len).min(1e30) } else { 1e30 };
+    let (best_local, best_n) = raycast_terrain_local(terrain, &local, max_local)?;
+    let world_point = world.transform_point(local.at(best_local));
+    let dist = (world_point - ray.origin).length();
+    if dist > best {
+        return None;
+    }
+    let mut wn = inv.transposed().transform_dir(best_n).normalize();
+    if wn.dot(ray.dir) > 0.0 {
+        wn = -wn;
+    }
+    Some(RaycastHit { object: go, distance: dist, point: world_point, normal: wn })
+}

@@ -504,15 +504,23 @@ impl EditorApp {
         }
 
         // Rebuild when the scene structure or the search changes; rebind visible rows when what they show changed
-        // (name, active state, prefab link, the Scene view flags, the hovered row, scrolling).
-        let key = {
+        // (name, active state, prefab link, the Scene view flags, scrolling). Hover toggle visibility is updated
+        // directly on the affected row in PointerEnter/PointerLeave without rebinding all visible rows.
+        let (sv, ecs_hash, need_rebuild) = {
             let scene = self.scene();
             let mut h = std::collections::hash_map::DefaultHasher::new();
             self.hierarchy_uitk.shared.borrow().ecs.hash(&mut h);
-            (scene.structure_version(), scene.path.clone(), self.hierarchy_uitk.filter.clone(), h.finish())
+            let ecs_h = h.finish();
+            let sv = scene.structure_version();
+            let same =
+                self.hierarchy_uitk.built.as_ref().is_some_and(|b| {
+                    b.0 == sv && b.1 == scene.path && b.2 == self.hierarchy_uitk.filter && b.3 == ecs_h
+                });
+            (sv, ecs_h, !same)
         };
-        if self.hierarchy_uitk.built.as_ref() != Some(&key) {
-            self.hierarchy_uitk.built = Some(key);
+        if need_rebuild {
+            let scene_path = self.scene().path.clone();
+            self.hierarchy_uitk.built = Some((sv, scene_path, self.hierarchy_uitk.filter.clone(), ecs_hash));
             tree.rebuild();
             let none = tree_children(&Rc::downgrade(&self.engine), &self.hierarchy_uitk.shared, 0).is_empty();
             empty.set_text(if self.hierarchy_uitk.filter.is_empty() {
@@ -529,7 +537,7 @@ impl EditorApp {
             let first = (sv.scroll_offset().y / row_h).floor().max(0.0) as usize;
             let count = (sv.viewport().layout().h / row_h).ceil() as usize + 1;
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (first, count, self.hierarchy_uitk.shared.borrow().hovered_row).hash(&mut h);
+            (first, count).hash(&mut h);
             let scene = self.scene();
             tree.with_rows(|rows| {
                 for r in rows.iter().skip(first).take(count) {
@@ -616,6 +624,12 @@ impl EditorApp {
     fn sync_hierarchy_ecs(&mut self, tree: Handle<TreeView>) {
         if self.entities_window.selected.is_some() && (self.selected != 0 || !self.selected_asset.is_empty()) {
             self.select_entity(None);
+        }
+        if self.editing()
+            && self.entities_window.worlds.is_empty()
+            && self.hierarchy_uitk.shared.borrow().ecs.is_empty()
+        {
+            return;
         }
         let filter = self.hierarchy_uitk.filter.trim().to_string();
         self.refresh_ecs_worlds(&filter, &|w| tree.is_expanded(world_row(w)), false);
@@ -802,17 +816,52 @@ fn make_row(weak: &Weak<Engine>, shared: &Rc<RefCell<Shared>>, q: &Queue<EditorA
             });
         });
     }
-    // The toggles show while the row is hovered (and always when set).
+    // The toggles show while the row is hovered (and always when set). Update only the affected row(s) directly
+    // instead of triggering a full TreeView::refresh_items() on every hover change.
+    fn update_row_hover_toggles(row: Element, hovered: bool, sh: &Shared) {
+        if decode_row(row_raw(row)).is_some() {
+            return;
+        }
+        let id = row_id(row);
+        let eye = row.child_at(ROW_EYE);
+        let pick = row.child_at(ROW_PICK);
+        eye.enable_class("hier-toggle--visible", hovered || sh.hidden.contains(&id));
+        pick.enable_class("hier-toggle--visible", hovered || sh.locked.contains(&id));
+        eye.mark_dirty_repaint();
+    }
     {
         let shared = shared.clone();
-        row.register_callback(EventType::PointerEnter, move |_| shared.borrow_mut().hovered_row = r.handle());
+        row.register_callback(EventType::PointerEnter, move |_| {
+            let prev = {
+                let mut sh = shared.borrow_mut();
+                let prev = sh.hovered_row;
+                sh.hovered_row = r.handle();
+                prev
+            };
+            let sh = shared.borrow();
+            if prev != 0
+                && prev != r.handle()
+                && let Some(prev_el) = Element::from_handle(prev)
+            {
+                update_row_hover_toggles(prev_el, false, &sh);
+            }
+            update_row_hover_toggles(r, true, &sh);
+        });
     }
     {
         let shared = shared.clone();
         row.register_callback(EventType::PointerLeave, move |_| {
-            let mut sh = shared.borrow_mut();
-            if sh.hovered_row == r.handle() {
-                sh.hovered_row = 0;
+            let cleared = {
+                let mut sh = shared.borrow_mut();
+                if sh.hovered_row == r.handle() {
+                    sh.hovered_row = 0;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                update_row_hover_toggles(r, false, &shared.borrow());
             }
         });
     }

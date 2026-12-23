@@ -3,7 +3,7 @@
 //! a context menu, and a detail pane with clickable call-stack lines.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use zengine_core::log::{self, LogEntry, LogLevel, SyncResult};
@@ -73,11 +73,19 @@ pub struct State {
     /// The log version the copy is at.
     pub log_version: u64,
     data: Rc<RefCell<Data>>,
-    /// Collapse: level|message -> row.
-    groups: HashMap<String, usize>,
+    /// Collapse: `(level, message) -> stable group id`.
+    groups: HashMap<(i32, String), u32>,
+    /// Collapse: `group_id -> index in Data::rows`.
+    group_to_row: HashMap<u32, usize>,
+    /// Parallel to `Data::rows` when `collapse` is active: `(group_id, (level, message))`.
+    row_meta: Vec<(u32, (i32, String))>,
+    /// Parallel to `Data::cache` when `collapse` is active: `group_id` or `u32::MAX` if filtered out.
+    entry_groups: VecDeque<u32>,
+    next_group_id: u32,
     /// Log entries already filtered into rows.
     scanned: usize,
-    filter_key: Option<String>,
+    filter_key: Option<(String, bool, bool, bool, bool)>,
+    last_counts: (usize, usize, usize),
     detail_for: i32,
     last_count: usize,
     list: Option<Handle<ListView>>,
@@ -99,8 +107,13 @@ impl Default for State {
             log_version: log::NO_VERSION,
             data: Rc::default(),
             groups: HashMap::new(),
+            group_to_row: HashMap::new(),
+            row_meta: Vec::new(),
+            entry_groups: VecDeque::new(),
+            next_group_id: 0,
             scanned: 0,
             filter_key: None,
+            last_counts: (usize::MAX, usize::MAX, usize::MAX),
             detail_for: -2,
             last_count: 0,
             list: None,
@@ -362,42 +375,87 @@ impl EditorApp {
                 if dropped < 0 || (st.selected_log as i64) < dropped { -1 } else { st.selected_log - dropped as i32 };
         }
         let counts = log::count_by_level();
-        let count = |n: usize| if n > 999 { "999+".to_string() } else { n.to_string() };
-        for (t, n) in st.filters.iter().zip([counts.info, counts.warnings, counts.errors]) {
-            let text = count(n);
-            if t.text_element().text() != text {
-                t.set_text(&text);
+        let triple = (counts.info, counts.warnings, counts.errors);
+        if triple != st.last_counts {
+            st.last_counts = triple;
+            for (t, n) in st.filters.iter().zip([counts.info, counts.warnings, counts.errors]) {
+                let text = if n > 999 { "999+".to_string() } else { n.to_string() };
+                if t.text_element().text() != text {
+                    t.set_text(&text);
+                }
             }
         }
 
         // Rows: refiltered from the start when the filters change or the log was cleared, otherwise new messages
-        // are appended (messages that fell off the front of the log drop their rows). Collapsed rows group
-        // identical level + message.
+        // are appended (messages that fell off the front of the log update counts / drop rows incrementally,
+        // including in Collapse mode without rescanning all 10k entries).
         let collapse = self.prefs.console_collapse;
-        let key = format!(
-            "{}|{}{}{}{}",
-            st.search,
-            if st.show_info { "i" } else { "" },
-            if st.show_warn { "w" } else { "" },
-            if st.show_error { "e" } else { "" },
-            if collapse { "c" } else { "" }
-        );
-        let refilter = st.filter_key.as_ref() != Some(&key) || dropped < 0 || (dropped > 0 && collapse);
+        let same_filter = st.filter_key.as_ref().is_some_and(|k| {
+            k.0 == st.search && k.1 == st.show_info && k.2 == st.show_warn && k.3 == st.show_error && k.4 == collapse
+        });
+        let refilter = !same_filter || dropped < 0;
         let mut d = st.data.borrow_mut();
         if !refilter && dropped > 0 {
             let n = dropped as usize;
-            let gone = d.rows.iter().take_while(|r| r.index < n).count();
-            d.rows.drain(..gone);
-            for r in &mut d.rows {
-                r.index -= n;
+            if collapse {
+                let drain = n.min(st.entry_groups.len());
+                let mut any_zero = false;
+                for _ in 0..drain {
+                    if let Some(gid) = st.entry_groups.pop_front()
+                        && gid != u32::MAX
+                        && let Some(&r) = st.group_to_row.get(&gid)
+                    {
+                        d.rows[r].count -= 1;
+                        if d.rows[r].count <= 0 {
+                            any_zero = true;
+                        }
+                    }
+                }
+                for r in &mut d.rows {
+                    r.index = r.index.saturating_sub(n);
+                }
+                if any_zero {
+                    let mut write = 0usize;
+                    let len = d.rows.len();
+                    for read in 0..len {
+                        if d.rows[read].count > 0 {
+                            let gid = st.row_meta[read].0;
+                            if write != read {
+                                d.rows[write] = d.rows[read];
+                                st.row_meta.swap(write, read);
+                            }
+                            st.group_to_row.insert(gid, write);
+                            write += 1;
+                        } else {
+                            let (gid, ref key) = st.row_meta[read];
+                            st.group_to_row.remove(&gid);
+                            st.groups.remove(key);
+                        }
+                    }
+                    let removed = len - write;
+                    d.rows.truncate(write);
+                    st.row_meta.truncate(write);
+                    st.last_count = st.last_count.saturating_sub(removed);
+                }
+                st.scanned -= st.scanned.min(n);
+            } else {
+                let gone = d.rows.iter().take_while(|r| r.index < n).count();
+                d.rows.drain(..gone);
+                for r in &mut d.rows {
+                    r.index -= n;
+                }
+                st.scanned -= st.scanned.min(n);
+                st.last_count -= st.last_count.min(gone);
             }
-            st.scanned -= st.scanned.min(n);
-            st.last_count -= st.last_count.min(gone);
         }
         if refilter {
-            st.filter_key = Some(key);
+            st.filter_key = Some((st.search.clone(), st.show_info, st.show_warn, st.show_error, collapse));
             d.rows.clear();
             st.groups.clear();
+            st.group_to_row.clear();
+            st.row_meta.clear();
+            st.entry_groups.clear();
+            st.next_group_id = 0;
             st.scanned = 0;
         }
         if refilter || dropped != 0 || st.scanned != d.cache.len() {
@@ -410,16 +468,31 @@ impl EditorApp {
                     LogLevel::Error | LogLevel::Exception => st.show_error,
                 };
                 if !shown || (!needle.is_empty() && !e.message.to_ascii_lowercase().contains(&needle)) {
+                    if collapse {
+                        st.entry_groups.push_back(u32::MAX);
+                    }
                     continue;
                 }
                 if collapse {
-                    let k = format!("{}|{}", e.level as i32, e.message);
-                    if let Some(&r) = st.groups.get(&k) {
+                    let key = (e.level as i32, e.message.clone());
+                    if let Some(&gid) = st.groups.get(&key)
+                        && let Some(&r) = st.group_to_row.get(&gid)
+                    {
                         rows[r].count += 1;
                         rows[r].index = i;
+                        st.entry_groups.push_back(gid);
                         continue;
                     }
-                    st.groups.insert(k, rows.len());
+                    let gid = st.next_group_id;
+                    st.next_group_id = st.next_group_id.wrapping_add(1);
+                    if st.next_group_id == u32::MAX {
+                        st.next_group_id = 0;
+                    }
+                    let r = rows.len();
+                    st.groups.insert(key.clone(), gid);
+                    st.group_to_row.insert(gid, r);
+                    st.row_meta.push((gid, key));
+                    st.entry_groups.push_back(gid);
                 }
                 rows.push(ConsoleRow { index: i, count: 1 });
             }

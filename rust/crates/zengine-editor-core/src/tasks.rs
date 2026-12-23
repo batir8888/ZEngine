@@ -62,21 +62,34 @@ impl EditorApp {
                 ..Default::default()
             });
         }
-        if e.scripts().ready()
-            && let Json::Array(list) = e.scripts().call(&serde_json::json!({"cmd": "progressList"}))
-        {
-            for j in list {
-                let s = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                self.tasks.push(BackgroundTask {
-                    id: j.get("id").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                    name: s("name"),
-                    description: s("description"),
-                    progress: j.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                    status: j.get("status").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                    elapsed: j.get("elapsed").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    cancellable: j.get("cancellable").and_then(|v| v.as_bool()).unwrap_or(false),
-                });
+        let poll_progress = match self.editor_scripting.script_progress_active {
+            Some(false) => false,
+            Some(true) => true,
+            None => {
+                !self.headless_daemon()
+                    || self.last_script_progress_active
+                    || gui::get_time() - self.last_progress_poll >= 0.25
             }
+        };
+        if poll_progress && e.scripts().ready() {
+            self.last_progress_poll = gui::get_time();
+            if let Json::Array(list) = e.scripts().call(&serde_json::json!({"cmd": "progressList"})) {
+                self.last_script_progress_active = !list.is_empty();
+                for j in list {
+                    let s = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    self.tasks.push(BackgroundTask {
+                        id: j.get("id").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        name: s("name"),
+                        description: s("description"),
+                        progress: j.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                        status: j.get("status").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        elapsed: j.get("elapsed").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        cancellable: j.get("cancellable").and_then(|v| v.as_bool()).unwrap_or(false),
+                    });
+                }
+            }
+        } else if self.editor_scripting.script_progress_active == Some(false) {
+            self.last_script_progress_active = false;
         }
     }
 

@@ -1092,10 +1092,15 @@ impl EditorScriptingExt for EditorApp {
         st.last_object_count = objects;
         st.last_asset_count = assets;
         self.hierarchy_dirty = false;
-        // Direct call: no JSON either way while no script windows are open (the reply then is empty).
+        // Direct call: no JSON either way while no script windows or Progress tasks are open (the reply then is empty).
         let reply = match e.scripts().editor_tick(flags) {
-            Some(r) => r,
+            Some(r) => {
+                self.editor_scripting.script_progress_active =
+                    Some(r.get("hasProgress").and_then(Json::as_bool).unwrap_or(false));
+                r
+            }
             None => {
+                self.editor_scripting.script_progress_active = None;
                 // Older managed code.
                 let mut tick = json!({"cmd": "editorTick"});
                 if flags & 1 != 0 {

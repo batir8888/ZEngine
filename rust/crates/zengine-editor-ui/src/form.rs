@@ -15,7 +15,7 @@
 //!
 //! Lenses (`|app| &mut app.field`) replace the C++ `bool&` / `float&` references of the `*_at` methods.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use zengine_core::Json;
@@ -110,6 +110,14 @@ const FORM_USS: &str = r#"
 
 thread_local! {
     static FORM_SHEET: Rc<StyleSheet> = StyleSheet::parse(FORM_USS, "builtin:editor-forms.uss");
+    /// Monotonic stamp set by the host (e.g. `scene.meta_version() ^ db.version()`) so unchanged
+    /// `Form::object` fields skip calling `ObjectField::refresh()` every frame.
+    static OBJECT_REFRESH_STAMP: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Updates the shared metadata stamp checked by [`Form::object`] fields before refreshing unchanged values.
+pub fn set_object_refresh_stamp(stamp: u64) {
+    OBJECT_REFRESH_STAMP.with(|s| s.set(stamp));
 }
 
 /// Style sheet shared by form-based editor windows (ed-* classes).
@@ -210,6 +218,10 @@ struct ListBinding<C: 'static> {
     list: Handle<ListView>,
     /// Row element handle -> item index, recorded when the list binds a row.
     rows: Rc<RefCell<Vec<(Element, i32)>>>,
+    /// Set by `bind_item` whenever `ListView` recycles or binds rows during drawing.
+    rows_dirty: Rc<Cell<bool>>,
+    /// Reusable scratch buffer for `bind_lists` (avoids per-frame `Vec` allocation).
+    scratch: Vec<(Element, i32)>,
     bind: Box<dyn FnMut(&mut C, Element, i32)>,
 }
 
@@ -654,17 +666,31 @@ impl<C: 'static> Form<C> {
         r: impl Fn(&mut C) -> &mut i32 + 'static,
         changed: impl Fn(&mut C) + 'static,
     ) -> Handle<DropdownField> {
+        let d = self.add(DropdownField::new(label, choices, -1));
         let r = Rc::new(r);
         let r2 = r.clone();
-        self.choice(
-            label,
-            move |_| choices.clone(),
-            move |c| *r(c),
+        self.bind_change(
+            d.el(),
+            |e| e.downcast::<DropdownField>().map(|d| d.index()).unwrap_or(-1),
             move |c, i| {
                 *r2(c) = i;
                 changed(c);
             },
-        )
+        );
+        // Static choices are set once; the per-frame syncer only compares the selected index (zero Vec clones).
+        self.syncers.push(Box::new(move |c| {
+            if editing(d.el()) {
+                return;
+            }
+            let i = *r(c);
+            if i != d.index() {
+                d.set_index(i, false);
+            }
+            if d.index() < 0 && d.text_element().text().is_empty() {
+                d.text_element().set_text("(none)");
+            }
+        }));
+        d
     }
 
     pub fn text_in(
@@ -831,11 +857,15 @@ impl<C: 'static> Form<C> {
     ) -> Handle<ObjectField> {
         let f = self.add(ObjectField::new(label));
         self.bind_change(f.el(), |e| e.get_value_json(), set);
+        let mut last_stamp = 0u64;
         self.syncers.push(Box::new(move |c| {
             let v = get(c);
+            let stamp = OBJECT_REFRESH_STAMP.with(Cell::get);
             if f.el().get_value_json() != v {
+                last_stamp = stamp;
                 f.el().set_value_json(&v, false);
-            } else {
+            } else if stamp == 0 || stamp != last_stamp {
+                last_stamp = stamp;
                 f.refresh();
             }
         }));
@@ -843,7 +873,7 @@ impl<C: 'static> Form<C> {
     }
 
     /// A virtualised list of `count` rows: `make_row` builds a recycled row, `bind_row` fills it for item i. Visible
-    /// rows are rebound every frame in [`Form::sync`] (so they follow the data); handlers inside a row get its item
+    /// rows are rebound in [`Form::sync`] (so they follow the data); handlers inside a row get its item
     /// with [`row_index`].
     pub fn list(
         &mut self,
@@ -857,23 +887,23 @@ impl<C: 'static> Form<C> {
         list.set_fixed_item_height(20.0);
         list.set_make_item(make_row);
         let rows: Rc<RefCell<Vec<(Element, i32)>>> = Rc::new(RefCell::new(Vec::new()));
-        let rows2 = rows.clone();
+        let rows_dirty = Rc::new(Cell::new(false));
+        let (rows2, dirty2) = (rows.clone(), rows_dirty.clone());
         list.set_bind_item(move |row, i| {
             row.set_user_value("i", i);
             let mut r = rows2.borrow_mut();
             r.retain(|(e, _)| *e != row && e.is_alive());
             r.push((row, i));
+            dirty2.set(true);
         });
         let mut count = count;
         self.syncers.push(Box::new(move |c| {
             let n = count(c);
             if n != list.item_count() {
                 list.set_item_count(n);
-            } else {
-                list.refresh_items();
             }
         }));
-        self.lists.push(ListBinding { list, rows, bind: Box::new(bind_row) });
+        self.lists.push(ListBinding { list, rows, rows_dirty, scratch: Vec::new(), bind: Box::new(bind_row) });
         list
     }
 
@@ -934,7 +964,7 @@ impl<C: 'static> Form<C> {
         for s in &mut self.syncers {
             s(ctx);
         }
-        self.bind_lists(ctx);
+        self.bind_lists(ctx, false);
         for b in &mut self.blocks {
             let k = (b.key)(ctx);
             if !b.built || k != b.last {
@@ -954,18 +984,23 @@ impl<C: 'static> Form<C> {
         }
     }
 
-    fn bind_lists(&mut self, ctx: &mut C) {
+    fn bind_lists(&mut self, ctx: &mut C, only_dirty: bool) {
         for l in &mut self.lists {
             if !l.list.is_alive() {
                 continue;
             }
+            let dirty = l.rows_dirty.replace(false);
+            if only_dirty && !dirty {
+                continue;
+            }
             let n = l.list.item_count();
-            let rows: Vec<(Element, i32)> = {
+            l.scratch.clear();
+            {
                 let mut r = l.rows.borrow_mut();
                 r.retain(|(e, _)| e.is_alive());
-                r.clone()
-            };
-            for (row, i) in rows {
+                l.scratch.extend_from_slice(&r);
+            }
+            for &(row, i) in &l.scratch {
                 if i >= 0 && i < n && row.parent().is_some() {
                     (l.bind)(ctx, row, i);
                 }
@@ -975,11 +1010,14 @@ impl<C: 'static> Form<C> {
 
     /// Runs the work queued by this frame's input (edits, clicks) and fills rows the lists bound while drawing.
     pub fn apply(&mut self, ctx: &mut C) {
-        self.queue.run(ctx);
-        self.bind_lists(ctx);
+        let ran = !self.queue.is_empty();
+        if ran {
+            self.queue.run(ctx);
+        }
+        self.bind_lists(ctx, !ran);
         for b in &mut self.blocks {
             if let Some(f) = &mut b.form {
-                f.bind_lists(ctx);
+                f.bind_lists(ctx, !ran);
             }
         }
     }

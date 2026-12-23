@@ -736,6 +736,32 @@ impl Renderer {
         }
     }
 
+    pub fn clear_lines(&mut self) {
+        match &mut self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.clear_lines(),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.clear_lines(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.clear_lines(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.clear_lines(),
+        }
+    }
+
+    pub fn queued_line_count(&self) -> usize {
+        match &self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.queued_line_count(),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.queued_line_count(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.queued_line_count(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.queued_line_count(),
+        }
+    }
+
     pub fn render_scene(
         &mut self,
         db: &mut AssetDatabase,

@@ -22,7 +22,7 @@ pub use database::{
     DEFAULT_TEXTURE_CACHE_BUDGET, ImportFn, ImportHooks, SubAssetProvider, split_sub_ref,
 };
 pub use import::save_png;
-pub use picking::{RaycastHit, hierarchy_bounds, object_bounds, raycast, screen_ray};
+pub use picking::{RaycastHit, hierarchy_bounds, object_bounds, raycast, raycast_terrain, screen_ray};
 pub use primitives::{BUILTIN_MESHES, create_builtin_mesh};
 pub use types::{
     AssetRecord, AssetType, BlendShape, Material, MemoryItem, Mesh, PackageItem, SkinWeight, SpriteMeta, SpriteMetrics,

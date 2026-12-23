@@ -53,11 +53,14 @@ const PROJECT_USS: &str = r#"
 .proj-rename { position: absolute; }
 "#;
 
-/// Folder ids of the folder tree (id 0 is the invisible root).
+/// Folder ids of the folder tree (id 0 is the invisible root) and O(1) parent -> children index.
 #[derive(Default)]
 struct Folders {
     ids: HashMap<String, u64>,
     paths: Vec<String>,
+    /// Indexed once per `AssetDatabase::version()` to avoid O(folders * assets) scans in `folder_children`.
+    index_version: u64,
+    children_by_parent: HashMap<String, Vec<String>>,
 }
 
 impl Folders {
@@ -76,6 +79,25 @@ impl Folders {
     fn path(&self, id: u64) -> Option<String> {
         self.paths.get(id as usize).cloned()
     }
+    fn ensure_index(&mut self, db: &zengine_assets::AssetDatabase) {
+        let ver = db.version();
+        if self.index_version == ver && !self.children_by_parent.is_empty() {
+            return;
+        }
+        self.index_version = ver;
+        self.children_by_parent.clear();
+        for r in db.all() {
+            if r.is_folder {
+                let parent = parent_of(&r.path);
+                if parent != r.path {
+                    self.children_by_parent.entry(parent).or_default().push(r.path.clone());
+                }
+            }
+        }
+        for list in self.children_by_parent.values_mut() {
+            list.sort();
+        }
+    }
 }
 
 pub struct State {
@@ -84,11 +106,23 @@ pub struct State {
     pub tile_size: f32,
     folders: Rc<RefCell<Folders>>,
     tree: Option<Handle<TreeView>>,
+    grid_scroll: Option<Handle<ScrollView>>,
     grid: Option<Element>,
     crumbs: Option<Element>,
     search: Option<Handle<TextField>>,
-    /// What the tiles were built for: folder, filter, database version, tile size, VCS badges.
-    built: Option<(String, String, u64, u32, u64)>,
+    /// Sorted asset list cached for `(current_folder, filter, db_version)`.
+    items_key: Option<(String, String, u64)>,
+    items: Vec<AssetRecord>,
+    /// Virtualised window built into `grid`: `(first_idx, end_idx, cols, tile_bits, vcs_badge_ver, items_rev)`.
+    window_built: Option<(usize, usize, usize, u32, u64, u64)>,
+    items_rev: u64,
+    /// Lazily loaded material swatch colours cached by `(guid, db_version)` so opening a folder never stalls.
+    mat_colors_ver: u64,
+    mat_colors: HashMap<String, Color>,
+    /// Visible texture tiles awaiting background decode: `(Image handle, guid ref)`.
+    pending_thumbs: Vec<(Handle<Image>, String)>,
+    /// Visible material tiles awaiting budgeted colour read: `(icon element, guid ref, shared color cell)`.
+    pending_mats: Vec<(Element, String, Rc<std::cell::Cell<Color>>)>,
     crumbs_for: Option<(String, u64)>,
     folders_version: u64,
     selected_shown: String,
@@ -115,10 +149,18 @@ impl Default for State {
             tile_size: 84.0,
             folders: Rc::default(),
             tree: None,
+            grid_scroll: None,
             grid: None,
             crumbs: None,
             search: None,
-            built: None,
+            items_key: None,
+            items: Vec::new(),
+            window_built: None,
+            items_rev: 0,
+            mat_colors_ver: u64::MAX,
+            mat_colors: HashMap::new(),
+            pending_thumbs: Vec::new(),
+            pending_mats: Vec::new(),
             crumbs_for: None,
             folders_version: u64::MAX,
             selected_shown: String::new(),
@@ -172,13 +214,8 @@ fn folder_children(weak: &Weak<Engine>, folders: &RefCell<Folders>, parent: u64)
         return out;
     }
     let Some(path) = f.path(parent) else { return Vec::new() };
-    let mut subs: Vec<String> = db
-        .all()
-        .iter()
-        .filter(|r| r.is_folder && r.path != path && parent_of(&r.path) == path)
-        .map(|r| r.path.clone())
-        .collect();
-    subs.sort();
+    f.ensure_index(&db);
+    let subs: Vec<String> = f.children_by_parent.get(&path).cloned().unwrap_or_default();
     subs.iter().map(|s| f.id(s)).collect()
 }
 
@@ -448,19 +485,25 @@ impl EditorApp {
         f.end();
         f.on_sync(|a| a.sync_uitk_project());
         self.project_uitk.tree = Some(tree);
+        self.project_uitk.grid_scroll = Some(grid_scroll);
         self.project_uitk.grid = Some(grid);
         self.project_uitk.crumbs = Some(crumbs);
         self.project_uitk.search = Some(search);
-        self.project_uitk.built = None;
+        self.project_uitk.items_key = None;
+        self.project_uitk.window_built = None;
         self.project_uitk.crumbs_for = None;
         self.project_uitk.folders_version = u64::MAX;
     }
 
-    /// Per frame before the panel is drawn: folder tree, breadcrumb, tiles, selection and rename.
+    /// Per frame before the panel is drawn: folder tree, breadcrumb, virtualised tiles, selection and rename.
     fn sync_uitk_project(&mut self) {
-        let (Some(tree), Some(grid), Some(crumbs), Some(search)) =
-            (self.project_uitk.tree, self.project_uitk.grid, self.project_uitk.crumbs, self.project_uitk.search)
-        else {
+        let (Some(tree), Some(grid_scroll), Some(grid), Some(crumbs), Some(search)) = (
+            self.project_uitk.tree,
+            self.project_uitk.grid_scroll,
+            self.project_uitk.grid,
+            self.project_uitk.crumbs,
+            self.project_uitk.search,
+        ) else {
             return;
         };
         if !search.has_focus() && !search.input().has_focus() && search.value() != self.project_uitk.filter {
@@ -506,23 +549,72 @@ impl EditorApp {
             }
         }
 
-        // Tiles (rebuilt when the folder, the filter, the database, the tile size or VCS states change).
-        let tile = self.project_uitk.tile_size;
-        let key = (
-            self.current_folder.clone(),
-            self.project_uitk.filter.clone(),
-            db_version,
-            tile.to_bits(),
-            self.version_control.badge_version,
-        );
-        if self.project_uitk.built.as_ref() != Some(&key) {
-            self.project_uitk.built = Some(key);
-            self.project_uitk.selected_shown.clear();
-            self.build_project_tiles(grid, tile);
+        // Refresh cached sorted item list when folder, filter, or asset database changed.
+        let items_key = (self.current_folder.clone(), self.project_uitk.filter.clone(), db_version);
+        if self.project_uitk.items_key.as_ref() != Some(&items_key) {
+            self.project_uitk.items_key = Some(items_key);
+            self.project_uitk.items_rev = self.project_uitk.items_rev.wrapping_add(1);
+            let f = self.project_uitk.filter.to_ascii_lowercase();
+            let mut items: Vec<AssetRecord> = self
+                .db()
+                .all()
+                .iter()
+                .filter(|r| r.path != "Assets" && r.path != "Packages" && parent_of(&r.path) == self.current_folder)
+                .filter(|r| f.is_empty() || file_name(&r.path).to_ascii_lowercase().contains(&f))
+                .cloned()
+                .collect();
+            items.sort_by(|a, b| b.is_folder.cmp(&a.is_folder).then_with(|| a.path.cmp(&b.path)));
+            self.project_uitk.items = items;
+            self.project_uitk.window_built = None;
+            grid_scroll.set_scroll_offset(Vec2::new(0.0, 0.0));
         }
+        if self.project_uitk.mat_colors_ver != db_version {
+            self.project_uitk.mat_colors_ver = db_version;
+            self.project_uitk.mat_colors.clear();
+        }
+
+        // Virtualised tile window: only construct UITK tiles for rows inside (or adjacent to) the scroll viewport.
+        let tile = self.project_uitk.tile_size;
+        let vp_rect = grid_scroll.viewport().layout();
+        let vp_w = if vp_rect.w > 1.0 { vp_rect.w } else { 640.0 };
+        let vp_h = if vp_rect.h > 1.0 { vp_rect.h } else { 480.0 };
+        let cell_w = tile + 6.0;
+        let row_h = tile + 22.0 + 6.0;
+        let cols = ((vp_w - 12.0) / cell_w).floor().max(1.0) as usize;
+        let n_items = self.project_uitk.items.len();
+        let total_rows = n_items.div_ceil(cols);
+        let (first_row, end_row) = if n_items <= 64 {
+            (0, total_rows)
+        } else {
+            let scroll_y = grid_scroll.scroll_offset().y.max(0.0);
+            let first = (scroll_y / row_h).floor().max(0.0) as usize;
+            let vis = (vp_h / row_h).ceil().max(1.0) as usize + 2;
+            let start = first.saturating_sub(1);
+            let end = (start + vis + 2).min(total_rows);
+            (start, end)
+        };
+        let first_idx = (first_row * cols).min(n_items);
+        let end_idx = (end_row * cols).min(n_items);
+        let win_key =
+            (first_idx, end_idx, cols, tile.to_bits(), self.version_control.badge_version, self.project_uitk.items_rev);
+        if self.project_uitk.window_built != Some(win_key) {
+            self.project_uitk.window_built = Some(win_key);
+            self.project_uitk.selected_shown.clear();
+            self.project_uitk.cut_shown.clear();
+            let top_h = first_row as f32 * row_h;
+            let bot_h = total_rows.saturating_sub(end_row) as f32 * row_h;
+            self.build_project_tiles(grid, tile, first_idx, end_idx, top_h, bot_h);
+        }
+
+        // Complete any pending asynchronous texture thumbnails and budgeted material swatch colours.
+        self.pump_project_thumbnails();
+
         if self.project_uitk.selected_shown != self.selected_asset {
             self.project_uitk.selected_shown = self.selected_asset.clone();
             for t in grid.children() {
+                if !t.has_class("proj-tile") {
+                    continue;
+                }
                 let on = !self.selected_asset.is_empty() && user_str(t, "path") == self.selected_asset;
                 t.enable_class("proj-tile--selected", on);
             }
@@ -534,6 +626,9 @@ impl EditorApp {
         if self.project_uitk.cut_shown != self.cut_asset {
             self.project_uitk.cut_shown = self.cut_asset.clone();
             for t in grid.children() {
+                if !t.has_class("proj-tile") {
+                    continue;
+                }
                 let on = !self.cut_asset.is_empty() && user_str(t, "path") == self.cut_asset;
                 t.enable_class("proj-tile--cut", on);
             }
@@ -551,18 +646,86 @@ impl EditorApp {
         }
     }
 
-    fn build_project_tiles(&mut self, grid: Element, tile: f32) {
+    fn pump_project_thumbnails(&mut self) {
+        if !self.project_uitk.pending_thumbs.is_empty() {
+            let db_rc = self.engine.db();
+            let mut db = db_rc.borrow_mut();
+            db.poll_background_loads();
+            self.project_uitk.pending_thumbs.retain(|(img, gref)| {
+                if !img.is_alive() {
+                    return false;
+                }
+                if let Some(tex) = db.cached_texture(gref) {
+                    img.set_texture(Some(tex));
+                    return false;
+                }
+                db.has_pending_background_loads()
+            });
+        }
+        if !self.project_uitk.pending_mats.is_empty() {
+            const MAT_BUDGET_PER_FRAME: usize = 6;
+            let mut loaded = 0usize;
+            let mut pending = std::mem::take(&mut self.project_uitk.pending_mats);
+            let mut remaining = Vec::new();
+            for (icon, gref, cell) in pending.drain(..) {
+                if !icon.is_alive() {
+                    continue;
+                }
+                if let Some(&c) = self.project_uitk.mat_colors.get(&gref) {
+                    cell.set(c);
+                    icon.mark_dirty_repaint();
+                    continue;
+                }
+                if loaded < MAT_BUDGET_PER_FRAME {
+                    loaded += 1;
+                    let c = if let Some(m) = self.db().load_material(&gref) {
+                        Color::rgba(
+                            m.color.r.clamp(0.0, 1.0),
+                            m.color.g.clamp(0.0, 1.0),
+                            m.color.b.clamp(0.0, 1.0),
+                            1.0,
+                        )
+                    } else {
+                        Color::rgba(0.0, 0.0, 0.0, 0.0)
+                    };
+                    self.project_uitk.mat_colors.insert(gref, c);
+                    cell.set(c);
+                    icon.mark_dirty_repaint();
+                } else {
+                    remaining.push((icon, gref, cell));
+                }
+            }
+            self.project_uitk.pending_mats = remaining;
+        }
+    }
+
+    fn build_project_tiles(
+        &mut self,
+        grid: Element,
+        tile: f32,
+        first_idx: usize,
+        end_idx: usize,
+        top_spacer_h: f32,
+        bottom_spacer_h: f32,
+    ) {
         grid.clear();
-        let f = self.project_uitk.filter.to_ascii_lowercase();
-        let mut items: Vec<AssetRecord> = self
-            .db()
-            .all()
-            .iter()
-            .filter(|r| r.path != "Assets" && r.path != "Packages" && parent_of(&r.path) == self.current_folder)
-            .filter(|r| f.is_empty() || file_name(&r.path).to_ascii_lowercase().contains(&f))
-            .cloned()
-            .collect();
-        items.sort_by(|a, b| b.is_folder.cmp(&a.is_folder).then_with(|| a.path.cmp(&b.path)));
+        self.project_uitk.pending_thumbs.clear();
+        self.project_uitk.pending_mats.clear();
+        if self.project_uitk.items.is_empty() {
+            let text = if self.project_uitk.filter.is_empty() {
+                "This folder is empty."
+            } else {
+                "No assets match the search."
+            };
+            grid.add(Label::new(text)).add_class("proj-empty");
+            return;
+        }
+        if top_spacer_h > 0.5 {
+            let sp = grid.add(VisualElement::new()).el();
+            sp.set_picking_mode(PickingMode::Ignore);
+            sp.set_inline_style(&format!("width: 100%; height: {}", crate::form::px(top_spacer_h)));
+        }
+        let items: Vec<AssetRecord> = self.project_uitk.items[first_idx..end_idx].to_vec();
         let size = format!("width: {}; height: {}", crate::form::px(tile), crate::form::px(tile + 22.0));
         for r in &items {
             let t = grid.add(VisualElement::new()).el();
@@ -572,33 +735,37 @@ impl EditorApp {
             t.set_user_value("folder", r.is_folder);
             t.set_tooltip(&r.path);
             let label = if r.is_folder { file_name(&r.path) } else { stem(&r.path) };
+            let gref = r.guid.to_string();
             if r.asset_type == AssetType::Texture {
                 let img = t.add(Image::new());
                 img.add_class("proj-icon");
-                img.set_source(&r.path);
+                // Never synchronously decode textures on folder open: use resident cache or queue background decode.
+                let cached = self.db().cached_texture(&gref);
+                if let Some(tex) = cached {
+                    img.set_texture(Some(tex));
+                } else {
+                    self.db().request_texture(&gref);
+                    self.project_uitk.pending_thumbs.push((img, gref.clone()));
+                }
             } else {
-                let icon = t.add(VisualElement::new());
+                let icon = t.add(VisualElement::new()).el();
                 icon.add_class("proj-icon");
                 let (ty, folder) = (r.asset_type, r.is_folder);
                 let col = project_asset_color(ty);
-                let mut mat = Color::rgba(0.0, 0.0, 0.0, 0.0);
+                let mat_cell = Rc::new(std::cell::Cell::new(Color::rgba(0.0, 0.0, 0.0, 0.0)));
                 if ty == AssetType::Material {
-                    let m = self.db().load_material(&r.guid.to_string());
-                    if let Some(m) = m {
-                        mat = Color::rgba(
-                            m.color.r.clamp(0.0, 1.0),
-                            m.color.g.clamp(0.0, 1.0),
-                            m.color.b.clamp(0.0, 1.0),
-                            1.0,
-                        );
+                    if let Some(&c) = self.project_uitk.mat_colors.get(&gref) {
+                        mat_cell.set(c);
+                    } else {
+                        self.project_uitk.pending_mats.push((icon, gref.clone(), mat_cell.clone()));
                     }
                 }
-                // The type's icon (a material shows its colour as a sphere).
+                // The type's icon (a material shows its colour as a sphere once lazily loaded).
                 icon.set_generate_visual_content(move |p, r0| {
                     let s = r0.w.min(r0.h) * if folder { 1.0 } else { 0.86 };
                     let r = Rect::new((r0.w - s) * 0.5, (r0.h - s).max(0.0), s, s); // on the label
                     let id = icons::for_asset(ty, folder);
-                    icons::draw(p, r, id, if id == icons::Id::Material { mat } else { col });
+                    icons::draw(p, r, id, if id == icons::Id::Material { mat_cell.get() } else { col });
                 });
             }
             // Version-control badge.
@@ -638,13 +805,10 @@ impl EditorApp {
             }
             t.add(Label::new(&label)).add_class("proj-label");
         }
-        if items.is_empty() {
-            let text = if self.project_uitk.filter.is_empty() {
-                "This folder is empty."
-            } else {
-                "No assets match the search."
-            };
-            grid.add(Label::new(text)).add_class("proj-empty");
+        if bottom_spacer_h > 0.5 {
+            let sp = grid.add(VisualElement::new()).el();
+            sp.set_picking_mode(PickingMode::Ignore);
+            sp.set_inline_style(&format!("width: 100%; height: {}", crate::form::px(bottom_spacer_h)));
         }
     }
 

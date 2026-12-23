@@ -31,6 +31,7 @@
 //! `CanvasTooltip(c, fmt, ...)` is `c.set_tooltip(&format!(...))`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -38,9 +39,10 @@ use zengine_assets::Texture;
 use zengine_core::Json;
 use zengine_math::{Color, Vec2};
 use zengine_render::resources::View;
+use zengine_ui::font::FontLibrary;
 use zengine_ui::uitk::{
-    Cursor, Element, Event, EventType, Key, Painter, PanelInner, Rect, TextAnchor, VisualElement, layout_text,
-    measure_text, modifiers,
+    Cursor, Element, Event, EventType, Key, Painter, PanelInner, Rect, TextAnchor, TextLayout, VisualElement,
+    layout_text, measure_text, modifiers,
 };
 
 use crate::gui;
@@ -61,8 +63,174 @@ pub fn any_has_keyboard() -> bool {
     KEYBOARD_FRAME.with(|f| f.get()) >= gui::frame_count() - 1
 }
 
-/// A recorded shape: paints itself with the painter (`clips`: the canvas' clip stack while painting).
-type Cmd = Box<dyn Fn(&mut Painter, &mut Vec<Rect>)>;
+/// A recorded shape in flat POD form (no per-command `Box<dyn Fn>` heap allocations).
+enum DrawCmd {
+    Line { a: Vec2, b: Vec2, color: Color, width: f32 },
+    Polyline { start: usize, len: usize, color: Color, width: f32 },
+    RectFilled { rect: Rect, rounding: f32, color: Color },
+    Rect { rect: Rect, rounding: f32, width: f32, color: Color },
+    TriangleFilled { a: Vec2, b: Vec2, c: Vec2, color: Color },
+    QuadFilled { a: Vec2, b: Vec2, c: Vec2, d: Vec2, color: Color },
+    Quad { a: Vec2, b: Vec2, c: Vec2, d: Vec2, color: Color, width: f32 },
+    CircleFilled { center: Vec2, radius: f32, color: Color },
+    Circle { center: Vec2, radius: f32, color: Color, width: f32 },
+    BezierCubic { p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, color: Color, width: f32 },
+    Text { pos: Vec2, color: Color, layout: Rc<TextLayout> },
+    Image { rect: Rect, uv: Rect, texture: Arc<Texture>, color: Color },
+    PushClip { a: Vec2, b: Vec2 },
+    PopClip,
+}
+
+#[derive(Default)]
+struct CmdBuffer {
+    cmds: Vec<DrawCmd>,
+    points: Vec<Vec2>,
+}
+
+impl CmdBuffer {
+    fn clear(&mut self) {
+        self.cmds.clear();
+        self.points.clear();
+    }
+
+    fn paint(&self, p: &mut Painter) {
+        let saved = p.clip;
+        let mut clips = Vec::new();
+        for cmd in &self.cmds {
+            match cmd {
+                DrawCmd::Line { a, b, color, width } => {
+                    p.begin_path();
+                    p.move_to(*a);
+                    p.line_to(*b);
+                    p.stroke(*color, *width);
+                }
+                DrawCmd::Polyline { start, len, color, width } => {
+                    let pts = &self.points[*start..*start + *len];
+                    p.begin_path();
+                    p.move_to(pts[0]);
+                    for q in &pts[1..] {
+                        p.line_to(*q);
+                    }
+                    p.stroke(*color, *width);
+                }
+                DrawCmd::RectFilled { rect, rounding, color } => {
+                    let radii = [*rounding; 4];
+                    p.fill_rect(*rect, *color, if *rounding > 0.0 { Some(&radii) } else { None });
+                }
+                DrawCmd::Rect { rect, rounding, width, color } => {
+                    let radii = [*rounding; 4];
+                    p.border(*rect, &[*width; 4], &[*color; 4], Some(&radii));
+                }
+                DrawCmd::TriangleFilled { a, b, c, color } => {
+                    p.begin_path();
+                    p.move_to(*a);
+                    p.line_to(*b);
+                    p.line_to(*c);
+                    p.close_path();
+                    p.fill(*color);
+                }
+                DrawCmd::QuadFilled { a, b, c, d, color } => {
+                    p.begin_path();
+                    p.move_to(*a);
+                    p.line_to(*b);
+                    p.line_to(*c);
+                    p.line_to(*d);
+                    p.close_path();
+                    p.fill(*color);
+                }
+                DrawCmd::Quad { a, b, c, d, color, width } => {
+                    p.begin_path();
+                    p.move_to(*a);
+                    p.line_to(*b);
+                    p.line_to(*c);
+                    p.line_to(*d);
+                    p.close_path();
+                    p.stroke(*color, *width);
+                }
+                DrawCmd::CircleFilled { center, radius, color } => {
+                    p.begin_path();
+                    p.arc_to(*center, *radius, 0.0, 360.0);
+                    p.close_path();
+                    p.fill(*color);
+                }
+                DrawCmd::Circle { center, radius, color, width } => {
+                    p.begin_path();
+                    p.arc_to(*center, *radius, 0.0, 360.0);
+                    p.close_path();
+                    p.stroke(*color, *width);
+                }
+                DrawCmd::BezierCubic { p0, p1, p2, p3, color, width } => {
+                    p.begin_path();
+                    p.move_to(*p0);
+                    p.bezier_to(*p1, *p2, *p3);
+                    p.stroke(*color, *width);
+                }
+                DrawCmd::Text { pos, color, layout } => p.text(layout, *pos, *color),
+                DrawCmd::Image { rect, uv, texture, color } => p.image(*rect, Some(texture), *uv, *color),
+                DrawCmd::PushClip { a, b } => {
+                    clips.push(p.clip);
+                    let (wa, wb) = (p.transform.apply(*a), p.transform.apply(*b));
+                    let r = Rect::new(wa.x.min(wb.x), wa.y.min(wb.y), (wb.x - wa.x).abs(), (wb.y - wa.y).abs());
+                    p.clip = p.clip.intersect(&r);
+                }
+                DrawCmd::PopClip => {
+                    if let Some(c) = clips.pop() {
+                        p.clip = c;
+                    }
+                }
+            }
+        }
+        p.clip = saved;
+    }
+}
+
+/// Per-canvas `TextLayout` cache keyed by font size bits -> string (zero-alloc `&str` lookups on cache hits).
+#[derive(Default)]
+struct TextCache {
+    font_gen: u64,
+    font: String,
+    text_scale_bits: u32,
+    frame: u64,
+    by_size: HashMap<u32, HashMap<String, (u64, Rc<TextLayout>)>>,
+}
+
+impl TextCache {
+    fn sync(&mut self, font: &str, text_scale: f32) {
+        let font_gen = FontLibrary::generation();
+        let scale_bits = text_scale.to_bits();
+        if self.font_gen != font_gen || self.text_scale_bits != scale_bits || self.font != font {
+            self.by_size.clear();
+            self.font_gen = font_gen;
+            self.text_scale_bits = scale_bits;
+            self.font.clear();
+            self.font.push_str(font);
+        }
+        self.frame = self.frame.wrapping_add(1);
+        if self.frame.is_multiple_of(64) {
+            let total: usize = self.by_size.values().map(HashMap::len).sum();
+            if total > 256 {
+                let cutoff = self.frame.saturating_sub(64);
+                for bucket in self.by_size.values_mut() {
+                    bucket.retain(|_, (last, _)| *last >= cutoff);
+                }
+                self.by_size.retain(|_, bucket| !bucket.is_empty());
+            }
+        }
+    }
+
+    fn get_or_layout(&mut self, text: &str, font: &str, fs: f32, text_scale: f32) -> Rc<TextLayout> {
+        let size_key = fs.to_bits();
+        let frame = self.frame;
+        let bucket = self.by_size.entry(size_key).or_default();
+        if let Some((last, layout)) = bucket.get_mut(text) {
+            *last = frame;
+            return layout.clone();
+        }
+        let layout = Rc::new(layout_text(text, font, fs, text_scale, 0.0, false, TextAnchor::UpperLeft, 0.0, 0.0));
+        bucket.insert(text.to_string(), (frame, layout.clone()));
+        layout
+    }
+}
 
 /// Input gathered from the element's events since the last frame (shared with the event callbacks).
 #[derive(Default)]
@@ -128,7 +296,8 @@ pub struct Canvas {
     element: Option<Element>,
     panel: Option<Rc<PanelInner>>,
     raw: Rc<RefCell<Raw>>,
-    cmds: Rc<RefCell<Vec<Cmd>>>,
+    cmds: Rc<RefCell<CmdBuffer>>,
+    text_cache: RefCell<TextCache>,
 
     // ---- input of this frame (screen coordinates)
     /// The mouse (screen coordinates); stays where it was while the pointer is elsewhere.
@@ -183,7 +352,8 @@ impl Canvas {
             element: None,
             panel: None,
             raw: Rc::new(RefCell::new(Raw { scale: 1.0, ..Default::default() })),
-            cmds: Rc::new(RefCell::new(Vec::new())),
+            cmds: Rc::new(RefCell::new(CmdBuffer::default())),
+            text_cache: RefCell::new(TextCache::default()),
             mouse: Vec2::default(),
             mouse_delta: Vec2::default(),
             hovered: false,
@@ -225,12 +395,7 @@ impl Canvas {
         el.set_focusable(true);
         let cmds = self.cmds.clone();
         el.set_generate_visual_content(move |p, _| {
-            let saved = p.clip;
-            let mut clips = Vec::new();
-            for c in cmds.borrow().iter() {
-                c(p, &mut clips);
-            }
-            p.clip = saved;
+            cmds.borrow().paint(p);
         });
         let raw = self.raw.clone();
         el.register_callback(EventType::PointerDown, move |e| {
@@ -390,13 +555,17 @@ impl Canvas {
         self.cmds.borrow_mut().clear();
         let st = el.style();
         self.font_size = if st.font_size > 0.0 { st.font_size } else { 13.0 };
-        self.font = st.font.clone();
+        if self.font != st.font {
+            self.font.clear();
+            self.font.push_str(&st.font);
+        }
+        self.text_cache.borrow_mut().sync(&self.font, self.text_scale);
         if self.focused && h.has_focus() && gui::is_window_focused() {
             KEYBOARD_FRAME.with(|f| f.set(gui::frame_count()));
         }
         draw(self);
         self.hovered = was_hovered;
-        self.recorded = self.cmds.borrow().len();
+        self.recorded = self.cmds.borrow().cmds.len();
         if el.tooltip() != self.tooltip {
             el.set_tooltip(&self.tooltip);
         }
@@ -485,36 +654,29 @@ impl Canvas {
     fn s(&self, v: f32) -> f32 {
         v / if self.scale > 0.0 { self.scale } else { 1.0 }
     }
-    fn push(&self, c: impl Fn(&mut Painter, &mut Vec<Rect>) + 'static) {
-        self.cmds.borrow_mut().push(Box::new(c));
+    fn push(&self, cmd: DrawCmd) {
+        self.cmds.borrow_mut().cmds.push(cmd);
     }
 
     // ------------------------------------------------------------------ shapes (screen coordinates)
 
     pub fn add_line(&self, a: Vec2, b: Vec2, c: gui::Col32, thickness: f32) {
-        let (la, lb, w, c) = (self.l(a), self.l(b), self.s(thickness), col(c));
-        self.push(move |p, _| {
-            p.begin_path();
-            p.move_to(la);
-            p.line_to(lb);
-            p.stroke(c, w);
-        });
+        self.push(DrawCmd::Line { a: self.l(a), b: self.l(b), color: col(c), width: self.s(thickness) });
     }
 
     pub fn add_polyline(&self, pts: &[Vec2], c: gui::Col32, thickness: f32) {
         if pts.len() < 2 {
             return;
         }
-        let lp: Vec<Vec2> = pts.iter().map(|q| self.l(*q)).collect();
-        let (w, c) = (self.s(thickness), col(c));
-        self.push(move |p, _| {
-            p.begin_path();
-            p.move_to(lp[0]);
-            for q in &lp[1..] {
-                p.line_to(*q);
-            }
-            p.stroke(c, w);
-        });
+        let color = col(c);
+        let width = self.s(thickness);
+        let mut buf = self.cmds.borrow_mut();
+        let start = buf.points.len();
+        buf.points.reserve(pts.len());
+        for q in pts {
+            buf.points.push(self.l(*q));
+        }
+        buf.cmds.push(DrawCmd::Polyline { start, len: pts.len(), color, width });
     }
 
     fn rect_of(&self, a: Vec2, b: Vec2) -> Rect {
@@ -523,87 +685,59 @@ impl Canvas {
     }
 
     pub fn add_rect_filled(&self, a: Vec2, b: Vec2, c: gui::Col32, rounding: f32) {
-        let (r, rr, c) = (self.rect_of(a, b), self.s(rounding), col(c));
-        self.push(move |p, _| {
-            let radii = [rr; 4];
-            p.fill_rect(r, c, if rr > 0.0 { Some(&radii) } else { None });
-        });
+        self.push(DrawCmd::RectFilled { rect: self.rect_of(a, b), rounding: self.s(rounding), color: col(c) });
     }
 
     /// A rectangle outline (`thickness` inside the rectangle, like a toolkit border).
     pub fn add_rect(&self, a: Vec2, b: Vec2, c: gui::Col32, rounding: f32, thickness: f32) {
-        let (r, rr, w, c) = (self.rect_of(a, b), self.s(rounding), self.s(thickness), col(c));
-        self.push(move |p, _| {
-            let radii = [rr; 4];
-            p.border(r, &[w; 4], &[c; 4], Some(&radii));
+        self.push(DrawCmd::Rect {
+            rect: self.rect_of(a, b),
+            rounding: self.s(rounding),
+            width: self.s(thickness),
+            color: col(c),
         });
     }
 
     pub fn add_triangle_filled(&self, a: Vec2, b: Vec2, c3: Vec2, c: gui::Col32) {
-        let (la, lb, lc, c) = (self.l(a), self.l(b), self.l(c3), col(c));
-        self.push(move |p, _| {
-            p.begin_path();
-            p.move_to(la);
-            p.line_to(lb);
-            p.line_to(lc);
-            p.close_path();
-            p.fill(c);
-        });
+        self.push(DrawCmd::TriangleFilled { a: self.l(a), b: self.l(b), c: self.l(c3), color: col(c) });
     }
 
     pub fn add_quad_filled(&self, a: Vec2, b: Vec2, c3: Vec2, d: Vec2, c: gui::Col32) {
-        let (la, lb, lc, ld, c) = (self.l(a), self.l(b), self.l(c3), self.l(d), col(c));
-        self.push(move |p, _| {
-            p.begin_path();
-            p.move_to(la);
-            p.line_to(lb);
-            p.line_to(lc);
-            p.line_to(ld);
-            p.close_path();
-            p.fill(c);
-        });
+        self.push(DrawCmd::QuadFilled { a: self.l(a), b: self.l(b), c: self.l(c3), d: self.l(d), color: col(c) });
     }
 
     pub fn add_quad(&self, a: Vec2, b: Vec2, c3: Vec2, d: Vec2, c: gui::Col32, thickness: f32) {
-        let (la, lb, lc, ld, w, c) = (self.l(a), self.l(b), self.l(c3), self.l(d), self.s(thickness), col(c));
-        self.push(move |p, _| {
-            p.begin_path();
-            p.move_to(la);
-            p.line_to(lb);
-            p.line_to(lc);
-            p.line_to(ld);
-            p.close_path();
-            p.stroke(c, w);
+        self.push(DrawCmd::Quad {
+            a: self.l(a),
+            b: self.l(b),
+            c: self.l(c3),
+            d: self.l(d),
+            color: col(c),
+            width: self.s(thickness),
         });
     }
 
     pub fn add_circle_filled(&self, center: Vec2, r: f32, c: gui::Col32) {
-        let (lc, lr, c) = (self.l(center), self.s(r), col(c));
-        self.push(move |p, _| {
-            p.begin_path();
-            p.arc_to(lc, lr, 0.0, 360.0);
-            p.close_path();
-            p.fill(c);
-        });
+        self.push(DrawCmd::CircleFilled { center: self.l(center), radius: self.s(r), color: col(c) });
     }
 
     pub fn add_circle(&self, center: Vec2, r: f32, c: gui::Col32, thickness: f32) {
-        let (lc, lr, w, c) = (self.l(center), self.s(r), self.s(thickness), col(c));
-        self.push(move |p, _| {
-            p.begin_path();
-            p.arc_to(lc, lr, 0.0, 360.0);
-            p.close_path();
-            p.stroke(c, w);
+        self.push(DrawCmd::Circle {
+            center: self.l(center),
+            radius: self.s(r),
+            color: col(c),
+            width: self.s(thickness),
         });
     }
 
     pub fn add_bezier_cubic(&self, p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, c: gui::Col32, thickness: f32) {
-        let (a, b, c2, d, w, c) = (self.l(p0), self.l(p1), self.l(p2), self.l(p3), self.s(thickness), col(c));
-        self.push(move |p, _| {
-            p.begin_path();
-            p.move_to(a);
-            p.bezier_to(b, c2, d);
-            p.stroke(c, w);
+        self.push(DrawCmd::BezierCubic {
+            p0: self.l(p0),
+            p1: self.l(p1),
+            p2: self.l(p2),
+            p3: self.l(p3),
+            color: col(c),
+            width: self.s(thickness),
         });
     }
 
@@ -619,9 +753,8 @@ impl Canvas {
         }
         let lp = self.l(pos);
         let fs = if font_size > 0.0 { self.s(font_size) } else { self.font_size };
-        let t = layout_text(text, &self.font, fs, self.text_scale, 0.0, false, TextAnchor::UpperLeft, 0.0, 0.0);
-        let c = col(c);
-        self.push(move |p, _| p.text(&t, lp, c));
+        let layout = self.text_cache.borrow_mut().get_or_layout(text, &self.font, fs, self.text_scale);
+        self.push(DrawCmd::Text { pos: lp, color: col(c), layout });
     }
 
     /// Size of a text in screen pixels (element font).
@@ -638,10 +771,9 @@ impl Canvas {
     /// An asset texture stretched over `a`..`b` (`uv0`..`uv1`, tinted).
     pub fn add_image(&self, tex: &Arc<Texture>, a: Vec2, b: Vec2, uv0: Vec2, uv1: Vec2, tint: gui::Col32) {
         let (la, lb) = (self.l(a), self.l(b));
-        let r = Rect::new(la.x, la.y, lb.x - la.x, lb.y - la.y);
+        let rect = Rect::new(la.x, la.y, lb.x - la.x, lb.y - la.y);
         let uv = Rect::new(uv0.x, uv0.y, uv1.x - uv0.x, uv1.y - uv0.y);
-        let (tex, c) = (tex.clone(), col(tint));
-        self.push(move |p, _| p.image(r, Some(&tex), uv, c));
+        self.push(DrawCmd::Image { rect, uv, texture: tex.clone(), color: col(tint) });
     }
 
     /// A GPU view (a render target's image) over `a`..`b` (C++ `AddImage(void* srv, ...)`).
@@ -651,21 +783,11 @@ impl Canvas {
 
     /// Clips the following shapes to `a`..`b` (intersected with the current clip) until [`Canvas::pop_clip_rect`].
     pub fn push_clip_rect(&self, a: Vec2, b: Vec2) {
-        let (la, lb) = (self.l(a), self.l(b));
-        self.push(move |p, clips| {
-            clips.push(p.clip);
-            let (wa, wb) = (p.transform.apply(la), p.transform.apply(lb));
-            let r = Rect::new(wa.x.min(wb.x), wa.y.min(wb.y), (wb.x - wa.x).abs(), (wb.y - wa.y).abs());
-            p.clip = p.clip.intersect(&r);
-        });
+        self.push(DrawCmd::PushClip { a: self.l(a), b: self.l(b) });
     }
 
     pub fn pop_clip_rect(&self) {
-        self.push(|p, clips| {
-            if let Some(c) = clips.pop() {
-                p.clip = c;
-            }
-        });
+        self.push(DrawCmd::PopClip);
     }
 
     // ------------------------------------------------------------------ feedback

@@ -588,6 +588,14 @@ impl<B: OwnBackend> State<B> {
         self.lines.restore();
     }
 
+    pub fn clear_lines(&mut self) {
+        self.lines.clear();
+    }
+
+    pub fn queued_line_count(&self) -> usize {
+        self.lines.len()
+    }
+
     pub fn render_scene(
         &mut self,
         db: &mut AssetDatabase,

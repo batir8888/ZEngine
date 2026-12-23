@@ -97,6 +97,15 @@ impl DebugLines {
         self.depth.is_empty() && self.overlay.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.depth.len() + self.overlay.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.depth.clear();
+        self.overlay.clear();
+    }
+
     /// Moves the lines over everything behind those with depth testing, all in `depth` now; the count of the latter.
     pub fn join(&mut self) -> u32 {
         let depth_count = self.depth.len() as u32;

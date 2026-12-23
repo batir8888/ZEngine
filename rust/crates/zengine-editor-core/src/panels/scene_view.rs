@@ -14,6 +14,7 @@
 //! rendered. The Frame Debugger captures the Game view's render.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use zengine_assets::{AssetType, RaycastHit};
 use zengine_core::{FastSet, Json, ObjectId};
@@ -186,6 +187,15 @@ pub struct State {
     pub terrain_sculpt: bool,
     terrain_flatten_target: f32,
     terrain_stroke: bool,
+    /// Cached terrain brush hover hit: `(terrain_go, mouse_bits, cam_sig, terrain_ver, hit_point)` so stationary
+    /// hover without sculpting does not run a CPU raycast every frame.
+    terrain_hover_cache: Option<(ObjectId, [u32; 2], u64, u64, Option<Vec3>)>,
+    /// Edit-mode idle render signatures: skip re-rendering Scene/Game viewports when nothing visual changed.
+    scene_render_sig: Option<u64>,
+    game_render_sig: Option<u64>,
+    /// Counters incremented whenever Scene/Game view render actually executes (for tests & profiling).
+    pub scene_render_count: u64,
+    pub game_render_count: u64,
     /// Cloth Inspector toggles Edit-mode Scene view pin painting for mesh cloths (`app.panels.cloth_*`).
     pub cloth_paint: bool,
     pub scene_rt: Option<RenderTarget>,
@@ -251,6 +261,11 @@ impl Default for State {
             terrain_sculpt: false,
             terrain_flatten_target: 0.0,
             terrain_stroke: false,
+            terrain_hover_cache: None,
+            scene_render_sig: None,
+            game_render_sig: None,
+            scene_render_count: 0,
+            game_render_count: 0,
             cloth_paint: false,
             scene_rt: None,
             game_rt: None,
@@ -2054,7 +2069,10 @@ impl EditorApp {
     /// Terrain sculpting with the brush under the mouse (edit mode, terrain selected): true when the brush owns
     /// the mouse.
     fn terrain_sculpt_frame(&mut self, dl: &Canvas, sel: Option<ObjectId>, ray: &Ray) -> bool {
-        let Some(sel) = sel else { return false };
+        let Some(sel) = sel else {
+            self.scene_view.terrain_hover_cache = None;
+            return false;
+        };
         let tid = self.scene().find_component::<Terrain>(sel);
         if !self.scene_view.terrain_sculpt
             || tid.is_none()
@@ -2063,19 +2081,57 @@ impl EditorApp {
             || dl.alt
             || !self.editing()
         {
+            self.scene_view.terrain_hover_cache = None;
             return false;
         }
         let Some(tid) = tid else { return false };
-        let hit = zengine_assets::raycast(&mut self.db(), &mut self.scene_mut(), ray, 0.0, None);
-        let Some(th) = hit.filter(|h| h.object == sel) else { return false };
-        let local = self.scene().local_to_world(sel).inverse().transform_point(th.point);
+        let painting = dl.down(0);
+        let hit_point = if painting {
+            self.scene_view.terrain_hover_cache = None;
+            zengine_assets::raycast_terrain(&mut self.scene_mut(), sel, ray, 0.0).map(|h| h.point)
+        } else {
+            // Only raycast the selected terrain when the mouse, camera, or terrain actually changed.
+            let mouse_bits = [dl.mouse.x.to_bits(), dl.mouse.y.to_bits()];
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for v in [
+                self.cam.position.x,
+                self.cam.position.y,
+                self.cam.position.z,
+                self.cam.yaw,
+                self.cam.pitch,
+                self.cam.fov,
+                self.cam.pivot_distance,
+            ] {
+                v.to_bits().hash(&mut h);
+            }
+            self.cam.ortho.hash(&mut h);
+            let cam_sig = h.finish();
+            let terrain_ver = {
+                let s = self.scene();
+                s.component_version(tid) ^ s.transform_version(sel).rotate_left(17)
+            };
+            if let Some((c_sel, c_mouse, c_cam, c_ver, c_pt)) = self.scene_view.terrain_hover_cache
+                && c_sel == sel
+                && c_mouse == mouse_bits
+                && c_cam == cam_sig
+                && c_ver == terrain_ver
+            {
+                c_pt
+            } else {
+                let pt = zengine_assets::raycast_terrain(&mut self.scene_mut(), sel, ray, 0.0).map(|h| h.point);
+                self.scene_view.terrain_hover_cache = Some((sel, mouse_bits, cam_sig, terrain_ver, pt));
+                pt
+            }
+        };
+        let Some(hit_point) = hit_point else { return false };
+        let local = self.scene().local_to_world(sel).inverse().transform_point(hit_point);
         let (mode, radius, strength) =
             (self.panels.terrain_mode, self.panels.terrain_radius, self.panels.terrain_strength);
         let ring =
             if dl.shift && mode == 0 { Color::rgba(1.0, 0.4, 0.3, 1.0) } else { Color::rgba(0.4, 0.9, 1.0, 1.0) };
         if let Some(r) = self.renderer.as_mut() {
             r.draw_circle(
-                th.point + Vec3::new(0.0, 0.05, 0.0),
+                hit_point + Vec3::new(0.0, 0.05, 0.0),
                 Vec3::new(1.0, 0.0, 0.0),
                 Vec3::new(0.0, 0.0, 1.0),
                 radius,
@@ -2084,7 +2140,7 @@ impl EditorApp {
                 48,
             );
         }
-        if dl.down(0) {
+        if painting {
             if !self.scene_view.terrain_stroke {
                 self.scene_view.terrain_stroke = true;
                 self.scene_view.terrain_flatten_target = local.y;
@@ -2678,18 +2734,19 @@ impl EditorApp {
             r.draw_line(l.a, l.b, l.color, true); // OnDrawGizmos...
         }
         let cats = self.editor_scripting.gizmo_cats.clone();
-        // Cameras and lights.
+        // Cameras and lights (dense component columns instead of scanning every object in the scene).
         {
             let scene = self.scene();
-            for &go in scene.objects() {
-                if !scene.active_in_hierarchy(go) || !self.is_scene_visible(&scene, go) {
-                    continue;
-                }
-                let selected = self.is_selected(go);
-                let p = scene.position(go);
-                let s = self.gizmo_size(p) * 0.12;
-                let rot = scene.rotation(go);
-                if let Some(cam) = scene.get_component::<Camera>(go).filter(|_| cats.cameras) {
+            if cats.cameras {
+                for entry in scene.entries::<Camera>() {
+                    let go = entry.owner;
+                    if !scene.active_in_hierarchy(go) || !self.is_scene_visible(&scene, go) {
+                        continue;
+                    }
+                    let selected = self.is_selected(go);
+                    let p = scene.position(go);
+                    let rot = scene.rotation(go);
+                    let cam = &entry.data;
                     let c = if selected { Color::rgba(1.0, 0.85, 0.3, 1.0) } else { Color::rgba(0.65, 0.75, 0.9, 0.9) };
                     let len = if selected { 2.0 } else { 1.2 };
                     let hh = (cam.field_of_view * 0.5 * DEG2RAD).tan() * len;
@@ -2705,7 +2762,18 @@ impl EditorApp {
                         r.draw_line(cs[k], cs[(k + 1) % 4], c, true);
                     }
                 }
-                if let Some(l) = scene.get_component::<Light>(go).filter(|_| cats.lights) {
+            }
+            if cats.lights {
+                for entry in scene.entries::<Light>() {
+                    let go = entry.owner;
+                    if !scene.active_in_hierarchy(go) || !self.is_scene_visible(&scene, go) {
+                        continue;
+                    }
+                    let selected = self.is_selected(go);
+                    let p = scene.position(go);
+                    let s = self.gizmo_size(p) * 0.12;
+                    let rot = scene.rotation(go);
+                    let l = &entry.data;
                     let c = if selected { Color::rgba(1.0, 0.9, 0.3, 1.0) } else { Color::rgba(0.95, 0.85, 0.45, 0.9) };
                     // (the sun / bulb icon is drawn on the Scene view canvas, draw_scene_icons)
                     if l.light_type != LightType::Point as i32 {
@@ -2864,10 +2932,186 @@ impl EditorApp {
         }
     }
 
+    /// Common visual state signature shared by Scene and Game views in Edit Mode (scene + assets + lighting + settings).
+    fn edit_view_common_hash(&self, h: &mut std::collections::hash_map::DefaultHasher) {
+        let scene = self.scene();
+        let db = self.db();
+        scene.uid().hash(h);
+        scene.content_version().hash(h);
+        scene.structure_version().hash(h);
+        scene.active_version().hash(h);
+        scene.meta_version().hash(h);
+        scene.instances_version().hash(h);
+        let env = &scene.settings;
+        env.ambient_intensity.to_bits().hash(h);
+        env.environment.hash(h);
+        env.light_falloff.hash(h);
+        for c in [
+            env.ambient.r,
+            env.ambient.g,
+            env.ambient.b,
+            env.sky_top.r,
+            env.sky_top.g,
+            env.sky_top.b,
+            env.sky_horizon.r,
+            env.sky_horizon.g,
+            env.sky_horizon.b,
+            env.sky_ground.r,
+            env.sky_ground.g,
+            env.sky_ground.b,
+            env.fog_density,
+            env.fog_start,
+            env.fog_end,
+            env.fog_height_falloff,
+            env.fog_base_height,
+            env.fog_scatter_intensity,
+            env.fog_scatter_exponent,
+            env.fog_color.r,
+            env.fog_color.g,
+            env.fog_color.b,
+            env.sky_exposure,
+        ] {
+            c.to_bits().hash(h);
+        }
+        env.fog_mode.hash(h);
+        env.sky_texture.hash(h);
+        env.lighting_data.hash(h);
+        db.version().hash(h);
+        db.resolve_epoch().hash(h);
+        db.cache_generation().hash(h);
+        zengine_ui::font::FontLibrary::generation().hash(h);
+        let s = self.engine.settings();
+        s.shadow_cascades.hash(h);
+        s.shadow_distance.to_bits().hash(h);
+        s.auto_lighting.hash(h);
+        if let Some((a, b)) = s.temporal_upscale() {
+            [a.to_bits(), b.to_bits()].hash(h);
+        } else {
+            0u8.hash(h);
+        }
+        s.transparency_sort_mode.hash(h);
+        for a in [s.transparency_sort_axis.x, s.transparency_sort_axis.y, s.transparency_sort_axis.z] {
+            a.to_bits().hash(h);
+        }
+        self.engine.debug_lines().len().hash(h);
+        self.engine.gizmo_lines().len().hash(h);
+    }
+
+    /// True when Edit-mode viewports cannot safely reuse the previous render target image.
+    fn edit_view_must_render(&self) -> bool {
+        !self.editing()
+            || !self.args.bench.as_os_str().is_empty()
+            || self.auto.active
+            || self.frame_debugger.enabled
+            || !self.args.screenshot.as_os_str().is_empty()
+            || !self.auto.pending_shot.as_os_str().is_empty()
+            || !self.engine.screenshot_requests.borrow().is_empty()
+            || !self.engine.camera_render_requests.borrow().is_empty()
+            || self.particle_preview_live
+            || self.animation_editor.preview
+            || self.timeline_window.preview
+            || self.scene_view.phys_debug.colliders
+            || self.scene_view.phys_debug.contacts
+            || self.db().has_pending_background_loads()
+            || !self.engine.debug_lines().is_empty()
+            || !self.engine.gizmo_lines().is_empty()
+    }
+
+    fn game_view_signature(&self, rt: &RenderTarget) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.edit_view_common_hash(&mut h);
+        rt.width.hash(&mut h);
+        rt.height.hash(&mut h);
+        rt.unorm_view.id.hash(&mut h);
+        self.scene_view.game_display.hash(&mut h);
+        self.scene_view.game_gizmos.hash(&mut h);
+        let ui = self.engine.ui().borrow();
+        (ui.hovered(), ui.pressed(), ui.selected()).hash(&mut h);
+        h.finish()
+    }
+
+    fn scene_view_signature(&self, rt: &RenderTarget, queued_lines: usize) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.edit_view_common_hash(&mut h);
+        rt.width.hash(&mut h);
+        rt.height.hash(&mut h);
+        rt.unorm_view.id.hash(&mut h);
+        for v in [
+            self.cam.position.x,
+            self.cam.position.y,
+            self.cam.position.z,
+            self.cam.yaw,
+            self.cam.pitch,
+            self.cam.fov,
+            self.cam.pivot_distance,
+            self.grid_opacity,
+        ] {
+            v.to_bits().hash(&mut h);
+        }
+        (
+            self.cam.ortho,
+            self.cam.mode_2d,
+            self.draw_mode,
+            self.scene_fx.skybox,
+            self.scene_fx.lighting,
+            self.scene_fx.fog,
+            self.scene_fx.particles,
+            self.scene_fx.antialiasing,
+            self.scene_fx.post,
+            self.show_grid,
+            self.show_gizmos,
+        )
+            .hash(&mut h);
+        (
+            self.layer_hidden,
+            self.scene_hidden.len(),
+            self.selected,
+            self.extra_selection.len(),
+            self.tool,
+            self.scene_view.gizmo.hover_axis,
+            self.scene_view.gizmo.hover_kind,
+            self.scene_view.gizmo.active_axis,
+            self.scene_view.gizmo.active_kind,
+            self.scene_view.gizmo.dragging,
+            self.scene_view.gizmo.vertex_marker,
+        )
+            .hash(&mut h);
+        (
+            self.scene_view.terrain_sculpt,
+            self.scene_view.cloth_paint,
+            self.editor_scripting.gizmo_cats.cameras,
+            self.editor_scripting.gizmo_cats.lights,
+            self.editor_scripting.gizmo_cats.colliders,
+            self.editor_scripting.gizmo_cats.audio,
+            self.editor_scripting.gizmo_cats.scripts,
+            self.navigation_window.show_nav_mesh,
+            self.navigation_window.show_nav_paths,
+            queued_lines,
+        )
+            .hash(&mut h);
+        for &id in &self.extra_selection {
+            id.hash(&mut h);
+        }
+        let mut hidden_xor = 0u64;
+        for &id in &self.scene_hidden {
+            hidden_xor ^= (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        hidden_xor.hash(&mut h);
+        if let Some((go, _, _, _, pt)) = self.scene_view.terrain_hover_cache {
+            go.hash(&mut h);
+            if let Some(p) = pt {
+                [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()].hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
     /// Renders the Scene and Game views that were shown this frame into their targets (the Game view first: its
     /// debug lines and, with its Gizmos toggle, script gizmos; lines the Scene view's tools queued during the UI
     /// pass are kept aside for the Scene view). A view whose tab is behind another one is not rendered.
     pub fn render_views(&mut self) {
+        self.db().poll_background_loads();
+        let must_render = self.edit_view_must_render();
         let Some(mut r) = self.renderer.take() else { return };
         let e = self.engine.clone();
         if (self.show.game || self.game_maximized())
@@ -2875,102 +3119,125 @@ impl EditorApp {
             && self.scene_view.game_render
             && let Some(mut rt) = self.scene_view.game_rt.take()
         {
-            r.stash_lines();
-            for l in e.debug_lines().iter() {
-                r.draw_line(l.a, l.b, l.color, true);
-            }
-            if self.scene_view.game_gizmos {
-                for l in e.gizmo_lines().iter() {
+            let sig = self.game_view_signature(&rt);
+            if must_render || self.scene_view.game_render_sig != Some(sig) {
+                r.stash_lines();
+                for l in e.debug_lines().iter() {
                     r.draw_line(l.a, l.b, l.color, true);
                 }
-            }
-            let mut base = self.view_params_base();
-            base.draw_debug_lines = true;
-            base.temporal_upscale = e.settings().temporal_upscale();
-            // The scene's cameras: render texture cameras, then those of the shown display by depth.
-            let passes = zengine_engine::camera_passes(&e, rt.width, rt.height, self.scene_view.game_display, &base);
-            // The Frame Debugger records the Game view (all of its cameras).
-            r.set_frame_capture(self.frame_debugger.enabled, self.frame_debugger.selected);
-            if !zengine_engine::draw_camera_passes(&mut r, &e, &passes, &mut rt) {
-                let aspect = rt.width as f32 / rt.height.max(1) as f32;
-                let vp = ViewParams {
-                    view: Mat4::look_at_lh(Vec3::new(0.0, 2.0, -6.0), Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0)),
-                    proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, aspect, 0.1, 500.0),
-                    camera_pos: Vec3::new(0.0, 2.0, -6.0),
-                    clear_color: Color::rgba(0.1, 0.1, 0.1, 1.0),
-                    use_skybox: false,
-                    ..base
-                };
-                r.render_scene(&mut e.db().borrow_mut(), &mut e.scene().borrow_mut(), &vp, &mut rt);
-            }
-            let mut ui = UiDrawData::default();
-            e.build_ui(rt.width as i32, rt.height as i32, &mut ui);
-            r.draw_ui(&ui, &rt);
-            r.set_frame_capture(false, -1);
-            r.restore_lines();
-            // ScreenCapture.CaptureScreenshot: the Game view frame (requests wait while the Game view is hidden).
-            let shots = e.take_screenshot_requests();
-            if !shots.is_empty()
-                && let Some(px) = r.readback_rgba(&rt)
-            {
-                zengine_engine::Engine::save_screenshots(&shots, rt.width, rt.height, &px);
+                if self.scene_view.game_gizmos {
+                    for l in e.gizmo_lines().iter() {
+                        r.draw_line(l.a, l.b, l.color, true);
+                    }
+                }
+                let mut base = self.view_params_base();
+                base.draw_debug_lines = true;
+                base.temporal_upscale = e.settings().temporal_upscale();
+                // The scene's cameras: render texture cameras, then those of the shown display by depth.
+                let passes =
+                    zengine_engine::camera_passes(&e, rt.width, rt.height, self.scene_view.game_display, &base);
+                // The Frame Debugger records the Game view (all of its cameras).
+                r.set_frame_capture(self.frame_debugger.enabled, self.frame_debugger.selected);
+                if !zengine_engine::draw_camera_passes(&mut r, &e, &passes, &mut rt) {
+                    let aspect = rt.width as f32 / rt.height.max(1) as f32;
+                    let vp = ViewParams {
+                        view: Mat4::look_at_lh(Vec3::new(0.0, 2.0, -6.0), Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0)),
+                        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, aspect, 0.1, 500.0),
+                        camera_pos: Vec3::new(0.0, 2.0, -6.0),
+                        clear_color: Color::rgba(0.1, 0.1, 0.1, 1.0),
+                        use_skybox: false,
+                        ..base
+                    };
+                    r.render_scene(&mut e.db().borrow_mut(), &mut e.scene().borrow_mut(), &vp, &mut rt);
+                }
+                let mut ui = UiDrawData::default();
+                e.build_ui(rt.width as i32, rt.height as i32, &mut ui);
+                r.draw_ui(&ui, &rt);
+                r.set_frame_capture(false, -1);
+                r.restore_lines();
+                // ScreenCapture.CaptureScreenshot: the Game view frame (requests wait while the Game view is hidden).
+                let shots = e.take_screenshot_requests();
+                if !shots.is_empty()
+                    && let Some(px) = r.readback_rgba(&rt)
+                {
+                    zengine_engine::Engine::save_screenshots(&shots, rt.width, rt.height, &px);
+                }
+                self.scene_view.game_render_sig = (!must_render).then_some(sig);
+                self.scene_view.game_render_count += 1;
             }
             self.scene_view.game_rt = Some(rt);
         }
 
         if self.show.scene && self.scene_shown && !self.game_maximized() && !self.safe_mode {
-            self.renderer = Some(r);
-            self.build_scene_overlays();
-            let Some(rr) = self.renderer.take() else { return };
-            r = rr;
-            if let Some(mut rt) = self.scene_view.scene_rt.take() {
-                let aspect = rt.width as f32 / rt.height.max(1) as f32;
-                let hidden = std::mem::take(&mut self.scene_hidden);
-                {
-                    let mut vp = self.view_params_base();
-                    vp.view = self.cam.view();
-                    vp.proj = self.cam.projection(aspect);
-                    vp.camera_pos = self.cam.position;
-                    vp.occlusion_culling = false; // the Scene view shows everything
-                    vp.clear_color = Color::rgba(0.18, 0.2, 0.24, 1.0);
-                    vp.draw_mode = draw_mode_of(self.draw_mode);
-                    let overdraw = self.draw_mode == DrawMode::Overdraw as i32;
-                    vp.use_skybox = self.scene_fx.skybox && !overdraw;
-                    if overdraw {
-                        vp.clear_color = Color::rgba(0.0, 0.0, 0.0, 1.0);
-                    }
-                    vp.hidden = if hidden.is_empty() { None } else { Some(&hidden) };
-                    vp.culling_mask = !self.layer_hidden as i32;
-                    // Toolbar switches: scene lights or a light from behind the camera, fog, particles,
-                    // post-processing.
-                    vp.scene_lighting = self.scene_fx.lighting;
-                    vp.default_light_dir =
-                        (self.cam.forward() + Vec3::new(0.0, -0.6, 0.0) + self.cam.right() * 0.3).normalize();
-                    vp.fog = self.scene_fx.fog;
-                    vp.particles = self.scene_fx.particles;
-                    vp.antialiasing = if self.scene_fx.antialiasing { Antialiasing::Fxaa } else { Antialiasing::Off };
-                    if self.scene_fx.post && self.draw_mode == DrawMode::Shaded as i32 {
-                        let scene = e.scene().borrow();
-                        let mut main: Option<(ObjectId, i32, bool)> = None;
-                        for &c in scene.view::<Camera>().iter() {
-                            let Some(go) = scene.component_owner(c) else { continue };
-                            let Some(ce) = scene.component(c) else { continue };
-                            let Some(cam) = ce.data.downcast_ref::<Camera>() else { continue };
-                            if ce.enabled && scene.active_in_hierarchy(go) && main.is_none_or(|m| cam.depth < m.1) {
-                                main = Some((go, cam.depth, cam.orthographic));
-                            }
+            let queued_lines = r.queued_line_count();
+            let scene_must =
+                must_render || self.scene_view.view_anim || self.camera_drag != 0 || self.scene_view.gizmo.dragging;
+            let skip_scene = !scene_must
+                && self.scene_view.scene_rt.as_ref().is_some_and(|rt| {
+                    let sig = self.scene_view_signature(rt, queued_lines);
+                    self.scene_view.scene_render_sig == Some(sig)
+                });
+            if skip_scene {
+                // Drop lines queued by Scene view tools during the skipped frame so they do not accumulate.
+                r.clear_lines();
+            } else {
+                let sig = self.scene_view.scene_rt.as_ref().map(|rt| self.scene_view_signature(rt, queued_lines));
+                self.renderer = Some(r);
+                self.build_scene_overlays();
+                let Some(rr) = self.renderer.take() else { return };
+                r = rr;
+                if let Some(mut rt) = self.scene_view.scene_rt.take() {
+                    let aspect = rt.width as f32 / rt.height.max(1) as f32;
+                    let hidden = std::mem::take(&mut self.scene_hidden);
+                    {
+                        let mut vp = self.view_params_base();
+                        vp.view = self.cam.view();
+                        vp.proj = self.cam.projection(aspect);
+                        vp.camera_pos = self.cam.position;
+                        vp.occlusion_culling = false; // the Scene view shows everything
+                        vp.clear_color = Color::rgba(0.18, 0.2, 0.24, 1.0);
+                        vp.draw_mode = draw_mode_of(self.draw_mode);
+                        let overdraw = self.draw_mode == DrawMode::Overdraw as i32;
+                        vp.use_skybox = self.scene_fx.skybox && !overdraw;
+                        if overdraw {
+                            vp.clear_color = Color::rgba(0.0, 0.0, 0.0, 1.0);
                         }
-                        // A 2D scene looks here as its camera shows it.
-                        vp.auto_lighting &= !main.is_some_and(|m| m.2);
-                        vp.gi_view = u64::MAX;
-                        vp.post = resolve_camera_post(&scene, main.map(|m| m.0), vp.camera_pos, vp.auto_lighting);
-                    } else {
-                        vp.auto_lighting = false;
+                        vp.hidden = if hidden.is_empty() { None } else { Some(&hidden) };
+                        vp.culling_mask = !self.layer_hidden as i32;
+                        // Toolbar switches: scene lights or a light from behind the camera, fog, particles,
+                        // post-processing.
+                        vp.scene_lighting = self.scene_fx.lighting;
+                        vp.default_light_dir =
+                            (self.cam.forward() + Vec3::new(0.0, -0.6, 0.0) + self.cam.right() * 0.3).normalize();
+                        vp.fog = self.scene_fx.fog;
+                        vp.particles = self.scene_fx.particles;
+                        vp.antialiasing =
+                            if self.scene_fx.antialiasing { Antialiasing::Fxaa } else { Antialiasing::Off };
+                        if self.scene_fx.post && self.draw_mode == DrawMode::Shaded as i32 {
+                            let scene = e.scene().borrow();
+                            let mut main: Option<(ObjectId, i32, bool)> = None;
+                            for &c in scene.view::<Camera>().iter() {
+                                let Some(go) = scene.component_owner(c) else { continue };
+                                let Some(ce) = scene.component(c) else { continue };
+                                let Some(cam) = ce.data.downcast_ref::<Camera>() else { continue };
+                                if ce.enabled && scene.active_in_hierarchy(go) && main.is_none_or(|m| cam.depth < m.1) {
+                                    main = Some((go, cam.depth, cam.orthographic));
+                                }
+                            }
+                            // A 2D scene looks here as its camera shows it.
+                            vp.auto_lighting &= !main.is_some_and(|m| m.2);
+                            vp.gi_view = u64::MAX;
+                            vp.post = resolve_camera_post(&scene, main.map(|m| m.0), vp.camera_pos, vp.auto_lighting);
+                        } else {
+                            vp.auto_lighting = false;
+                        }
+                        r.render_scene(&mut e.db().borrow_mut(), &mut e.scene().borrow_mut(), &vp, &mut rt);
                     }
-                    r.render_scene(&mut e.db().borrow_mut(), &mut e.scene().borrow_mut(), &vp, &mut rt);
+                    self.scene_hidden = hidden;
+                    self.scene_view.scene_rt = Some(rt);
+                    self.scene_view.scene_render_sig = (!scene_must).then_some(sig).flatten();
+                    self.scene_view.scene_render_count += 1;
                 }
-                self.scene_hidden = hidden;
-                self.scene_view.scene_rt = Some(rt);
             }
         }
         self.renderer = Some(r);

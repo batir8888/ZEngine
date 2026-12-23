@@ -10,7 +10,8 @@ use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zengine_assets::AssetDatabase;
@@ -38,8 +39,10 @@ pub const STATUS_BAR_HEIGHT: f32 = 22.0;
 
 /// Edit mode while another application has focus.
 const BACKGROUND_FPS: f64 = 10.0;
-/// Edit mode in front, no input for IDLE_DELAY seconds.
+/// Edit mode / Start screen in front, no input for IDLE_DELAY seconds.
 const IDLE_FPS: f64 = 20.0;
+/// Active interactive Edit mode / Start screen safety cap when VSync is unavailable or overridden off.
+const ACTIVE_EDIT_FPS: f64 = 120.0;
 const IDLE_DELAY: f64 = 1.0;
 /// Asset folders are watched for changes; everything is rechecked this often anyway.
 const FULL_ASSET_CHECK: f64 = 10.0;
@@ -55,7 +58,7 @@ pub fn build_id() -> &'static str {
 
 // ------------------------------------------------------------------ shared types
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tool {
     Hand,
     #[default]
@@ -624,6 +627,8 @@ pub struct EditorApp {
     pub particle_preview_id: ObjectId,
     /// The selection has particle systems being previewed (the editor does not idle meanwhile).
     pub particle_preview_live: bool,
+    pub(crate) particle_preview_struct_ver: u64,
+    pub(crate) particle_preview_ps_ver: u64,
 
     // ---- windows, layouts, commands
     pub show: ShowFlags,
@@ -709,6 +714,13 @@ pub struct EditorApp {
     last_full_asset_check: f64,
     last_script_poll: f64,
     last_backup: f64,
+    pub(crate) last_backup_version: u64,
+    pub(crate) backup_in_flight: Arc<AtomicBool>,
+    asset_scan_in_flight: Arc<AtomicBool>,
+    asset_scan_result: Arc<Mutex<Option<(u64, u64)>>>,
+    last_asset_fingerprint: Option<(u64, u64)>,
+    pub(crate) last_progress_poll: f64,
+    pub(crate) last_script_progress_active: bool,
     applied_cursor: (i32, i32),
     applied_custom_cursor: (bool, u64),
     /// Profiler window paused (frames are not recorded).
@@ -866,6 +878,8 @@ impl EditorApp {
             maximize_on_play: false,
             particle_preview_id: 0,
             particle_preview_live: false,
+            particle_preview_struct_ver: u64::MAX,
+            particle_preview_ps_ver: u64::MAX,
             show: ShowFlags::default(),
             prefs: EditorPrefs::default(),
             current_layout: "Default".into(),
@@ -924,6 +938,13 @@ impl EditorApp {
             last_full_asset_check: 0.0,
             last_script_poll: 0.0,
             last_backup: 0.0,
+            last_backup_version: u64::MAX,
+            backup_in_flight: Arc::new(AtomicBool::new(false)),
+            asset_scan_in_flight: Arc::new(AtomicBool::new(false)),
+            asset_scan_result: Arc::new(Mutex::new(None)),
+            last_asset_fingerprint: None,
+            last_progress_poll: -1.0,
+            last_script_progress_active: false,
             applied_cursor: (1, 0),
             applied_custom_cursor: (false, 0),
             profiler_paused: false,
@@ -1627,8 +1648,15 @@ impl EditorApp {
             }
             if need_render {
                 let _s = zengine_platform::profiler::Scope::new("Present");
-                // Unlimited (no VSync, no cap); scripted test runs keep VSync, and so do benchmarks with --paced.
-                let vsync = self.auto.active && (self.bench.is_none() || self.args.paced);
+                // Benchmarks run unpaced unless --paced is passed; Play Mode respects v_sync_count;
+                // interactive Edit Mode and the Start Screen keep VSync enabled to avoid spinning at 1000+ FPS.
+                let vsync = if self.bench.is_some() && !self.args.paced {
+                    false
+                } else if self.has_project && !self.editing() {
+                    self.engine.v_sync_count.get() > 0
+                } else {
+                    true
+                };
                 if let Some(r) = self.renderer.as_mut() {
                     r.present(vsync);
                 }
@@ -1646,8 +1674,17 @@ impl EditorApp {
                 let mut p = zengine_platform::Profiler::get();
                 if !self.profiler_paused || self.bench.is_some() || self.remote_wants_profile() {
                     let rs = self.renderer.as_ref().map(|r| *r.stats()).unwrap_or_default();
-                    let (gpu_mb, vram_budget) =
-                        self.renderer.as_ref().map(|r| (r.gpu_memory_mb(), r.vram_budget_mb())).unwrap_or((0.0, 0.0));
+                    let want_mem = self.show.profiler || self.bench.is_some() || self.remote_wants_profile();
+                    let (gpu_mb, vram_budget, proc_mb) = if want_mem {
+                        let (g, b) = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| (r.gpu_memory_mb(), r.vram_budget_mb()))
+                            .unwrap_or((0.0, 0.0));
+                        (g, b, zengine_platform::profiler::process_memory_mb())
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
                     let c = p.counters_mut();
                     c.draw_calls = rs.draw_calls;
                     c.triangles = rs.triangles;
@@ -1661,9 +1698,11 @@ impl EditorApp {
                     c.skinned_draws = rs.skinned_draws;
                     c.static_draws = rs.static_draws;
                     c.shadow_passes = rs.shadow_passes;
-                    c.gpu_memory_mb = gpu_mb;
-                    c.vram_budget_mb = vram_budget;
-                    c.process_memory_mb = zengine_platform::profiler::process_memory_mb();
+                    if want_mem {
+                        c.gpu_memory_mb = gpu_mb;
+                        c.vram_budget_mb = vram_budget;
+                        c.process_memory_mb = proc_mb;
+                    }
                     drop(p);
                     if self.show.profiler && self.engine.scripts().ready() {
                         let gc = self.engine.scripts().call(&serde_json::json!({"cmd": "gcStats"}));
@@ -1932,7 +1971,7 @@ impl EditorApp {
                 self.set_status("Script compilation failed — see Console", 2);
             }
         }
-        // Periodic backup of unsaved scene changes (crash recovery).
+        // Periodic backup of unsaved scene changes (crash recovery; serialized & written off the main thread).
         if e.state() == PlayState::Edit
             && e.scene_dirty()
             && t - self.last_backup > 30.0
@@ -1940,7 +1979,7 @@ impl EditorApp {
             && !self.stage.active
         {
             self.last_backup = t;
-            self.backup_scene();
+            self.backup_scene_async();
         }
         // Error Pause: an error or exception logged while playing pauses the game.
         if e.state() == PlayState::Playing
@@ -2062,6 +2101,14 @@ impl EditorApp {
 
     /// The editor's windows for one frame (C++ main loop body with a project open).
     fn draw_editor_ui(&mut self) {
+        {
+            let scene = self.scene();
+            let db_ver = self.db().version();
+            let stamp = scene.meta_version().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ scene.structure_version().rotate_left(19)
+                ^ db_ver.rotate_left(37);
+            crate::form::set_object_refresh_stamp(stamp.max(1));
+        }
         self.update_background_tasks();
         self.draw_status_bar();
         self.update_animation_preview();
@@ -2224,19 +2271,31 @@ impl EditorApp {
         self.commit_undo_if_needed();
     }
 
-    /// Frame pacing: unlimited, a low rate in the background and when idle.
+    /// Frame pacing: low rate in the background and when idle (both Edit Mode and Start Screen),
+    /// respects `target_frame_rate` in Play Mode, and caps active interactive Edit Mode if VSync is unavailable.
     fn pace_frame(&mut self) {
-        // In the background (another application has focus) the editor only needs to keep up with file changes
-        // and background work: edit mode then runs at a low rate. In front but idle (no input for a moment,
-        // nothing animating or running) it drops to IDLE_FPS and wakes up on the next input.
-        let focused = self.args.headless || self.window.as_ref().is_none_or(|w| w.native().has_focus());
-        let editing = self.has_project && self.editing() && !self.auto.active;
-        if self.remote_busy() {
+        if self.remote_busy() || self.auto.active {
             self.frame_limiter.reset();
-        } else if !focused && editing {
-            self.frame_limiter.wait(BACKGROUND_FPS);
-        } else if editing && self.is_idle() {
-            self.idle_wait();
+            return;
+        }
+        let focused = self.args.headless || self.window.as_ref().is_none_or(|w| w.native().has_focus());
+        let editing_or_start = !self.has_project || self.editing();
+        if editing_or_start {
+            if !focused {
+                self.frame_limiter.wait(BACKGROUND_FPS);
+            } else if self.is_idle() {
+                self.idle_wait();
+            } else if !self.args.headless {
+                self.frame_limiter.wait(ACTIVE_EDIT_FPS);
+            } else {
+                self.frame_limiter.reset();
+            }
+            return;
+        }
+        // Play Mode: honor Application.targetFrameRate when positive; otherwise VSync paces the loop.
+        let tfr = self.engine.target_frame_rate.get() as f64;
+        if tfr > 0.0 {
+            self.frame_limiter.wait(tfr.clamp(1.0, 1000.0));
         } else {
             self.frame_limiter.reset();
         }
@@ -2342,9 +2401,23 @@ impl EditorApp {
         );
     }
 
-    /// Drains the watcher of Assets/ and the package folders. Without a working watcher, after lost events, and
-    /// every FULL_ASSET_CHECK seconds everything counts as changed, as with plain polling.
+    /// Drains the watcher of Assets/ and the package folders. While the OS watcher is active and reported no lost
+    /// events, periodic full rescans do not stall the main thread: instead a background fingerprint check runs every
+    /// `HEADLESS_FULL_ASSET_CHECK` seconds and only triggers `db.refresh()` if a file count/size/mtime changed.
     fn poll_asset_changes(&mut self, t: f64) {
+        if let Ok(mut slot) = self.asset_scan_result.try_lock()
+            && let Some(fp) = slot.take()
+        {
+            if let Some(prev) = self.last_asset_fingerprint {
+                if prev.0 != fp.0 {
+                    self.pending_asset_changes = true;
+                }
+                if prev.1 != fp.1 {
+                    self.pending_script_changes = true;
+                }
+            }
+            self.last_asset_fingerprint = Some(fp);
+        }
         let dirs: Vec<PathBuf> = {
             let db = self.db();
             let mut d = vec![db.assets_root()];
@@ -2357,28 +2430,54 @@ impl EditorApp {
             self.pending_asset_changes = true;
             self.pending_script_changes = true;
             self.last_full_asset_check = t;
+            self.last_asset_fingerprint = None;
             return;
         }
-        let changes = if self.asset_watcher.active() { self.asset_watcher.take_changes() } else { None };
+        let watcher_active = self.asset_watcher.active();
+        let changes = if watcher_active { self.asset_watcher.take_changes() } else { None };
         let complete = changes.is_some();
         let changed = changes.unwrap_or_default();
-        let full_check = if self.headless_daemon() && self.asset_watcher.active() {
-            HEADLESS_FULL_ASSET_CHECK
-        } else {
-            FULL_ASSET_CHECK
-        };
-        if !complete || t - self.last_full_asset_check > full_check {
+        if !complete {
+            if !watcher_active && t - self.last_full_asset_check <= FULL_ASSET_CHECK {
+                return;
+            }
             self.last_full_asset_check = t;
             self.pending_asset_changes = true;
             self.pending_script_changes = true;
+            self.last_asset_fingerprint = None;
             return;
         }
-        for p in changed {
-            self.pending_asset_changes = true;
-            // A folder renamed or deleted (no extension) can move scripts too.
-            match p.extension().and_then(|e| e.to_str()) {
-                None | Some("cs") | Some("asmdef") | Some("asmref") => self.pending_script_changes = true,
-                _ => {}
+        if !changed.is_empty() {
+            self.last_asset_fingerprint = None;
+            for p in changed {
+                self.pending_asset_changes = true;
+                // A folder renamed or deleted (no extension) can move scripts too.
+                match p.extension().and_then(|e| e.to_str()) {
+                    None | Some("cs") | Some("asmdef") | Some("asmref") => self.pending_script_changes = true,
+                    _ => {}
+                }
+            }
+            return;
+        }
+        // Active OS watcher with no events: periodically run a non-blocking background fingerprint safety check.
+        if t - self.last_full_asset_check > HEADLESS_FULL_ASSET_CHECK {
+            self.last_full_asset_check = t;
+            if !self.asset_scan_in_flight.swap(true, Ordering::AcqRel) {
+                let in_flight = self.asset_scan_in_flight.clone();
+                let result = self.asset_scan_result.clone();
+                std::thread::spawn(move || {
+                    struct Reset(Arc<AtomicBool>);
+                    impl Drop for Reset {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _guard = Reset(in_flight);
+                    let fp = scan_asset_dirs_fingerprint(&dirs);
+                    if let Ok(mut slot) = result.lock() {
+                        *slot = Some(fp);
+                    }
+                });
             }
         }
     }
@@ -2556,9 +2655,16 @@ impl EditorApp {
         height: f32,
         width: f32,
     ) {
-        let mut w = self.uitk_windows.remove(name).unwrap_or_default();
+        if !self.uitk_windows.contains_key(name) {
+            self.uitk_windows.insert(name.to_string(), FormWindow::default());
+        }
+        let mut w = std::mem::take(self.uitk_windows.get_mut(name).expect("toolkit window slot"));
         w.draw(self, name, build, uss, height, width);
-        self.uitk_windows.insert(name.to_string(), w);
+        if let Some(slot) = self.uitk_windows.get_mut(name) {
+            *slot = w;
+        } else {
+            self.uitk_windows.insert(name.to_string(), w);
+        }
     }
 
     /// Like [`EditorApp::toolkit_window`], for a panel inside a window that has other parts (C++ `ToolkitPanel`).
@@ -2823,4 +2929,40 @@ pub fn main_with_args(args: Vec<String>) -> i32 {
     zengine_platform::os::disable_power_throttling();
     let mut app = EditorApp::new(Args::parse(&args));
     app.run()
+}
+
+/// Computes an order-independent `(all_assets_fp, scripts_fp)` fingerprint for watched asset roots off the main thread.
+fn scan_asset_dirs_fingerprint(dirs: &[PathBuf]) -> (u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let (mut all_fp, mut script_fp) = (0u64, 0u64);
+    let mut stack: Vec<PathBuf> = dirs.to_vec();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            path.hash(&mut h);
+            let is_dir = meta.is_dir();
+            is_dir.hash(&mut h);
+            if !is_dir {
+                meta.len().hash(&mut h);
+                if let Ok(m) = meta.modified()
+                    && let Ok(d) = m.duration_since(std::time::UNIX_EPOCH)
+                {
+                    d.as_secs().hash(&mut h);
+                    d.subsec_nanos().hash(&mut h);
+                }
+            }
+            let entry_fp = h.finish();
+            all_fp = all_fp.wrapping_add(entry_fp);
+            if is_dir {
+                script_fp = script_fp.wrapping_add(entry_fp);
+                stack.push(path);
+            } else if matches!(path.extension().and_then(|e| e.to_str()), Some("cs" | "asmdef" | "asmref")) {
+                script_fp = script_fp.wrapping_add(entry_fp);
+            }
+        }
+    }
+    (all_fp, script_fp)
 }

@@ -81,6 +81,9 @@ pub struct State {
     pub last_selection_hash: u64,
     pub last_object_count: usize,
     pub last_asset_count: usize,
+    /// `Some(false)` when managed `EditorHost.Tick` confirmed `Progress.HasItems == false`, avoiding per-frame
+    /// `progressList` JSON calls.
+    pub script_progress_active: Option<bool>,
 }
 
 impl Default for State {
@@ -104,6 +107,7 @@ impl Default for State {
             last_selection_hash: 0,
             last_object_count: 0,
             last_asset_count: 0,
+            script_progress_active: None,
         }
     }
 }

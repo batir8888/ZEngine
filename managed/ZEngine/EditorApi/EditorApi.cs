@@ -577,12 +577,14 @@ namespace ZEngineEditor
                 s_tickWindows.Clear();
             }
 
-            if (Windows.Count == 0) return "";   // the usual case: no script windows open
+            bool hasProgress = Progress.HasItems;
+            if (Windows.Count == 0) return hasProgress ? "{\"hasProgress\":true}" : "";   // the usual case: no script windows or progress tasks
             var buf = t_tickBuf ??= new System.Buffers.ArrayBufferWriter<byte>(512);
             buf.Clear();
             var wr = t_tickWriter ??= new Utf8JsonWriter(buf);
             wr.Reset(buf);
             wr.WriteStartObject();
+            if (hasProgress) wr.WriteBoolean("hasProgress", true);
             wr.WriteStartArray("windows");
             for (int i = 0; i < Windows.Count; i++)
             {

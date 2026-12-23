@@ -168,7 +168,7 @@ impl EditorApp {
             }
             a.refresh_custom_tools();
             // A component tool whose target left the selection falls back.
-            if a.tool == Tool::Custom && !a.custom_tool_available(&a.custom_tool.clone()) {
+            if a.tool == Tool::Custom && !a.custom_tool_available(&a.custom_tool) {
                 a.tool = a.previous_tool;
             }
         });
@@ -202,10 +202,36 @@ impl EditorApp {
                 root.enable_class("tb--narrow", narrow);
             }
         });
+        let title_state = std::cell::RefCell::new((false, std::path::PathBuf::new(), String::new(), false, false));
         f.on_sync(move |a| {
+            let dirty = a.engine.scene_dirty();
+            let scene = a.scene();
+            let scene_name = scene.name.as_str();
+            let mut st = title_state.borrow_mut();
+            if st.4
+                && st.0 == a.has_project
+                && st.3 == dirty
+                && (!a.has_project || (st.1 == a.project_root && st.2 == scene_name))
+            {
+                return;
+            }
+            st.0 = a.has_project;
+            if a.has_project {
+                if st.1 != a.project_root {
+                    st.1 = a.project_root.clone();
+                }
+                st.2.clear();
+                st.2.push_str(scene_name);
+            } else {
+                st.1.clear();
+                st.2.clear();
+            }
+            st.3 = dirty;
+            st.4 = true;
+            drop(scene);
             let t = if a.has_project {
                 let project = a.project_root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                format!("{project}  \u{b7}  {}{}", a.scene().name, if a.engine.scene_dirty() { "*" } else { "" })
+                format!("{project}  \u{b7}  {}{}", st.2, if dirty { "*" } else { "" })
             } else {
                 "ZEngine Editor".into()
             };
@@ -406,9 +432,26 @@ impl EditorApp {
     /// Publishes the title bar to the window frame's hit test (C++ `TitleBarHitTest`): buttons and open menus keep
     /// the mouse, everything else moves the window.
     pub fn publish_title_bar_hit_test(&self) {
+        thread_local! {
+            static LAST_KEY: Cell<(u32, u32, u32, u32, u32, i32, u64, usize)> = const { Cell::new((0, 0, 0, 0, 0, -1, 0, usize::MAX)) };
+        }
         let Some(host) = self.toolkit_host("Title Bar") else { return };
         let panel = host.panel();
         let (origin, scale, ratio) = (host.origin(), panel.scale.get(), gui::pixel_ratio());
+        let key = (
+            origin.x.to_bits(),
+            origin.y.to_bits(),
+            scale.to_bits(),
+            ratio.x.to_bits(),
+            ratio.y.to_bits(),
+            panel.layout_passes(),
+            panel.structure_version(),
+            panel.overlay().child_count(),
+        );
+        if LAST_KEY.with(|k| k.get() == key) {
+            return;
+        }
+        LAST_KEY.with(|k| k.set(key));
         let mut rects = Vec::new();
         let mut stack = vec![host.root()];
         while let Some(e) = stack.pop() {

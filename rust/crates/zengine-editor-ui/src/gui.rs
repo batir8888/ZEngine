@@ -300,6 +300,7 @@ struct Win {
     cursor: Vec2,
     cursor_max_y: f32,
     vertices: Vec<UiVertex>,
+    indices: Vec<u32>,
     batches: Vec<Batch>,
     clip_stack: Vec<[f32; 4]>,
     /// The window that was current when this one began (focus follows the root).
@@ -997,6 +998,7 @@ pub fn begin(name: &str, fl: i32) -> bool {
                     cursor: Vec2::default(),
                     cursor_max_y: 0.0,
                     vertices: Vec::new(),
+                    indices: Vec::new(),
                     batches: Vec::new(),
                     clip_stack: Vec::new(),
                     parent: None,
@@ -1034,6 +1036,7 @@ pub fn begin(name: &str, fl: i32) -> bool {
         let w = c.win_mut(h).expect("window");
         if w.last_frame != frame {
             w.vertices.clear();
+            w.indices.clear();
             w.batches.clear();
         }
         w.last_frame = frame;
@@ -1213,7 +1216,13 @@ pub fn item(id: &str, pos: Vec2, size: Vec2) -> ItemState {
     with(|c| {
         let mut s = ItemState::default();
         let w = c.current();
-        let key = format!("{}/{}", w.and_then(|h| c.win(h)).map(|w| w.id.as_str()).unwrap_or(""), id);
+        let is_active = {
+            let win_id = w.and_then(|h| c.win(h)).map(|w| w.id.as_str()).unwrap_or("");
+            c.active_id.len() == win_id.len() + 1 + id.len()
+                && c.active_id.as_bytes().get(win_id.len()) == Some(&b'/')
+                && c.active_id.starts_with(win_id)
+                && c.active_id.ends_with(id)
+        };
         let m = c.io.mouse_pos;
         let mut over = inside(m, pos, size);
         if let Some(win) = w.and_then(|h| c.win(h)) {
@@ -1229,8 +1238,8 @@ pub fn item(id: &str, pos: Vec2, size: Vec2) -> ItemState {
             }
             h = c.parent_of(x);
         }
-        s.hovered = over && window_hovered && (c.active_id.is_empty() || c.active_id == key);
-        if c.active_id == key {
+        s.hovered = over && window_hovered && (c.active_id.is_empty() || is_active);
+        if is_active {
             c.active_seen = true;
             if !(c.is_mouse_down(0) || c.is_mouse_down(1) || c.is_mouse_down(2)) {
                 c.active_id.clear();
@@ -1239,6 +1248,7 @@ pub fn item(id: &str, pos: Vec2, size: Vec2) -> ItemState {
                 s.active = true;
             }
         } else if s.hovered && c.mouse_clicked_any() {
+            let key = format!("{}/{}", w.and_then(|h| c.win(h)).map(|w| w.id.as_str()).unwrap_or(""), id);
             c.active_id = key;
             c.active_seen = true;
             s.active = true;
@@ -1259,6 +1269,71 @@ pub fn is_any_item_active() -> bool {
 }
 
 // ------------------------------------------------------------------ drawing
+
+/// Appends an indexed UI Toolkit draw list directly into the current window in a single borrow (no de-indexing,
+/// no intermediate per-batch vertex copies, single vertex slice memcpy).
+pub fn add_draw_list_indexed(
+    vertices: &[UiVertex],
+    indices: &[u32],
+    commands: &[zengine_ui::uitk::DrawCommand],
+    origin: Vec2,
+    mut resolve_view: impl FnMut(&Arc<Texture>) -> Option<View>,
+) {
+    if vertices.is_empty() || commands.is_empty() {
+        return;
+    }
+    with(|c| {
+        let Some(h) = c.draw_target() else { return };
+        let Some(w) = c.win_mut(h) else { return };
+        let parent_clip = *w.clip_stack.last().expect("clip");
+        if parent_clip[2] <= parent_clip[0] || parent_clip[3] <= parent_clip[1] {
+            return;
+        }
+        let base_v = w.vertices.len() as u32;
+        w.vertices.extend_from_slice(vertices);
+        w.indices.reserve(indices.len());
+        for cmd in commands {
+            if cmd.index_count == 0 {
+                continue;
+            }
+            let cl = [
+                parent_clip[0].max(origin.x + cmd.clip.x),
+                parent_clip[1].max(origin.y + cmd.clip.y),
+                parent_clip[2].min(origin.x + cmd.clip.right()),
+                parent_clip[3].min(origin.y + cmd.clip.bottom()),
+            ];
+            if cl[2] <= cl[0] || cl[3] <= cl[1] {
+                continue;
+            }
+            let view = cmd.texture.as_ref().and_then(&mut resolve_view);
+            let texture = if view.is_some() { None } else { cmd.texture.as_ref() };
+            let same_tex = |b: &Batch| match (&b.texture, texture) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            let same_view = |b: &Batch| match (&b.view, view.as_ref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.id == b.id,
+                _ => false,
+            };
+            let merge = w.batches.last().is_some_and(|b| same_tex(b) && same_view(b) && b.clip == cl);
+            if !merge {
+                w.batches.push(Batch {
+                    texture: texture.cloned(),
+                    view,
+                    first: w.indices.len() as u32,
+                    count: 0,
+                    clip: cl,
+                });
+            }
+            let start = cmd.first_index as usize;
+            let end = start + cmd.index_count as usize;
+            w.indices.extend(indices[start..end].iter().map(|&idx| base_v + idx));
+            w.batches.last_mut().expect("batch").count += cmd.index_count;
+        }
+    });
+}
 
 /// A triangle list already in [`UiVertex`] form (zero color pack/unpack, direct memcpy via `extend_from_slice`).
 pub fn add_ui_triangles(v: &[UiVertex], texture: Option<&Arc<Texture>>, view: Option<&View>) {
@@ -1287,12 +1362,14 @@ pub fn add_ui_triangles(v: &[UiVertex], texture: Option<&Arc<Texture>>, view: Op
             w.batches.push(Batch {
                 texture: texture.cloned(),
                 view: view.cloned(),
-                first: w.vertices.len() as u32,
+                first: w.indices.len() as u32,
                 count: 0,
                 clip: cl,
             });
         }
+        let base_v = w.vertices.len() as u32;
         w.vertices.extend_from_slice(v);
+        w.indices.extend(base_v..base_v + v.len() as u32);
         w.batches.last_mut().expect("batch").count += v.len() as u32;
     });
 }
@@ -1324,16 +1401,18 @@ pub fn add_triangles(v: &[Vertex], texture: Option<&Arc<Texture>>, view: Option<
             w.batches.push(Batch {
                 texture: texture.cloned(),
                 view: view.cloned(),
-                first: w.vertices.len() as u32,
+                first: w.indices.len() as u32,
                 count: 0,
                 clip: cl,
             });
         }
+        let base_v = w.vertices.len() as u32;
         w.vertices.reserve(v.len());
         for x in v {
             let col = to_color(x.col);
             w.vertices.push(UiVertex { pos: [x.x, x.y], uv: [x.u, x.v], color: [col.r, col.g, col.b, col.a] });
         }
+        w.indices.extend(base_v..base_v + v.len() as u32);
         w.batches.last_mut().expect("batch").count += v.len() as u32;
     });
 }
@@ -1433,27 +1512,30 @@ pub fn is_drag_dropped() -> bool {
 
 // ------------------------------------------------------------------ render
 
-/// The windows of this frame (back to front, topmost last) as one UI draw.
+/// The windows of this frame (back to front, topmost last) as one indexed UI draw.
 pub fn draw_data() -> UiDrawData {
     with(|c| {
         let frame = c.frame;
         let visible = |w: &&Win| w.last_frame == frame && w.flags & flags::HIDDEN == 0;
         let total_verts: usize = c.windows.iter().filter(visible).map(|w| w.vertices.len()).sum();
+        let total_indices: usize = c.windows.iter().filter(visible).map(|w| w.indices.len()).sum();
         let total_batches: usize = c.windows.iter().filter(visible).map(|w| w.batches.len()).sum();
         let mut data = UiDrawData {
             width: c.io.display_size.x as u32,
             height: c.io.display_size.y as u32,
             vertices: Vec::with_capacity(total_verts),
-            indices: Vec::new(),
+            indices: Vec::with_capacity(total_indices),
             batches: Vec::with_capacity(total_batches),
         };
         let normal = c.windows.iter().filter(visible).filter(|w| w.flags & flags::TOPMOST == 0);
         let top = c.windows.iter().filter(visible).filter(|w| w.flags & flags::TOPMOST != 0);
         for w in normal.chain(top) {
-            let base = data.vertices.len() as u32;
+            let base_v = data.vertices.len() as u32;
+            let base_i = data.indices.len() as u32;
             data.vertices.extend_from_slice(&w.vertices);
+            data.indices.extend(w.indices.iter().map(|&idx| idx + base_v));
             data.batches.extend(w.batches.iter().map(|b| UiBatch {
-                first: b.first + base,
+                first: b.first + base_i,
                 count: b.count,
                 texture: b.texture.clone(),
                 view: b.view.clone().map(UiView::new),

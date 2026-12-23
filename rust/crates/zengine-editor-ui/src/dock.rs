@@ -185,7 +185,7 @@ struct WindowInfo {
     frame_pos: Vec2,
     frame_size: Vec2,
     frame: Option<UiHost>,
-    frame_sig: String,
+    frame_sig: u64,
 }
 
 impl Default for WindowInfo {
@@ -204,7 +204,7 @@ impl Default for WindowInfo {
             frame_pos: Vec2::default(),
             frame_size: Vec2::default(),
             frame: None,
-            frame_sig: String::new(),
+            frame_sig: 0,
         }
     }
 }
@@ -255,7 +255,10 @@ pub struct DockManager {
     pub dirty: bool,
     chrome: Option<UiHost>,
     overlay: Option<UiHost>,
-    chrome_sig: String,
+    chrome_sig: u64,
+    overlay_sig: u64,
+    overlay_ghost: Option<Element>,
+    overlay_ghost_pos: (i32, i32),
     pos: Vec2,
     size: Vec2,
     frame: i32,
@@ -307,7 +310,10 @@ impl Default for DockManager {
             dirty: false,
             chrome: None,
             overlay: None,
-            chrome_sig: String::new(),
+            chrome_sig: 0,
+            overlay_sig: 0,
+            overlay_ghost: None,
+            overlay_ghost_pos: (i32::MIN, i32::MIN),
             pos: Vec2::default(),
             size: Vec2::default(),
             frame: 0,
@@ -466,7 +472,7 @@ impl DockManager {
         self.split_drag = None;
         self.drop_leaf = None;
         self.maximized.clear();
-        self.chrome_sig.clear();
+        self.chrome_sig = 0;
     }
 
     pub fn save(&self) -> Json {
@@ -736,7 +742,7 @@ impl DockManager {
         if n.tabs != old {
             self.dirty = true;
         }
-        self.chrome_sig.clear();
+        self.chrome_sig = 0;
     }
 
     /// The largest docked group (by area of the last layout), preferring visible ones.
@@ -798,7 +804,7 @@ impl DockManager {
             self.node_mut(leaf).active = key.clone();
             self.maximized = key;
         }
-        self.chrome_sig.clear();
+        self.chrome_sig = 0;
     }
 
     /// The window with the keyboard focus ("" when none).
@@ -877,7 +883,7 @@ impl DockManager {
         let i = tabs.iter().position(|t| *t == key).unwrap_or(0) as i32;
         let next = tabs[(i + step).rem_euclid(tabs.len() as i32) as usize].clone();
         self.focus(&next);
-        self.chrome_sig.clear();
+        self.chrome_sig = 0;
     }
 
     /// The context menu a window asked for (taken once).
@@ -987,38 +993,34 @@ impl DockManager {
 
     // ------------------------------------------------------------------ chrome
 
-    fn signature(&self) -> String {
-        let mut s = format!("{}|", self.maximized);
-        fn walk(d: &DockManager, id: Option<NodeId>, s: &mut String) {
+    fn signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.maximized.hash(&mut h);
+        fn walk(d: &DockManager, id: Option<NodeId>, h: &mut std::collections::hash_map::DefaultHasher) {
             let Some(id) = id else { return };
             let n = d.node(id);
             if !n.visible {
                 return;
             }
-            s.push_str(&format!("{} {} {} {} {}|", n.split as i32, n.x, n.y, n.w, n.h));
+            (n.split, n.x.to_bits(), n.y.to_bits(), n.w.to_bits(), n.h.to_bits()).hash(h);
             if n.split {
-                walk(d, n.a, s);
-                walk(d, n.b, s);
+                walk(d, n.a, h);
+                walk(d, n.b, h);
                 return;
             }
-            s.push_str(&n.active);
-            if n.active == d.focused {
-                s.push('*');
-            }
-            s.push(':');
+            n.active.hash(h);
+            (n.active == d.focused).hash(h);
             for t in &n.tabs {
                 if d.visible(t) {
                     let w = d.windows.get(t);
-                    s.push_str(w.map_or(t.as_str(), |w| w.title.as_str()));
-                    if w.is_some_and(|w| w.closable) {
-                        s.push('x');
-                    }
-                    s.push(',');
+                    w.map_or(t.as_str(), |w| w.title.as_str()).hash(h);
+                    w.is_some_and(|w| w.closable).hash(h);
                 }
             }
         }
-        walk(self, self.root, &mut s);
-        s
+        walk(self, self.root, &mut h);
+        h.finish().max(1)
     }
 
     fn build_chrome(&mut self) {
@@ -1154,7 +1156,7 @@ impl DockManager {
                     }
                     self.tab_press = key;
                     self.press_at = gui::mouse_pos();
-                    self.chrome_sig.clear();
+                    self.chrome_sig = 0;
                 }
                 Action::Close(key) => {
                     if self.windows.get(&key).is_some_and(|w| w.closable) {
@@ -1463,10 +1465,18 @@ impl DockManager {
                 f.panel().add_theme_sheet(StyleSheet::parse(DOCK_USS, "builtin:dock.uss"));
                 info.frame = Some(f);
             }
-            sig = format!(
-                "{}|{} {}|{}{}",
-                info.title, info.frame_size.x, info.frame_size.y, info.focused as i32, info.closable as i32
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(
+                &(
+                    info.title.as_str(),
+                    info.frame_size.x.to_bits(),
+                    info.frame_size.y.to_bits(),
+                    info.focused,
+                    info.closable,
+                ),
+                &mut h,
             );
+            sig = std::hash::Hasher::finish(&h).max(1);
         }
         if self.windows.get(key).is_some_and(|i| i.frame_sig != sig) {
             self.windows.get_mut(key).expect("info").frame_sig = sig;
@@ -1647,6 +1657,8 @@ impl DockManager {
         self.dragging_floating = false;
         self.tab_press.clear();
         self.drag_cancelled = true;
+        self.overlay_sig = 0;
+        self.overlay_ghost = None;
         if let Some(o) = self.overlay.as_ref() {
             o.root().clear();
         }
@@ -1738,7 +1750,7 @@ impl DockManager {
         if !self.dragging.is_empty() && !self.maximized.is_empty() {
             // Dragging shows the whole layout again.
             self.maximized.clear();
-            self.chrome_sig.clear();
+            self.chrome_sig = 0;
         }
         if self.dragging_floating && !self.dragging.is_empty() {
             let moving = !self.move_drag.is_empty();
@@ -1761,56 +1773,89 @@ impl DockManager {
 
         // Drop overlay above every window while dragging.
         if self.dragging.is_empty() {
+            if self.overlay_sig != 0 {
+                self.overlay_sig = 0;
+                self.overlay_ghost = None;
+                if let Some(o) = self.overlay.as_ref() {
+                    o.root().clear();
+                }
+            }
             return;
         }
         self.compute_drop(m);
+        let leaf_rect = self.drop_leaf.and_then(|l| self.nodes[l].as_ref()).map(|n| [n.x, n.y, n.w, n.h]);
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.dragging.hash(&mut h);
+            self.dragging_floating.hash(&mut h);
+            (self.drop_zone as u8).hash(&mut h);
+            self.drop_leaf.hash(&mut h);
+            self.drop_on_bar.hash(&mut h);
+            self.drop_root.hash(&mut h);
+            self.drop_rect.map(f32::to_bits).hash(&mut h);
+            leaf_rect.map(|r| r.map(f32::to_bits)).hash(&mut h);
+            h.finish().max(1)
+        };
+        let ghost_xy = ((m.x - self.pos.x + 12.0).round() as i32, (m.y - self.pos.y + 12.0).round() as i32);
         let Some(overlay) = self.overlay.as_mut() else { return };
-        let root = overlay.root();
-        root.clear();
-        let [rx, ry, rw, rh] = self.drop_rect;
-        if self.drop_on_bar
-            && let Some(leaf) = self.drop_leaf
-        {
-            // The group's outline and the insertion caret.
-            let n = self.nodes[leaf].as_ref().expect("live node");
-            let t = root.add(VisualElement::new()).el();
-            t.add_class("dock-target");
-            place(t, n.x, n.y, n.w, n.h);
-            let c = root.add(VisualElement::new()).el();
-            c.add_class("dock-caret");
-            place(c, rx, ry, rw, rh);
-        } else if self.drop_zone != Zone::None && self.drop_zone != Zone::Float {
-            if let Some(leaf) = self.drop_leaf {
-                let n = self.nodes[leaf].as_ref().expect("live node");
+        if sig != self.overlay_sig {
+            self.overlay_sig = sig;
+            let root = overlay.root();
+            root.clear();
+            let [rx, ry, rw, rh] = self.drop_rect;
+            if self.drop_on_bar
+                && let Some([nx, ny, nw, nh]) = leaf_rect
+            {
+                // The group's outline and the insertion caret.
                 let t = root.add(VisualElement::new()).el();
                 t.add_class("dock-target");
-                place(t, n.x, n.y, n.w, n.h);
+                place(t, nx, ny, nw, nh);
+                let c = root.add(VisualElement::new()).el();
+                c.add_class("dock-caret");
+                place(c, rx, ry, rw, rh);
+            } else if self.drop_zone != Zone::None && self.drop_zone != Zone::Float {
+                if let Some([nx, ny, nw, nh]) = leaf_rect {
+                    let t = root.add(VisualElement::new()).el();
+                    t.add_class("dock-target");
+                    place(t, nx, ny, nw, nh);
+                }
+                let d = root.add(VisualElement::new()).el();
+                d.add_class("dock-drop");
+                d.enable_class("dock-drop--root", self.drop_root);
+                place(d, rx, ry, rw, rh);
             }
-            let d = root.add(VisualElement::new()).el();
-            d.add_class("dock-drop");
-            d.enable_class("dock-drop--root", self.drop_root);
-            place(d, rx, ry, rw, rh);
-        }
-        let title = self.windows.get(&self.dragging).map(|w| w.title.clone()).unwrap_or_else(|| self.dragging.clone());
-        let hint = match self.drop_zone {
-            _ if self.drop_root => "dock to the edge",
-            Zone::Float => "float",
-            Zone::Center if self.drop_on_bar => "tab",
-            Zone::Center => "add as tab",
-            Zone::Left | Zone::Right | Zone::Top | Zone::Bottom => "split",
-            Zone::None => "",
-        };
-        let ghost = root.add(VisualElement::new()).el();
-        ghost.add_class("dock-ghost");
-        ghost.set_style("flex-direction", "row");
-        ghost.add(Label::new(&title));
-        if !hint.is_empty() {
-            ghost.add(Label::new(hint)).add_class("dock-ghost__hint");
-        }
-        ghost.set_style("left", &px(m.x - self.pos.x + 12.0));
-        ghost.set_style("top", &px(m.y - self.pos.y + 12.0));
-        if self.dragging_floating {
-            ghost.set_style("display", "none");
+            let title = self.windows.get(&self.dragging).map(|w| w.title.as_str()).unwrap_or(&self.dragging);
+            let hint = match self.drop_zone {
+                _ if self.drop_root => "dock to the edge",
+                Zone::Float => "float",
+                Zone::Center if self.drop_on_bar => "tab",
+                Zone::Center => "add as tab",
+                Zone::Left | Zone::Right | Zone::Top | Zone::Bottom => "split",
+                Zone::None => "",
+            };
+            let ghost = root.add(VisualElement::new()).el();
+            ghost.add_class("dock-ghost");
+            ghost.set_style("flex-direction", "row");
+            ghost.add(Label::new(title));
+            if !hint.is_empty() {
+                ghost.add(Label::new(hint)).add_class("dock-ghost__hint");
+            }
+            ghost.set_style("left", &px(ghost_xy.0 as f32));
+            ghost.set_style("top", &px(ghost_xy.1 as f32));
+            if self.dragging_floating {
+                ghost.set_style("display", "none");
+            }
+            self.overlay_ghost = Some(ghost);
+            self.overlay_ghost_pos = ghost_xy;
+        } else if !self.dragging_floating
+            && self.overlay_ghost_pos != ghost_xy
+            && let Some(ghost) = self.overlay_ghost
+            && ghost.is_alive()
+        {
+            ghost.set_style("left", &px(ghost_xy.0 as f32));
+            ghost.set_style("top", &px(ghost_xy.1 as f32));
+            self.overlay_ghost_pos = ghost_xy;
         }
         gui::set_next_window_pos(self.pos);
         gui::set_next_window_size(self.size);

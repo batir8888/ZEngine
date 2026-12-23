@@ -908,6 +908,27 @@ impl AssetDatabase {
         }
     }
 
+    /// Returns a texture already resident in RAM cache without performing synchronous disk I/O or decoding.
+    pub fn cached_texture(&self, r: &str) -> Option<Arc<Texture>> {
+        if r.is_empty() {
+            return None;
+        }
+        if let Some(t) = self.transient_textures.get(r) {
+            return Some(Arc::clone(t));
+        }
+        if let Some(entry) = self.texture_cache.get(r) {
+            return entry.clone();
+        }
+        let base = split_sub_ref(r).map_or(r, |(g, _)| g);
+        if let Some(t) = self.transient_textures.get(base) {
+            return Some(Arc::clone(t));
+        }
+        if let Some(entry) = self.texture_cache.get(base) {
+            return entry.clone();
+        }
+        None
+    }
+
     /// Harvests completed background texture/mesh loads into the RAM caches without blocking.
     /// Returns the number of newly loaded assets.
     pub fn poll_background_loads(&mut self) -> usize {

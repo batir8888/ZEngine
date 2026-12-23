@@ -87,10 +87,11 @@ pub struct State {
     /// Pending popups: Add Component, a component's "..." menu.
     pub add_component: bool,
     pub component_menu: ObjectId,
-    /// Prefab overrides of the inspected object ("Type.property"), recomputed a few times a second.
+    /// Prefab overrides of the inspected object ("Type.property"), recomputed only when scene/db versions change.
     pub overrides: HashSet<String>,
-    overrides_frame: i32,
-    overrides_go: ObjectId,
+    overrides_stamp: (ObjectId, u64, u64, u64),
+    /// Cached `(stamp, key)` for `inspector_key()` to avoid rebuilding formatted strings every idle frame.
+    cached_key: Option<((ObjectId, usize, u64, u64, u64, u64, bool, u64, bool), String)>,
 }
 
 /// One object field of a list: true when another object was picked or dropped.
@@ -207,13 +208,24 @@ enum Target {
     Component(ObjectId),
 }
 
-/// Serializes the target's properties (None when it is gone).
+/// Monotonic version of the target's Transform or component column (None when destroyed).
+fn target_version(e: &Engine, t: Target) -> Option<u64> {
+    let scene = e.scene().try_borrow().ok()?;
+    match t {
+        Target::Transform(go) => scene.is_alive(go).then(|| scene.transform_version(go)),
+        Target::Component(c) => scene.component(c).map(|_| scene.component_version(c)),
+    }
+}
+
+/// Serializes the target's properties without mutating component versions or change logs (None when gone).
 fn target_props(e: &Engine, t: Target) -> Option<Json> {
     let mut scene = e.scene().try_borrow_mut().ok()?;
     let mut m = serde_json::Map::new();
     match t {
         Target::Transform(go) => return scene.is_alive(go).then(|| Json::Object(scene.transform(go).props_json())),
-        Target::Component(c) => scene.component_mut(c)?.data.describe(&mut JsonWriter::new(&mut m)),
+        Target::Component(c) => {
+            scene.inspect_component_untracked(c, |entry| entry.data.describe(&mut JsonWriter::new(&mut m)))?
+        }
     }
     Some(Json::Object(m))
 }
@@ -255,21 +267,21 @@ impl BindingSource for FnSource {
     }
 }
 
-/// The component binding source: the target is serialized once per frame for all of its fields (a write drops
+/// The component binding source: the target is serialized only when its version changes (a write drops
 /// the snapshot); rotations are edited as Euler angles, 2D vectors as two numbers.
 fn component_source(weak: Weak<Engine>, target: Target, kinds: HashMap<String, Kind>) -> Rc<FnSource> {
     let kinds = Rc::new(kinds);
-    let snapshot: Rc<RefCell<(i32, Json)>> = Rc::new(RefCell::new((-1, Json::Null)));
+    let snapshot: Rc<RefCell<(u64, Json)>> = Rc::new(RefCell::new((u64::MAX, Json::Null)));
     // path -> (quaternion, euler) of the last conversion, so a typed Euler value is shown back unchanged.
     let euler: Rc<RefCell<HashMap<String, (Json, Json)>>> = Rc::new(RefCell::new(HashMap::new()));
     let (w2, k2, s2, e2) = (weak.clone(), kinds.clone(), snapshot.clone(), euler.clone());
     Rc::new(FnSource {
         get: Box::new(move |path| {
             let Some(e) = weak.upgrade() else { return Json::Null };
-            let frame = gui::frame_count();
-            if snapshot.borrow().0 != frame {
+            let Some(ver) = target_version(&e, target) else { return Json::Null };
+            if snapshot.borrow().0 != ver {
                 let Some(j) = target_props(&e, target) else { return Json::Null };
-                *snapshot.borrow_mut() = (frame, j);
+                *snapshot.borrow_mut() = (ver, j);
             }
             let snap = snapshot.borrow();
             let Some(v) = snap.1.get(path) else { return Json::Null };
@@ -294,7 +306,7 @@ fn component_source(weak: Weak<Engine>, target: Target, kinds: HashMap<String, K
         }),
         set: Box::new(move |path, value| {
             let Some(e) = w2.upgrade() else { return false };
-            s2.borrow_mut().0 = -1;
+            s2.borrow_mut().0 = u64::MAX;
             let mut v = value.clone();
             match k2.get(path) {
                 Some(Kind::Rotation) if v.as_array().is_some_and(|a| a.len() >= 3) => {
@@ -470,12 +482,33 @@ impl EditorApp {
 
     fn inspector_key(&mut self) -> String {
         let go = self.selected_object().unwrap_or(0);
-        format!(
+        let stamp = {
+            let scene = self.scene();
+            (
+                go,
+                self.extra_selection.len(),
+                scene.structure_version(),
+                scene.meta_version(),
+                scene.component_type_version::<ScriptComponent>(),
+                scene.component_type_version::<Cloth>(),
+                self.engine.state() == PlayState::Edit,
+                self.inspector_uitk.nonce,
+                self.inspector_uitk.filter.is_empty(),
+            )
+        };
+        if let Some((prev, cached)) = &self.inspector_uitk.cached_key
+            && *prev == stamp
+        {
+            return cached.clone();
+        }
+        let key = format!(
             "{}#{}#{}",
             self.inspector_signature(go),
             self.inspector_uitk.nonce,
             self.inspector_uitk.filter.is_empty()
-        )
+        );
+        self.inspector_uitk.cached_key = Some((stamp, key.clone()));
+        key
     }
 
     /// Builds the panel for the selected object (C++ `BuildUITKInspector`).
@@ -759,20 +792,20 @@ impl EditorApp {
                     crate::app::defer(|a| a.mark_changed("Toggle Component"));
                 }
             });
-            let w = weak.clone();
-            en.schedule(
-                move || {
-                    let Some(eng) = w.upgrade() else { return };
-                    let Ok(scene) = eng.scene().try_borrow() else { return };
-                    if let Some(entry) = scene.component(c)
-                        && entry.enabled != en.value()
-                    {
-                        en.set_value(entry.enabled, false);
-                    }
-                },
-                100,
-                100,
-            );
+            let mut last_ver = u64::MAX;
+            f.on_sync(move |a| {
+                let scene = a.scene();
+                let ver = scene.component_version(c);
+                if ver == last_ver {
+                    return;
+                }
+                last_ver = ver;
+                if let Some(entry) = scene.component(c)
+                    && entry.enabled != en.value()
+                {
+                    en.set_value(entry.enabled, false);
+                }
+            });
         }
         f.text(&title, "zengine-component__title");
         if let Target::Component(c) = target {
@@ -1047,17 +1080,19 @@ impl EditorApp {
         }
     }
 
-    /// After a rebuild and a few times a second: prefab override highlights; the search filter when it or the
-    /// panel changed.
+    /// After a rebuild and whenever the scene or database changes: prefab override highlights; the search filter
+    /// when it or the panel changed.
     fn inspector_post_sync(&mut self, go: ObjectId) {
         let rebuilt = std::mem::take(&mut self.inspector_uitk.rebuilt);
         let Some(root) = self.inspector_uitk.root.filter(|r| r.is_alive()) else { return };
-        // Diffing against the prefab serializes every component: on rebuilds and every 10 frames.
-        let frame = gui::frame_count();
-        let st = &self.inspector_uitk;
-        if rebuilt || go != st.overrides_go || frame - st.overrides_frame >= 10 || frame < st.overrides_frame {
-            self.inspector_uitk.overrides_frame = frame;
-            self.inspector_uitk.overrides_go = go;
+        // Diffing against the prefab serializes every component: only recompute when versions actually changed.
+        let stamp = {
+            let scene = self.scene();
+            let db = self.db();
+            (go, scene.content_version(), db.version(), scene.structure_version())
+        };
+        if rebuilt || stamp != self.inspector_uitk.overrides_stamp {
+            self.inspector_uitk.overrides_stamp = stamp;
             let (is_prefab, overrides) = {
                 let mut db = self.engine.db().borrow_mut();
                 let mut scene = self.engine.scene().borrow_mut();
