@@ -218,11 +218,7 @@ impl RcScene {
     }
 
     /// Takes the objects rays can hit plus the ids backed by opaque proxy meshes (keeps averaged material albedo).
-    pub(crate) fn set_objects_with_proxies(
-        &mut self,
-        objects: Vec<RtObject>,
-        proxy_ids: FastSet<u64>,
-    ) -> Vec<Aabb> {
+    pub(crate) fn set_objects_with_proxies(&mut self, objects: Vec<RtObject>, proxy_ids: FastSet<u64>) -> Vec<Aabb> {
         let before: FastMap<u64, &RtObject> = self.objects.iter().map(|o| (o.id, o)).collect();
         let mut changed = Vec::new();
         let mut kept = 0;
@@ -418,8 +414,7 @@ impl RcScene {
     /// returns `(positions, bvh_ordered_indices)`.
     pub(crate) fn mesh_blas_geometry(&self, root: u32) -> Option<(Vec<[f32; 3]>, &[u32])> {
         let pm = self.meshes.values().find(|m| m.root == root)?;
-        let pos: Vec<[f32; 3]> =
-            pm._mesh.vertices.iter().map(|v| [v.position.x, v.position.y, v.position.z]).collect();
+        let pos: Vec<[f32; 3]> = pm._mesh.vertices.iter().map(|v| [v.position.x, v.position.y, v.position.z]).collect();
         Some((pos, &pm.blas_indices))
     }
 

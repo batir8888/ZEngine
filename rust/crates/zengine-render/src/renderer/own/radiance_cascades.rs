@@ -205,8 +205,7 @@ impl<B: OwnBackend> RadianceCascades2d<B> {
             ortho,
             params: [BASE_INTERVAL_PX, RC2D_INTENSITY, atlas_w as f32, atlas_h as f32],
         };
-        let seg_bind =
-            Bind::Buffer(seg_buf, BufferRange { offset: 0, size: (*seg_cap * 16) as u64, stride: 16 });
+        let seg_bind = Bind::Buffer(seg_buf, BufferRange { offset: 0, size: (*seg_cap * 16) as u64, stride: 16 });
         let (gx, gy) = (gw.div_ceil(GROUP), gh.div_ceil(GROUP));
         let (ax, ay) = (atlas_w.div_ceil(GROUP), atlas_h.div_ceil(GROUP));
 
@@ -367,8 +366,13 @@ mod tests {
 
         let mut rc = RadianceCascades2d::<D3d12>::default();
         let mut list = device.command_list().expect("cmd list");
-        list.write_texture_box(&ld_view, [0; 3], [LIGHT2D_TEXELS_PER_LIGHT, light_count, 1], bytemuck::cast_slice(&light_data))
-            .expect("upload lights");
+        list.write_texture_box(
+            &ld_view,
+            [0; 3],
+            [LIGHT2D_TEXELS_PER_LIGHT, light_count, 1],
+            bytemuck::cast_slice(&light_data),
+        )
+        .expect("upload lights");
         let zeros = vec![[0.0f32; 2]; LIGHT2D_POLY_TEX_WIDTH as usize];
         list.write_texture_box(&poly_view, [0; 3], [LIGHT2D_POLY_TEX_WIDTH, 1, 1], bytemuck::cast_slice(&zeros))
             .expect("upload poly");

@@ -54,10 +54,12 @@ impl DeferredPrograms {
     }
 }
 
+type GbufSlot<B> = Option<(u32, u32, Arc<<B as OwnBackend>::View>)>;
+
 /// Lazy state for Deferred+ G-buffer rendering and `CSDeferredLighting`.
 pub(super) struct DeferredPass<B: OwnBackend> {
     lighting: Option<B::Pipeline>,
-    gbuf: [Option<(u32, u32, Arc<B::View>)>; 4],
+    gbuf: [GbufSlot<B>; 4],
     dummy_uav: Option<Arc<B::View>>,
 }
 
@@ -68,12 +70,7 @@ impl<B: OwnBackend> Default for DeferredPass<B> {
 }
 
 impl<B: OwnBackend> DeferredPass<B> {
-    pub(super) fn prepare(
-        &mut self,
-        device: &B::Device,
-        width: u32,
-        height: u32,
-    ) -> Result<[Arc<B::View>; 4], String> {
+    pub(super) fn prepare(&mut self, device: &B::Device, width: u32, height: u32) -> Result<[Arc<B::View>; 4], String> {
         self.ensure_pipeline(device)?;
         self.ensure_dummy_uav(device)?;
         self.ensure_targets(device, width, height)
@@ -213,7 +210,8 @@ mod tests {
         .expect("CSDeferredLighting Vulkan");
         assert!(!spv.is_empty());
 
-        let foliage_path = std::path::Path::new(r"C:\Users\arvin\source\ConiferousForest\Assets\Shaders\FoliageSSS.shader");
+        let foliage_path =
+            std::path::Path::new(r"C:\Users\arvin\source\ConiferousForest\Assets\Shaders\FoliageSSS.shader");
         if foliage_path.is_file() {
             let text = std::fs::read_to_string(foliage_path).expect("read FoliageSSS");
             let asset = crate::shader::ShaderAsset::parse(&text, "Assets/Shaders/FoliageSSS.shader");
@@ -223,19 +221,21 @@ mod tests {
             let db = zengine_assets::AssetDatabase::new();
             let active = vec![crate::custom::INSTANCING.to_owned()];
             let (vs_src, vs_defs) = crate::custom::variant_input(&db, &asset, pass_idx, &active).expect("vs input");
-            let (vs, _) = <D3d12 as OwnBackend>::compile_stage(&vs_src, &pass_desc.vertex_entry, Stage::Vertex, &vs_defs).expect("FoliageSSS GBuffer VS");
+            let (vs, _) =
+                <D3d12 as OwnBackend>::compile_stage(&vs_src, &pass_desc.vertex_entry, Stage::Vertex, &vs_defs)
+                    .expect("FoliageSSS GBuffer VS");
             assert!(!vs.is_empty());
-            let (fs_src, fs_entry, fs_defs) = crate::custom::fragment_input(&db, &asset, pass_idx, &active).expect("fs res").expect("fs input");
-            let (ps, listing) = <D3d12 as OwnBackend>::compile_stage(&fs_src, &fs_entry, Stage::Fragment, &fs_defs).expect("FoliageSSS GBuffer PS");
+            let (fs_src, fs_entry, fs_defs) =
+                crate::custom::fragment_input(&db, &asset, pass_idx, &active).expect("fs res").expect("fs input");
+            let (ps, listing) = <D3d12 as OwnBackend>::compile_stage(&fs_src, &fs_entry, Stage::Fragment, &fs_defs)
+                .expect("FoliageSSS GBuffer PS");
             assert!(!ps.is_empty());
             assert_eq!(crate::dxil_reflect::output_targets(&listing).expect("reflect"), 4);
         }
 
         let mut lib = crate::shaders::ShaderLibrary::default();
         let db = zengine_assets::AssetDatabase::new();
-        let terrain = lib
-            .load(&db, crate::shaders::BUILTIN_TERRAIN_SPLAT_REF)
-            .expect("TerrainSplat shader");
+        let terrain = lib.load(&db, crate::shaders::BUILTIN_TERRAIN_SPLAT_REF).expect("TerrainSplat shader");
         assert!(terrain.errors.is_empty(), "TerrainSplat errors: {:?}", terrain.errors);
         let (t_pass, t_desc) = terrain.gbuffer_pass().expect("TerrainSplat must have GBuffer pass");
         let (tvs_src, tvs_defs) = crate::custom::variant_input(&db, &terrain, t_pass, &[]).expect("terrain vs input");
@@ -244,9 +244,8 @@ mod tests {
         assert!(!tvs.is_empty());
         let (tfs_src, tfs_entry, tfs_defs) =
             crate::custom::fragment_input(&db, &terrain, t_pass, &[]).expect("terrain fs res").expect("terrain fs");
-        let (tps, tlist) =
-            <D3d12 as OwnBackend>::compile_stage(&tfs_src, &tfs_entry, Stage::Fragment, &tfs_defs)
-                .expect("TerrainSplat GBuffer PS");
+        let (tps, tlist) = <D3d12 as OwnBackend>::compile_stage(&tfs_src, &tfs_entry, Stage::Fragment, &tfs_defs)
+            .expect("TerrainSplat GBuffer PS");
         assert!(!tps.is_empty());
         assert_eq!(crate::dxil_reflect::output_targets(&tlist).expect("reflect"), 4);
     }

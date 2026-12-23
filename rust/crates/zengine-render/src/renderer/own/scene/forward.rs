@@ -128,6 +128,12 @@ pub(super) struct ForwardCmds<'a, B: OwnBackend> {
     pub(super) camera_target: CmdTarget<B>,
 }
 
+pub(super) type DeferredInputs<'a, B> = (
+    &'a mut super::deferred::DeferredPass<B>,
+    &'a super::deferred::DeferredPrograms,
+    &'a [Arc<<B as OwnBackend>::View>; 4],
+);
+
 /// Plans occlusion culling and instanced runs, binds the main targets, draws the skybox, and records opaque,
 /// transparent and shaded-wireframe mesh passes. Returns the active occlusion view handle and open `"GPU.Main"` span.
 #[allow(clippy::too_many_arguments)]
@@ -168,7 +174,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     stats: &mut RendererStats,
     bundles: &mut BundleCache<B>,
     mut cmds: Option<ForwardCmds<'_, B>>,
-    mut deferred: Option<(&mut super::deferred::DeferredPass<B>, &super::deferred::DeferredPrograms, &[Arc<B::View>; 4])>,
+    mut deferred: Option<DeferredInputs<'_, B>>,
 ) -> Result<(Option<ViewCulling<B>>, Span), String> {
     let overdraw = targets.draw_mode == DrawMode::Overdraw;
     let is_deferred = deferred.is_some();
@@ -409,7 +415,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         .collect::<Result<_, String>>()?;
     custom_context.textures.streaming.hint = StreamHint::Full;
     for (k, (lightmap, custom)) in lightmapped.iter_mut().zip(&customs).enumerate() {
-        let active_custom = if gbuf_eligible[k] { gbuffer_customs.get(k).and_then(Option::as_ref) } else { custom.as_ref() };
+        let active_custom =
+            if gbuf_eligible[k] { gbuffer_customs.get(k).and_then(Option::as_ref) } else { custom.as_ref() };
         if active_custom.is_some_and(|c| !c.lightmap) {
             *lightmap = None;
         }
@@ -424,11 +431,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             if !prepass_allowed || transparent || lightmap.is_some() || (is_deferred && !gbuf_eligible[k]) {
                 return Ok(None);
             }
-            let active_custom = if gbuf_eligible[k] {
-                gbuffer_customs.get(k).and_then(Option::as_ref)
-            } else {
-                custom.as_ref()
-            };
+            let active_custom =
+                if gbuf_eligible[k] { gbuffer_customs.get(k).and_then(Option::as_ref) } else { custom.as_ref() };
             let (Some(c), r) = (active_custom, draws[run[0].rec].r) else { return Ok(None) };
             if r.skin.is_some()
                 || r.deformed_vertices.is_some()
@@ -843,15 +847,13 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                             && let Some(Culling::Indirect(offset, step, stream)) = plan
                         {
                             let view = view.expect("culling on");
-                            indirect = Some((view, if late && *step == Step::Both { offset + RECORD } else { *offset }));
+                            indirect =
+                                Some((view, if late && *step == Step::Both { offset + RECORD } else { *offset }));
                             if *stream {
                                 list.set_vertex_buffer(1, view.output(), 0);
                             }
                         }
-                        if batch.is_none()
-                            && !chunked
-                            && n > 1
-                            && !matches!(plan, Some(Culling::Indirect(_, _, true)))
+                        if batch.is_none() && !chunked && n > 1 && !matches!(plan, Some(Culling::Indirect(_, _, true)))
                         {
                             instances.clear();
                             instances.extend(run.iter().map(|it| {
@@ -861,7 +863,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                             list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
                         }
                         for p in &zc.material.passes {
-                            let mut pkey = p.key.clone();
+                            let mut pkey = p.key;
                             pkey.depth = Some(DEPTH_FORMAT);
                             pkey.reversed_z = true;
                             pkey.color = None;
@@ -885,8 +887,10 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                             } else {
                                 match plan {
                                     None if chunked => {
-                                        draw_list
-                                            .chunk_runs(run.iter().map(|x| draws[x.rec].slot as usize), &mut chunk_runs);
+                                        draw_list.chunk_runs(
+                                            run.iter().map(|x| draws[x.rec].slot as usize),
+                                            &mut chunk_runs,
+                                        );
                                         for &(rec, first, count) in &chunk_runs {
                                             let buffer = &draw_list[rec].instances.as_ref().expect("chunk").buffer;
                                             list.set_vertex_buffer(
@@ -1363,12 +1367,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     ) {
                         Some((lm, prog, true, mid, aid))
                     } else if B::SUPPORTS_BUNDLES {
-                        (if in_gbuf {
-                            deferred_progs.and_then(|dp| dp.lm_inst.as_ref())
-                        } else {
-                            programs.lm_inst
-                        })
-                        .map(|prog| (lm, prog, false, 0, 0))
+                        (if in_gbuf { deferred_progs.and_then(|dp| dp.lm_inst.as_ref()) } else { programs.lm_inst })
+                            .map(|prog| (lm, prog, false, 0, 0))
                     } else {
                         None
                     }
@@ -1554,11 +1554,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         list.set_vertex_buffer(1, view.output(), 0);
                     }
                 }
-                if batch.is_none()
-                    && !chunked
-                    && instanced
-                    && !matches!(plan, Some(Culling::Indirect(_, _, true)))
-                {
+                if batch.is_none() && !chunked && instanced && !matches!(plan, Some(Culling::Indirect(_, _, true))) {
                     instances.clear();
                     instances.extend(run.iter().map(|it| {
                         let r = draws[it.rec].r;
@@ -1581,7 +1577,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         list.set_resources(&binds)?;
                     }
                     if eq {
-                        let mut pkey = p.key.clone();
+                        let mut pkey = p.key;
                         pkey.depth_mode = DepthMode::Compare(rhi::Compare::Equal, false);
                         list.set_pipeline(pipelines.get(device, &p.program.program, &pkey)?);
                     } else {
@@ -1644,10 +1640,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     if batch.is_some() {
                         let ir = r.instances.as_ref().expect("chunk");
                         let count: i32 = if ir.lod == 0 {
-                            run.iter()
-                                .filter_map(|it| draws[it.rec].r.instances.as_ref())
-                                .map(|c| c.count as i32)
-                                .sum()
+                            run.iter().filter_map(|it| draws[it.rec].r.instances.as_ref()).map(|c| c.count as i32).sum()
                         } else {
                             0
                         };
@@ -2322,7 +2315,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         1 => (programs.inst, VertexKind::MeshInstanced),
                         _ => (programs.single, VertexKind::Mesh),
                     };
-                    let mut key = PipelineKey::with_id(program.id, vertex, Some(targets.main_format), Some(DEPTH_FORMAT));
+                    let mut key =
+                        PipelineKey::with_id(program.id, vertex, Some(targets.main_format), Some(DEPTH_FORMAT));
                     (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
                     key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
                     if transparent_pass {
@@ -2353,7 +2347,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     list.set_resources(&binds)?;
                 }
                 let st = lightmap.map(|lm| lm.scale_offset);
-                let mut o = frame::object_cb(instanced, &r.world, &r.normal, r.tint, (1.0, false), r.receive_shadows, st);
+                let mut o =
+                    frame::object_cb(instanced, &r.world, &r.normal, r.tint, (1.0, false), r.receive_shadows, st);
                 if use_uv1 {
                     o.lightmap_st = [1.0, 1.0, 0.0, 0.0];
                 }

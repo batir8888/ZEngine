@@ -205,12 +205,8 @@ impl<B: OwnBackend> Kernels<B> {
         }
         #[cfg(target_os = "emscripten")]
         let kernel = |entry: &str| -> Result<B::Pipeline, String> {
-            let (code, _) = B::compile_stage_hashed(
-                crate::program::shader_hashes::DDGI_HASH,
-                entry,
-                Stage::Compute,
-                &[],
-            )?;
+            let (code, _) =
+                B::compile_stage_hashed(crate::program::shader_hashes::DDGI_HASH, entry, Stage::Compute, &[])?;
             device.create_compute_pipeline(&code)
         };
         #[cfg(not(target_os = "emscripten"))]
@@ -412,7 +408,12 @@ impl<B: OwnBackend> SceneRays<B> {
         let (from_n, from_t, from_ti, from_tx) = if rebuilt {
             (0, 0, 0, 0)
         } else {
-            (self.nodes.written, self.tris.written, self.tile_info.written, self.texels.written.saturating_sub(SKY_TEXELS))
+            (
+                self.nodes.written,
+                self.tris.written,
+                self.tile_info.written,
+                self.texels.written.saturating_sub(SKY_TEXELS),
+            )
         };
         let top_changed = self.placed != d.placed || self.top_nodes != d.top.len() as u32;
         if rebuilt || from_n < d.nodes.len() || top_changed || self.nodes.buffer.is_none() {
@@ -449,20 +450,24 @@ impl<B: OwnBackend> SceneRays<B> {
             self.instances.upload(device, list, &d.instances, 0)?;
             self.placed = d.placed;
         }
-        if want_tlas && !self.tlas_failed && !d.instances.is_empty() && (self.tlas.is_none() || self.tlas_placed != d.placed) {
+        if want_tlas
+            && !self.tlas_failed
+            && !d.instances.is_empty()
+            && (self.tlas.is_none() || self.tlas_placed != d.placed)
+        {
             let build = (|| -> Result<Arc<B::AccelStructure>, String> {
+                type TlasInstance<'a, B> = (&'a Arc<<B as OwnBackend>::AccelStructure>, [f32; 12], u32, u8);
                 for inst in &d.instances {
                     let opaque = (inst.flags & CUTOUT) == 0;
                     let key = (inst.root, opaque);
-                    if !self.blas_cache.contains_key(&key) {
-                        if let Some((positions, indices)) = d.mesh_blas_geometry(inst.root) {
-                            let blas = list.build_blas_ex(&positions, indices, opaque)?;
-                            self.blas_cache.insert(key, blas);
-                        }
+                    if let std::collections::hash_map::Entry::Vacant(e) = self.blas_cache.entry(key)
+                        && let Some((positions, indices)) = d.mesh_blas_geometry(inst.root)
+                    {
+                        let blas = list.build_blas_ex(&positions, indices, opaque)?;
+                        e.insert(blas);
                     }
                 }
-                let mut placed_insts: Vec<(&Arc<B::AccelStructure>, [f32; 12], u32, u8)> =
-                    Vec::with_capacity(d.instances.len());
+                let mut placed_insts: Vec<TlasInstance<'_, B>> = Vec::with_capacity(d.instances.len());
                 for (idx, inst) in d.instances.iter().enumerate() {
                     let opaque = (inst.flags & CUTOUT) == 0;
                     if let Some(blas) = self.blas_cache.get(&(inst.root, opaque)) {
@@ -839,12 +844,8 @@ impl<B: OwnBackend> Ddgi<B> {
                 } else {
                     max_rays
                 };
-                self.ray_budget = adapt_ray_budget_cfg(
-                    self.ray_budget,
-                    self.probe_ms_ema,
-                    budget_max,
-                    vp.config.gi_target_ms as f64,
-                );
+                self.ray_budget =
+                    adapt_ray_budget_cfg(self.ray_budget, self.probe_ms_ema, budget_max, vp.config.gi_target_ms as f64);
             }
             let span = timers.begin(list, "GPU.Probes");
             let res = self.advance(device, list, draws, auto_sky, db, world, vp, lights, uid, key, frame, f);
@@ -852,7 +853,8 @@ impl<B: OwnBackend> Ddgi<B> {
             list.bind_for_draws();
             res?;
         }
-        let shown = self.views.get(&key).or_else(|| self.views.values().filter(|p| p.scene == uid).max_by_key(|p| p.last_used));
+        let shown =
+            self.views.get(&key).or_else(|| self.views.values().filter(|p| p.scene == uid).max_by_key(|p| p.last_used));
         let Some(p) = shown else { return Ok(None) };
         let [nx, ny, nz] = COUNTS.map(|n| n as f32);
         let width = nx * CASCADES as f32 * 2.0;
@@ -1050,12 +1052,9 @@ mod tests {
             let rq = Kernels::<D3d12>::new(&dev, Gi3dBackendKind::RayQuery).expect("DDGI RayQuery D3D12");
             assert_eq!(rq.backend, Gi3dBackendKind::RayQuery);
             let src = ddgi_kernel_source();
-            let (spv, _) = <Vulkan as OwnBackend>::compile_ray_kernel(
-                &src,
-                "CSTrace",
-                &["ZENGINE_RAY_QUERY=1".to_owned()],
-            )
-            .expect("DDGI CSTrace RayQuery Vulkan");
+            let (spv, _) =
+                <Vulkan as OwnBackend>::compile_ray_kernel(&src, "CSTrace", &["ZENGINE_RAY_QUERY=1".to_owned()])
+                    .expect("DDGI CSTrace RayQuery Vulkan");
             assert!(!spv.is_empty());
         }
     }

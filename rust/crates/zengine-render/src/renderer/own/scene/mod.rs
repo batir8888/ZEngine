@@ -1091,18 +1091,22 @@ impl<B: OwnBackend> State<B> {
             static OVERRIDE: std::sync::OnceLock<Option<crate::pipeline::PipelineRendererKind>> =
                 std::sync::OnceLock::new();
             OVERRIDE
-                .get_or_init(|| match std::env::var("ZENGINE_RENDERER").ok().as_deref() {
-                    Some(v) => Some(crate::pipeline::PipelineRendererKind::from_name(v)),
-                    None => None,
+                .get_or_init(|| {
+                    std::env::var("ZENGINE_RENDERER")
+                        .ok()
+                        .as_deref()
+                        .map(crate::pipeline::PipelineRendererKind::from_name)
                 })
                 .unwrap_or(vp.config.renderer_kind)
         };
-        let use_deferred =
-            requested_renderer.effective(!crate::program::no_compute()) == crate::pipeline::PipelineRendererKind::Deferred
-                && shaded;
+        let use_deferred = requested_renderer.effective(!crate::program::no_compute())
+            == crate::pipeline::PipelineRendererKind::Deferred
+            && shaded;
         // With post-processing (or Deferred+ compute lighting) the scene draws into an HDR image (and the g-buffer of
         // reflections and global illumination, which also needs the indirect light apart and what bounced light multiplies).
-        let post_on = (vp.config.post_processing_enabled && hdr_out.is_none() && (vp.post.enabled || temporal)
+        let post_on = (vp.config.post_processing_enabled
+            && hdr_out.is_none()
+            && (vp.post.enabled || temporal)
             && !capture.stop_before_post(capture_view))
             || (use_deferred && hdr_out.is_none());
         let ssrtgi_on = vp.post.enabled && post_on && shaded && vp.post.ssrtgi;
@@ -1114,13 +1118,8 @@ impl<B: OwnBackend> State<B> {
             && (vp.post.ssrtgi || vp.post.ssao || vp.post.ssr || vp.post.contact_shadows);
         let (hdr, gbuffer, gi_targets) = match post.as_mut().filter(|_| post_on) {
             Some(p) => {
-                let (hdr, g, gi) = p.targets_with_storage(
-                    device,
-                    rt,
-                    vp.post.enabled && shaded && vp.post.ssr,
-                    gi_on,
-                    use_deferred,
-                )?;
+                let (hdr, g, gi) =
+                    p.targets_with_storage(device, rt, vp.post.enabled && shaded && vp.post.ssr, gi_on, use_deferred)?;
                 if vp.keep_color {
                     p.copy_in(&mut list, device, pipelines, rt, &hdr)?;
                 }

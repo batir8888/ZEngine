@@ -1267,76 +1267,76 @@ impl ShaderAsset {
     }
 
     /// True when HLSL source text (ignoring comments and strings) references the identifier `tint`
-/// or pulls in any include other than `"ZEngine.hlsl"`.
-fn code_may_read_tint(code: &str) -> bool {
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-    let mut i = 0;
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    while i < n {
-        // Line comment
-        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
-            while i < n && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Block comment
-        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(n);
-            continue;
-        }
-        // String literal
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < n && bytes[i] != b'"' {
-                if bytes[i] == b'\\' {
+    /// or pulls in any include other than `"ZEngine.hlsl"`.
+    fn code_may_read_tint(code: &str) -> bool {
+        let bytes = code.as_bytes();
+        let n = bytes.len();
+        let mut i = 0;
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        while i < n {
+            // Line comment
+            if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+                while i < n && bytes[i] != b'\n' {
                     i += 1;
                 }
-                i += 1;
-            }
-            i = (i + 1).min(n);
-            continue;
-        }
-        // Conservative check for non-engine #include directives
-        if bytes[i] == b'#' {
-            let line_start = i;
-            let mut line_end = i;
-            while line_end < n && bytes[line_end] != b'\n' {
-                line_end += 1;
-            }
-            let line = &code[line_start..line_end];
-            if let Some(rest) = line[1..].trim_start().strip_prefix("include") {
-                let inc = rest.trim();
-                let is_engine = inc.len() >= 2
-                    && (inc.starts_with('"') || inc.starts_with('<'))
-                    && inc[1..inc.len() - 1].eq_ignore_ascii_case("ZEngine.hlsl");
-                if !is_engine {
-                    return true;
-                }
-                i = line_end;
                 continue;
             }
+            // Block comment
+            if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(n);
+                continue;
+            }
+            // String literal
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < n && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i = (i + 1).min(n);
+                continue;
+            }
+            // Conservative check for non-engine #include directives
+            if bytes[i] == b'#' {
+                let line_start = i;
+                let mut line_end = i;
+                while line_end < n && bytes[line_end] != b'\n' {
+                    line_end += 1;
+                }
+                let line = &code[line_start..line_end];
+                if let Some(rest) = line[1..].trim_start().strip_prefix("include") {
+                    let inc = rest.trim();
+                    let is_engine = inc.len() >= 2
+                        && (inc.starts_with('"') || inc.starts_with('<'))
+                        && inc[1..inc.len() - 1].eq_ignore_ascii_case("ZEngine.hlsl");
+                    if !is_engine {
+                        return true;
+                    }
+                    i = line_end;
+                    continue;
+                }
+            }
+            // Word-boundary identifier check for `tint`
+            if bytes[i] == b't'
+                && i + 4 <= n
+                && &bytes[i..i + 4] == b"tint"
+                && (i == 0 || !is_ident(bytes[i - 1]))
+                && (i + 4 == n || !is_ident(bytes[i + 4]))
+            {
+                return true;
+            }
+            i += 1;
         }
-        // Word-boundary identifier check for `tint`
-        if bytes[i] == b't'
-            && i + 4 <= n
-            && &bytes[i..i + 4] == b"tint"
-            && (i == 0 || !is_ident(bytes[i - 1]))
-            && (i + 4 == n || !is_ident(bytes[i + 4]))
-        {
-            return true;
-        }
-        i += 1;
+        false
     }
-    false
-}
 
-/// Active keywords for a material over the keyword sets of all passes: per set, the first enabled one (or the
+    /// Active keywords for a material over the keyword sets of all passes: per set, the first enabled one (or the
     /// set's default).
     pub fn resolve_keywords(&self, enabled: &BTreeSet<String>) -> Vec<String> {
         resolve_sets(&self.keyword_sets, enabled)

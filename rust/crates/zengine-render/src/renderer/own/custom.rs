@@ -206,54 +206,53 @@ impl<B: OwnBackend> Context<'_, B> {
         let instanced = instanced && !skinned;
         let lightmapped = lightmap.is_some() && custom::own_code_has_lightmap(s, pass_desc);
         let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, 2u8, instanced, lightmapped, skinned);
-        let material = if let Some(found) =
-            self.customs.view.get(&key).and_then(|v| v.iter().find(|(k, _)| k == &r.keywords))
-        {
-            found.1.clone()
-        } else {
-            let mut active = custom::active_keywords(s, pass_idx, mat, &r.keywords);
-            if instanced {
-                active.push(custom::INSTANCING.to_owned());
-            }
-            if skinned {
-                active.push(custom::SKINNED.to_owned());
-            }
-            if lightmapped {
-                active.push(custom::LIGHTMAP.to_owned());
-            }
-            let stamp = self.shaders.stamp(self.db, &mat.shader);
-            let prog_key = custom::variant_key(&mat.shader, stamp, pass_idx, &active);
-            let (programs, errors, db) = (&mut self.customs.programs, &mut *self.errors, &*self.db);
-            let cp = custom_material::cached_program(programs, errors, prog_key, s, &active, || {
-                build::<B>(db, s, pass_idx, &active)
-            });
-            let mat_res = match cp {
-                Some(cp) => {
-                    let (instance, skin) = (cp.instance.filter(|_| instanced), cp.skin.filter(|_| skinned));
-                    let vertex = custom_material::vertex_kind(cp.inputs, instance, cp.lightmap, skin);
-                    let mut pkey = PipelineKey::with_id(cp.program.id, vertex, None, Some(DEPTH_FORMAT));
-                    pkey.deferred_gbuffer = true;
-                    pkey.reversed_z = true;
-                    let stencil = custom_material::set_pass_states(&mut pkey, s, mat, pass_idx, true);
-                    pkey.blend = Blend::Opaque;
-                    let (mut props, names) = custom::property_values(s, mat, None);
-                    let textures = self.property_textures(s, &names, &mut props)?;
-                    let has_lm = cp.lightmap.is_some();
-                    Some(Arc::new(CustomMaterial {
-                        passes: vec![PassDraw { program: cp, key: pkey, stencil }],
-                        props,
-                        textures,
-                        lightmap: has_lm,
-                        grab_views: Vec::new(),
-                        grabs: Vec::new(),
-                        feedback: None,
-                    }))
+        let material =
+            if let Some(found) = self.customs.view.get(&key).and_then(|v| v.iter().find(|(k, _)| k == &r.keywords)) {
+                found.1.clone()
+            } else {
+                let mut active = custom::active_keywords(s, pass_idx, mat, &r.keywords);
+                if instanced {
+                    active.push(custom::INSTANCING.to_owned());
                 }
-                None => None,
+                if skinned {
+                    active.push(custom::SKINNED.to_owned());
+                }
+                if lightmapped {
+                    active.push(custom::LIGHTMAP.to_owned());
+                }
+                let stamp = self.shaders.stamp(self.db, &mat.shader);
+                let prog_key = custom::variant_key(&mat.shader, stamp, pass_idx, &active);
+                let (programs, errors, db) = (&mut self.customs.programs, &mut *self.errors, &*self.db);
+                let cp = custom_material::cached_program(programs, errors, prog_key, s, &active, || {
+                    build::<B>(db, s, pass_idx, &active)
+                });
+                let mat_res = match cp {
+                    Some(cp) => {
+                        let (instance, skin) = (cp.instance.filter(|_| instanced), cp.skin.filter(|_| skinned));
+                        let vertex = custom_material::vertex_kind(cp.inputs, instance, cp.lightmap, skin);
+                        let mut pkey = PipelineKey::with_id(cp.program.id, vertex, None, Some(DEPTH_FORMAT));
+                        pkey.deferred_gbuffer = true;
+                        pkey.reversed_z = true;
+                        let stencil = custom_material::set_pass_states(&mut pkey, s, mat, pass_idx, true);
+                        pkey.blend = Blend::Opaque;
+                        let (mut props, names) = custom::property_values(s, mat, None);
+                        let textures = self.property_textures(s, &names, &mut props)?;
+                        let has_lm = cp.lightmap.is_some();
+                        Some(Arc::new(CustomMaterial {
+                            passes: vec![PassDraw { program: cp, key: pkey, stencil }],
+                            props,
+                            textures,
+                            lightmap: has_lm,
+                            grab_views: Vec::new(),
+                            grabs: Vec::new(),
+                            feedback: None,
+                        }))
+                    }
+                    None => None,
+                };
+                self.customs.view.entry(key).or_default().push((r.keywords.clone(), mat_res.clone()));
+                mat_res
             };
-            self.customs.view.entry(key).or_default().push((r.keywords.clone(), mat_res.clone()));
-            mat_res
-        };
         let Some(material) = material else { return Ok(None) };
         let lightmap = lightmap.filter(|_| material.lightmap);
         self.drawn_with(s, mat, r, instanced, material, lightmap).map(Some)
