@@ -7,11 +7,16 @@ use std::ops::{BitOr, Range};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
     R8Unorm,
+    Rg8Unorm,
     Rgba8Unorm,
     Rgba8UnormSrgb,
     Bgra8Unorm,
     Bgra8UnormSrgb,
+    R16Float,
+    Rg16Float,
     Rgba16Float,
+    /// Three 11/11/10-bit unsigned floats (no sign, no alpha): 4 B/px HDR targets and storage images.
+    R11G11B10Float,
     /// Three 9-bit mantissas sharing a 5-bit exponent (no sign, no alpha): lightmaps, half of Rgba16Float.
     Rgb9e5,
     R32Float,
@@ -46,10 +51,13 @@ impl Format {
     pub fn block(self) -> (u32, u32) {
         match self {
             Format::R8Unorm => (1, 1),
+            Format::Rg8Unorm | Format::R16Float => (2, 1),
             Format::Rgba8Unorm
             | Format::Rgba8UnormSrgb
             | Format::Bgra8Unorm
             | Format::Bgra8UnormSrgb
+            | Format::Rg16Float
+            | Format::R11G11B10Float
             | Format::Rgb9e5
             | Format::R32Float
             | Format::R32Uint

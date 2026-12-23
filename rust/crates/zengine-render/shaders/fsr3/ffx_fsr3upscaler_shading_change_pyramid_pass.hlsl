@@ -30,13 +30,72 @@
 #include "ffx_fsr3upscaler_callbacks_hlsl.h"
 #include "ffx_fsr3upscaler_common.h"
 #include "ffx_fsr3upscaler_shading_change_pyramid.h"
-[[vk::image_format("rgba16f")]] RWTexture2D<float4> level : register(u0);
+#ifdef ZENGINE_FSR3_COMPACT
+[[vk::image_format("rg16f")]] RWTexture2D<float2> mip0 : register(u0);
+[[vk::image_format("rg16f")]] RWTexture2D<float2> mip1 : register(u1);
+[[vk::image_format("rg16f")]] RWTexture2D<float2> mip2 : register(u2);
+#define SH_STORE(tex, p, v) tex[p] = (v)
+#else
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> mip0 : register(u0);
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> mip1 : register(u1);
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> mip2 : register(u2);
+#define SH_STORE(tex, p, v) tex[p] = float4((v), 0.0, 0.0)
+#endif
+
+groupshared float2 s_sh[8][8];
+
+float2 ShLoadMip0(uint2 p0) {
+    float2 p = float2(p0 * 2);
+    return 0.25 * (SpdLoadSourceImage(p, 0).xy + SpdLoadSourceImage(p + float2(1, 0), 0).xy
+        + SpdLoadSourceImage(p + float2(0, 1), 0).xy + SpdLoadSourceImage(p + float2(1, 1), 0).xy);
+}
+
+// Single-pass 3-level SPD for shading_mips[0..3] (16x16 -> 8x8 -> 4x4 per workgroup, G-16.1).
 [numthreads(8,8,1)]
-void CS(uint2 id : SV_DispatchThreadID) {
-    uint w,h;
-    level.GetDimensions(w,h);
-    if (any(id >= uint2(w,h))) return;
-    float2 p = id * 2;
-    level[id] = 0.25 * (SpdLoadSourceImage(p,0) + SpdLoadSourceImage(p + float2(1,0),0)
-        + SpdLoadSourceImage(p + float2(0,1),0) + SpdLoadSourceImage(p + float2(1,1),0));
+void CS(uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID) {
+    uint2 s0, s1, s2;
+    mip0.GetDimensions(s0.x, s0.y);
+    mip1.GetDimensions(s1.x, s1.y);
+    mip2.GetDimensions(s2.x, s2.y);
+
+    uint2 base0 = gid * 16 + gtid * 2;
+    float2 v1 = float2(0.0, 0.0);
+    if (all(base0 < s0)) {
+        float2 v00 = ShLoadMip0(base0);
+        SH_STORE(mip0, base0, v00);
+        bool rx = (base0.x + 1) < s0.x;
+        bool ry = (base0.y + 1) < s0.y;
+        float2 v10 = v00;
+        if (rx) {
+            v10 = ShLoadMip0(base0 + uint2(1, 0));
+            SH_STORE(mip0, base0 + uint2(1, 0), v10);
+        }
+        float2 v01 = v00;
+        if (ry) {
+            v01 = ShLoadMip0(base0 + uint2(0, 1));
+            SH_STORE(mip0, base0 + uint2(0, 1), v01);
+        }
+        float2 v11 = rx ? (ry ? ShLoadMip0(base0 + uint2(1, 1)) : v10) : v01;
+        if (rx && ry) {
+            SH_STORE(mip0, base0 + uint2(1, 1), v11);
+        }
+        v1 = 0.25 * (v00 + v10 + v01 + v11);
+        uint2 p1 = gid * 8 + gtid;
+        if (all(p1 < s1)) {
+            SH_STORE(mip1, p1, v1);
+        }
+    }
+    s_sh[gtid.y][gtid.x] = v1;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gtid.x < 4 && gtid.y < 4) {
+        uint2 p2 = gid * 4 + gtid;
+        if (all(p2 < s2)) {
+            uint2 lim1 = min(uint2(8, 8), s1 - gid * 8) - 1;
+            uint2 q = gtid * 2;
+            uint2 q1 = min(q + 1, lim1);
+            float2 v2 = 0.25 * (s_sh[q.y][q.x] + s_sh[q.y][q1.x] + s_sh[q1.y][q.x] + s_sh[q1.y][q1.x]);
+            SH_STORE(mip2, p2, v2);
+        }
+    }
 }

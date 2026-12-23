@@ -531,6 +531,9 @@ struct Inner {
     set_layouts: Mutex<HashMap<Vec<Binding>, Arc<SetLayout>>>,
     pipeline_layouts: Mutex<HashMap<(u64, u64, bool), vk::PipelineLayout>>,
     bindless: Option<BindlessState>,
+    /// True when `shaderStorageImageExtendedFormats` and storage-image support for `R8`/`R16F`/`RG16F`/`B10G11R11`
+    /// are available on this adapter (G-16.1).
+    compact_storage: bool,
     samplers: Mutex<SamplerState>,
     /// Ids of views, buffers and layouts: unlike handles they are never reused.
     next_id: AtomicU64,
@@ -563,11 +566,15 @@ impl Inner {
     fn format(&self, f: Format) -> vk::Format {
         match f {
             Format::R8Unorm => vk::Format::R8_UNORM,
+            Format::Rg8Unorm => vk::Format::R8G8_UNORM,
             Format::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
             Format::Rgba8UnormSrgb => vk::Format::R8G8B8A8_SRGB,
             Format::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
             Format::Bgra8UnormSrgb => vk::Format::B8G8R8A8_SRGB,
+            Format::R16Float => vk::Format::R16_SFLOAT,
+            Format::Rg16Float => vk::Format::R16G16_SFLOAT,
             Format::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+            Format::R11G11B10Float => vk::Format::B10G11R11_UFLOAT_PACK32,
             Format::Rgb9e5 => vk::Format::E5B9G9R9_UFLOAT_PACK32,
             Format::R32Float => vk::Format::R32_SFLOAT,
             Format::Rg32Float => vk::Format::R32G32_SFLOAT,
@@ -1091,6 +1098,7 @@ impl Device {
                 multi_draw,
                 null_descriptors,
                 bindless_limit,
+                compact_storage,
             } = parts;
             let bindless = if bindless_limit > 0 { Some(BindlessState::new(&device, bindless_limit)?) } else { None };
             let (constants_layout, samplers_layout, base_layout) = layouts;
@@ -1141,6 +1149,7 @@ impl Device {
                 set_layouts: Mutex::default(),
                 pipeline_layouts: Mutex::default(),
                 bindless,
+                compact_storage,
                 samplers: Mutex::default(),
                 next_id: AtomicU64::new(1),
                 depth_stencil,
@@ -1349,6 +1358,22 @@ impl Device {
                 } else {
                     vk::Format::D32_SFLOAT_S8_UINT
                 };
+            let compact_formats = [
+                vk::Format::R8_UNORM,
+                vk::Format::R16_SFLOAT,
+                vk::Format::R16G16_SFLOAT,
+                vk::Format::B10G11R11_UFLOAT_PACK32,
+            ];
+            let compact_req = vk::FormatFeatureFlags::STORAGE_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+            let compact_storage = core.shader_storage_image_extended_formats == vk::TRUE
+                && compact_formats.iter().all(|&f| {
+                    instance
+                        .get_physical_device_format_properties(physical, f)
+                        .optimal_tiling_features
+                        .contains(compact_req)
+                });
             let scratch_align = (scratch.min_acceleration_structure_scratch_offset_alignment as u64).max(1);
             let rays = ray_queries.then_some(scratch_align);
             Ok(DeviceParts {
@@ -1363,6 +1388,7 @@ impl Device {
                 multi_draw,
                 null_descriptors,
                 bindless_limit,
+                compact_storage,
             })
         }
     }
@@ -2379,6 +2405,10 @@ impl Device {
         self.inner.bindless.is_some()
     }
 
+    pub fn compact_storage(&self) -> bool {
+        self.inner.compact_storage
+    }
+
     pub fn bindless_index(&self, v: &View) -> Option<u32> {
         let bindless = self.inner.bindless.as_ref()?;
         if v.inner.sampled == vk::ImageView::null() || v.desc().dimension != Dimension::D2 || v.inner.layers.len() != 1
@@ -2485,6 +2515,8 @@ struct DeviceParts {
     null_descriptors: bool,
     /// Persistent bindless sampled-image limit (0 when unsupported).
     bindless_limit: u32,
+    /// Extended compact storage image formats (`R8`, `R16F`, `RG16F`, `B10G11R11`) supported.
+    compact_storage: bool,
 }
 
 /// Atomically writes `cache` to `path` (temp file + rename so concurrent processes cannot corrupt it).

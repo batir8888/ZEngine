@@ -51,15 +51,20 @@ impl<B: OwnBackend> Clone for CmdTarget<B> {
     }
 }
 
-/// Reusable scratch resources for in-place `Blit(src == dst)` copies and fullscreen `Blit` quads.
+/// Maximum number of idle temporary render targets kept in [`CmdScratch::temp_pool`] across frames (G-16.2).
+const MAX_TEMP_RT_POOL: usize = 16;
+
+/// Reusable scratch resources for in-place `Blit(src == dst)` copies, fullscreen `Blit` quads, and pooled temporary
+/// render targets for `GetTemporaryRT` / `ReleaseTemporaryRT` (G-16.2).
 pub(super) struct CmdScratch<B: OwnBackend> {
     copy: Option<(Arc<B::View>, Format, u32, u32)>,
     quad: Option<Arc<Mesh>>,
+    temp_pool: Vec<RenderTarget>,
 }
 
 impl<B: OwnBackend> Default for CmdScratch<B> {
     fn default() -> Self {
-        Self { copy: None, quad: None }
+        Self { copy: None, quad: None, temp_pool: Vec::new() }
     }
 }
 
@@ -83,6 +88,29 @@ impl<B: OwnBackend> CmdScratch<B> {
 
     fn ensure_quad(&mut self) -> Arc<Mesh> {
         self.quad.get_or_insert_with(|| Arc::new(create_builtin_mesh("Quad").expect("builtin Quad"))).clone()
+    }
+
+    /// Borrows a pooled temporary render target of `(width, height)`, allocating a new one only on a miss (G-16.2).
+    pub(super) fn acquire_temp(&mut self, device: &B::Device, width: u32, height: u32) -> Result<RenderTarget, String> {
+        let (w, h) = (width.max(1), height.max(1));
+        if let Some(idx) = self.temp_pool.iter().position(|rt| rt.width == w && rt.height == h) {
+            return Ok(self.temp_pool.swap_remove(idx));
+        }
+        render_target::<B>(device, w, h)
+    }
+
+    /// Returns a released temporary render target to the pool for reuse on subsequent frames (G-16.2).
+    pub(super) fn release_temp(&mut self, rt: RenderTarget) {
+        if self.temp_pool.len() < MAX_TEMP_RT_POOL {
+            self.temp_pool.push(rt);
+        }
+    }
+
+    /// Returns any unreleased temporary render targets at the end of a view/execution back to the pool.
+    pub(super) fn reclaim_temps(&mut self, temps: &mut FastMap<i32, RenderTarget>) {
+        for (_, rt) in temps.drain() {
+            self.release_temp(rt);
+        }
     }
 }
 
@@ -254,31 +282,42 @@ fn draw_custom_quad_or_mesh<B: OwnBackend>(
         };
         cm
     };
-    let (mut props, names) = crate::custom::property_values(&shader_asset, mat, props_block);
-    let mut custom_textures = {
-        let mut custom_cx = custom::Context {
-            device: cx.device,
-            db: cx.db,
-            shaders: cx.shaders,
-            errors: cx.shader_errors,
-            textures: cx.textures,
-            customs: cx.custom,
-            samplers: cx.by_texture,
-            linear: cx.samplers.linear,
-            list: cx.list,
-            virtual_textures: cx.virtual_textures,
+    // Reuse the cached `CustomMaterial` properties and textures directly when no per-draw `props_block` overrides
+    // them (G-16.2), avoiding redundant JSON/property parsing and texture lookups.
+    let override_props;
+    let override_textures;
+    let (props, custom_textures): (&[f32], &custom::CustomTextures<B>) = if props_block.is_some() {
+        let (mut p, names) = crate::custom::property_values(&shader_asset, mat, props_block);
+        let mut texs = {
+            let mut custom_cx = custom::Context {
+                device: cx.device,
+                db: cx.db,
+                shaders: cx.shaders,
+                errors: cx.shader_errors,
+                textures: cx.textures,
+                customs: cx.custom,
+                samplers: cx.by_texture,
+                linear: cx.samplers.linear,
+                list: cx.list,
+                virtual_textures: cx.virtual_textures,
+            };
+            custom_cx.property_textures(&shader_asset, &names, &mut p)?
         };
-        custom_cx.property_textures(&shader_asset, &names, &mut props)?
+        if override_main_tex.is_some()
+            && let Some(ti) = shader_asset.texture_index("_MainTex")
+        {
+            let reg = 4 + ti as u32;
+            texs.retain(|(r, ..)| *r != reg);
+        }
+        override_props = p;
+        override_textures = texs;
+        (&override_props, &override_textures)
+    } else {
+        (&custom_mat.props, &custom_mat.textures)
     };
-    if override_main_tex.is_some()
-        && let Some(ti) = shader_asset.texture_index("_MainTex")
-    {
-        let reg = 4 + ti as u32;
-        custom_textures.retain(|(r, ..)| *r != reg);
-    }
     let black_view = cx.custom.black(cx.device)?;
     let black = black_view.as_own::<B>().ok_or("a texture of another renderer")?;
-    let (mut binds, mut samplers) = custom_binds::<B>(&cx.samplers, black, &custom_textures)?;
+    let (mut binds, mut samplers) = custom_binds::<B>(&cx.samplers, black, custom_textures)?;
     cx.scene_views.bind(&mut binds);
     if let Some(src) = override_main_tex {
         if let Some(ti) = shader_asset.texture_index("_MainTex") {
@@ -297,7 +336,7 @@ fn draw_custom_quad_or_mesh<B: OwnBackend>(
     cx.list.set_targets(&[&dst.color], if is_blit { None } else { dst.depth.as_deref() });
     cx.list.set_constants(0, bytemuck::bytes_of(frame_cb))?;
     cx.list.set_constants(1, bytemuck::bytes_of(object_cb))?;
-    cx.list.set_constants(2, bytemuck::cast_slice(&props))?;
+    cx.list.set_constants(2, bytemuck::cast_slice(props))?;
     cx.list.set_samplers(&samplers)?;
     cx.list.set_resources(&binds)?;
     cx.list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
@@ -447,11 +486,16 @@ pub(super) fn execute_buffer<B: OwnBackend>(
                 let (dw, dh) = cx.camera_target.as_ref().map_or((256, 256), |t| (t.width, t.height));
                 let w = if *width > 0 { *width as u32 } else { dw.max(1) };
                 let h = if *height > 0 { *height as u32 } else { dh.max(1) };
-                let rt = render_target::<B>(cx.device, w, h)?;
+                if let Some(old) = cx.temps.remove(name_id) {
+                    cx.scratch.release_temp(old);
+                }
+                let rt = cx.scratch.acquire_temp(cx.device, w, h)?;
                 cx.temps.insert(*name_id, rt);
             }
             RenderCommand::ReleaseTemporaryRT { name_id } => {
-                cx.temps.remove(name_id);
+                if let Some(rt) = cx.temps.remove(name_id) {
+                    cx.scratch.release_temp(rt);
+                }
             }
             RenderCommand::SetRenderTarget { color } => {
                 let t = resolve_target(cx, &active, color)?;

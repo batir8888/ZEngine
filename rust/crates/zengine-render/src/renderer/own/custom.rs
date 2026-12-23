@@ -359,7 +359,7 @@ impl<B: OwnBackend> Context<'_, B> {
         })?;
         let skin = cp.skin.filter(|_| skinned);
         let vertex = custom_material::vertex_kind(cp.inputs, None, None, skin);
-        let mut pkey = PipelineKey::with_id(cp.program.id, vertex, Some(HDR_FORMAT), Some(DEPTH_FORMAT));
+        let mut pkey = PipelineKey::with_id(cp.program.id, vertex, Some(Format::Rg16Float), Some(DEPTH_FORMAT));
         pkey.depth_mode = DepthMode::Compare(rhi::Compare::LessEqual, false);
         if mat.double_sided {
             pkey.cull = rhi::Cull::None;

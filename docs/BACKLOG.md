@@ -94,13 +94,6 @@
 - **G-15.4.** Оптимизировать рендер тайлмапов (`tilemaps.rs`, `emit_cell`/`rebuild_chunk`/`append_tilemap`, стр. 99–184, 230–299): добавить чанкинг и фрустум-отсечение для изометрических и гекс-тайлмапов (сейчас аллокация и O(N log N) сортировка всех клеток каждый кадр); не пересобирать все 256 клеток прямоугольного чанка каждый кадр из-за одного анимированного тайла (`db.load_texture` + `3× powf` на клетку); перейти на dirty-чанки, матрицу трансформа в шейдере (без запекания `world` в вершины) и retained GPU-буферы.
 - **G-15.5.** Оптимизировать зонды отражений и префильтрацию неба (`reflection_probes.rs`, `draw_probe`/`prefilter_probe`, стр. 151–222; `scene/mod.rs`, стр. 1654–1659; `environment.rs`, стр. 88–108; `zengine-gi-data/src/sky.rs`, стр. 146–274; `resources.rs`, стр. 572–585): добавить time-slicing 6 граней `draw_probe` без CPU-блокировок на `scene_fences`, 13 submit'ов и ~150 временных GPU view в `prefilter_probe` (рисовать напрямую в слои cube/array); распараллелить или перенести на GPU префильтрацию неба, заменить сырые `std::thread::spawn` на `JobSystem` и убрать пересоздание текстуры с отдельным submit в `sky_texture`.
 
-### G-16. FSR 3.1, `FastTaa`, пост-обработка и `CommandBuffer`
-
-Статус: открыто.
-
-- **G-16.1.** Сократить bandwidth и проходы FSR 3.1 / `FastTaa` / SSAO (`renderer/own/temporal.rs`, `History::new`/`resolve`, стр. 182–201, 241, 286–295, 307–325; `renderer/own/post.rs`, стр. 495–562, 630–637, 751–788): перевести ~22 буфера FSR 3.1 и `ao_a`/`ao_b` с `Rgba16Float` (8 Б/пикс) на компактные форматы (`R8Unorm`/`R16Float`/`Rg16Float`/`R11G11B10Float`); заменить ~10 последовательных `Kernel::Reduce` на SPD, не перезаливать `Constants` CB и сэмплеры на каждый из ~20 dispatch, убрать render-pass `clear` для `locks`; в `fast_taa` перейти на ping-pong вместо полноэкранной `copy_texture`.
-- **G-16.2.** Добавить пул временных рендер-таргетов в `CommandBuffer` (`renderer/own/command_buffer.rs`, `execute_cmd`/`draw_custom_quad_or_mesh`, стр. 252–272, 446–455): `GetTemporaryRT` сейчас каждый кадр создаёт и уничтожает GPU-текстуру, а `draw_custom_quad_or_mesh` дважды парсит свойства кастомного шейдера.
-
 ### G-17. Загрузка/стриминг текстур, кастомные шейдеры, лайтмапы, VT и кэш PSO
 
 Статус: открыто.

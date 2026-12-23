@@ -70,7 +70,7 @@ pub(super) fn motion<B: OwnBackend>(
     cb.prev_view_proj = crate::cb::mat(&h.prev_vp);
     cb.v[36..38].copy_from_slice(&[h.size[0] as f32, h.size[1] as f32]);
     let mut fs = super::super::post::Fullscreen::<B> { device, pipelines, sampler };
-    fs.pass(list, &shaders.camera, &h.motion, HDR_FORMAT, &cb, &[None, None, Some(sampled)])?;
+    fs.pass(list, &shaders.camera, &h.motion, Format::Rg16Float, &cb, &[None, None, Some(sampled)])?;
     list.set_targets(&[&h.motion], Some(depth));
     list.set_constants(0, bytemuck::bytes_of(frame))?;
     let mut current = FastMap::with_capacity_and_hasher(h.objects.len(), Default::default());
@@ -252,7 +252,7 @@ pub(super) fn motion<B: OwnBackend>(
             list.set_constants(3, bytemuck::bytes_of(&cb))?;
             custom_cb_bound = false;
         }
-        let mut key = PipelineKey::with_id(program.id, vertex, Some(HDR_FORMAT), Some(DEPTH_FORMAT));
+        let mut key = PipelineKey::with_id(program.id, vertex, Some(Format::Rg16Float), Some(DEPTH_FORMAT));
         key.depth_mode = DepthMode::Compare(Compare::Equal, false);
         if draw.mat.double_sided {
             key.cull = rhi::Cull::None;
@@ -317,8 +317,12 @@ pub(super) fn motion<B: OwnBackend>(
             custom_cb_bound = false;
         }
         if !sprite_pipe_bound {
-            let mut key =
-                PipelineKey::with_id(shaders.sprite.id, VertexKind::SpriteMotion, Some(HDR_FORMAT), Some(DEPTH_FORMAT));
+            let mut key = PipelineKey::with_id(
+                shaders.sprite.id,
+                VertexKind::SpriteMotion,
+                Some(Format::Rg16Float),
+                Some(DEPTH_FORMAT),
+            );
             key.depth_mode = DepthMode::Test;
             key.cull = rhi::Cull::None;
             list.set_pipeline(pipelines.get(device, &shaders.sprite, &key)?);

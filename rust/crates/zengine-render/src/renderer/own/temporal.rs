@@ -44,10 +44,13 @@ impl<B: OwnBackend> Programs<B> {
             })
             .collect::<Result<_, String>>()?;
         #[cfg(not(target_os = "emscripten"))]
+        let defines: Vec<String> =
+            if device.compact_storage() { vec!["ZENGINE_FSR3_COMPACT=1".to_owned()] } else { Vec::new() };
+        #[cfg(not(target_os = "emscripten"))]
         let pipelines = fsr3::KERNELS
             .iter()
             .map(|src| {
-                let (code, _) = B::compile_stage(src, "CS", Stage::Compute, &[])?;
+                let (code, _) = B::compile_stage(src, "CS", Stage::Compute, &defines)?;
                 device.create_compute_pipeline(&code)
             })
             .collect::<Result<_, String>>()?;
@@ -126,6 +129,8 @@ pub(super) struct History<B: OwnBackend> {
     far: Image<B>,
     luma: [Image<B>; 2],
     luma_mips: Vec<Image<B>>,
+    /// Unique 1x1 dummy UAV views for unused trailing SPD mip slots (`u1..u5`, G-16.1).
+    spd_dummy: [Image<B>; 5],
     shading_mips: [Image<B>; 3],
     shading: Image<B>,
     masks: Image<B>,
@@ -146,22 +151,45 @@ fn image<B: OwnBackend>(device: &B::Device, size: [u32; 2], format: Format) -> R
     Ok(Arc::new(device.create_view(&tex, &whole(&desc))?))
 }
 
+fn image_usage<B: OwnBackend>(
+    device: &B::Device,
+    size: [u32; 2],
+    format: Format,
+    usage: Usage,
+) -> Result<Image<B>, String> {
+    let desc = TextureDesc::d2(size[0], size[1], format, usage);
+    let tex = device.create_texture(&desc)?;
+    Ok(Arc::new(device.create_view(&tex, &whole(&desc))?))
+}
+
 impl<B: OwnBackend> History<B> {
     pub(super) fn new(device: &B::Device, size: [u32; 4], camera: (u64, u64)) -> Result<Self, String> {
         let [w, h, dw, dh] = size;
         let low = [w, h];
         let high = [dw, dh];
         let half = [(w / 2).max(1), (h / 2).max(1)];
+        let compact = device.compact_storage();
         let hdr = |s| image::<B>(device, s, HDR_FORMAT);
+        let r8 = |s| image::<B>(device, s, if compact { Format::R8Unorm } else { HDR_FORMAT });
+        let r16 = |s| image::<B>(device, s, if compact { Format::R16Float } else { HDR_FORMAT });
+        let rg16 = |s| image::<B>(device, s, if compact { Format::Rg16Float } else { HDR_FORMAT });
+        let storage_only = Usage::SAMPLED | Usage::STORAGE;
         let mut luma_mips = Vec::new();
         let mut level = half;
         loop {
-            luma_mips.push(hdr(level)?);
+            luma_mips.push(image_usage::<B>(device, level, HDR_FORMAT, storage_only)?);
             if level == [1, 1] {
                 break;
             }
             level = level.map(|n| n.div_ceil(2));
         }
+        let spd_dummy = [
+            image_usage::<B>(device, [1, 1], HDR_FORMAT, storage_only)?,
+            image_usage::<B>(device, [1, 1], HDR_FORMAT, storage_only)?,
+            image_usage::<B>(device, [1, 1], HDR_FORMAT, storage_only)?,
+            image_usage::<B>(device, [1, 1], HDR_FORMAT, storage_only)?,
+            image_usage::<B>(device, [1, 1], HDR_FORMAT, storage_only)?,
+        ];
         Ok(Self {
             size,
             camera,
@@ -179,24 +207,35 @@ impl<B: OwnBackend> History<B> {
             batches: Vec::new(),
             reconstructed: device
                 .create_buffer(u64::from(w) * u64::from(h) * 4, rhi::BufferUsage::STORAGE | rhi::BufferUsage::READ)?,
-            motion: hdr(low)?,
-            opaque: hdr(low)?,
-            dilated_mv: hdr(low)?,
-            dilated_depth: image::<B>(device, low, Format::R32Float)?,
-            far: hdr(low)?,
-            luma: [hdr(low)?, hdr(low)?],
+            motion: image_usage::<B>(device, low, Format::Rg16Float, Usage::SAMPLED | Usage::RENDER_TARGET)?,
+            opaque: image_usage::<B>(device, low, HDR_FORMAT, Usage::SAMPLED | Usage::RENDER_TARGET)?,
+            dilated_mv: rg16(low)?,
+            dilated_depth: image_usage::<B>(device, low, Format::R32Float, storage_only)?,
+            far: r16(low)?,
+            luma: [r16(low)?, r16(low)?],
             luma_mips,
-            shading_mips: [hdr(half)?, hdr(half.map(|n| n.div_ceil(2)))?, hdr(half.map(|n| n.div_ceil(4)))?],
-            shading: hdr(half)?,
-            masks: hdr(low)?,
-            composition: hdr(low)?,
-            dilated_masks: hdr(low)?,
-            locks: image::<B>(device, high, Format::R32Float)?,
-            accumulation: [hdr(low)?, hdr(low)?],
+            spd_dummy,
+            shading_mips: [rg16(half)?, rg16(half.map(|n| n.div_ceil(2)))?, rg16(half.map(|n| n.div_ceil(4)))?],
+            shading: r8(half)?,
+            masks: r8(low)?,
+            composition: r8(low)?,
+            dilated_masks: image_usage::<B>(device, low, Format::Rgba8Unorm, storage_only)?,
+            locks: image_usage::<B>(
+                device,
+                high,
+                if compact { Format::R8Unorm } else { Format::R32Float },
+                storage_only,
+            )?,
+            accumulation: [r8(low)?, r8(low)?],
             luma_history: [hdr(low)?, hdr(low)?],
-            instability: hdr(low)?,
+            instability: r16(low)?,
             color_history: [hdr(high)?, hdr(high)?],
-            output: hdr(high)?,
+            output: image_usage::<B>(
+                device,
+                high,
+                if compact { Format::R11G11B10Float } else { HDR_FORMAT },
+                storage_only,
+            )?,
             unit_exposure: hdr([1, 1])?,
         })
     }
@@ -238,7 +277,6 @@ impl<B: OwnBackend> History<B> {
             }
             list.clear(&self.unit_exposure, [1.0; 4]);
         }
-        list.clear(&self.locks, [0.0; 4]);
         let m = &projection.m;
         let cb = Constants {
             render: low,
@@ -276,6 +314,11 @@ impl<B: OwnBackend> History<B> {
         fn tex<'a, V, Buf, Acc>(v: &'a Arc<V>) -> Bind<'a, V, Buf, Acc> {
             Bind::Texture(v)
         }
+        // Upload the shared `cbFSR3Upscaler` constants (`b0`) and bind the compute samplers once for all dispatches
+        // in `resolve` instead of re-uploading and rebinding on every kernel (G-16.1).
+        list.set_pipeline(&shaders.pipelines[Kernel::ClearDepth as usize]);
+        list.set_constants(0, bytemuck::bytes_of(&cb))?;
+        list.set_samplers(&[shaders.point, shaders.linear])?;
         let mut run = |kernel: Kernel,
                        size: [u32; 2],
                        group: u32,
@@ -284,17 +327,16 @@ impl<B: OwnBackend> History<B> {
                        extra: &[u32]|
          -> Result<(), String> {
             list.set_pipeline(&shaders.pipelines[kernel as usize]);
-            list.set_constants(0, bytemuck::bytes_of(&cb))?;
             if !extra.is_empty() {
                 list.set_constants(1, bytemuck::cast_slice(extra))?;
             }
             list.set_resources(reads)?;
             list.set_storage(writes)?;
-            list.set_samplers(&[shaders.point, shaders.linear])?;
             list.dispatch(size[0].div_ceil(group), size[1].div_ceil(group), 1);
             Ok(())
         };
-        run(Kernel::ClearDepth, low, 8, &[], &[buffer()], &[])?;
+        // Clears `reconstructed` (render size) and `locks` (display size) in one compute dispatch (no render-pass clear).
+        run(Kernel::ClearDepth, high, 8, &[], &[buffer(), tex(&self.locks)], &[])?;
         run(
             Kernel::Prepare,
             low,
@@ -303,26 +345,52 @@ impl<B: OwnBackend> History<B> {
             &[tex(&self.dilated_mv), tex(&self.dilated_depth), buffer(), tex(&self.far), tex(&self.luma[next])],
             &[],
         )?;
-        run(Kernel::Luma, half, 8, &[tex(&self.luma[next]), tex(&self.far)], &[tex(&self.luma_mips[0])], &[])?;
+        // Multi-level SPD luma pyramid: writes up to 6 mip levels per dispatch (2 dispatches at 1080p/4K instead of ~11).
+        let spd_slot = |start: usize, k: usize| -> OwnBind<'_, B> {
+            if let Some(m) = self.luma_mips.get(start + k) { tex(m) } else { tex(&self.spd_dummy[k - 1]) }
+        };
+        let first_count = self.luma_mips.len().min(6);
+        let first_writes =
+            [spd_slot(0, 0), spd_slot(0, 1), spd_slot(0, 2), spd_slot(0, 3), spd_slot(0, 4), spd_slot(0, 5)];
+        run(
+            Kernel::Luma,
+            half,
+            32,
+            &[tex(&self.luma[next]), tex(&self.far)],
+            &first_writes,
+            &[first_count as u32, 0, 0, 0],
+        )?;
+        let mut written = first_count;
         let mut level = half;
-        for pair in self.luma_mips.windows(2) {
+        for _ in 0..first_count {
             level = level.map(|n| n.div_ceil(2));
-            run(Kernel::Reduce, level, 8, &[tex(&pair[0])], &[tex(&pair[1])], &[])?;
+        }
+        while written < self.luma_mips.len() {
+            let count = (self.luma_mips.len() - written).min(6);
+            let writes = [
+                spd_slot(written, 0),
+                spd_slot(written, 1),
+                spd_slot(written, 2),
+                spd_slot(written, 3),
+                spd_slot(written, 4),
+                spd_slot(written, 5),
+            ];
+            run(Kernel::Reduce, level, 32, &[tex(&self.luma_mips[written - 1])], &writes, &[count as u32, 0, 0, 0])?;
+            written += count;
+            for _ in 0..count {
+                level = level.map(|n| n.div_ceil(2));
+            }
         }
         let exposure = &self.unit_exposure;
+        // Single-pass 3-level SPD for shading_mips[0..3] (zero Reduce dispatches).
         run(
             Kernel::ShadingPyramid,
             half,
-            8,
+            16,
             &[tex(&self.luma[next]), tex(&self.luma[prev]), tex(&self.dilated_mv), tex(exposure)],
-            &[tex(&self.shading_mips[0])],
+            &self.shading_mips.each_ref().map(tex),
             &[],
         )?;
-        level = half;
-        for pair in self.shading_mips.windows(2) {
-            level = level.map(|n| n.div_ceil(2));
-            run(Kernel::Reduce, level, 8, &[tex(&pair[0])], &[tex(&pair[1])], &[])?;
-        }
         run(Kernel::Shading, half, 8, &self.shading_mips.each_ref().map(tex), &[tex(&self.shading)], &[])?;
         run(
             Kernel::Reactive,
@@ -443,8 +511,9 @@ mod tests {
         renderer.render_scene(&mut db, &mut scene, &vp, &mut target);
         let history = target.temporal.as_ref().unwrap().downcast_ref::<History<B>>().unwrap();
         let velocity = renderer.device.read_back(&history.motion).unwrap();
+        let stride = history.motion.desc().format.block().0 as usize;
         let x_at = |x, y| {
-            let i: usize = (y * 64 + x) * 8;
+            let i: usize = (y * 64 + x) * stride;
             u16::from_le_bytes([velocity[i], velocity[i + 1]])
         };
         // A half-unit translation in a four-unit orthographic frustum: +/-0.125 UV as binary16.

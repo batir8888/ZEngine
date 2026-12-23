@@ -1800,6 +1800,7 @@ impl<B: OwnBackend> State<B> {
             }
         }
         timers.end(&mut list, span);
+        cmd_scratch.reclaim_temps(&mut cmd_temps);
         cpu_track("CPU.PostProcess", post_start);
         if let Some(c) = viewport_copy_out.take() {
             list.copy_texture_rect(&c.src, c.from, &c.dst, c.to, c.size);
@@ -1909,6 +1910,7 @@ impl<B: OwnBackend> State<B> {
             temps: &mut temps,
         };
         command_buffer::execute_buffer(&mut cx, "Immediate", cb)?;
+        cmd_scratch.reclaim_temps(&mut temps);
         device.submit(list)?;
         Ok(())
     }

@@ -236,9 +236,13 @@ pub fn precompile_with_translators(
             jobs.push((builtin.clone(), entry.to_owned(), stage, Vec::new(), false));
         }
     }
-    for (source, entry) in culling_kernels().into_iter().chain(cascade_kernels()).chain(crate::renderer::fsr3_kernels())
-    {
+    for (source, entry) in culling_kernels().into_iter().chain(cascade_kernels()) {
         jobs.push((Arc::new(source), entry.to_owned(), Stage::Compute, Vec::new(), false));
+    }
+    let fsr3_defines =
+        if !outputs.wgsl && !outputs.glsl { vec!["ZENGINE_FSR3_COMPACT=1".to_owned()] } else { Vec::new() };
+    for (source, entry) in crate::renderer::fsr3_kernels() {
+        jobs.push((Arc::new(source), entry.to_owned(), Stage::Compute, fsr3_defines.clone(), false));
     }
     let mut library = ShaderLibrary::default();
     let mut by_shader: BTreeMap<&str, Vec<&Material>> = BTreeMap::new();

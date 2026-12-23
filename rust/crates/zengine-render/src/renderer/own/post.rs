@@ -9,22 +9,25 @@ use crate::renderer::frame;
 use crate::rhi;
 use crate::target::ExposureHistory;
 
-/// Per-`RenderTarget` history buffer for lightweight single-pass `Antialiasing::FastTaa`.
+/// Per-`RenderTarget` ping-pong history buffers for lightweight single-pass `Antialiasing::FastTaa` (G-16.1:
+/// 2-MRT output writes resolved display color + clean history in one pass with zero fullscreen `copy_texture`).
 pub(super) struct FastTaaHistory<B: OwnBackend> {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) camera: u64,
     pub(super) frame: u32,
     pub(super) valid: bool,
-    pub(super) srgb: B::View,
+    pub(super) cur: usize,
+    pub(super) srgb: [B::View; 2],
 }
 
 impl<B: OwnBackend> FastTaaHistory<B> {
     fn new(device: &B::Device, width: u32, height: u32, camera: u64) -> Result<Self, String> {
         let desc = TextureDesc::d2(width.max(1), height.max(1), COLOR_SRGB, Usage::RENDER_TARGET | Usage::SAMPLED);
-        let tex = device.create_texture(&desc)?;
-        let srgb = device.create_view(&tex, &whole(&desc))?;
-        Ok(Self { width, height, camera, frame: 0, valid: false, srgb })
+        let tex0 = device.create_texture(&desc)?;
+        let tex1 = device.create_texture(&desc)?;
+        let srgb = [device.create_view(&tex0, &whole(&desc))?, device.create_view(&tex1, &whole(&desc))?];
+        Ok(Self { width, height, camera, frame: 0, valid: false, cur: 0, srgb })
     }
 }
 
@@ -274,7 +277,7 @@ impl<B: OwnBackend> PostPass<B> {
             ssr_blur: program("PSSsrBlur")?,
             screen_lighting: program("PSScreenLighting")?,
             fxaa: program("PSFxaa")?,
-            taa: program("PSTaa")?,
+            taa: Program { outputs: 2, ..program("PSTaa")? },
             smaa_edges: program("PSSmaaEdges")?,
             smaa_weights: program("PSSmaaWeights")?,
             smaa_blend: program("PSSmaaBlend")?,
@@ -493,12 +496,13 @@ impl<B: OwnBackend> PostPass<B> {
             c.gi[1] = pm[3][2];
             c.gi[2] = ortho;
         };
-        // Ambient occlusion (half-res linear depth + view-space SSAO + depth-aware blur); global illumination has its own.
+        // Ambient occlusion (half-res linear depth + view-space SSAO + depth-aware blur in R8Unorm, G-10.2/G-16.1);
+        // global illumination has its own.
         let ao = match gbuffer.filter(|_| vp.post.ssao && gi.is_none()) {
             Some(g) => {
                 let (hw, hh) = (half.0.max(1), half.1.max(1));
-                let a = ensure::<B>(device, &mut t.ao_a, hw, hh)?;
-                let b = ensure::<B>(device, &mut t.ao_b, hw, hh)?;
+                let a = ensure_format::<B>(device, &mut t.ao_a, hw, hh, Format::R8Unorm)?;
+                let b = ensure_format::<B>(device, &mut t.ao_b, hw, hh, Format::R8Unorm)?;
                 let d_half = ensure_format::<B>(device, &mut t.ao_depth, hw, hh, Format::R32Float)?;
                 let mut cd = frame::post_constants(vp, rt, none, (0.0, 0.0, 0.0, 0.0), time, false);
                 set_proj(&mut cd);
@@ -514,17 +518,17 @@ impl<B: OwnBackend> PostPass<B> {
                 c.gi[8..12].copy_from_slice(&[p00, p11, pm[3][0], pm[3][1]]);
                 c.gi[12..14].copy_from_slice(&[hw as f32, hh as f32]);
                 c.prev_view_proj = cb::mat(&vp.view);
-                fs.pass(list, &self.ssao, &a, HDR_FORMAT, &c, &[None, None, Some(&d_half), None, None, Some(g)])?;
+                fs.pass(list, &self.ssao, &a, Format::R8Unorm, &c, &[None, None, Some(&d_half), None, None, Some(g)])?;
 
                 let (tx, ty) = (1.0 / hw as f32, 1.0 / hh as f32);
                 let mut ch = frame::post_constants(vp, rt, none, (tx, ty, 1.0, 0.0), time, false);
                 set_proj(&mut ch);
                 ch.gi[12..16].copy_from_slice(&[hw as f32, hh as f32, 1.0, 1.0]);
-                fs.pass(list, &self.blur, &b, HDR_FORMAT, &ch, &[Some(&a), None, Some(&d_half)])?;
+                fs.pass(list, &self.blur, &b, Format::R8Unorm, &ch, &[Some(&a), None, Some(&d_half)])?;
                 let mut cv = frame::post_constants(vp, rt, none, (tx, ty, 0.0, 1.0), time, false);
                 set_proj(&mut cv);
                 cv.gi[12..16].copy_from_slice(&[hw as f32, hh as f32, 1.0, 1.0]);
-                fs.pass(list, &self.blur, &a, HDR_FORMAT, &cv, &[Some(&b), None, Some(&d_half)])?;
+                fs.pass(list, &self.blur, &a, Format::R8Unorm, &cv, &[Some(&b), None, Some(&d_half)])?;
                 Some(a)
             }
             None => None,
@@ -820,10 +824,20 @@ impl<B: OwnBackend> PostPass<B> {
         let cur_linear = view(&src.srgb_view)?;
         let depth = view(&rt.depth_view)?;
         let to = view(&rt.srgb_view)?;
+        let prev = hist.cur;
+        let next = 1 - prev;
         let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
-        fs.pass(list, &self.taa, &to, COLOR_SRGB, &c, &[Some(&cur_linear), Some(&hist.srgb), Some(&depth)])?;
-        // Copy resolved output back into per-target history for next frame.
-        list.copy_texture(&to, &hist.srgb);
+        // Single-pass 2-MRT ping-pong writes resolved output to `rt` and clean history to `hist.srgb[next]` (G-16.1).
+        fs.pass_with(
+            list,
+            &self.taa,
+            &[&to, &hist.srgb[next]],
+            COLOR_SRGB,
+            &c,
+            &[Some(&cur_linear), Some(&hist.srgb[prev]), Some(&depth)],
+            None,
+        )?;
+        hist.cur = next;
         hist.valid = true;
         rt.fast_taa = Some(hist);
         self.aa_src = Some(src);

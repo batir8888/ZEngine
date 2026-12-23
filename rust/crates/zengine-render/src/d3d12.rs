@@ -274,11 +274,15 @@ fn hwnd(window: &zengine_platform::Window) -> Result<HWND, String> {
 fn dxgi(f: Format) -> DXGI_FORMAT {
     match f {
         Format::R8Unorm => DXGI_FORMAT_R8_UNORM,
+        Format::Rg8Unorm => DXGI_FORMAT_R8G8_UNORM,
         Format::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
         Format::Rgba8UnormSrgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
         Format::Bgra8Unorm => DXGI_FORMAT_B8G8R8A8_UNORM,
         Format::Bgra8UnormSrgb => DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        Format::R16Float => DXGI_FORMAT_R16_FLOAT,
+        Format::Rg16Float => DXGI_FORMAT_R16G16_FLOAT,
         Format::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Format::R11G11B10Float => DXGI_FORMAT_R11G11B10_FLOAT,
         Format::Rgb9e5 => DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
         Format::R32Float => DXGI_FORMAT_R32_FLOAT,
         Format::Rg32Float => DXGI_FORMAT_R32G32_FLOAT,
@@ -1914,6 +1918,11 @@ impl Device {
 
     pub fn bindless(&self) -> bool {
         self.inner.bindless.limit > 0
+    }
+
+    /// Typed UAV stores in compact formats (`R8Unorm`, `R16Float`, `Rg16Float`, `R11G11B10Float`) are guaranteed on D3D12.
+    pub fn compact_storage(&self) -> bool {
+        true
     }
 
     pub fn bindless_index(&self, v: &View) -> Option<u32> {

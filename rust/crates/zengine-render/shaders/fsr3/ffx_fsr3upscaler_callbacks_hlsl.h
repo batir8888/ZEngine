@@ -510,12 +510,21 @@ void StoreInternalColorAndWeight(FfxUInt32x2 iPxPos, FfxFloat32x4 fColorAndWeigh
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_UPSCALED_OUTPUT)
+#ifdef ZENGINE_FSR3_COMPACT
+[[vk::image_format("r11f_g11f_b10f")]] RWTexture2D<float3> rw_upscaled_output FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_UPSCALED_OUTPUT);
+
+void StoreUpscaledOutput(FfxUInt32x2 iPxPos, FfxFloat32x3 fColor)
+{
+    rw_upscaled_output[iPxPos] = max(fColor, 0.0f);
+}
+#else
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> rw_upscaled_output FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_UPSCALED_OUTPUT);
 
 void StoreUpscaledOutput(FfxUInt32x2 iPxPos, FfxFloat32x3 fColor)
 {
     rw_upscaled_output[iPxPos] = FfxFloat32x4(fColor, 1.f);
 }
+#endif
 #endif
 
 #if defined(FSR3UPSCALER_BIND_SRV_ACCUMULATION)
@@ -528,7 +537,11 @@ FfxFloat32 SampleAccumulation(FfxFloat32x2 fUV)
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_ACCUMULATION)
+#ifdef ZENGINE_FSR3_COMPACT
+[[vk::image_format("r8")]] RWTexture2D<unorm float> rw_accumulation FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_ACCUMULATION);
+#else
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> rw_accumulation FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_ACCUMULATION);
+#endif
 
 void StoreAccumulation(FfxUInt32x2 iPxPos, FfxFloat32 fAccumulation)
 {
@@ -551,7 +564,11 @@ FfxFloat32 SampleShadingChange(FfxFloat32x2 fUV)
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_SHADING_CHANGE)
+#ifdef ZENGINE_FSR3_COMPACT
+[[vk::image_format("r8")]] RWTexture2D<unorm float> rw_shading_change FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_SHADING_CHANGE);
+#else
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> rw_shading_change FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_SHADING_CHANGE);
+#endif
 
 void StoreShadingChange(FfxUInt32x2 iPxPos, FfxFloat32 fShadingChange)
 {
@@ -583,7 +600,11 @@ FfxFloat32 SampleFarthestDepth(FfxFloat32x2 fUV)
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_FARTHEST_DEPTH)
+#ifdef ZENGINE_FSR3_COMPACT
+[[vk::image_format("r16f")]] RWTexture2D<float> rw_farthest_depth FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_FARTHEST_DEPTH);
+#else
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> rw_farthest_depth FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_FARTHEST_DEPTH);
+#endif
 
 void StoreFarthestDepth(FfxUInt32x2 iPxPos, FfxFloat32 fDepth)
 {
@@ -638,7 +659,11 @@ FfxFloat32 SampleCurrentLuma(FfxFloat32x2 uv)
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_CURRENT_LUMA)
+#ifdef ZENGINE_FSR3_COMPACT
+[[vk::image_format("r16f")]] RWTexture2D<float> rw_current_luma FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_CURRENT_LUMA);
+#else
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> rw_current_luma FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_CURRENT_LUMA);
+#endif
 
 void StoreCurrentLuma(FfxUInt32x2 iPxPos, FfxFloat32 fLuma)
 {
@@ -656,7 +681,11 @@ FfxFloat32 SampleLumaInstability(FfxFloat32x2 uv)
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_LUMA_INSTABILITY)
+#ifdef ZENGINE_FSR3_COMPACT
+[[vk::image_format("r16f")]] RWTexture2D<float> rw_luma_instability FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_LUMA_INSTABILITY);
+#else
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> rw_luma_instability FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_LUMA_INSTABILITY);
+#endif
 
 void StoreLumaInstability(FfxUInt32x2 iPxPos, FfxFloat32 fLumaInstability)
 {
@@ -688,7 +717,11 @@ FfxFloat32 LoadNewLocks(FfxUInt32x2 iPxPos)
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_NEW_LOCKS)
-RWTexture2D<float> rw_new_locks FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_NEW_LOCKS);
+#ifdef ZENGINE_FSR3_COMPACT
+[[vk::image_format("r8")]] RWTexture2D<unorm float> rw_new_locks FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_NEW_LOCKS);
+#else
+[[vk::image_format("r32f")]] RWTexture2D<float> rw_new_locks FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_NEW_LOCKS);
+#endif
 
 #ifdef ZENGINE_READ_LOCKS
 Texture2D<float> r_new_locks : register(t9);
@@ -750,12 +783,21 @@ void StoreDilatedDepth(FFX_PARAMETER_IN FfxUInt32x2 iPxPos, FFX_PARAMETER_IN Ffx
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_DILATED_MOTION_VECTORS)
+#ifdef ZENGINE_FSR3_COMPACT
+[[vk::image_format("rg16f")]] RWTexture2D<float2> rw_dilated_motion_vectors FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_DILATED_MOTION_VECTORS);
+
+void StoreDilatedMotionVector(FFX_PARAMETER_IN FfxUInt32x2 iPxPos, FFX_PARAMETER_IN FfxFloat32x2 fMotionVector)
+{
+    rw_dilated_motion_vectors[iPxPos] = fMotionVector;
+}
+#else
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> rw_dilated_motion_vectors FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_DILATED_MOTION_VECTORS);
 
 void StoreDilatedMotionVector(FFX_PARAMETER_IN FfxUInt32x2 iPxPos, FFX_PARAMETER_IN FfxFloat32x2 fMotionVector)
 {
     rw_dilated_motion_vectors[iPxPos] = float4(fMotionVector, 0, 0);
 }
+#endif
 #endif
 
 #if defined(FSR3UPSCALER_BIND_SRV_DILATED_MOTION_VECTORS)
@@ -832,7 +874,7 @@ FfxFloat32x4 SampleDilatedReactiveMasks(FfxFloat32x2 fUV)
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_DILATED_REACTIVE_MASKS)
-[[vk::image_format("rgba16f")]] RWTexture2D<float4> rw_dilated_reactive_masks FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_DILATED_REACTIVE_MASKS);
+[[vk::image_format("rgba8")]] RWTexture2D<unorm float4> rw_dilated_reactive_masks FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_DILATED_REACTIVE_MASKS);
 
 void StoreDilatedReactiveMasks(FFX_PARAMETER_IN FfxUInt32x2 iPxPos, FFX_PARAMETER_IN FfxFloat32x4 fDilatedReactiveMasks)
 {
@@ -870,8 +912,13 @@ FfxFloat32x3 LoadPrevPostAlpha(FFX_PARAMETER_IN FFX_MIN16_I2 iPxPos)
 #if defined(FSR3UPSCALER_BIND_UAV_AUTOREACTIVE) && \
     defined(FSR3UPSCALER_BIND_UAV_AUTOCOMPOSITION)
 
+#ifdef ZENGINE_FSR3_COMPACT
+[[vk::image_format("r8")]] RWTexture2D<unorm float> rw_output_autoreactive       FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_AUTOREACTIVE);
+[[vk::image_format("r8")]] RWTexture2D<unorm float> rw_output_autocomposition    FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_AUTOCOMPOSITION);
+#else
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> rw_output_autoreactive       FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_AUTOREACTIVE);
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> rw_output_autocomposition    FFX_DECLARE_UAV(FSR3UPSCALER_BIND_UAV_AUTOCOMPOSITION);
+#endif
 
 void StoreAutoReactive(FFX_PARAMETER_IN FFX_MIN16_I2 iPxPos, FFX_PARAMETER_IN FFX_MIN16_F2 fReactive)
 {

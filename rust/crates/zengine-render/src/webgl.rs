@@ -159,9 +159,13 @@ fn gl_format(f: Format) -> (u32, Option<(u32, u32)>) {
     let plain = |internal, format, ty| (internal, Some((format, ty)));
     match f {
         Format::R8Unorm => plain(glow::R8, glow::RED, glow::UNSIGNED_BYTE),
+        Format::Rg8Unorm => plain(glow::RG8, glow::RG, glow::UNSIGNED_BYTE),
         Format::Rgba8Unorm | Format::Bgra8Unorm => plain(glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
         Format::Rgba8UnormSrgb | Format::Bgra8UnormSrgb => plain(glow::SRGB8_ALPHA8, glow::RGBA, glow::UNSIGNED_BYTE),
+        Format::R16Float => plain(glow::R16F, glow::RED, glow::HALF_FLOAT),
+        Format::Rg16Float => plain(glow::RG16F, glow::RG, glow::HALF_FLOAT),
         Format::Rgba16Float => plain(glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT),
+        Format::R11G11B10Float => plain(glow::R11F_G11F_B10F, glow::RGB, glow::UNSIGNED_INT_10F_11F_11F_REV),
         Format::Rgb9e5 => plain(glow::RGB9_E5, glow::RGB, glow::UNSIGNED_INT_5_9_9_9_REV),
         Format::R32Float => plain(glow::R32F, glow::RED, glow::FLOAT),
         Format::Rg32Float => plain(glow::RG32F, glow::RG, glow::FLOAT),
@@ -1309,6 +1313,10 @@ impl Device {
     }
 
     pub fn bindless(&self) -> bool {
+        false
+    }
+
+    pub fn compact_storage(&self) -> bool {
         false
     }
 

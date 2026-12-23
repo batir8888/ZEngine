@@ -1374,13 +1374,21 @@ float3 TaaYCoCgToRgb(float3 ycc) {
     float r = b + ycc.y;
     return max(float3(r, g, b), 0.0);
 }
-float4 PSTaa(FsOut i) : SV_Target {
+struct TaaOut {
+    float4 col  : SV_Target0;
+    float4 hist : SV_Target1;
+};
+TaaOut PSTaa(FsOut i) {
+    TaaOut o;
     float2 uv = i.uv;
     float2 tx = p2.zw;
     float3 cur = max(hdrTex.SampleLevel(samPostLin, uv, 0).rgb, 0.0);
     if (p0.x < 0.5) {
-        if (p5.y > 0.0) cur = max(cur + (Hash(uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0);
-        return float4(ApplyOutputDither(cur, i.pos.xy, p5.z), 1.0);
+        o.hist = float4(cur, 1.0);
+        float3 d = cur;
+        if (p5.y > 0.0) d = max(d + (Hash(uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0);
+        o.col = float4(ApplyOutputDither(d, i.pos.xy, p5.z), 1.0);
+        return o;
     }
     // 3x3 neighborhood YCoCg mean & variance + closest depth (reversed-Z: largest d) for accurate silhouette reprojection.
     float3 m1 = 0.0, m2 = 0.0;
@@ -1435,10 +1443,14 @@ float4 PSTaa(FsOut i) : SV_Target {
         float3 hiRgb = TaaYCoCgToRgb(boxMax);
         res = clamp(sharp, loRgb, hiRgb);
     }
+    float3 clean = max(res, 0.0);
+    o.hist = float4(clean, 1.0);
+    float3 disp = clean;
     if (p5.y > 0.0) {
-        res = max(res + (Hash(uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0);
+        disp = max(disp + (Hash(uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0);
     }
-    return float4(ApplyOutputDither(max(res, 0.0), i.pos.xy, p5.z), 1.0);
+    o.col = float4(ApplyOutputDither(disp, i.pos.xy, p5.z), 1.0);
+    return o;
 }
 // Stephen Hill ACES Fitted (sRGB -> AP1 RRT+ODT -> sRGB).
 float3 RRTAndODTFit(float3 v) {

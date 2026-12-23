@@ -123,11 +123,15 @@ fn label(s: &str) -> WGPUStringView {
 fn format(f: Format) -> WGPUTextureFormat {
     match f {
         Format::R8Unorm => WGPUTextureFormat_R8Unorm,
+        Format::Rg8Unorm => WGPUTextureFormat_RG8Unorm,
         Format::Rgba8Unorm => WGPUTextureFormat_RGBA8Unorm,
         Format::Rgba8UnormSrgb => WGPUTextureFormat_RGBA8UnormSrgb,
         Format::Bgra8Unorm => WGPUTextureFormat_BGRA8Unorm,
         Format::Bgra8UnormSrgb => WGPUTextureFormat_BGRA8UnormSrgb,
+        Format::R16Float => WGPUTextureFormat_R16Float,
+        Format::Rg16Float => WGPUTextureFormat_RG16Float,
         Format::Rgba16Float => WGPUTextureFormat_RGBA16Float,
+        Format::R11G11B10Float => WGPUTextureFormat_RG11B10Ufloat,
         Format::Rgb9e5 => WGPUTextureFormat_RGB9E5Ufloat,
         Format::R32Float => WGPUTextureFormat_R32Float,
         Format::Rg32Float => WGPUTextureFormat_RG32Float,
@@ -1751,6 +1755,11 @@ impl Device {
 
     /// WebGPU uses per-material bindings rather than bindless descriptor arrays.
     pub fn bindless(&self) -> bool {
+        false
+    }
+
+    /// Core WebGPU storage textures do not include `R8Unorm`/`R16Float`/`Rg16Float`/`R11G11B10Float`.
+    pub fn compact_storage(&self) -> bool {
         false
     }
 
