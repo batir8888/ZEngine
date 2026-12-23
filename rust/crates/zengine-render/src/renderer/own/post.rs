@@ -535,7 +535,7 @@ impl<B: OwnBackend> PostPass<B> {
             None => None,
         };
         let use_contact = vp.post.contact_shadows && primary_dir[3] > 0.5;
-        let (Some(g), Some(ind)) = (gbuffer, indirect) else {
+        let Some(g) = gbuffer else {
             return Ok(corrected);
         };
         if ao.is_none() && ssr.is_none() && !use_contact {
@@ -545,8 +545,9 @@ impl<B: OwnBackend> PostPass<B> {
         let mut c =
             frame::post_constants(vp, rt, (false, ao.is_some(), false), (0.0, 0.0, 0.0, 0.0), time, ssr.is_some());
         set_proj(&mut c);
+        c.gi[3] = f32::from(u8::from(indirect.is_some()));
         c.p17 = primary_dir;
-        let srcs = [Some(hdr), Some(ind), Some(&*depth), ao.as_deref(), Some(g), ssr.as_deref()];
+        let srcs = [Some(hdr), indirect, Some(&*depth), ao.as_deref(), Some(g), ssr.as_deref()];
         fs.pass(list, &self.screen_lighting, &lit, HDR_FORMAT, &c, &srcs)?;
         Ok(Some(lit))
     }

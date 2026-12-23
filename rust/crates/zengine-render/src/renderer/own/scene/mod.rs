@@ -45,6 +45,47 @@ use items::{ListOrders, ViewItems, lap};
 use resources::{Morphs, OwnLightmapMesh, OwnLightmaps, OwnPose, sky_texture};
 use shadows::{DrawnCascade, ShadowContext, ShadowMap};
 
+/// Lazy `[earlydepthstencil]` (`ZENGINE_EARLY_Z=1`) built-in mesh programs for `Equal-Z` after `ZPrepass` (G-8.2).
+struct EarlyZSet {
+    single: Program,
+    inst: Program,
+    lit: Program,
+    skinned: Program,
+    inst_bindless: Option<Program>,
+    lm_bindless: Option<Program>,
+    lm_inst: Option<Program>,
+}
+
+#[cfg(not(target_os = "emscripten"))]
+impl EarlyZSet {
+    fn build<B: OwnBackend>(device: &B::Device, mode: usize) -> Result<Self, String> {
+        let (ps, outputs) = match mode {
+            2 => ("PSMeshGIEq", 4),
+            1 => ("PSMeshGEq", 2),
+            _ => ("PSMeshEq", 1),
+        };
+        let mk = |vs: &str, defs: &[String]| -> Result<Program, String> {
+            Ok(Program { outputs, ..builtin_program_defines::<B>(vs, Some(ps), defs)? })
+        };
+        let (inst_bindless, lm_bindless) = if device.bindless() {
+            let defs = vec!["ZENGINE_BINDLESS=1".to_owned()];
+            (Some(mk("VSMeshInst", &defs)?), Some(mk("VSMeshLMInst", &defs)?))
+        } else {
+            (None, None)
+        };
+        let lm_inst = mk("VSMeshLMInst", &[]).ok();
+        Ok(Self {
+            single: mk("VSMesh", &[])?,
+            inst: mk("VSMeshInst", &[])?,
+            lit: mk("VSMeshLM", &[])?,
+            skinned: mk("VSSkinned", &[])?,
+            inst_bindless,
+            lm_bindless,
+            lm_inst,
+        })
+    }
+}
+
 /// What the scene pass makes on first use and keeps.
 pub(super) struct ScenePass<B: OwnBackend> {
     pub(super) mesh: Program,
@@ -71,12 +112,15 @@ pub(super) struct ScenePass<B: OwnBackend> {
     skinned: Program,
     skinned_g: Program,
     skinned_gi: Program,
-    /// Shadow casters: depth only, and with clip() for cutout materials; the same of skinned ones.
+    /// Shadow casters: depth only, and with clip() for cutout materials; the same of skinned and UV1 ones.
     shadow: Program,
     shadow_cutout: Program,
     shadow_cutout_bindless: Option<Program>,
+    shadow_cutout_lm: Program,
     shadow_skinned: Program,
     shadow_cutout_skinned: Program,
+    /// Lazy `[earlydepthstencil]` programs indexed by target mode: 0 plain, 1 gbuffer, 2 gi.
+    early_z: [Option<EarlyZSet>; 3],
     sky: Program,
     /// Gizmos and debug lines.
     line: Program,
@@ -144,6 +188,9 @@ pub(super) struct ScenePass<B: OwnBackend> {
     /// Lazy snapshots of opaque color (`t36`) & depth (`t35`) exposed to transparent custom shaders.
     opaque_color_copy: Option<(u32, u32, Format, B::View)>,
     opaque_depth_copy: Option<(u32, u32, B::View)>,
+    /// Reusable GPU vertex buffer and CPU scratch for pre-packed per-instance matrices shared by ZPrepass and main pass.
+    prepass_instance_buf: Option<B::Buffer>,
+    prepass_instances: Vec<InstanceData>,
     /// Lazy Deferred+ G-buffer targets and `CSDeferredLighting` compute pass (zero VRAM on `Forward`).
     deferred: deferred::DeferredPass<B>,
     deferred_progs: Option<deferred::DeferredPrograms>,
@@ -209,8 +256,10 @@ impl<B: OwnBackend> ScenePass<B> {
             shadow: builtin_program::<B>("VSMeshInst", None)?,
             shadow_cutout: builtin_program::<B>("VSMeshInst", Some("PSShadowCutout"))?,
             shadow_cutout_bindless,
+            shadow_cutout_lm: builtin_program::<B>("VSMeshLM", Some("PSShadowCutout"))?,
             shadow_skinned: builtin_program::<B>("VSSkinned", None)?,
             shadow_cutout_skinned: builtin_program::<B>("VSSkinned", Some("PSShadowCutout"))?,
+            early_z: [None, None, None],
             sky: builtin_program::<B>("VSSky", Some("PSSky"))?,
             line: builtin_program::<B>("VSLine", Some("PSLine"))?,
             sprite: builtin_program::<B>("VSParticle", Some("PSParticle"))?,
@@ -249,6 +298,8 @@ impl<B: OwnBackend> ScenePass<B> {
             bundles: forward::BundleCache::default(),
             opaque_color_copy: None,
             opaque_depth_copy: None,
+            prepass_instance_buf: None,
+            prepass_instances: Vec::new(),
             deferred: deferred::DeferredPass::default(),
             deferred_progs: None,
         })
@@ -1115,16 +1166,16 @@ impl<B: OwnBackend> State<B> {
             && !capture.stop_before_post(capture_view))
             || (use_deferred && hdr_out.is_none());
         let ssrtgi_on = vp.post.enabled && post_on && shaded && vp.post.ssrtgi;
-        // Allocate G-buffer + indirect target whenever any screen-space lighting pass runs so SSAO/SSR/contact
-        // shadows can separate direct light, indirect diffuse and indirect specular cleanly.
-        let gi_on = vp.post.enabled
+        // Screen-space lighting (SSAO, SSR, contact shadows) only needs the 2-target HDR + G-buffer path (G-8.1);
+        // the 4-target GI layout (adding gi_indirect + gi_diffuse) is only allocated for SSRTGI.
+        let gbuf_on = vp.post.enabled
             && post_on
             && shaded
             && (vp.post.ssrtgi || vp.post.ssao || vp.post.ssr || vp.post.contact_shadows);
+        let gi_on = ssrtgi_on;
         let (hdr, gbuffer, gi_targets) = match post.as_mut().filter(|_| post_on) {
             Some(p) => {
-                let (hdr, g, gi) =
-                    p.targets_with_storage(device, rt, vp.post.enabled && shaded && vp.post.ssr, gi_on, use_deferred)?;
+                let (hdr, g, gi) = p.targets_with_storage(device, rt, gbuf_on, gi_on, use_deferred)?;
                 if vp.keep_color {
                     p.copy_in(&mut list, device, pipelines, rt, &hdr)?;
                 }
@@ -1187,10 +1238,23 @@ impl<B: OwnBackend> State<B> {
         let inst_bindless = select_bindless(pass.mesh_inst_bindless.as_ref(), bindless_on, gbuffer.is_some(), gi_on);
         let lm_bindless = select_bindless(pass.mesh_lm_bindless.as_ref(), bindless_on, gbuffer.is_some(), gi_on);
         let lm_inst = select_bindless(pass.mesh_lm_inst.as_ref(), true, gbuffer.is_some(), gi_on);
-        let need_opaque_copies = !crate::program::no_compute()
-            && !transparent.is_empty()
-            && transparent.iter().any(|it| it.shader.is_some());
-        if need_opaque_copies {
+        let ez_mode = if gi_on {
+            2
+        } else if gbuffer.is_some() {
+            1
+        } else {
+            0
+        };
+        #[cfg(not(target_os = "emscripten"))]
+        if shaded && !capture.capturing && !B::SUPPORTS_BUNDLES && pass.early_z[ez_mode].is_none() {
+            pass.early_z[ez_mode] = EarlyZSet::build::<B>(device, ez_mode).ok();
+        }
+        let ez = pass.early_z[ez_mode].as_ref();
+        let need_opaque_color = !crate::program::no_compute()
+            && transparent.iter().any(|it| it.shader.as_ref().is_some_and(|s| s.reads_scene_color));
+        let need_opaque_depth = !crate::program::no_compute()
+            && transparent.iter().any(|it| it.shader.as_ref().is_some_and(|s| s.reads_scene_depth));
+        if need_opaque_color {
             let need_col = pass
                 .opaque_color_copy
                 .as_ref()
@@ -1201,6 +1265,8 @@ impl<B: OwnBackend> State<B> {
                 let view = device.create_view(&tex, &whole(&desc))?;
                 pass.opaque_color_copy = Some((rt.width, rt.height, main_format, view));
             }
+        }
+        if need_opaque_depth {
             let need_dep = pass.opaque_depth_copy.as_ref().is_none_or(|(w, h, _)| (*w, *h) != (rt.width, rt.height));
             if need_dep {
                 let desc = TextureDesc::d2(rt.width, rt.height, DEPTH_FORMAT, Usage::DEPTH | Usage::SAMPLED);
@@ -1228,8 +1294,8 @@ impl<B: OwnBackend> State<B> {
             gbuffer: gbuffer.as_deref(),
             gi_targets: gi_targets.as_ref(),
             opaque_snapshot: opaque_snapshot.as_deref(),
-            opaque_color_copy: need_opaque_copies.then(|| &pass.opaque_color_copy.as_ref().expect("made").3),
-            opaque_depth_copy: need_opaque_copies.then(|| &pass.opaque_depth_copy.as_ref().expect("made").2),
+            opaque_color_copy: need_opaque_color.then(|| &pass.opaque_color_copy.as_ref().expect("made").3),
+            opaque_depth_copy: need_opaque_depth.then(|| &pass.opaque_depth_copy.as_ref().expect("made").2),
             main_format,
             g_format,
             post_on,
@@ -1245,12 +1311,28 @@ impl<B: OwnBackend> State<B> {
             lm_inst,
             lit,
             skinned,
+            single_eq: ez.map_or(single, |e| &e.single),
+            inst_eq: ez.map_or(inst, |e| &e.inst),
+            inst_bindless_eq: ez
+                .and_then(|e| e.inst_bindless.as_ref())
+                .or(inst_bindless)
+                .filter(|_| bindless_on && material_ids.is_some()),
+            lm_bindless_eq: ez
+                .and_then(|e| e.lm_bindless.as_ref())
+                .or(lm_bindless)
+                .filter(|_| bindless_on && material_ids.is_some()),
+            lm_inst_eq: ez.and_then(|e| e.lm_inst.as_ref()).or(lm_inst),
+            lit_eq: ez.map_or(lit, |e| &e.lit),
+            skinned_eq: ez.map_or(skinned, |e| &e.skinned),
             shadow: &pass.shadow,
             shadow_cutout: &pass.shadow_cutout,
             shadow_cutout_bindless: pass
                 .shadow_cutout_bindless
                 .as_ref()
                 .filter(|_| bindless_on && material_ids.is_some()),
+            shadow_cutout_lm: &pass.shadow_cutout_lm,
+            shadow_skinned: &pass.shadow_skinned,
+            shadow_cutout_skinned: &pass.shadow_cutout_skinned,
             cutouts: &cutouts,
             sky: &pass.sky,
             samplers: custom_samplers,
@@ -1313,6 +1395,8 @@ impl<B: OwnBackend> State<B> {
             capture,
             stats,
             &mut pass.bundles,
+            &mut pass.prepass_instance_buf,
+            &mut pass.prepass_instances,
             forward_cmds,
             deferred_gbuf
                 .as_ref()

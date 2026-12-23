@@ -470,8 +470,14 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     return float4(lerp(lit, fogCol, fog), outAlpha);
 }
 
-// The shadow of a cutout material: light comes through its holes.
+// The shadow of a cutout material: light comes through its holes (and LOD cross-fade dither in ZPrepass).
 void PSShadowCutout(VSOut i) {
+    if (lodFade.x > 0.0 && lodFade.x < 0.999) {
+        uint2 q = uint2(i.pos.xy) & 3;
+        const float bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+        float d = (bayer[q.y * 4 + q.x] + 0.5) / 16.0;
+        if (lodFade.y > 0.5 ? d < 1.0 - lodFade.x : d >= lodFade.x) discard;
+    }
 #ifdef ZENGINE_BINDLESS
     ZEngineBindlessMaterial bm = zengineMaterials[i.matId];
     float alpha = bm.matColor.a * tint.a * i.instTint.a;
@@ -489,7 +495,7 @@ float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
     return ShadeMesh(i, front, gbuf, indirect, diffuse);
 }
 
-// The same with the g-buffer as a second target (while screen-space reflections are on).
+// The same with the g-buffer as a second target (while screen-space reflections / SSAO / contact shadows are on).
 struct MeshTargets { float4 color : SV_Target0; float4 gbuf : SV_Target1; };
 MeshTargets PSMeshG(VSOut i, bool front : SV_IsFrontFace) {
     MeshTargets o;
@@ -508,8 +514,30 @@ MeshGiTargets PSMeshGI(VSOut i, bool front : SV_IsFrontFace) {
     return o;
 }
 
+// Early-Z variants for Equal-Z passes after ZPrepass (DepthWrite = Off, so [earlydepthstencil] is safe even with clip).
+[earlydepthstencil]
+float4 PSMeshEq(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
+    float4 gbuf, indirect, diffuse;
+    return ShadeMesh(i, front, gbuf, indirect, diffuse);
+}
+
+[earlydepthstencil]
+MeshTargets PSMeshGEq(VSOut i, bool front : SV_IsFrontFace) {
+    MeshTargets o;
+    float4 indirect, diffuse;
+    o.color = ShadeMesh(i, front, o.gbuf, indirect, diffuse);
+    return o;
+}
+
+[earlydepthstencil]
+MeshGiTargets PSMeshGIEq(VSOut i, bool front : SV_IsFrontFace) {
+    MeshGiTargets o;
+    o.color = ShadeMesh(i, front, o.gbuf, o.indirect, o.diffuse);
+    return o;
+}
+
 // Deferred+ G-buffer pass for the built-in Standard material (reusing bindless & non-bindless vertex paths).
-ZEngineGBuffer PSMeshGBuf(VSOut i, bool front : SV_IsFrontFace) {
+ZEngineGBuffer ShadeMeshGBuf(VSOut i, bool front) {
     if (lodFade.x < 0.999) {
         uint2 q = uint2(i.pos.xy) & 3;
         const float bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
@@ -604,6 +632,15 @@ ZEngineGBuffer PSMeshGBuf(VSOut i, bool front : SV_IsFrontFace) {
     #undef ZE_UV
     #undef ZE_SAMPLE
     return ZEnginePackGBufferDefault(albedo, ao, N, roughness, saturate(metallic), mMisc.x, em, receive);
+}
+
+ZEngineGBuffer PSMeshGBuf(VSOut i, bool front : SV_IsFrontFace) {
+    return ShadeMeshGBuf(i, front);
+}
+
+[earlydepthstencil]
+ZEngineGBuffer PSMeshGBufEq(VSOut i, bool front : SV_IsFrontFace) {
+    return ShadeMeshGBuf(i, front);
 }
 
 struct SkyOut { float4 pos : SV_POSITION; float2 ndc : TEXCOORD0; };
@@ -1920,8 +1957,10 @@ float TraceContactShadow(float3 wpos, float3 N, float3 L, float camDist, float2 
     return 1.0;
 }
 
-// Applies SSAO (indirect diffuse + specOcc only), SSR (replaces indirect specular only) and contact shadows
-// (direct light only). t0: hdr, t1: indirect, t2: depth, t3: ao, t4: gbuf, t5: ssr.
+// Applies SSAO, SSR and contact shadows. When `p11.w > 0.5` (`gi_indirect` bound, i.e. SSRTGI active),
+// separates direct light, indirect diffuse and indirect specular via t1; otherwise runs on the 2-target HDR +
+// G-buffer path without allocating `gi_indirect` / `gi_diffuse`. t0: hdr, t1: indirect (opt), t2: depth, t3: ao,
+// t4: gbuf, t5: ssr.
 float4 PSScreenLighting(FsOut i) : SV_Target {
     float3 base = hdrTex.SampleLevel(samPostLin, i.uv, 0).rgb;
     float d = SceneDepth(i.uv);
@@ -1932,13 +1971,6 @@ float4 PSScreenLighting(FsOut i) : SV_Target {
     bool hasSurface = dot(g.xy, g.xy) > 1e-6 || g.z > 0.0 || g.w > 0.0;
     if (!hasSurface) return float4(base, 1.0);
 
-    float4 indirect = bloomTex.SampleLevel(samPostLin, i.uv, 0);
-    float3 indirectRgb = max(indirect.rgb, 0.0);
-    float specShare = saturate(indirect.a);
-    float3 indirectDiff = indirectRgb * (1.0 - specShare);
-    float3 indirectSpec = indirectRgb * specShare;
-    float3 directPlusEm = max(base - indirectRgb, 0.0);
-
     float3 wpos = WorldFromDepth(i.uv, d);
     float3 toCam = p7.yzw - wpos;
     float camDist = length(toCam);
@@ -1948,22 +1980,49 @@ float4 PSScreenLighting(FsOut i) : SV_Target {
     float roughness = saturate(1.0 - g.z);
     float ao = p4.y > 0.5 ? pow(saturate(aoTex.SampleLevel(samPostLin, i.uv, 0).r), max(p4.z, 0.0)) : 1.0;
     float specOcc = p4.y > 0.5 ? saturate(pow(ndv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao) : 1.0;
+
+    if (p11.w > 0.5) {
+        float4 indirect = bloomTex.SampleLevel(samPostLin, i.uv, 0);
+        float3 indirectRgb = max(indirect.rgb, 0.0);
+        float specShare = saturate(indirect.a);
+        float3 indirectDiff = indirectRgb * (1.0 - specShare);
+        float3 indirectSpec = indirectRgb * specShare;
+        float3 directPlusEm = max(base - indirectRgb, 0.0);
+        if (p4.y > 0.5) {
+            indirectDiff *= ao;
+            indirectSpec *= specOcc;
+        }
+        if (p8.w > 0.5) {
+            float4 refl = p9.w > 0.5 ? SsrUpsampled(i.uv) : extraTex.SampleLevel(samPostLin, i.uv, 0);
+            if (refl.a > 0.001) {
+                float3 envF = ZEngineEnvBRDF(g.w.xxx, roughness, ndv);
+                indirectSpec = lerp(indirectSpec, refl.rgb * envF * specOcc, saturate(refl.a));
+            }
+        }
+        if (p16.x > 0.5 && p17.w > 0.5) {
+            float cs = TraceContactShadow(wpos, n, normalize(p17.xyz), camDist, i.pos.xy);
+            directPlusEm *= lerp(1.0, cs, saturate(p16.w));
+        }
+        return float4(directPlusEm + indirectDiff + indirectSpec, 1.0);
+    }
+
+    float3 outCol = base;
     if (p4.y > 0.5) {
-        indirectDiff *= ao;
-        indirectSpec *= specOcc;
+        outCol *= ao;
+    }
+    if (p16.x > 0.5 && p17.w > 0.5) {
+        float cs = TraceContactShadow(wpos, n, normalize(p17.xyz), camDist, i.pos.xy);
+        outCol *= lerp(1.0, cs, saturate(p16.w));
     }
     if (p8.w > 0.5) {
         float4 refl = p9.w > 0.5 ? SsrUpsampled(i.uv) : extraTex.SampleLevel(samPostLin, i.uv, 0);
         if (refl.a > 0.001) {
             float3 envF = ZEngineEnvBRDF(g.w.xxx, roughness, ndv);
-            indirectSpec = lerp(indirectSpec, refl.rgb * envF * specOcc, saturate(refl.a));
+            float alpha = saturate(refl.a);
+            outCol = lerp(outCol, outCol * (1.0 - envF) + refl.rgb * envF * specOcc, alpha);
         }
     }
-    if (p16.x > 0.5 && p17.w > 0.5) {
-        float cs = TraceContactShadow(wpos, n, normalize(p17.xyz), camDist, i.pos.xy);
-        directPlusEm *= lerp(1.0, cs, saturate(p16.w));
-    }
-    return float4(directPlusEm + indirectDiff + indirectSpec, 1.0);
+    return float4(outCol, 1.0);
 }
 
 float4 PSComposite(FsOut i) : SV_Target {

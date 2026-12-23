@@ -404,6 +404,10 @@ pub struct ShaderAsset {
     pub errors: Vec<String>,
     /// The whole file (for shader graphs: the generated code).
     pub source: String,
+    /// Cached flag: any forward pass may sample `zengineSceneColor` / `ZEngineSampleSceneColor`.
+    pub reads_scene_color: bool,
+    /// Cached flag: any forward pass may sample `zengineSceneDepth` / `ZEngineSampleSceneDepth` / `ZEngineSceneEyeDepth`.
+    pub reads_scene_depth: bool,
 }
 
 impl Default for ShaderAsset {
@@ -427,6 +431,8 @@ impl Default for ShaderAsset {
             fallback: String::new(),
             errors: Vec::new(),
             source: String::new(),
+            reads_scene_color: false,
+            reads_scene_depth: false,
         }
     }
 }
@@ -1070,6 +1076,8 @@ impl ShaderAsset {
                 self.keyword_sets.push(set.clone());
             }
         }
+        self.reads_scene_color = self.forward_reads_scene_color();
+        self.reads_scene_depth = self.forward_reads_scene_depth();
     }
 
     pub fn transparent(&self) -> bool {
@@ -1107,24 +1115,43 @@ impl ShaderAsset {
             && self.forward_passes().all(|(_, p)| p.instancing)
     }
 
-    /// True when `pass` (or its shader includes) may read per-object `ObjectCB.tint`.
+    /// True when `pass` (or its shader includes) may reference any identifier in `idents`.
     /// Conservatively returns true if any include other than `"ZEngine.hlsl"` is present.
-    pub fn pass_reads_tint(&self, pass: &ShaderPass) -> bool {
+    fn pass_may_read_any(&self, pass: &ShaderPass, idents: &[&[u8]]) -> bool {
         let includes = match &pass.origin {
             Some((_, inc)) => inc.as_slice(),
             None => self.includes.as_slice(),
         };
         for (_, code) in includes {
-            if Self::code_may_read_tint(code) {
+            if Self::code_may_read_any(code, idents) {
                 return true;
             }
         }
-        Self::code_may_read_tint(&pass.program)
+        Self::code_may_read_any(&pass.program, idents)
+    }
+
+    /// True when `pass` (or its shader includes) may read per-object `ObjectCB.tint`.
+    /// Conservatively returns true if any include other than `"ZEngine.hlsl"` is present.
+    pub fn pass_reads_tint(&self, pass: &ShaderPass) -> bool {
+        self.pass_may_read_any(pass, &[b"tint"])
     }
 
     /// True when any forward pass of this shader may read `ObjectCB.tint`.
     pub fn forward_reads_tint(&self) -> bool {
         self.forward_passes().any(|(_, p)| self.pass_reads_tint(p))
+    }
+
+    /// True when any forward pass of this shader may sample `zengineSceneColor` / `ZEngineSampleSceneColor`.
+    pub fn forward_reads_scene_color(&self) -> bool {
+        const IDENTS: &[&[u8]] = &[b"zengineSceneColor", b"ZEngineSampleSceneColor"];
+        self.forward_passes().any(|(_, p)| self.pass_may_read_any(p, IDENTS))
+    }
+
+    /// True when any forward pass of this shader may sample `zengineSceneDepth` / `ZEngineSampleSceneDepth` /
+    /// `ZEngineSceneEyeDepth`.
+    pub fn forward_reads_scene_depth(&self) -> bool {
+        const IDENTS: &[&[u8]] = &[b"zengineSceneDepth", b"ZEngineSampleSceneDepth", b"ZEngineSceneEyeDepth"];
+        self.forward_passes().any(|(_, p)| self.pass_may_read_any(p, IDENTS))
     }
 
     /// True when the ShadowCaster pass of this shader may read `ObjectCB.tint`.
@@ -1266,9 +1293,9 @@ impl ShaderAsset {
         self.keyword_sets.iter().flatten().filter(|w| *w != "_").cloned().collect()
     }
 
-    /// True when HLSL source text (ignoring comments and strings) references the identifier `tint`
+    /// True when HLSL source text (ignoring comments and strings) references any identifier in `idents`
     /// or pulls in any include other than `"ZEngine.hlsl"`.
-    fn code_may_read_tint(code: &str) -> bool {
+    fn code_may_read_any(code: &str, idents: &[&[u8]]) -> bool {
         let bytes = code.as_bytes();
         let n = bytes.len();
         let mut i = 0;
@@ -1312,9 +1339,13 @@ impl ShaderAsset {
                 let line = &code[line_start..line_end];
                 if let Some(rest) = line[1..].trim_start().strip_prefix("include") {
                     let inc = rest.trim();
-                    let is_engine = inc.len() >= 2
-                        && (inc.starts_with('"') || inc.starts_with('<'))
-                        && inc[1..inc.len() - 1].eq_ignore_ascii_case("ZEngine.hlsl");
+                    let inner = if inc.len() >= 2 && (inc.starts_with('"') || inc.starts_with('<')) {
+                        &inc[1..inc.len() - 1]
+                    } else {
+                        ""
+                    };
+                    let is_engine = inner.eq_ignore_ascii_case("ZEngine.hlsl")
+                        || inner.eq_ignore_ascii_case("Packages/com.zengine.core/ZEngine.hlsl");
                     if !is_engine {
                         return true;
                     }
@@ -1322,18 +1353,23 @@ impl ShaderAsset {
                     continue;
                 }
             }
-            // Word-boundary identifier check for `tint`
-            if bytes[i] == b't'
-                && i + 4 <= n
-                && &bytes[i..i + 4] == b"tint"
-                && (i == 0 || !is_ident(bytes[i - 1]))
-                && (i + 4 == n || !is_ident(bytes[i + 4]))
-            {
-                return true;
+            // Word-boundary identifier check
+            if (i == 0 || !is_ident(bytes[i - 1])) && is_ident(bytes[i]) {
+                for &ident in idents {
+                    let len = ident.len();
+                    if i + len <= n && &bytes[i..i + len] == ident && (i + len == n || !is_ident(bytes[i + len])) {
+                        return true;
+                    }
+                }
             }
             i += 1;
         }
         false
+    }
+
+    #[cfg(test)]
+    fn code_may_read_tint(code: &str) -> bool {
+        Self::code_may_read_any(code, &[b"tint"])
     }
 
     /// Active keywords for a material over the keyword sets of all passes: per set, the first enabled one (or the
@@ -1936,6 +1972,44 @@ mod opt_tests {
         s.passes.push(minimal_pass("ShadowCaster", "float4 frag() { return tint; }"));
         assert!(!s.forward_reads_tint());
         assert!(s.shadow_reads_tint());
+    }
+
+    #[test]
+    fn scene_color_and_depth_detection_splits_independently() {
+        let mut plain = ShaderAsset::default();
+        plain.passes.push(minimal_pass(
+            "ForwardBase",
+            "#include \"ZEngine.hlsl\"\n// ZEngineSampleSceneColor(uv)\nfloat4 frag() { return 1; }",
+        ));
+        plain.summarize();
+        assert!(!plain.reads_scene_color);
+        assert!(!plain.reads_scene_depth);
+
+        let mut depth_only = ShaderAsset::default();
+        depth_only.passes.push(minimal_pass(
+            "ForwardBase",
+            "#include \"ZEngine.hlsl\"\nfloat4 frag(float2 uv) { return ZEngineSceneEyeDepth(uv); }",
+        ));
+        depth_only.summarize();
+        assert!(!depth_only.reads_scene_color);
+        assert!(depth_only.reads_scene_depth);
+
+        let mut color_only = ShaderAsset::default();
+        color_only.passes.push(minimal_pass(
+            "ForwardBase",
+            "#include \"ZEngine.hlsl\"\nfloat4 frag(float2 uv) { return float4(ZEngineSampleSceneColor(uv), 1); }",
+        ));
+        color_only.summarize();
+        assert!(color_only.reads_scene_color);
+        assert!(!color_only.reads_scene_depth);
+
+        let mut custom_inc = ShaderAsset::default();
+        custom_inc
+            .passes
+            .push(minimal_pass("ForwardBase", "#include \"CustomWater.hlsl\"\nfloat4 frag() { return 1; }"));
+        custom_inc.summarize();
+        assert!(custom_inc.reads_scene_color);
+        assert!(custom_inc.reads_scene_depth);
     }
 
     #[test]

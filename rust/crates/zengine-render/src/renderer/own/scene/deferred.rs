@@ -15,7 +15,7 @@ use crate::rhi::{Bind, TextureDesc, Usage};
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct DeferredCb {
-    /// `[width, height, write_gi_targets, reserved]`
+    /// `[width, height, write_flags (bit0=gbuf, bit1=gi_targets), reserved]`
     params: [u32; 4],
 }
 
@@ -28,28 +28,64 @@ pub(super) struct DeferredPrograms {
     pub(super) lm_bindless: Option<Program>,
     pub(super) lm_inst: Option<Program>,
     pub(super) skinned: Program,
+    /// `[earlydepthstencil]` variants used with `Equal-Z` after `ZPrepass` (desktop backends only).
+    pub(super) single_eq: Option<Program>,
+    pub(super) inst_eq: Option<Program>,
+    pub(super) inst_bindless_eq: Option<Program>,
+    pub(super) lm_eq: Option<Program>,
+    pub(super) lm_bindless_eq: Option<Program>,
+    pub(super) lm_inst_eq: Option<Program>,
+    pub(super) skinned_eq: Option<Program>,
 }
 
 impl DeferredPrograms {
     pub(super) fn new<B: OwnBackend>(device: &B::Device) -> Result<Self, String> {
-        let gbuf = |vs: &str, defs: &[String]| -> Result<Program, String> {
-            Ok(Program { outputs: 4, ..builtin_program_defines::<B>(vs, Some("PSMeshGBuf"), defs)? })
+        let gbuf = |vs: &str, ps: &str, defs: &[String]| -> Result<Program, String> {
+            Ok(Program { outputs: 4, ..builtin_program_defines::<B>(vs, Some(ps), defs)? })
         };
         let (inst_bindless, lm_bindless) = if device.bindless() {
             let defs = vec!["ZENGINE_BINDLESS=1".to_owned()];
-            (Some(gbuf("VSMeshInst", &defs)?), Some(gbuf("VSMeshLMInst", &defs)?))
+            (Some(gbuf("VSMeshInst", "PSMeshGBuf", &defs)?), Some(gbuf("VSMeshLMInst", "PSMeshGBuf", &defs)?))
         } else {
             (None, None)
         };
-        let lm_inst = gbuf("VSMeshLMInst", &[]).ok();
+        let lm_inst = gbuf("VSMeshLMInst", "PSMeshGBuf", &[]).ok();
+        #[cfg(not(target_os = "emscripten"))]
+        let (single_eq, inst_eq, inst_bindless_eq, lm_eq, lm_bindless_eq, lm_inst_eq, skinned_eq) = {
+            let (ib_eq, lb_eq) = if device.bindless() {
+                let defs = vec!["ZENGINE_BINDLESS=1".to_owned()];
+                (gbuf("VSMeshInst", "PSMeshGBufEq", &defs).ok(), gbuf("VSMeshLMInst", "PSMeshGBufEq", &defs).ok())
+            } else {
+                (None, None)
+            };
+            (
+                gbuf("VSMesh", "PSMeshGBufEq", &[]).ok(),
+                gbuf("VSMeshInst", "PSMeshGBufEq", &[]).ok(),
+                ib_eq,
+                gbuf("VSMeshLM", "PSMeshGBufEq", &[]).ok(),
+                lb_eq,
+                gbuf("VSMeshLMInst", "PSMeshGBufEq", &[]).ok(),
+                gbuf("VSSkinned", "PSMeshGBufEq", &[]).ok(),
+            )
+        };
+        #[cfg(target_os = "emscripten")]
+        let (single_eq, inst_eq, inst_bindless_eq, lm_eq, lm_bindless_eq, lm_inst_eq, skinned_eq) =
+            (None, None, None, None, None, None, None);
         Ok(Self {
-            single: gbuf("VSMesh", &[])?,
-            inst: gbuf("VSMeshInst", &[])?,
+            single: gbuf("VSMesh", "PSMeshGBuf", &[])?,
+            inst: gbuf("VSMeshInst", "PSMeshGBuf", &[])?,
             inst_bindless,
-            lm: gbuf("VSMeshLM", &[])?,
+            lm: gbuf("VSMeshLM", "PSMeshGBuf", &[])?,
             lm_bindless,
             lm_inst,
-            skinned: gbuf("VSSkinned", &[])?,
+            skinned: gbuf("VSSkinned", "PSMeshGBuf", &[])?,
+            single_eq,
+            inst_eq,
+            inst_bindless_eq,
+            lm_eq,
+            lm_bindless_eq,
+            lm_inst_eq,
+            skinned_eq,
         })
     }
 }
@@ -149,8 +185,8 @@ impl<B: OwnBackend> DeferredPass<B> {
     ) -> Result<(), String> {
         self.ensure_pipeline(device)?;
         let dummy = self.ensure_dummy_uav(device)?;
-        let write_gi = gbuffer.is_some() && gi_targets.is_some();
-        let cb = DeferredCb { params: [width.max(1), height.max(1), u32::from(write_gi), 0] };
+        let write_flags = u32::from(gbuffer.is_some()) | (u32::from(gi_targets.is_some()) << 1);
+        let cb = DeferredCb { params: [width.max(1), height.max(1), write_flags, 0] };
 
         let span = timers.begin(list, "GPU.DeferredLight");
         list.set_pipeline(self.lighting.as_ref().expect("made"));
@@ -171,9 +207,10 @@ impl<B: OwnBackend> DeferredPass<B> {
         list.set_resources(&binds)?;
         list.set_samplers(&[samplers.linear, samplers.compare, samplers.point, samplers.clamped])?;
 
-        let (u1, u2, u3) = match (gbuffer, gi_targets) {
-            (Some(g), Some([ind, diff])) => (g, ind.as_ref(), diff.as_ref()),
-            _ => (dummy.as_ref(), dummy.as_ref(), dummy.as_ref()),
+        let u1 = gbuffer.unwrap_or(dummy.as_ref());
+        let (u2, u3) = match gi_targets {
+            Some([ind, diff]) => (ind.as_ref(), diff.as_ref()),
+            None => (dummy.as_ref(), dummy.as_ref()),
         };
         list.set_storage(&[Bind::Texture(hdr), Bind::Texture(u1), Bind::Texture(u2), Bind::Texture(u3)])?;
         list.dispatch(width.max(1).div_ceil(8), height.max(1).div_ceil(8), 1);

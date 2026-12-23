@@ -412,14 +412,16 @@ pub(super) enum PoolKey<S: Copy + Eq> {
 
 /// Neighbouring instanced runs of the main pass with compatible pipeline, sampler and object state whose meshes lie in
 /// one page of the mesh pool (backlog G-3): the page bound once, the runs drawn by one multi-draw, from instances of
-/// the list's own or, with occlusion culling, from the view's arguments (the runs' records follow each other, two per
-/// draw).
+/// the list's own, a pre-packed shared vertex buffer (backlog G-8.2), or, with occlusion culling, from the view's
+/// arguments (the runs' records follow each other, two per draw).
 pub(super) struct PooledRuns<'a, B: OwnBackend> {
     key: PoolKey<B::Sampler>,
     object: ObjectCb,
     page: &'a OwnMesh<B>,
     /// The view and the first run's record (the others follow it).
     args: Option<(&'a ViewCulling<B>, u64)>,
+    /// Pre-packed shared instance vertex buffer uploaded once for both ZPrepass and main pass.
+    prepacked_vb: Option<&'a B::Buffer>,
     runs: u32,
     commands: Vec<rhi::DrawIndexed>,
     instances: Vec<InstanceData>,
@@ -431,23 +433,30 @@ impl<'a, B: OwnBackend> PooledRuns<'a, B> {
         object: ObjectCb,
         page: &'a OwnMesh<B>,
         args: Option<(&'a ViewCulling<B>, u64)>,
+        prepacked_vb: Option<&'a B::Buffer>,
     ) -> Self {
-        PooledRuns { key, object, page, args, runs: 0, commands: Vec::new(), instances: Vec::new() }
+        PooledRuns { key, object, page, args, prepacked_vb, runs: 0, commands: Vec::new(), instances: Vec::new() }
     }
 
-    /// Whether a run of `key`, `object` constants and arguments `args` is drawn with these.
+    /// Whether a run of `key`, `object` constants, arguments `args`, and prepacked buffer joins these.
     pub(super) fn joins(
         &self,
         key: PoolKey<B::Sampler>,
         object: &ObjectCb,
         args: Option<(&ViewCulling<B>, u64)>,
+        prepacked_vb: Option<&B::Buffer>,
     ) -> bool {
         let next = match (self.args, args) {
             (Some((v, first)), Some((w, at))) => std::ptr::eq(v, w) && at == first + self.runs as u64 * 2 * RECORD,
             (None, None) => true,
             _ => false,
         };
-        next && key == self.key && bytemuck::bytes_of(object) == bytemuck::bytes_of(&self.object)
+        let same_vb = match (self.prepacked_vb, prepacked_vb) {
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        next && same_vb && key == self.key && bytemuck::bytes_of(object) == bytemuck::bytes_of(&self.object)
     }
 
     /// A run of `mesh` (in the page) and its records (with optional per-instance bindless material id): its instances
@@ -473,11 +482,22 @@ impl<'a, B: OwnBackend> PooledRuns<'a, B> {
             }
         }));
         let count = self.instances.len() as u32 - first_instance;
+        self.push_command(mesh, first_instance, count, bindless);
+    }
+
+    /// A run whose `InstanceData` already lives in `self.prepacked_vb` at `[first_instance .. first_instance + count]`.
+    pub(super) fn add_prepacked(&mut self, mesh: &OwnMesh<B>, first_instance: u32, count: u32, bindless: bool) {
+        self.runs += 1;
+        self.push_command(mesh, first_instance, count, bindless);
+    }
+
+    fn push_command(&mut self, mesh: &OwnMesh<B>, first_instance: u32, count: u32, bindless: bool) {
         if bindless
             && let Some(last) = self.commands.last_mut()
             && last.indices == mesh.indices
             && last.first_index == mesh.first_index
             && last.base_vertex == mesh.first_vertex as i32
+            && last.first_instance + last.instances == first_instance
         {
             last.instances += count;
         } else {
@@ -494,15 +514,112 @@ impl<'a, B: OwnBackend> PooledRuns<'a, B> {
     pub(super) fn draw(self, list: &mut B::CommandList) -> Result<(), String> {
         list.set_vertex_buffer(0, &self.page.vb, 0);
         list.set_index_buffer(&self.page.ib, 0, true);
-        match self.args {
-            Some((view, first)) => {
+        match (self.args, self.prepacked_vb) {
+            (Some((view, first)), _) => {
                 list.set_vertex_buffer(1, view.output(), 0);
                 list.draw_indexed_indirect_multi(view.args(), first, self.runs, 2 * RECORD as u32);
             }
-            None => {
+            (None, Some(vb)) => {
+                list.set_vertex_buffer(1, vb, 0);
+                list.draw_indexed_multi(&self.commands)?;
+            }
+            (None, None) => {
                 list.set_vertex_data(1, bytemuck::cast_slice(&self.instances))?;
                 list.draw_indexed_multi(&self.commands)?;
             }
+        }
+        Ok(())
+    }
+}
+
+/// Grouping key for pooled multi-draw batches in `ZPrepass` (backlog G-8.2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ZPoolKey<S: Copy + Eq> {
+    /// Solid depth-only (`PS = None`): materials sharing double-sidedness and pool page merge into one multi-draw.
+    Solid(bool, usize),
+    /// Bindless alpha-cutout: double-sidedness, sampler, lightmapped flag, and pool page.
+    BindlessCutout(bool, S, bool, usize),
+    /// Non-bindless alpha-cutout: material pointer, tint bits (when not per-instance), lightmapped flag, and pool page.
+    MaterialCutout(usize, u32, bool, usize),
+}
+
+/// Neighbouring pooled runs in `ZPrepass` sharing one pool page (mesh pool or lightmap mesh pool), cull state, and
+/// cutout bindings: drawn by one `draw_indexed_multi` / `draw_indexed_indirect_multi` from the pre-packed instance
+/// buffer or occlusion-culling stream.
+pub(super) struct ZPrepassPool<'a, B: OwnBackend> {
+    key: ZPoolKey<B::Sampler>,
+    page: &'a OwnMesh<B>,
+    args: Option<(&'a ViewCulling<B>, u64)>,
+    prepacked_vb: Option<&'a B::Buffer>,
+    runs: u32,
+    commands: Vec<rhi::DrawIndexed>,
+}
+
+impl<'a, B: OwnBackend> ZPrepassPool<'a, B> {
+    pub(super) fn new(
+        key: ZPoolKey<B::Sampler>,
+        page: &'a OwnMesh<B>,
+        args: Option<(&'a ViewCulling<B>, u64)>,
+        prepacked_vb: Option<&'a B::Buffer>,
+    ) -> Self {
+        ZPrepassPool { key, page, args, prepacked_vb, runs: 0, commands: Vec::new() }
+    }
+
+    pub(super) fn joins(
+        &self,
+        key: ZPoolKey<B::Sampler>,
+        args: Option<(&ViewCulling<B>, u64)>,
+        prepacked_vb: Option<&B::Buffer>,
+    ) -> bool {
+        let next = match (self.args, args) {
+            (Some((v, first)), Some((w, at))) => std::ptr::eq(v, w) && at == first + self.runs as u64 * 2 * RECORD,
+            (None, None) => true,
+            _ => false,
+        };
+        let same_vb = match (self.prepacked_vb, prepacked_vb) {
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        next && same_vb && key == self.key
+    }
+
+    pub(super) fn add(&mut self, mesh: &OwnMesh<B>, first_instance: u32, count: u32, indirect: bool) {
+        self.runs += 1;
+        if indirect {
+            return;
+        }
+        if let Some(last) = self.commands.last_mut()
+            && last.indices == mesh.indices
+            && last.first_index == mesh.first_index
+            && last.base_vertex == mesh.first_vertex as i32
+            && last.first_instance + last.instances == first_instance
+        {
+            last.instances += count;
+        } else {
+            self.commands.push(rhi::DrawIndexed {
+                indices: mesh.indices,
+                instances: count,
+                first_index: mesh.first_index,
+                base_vertex: mesh.first_vertex as i32,
+                first_instance,
+            });
+        }
+    }
+
+    pub(super) fn draw(self, list: &mut B::CommandList) -> Result<(), String> {
+        list.set_vertex_buffer(0, &self.page.vb, 0);
+        list.set_index_buffer(&self.page.ib, 0, true);
+        match (self.args, self.prepacked_vb) {
+            (Some((view, first)), _) => {
+                list.set_vertex_buffer(1, view.output(), 0);
+                list.draw_indexed_indirect_multi(view.args(), first, self.runs, 2 * RECORD as u32);
+            }
+            (None, Some(vb)) => {
+                list.set_vertex_buffer(1, vb, 0);
+                list.draw_indexed_multi(&self.commands)?;
+            }
+            (None, None) => {}
         }
         Ok(())
     }

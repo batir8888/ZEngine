@@ -4,7 +4,7 @@
 // probes and shadingModel branches, and writes HDR (u0) plus optional screen-space lighting targets (u1..u3).
 
 cbuffer DeferredCB : register(b3) {
-    uint4 deferredParams; // x: width, y: height, z: writeGiTargets (0/1), w: reserved
+    uint4 deferredParams; // x: width, y: height, z: bit0=writeGbuf bit1=writeGiTargets, w: reserved
 };
 
 Texture2D<float4> gBuf0 : register(t27);
@@ -41,12 +41,15 @@ void CSDeferredLighting(uint3 tid : SV_DispatchThreadID) {
     float3 wpos = ZEngineWorldPosFromDepth(uv, rawDepth);
     float fog = FogFactorAt(wpos);
     float3 fogCol = ZEngineFogColorAt(wpos);
-    bool writeGi = deferredParams.z != 0u;
+    bool writeGbuf = (deferredParams.z & 1u) != 0u;
+    bool writeGi = (deferredParams.z & 2u) != 0u;
 
     if (s.shadingModel == ZENGINE_SHADING_UNLIT) {
         outHdr[tid.xy] = float4(lerp(s.extra, fogCol, fog), 1.0);
-        if (writeGi) {
+        if (writeGbuf) {
             outGbuf[tid.xy] = 0.0;
+        }
+        if (writeGi) {
             outIndirect[tid.xy] = 0.0;
             outDiffuse[tid.xy] = 0.0;
         }
@@ -100,13 +103,15 @@ void CSDeferredLighting(uint3 tid : SV_DispatchThreadID) {
 
     outHdr[tid.xy] = float4(lerp(lit, fogCol, fog), 1.0);
 
-    if (writeGi) {
+    if (writeGbuf) {
         float3 F0 = lerp((0.16 * s.specularScale).xxx, s.albedo, s.metallic);
         outGbuf[tid.xy] = float4(
             ZEngineEncodeNormal(N),
             (1.0 - s.roughness) * (1.0 - fog),
             dot(F0, 1.0 / 3.0)
         );
+    }
+    if (writeGi) {
         outIndirect[tid.xy] = float4(indirectLight * (1.0 - fog), specShare);
         float viewZ = dot(wpos - cameraPos.xyz, cameraFwd.xyz);
         bool isLm = s.shadingModel == ZENGINE_SHADING_LIGHTMAPPED

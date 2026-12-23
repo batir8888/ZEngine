@@ -568,18 +568,26 @@ pub const BUILTIN_STAGES: [(&str, Stage); 52] = [
 ];
 
 /// Entry points of the built-in instanced programs compiled with `ZENGINE_BINDLESS=1` (SM 6.6 / Vulkan 1.2).
-pub const BUILTIN_BINDLESS_STAGES: [(&str, Stage); 6] = [
+pub const BUILTIN_BINDLESS_STAGES: [(&str, Stage); 9] = [
     ("VSMeshInst", Stage::Vertex),
     ("VSMeshLMInst", Stage::Vertex),
     ("PSMesh", Stage::Fragment),
     ("PSMeshG", Stage::Fragment),
     ("PSMeshGI", Stage::Fragment),
+    ("PSMeshEq", Stage::Fragment),
+    ("PSMeshGEq", Stage::Fragment),
+    ("PSMeshGIEq", Stage::Fragment),
     ("PSShadowCutout", Stage::Fragment),
 ];
 
 /// Entry points of native-only built-in stages excluded from `ZENGINE_GLES` (WebGL 2) builds.
-pub const BUILTIN_NATIVE_STAGES: [(&str, Stage); 2] =
-    [("PSCubeDown", Stage::Fragment), ("PSPrefilterCube", Stage::Fragment)];
+pub const BUILTIN_NATIVE_STAGES: [(&str, Stage); 5] = [
+    ("PSCubeDown", Stage::Fragment),
+    ("PSPrefilterCube", Stage::Fragment),
+    ("PSMeshEq", Stage::Fragment),
+    ("PSMeshGEq", Stage::Fragment),
+    ("PSMeshGIEq", Stage::Fragment),
+];
 
 /// The compute kernels of GPU culling and morphing ([`occlusion`], [`instance_cull`], `CSMorph`): HLSL sources and
 /// their entry points, compiled without defines when first used (and precompiled by builds).

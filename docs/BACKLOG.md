@@ -55,14 +55,6 @@
 
 Статус: **выполнено 2026-12-22** (`G-6.1..G-6.3`, GPU-тест на 128 источниках света, компиляция DXIL + SPIR-V, откат на WebGL 2 без compute).
 
-### G-8. Forward+, `ZPrepass` и лишние MRT / копии буферов
-
-Статус: открыто. По телеметрии `ConiferousForest` (`Renders/Benchmark60s/tour_telemetry.json`, 720p, RTX 4050 Laptop): кадр `5,77–6,19 мс`, из них `GPU.Opaque=4,34–4,74 мс` (75–78 %), `GPU.Probes=0,63–0,78 мс`, `GPU.PostProcess=0,41–0,55 мс`, `GPU.Shadows=0,13–0,15 мс`.
-
-- **G-8.1.** Не включать `gi_indirect` и `gi_diffuse` (4 полноэкранных MRT с двумя `Rgba16Float` целями) ради одного SSAO или контактных теней: в `renderer/own/scene/mod.rs` (`render_view`, стр. 1087–1091) условие `gi_on` сейчас включает `ssao || ssr || contact_shadows`, хотя раздельные `gi`-таргеты нужны только для `SSRTGI`.
-- **G-8.2.** Доработать `ZPrepass` (`renderer/own/scene/forward.rs`, `record_main_pass`, стр. 825–834 и 886–963): объединять пуловые прогоны через `PooledRuns`/`draw_indexed_multi` вместо поодиночных `set_vertex_data` + `draw_indexed`; не перепаковывать и не заливать `InstanceData` дважды (препасс + основной проход); расширить покрытие `ZPrepass` на лайтмап-объекты, скиннинг, деформируемые меши, `uv1` и LOD cross-fade; по возможности сократить двойное сэмплирование альбедо на cutout-листве (`PSShadowCutout` → `Equal-Z`).
-- **G-8.3.** Копировать полноразмерные `opaque_color_copy` и `opaque_depth_copy` (`renderer/own/scene/mod.rs`, `need_opaque_copies`, стр. 1144–1146; `forward.rs`, стр. 1052–1064) только если прозрачный кастомный шейдер действительно читает `zengineSceneColor` / `zengineSceneDepth`.
-
 ### G-9. Горячие пути пиксельных шейдеров (`zengine.hlsl`, `builtin.hlsl`)
 
 Статус: открыто.

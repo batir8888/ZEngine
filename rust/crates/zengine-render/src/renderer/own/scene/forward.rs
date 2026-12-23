@@ -10,7 +10,7 @@ use super::super::occlusion::{Occlusion, ViewCulling};
 use super::super::raytracing::OwnRtas;
 use super::super::timers::{Span, Timers};
 use super::super::*;
-use super::items::{Culling, Draw, Part, PoolKey, PooledLmRuns, PooledRuns};
+use super::items::{Culling, Draw, Part, PoolKey, PooledLmRuns, PooledRuns, ZPoolKey, ZPrepassPool};
 use super::resources::{
     CustomSamplers, CutoutBinds, DrawList, MESH_SRVS, MaterialBinds, NO_PAGE, OwnLightmapMesh, OwnLightmaps, OwnMesh,
     SceneViews, TextureSamplers, custom_binds,
@@ -53,9 +53,20 @@ pub(super) struct ForwardPrograms<'a, B: OwnBackend> {
     pub(super) lm_inst: Option<&'a Program>,
     pub(super) lit: &'a Program,
     pub(super) skinned: &'a Program,
+    /// `[earlydepthstencil]` variants used with `Equal-Z` after `ZPrepass` (fall back to regular programs on web).
+    pub(super) single_eq: &'a Program,
+    pub(super) inst_eq: &'a Program,
+    pub(super) inst_bindless_eq: Option<&'a Program>,
+    pub(super) lm_bindless_eq: Option<&'a Program>,
+    pub(super) lm_inst_eq: Option<&'a Program>,
+    pub(super) lit_eq: &'a Program,
+    pub(super) skinned_eq: &'a Program,
     pub(super) shadow: &'a Program,
     pub(super) shadow_cutout: &'a Program,
     pub(super) shadow_cutout_bindless: Option<&'a Program>,
+    pub(super) shadow_cutout_lm: &'a Program,
+    pub(super) shadow_skinned: &'a Program,
+    pub(super) shadow_cutout_skinned: &'a Program,
     pub(super) cutouts: &'a CutoutBinds<B>,
     pub(super) sky: &'a Program,
     pub(super) samplers: CustomSamplers<B>,
@@ -173,6 +184,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     capture: &mut Capture,
     stats: &mut RendererStats,
     bundles: &mut BundleCache<B>,
+    prepass_instance_buf: &mut Option<B::Buffer>,
+    prepass_instances: &mut Vec<InstanceData>,
     mut cmds: Option<ForwardCmds<'_, B>>,
     mut deferred: Option<DeferredInputs<'_, B>>,
 ) -> Result<(Option<ViewCulling<B>>, Span), String> {
@@ -520,6 +533,93 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         None => false,
     };
     timers.end(list, span);
+
+    // Pre-pack per-instance matrices once into a shared GPU vertex buffer when ZPrepass is enabled (backlog G-8.2),
+    // so neither pooled nor non-pooled instanced runs repack or re-upload `InstanceData` between ZPrepass and main pass.
+    let mut prepacked: Vec<Option<(u32, u32)>> = Vec::new();
+    let prepacked_vb: Option<&B::Buffer> = if prepass_allowed && !runs.is_empty() {
+        prepass_instances.clear();
+        prepacked.resize(runs.len(), None);
+        for (k, &(run, transparent_pass)) in runs.iter().enumerate() {
+            if transparent_pass || (is_deferred && !gbuf_eligible[k]) {
+                continue;
+            }
+            let (it, r) = (&run[0], draws[run[0].rec].r);
+            if r.instances.is_some()
+                || r.skin.is_some()
+                || batch_of(run).is_some()
+                || matches!(plans.get(k), Some(Culling::Indirect(_, _, true)))
+            {
+                continue;
+            }
+            if zprepass_customs.get(k).and_then(Option::as_ref).is_some() {
+                if run.len() > 1 {
+                    let first = prepass_instances.len() as u32;
+                    prepass_instances.extend(run.iter().map(|x| {
+                        let rr = draws[x.rec].r;
+                        InstanceData::new(&rr.world, Some(&rr.normal))
+                    }));
+                    prepacked[k] = Some((first, run.len() as u32));
+                }
+                continue;
+            }
+            if customs.get(k).and_then(Option::as_ref).is_some() || it.mat.blend_mode == 2 {
+                continue;
+            }
+            let cutout = it.mat.blend_mode == 1;
+            let fading = lod_fade.get(&r.go).copied();
+            if fading.is_some_and(|(f, _)| f <= 0.0) {
+                continue;
+            }
+            let lightmap = lightmapped[k].as_ref();
+            let albedo_on_uv1 = cutout && lightmap.is_none() && uses_uv1(it) && (it.mat.uv1_maps & 1) != 0;
+            if albedo_on_uv1 {
+                continue; // drawn via VSMeshLM with uv1 stream in slot 1 (no InstanceData)
+            }
+            let pool = pooled.get(k).copied().unwrap_or(false)
+                && matches!(plans.get(k), None | Some(Culling::Plain | Culling::Indirect(_, Step::Both, true)));
+            let need_normals = pool || run.len() > 1;
+            let is_bindless_run = pool && mat_id_of(run).is_some();
+            let is_lm_bindless_cutout = cutout
+                && lightmap.is_some()
+                && fading.is_none_or(|(f, _)| f >= 0.999)
+                && item_mat_id(it).is_some()
+                && programs.shadow_cutout_bindless.is_some()
+                && scene_views.materials.is_some();
+            let use_mat_id = is_bindless_run || is_lm_bindless_cutout;
+            let solid_fading = !cutout && fading.is_some_and(|(f, _)| f < 0.999);
+            let per_instance_tint =
+                !solid_fading && run.iter().all(|x| x.shader.is_none() && cb::tint_packable(draws[x.rec].r.tint));
+            let first = prepass_instances.len() as u32;
+            prepass_instances.extend(run.iter().map(|x| {
+                let rr = draws[x.rec].r;
+                let nrm = need_normals.then_some(&rr.normal);
+                let tint = if per_instance_tint { rr.tint } else { Color::WHITE };
+                if use_mat_id {
+                    let mid = item_mat_id(x).unwrap_or(0);
+                    InstanceData::with_material_tint(&rr.world, nrm, mid, tint)
+                } else {
+                    InstanceData::with_tint(&rr.world, nrm, tint)
+                }
+            }));
+            prepacked[k] = Some((first, run.len() as u32));
+        }
+        if prepass_instances.is_empty() {
+            None
+        } else {
+            let bytes: &[u8] = bytemuck::cast_slice(prepass_instances);
+            if prepass_instance_buf.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
+                let cap = (bytes.len() as u64).next_power_of_two().max(64 * 1024);
+                *prepass_instance_buf = Some(device.create_buffer(cap, rhi::BufferUsage::VERTEX)?);
+            }
+            let buf = prepass_instance_buf.as_ref().expect("made");
+            list.write_buffer(buf, 0, bytes)?;
+            Some(buf)
+        }
+    } else {
+        None
+    };
+
     list.bind_for_draws();
     if let Some(gbuf) = deferred_gbuf {
         set_gbuf_targets::<B>(list, gbuf, targets.depth);
@@ -683,6 +783,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         let mut waiting: Option<PooledRuns<'_, B>> = None;
         let mut waiting_eq = false;
         let mut waiting_lm: Option<PooledLmRuns<'_, B>> = None;
+        let mut waiting_lm_eq = false;
 
         // WebGPU render bundle fast-path for the static opaque slice of `these`.
         let opaque_end =
@@ -787,21 +888,30 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             }
         }
 
-        // Depth prepass: solid opaque geometry first (PS=None) to Early-Z cull alpha-cutout foliage drawn second,
-        // so overlapping leaves/grass shade each visible pixel once with Equal-Z.
+        // Depth prepass: solid opaque geometry first (PS=None) to Early-Z cull alpha-cutout foliage and dithered LOD
+        // fades drawn second, so overlapping surfaces shade each visible pixel once with Equal-Z + [earlydepthstencil].
         if prepass_allowed && !overlay && !in_fallback && opaque_end > start_k {
             let z_span = timers.begin(list, "GPU.ZPrepass");
             let mut prepassed_batches: SmallVec<[(u32, u8); 4]> = SmallVec::new();
+            let mut solid_fade_cb = crate::cb::MaterialCb::zeroed();
+            solid_fade_cb.color = [1.0; 4];
+            let white_view = programs.white.as_own::<B>().ok_or("a texture of another renderer")?;
             list.set_targets(&[], Some(targets.depth));
             for pass_cutout in [false, true] {
+                let mut waiting_z: Option<ZPrepassPool<'_, B>> = None;
                 for (k, &(run, _)) in these[..opaque_end].iter().enumerate().skip(start_k) {
                     if in_gbuf && !gbuf_eligible[k] {
                         continue;
                     }
                     let (it, r) = (&run[0], draws[run[0].rec].r);
                     let is_custom = zprepass_customs.get(k).and_then(Option::as_ref).is_some();
-                    let is_cutout = is_custom || it.mat.blend_mode == 1;
+                    let fade_val = lod_fade.get(&r.go).copied();
+                    let is_fading = fade_val.is_some_and(|(f, _)| f < 0.999);
+                    let is_cutout = is_custom || it.mat.blend_mode == 1 || is_fading;
                     if is_cutout != pass_cutout {
+                        continue;
+                    }
+                    if fade_val.is_some_and(|(f, _)| f <= 0.0) {
                         continue;
                     }
                     let late = part == Part::Late && k < unculled;
@@ -829,6 +939,9 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     }
                     let lightmap = lightmapped[k].as_ref();
                     if let Some(zc) = zprepass_customs.get(k).and_then(Option::as_ref) {
+                        if let Some(w) = waiting_z.take() {
+                            w.draw(list)?;
+                        }
                         list.set_constants(1, bytemuck::bytes_of(&zc.object))?;
                         let props = zc.props.as_deref().unwrap_or(&zc.material.props);
                         list.set_constants(2, bytemuck::cast_slice(props))?;
@@ -855,12 +968,20 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         }
                         if batch.is_none() && !chunked && n > 1 && !matches!(plan, Some(Culling::Indirect(_, _, true)))
                         {
-                            instances.clear();
-                            instances.extend(run.iter().map(|it| {
-                                let rr = draws[it.rec].r;
-                                InstanceData::new(&rr.world, Some(&rr.normal))
-                            }));
-                            list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                            if let (Some(vb), Some((first, _))) = (prepacked_vb, prepacked.get(k).copied().flatten()) {
+                                list.set_vertex_buffer(
+                                    1,
+                                    vb,
+                                    first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                );
+                            } else {
+                                instances.clear();
+                                instances.extend(run.iter().map(|it| {
+                                    let rr = draws[it.rec].r;
+                                    InstanceData::new(&rr.world, Some(&rr.normal))
+                                }));
+                                list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                            }
                         }
                         for p in &zc.material.passes {
                             let mut pkey = p.key;
@@ -927,22 +1048,144 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         prepassed[k] = true;
                         continue;
                     }
-                    if customs.get(k).and_then(Option::as_ref).is_some()
-                        || lightmap.is_some()
-                        || r.skin.is_some()
-                        || r.deformed_vertices.is_some()
-                        || lod_fade.contains_key(&r.go)
-                        || uses_uv1(it)
-                        || it.mat.blend_mode == 2
-                    {
+                    if customs.get(k).and_then(Option::as_ref).is_some() || it.mat.blend_mode == 2 {
                         continue;
                     }
                     let cutout = it.mat.blend_mode == 1;
                     let mat_key = Arc::as_ptr(it.mat) as usize;
-                    let pool = pooled.get(k).copied().unwrap_or(false)
+                    let mesh: &OwnMesh<B> = lightmap.map_or(&*r.gpu, |lm| &lm.mesh.mesh);
+
+                    // Skinned meshes: VSSkinned (solid or cutout/fading).
+                    if let Some(pose) = r.skin.as_ref().filter(|_| lightmap.is_none()) {
+                        if cutout && !programs.cutouts.contains_key(&mat_key) {
+                            continue;
+                        }
+                        if let Some(w) = waiting_z.take() {
+                            w.draw(list)?;
+                        }
+                        let need_ps = cutout || is_fading;
+                        let program = if need_ps { programs.shadow_cutout_skinned } else { programs.shadow_skinned };
+                        let mut key = PipelineKey::with_id(program.id, VertexKind::Skinned, None, Some(DEPTH_FORMAT));
+                        key.depth_only_fragment = need_ps;
+                        key.depth_mode = DepthMode::TestWrite;
+                        key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
+                        list.set_pipeline(pipelines.get(device, program, &key)?);
+                        if need_ps {
+                            let mut o = ObjectCb::zeroed();
+                            o.world = cb::mat(&Mat4::IDENTITY);
+                            o.tint = if cutout { cb::color(r.tint) } else { [1.0; 4] };
+                            if let Some((fade, inv)) = fade_val.filter(|&(f, _)| f < 0.999) {
+                                o.lod_fade = [fade, if inv { 1.0 } else { 0.0 }, 0.0, 0.0];
+                            }
+                            list.set_constants(1, bytemuck::bytes_of(&o))?;
+                            if cutout {
+                                let (cb, albedo, sampler) = &programs.cutouts[&mat_key];
+                                list.set_constants(2, bytemuck::bytes_of(cb))?;
+                                let albedo = albedo
+                                    .as_ref()
+                                    .and_then(View::as_own::<B>)
+                                    .map_or(white_view.as_ref(), |v| v.as_ref());
+                                list.set_resources(&[Bind::Texture(albedo)])?;
+                                list.set_samplers(&[*sampler])?;
+                            } else {
+                                list.set_constants(2, bytemuck::bytes_of(&solid_fade_cb))?;
+                                list.set_resources(&[Bind::Texture(white_view.as_ref())])?;
+                                list.set_samplers(&[programs.samplers.linear])?;
+                            }
+                        }
+                        let (vb, offset) = pose.vertices(mesh);
+                        list.set_vertex_buffer(0, vb, offset);
+                        list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
+                        list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                        list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
+                        match plan {
+                            Some(Culling::Indirect(offset, step, _)) => {
+                                let view = view.expect("culling on");
+                                let offset = if late && *step == Step::Both { offset + RECORD } else { *offset };
+                                list.draw_indexed_indirect(view.args(), offset);
+                            }
+                            _ => list.draw_indexed(r.index_count, 1, r.first_index, 0, 0),
+                        }
+                        prepassed[k] = true;
+                        continue;
+                    }
+
+                    // Cutout material whose albedo samples UV1: draw with VSMeshLM + uv1 stream in slot 1.
+                    let albedo_on_uv1 = cutout && lightmap.is_none() && uses_uv1(it) && (it.mat.uv1_maps & 1) != 0;
+                    if albedo_on_uv1 {
+                        if !programs.cutouts.contains_key(&mat_key) {
+                            continue;
+                        }
+                        if let Some(w) = waiting_z.take() {
+                            w.draw(list)?;
+                        }
+                        let mut key = PipelineKey::with_id(
+                            programs.shadow_cutout_lm.id,
+                            VertexKind::MeshLightmapped,
+                            None,
+                            Some(DEPTH_FORMAT),
+                        );
+                        key.depth_only_fragment = true;
+                        key.depth_mode = DepthMode::TestWrite;
+                        key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
+                        list.set_pipeline(pipelines.get(device, programs.shadow_cutout_lm, &key)?);
+                        let mut o = frame::object_cb(
+                            false,
+                            &r.world,
+                            &r.normal,
+                            r.tint,
+                            fade_val.unwrap_or((1.0, false)),
+                            r.receive_shadows,
+                            None,
+                        );
+                        o.lightmap_st = [1.0, 1.0, 0.0, 0.0];
+                        if !is_fading {
+                            o.lod_fade[0] = 0.0;
+                        }
+                        list.set_constants(1, bytemuck::bytes_of(&o))?;
+                        let (cb, albedo, sampler) = &programs.cutouts[&mat_key];
+                        list.set_constants(2, bytemuck::bytes_of(cb))?;
+                        let albedo =
+                            albedo.as_ref().and_then(View::as_own::<B>).map_or(white_view.as_ref(), |v| v.as_ref());
+                        list.set_resources(&[Bind::Texture(albedo)])?;
+                        list.set_samplers(&[*sampler])?;
+                        let (vb, offset) = match &r.deformed_vertices {
+                            Some((b, _)) => (b.as_ref(), 0),
+                            None => (&*mesh.vb, mesh.vb_offset()),
+                        };
+                        list.set_vertex_buffer(0, vb, offset);
+                        list.set_vertex_buffer(1, mesh.uv1.as_ref().ok_or("uv1 buffer")?, 0);
+                        list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                        match plan {
+                            Some(Culling::Indirect(offset, step, _)) => {
+                                let view = view.expect("culling on");
+                                let offset = if late && *step == Step::Both { offset + RECORD } else { *offset };
+                                list.draw_indexed_indirect(view.args(), offset);
+                            }
+                            _ => list.draw_indexed(r.index_count, 1, r.first_index, 0, 0),
+                        }
+                        prepassed[k] = true;
+                        continue;
+                    }
+
+                    let pool_regular = pooled.get(k).copied().unwrap_or(false)
+                        && !is_fading
                         && matches!(plan, None | Some(Culling::Plain | Culling::Indirect(_, Step::Both, true)));
-                    let bindless_id = if pool { mat_id_of(run) } else { None };
+                    let pool_lm = lightmap.is_some()
+                        && !is_fading
+                        && multi
+                        && mesh.page != NO_PAGE
+                        && matches!(plan, None | Some(Culling::Plain));
+                    let z_pooled = pool_regular || pool_lm;
+                    let bindless_id = if pool_regular {
+                        mat_id_of(run)
+                    } else if pool_lm {
+                        item_mat_id(it)
+                    } else {
+                        None
+                    };
                     let use_bindless_cutout = cutout
+                        && !is_fading
                         && bindless_id.is_some()
                         && programs.shadow_cutout_bindless.is_some()
                         && scene_views.materials.is_some();
@@ -952,9 +1195,99 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     if cutout && !use_bindless_cutout && !run.iter().all(|x| Arc::ptr_eq(x.mat, it.mat)) {
                         continue;
                     }
-                    let per_instance_tint =
-                        !chunked && run.iter().all(|x| x.shader.is_none() && cb::tint_packable(draws[x.rec].r.tint));
-                    let program = if !cutout {
+                    let need_ps = cutout || is_fading;
+                    let per_instance_tint = !chunked
+                        && !(!cutout && is_fading)
+                        && run.iter().all(|x| x.shader.is_none() && cb::tint_packable(draws[x.rec].r.tint));
+                    let z_args = if pool_regular {
+                        match plan {
+                            Some(Culling::Indirect(offset, Step::Both, true)) => {
+                                Some((view.expect("culling on"), if late { offset + RECORD } else { *offset }))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let z_prepacked = prepacked.get(k).copied().flatten();
+                    if z_pooled && (z_args.is_some() || (prepacked_vb.is_some() && z_prepacked.is_some())) {
+                        let page_ptr = Arc::as_ptr(&mesh.vb) as usize;
+                        let z_key = if !need_ps {
+                            ZPoolKey::Solid(it.mat.double_sided, page_ptr)
+                        } else if use_bindless_cutout {
+                            ZPoolKey::BindlessCutout(
+                                it.mat.double_sided,
+                                materials[&mat_key].sampler,
+                                lightmap.is_some(),
+                                page_ptr,
+                            )
+                        } else {
+                            let tint_bits = if per_instance_tint { 0 } else { r.tint.a.to_bits() };
+                            ZPoolKey::MaterialCutout(mat_key, tint_bits, lightmap.is_some(), page_ptr)
+                        };
+                        let z_vb = if z_args.is_some() { None } else { prepacked_vb };
+                        let (first_inst, count_inst) = z_prepacked.unwrap_or((0, 0));
+                        if let Some(w) = waiting_z.take() {
+                            if w.joins(z_key, z_args, z_vb) {
+                                waiting_z = Some(w);
+                            } else {
+                                w.draw(list)?;
+                            }
+                        }
+                        if let Some(w) = waiting_z.as_mut() {
+                            w.add(mesh, first_inst, count_inst, z_args.is_some());
+                        } else {
+                            let program = if !need_ps {
+                                programs.shadow
+                            } else if use_bindless_cutout {
+                                programs.shadow_cutout_bindless.expect("checked")
+                            } else {
+                                programs.shadow_cutout
+                            };
+                            let mut key =
+                                PipelineKey::with_id(program.id, VertexKind::MeshInstanced, None, Some(DEPTH_FORMAT));
+                            key.depth_only_fragment = need_ps;
+                            key.depth_mode = DepthMode::TestWrite;
+                            key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
+                            list.set_pipeline(pipelines.get(device, program, &key)?);
+                            if need_ps {
+                                let mut o = ObjectCb::zeroed();
+                                o.world = cb::mat(&Mat4::IDENTITY);
+                                o.tint =
+                                    if per_instance_tint || use_bindless_cutout { [1.0; 4] } else { cb::color(r.tint) };
+                                if lightmap.is_some() {
+                                    o.lod_fade[3] = 1.0;
+                                }
+                                list.set_constants(1, bytemuck::bytes_of(&o))?;
+                                if use_bindless_cutout {
+                                    let (mat_buf, mat_range) = scene_views.materials.expect("checked");
+                                    let mut binds: [OwnBind<'_, B>; MESH_SRVS] = [Bind::None; MESH_SRVS];
+                                    binds[34] = Bind::Buffer(mat_buf, mat_range);
+                                    list.set_resources(&binds)?;
+                                    list.set_samplers(&[materials[&mat_key].sampler])?;
+                                } else {
+                                    let (cb, albedo, sampler) = &programs.cutouts[&mat_key];
+                                    list.set_constants(2, bytemuck::bytes_of(cb))?;
+                                    let albedo = albedo
+                                        .as_ref()
+                                        .and_then(View::as_own::<B>)
+                                        .map_or(white_view.as_ref(), |v| v.as_ref());
+                                    list.set_resources(&[Bind::Texture(albedo)])?;
+                                    list.set_samplers(&[*sampler])?;
+                                }
+                            }
+                            let mut w = ZPrepassPool::new(z_key, mesh, z_args, z_vb);
+                            w.add(mesh, first_inst, count_inst, z_args.is_some());
+                            waiting_z = Some(w);
+                        }
+                        prepassed[k] = true;
+                        continue;
+                    }
+
+                    if let Some(w) = waiting_z.take() {
+                        w.draw(list)?;
+                    }
+                    let program = if !need_ps {
                         programs.shadow
                     } else if use_bindless_cutout {
                         programs.shadow_cutout_bindless.expect("checked")
@@ -962,14 +1295,25 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         programs.shadow_cutout
                     };
                     let mut key = PipelineKey::with_id(program.id, VertexKind::MeshInstanced, None, Some(DEPTH_FORMAT));
-                    key.depth_only_fragment = cutout;
+                    key.depth_only_fragment = need_ps;
                     key.depth_mode = DepthMode::TestWrite;
                     key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
                     list.set_pipeline(pipelines.get(device, program, &key)?);
-                    if cutout {
+                    if need_ps {
                         let mut o = ObjectCb::zeroed();
                         o.world = cb::mat(&Mat4::IDENTITY);
-                        o.tint = if per_instance_tint || use_bindless_cutout { [1.0; 4] } else { cb::color(r.tint) };
+                        o.tint = if !cutout || per_instance_tint || use_bindless_cutout {
+                            [1.0; 4]
+                        } else {
+                            cb::color(r.tint)
+                        };
+                        if let Some((fade, inv)) = fade_val.filter(|&(f, _)| f < 0.999) {
+                            o.lod_fade[0] = fade;
+                            o.lod_fade[1] = if inv { 1.0 } else { 0.0 };
+                        }
+                        if lightmap.is_some() {
+                            o.lod_fade[3] = 1.0;
+                        }
                         list.set_constants(1, bytemuck::bytes_of(&o))?;
                         if use_bindless_cutout {
                             let (mat_buf, mat_range) = scene_views.materials.expect("checked");
@@ -977,20 +1321,28 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                             binds[34] = Bind::Buffer(mat_buf, mat_range);
                             list.set_resources(&binds)?;
                             list.set_samplers(&[materials[&mat_key].sampler])?;
-                        } else {
+                        } else if cutout {
                             let (cb, albedo, sampler) = &programs.cutouts[&mat_key];
                             list.set_constants(2, bytemuck::bytes_of(cb))?;
-                            let white_view = programs.white.as_own::<B>().ok_or("a texture of another renderer")?;
                             let albedo =
                                 albedo.as_ref().and_then(View::as_own::<B>).map_or(white_view.as_ref(), |v| v.as_ref());
                             list.set_resources(&[Bind::Texture(albedo)])?;
                             list.set_samplers(&[*sampler])?;
+                        } else {
+                            list.set_constants(2, bytemuck::bytes_of(&solid_fade_cb))?;
+                            list.set_resources(&[Bind::Texture(white_view.as_ref())])?;
+                            list.set_samplers(&[programs.samplers.linear])?;
                         }
                     }
-                    let mesh = &*r.gpu;
-                    let indirect_pooled = pool && matches!(plan, Some(Culling::Indirect(_, _, _)));
-                    list.set_vertex_buffer(0, &mesh.vb, if indirect_pooled { 0 } else { mesh.vb_offset() });
+                    let indirect_pooled = pool_regular && matches!(plan, Some(Culling::Indirect(_, _, _)));
+                    let (vb, vb_off) = match &r.deformed_vertices {
+                        Some((b, _)) => (b.as_ref(), 0),
+                        None => (&*mesh.vb, if indirect_pooled { 0 } else { mesh.vb_offset() }),
+                    };
+                    list.set_vertex_buffer(0, vb, vb_off);
                     list.set_index_buffer(&mesh.ib, if indirect_pooled { 0 } else { mesh.ib_offset() }, true);
+                    let index_count = lightmap.map_or(r.index_count, |_| mesh.indices);
+                    let first_index = if lightmap.is_some() { 0 } else { r.first_index };
                     if let Some((visible, args)) = batch {
                         let c = r.instances.as_ref().expect("chunk");
                         let (vb_off, args_off) = if c.lod_count > 1 {
@@ -1035,6 +1387,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                                 let view = view.expect("culling on");
                                 if *stream {
                                     list.set_vertex_buffer(1, view.output(), 0);
+                                } else if let (Some(vb), Some((first, _))) = (prepacked_vb, z_prepacked) {
+                                    list.set_vertex_buffer(
+                                        1,
+                                        vb,
+                                        first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                    );
                                 } else {
                                     instances.clear();
                                     instances.extend(run.iter().map(|x| {
@@ -1048,27 +1406,38 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                                 list.draw_indexed_indirect(view.args(), offset);
                             }
                             _ => {
-                                instances.clear();
-                                if use_bindless_cutout {
-                                    instances.extend(run.iter().map(|x| {
-                                        let rr = draws[x.rec].r;
-                                        let mid = item_mat_id(x).unwrap_or(0);
-                                        let tint = if per_instance_tint { rr.tint } else { Color::WHITE };
-                                        InstanceData::with_material_tint(&rr.world, None, mid, tint)
-                                    }));
+                                if let (Some(vb), Some((first, _))) = (prepacked_vb, z_prepacked) {
+                                    list.set_vertex_buffer(
+                                        1,
+                                        vb,
+                                        first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                                    );
                                 } else {
-                                    instances.extend(run.iter().map(|x| {
-                                        let rr = draws[x.rec].r;
-                                        let tint = if per_instance_tint { rr.tint } else { Color::WHITE };
-                                        InstanceData::with_tint(&rr.world, None, tint)
-                                    }));
+                                    instances.clear();
+                                    if use_bindless_cutout {
+                                        instances.extend(run.iter().map(|x| {
+                                            let rr = draws[x.rec].r;
+                                            let mid = item_mat_id(x).unwrap_or(0);
+                                            let tint = if per_instance_tint { rr.tint } else { Color::WHITE };
+                                            InstanceData::with_material_tint(&rr.world, None, mid, tint)
+                                        }));
+                                    } else {
+                                        instances.extend(run.iter().map(|x| {
+                                            let rr = draws[x.rec].r;
+                                            let tint = if per_instance_tint { rr.tint } else { Color::WHITE };
+                                            InstanceData::with_tint(&rr.world, None, tint)
+                                        }));
+                                    }
+                                    list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
                                 }
-                                list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
-                                list.draw_indexed(r.index_count, run.len() as u32, r.first_index, 0, 0);
+                                list.draw_indexed(index_count, run.len() as u32, first_index, 0, 0);
                             }
                         }
                     }
                     prepassed[k] = true;
+                }
+                if let Some(w) = waiting_z.take() {
+                    w.draw(list)?;
                 }
             }
             timers.end(list, z_span);
@@ -1358,7 +1727,15 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 .and_then(|lm| {
                     if let (Some(prog), Some(mid), Some(aid)) = (
                         if in_gbuf {
-                            deferred_progs.and_then(|dp| dp.lm_bindless.as_ref())
+                            deferred_progs.and_then(|dp| {
+                                if eq {
+                                    dp.lm_bindless_eq.as_ref().or(dp.lm_bindless.as_ref())
+                                } else {
+                                    dp.lm_bindless.as_ref()
+                                }
+                            })
+                        } else if eq {
+                            programs.lm_bindless_eq
                         } else {
                             programs.lm_bindless
                         },
@@ -1367,8 +1744,16 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     ) {
                         Some((lm, prog, true, mid, aid))
                     } else if B::SUPPORTS_BUNDLES {
-                        (if in_gbuf { deferred_progs.and_then(|dp| dp.lm_inst.as_ref()) } else { programs.lm_inst })
-                            .map(|prog| (lm, prog, false, 0, 0))
+                        (if in_gbuf {
+                            deferred_progs.and_then(|dp| {
+                                if eq { dp.lm_inst_eq.as_ref().or(dp.lm_inst.as_ref()) } else { dp.lm_inst.as_ref() }
+                            })
+                        } else if eq {
+                            programs.lm_inst_eq
+                        } else {
+                            programs.lm_inst
+                        })
+                        .map(|prog| (lm, prog, false, 0, 0))
                     } else {
                         None
                     }
@@ -1403,7 +1788,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     )
                 };
                 if let Some(w) = waiting_lm.take() {
-                    if w.joins(lm_key, &lm_object) {
+                    if waiting_lm_eq == eq && w.joins(lm_key, &lm_object) {
                         waiting_lm = Some(w);
                     } else {
                         w.draw(list)?;
@@ -1426,6 +1811,9 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
                     }
                     key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
+                    if eq {
+                        key.depth_mode = DepthMode::Compare(rhi::Compare::Equal, false);
+                    }
                     key.wireframe = targets.draw_mode == DrawMode::Wireframe;
                     list.set_pipeline(pipelines.get(device, program, &key)?);
                     let mb = &materials[&mat_key];
@@ -1451,6 +1839,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     let mut w = PooledLmRuns::new(lm_key, lm_object, &lm.mesh);
                     w.add(&lm.mesh, r, mid, aid, lm.scale_offset);
                     waiting_lm = Some(w);
+                    waiting_lm_eq = eq;
                     bound_mesh = None;
                 }
                 if plan.is_none() {
@@ -1464,8 +1853,14 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 w.draw(list)?;
                 bound_mesh = None;
             }
+            let run_prepacked = if !overlay && !in_fallback && pool_args.is_none() {
+                prepacked.get(k).copied().flatten()
+            } else {
+                None
+            };
+            let pool_prepacked_vb = if run_prepacked.is_some() { prepacked_vb } else { None };
             if let Some(w) = waiting.take() {
-                if pool && waiting_eq == eq && w.joins(pool_key, &pool_object, pool_args) {
+                if pool && waiting_eq == eq && w.joins(pool_key, &pool_object, pool_args, pool_prepacked_vb) {
                     waiting = Some(w);
                 } else {
                     w.draw(list)?;
@@ -1474,13 +1869,17 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             }
             if let Some(w) = waiting.as_mut() {
                 let is_bindless = bindless_id.is_some();
-                w.add(
-                    mesh,
-                    run.iter().map(|it| (draws[it.rec].r, if is_bindless { item_mat_id(it) } else { None })),
-                    is_bindless,
-                    pool_args.is_some(),
-                    per_instance_tint,
-                );
+                if let Some((first, count)) = run_prepacked.filter(|_| pool_prepacked_vb.is_some()) {
+                    w.add_prepacked(mesh, first, count, is_bindless);
+                } else {
+                    w.add(
+                        mesh,
+                        run.iter().map(|it| (draws[it.rec].r, if is_bindless { item_mat_id(it) } else { None })),
+                        is_bindless,
+                        pool_args.is_some(),
+                        per_instance_tint,
+                    );
+                }
                 if plan.is_none() {
                     stats.draw_calls += 1;
                     stats.objects += run.len() as i32;
@@ -1555,12 +1954,16 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     }
                 }
                 if batch.is_none() && !chunked && instanced && !matches!(plan, Some(Culling::Indirect(_, _, true))) {
-                    instances.clear();
-                    instances.extend(run.iter().map(|it| {
-                        let r = draws[it.rec].r;
-                        InstanceData::new(&r.world, Some(&r.normal))
-                    }));
-                    list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                    if let (Some(vb), Some((first, _))) = (prepacked_vb, run_prepacked) {
+                        list.set_vertex_buffer(1, vb, first as u64 * std::mem::size_of::<InstanceData>() as u64);
+                    } else {
+                        instances.clear();
+                        instances.extend(run.iter().map(|it| {
+                            let r = draws[it.rec].r;
+                            InstanceData::new(&r.world, Some(&r.normal))
+                        }));
+                        list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                    }
                 }
                 for (pass_idx, p) in c.material.passes.iter().enumerate() {
                     // The view so far is copied before this pass (named grabs: for the first object only).
@@ -1658,7 +2061,17 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             }
             if bindless_id.is_some() {
                 let program = if in_gbuf {
-                    deferred_progs.and_then(|dp| dp.inst_bindless.as_ref()).expect("deferred bindless program")
+                    deferred_progs
+                        .and_then(|dp| {
+                            if eq {
+                                dp.inst_bindless_eq.as_ref().or(dp.inst_bindless.as_ref())
+                            } else {
+                                dp.inst_bindless.as_ref()
+                            }
+                        })
+                        .expect("deferred bindless program")
+                } else if eq {
+                    programs.inst_bindless_eq.expect("bindless eq program")
                 } else {
                     programs.inst_bindless.expect("bindless program")
                 };
@@ -1690,14 +2103,18 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 list.set_resources(&binds)?;
                 list.set_constants(1, bytemuck::bytes_of(&pool_object))?;
                 (bound_mat, bound_lm_atlas) = (None, None);
-                let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args);
-                w.add(
-                    mesh,
-                    run.iter().map(|it| (draws[it.rec].r, item_mat_id(it))),
-                    true,
-                    pool_args.is_some(),
-                    per_instance_tint,
-                );
+                let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args, pool_prepacked_vb);
+                if let Some((first, count)) = run_prepacked.filter(|_| pool_prepacked_vb.is_some()) {
+                    w.add_prepacked(mesh, first, count, true);
+                } else {
+                    w.add(
+                        mesh,
+                        run.iter().map(|it| (draws[it.rec].r, item_mat_id(it))),
+                        true,
+                        pool_args.is_some(),
+                        per_instance_tint,
+                    );
+                }
                 waiting = Some(w);
                 waiting_eq = eq;
                 bound_mesh = None;
@@ -1730,17 +2147,28 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 let (program, vertex) = if in_gbuf {
                     let dp = deferred_progs.expect("deferred progs");
                     match kind {
-                        3 => (&dp.skinned, VertexKind::Skinned),
-                        2 => (&dp.lm, VertexKind::MeshLightmapped),
-                        1 => (&dp.inst, VertexKind::MeshInstanced),
-                        _ => (&dp.single, VertexKind::Mesh),
+                        3 => (
+                            if eq { dp.skinned_eq.as_ref().unwrap_or(&dp.skinned) } else { &dp.skinned },
+                            VertexKind::Skinned,
+                        ),
+                        2 => {
+                            (if eq { dp.lm_eq.as_ref().unwrap_or(&dp.lm) } else { &dp.lm }, VertexKind::MeshLightmapped)
+                        }
+                        1 => (
+                            if eq { dp.inst_eq.as_ref().unwrap_or(&dp.inst) } else { &dp.inst },
+                            VertexKind::MeshInstanced,
+                        ),
+                        _ => (
+                            if eq { dp.single_eq.as_ref().unwrap_or(&dp.single) } else { &dp.single },
+                            VertexKind::Mesh,
+                        ),
                     }
                 } else {
                     match kind {
-                        3 => (programs.skinned, VertexKind::Skinned),
-                        2 => (programs.lit, VertexKind::MeshLightmapped),
-                        1 => (programs.inst, VertexKind::MeshInstanced),
-                        _ => (programs.single, VertexKind::Mesh),
+                        3 => (if eq { programs.skinned_eq } else { programs.skinned }, VertexKind::Skinned),
+                        2 => (if eq { programs.lit_eq } else { programs.lit }, VertexKind::MeshLightmapped),
+                        1 => (if eq { programs.inst_eq } else { programs.inst }, VertexKind::MeshInstanced),
+                        _ => (if eq { programs.single_eq } else { programs.single }, VertexKind::Mesh),
                     }
                 };
                 let mut key = PipelineKey::with_id(
@@ -1811,14 +2239,18 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             list.set_constants(1, bytemuck::bytes_of(&o))?;
             if pool {
                 // The first of pooled runs: its state is bound, its draw waits for the next runs.
-                let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args);
-                w.add(
-                    mesh,
-                    run.iter().map(|it| (draws[it.rec].r, None)),
-                    false,
-                    pool_args.is_some(),
-                    per_instance_tint,
-                );
+                let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args, pool_prepacked_vb);
+                if let Some((first, count)) = run_prepacked.filter(|_| pool_prepacked_vb.is_some()) {
+                    w.add_prepacked(mesh, first, count, false);
+                } else {
+                    w.add(
+                        mesh,
+                        run.iter().map(|it| (draws[it.rec].r, None)),
+                        false,
+                        pool_args.is_some(),
+                        per_instance_tint,
+                    );
+                }
                 waiting = Some(w);
                 waiting_eq = eq;
                 bound_mesh = None;
@@ -1916,13 +2348,17 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
                 _ => {
                     if instanced {
-                        instances.clear();
-                        instances.extend(run.iter().map(|it| {
-                            let r = draws[it.rec].r;
-                            let tint = if per_instance_tint { r.tint } else { Color::WHITE };
-                            InstanceData::with_tint(&r.world, Some(&r.normal), tint)
-                        }));
-                        list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                        if let (Some(vb), Some((first, _))) = (prepacked_vb, run_prepacked) {
+                            list.set_vertex_buffer(1, vb, first as u64 * std::mem::size_of::<InstanceData>() as u64);
+                        } else {
+                            instances.clear();
+                            instances.extend(run.iter().map(|it| {
+                                let r = draws[it.rec].r;
+                                let tint = if per_instance_tint { r.tint } else { Color::WHITE };
+                                InstanceData::with_tint(&r.world, Some(&r.normal), tint)
+                            }));
+                            list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                        }
                     }
                     let n = run.len() as i32;
                     list.draw_indexed(lightmap.map_or(r.index_count, |_| mesh.indices), n as u32, r.first_index, 0, 0);
