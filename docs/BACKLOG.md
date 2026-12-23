@@ -263,13 +263,6 @@
 
 ## Сборка, пакеты, веб-шейдеры, BasisU, Remote и CLI
 
-### I-1. Кодирование и транскодинг BasisU / BC (`zengine-basisu-encode`, `zengine-basisu`)
-
-Статус: открыто.
-
-- **I-1.1.** Добавить `NDEBUG` и убрать вложенную переподписку потоков (`zengine-basisu-encode/build.rs`, стр. 36; `cpp/zengine_basisu_encode.cpp`, стр. 31–229; `src/lib.rs`, стр. 77–159): добавить `.define("NDEBUG", None)` (сейчас в `--release` работают 1 847 `assert()` в горячих циклах); убрать вложенную переподписку `N_workers × N_cores` (до 256 потоков) и пересоздание `basisu::job_pool`/`std::thread` на каждую текстуру/мип (ETC1S/UASTC/BC7/BC6H) при вызове из `JobSystem::parallel_for`; убрать двойные копии мипов, зануление выходных буферов и распараллелить swizzle/BC1–5.
-- **I-1.2.** Ускорить транскодинг и очищать TLS в `zengine-basisu` (`zengine-basisu/src/lib.rs`, `Ktx2::transcode`, стр. 223–238; `cpp/zengine_basisu.cpp`, `zb_ktx2_close`/`zb_ktx2_transcode`/`zb_unpack_image`, стр. 248–279, 303–374): распараллелить транскодинг мипов и распаковку 4×4-блоков (убрать скалярные `sqrt`/`lround` на пиксель BC5) и очищать `g_tls_transcoder` в `zb_ktx2_close`.
-
 ### I-2. Пайплайн сборки, `.pak` и веб-шейдеры (`zengine-editor-tools`, `zengine-shader-web`)
 
 Статус: открыто.

@@ -74,10 +74,16 @@ pub fn encode_bc(
         _ => return None,
     };
     let (bx, by) = (w.div_ceil(4), h.div_ceil(4));
-    let mut out = vec![0u8; bx * by * block_bytes];
-    // SAFETY: `rgba` holds `w * h * 4` bytes and `out` holds `bx * by * block_bytes`.
+    let total = bx.checked_mul(by)?.checked_mul(block_bytes)?;
+    let mut out = Vec::with_capacity(total);
+    // SAFETY: `rgba` holds `w * h * 4` bytes and `zb_encode_bc` writes all `total` bytes when returning non-zero.
     let ok = unsafe { zb_encode_bc(code, rgba.as_ptr(), w as u32, h as u32, srgb as u32, quality, out.as_mut_ptr()) };
-    (ok != 0).then_some(out)
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: every byte in `0..total` was initialized by `zb_encode_bc`.
+    unsafe { out.set_len(total) };
+    Some(out)
 }
 
 /// Encodes a `width` x `height` HDR RGB f32 image (`width * height` texels, non-negative) to BC6H UF16 blocks
@@ -88,11 +94,17 @@ pub fn encode_bc6h(rgb_f32: &[[f32; 3]], width: u32, height: u32, level: i32) ->
         return None;
     }
     let (bx, by) = (w.div_ceil(4), h.div_ceil(4));
-    let mut out = vec![0u8; bx * by * 16];
-    // SAFETY: `rgb_f32` is tightly packed `w * h * 3` floats and `out` holds `bx * by * 16` bytes.
+    let total = bx.checked_mul(by)?.checked_mul(16)?;
+    let mut out = Vec::with_capacity(total);
+    // SAFETY: `rgb_f32` is tightly packed `w * h * 3` floats and `zb_encode_bc6h` writes all `total` bytes on success.
     let ok =
         unsafe { zb_encode_bc6h(rgb_f32.as_ptr().cast::<f32>(), width, height, level.clamp(0, 4), out.as_mut_ptr()) };
-    (ok != 0).then_some(out)
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: every byte in `0..total` was initialized by `zb_encode_bc6h`.
+    unsafe { out.set_len(total) };
+    Some(out)
 }
 
 /// Encodes a mip chain of RGBA8 levels (`(pixels, width, height)`, the largest first) to an ETC1S KTX2 file.

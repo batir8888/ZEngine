@@ -21,6 +21,13 @@ unsafe extern "C" {
     fn zb_ktx2_close(t: *mut c_void);
     fn zb_ktx2_level_size(t: *mut c_void, level: u32, format: u32) -> u32;
     fn zb_ktx2_transcode(t: *mut c_void, level: u32, format: u32, out: *mut u8, out_size: u32) -> u32;
+    fn zb_ktx2_transcode_levels(
+        t: *mut c_void,
+        level_count: u32,
+        format: u32,
+        outs: *const *mut u8,
+        out_sizes: *const u32,
+    ) -> u32;
     fn zb_unpack_bc_block(format: u32, block: *const u8, out_rgba: *mut u8) -> u32;
     fn zb_unpack_block(format: u32, block: *const u8, out_rgba: *mut u8) -> u32;
     fn zb_unpack_image(format: u32, blocks: *const u8, width: u32, height: u32, stride: u32, out_rgba: *mut u8) -> u32;
@@ -235,6 +242,40 @@ impl<'a> Ktx2<'a> {
                 None
             }
         }
+    }
+
+    /// Transcodes mip levels `0..count` to `target`, parallelizing across mip levels on native targets (backlog I-1.2).
+    pub fn transcode_levels(&self, count: u32, target: Target) -> Option<Vec<Vec<u8>>> {
+        if count == 0 || count > self.levels {
+            return None;
+        }
+        if count == 1 {
+            return Some(vec![self.transcode(0, target)?]);
+        }
+        let n = count as usize;
+        let mut sizes = Vec::with_capacity(n);
+        let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(n);
+        let mut ptrs: Vec<*mut u8> = Vec::with_capacity(n);
+        // SAFETY: the handle is open; each buffer is allocated to the exact byte size requested by basisu.
+        unsafe {
+            for level in 0..count {
+                let size = zb_ktx2_level_size(self.handle, level, target as u32);
+                if size == 0 {
+                    return None;
+                }
+                let mut buf = Vec::with_capacity(size as usize);
+                ptrs.push(buf.as_mut_ptr());
+                sizes.push(size);
+                bufs.push(buf);
+            }
+            if zb_ktx2_transcode_levels(self.handle, count, target as u32, ptrs.as_ptr(), sizes.as_ptr()) == 0 {
+                return None;
+            }
+            for (buf, &size) in bufs.iter_mut().zip(&sizes) {
+                buf.set_len(size as usize);
+            }
+        }
+        Some(bufs)
     }
 }
 

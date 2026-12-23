@@ -895,11 +895,7 @@ fn transcode_basis_bytes(tex: &mut Texture, file: &[u8], families: u8) -> bool {
     }
     let (target, format) = basis_target(families, k.alpha, k.is_uastc, basis_format);
     let levels = if format == TextureFormat::Rgba8 { 1 } else { k.levels };
-    let mut out = Vec::with_capacity(levels as usize);
-    for level in 0..levels {
-        let Some(data) = k.transcode(level, target) else { return false };
-        out.push(data);
-    }
+    let Some(mut out) = k.transcode_levels(levels, target) else { return false };
     if format == TextureFormat::Rgba8 {
         let mut rgba = out.pop().unwrap_or_default();
         if basis_format == TextureFormat::BasisNormal {

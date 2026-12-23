@@ -33,7 +33,7 @@ const GCC_ONLY_FLAGS: &[&str] = &["-Wno-stringop-overflow", "-Wno-class-memacces
 fn main() {
     let encoder_dir = Path::new("../zengine-basisu/basis_universal/encoder");
     let mut build = cc::Build::new();
-    build.cpp(true).std("c++17").warnings(false).opt_level(3);
+    build.cpp(true).std("c++17").warnings(false).opt_level(3).define("NDEBUG", None);
     let compiler = build.get_compiler();
     if compiler.is_like_msvc() {
         build.flag("/EHsc").flag("/bigobj");

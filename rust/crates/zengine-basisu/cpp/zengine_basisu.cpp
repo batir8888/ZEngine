@@ -4,9 +4,16 @@
 #include "../basis_universal/transcoder/basisu_transcoder_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#if !defined(__EMSCRIPTEN__)
+#include <condition_variable>
+#include <functional>
+#include <thread>
+#include <vector>
+#endif
 
 namespace {
 
@@ -205,6 +212,118 @@ struct ReusableTranscoder {
 
 thread_local ReusableTranscoder g_tls_transcoder;
 
+// Lazily initialized 64 KiB LUT for BC5 normal-map tangent-space Z reconstruction (bit-exact with sqrt + lround,
+// removing per-pixel float sqrt/lround in hot unpack loops; backlog I-1.2).
+struct Bc5ZLut {
+    uint8_t table[256][256];
+    Bc5ZLut() {
+        for (int r = 0; r < 256; r++) {
+            const float x = r * (2.0f / 255.0f) - 1.0f;
+            const float x2 = x * x;
+            for (int g = 0; g < 256; g++) {
+                const float y = g * (2.0f / 255.0f) - 1.0f;
+                const float z2 = 1.0f - x2 - y * y;
+                const float z = z2 > 0.0f ? std::sqrt(z2) : 0.0f;
+                const int b = static_cast<int>(std::lround((z * 0.5f + 0.5f) * 255.0f));
+                table[r][g] = static_cast<uint8_t>(b < 0 ? 0 : (b > 255 ? 255 : b));
+            }
+        }
+    }
+};
+
+inline const Bc5ZLut& bc5_z_lut() {
+    static const Bc5ZLut lut;
+    return lut;
+}
+
+#if !defined(__EMSCRIPTEN__)
+// Lightweight immortal worker pool for parallel mip transcoding and large 4x4 block image unpacking (backlog I-1.2).
+class TranscodePool {
+public:
+    TranscodePool() {
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned workers = hw > 1 ? std::min(hw - 1, 7u) : 0u;
+        workers_.reserve(workers);
+        for (unsigned i = 0; i < workers; i++) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    uint32_t total_threads() const { return static_cast<uint32_t>(workers_.size() + 1); }
+
+    template <typename Fn>
+    void parallel_for(uint32_t count, const Fn& fn) {
+        if (count <= 1 || workers_.empty()) {
+            for (uint32_t i = 0; i < count; i++) fn(i);
+            return;
+        }
+        std::unique_lock<std::mutex> lease(lease_mtx_, std::try_to_lock);
+        if (!lease.owns_lock()) {
+            for (uint32_t i = 0; i < count; i++) fn(i);
+            return;
+        }
+        std::atomic<uint32_t> next{0};
+        std::function<void()> task = [&]() {
+            for (;;) {
+                const uint32_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= count) break;
+                fn(i);
+            }
+        };
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            current_task_ = &task;
+            ++generation_;
+            active_workers_ = static_cast<uint32_t>(workers_.size());
+        }
+        work_cv_.notify_all();
+        task();
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            done_cv_.wait(lk, [&]() { return active_workers_ == 0; });
+            current_task_ = nullptr;
+        }
+    }
+
+private:
+    void worker_loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            std::function<void()>* fn = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                work_cv_.wait(lk, [&]() { return generation_ != seen; });
+                seen = generation_;
+                fn = current_task_;
+            }
+            if (fn) {
+                (*fn)();
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (--active_workers_ == 0) {
+                    done_cv_.notify_one();
+                }
+            }
+        }
+    }
+
+    std::mutex lease_mtx_;
+    std::mutex mtx_;
+    std::condition_variable work_cv_;
+    std::condition_variable done_cv_;
+    std::function<void()>* current_task_ = nullptr;
+    uint64_t generation_ = 0;
+    uint32_t active_workers_ = 0;
+    std::vector<std::thread> workers_;
+};
+
+inline TranscodePool& transcode_pool() {
+    static TranscodePool* pool = new TranscodePool();
+    return *pool;
+}
+#endif
+
 }  // namespace
 
 extern "C" {
@@ -248,6 +367,7 @@ void* zb_ktx2_open(const uint8_t* data, uint32_t len, uint32_t* width, uint32_t*
 void zb_ktx2_close(void* ptr) {
     auto* t = static_cast<basist::ktx2_transcoder*>(ptr);
     if (t == &g_tls_transcoder.transcoder) {
+        t->clear();
         g_tls_transcoder.in_use = false;
     } else {
         delete t;
@@ -278,6 +398,47 @@ uint32_t zb_ktx2_transcode(void* t, uint32_t level, uint32_t format, uint8_t* ou
     return kt->transcode_image_level(level, 0, 0, out, units, fmt, flags) ? 1 : 0;
 }
 
+// Transcodes levels `0..level_count` into `outs[i]` (`out_sizes[i]` bytes each), parallelizing across mip levels
+// on native platforms with per-worker `ktx2_transcoder_state` (backlog I-1.2). Returns 1 if all levels succeed.
+uint32_t zb_ktx2_transcode_levels(void* t, uint32_t level_count, uint32_t format, uint8_t* const* outs,
+                                  const uint32_t* out_sizes) {
+    if (!t || !outs || !out_sizes || level_count == 0) {
+        return 0;
+    }
+    auto* kt = static_cast<basist::ktx2_transcoder*>(t);
+    auto fmt = static_cast<basist::transcoder_texture_format>(format);
+    const uint32_t unit_bytes = basist::basis_transcoder_format_is_uncompressed(fmt)
+                                    ? basist::basis_get_uncompressed_bytes_per_pixel(fmt)
+                                    : basist::basis_get_bytes_per_block_or_pixel(fmt);
+    if (unit_bytes == 0) {
+        return 0;
+    }
+    const uint32_t flags = (!kt->is_uastc() && fmt == basist::transcoder_texture_format::cTFBC7_RGBA)
+                               ? basist::cDecodeFlagsNoETC1SChromaFiltering
+                               : 0;
+#if !defined(__EMSCRIPTEN__)
+    if (level_count > 1 && out_sizes[0] >= 4096) {
+        std::atomic<bool> ok{true};
+        transcode_pool().parallel_for(level_count, [&](uint32_t level) {
+            if (!ok.load(std::memory_order_relaxed)) return;
+            basist::ktx2_transcoder_state state;
+            const uint32_t units = out_sizes[level] / unit_bytes;
+            if (!kt->transcode_image_level(level, 0, 0, outs[level], units, fmt, flags, 0, 0, -1, -1, &state)) {
+                ok.store(false, std::memory_order_relaxed);
+            }
+        });
+        return ok.load(std::memory_order_acquire) ? 1 : 0;
+    }
+#endif
+    for (uint32_t level = 0; level < level_count; level++) {
+        const uint32_t units = out_sizes[level] / unit_bytes;
+        if (!kt->transcode_image_level(level, 0, 0, outs[level], units, fmt, flags)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // Unpacks one 4x4 block of BC1 (1), BC3 (3), BC4 (4), BC5 (5) or BC7 (7) into 16 RGBA8 pixels (64 bytes).
 // For BC5, B holds reconstructed tangent-space Z so RGBA8 fallbacks work with both RG and RGB normal readers.
 // Returns 1 on success, 0 on unknown format.
@@ -295,21 +456,18 @@ static inline uint32_t unpack_block_inner(uint32_t format, const uint8_t* block,
             }
             basist::bcu::unpack_bc4(block, &pixels[0].r, sizeof(basist::color_rgba));
             return 1;
-        case 5:
+        case 5: {
             for (int i = 0; i < 16; i++) {
                 pixels[i].set(128, 128, 255, 255);
             }
             basist::bcu::unpack_bc5(block, pixels);
+            const auto& lut = bc5_z_lut();
             for (int i = 0; i < 16; i++) {
-                float x = pixels[i].r * (2.0f / 255.0f) - 1.0f;
-                float y = pixels[i].g * (2.0f / 255.0f) - 1.0f;
-                float z2 = 1.0f - x * x - y * y;
-                float z = z2 > 0.0f ? std::sqrt(z2) : 0.0f;
-                int b = static_cast<int>(std::lround((z * 0.5f + 0.5f) * 255.0f));
-                pixels[i].b = static_cast<uint8_t>(b < 0 ? 0 : (b > 255 ? 255 : b));
+                pixels[i].b = lut.table[pixels[i].r][pixels[i].g];
                 pixels[i].a = 255;
             }
             return 1;
+        }
         case 7:
             return basist::bc7u::unpack_bc7(block, pixels) ? 1 : 0;
         case 10:
@@ -351,26 +509,48 @@ uint32_t zb_unpack_block(uint32_t format, const uint8_t* block, uint8_t* out_rgb
     return 1;
 }
 
-// Unpacks an entire `width x height` image of 4x4 blocks in a single FFI call (one init, direct row writes).
+// Unpacks an entire `width x height` image of 4x4 blocks in a single FFI call (one init, direct row writes,
+// parallelized across block rows on native platforms; backlog I-1.2).
 uint32_t zb_unpack_image(uint32_t format, const uint8_t* blocks, uint32_t width, uint32_t height, uint32_t stride,
                          uint8_t* out_rgba) {
     zb_transcoder_init();
     const uint32_t bx = (width + 3) / 4;
     const uint32_t by = (height + 3) / 4;
-    basist::color_rgba pixels[16];
-    for (uint32_t y = 0; y < by; y++) {
-        const uint32_t rows = (height - y * 4 < 4) ? (height - y * 4) : 4;
-        for (uint32_t x = 0; x < bx; x++) {
-            const uint8_t* blk = blocks + (size_t(y) * bx + x) * stride;
-            if (!unpack_block_inner(format, blk, pixels)) return 0;
-            const uint32_t cols = (width - x * 4 < 4) ? (width - x * 4) : 4;
-            for (uint32_t j = 0; j < rows; j++) {
-                uint8_t* dst = out_rgba + (size_t(y * 4 + j) * width + x * 4) * 4;
-                std::memcpy(dst, &pixels[j * 4], size_t(cols) * 4);
+    auto unpack_rows = [&](uint32_t y0, uint32_t y1) -> bool {
+        basist::color_rgba pixels[16];
+        for (uint32_t y = y0; y < y1; y++) {
+            const uint32_t rows = (height - y * 4 < 4) ? (height - y * 4) : 4;
+            for (uint32_t x = 0; x < bx; x++) {
+                const uint8_t* blk = blocks + (size_t(y) * bx + x) * stride;
+                if (!unpack_block_inner(format, blk, pixels)) return false;
+                const uint32_t cols = (width - x * 4 < 4) ? (width - x * 4) : 4;
+                for (uint32_t j = 0; j < rows; j++) {
+                    uint8_t* dst = out_rgba + (size_t(y * 4 + j) * width + x * 4) * 4;
+                    std::memcpy(dst, &pixels[j * 4], size_t(cols) * 4);
+                }
             }
         }
+        return true;
+    };
+#if !defined(__EMSCRIPTEN__)
+    const uint32_t num_blocks = bx * by;
+    if (num_blocks >= 1024 && by >= 8) {
+        const uint32_t chunks = std::min(by, transcode_pool().total_threads() * 2);
+        const uint32_t rows_per = (by + chunks - 1) / chunks;
+        const uint32_t chunk_count = (by + rows_per - 1) / rows_per;
+        std::atomic<bool> ok{true};
+        transcode_pool().parallel_for(chunk_count, [&](uint32_t c) {
+            if (!ok.load(std::memory_order_relaxed)) return;
+            const uint32_t y0 = c * rows_per;
+            const uint32_t y1 = std::min(by, y0 + rows_per);
+            if (!unpack_rows(y0, y1)) {
+                ok.store(false, std::memory_order_relaxed);
+            }
+        });
+        return ok.load(std::memory_order_acquire) ? 1 : 0;
     }
-    return 1;
+#endif
+    return unpack_rows(0, by) ? 1 : 0;
 }
 
 }
