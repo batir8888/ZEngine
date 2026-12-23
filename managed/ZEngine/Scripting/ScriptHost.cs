@@ -121,6 +121,18 @@ namespace ZEngine
             list.Remove(inst);
             if (list.Count == 0) s_byGo.Remove(inst.Target.goId);
         }
+
+        // O(scripts on object) lookup without crossing FFI for live MonoBehaviour instances.
+        internal static T? FindOnGameObject<T>(uint goId) where T : Component
+        {
+            if (!s_byGo.TryGetValue(goId, out List<ScriptInstance>? list)) return null;
+            for (int i = 0; i < list.Count; i++)
+            {
+                ScriptInstance inst = list[i];
+                if (!inst.Destroyed && inst.Target is T match) return match;
+            }
+            return null;
+        }
         static readonly List<(ScriptInstance inst, FieldDesc field, JsonElement value)> s_pendingRefs = new();
         static readonly List<(Object obj, float time)> s_scheduled = new();
         static readonly List<ScriptInstance> s_coroutineHosts = new();

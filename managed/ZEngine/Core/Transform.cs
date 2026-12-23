@@ -89,21 +89,55 @@ namespace ZEngine
         // Child by name; "a/b/c" walks down a path of names.
         public Transform? Find(string childName)
         {
-            if (childName.Contains('/'))
+            if (string.IsNullOrEmpty(childName)) return null;
+            if (Native.Api.BinaryOp != null)
             {
-                Transform? t = this;
-                foreach (string part in childName.Split('/'))
-                {
-                    if (part.Length == 0) continue;
-                    t = t?.Find(part);
-                    if (t == null) return null;
-                }
-                return t;
+                byte* sp = stackalloc byte[256];
+                uint found;
+                if (Native.TryUtf8(childName, new Span<byte>(sp, 256)))
+                    found = unchecked((uint)Native.Api.BinaryOp(13, sp, null, null, unchecked((int)goId), null, 0));
+                else
+                    fixed (byte* p = Native.Utf8(childName))
+                        found = unchecked((uint)Native.Api.BinaryOp(13, p, null, null, unchecked((int)goId), null, 0));
+                return found != 0 ? GameObject.FromId(found)?.transform : null;
             }
-            for (int i = 0; i < childCount; i++)
+            return FindFallback(childName.AsSpan());
+        }
+
+        Transform? FindFallback(ReadOnlySpan<char> path)
+        {
+            Transform? cur = this;
+            while (!path.IsEmpty && cur != null)
             {
-                Transform c = GetChild(i);
-                if (c.gameObject.name == childName) return c;
+                int slash = path.IndexOf('/');
+                ReadOnlySpan<char> seg = slash < 0 ? path : path[..slash];
+                path = slash < 0 ? default : path[(slash + 1)..];
+                if (seg.IsEmpty) continue;
+                cur = cur.FindDirectChild(seg);
+            }
+            return cur;
+        }
+
+        Transform? FindDirectChild(ReadOnlySpan<char> seg)
+        {
+            byte* want = stackalloc byte[256];
+            byte* buf = stackalloc byte[256];
+            int wantLen = seg.Length * 3 <= 256 ? System.Text.Encoding.UTF8.GetBytes(seg, new Span<byte>(want, 256)) : -1;
+            int n = childCount;
+            for (int i = 0; i < n; i++)
+            {
+                uint cid = Native.Api.TfGetChild(goId, i);
+                if (wantLen >= 0)
+                {
+                    int got = Native.Api.GoGetName(cid, buf, 256);
+                    if (got == wantLen && new ReadOnlySpan<byte>(buf, got).SequenceEqual(new ReadOnlySpan<byte>(want, wantLen)))
+                        return GameObject.FromId(cid)?.transform;
+                }
+                else
+                {
+                    GameObject? go = GameObject.FromId(cid);
+                    if (go != null && seg.SequenceEqual(go.name.AsSpan())) return go.transform;
+                }
             }
             return null;
         }
@@ -127,20 +161,61 @@ namespace ZEngine
             while (childCount > 0) GetChild(childCount - 1).SetParent(null, true);
         }
 
-        public void SetPositionAndRotation(float3 position, quaternion rotation) { this.position = position; this.rotation = rotation; }
-        public void GetPositionAndRotation(out float3 position, out quaternion rotation) { position = this.position; rotation = this.rotation; }
-        public void SetLocalPositionAndRotation(float3 localPosition, quaternion localRotation)
+        bool ReadFullPose(float* v)
+            => Native.Api.BinaryOp != null && Native.Api.BinaryOp(11, null, null, null, unchecked((int)goId), (byte*)v, 17 * sizeof(float)) != 0;
+
+        void WritePosRot(float3 p, quaternion q, uint mode)
         {
-            this.localPosition = localPosition;
-            this.localRotation = localRotation;
+            if (Native.Api.BinaryOp != null)
+            {
+                float* buf = stackalloc float[8];
+                buf[0] = p.x; buf[1] = p.y; buf[2] = p.z;
+                buf[3] = q.value.x; buf[4] = q.value.y; buf[5] = q.value.z; buf[6] = q.value.w;
+                ((uint*)buf)[7] = mode;
+                Native.Api.BinaryOp(12, null, null, (byte*)buf, unchecked((int)goId), null, 0);
+                return;
+            }
+            if (mode == 1) { localPosition = p; localRotation = q; }
+            else { position = p; rotation = q; }
         }
+
+        public void SetPositionAndRotation(float3 position, quaternion rotation) => WritePosRot(position, rotation, 0);
+        public void GetPositionAndRotation(out float3 position, out quaternion rotation)
+        {
+            float* v = stackalloc float[17];
+            if (ReadFullPose(v))
+            {
+                position = new float3(v[0], v[1], v[2]);
+                rotation = new quaternion(v[3], v[4], v[5], v[6]);
+                return;
+            }
+            position = this.position;
+            rotation = this.rotation;
+        }
+        public void SetLocalPositionAndRotation(float3 localPosition, quaternion localRotation) => WritePosRot(localPosition, localRotation, 1);
         public void GetLocalPositionAndRotation(out float3 localPosition, out quaternion localRotation)
         {
+            float* v = stackalloc float[17];
+            if (ReadFullPose(v))
+            {
+                localPosition = new float3(v[10], v[11], v[12]);
+                localRotation = new quaternion(v[13], v[14], v[15], v[16]);
+                return;
+            }
             localPosition = this.localPosition;
             localRotation = this.localRotation;
         }
 
-        public float4x4 localToWorldMatrix => float4x4.TRS(position, rotation, lossyScale);
+        public float4x4 localToWorldMatrix
+        {
+            get
+            {
+                float* v = stackalloc float[17];
+                if (ReadFullPose(v))
+                    return float4x4.TRS(new float3(v[0], v[1], v[2]), new quaternion(v[3], v[4], v[5], v[6]), new float3(v[7], v[8], v[9]));
+                return float4x4.TRS(position, rotation, lossyScale);
+            }
+        }
         public float4x4 worldToLocalMatrix => math.inverse(localToWorldMatrix);
 
         public float3 TransformDirection(float x, float y, float z) => TransformDirection(new float3(x, y, z));
@@ -179,7 +254,11 @@ namespace ZEngine
 
         public void Translate(float3 translation, Space relativeTo = Space.Self)
         {
-            if (relativeTo == Space.Self) position += math.mul(rotation, translation);
+            if (relativeTo == Space.Self)
+            {
+                GetPositionAndRotation(out float3 pos, out quaternion rot);
+                position = pos + math.mul(rot, translation);
+            }
             else position += translation;
         }
 
@@ -204,9 +283,8 @@ namespace ZEngine
         public void RotateAround(float3 point, float3 axis, float angle)
         {
             quaternion q = quaternion.AxisAngle(math.normalizesafe(axis), math.radians(angle));
-            float3 d = position - point;
-            position = point + math.mul(q, d);
-            rotation = math.mul(q, rotation);
+            GetPositionAndRotation(out float3 pos, out quaternion rot);
+            SetPositionAndRotation(point + math.mul(q, pos - point), math.mul(q, rot));
         }
 
         public void LookAt(float3 worldPosition, float3 worldUp)
@@ -221,24 +299,79 @@ namespace ZEngine
         public float3 TransformDirection(float3 d) => math.mul(rotation, d);
         public float3 InverseTransformDirection(float3 d) => math.mul(math.inverse(rotation), d);
 
-        public float3 TransformPoint(float3 p) => position + math.mul(rotation, lossyScale * p);
-        public float3 TransformVector(float3 v) => math.mul(rotation, lossyScale * v);
-        public float3 InverseTransformVector(float3 v)
+        public float3 TransformPoint(float3 p)
         {
-            float3 l = math.mul(math.inverse(rotation), v), s = lossyScale;
+            float* v = stackalloc float[17];
+            if (ReadFullPose(v))
+                return new float3(v[0], v[1], v[2]) + math.mul(new quaternion(v[3], v[4], v[5], v[6]), new float3(v[7], v[8], v[9]) * p);
+            return position + math.mul(rotation, lossyScale * p);
+        }
+        public float3 TransformVector(float3 vec)
+        {
+            float* v = stackalloc float[17];
+            if (ReadFullPose(v))
+                return math.mul(new quaternion(v[3], v[4], v[5], v[6]), new float3(v[7], v[8], v[9]) * vec);
+            return math.mul(rotation, lossyScale * vec);
+        }
+        public float3 InverseTransformVector(float3 vec)
+        {
+            float* v = stackalloc float[17];
+            quaternion rot;
+            float3 s;
+            if (ReadFullPose(v))
+            {
+                rot = new quaternion(v[3], v[4], v[5], v[6]);
+                s = new float3(v[7], v[8], v[9]);
+            }
+            else
+            {
+                rot = rotation;
+                s = lossyScale;
+            }
+            float3 l = math.mul(math.inverse(rot), vec);
             return new float3(s.x != 0 ? l.x / s.x : 0, s.y != 0 ? l.y / s.y : 0, s.z != 0 ? l.z / s.z : 0);
         }
         public float3 InverseTransformPoint(float3 p)
         {
-            float3 s = lossyScale;
-            float3 d = math.mul(math.inverse(rotation), p - position);
+            float* v = stackalloc float[17];
+            float3 pos, s;
+            quaternion rot;
+            if (ReadFullPose(v))
+            {
+                pos = new float3(v[0], v[1], v[2]);
+                rot = new quaternion(v[3], v[4], v[5], v[6]);
+                s = new float3(v[7], v[8], v[9]);
+            }
+            else
+            {
+                pos = position;
+                rot = rotation;
+                s = lossyScale;
+            }
+            float3 d = math.mul(math.inverse(rot), p - pos);
             return new float3(s.x != 0f ? d.x / s.x : 0f, s.y != 0f ? d.y / s.y : 0f, s.z != 0f ? d.z / s.z : 0f);
         }
 
-        public IEnumerator GetEnumerator()
+        public struct Enumerator : IEnumerator
         {
-            int n = childCount;
-            for (int i = 0; i < n; i++) yield return GetChild(i);
+            readonly Transform _owner;
+            readonly int _count;
+            int _index;
+
+            internal Enumerator(Transform owner)
+            {
+                _owner = owner;
+                _count = owner.childCount;
+                _index = -1;
+            }
+
+            public Transform Current => _owner.GetChild(_index);
+            object IEnumerator.Current => Current;
+            public bool MoveNext() => ++_index < _count;
+            public void Reset() => _index = -1;
         }
+
+        public Enumerator GetEnumerator() => new(this);
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 }

@@ -191,13 +191,30 @@ namespace ZEngine.UI
         // Sliced and Tiled use the sprite's border (texture import settings, TextureImporter.spriteBorder).
         public enum Type { Simple = 0, Sliced = 1, Tiled = 2, Filled = 3 }
 
+        string? _cachedSpriteRef;
+        Sprite? _cachedSprite;
+
         public Color color { get => Native.GetColor(id, "color"); set => Native.SetColor(id, "color", value); }
         // Texture/sprite asset reference (GUID, "GUID#subsprite" or "builtin:<Name>"); empty draws a solid colour.
         public string sprite { get => Native.GetString(id, "sprite"); set => Native.SetString(id, "sprite", value); }
         public Sprite? spriteAsset
         {
-            get => Sprite.FromRef(sprite);
-            set => sprite = value?.reference ?? "";
+            get
+            {
+                string r = sprite;
+                if (string.IsNullOrEmpty(r)) { _cachedSpriteRef = null; _cachedSprite = null; return null; }
+                if (string.Equals(_cachedSpriteRef, r, StringComparison.Ordinal)) return _cachedSprite;
+                _cachedSpriteRef = r;
+                _cachedSprite = Sprite.FromRef(r);
+                return _cachedSprite;
+            }
+            set
+            {
+                string r = value?.reference ?? "";
+                sprite = r;
+                _cachedSpriteRef = r.Length > 0 ? r : null;
+                _cachedSprite = value;
+            }
         }
         public bool raycastTarget { get => Native.GetBool(id, "raycastTarget", true); set => Native.SetBool(id, "raycastTarget", value); }
         public Type type { get => (Type)Native.GetInt(id, "type"); set => Native.SetInt(id, "type", (int)value); }
@@ -218,13 +235,30 @@ namespace ZEngine.UI
 
     public sealed class Text : Behaviour
     {
+        string? _cachedFontRef;
+        Font? _cachedFont;
+
         public string text { get => Native.GetString(id, "text"); set => Native.SetString(id, "text", value); }
         // Font asset reference (GUID or "file:..."); empty uses the default font.
         public string font { get => Native.GetString(id, "font"); set => Native.SetString(id, "font", value ?? ""); }
         public Font? fontAsset
         {
-            get => Font.FromRef(font);
-            set => font = value?.reference ?? "";
+            get
+            {
+                string r = font;
+                if (string.IsNullOrEmpty(r)) { _cachedFontRef = null; _cachedFont = null; return null; }
+                if (string.Equals(_cachedFontRef, r, StringComparison.Ordinal)) return _cachedFont;
+                _cachedFontRef = r;
+                _cachedFont = Font.FromRef(r);
+                return _cachedFont;
+            }
+            set
+            {
+                string r = value?.reference ?? "";
+                font = r;
+                _cachedFontRef = r.Length > 0 ? r : null;
+                _cachedFont = value;
+            }
         }
         public float fontSize { get => Native.GetFloat(id, "fontSize", 24f); set => Native.SetFloat(id, "fontSize", value); }
         public Color color { get => Native.GetColor(id, "color"); set => Native.SetColor(id, "color", value); }

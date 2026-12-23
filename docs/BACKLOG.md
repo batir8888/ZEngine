@@ -57,13 +57,6 @@
 
 ## Скриптинг C# и мост FFI
 
-### S-3. Горячие Unity-подобные C# API
-
-Статус: открыто.
-
-- **S-3.1.** Оптимизировать `Camera`, `Physics`/`Physics2D`, `GameObject` и `Transform` (`Core/CameraApi.cs`, стр. 20–245; `Core/Component.cs:268-281`; `Core/Physics.cs`, стр. 340–558; `Core/Physics2D.cs`, стр. 161–513; `Core/GameObject.cs`, стр. 115–353; `Core/Object.cs`, стр. 107–165; `Core/Transform.cs`, стр. 57–242): кэшировать/батчить проекции камеры (`WorldToScreenPoint`/`ScreenPointToRay` сейчас делают ~30+ FFI), кэшировать `Camera.main`, убрать полный скан сцены в `allCamerasCount`/`GetAllCameras`; сделать `Physics.*NonAlloc`, `Check*`, `Physics2D.Overlap*` и `Collider2D.Cast` действительно без-аллокационными, а `RaycastBatch` — единым нативным батчем; в `GetComponent<MonoBehaviour>` использовать `ScriptHost.s_byGo`, добавить non-alloc `GetComponents`, перевести `FindObjectsByType`/`FindGameObjectsWithTag` на бинарный буфер ID; батчить многовызовные методы `Transform`, убрать `Split`/имена в `Transform.Find` и сделать struct-итератор в `Transform.GetEnumerator`.
-- **S-3.2.** Кэшировать `Time`/`Screen` на кадр и убрать аллокации в `InputSystem`/`Animator`/`UI`/ассетах (`Core/Services.cs`, стр. 89–132, 396–420, 853–966; `InputSystem/InputSystem.cs`, стр. 62–159, 263–272; `Core/Animator.cs`, стр. 24–28; `Core/Shaders.cs:62-72`; `Core/AssetData.cs`, стр. 196–444; `Core/SpriteRenderer.cs`, стр. 16–22, 152–163; `UI/UI.cs`, стр. 51–228; `Tilemaps/Tilemaps.cs`): пушить `Time.*`/`Screen.*` один раз за кадр вместо FFI на каждое чтение; предразбирать пути биндингов в `InputControls.Read` (сейчас 2 подстроки на биндинг каждый кадр) и убрать боксинг в `InputAction.ReadValue<T>`; перевести `touches`/`Pen`/`Gamepad`/`Screen.safeArea`/`SpriteRenderer.bounds`/`Tilemap.*` с `Split`-строк на числа; кэшировать `SpriteRenderer.sprite`, `Image.spriteAsset`, `AudioSource.clipAsset`, `Text.fontAsset` (сейчас JSON-парсинг на каждое чтение); убрать `byte[]` в `Shader.PropertyToID` и засорение `Native.s_cache` в `Animator.GetCurrentStateName`.
-
 ### S-4. Компиляция скриптов, загрузка домена и hot reload
 
 Статус: открыто.

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using ZEngine.Interop;
 
 namespace ZEngine
@@ -357,7 +358,11 @@ namespace ZEngine
             => Query(1, origin, direction, radius, maxDistance, layerMask, queryTriggers, out hit);
 
         public static bool CheckSphere(float3 center, float radius, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
-            => OverlapSphere(center, radius, layerMask, queryTriggers).Length > 0;
+        {
+            float* c = stackalloc float[3] { center.x, center.y, center.z };
+            uint dummy = 0;
+            return Native.Api.PhysQuery(2, c, null, null, radius, 0f, layerMask, queryTriggers ? 1 : 0, null, &dummy, 1) > 0;
+        }
 
         // Colliders overlapping the sphere (the first collider of every object that touches it).
         public static Collider[] OverlapSphere(float3 center, float radius, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
@@ -394,16 +399,9 @@ namespace ZEngine
             float* c = stackalloc float[3] { center.x, center.y, center.z };
             float* h = stackalloc float[3] { half.x, half.y, half.z };
             float* q = stackalloc float[4] { rot.value.x, rot.value.y, rot.value.z, rot.value.w };
-            float* hit = stackalloc float[7];
-            uint* ids = stackalloc uint[64];
-            int n = Native.Api.PhysQuery(kind, c, h, q, radius, 0f, layerMask, triggers ? 1 : 0, hit, ids, 64);
-            var list = new System.Collections.Generic.List<Collider>();
-            for (int i = 0; i < n && i < 64; i++)
-            {
-                Collider? col = GameObject.FromId(ids[i])?.GetComponent<Collider>();
-                if (col != null) list.Add(col);
-            }
-            return list.ToArray();
+            uint* ids = stackalloc uint[MaxQueryResults];
+            int n = Native.Api.PhysQuery(kind, c, h, q, radius, 0f, layerMask, triggers ? 1 : 0, null, ids, MaxQueryResults);
+            return ToColliders(ids, n);
         }
 
         public static bool Raycast(Ray ray, out RaycastHit hit, float maxDistance = float.PositiveInfinity)
@@ -445,18 +443,28 @@ namespace ZEngine
 
         public static bool CheckBox(float3 center, float3 halfExtents, quaternion? orientation = null,
                                     int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
-            => OverlapBox(center, halfExtents, orientation, layerMask, queryTriggers).Length > 0;
+        {
+            quaternion rot = orientation ?? quaternion.identity;
+            float* c = stackalloc float[3] { center.x, center.y, center.z };
+            float* h = stackalloc float[3] { halfExtents.x, halfExtents.y, halfExtents.z };
+            float* q = stackalloc float[4] { rot.value.x, rot.value.y, rot.value.z, rot.value.w };
+            uint dummy = 0;
+            return Native.Api.PhysQuery(3, c, h, q, 0f, 0f, layerMask, queryTriggers ? 1 : 0, null, &dummy, 1) > 0;
+        }
 
         public static bool CheckCapsule(float3 start, float3 end, float radius, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
-            => OverlapCapsule(start, end, radius, layerMask, queryTriggers).Length > 0;
+        {
+            float* pts = stackalloc float[6] { start.x, start.y, start.z, end.x, end.y, end.z };
+            uint dummy = 0;
+            return Native.Api.PhysQuery(6, pts, null, null, radius, 0f, layerMask, queryTriggers ? 1 : 0, null, &dummy, 1) > 0;
+        }
 
         public static Collider[] OverlapCapsule(float3 point0, float3 point1, float radius, int layerMask = DefaultRaycastLayers,
                                                 bool queryTriggers = false)
         {
             float* pts = stackalloc float[6] { point0.x, point0.y, point0.z, point1.x, point1.y, point1.z };
-            float* hit = stackalloc float[7];
             uint* ids = stackalloc uint[MaxQueryResults];
-            int n = Native.Api.PhysQuery(6, pts, null, null, radius, 0f, layerMask, queryTriggers ? 1 : 0, hit, ids, MaxQueryResults);
+            int n = Native.Api.PhysQuery(6, pts, null, null, radius, 0f, layerMask, queryTriggers ? 1 : 0, null, ids, MaxQueryResults);
             return ToColliders(ids, n);
         }
 
@@ -464,10 +472,18 @@ namespace ZEngine
         public static int OverlapSphereNonAlloc(float3 position, float radius, Collider[] results, int layerMask = DefaultRaycastLayers,
                                                 bool queryTriggers = false)
         {
-            Collider[] all = OverlapSphere(position, radius, layerMask, queryTriggers);
-            int n = Math.Min(all.Length, results.Length);
-            Array.Copy(all, results, n);
-            return n;
+            if (results == null || results.Length == 0) return 0;
+            float* c = stackalloc float[3] { position.x, position.y, position.z };
+            int cap = Math.Min(results.Length, MaxQueryResults);
+            uint* ids = stackalloc uint[cap];
+            int n = Math.Min(Native.Api.PhysQuery(2, c, null, null, radius, 0f, layerMask, queryTriggers ? 1 : 0, null, ids, cap), cap);
+            int written = 0;
+            for (int i = 0; i < n; i++)
+            {
+                Collider? col = GameObject.FromId(ids[i])?.GetComponent<Collider>();
+                if (col != null) results[written++] = col;
+            }
+            return written;
         }
 
         // ---- "all hits" queries: every object along the sweep, nearest first ----------------------------------------
@@ -488,10 +504,36 @@ namespace ZEngine
         public static int RaycastNonAlloc(Ray ray, RaycastHit[] results, float maxDistance = float.PositiveInfinity,
                                           int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
         {
-            RaycastHit[] all = RaycastAll(ray, maxDistance, layerMask, queryTriggers);
-            int n = Math.Min(all.Length, results.Length);
-            Array.Copy(all, results, n);
-            return n;
+            if (results == null || results.Length == 0) return 0;
+            float* o = stackalloc float[3] { ray.origin.x, ray.origin.y, ray.origin.z };
+            float* d = stackalloc float[3] { ray.direction.x, ray.direction.y, ray.direction.z };
+            float max = float.IsInfinity(maxDistance) ? 0f : maxDistance;
+            int cap = results.Length;
+            if (cap <= MaxQueryResults)
+            {
+                float* r = stackalloc float[7 * cap];
+                uint* ids = stackalloc uint[cap];
+                int n = Math.Min(Native.Api.PhysQuery(0x100, o, d, null, 0f, max, layerMask, queryTriggers ? 1 : 0, r, ids, cap), cap);
+                for (int i = 0; i < n; i++) results[i] = MakeHit(r + i * 7, ids[i]);
+                return Math.Max(n, 0);
+            }
+            float[] rb = ArrayPool<float>.Shared.Rent(7 * cap);
+            uint[] ib = ArrayPool<uint>.Shared.Rent(cap);
+            try
+            {
+                fixed (float* r = rb)
+                fixed (uint* ids = ib)
+                {
+                    int n = Math.Min(Native.Api.PhysQuery(0x100, o, d, null, 0f, max, layerMask, queryTriggers ? 1 : 0, r, ids, cap), cap);
+                    for (int i = 0; i < n; i++) results[i] = MakeHit(r + i * 7, ids[i]);
+                    return Math.Max(n, 0);
+                }
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(rb);
+                ArrayPool<uint>.Shared.Return(ib);
+            }
         }
 
         public static RaycastHit[] SphereCastAll(float3 origin, float radius, float3 direction, float maxDistance = float.PositiveInfinity,
@@ -521,14 +563,79 @@ namespace ZEngine
         }
 
         // ---- batches ---------------------------------------------------------------------------------------------
-        // Runs every command and writes the closest hit of commands[i] to results[i] (default when nothing was hit).
+        // Runs every command in one native crossing and writes the closest hit of commands[i] to results[i] (default on miss).
         public static void RaycastBatch(ReadOnlySpan<RaycastCommand> commands, Span<RaycastHit> results)
         {
             int n = Math.Min(commands.Length, results.Length);
+            if (n <= 0) return;
+            if (Native.Api.BinaryOp != null)
+            {
+                const int InStride = 9;    // 36 bytes: from(3), dir(3), maxDist, mask(i32), triggers(i32)
+                const int OutStride = 8;   // 32 bytes: go(u32), dist, point(3), normal(3)
+                if (n <= 64)
+                {
+                    float* inp = stackalloc float[n * InStride];
+                    float* outp = stackalloc float[n * OutStride];
+                    PackRaycastCommands(commands, n, inp);
+                    Native.Api.BinaryOp(8, null, null, (byte*)inp, n * InStride * sizeof(float), (byte*)outp, n * OutStride * sizeof(float));
+                    UnpackRaycastHits(outp, n, results);
+                    return;
+                }
+                float[] inArr = ArrayPool<float>.Shared.Rent(n * InStride);
+                float[] outArr = ArrayPool<float>.Shared.Rent(n * OutStride);
+                try
+                {
+                    fixed (float* inp = inArr)
+                    fixed (float* outp = outArr)
+                    {
+                        PackRaycastCommands(commands, n, inp);
+                        Native.Api.BinaryOp(8, null, null, (byte*)inp, n * InStride * sizeof(float), (byte*)outp, n * OutStride * sizeof(float));
+                        UnpackRaycastHits(outp, n, results);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(inArr);
+                    ArrayPool<float>.Shared.Return(outArr);
+                }
+                return;
+            }
             for (int i = 0; i < n; i++)
             {
                 ref readonly RaycastCommand c = ref commands[i];
                 results[i] = Query(0, c.from, c.direction, 0f, c.distance, c.layerMask, c.queryTriggers, out RaycastHit h) ? h : default;
+            }
+        }
+
+        static void PackRaycastCommands(ReadOnlySpan<RaycastCommand> commands, int n, float* dst)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                ref readonly RaycastCommand c = ref commands[i];
+                float* p = dst + i * 9;
+                p[0] = c.from.x; p[1] = c.from.y; p[2] = c.from.z;
+                p[3] = c.direction.x; p[4] = c.direction.y; p[5] = c.direction.z;
+                p[6] = float.IsInfinity(c.distance) ? 0f : c.distance;
+                ((int*)p)[7] = c.layerMask;
+                ((int*)p)[8] = c.queryTriggers ? 1 : 0;
+            }
+        }
+
+        static void UnpackRaycastHits(float* src, int n, Span<RaycastHit> results)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                float* p = src + i * 8;
+                uint go = ((uint*)p)[0];
+                results[i] = go != 0
+                    ? new RaycastHit
+                    {
+                        distance = p[1],
+                        point = new float3(p[2], p[3], p[4]),
+                        normal = new float3(p[5], p[6], p[7]),
+                        gameObject = GameObject.FromId(go),
+                    }
+                    : default;
             }
         }
 

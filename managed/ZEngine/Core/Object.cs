@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using ZEngine.Interop;
 
@@ -41,7 +42,14 @@ namespace ZEngine
         public static void Destroy(Object? obj)
         {
             if (ReferenceEquals(obj, null)) return;
-            if (obj is GameObject go) { if (!go.IsPrefabAsset) Native.Api.GoDestroy(go.id); }
+            if (obj is GameObject go)
+            {
+                if (!go.IsPrefabAsset)
+                {
+                    Native.Api.GoDestroy(go.id);
+                    Camera.InvalidateMainCache();
+                }
+            }
             else if (obj is Component c) { if (!c.IsPrefabAsset) c.DestroyComponent(); }
         }
         public static void Destroy(Object? obj, float delay)
@@ -68,9 +76,11 @@ namespace ZEngine
             if (original.IsPrefabAsset)
             {
                 uint goId = (uint)Native.ServiceValue("asset.instantiatePrefab", original.prefabGuid!, parentId != 0 ? parentId.ToString(System.Globalization.CultureInfo.InvariantCulture) : "");
+                Camera.InvalidateMainCache();
                 return GameObject.FromId(goId);
             }
             uint cloneId = Native.Api.GoInstantiate(original.id, parentId);
+            Camera.InvalidateMainCache();
             return GameObject.FromId(cloneId);
         }
 
@@ -78,10 +88,7 @@ namespace ZEngine
         {
             GameObject? clone = Instantiate(original, parent);
             if (clone != null)
-            {
-                clone.transform.position = position;
-                clone.transform.rotation = rotation;
-            }
+                clone.transform.SetPositionAndRotation(position, rotation);
             return clone;
         }
 
@@ -97,12 +104,12 @@ namespace ZEngine
         {
             T? clone = Instantiate(original, parent);
             if (clone != null)
-            {
-                clone.transform.position = position;
-                clone.transform.rotation = rotation;
-            }
+                clone.transform.SetPositionAndRotation(position, rotation);
             return clone;
         }
+
+        static readonly byte[] s_zeroUtf8 = Native.Utf8("0");
+        static readonly byte[] s_oneUtf8 = Native.Utf8("1");
 
         static void Gather<T>(List<T> into, bool includeInactive) where T : Component
         {
@@ -113,6 +120,36 @@ namespace ZEngine
             }
             if (Component.NativeTypeName(typeof(T)) is { } native)
             {
+                if (Native.Api.BinaryOp != null)
+                {
+                    const int StackCap = 128;
+                    uint* stackIds = stackalloc uint[StackCap];
+                    byte[] flagBytes = includeInactive ? s_oneUtf8 : s_zeroUtf8;
+                    int total;
+                    fixed (byte* tn = Native.Id(native))
+                    fixed (byte* fl = flagBytes)
+                        total = Native.Api.BinaryOp(2, tn, fl, null, 0, (byte*)stackIds, StackCap * sizeof(uint));
+                    if (total <= 0) return;
+                    if (total <= StackCap)
+                    {
+                        for (int i = 0; i < total; i++)
+                            if (Component.FromId(stackIds[i]) is T comp) into.Add(comp);
+                        return;
+                    }
+                    uint[] rented = ArrayPool<uint>.Shared.Rent(total);
+                    try
+                    {
+                        int n;
+                        fixed (byte* tn = Native.Id(native))
+                        fixed (byte* fl = flagBytes)
+                        fixed (uint* p = rented)
+                            n = Math.Min(Native.Api.BinaryOp(2, tn, fl, null, 0, (byte*)p, total * sizeof(uint)), total);
+                        for (int i = 0; i < n; i++)
+                            if (Component.FromId(rented[i]) is T comp) into.Add(comp);
+                    }
+                    finally { ArrayPool<uint>.Shared.Return(rented); }
+                    return;
+                }
                 string raw = Native.ServiceStringLarge("scene.findComponents", native, includeInactive ? "1" : "0");
                 if (string.IsNullOrEmpty(raw)) return;
                 int start = 0;

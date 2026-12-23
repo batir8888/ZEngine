@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using ZEngine.Interop;
 
@@ -100,6 +101,7 @@ namespace ZEngine
                 byte* sp = stackalloc byte[256];
                 if (Native.TryUtf8(value, new Span<byte>(sp, 256))) Native.Api.GoSetTag(id, sp);
                 else fixed (byte* p = Native.Utf8(value)) Native.Api.GoSetTag(id, p);
+                Camera.InvalidateMainCache();
             }
         }
 
@@ -111,7 +113,11 @@ namespace ZEngine
 
         public bool activeSelf => Native.Api.GoGetActiveSelf(id) != 0;
         public bool activeInHierarchy => Native.Api.GoGetActiveInHierarchy(id) != 0;
-        public void SetActive(bool value) => Native.Api.GoSetActive(id, value ? 1 : 0);
+        public void SetActive(bool value)
+        {
+            Native.Api.GoSetActive(id, value ? 1 : 0);
+            Camera.InvalidateMainCache();
+        }
         public bool CompareTag(string t)
         {
             if (t == null) return false;
@@ -146,6 +152,11 @@ namespace ZEngine
         public T? GetComponent<T>() where T : Component
         {
             if (typeof(T) == typeof(Transform)) return (T)(object)transform;
+            if (typeof(MonoBehaviour).IsAssignableFrom(typeof(T)) && Application.isPlaying)
+            {
+                T? fast = ScriptHost.FindOnGameObject<T>(id);
+                if (fast != null) return fast;
+            }
             int n = Native.Api.GoComponentCount(id);
             for (int i = 0; i < n; i++)
             {
@@ -169,10 +180,14 @@ namespace ZEngine
         public T[] GetComponents<T>() where T : Component
         {
             var list = new List<T>();
-            int n = Native.Api.GoComponentCount(id);
-            for (int i = 0; i < n; i++)
-                if (Component.FromId(Native.Api.GoComponentAt(id, i)) is T t) list.Add(t);
+            CollectComponents(list);
             return list.ToArray();
+        }
+
+        public void GetComponents<T>(List<T> results) where T : Component
+        {
+            results.Clear();
+            CollectComponents(results);
         }
 
         public bool TryGetComponent<T>(out T? component) where T : Component
@@ -224,6 +239,14 @@ namespace ZEngine
             return list.ToArray();
         }
 
+        public void GetComponentsInChildren<T>(List<T> results) where T : Component => GetComponentsInChildren(false, results);
+
+        public void GetComponentsInChildren<T>(bool includeInactive, List<T> results) where T : Component
+        {
+            results.Clear();
+            CollectInChildren(transform, includeInactive, results);
+        }
+
         internal void CollectComponents<T>(List<T> into) where T : Component
         {
             int n = Native.Api.GoComponentCount(id);
@@ -244,13 +267,21 @@ namespace ZEngine
         public T[] GetComponentsInParent<T>(bool includeInactive = false) where T : Component
         {
             var list = new List<T>();
+            GetComponentsInParent(includeInactive, list);
+            return list.ToArray();
+        }
+
+        public void GetComponentsInParent<T>(List<T> results) where T : Component => GetComponentsInParent(false, results);
+
+        public void GetComponentsInParent<T>(bool includeInactive, List<T> results) where T : Component
+        {
+            results.Clear();
             for (Transform? t = transform; t != null; t = t.parent)
             {
                 GameObject go = t.gameObject;
                 if (!includeInactive && !go.activeSelf) continue;
-                go.CollectComponents(list);
+                go.CollectComponents(results);
             }
-            return list.ToArray();
         }
 
         public T? GetComponentInChildren<T>(bool includeInactive) where T : Component
@@ -350,6 +381,7 @@ namespace ZEngine
             uint comp;
             fixed (byte* n = Native.Id(native)) comp = Native.Api.GoAddComponent(id, n);
             Component added = Component.FromId(comp) ?? throw new InvalidOperationException($"Failed to add {native}");
+            if (added is Camera) Camera.InvalidateMainCache();
             Entities.Companions.OnComponentAdded(this, added);
             return added;
         }
@@ -362,11 +394,53 @@ namespace ZEngine
 
         public static GameObject? FindWithTag(string tag)
         {
+            byte* sp = stackalloc byte[256];
+            if (Native.TryUtf8(tag, new Span<byte>(sp, 256))) return FromId(Native.Api.GoFindWithTag(sp));
             fixed (byte* n = Native.Utf8(tag)) return FromId(Native.Api.GoFindWithTag(n));
         }
 
         public static GameObject[] FindGameObjectsWithTag(string tag)
         {
+            if (Native.Api.BinaryOp != null)
+            {
+                const int StackCap = 128;
+                uint* stackIds = stackalloc uint[StackCap];
+                byte* sp = stackalloc byte[256];
+                int total;
+                if (Native.TryUtf8(tag ?? "", new Span<byte>(sp, 256)))
+                    total = Native.Api.BinaryOp(3, sp, null, null, 0, (byte*)stackIds, StackCap * sizeof(uint));
+                else
+                    fixed (byte* p = Native.Utf8(tag ?? ""))
+                        total = Native.Api.BinaryOp(3, p, null, null, 0, (byte*)stackIds, StackCap * sizeof(uint));
+                if (total <= 0) return Array.Empty<GameObject>();
+                if (total <= StackCap)
+                {
+                    var arr = new GameObject[total];
+                    int k = 0;
+                    for (int i = 0; i < total; i++)
+                        if (FromId(stackIds[i]) is { } go) arr[k++] = go;
+                    return k == total ? arr : arr[..k];
+                }
+                uint[] rented = ArrayPool<uint>.Shared.Rent(total);
+                try
+                {
+                    int n;
+                    fixed (uint* dst = rented)
+                    {
+                        if (Native.TryUtf8(tag ?? "", new Span<byte>(sp, 256)))
+                            n = Math.Min(Native.Api.BinaryOp(3, sp, null, null, 0, (byte*)dst, total * sizeof(uint)), total);
+                        else
+                            fixed (byte* p = Native.Utf8(tag ?? ""))
+                                n = Math.Min(Native.Api.BinaryOp(3, p, null, null, 0, (byte*)dst, total * sizeof(uint)), total);
+                    }
+                    var arr = new GameObject[n];
+                    int k = 0;
+                    for (int i = 0; i < n; i++)
+                        if (FromId(rented[i]) is { } go) arr[k++] = go;
+                    return k == n ? arr : arr[..k];
+                }
+                finally { ArrayPool<uint>.Shared.Return(rented); }
+            }
             string raw = Native.ServiceStringLarge("scene.findByTag", tag ?? "");
             if (string.IsNullOrEmpty(raw)) return Array.Empty<GameObject>();
             var list = new List<GameObject>();

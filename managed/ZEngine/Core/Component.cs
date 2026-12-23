@@ -36,16 +36,21 @@ namespace ZEngine
             set => gameObject.tag = value;
         }
 
-        public bool CompareTag(string t) => gameObject.tag == t;
+        public bool CompareTag(string t) => gameObject.CompareTag(t);
 
         public T? GetComponent<T>() where T : Component => gameObject.GetComponent<T>();
         public Component? GetComponent(Type t) => gameObject.GetComponent(t);
         public T[] GetComponents<T>() where T : Component => gameObject.GetComponents<T>();
+        public void GetComponents<T>(List<T> results) where T : Component => gameObject.GetComponents(results);
         public T? GetComponentInChildren<T>() where T : Component => gameObject.GetComponentInChildren<T>();
         public T? GetComponentInParent<T>() where T : Component => gameObject.GetComponentInParent<T>();
         public bool TryGetComponent<T>(out T? component) where T : Component => gameObject.TryGetComponent(out component);
         public T[] GetComponentsInChildren<T>(bool includeInactive = false) where T : Component => gameObject.GetComponentsInChildren<T>(includeInactive);
+        public void GetComponentsInChildren<T>(List<T> results) where T : Component => gameObject.GetComponentsInChildren(false, results);
+        public void GetComponentsInChildren<T>(bool includeInactive, List<T> results) where T : Component => gameObject.GetComponentsInChildren(includeInactive, results);
         public T[] GetComponentsInParent<T>(bool includeInactive = false) where T : Component => gameObject.GetComponentsInParent<T>(includeInactive);
+        public void GetComponentsInParent<T>(List<T> results) where T : Component => gameObject.GetComponentsInParent(false, results);
+        public void GetComponentsInParent<T>(bool includeInactive, List<T> results) where T : Component => gameObject.GetComponentsInParent(includeInactive, results);
         public T? GetComponentInChildren<T>(bool includeInactive) where T : Component => gameObject.GetComponentInChildren<T>(includeInactive);
         public T? GetComponentInParent<T>(bool includeInactive) where T : Component => gameObject.GetComponentInParent<T>(includeInactive);
         public Component[] GetComponents(Type type) => gameObject.GetComponents(type);
@@ -59,6 +64,7 @@ namespace ZEngine
         {
             Entities.Companions.OnComponentDestroying(this);
             Native.Api.CompDestroy(id);
+            Camera.InvalidateMainCache();
         }
 
         // ---- wrapper factory ---------------------------------------------------------
@@ -257,6 +263,10 @@ namespace ZEngine
             s_pruneAt = 20000;
             s_scripts.Clear();
             s_prefabComponents.Clear();
+            Camera.InvalidateMainCache();
+            Sprite.ClearCache();
+            AudioClip.ClearCache();
+            Font.ClearCache();
         }
     }
 
@@ -265,25 +275,56 @@ namespace ZEngine
         public bool enabled
         {
             get => Native.Api.CompGetEnabled(id) != 0;
-            set => Native.Api.CompSetEnabled(id, value ? 1 : 0);
+            set
+            {
+                Native.Api.CompSetEnabled(id, value ? 1 : 0);
+                if (this is Camera) Camera.InvalidateMainCache();
+            }
         }
         public bool isActiveAndEnabled => enabled && gameObject.activeInHierarchy;
     }
 
     public sealed partial class Camera : Behaviour
     {
-        public static Camera? main
+        static Camera? s_mainCache;
+        static int s_mainCacheFrame = int.MinValue;
+        internal static void InvalidateMainCache()
+        {
+            s_mainCache = null;
+            s_mainCacheFrame = int.MinValue;
+        }
+
+        public static unsafe Camera? main
         {
             get
             {
-                GameObject? go = GameObject.FindWithTag("MainCamera");
-                if (go != null) return go.GetComponent<Camera>();
-                foreach (GameObject g in GameObject.All())
+                if (Time.s_frameSyncActive && s_mainCacheFrame == Time.s_frameCount)
+                    return s_mainCache;
+                Camera? cam = null;
+                if (Native.Api.BinaryOp != null)
                 {
-                    Camera? c = g.GetComponent<Camera>();
-                    if (c != null) return c;
+                    uint cid = unchecked((uint)Native.Api.BinaryOp(9, null, null, null, 0, null, 0));
+                    if (cid != 0) cam = Component.FromId(cid) as Camera;
                 }
-                return null;
+                else
+                {
+                    GameObject? go = GameObject.FindWithTag("MainCamera");
+                    if (go != null) cam = go.GetComponent<Camera>();
+                    else
+                    {
+                        foreach (GameObject g in GameObject.All())
+                        {
+                            Camera? c = g.GetComponent<Camera>();
+                            if (c != null) { cam = c; break; }
+                        }
+                    }
+                }
+                if (Time.s_frameSyncActive)
+                {
+                    s_mainCache = cam;
+                    s_mainCacheFrame = Time.s_frameCount;
+                }
+                return cam;
             }
         }
 

@@ -41,6 +41,25 @@ impl Engine {
         self.state.get()
     }
 
+    /// Pushes current `Time` and `Screen` state to managed static caches so script reads avoid FFI.
+    pub(crate) fn sync_managed_frame_state(&self, active: bool) {
+        if !self.scripts.ready() {
+            return;
+        }
+        let floats = [
+            self.time.get() as f32,
+            self.delta_time.get(),
+            self.fixed_delta_time.get(),
+            self.last_real_delta.get(),
+            self.unscaled_time.get() as f32,
+            self.fixed_time.get() as f32,
+            self.time_scale.get(),
+            self.capture_delta_time.get(),
+        ];
+        let ints = [self.frame_count.get(), self.screen_width.get(), self.screen_height.get(), i32::from(active)];
+        self.scripts.sync_frame_state(&floats, &ints);
+    }
+
     /// Edit mode frame: runs \[ExecuteAlways\] scripts. Called by the editor every frame while not playing.
     pub fn editor_update(&self, real_dt: f32) {
         if self.state.get() != PlayState::Edit || !self.scripts.ready() {
@@ -48,8 +67,10 @@ impl Engine {
         }
         self.delta_time.set(real_dt.min(0.1));
         self.time.set(self.time.get() + self.delta_time.get() as f64);
+        self.sync_managed_frame_state(true);
         self.scripts.set_execution_order(&self.settings.borrow().execution_order);
         self.scripts.edit_update(&self.scene);
+        self.sync_managed_frame_state(false);
         self.scene.borrow_mut().flush_destroyed();
     }
 
@@ -131,6 +152,7 @@ impl Engine {
             }
         });
         if self.scripts.ready() {
+            self.sync_managed_frame_state(true);
             if self.is_editor() {
                 self.scripts.lifecycle("enteringPlayMode");
             }
@@ -174,6 +196,7 @@ impl Engine {
         }
         if ready {
             self.scripts.end_play(&self.scene);
+            self.sync_managed_frame_state(false);
             self.scripts.call(&json!({"cmd": "scriptableReset"})); // values changed while playing are dropped
             self.scripts.call(&json!({"cmd": "inputReset"}));
             self.scripts.call(&json!({"cmd": "playablesReset"}));
@@ -313,6 +336,7 @@ impl Engine {
 
         let ready = self.scripts.ready();
         if ready {
+            self.sync_managed_frame_state(true);
             self.scripts.flush_pending(&self.scene);
             self.scripts.prepare(&self.scene);
         }
@@ -388,6 +412,9 @@ impl Engine {
             self.audio.borrow_mut().update(&self.scene.borrow());
         }
         self.frame_count.set(self.frame_count.get() + 1);
+        if ready {
+            self.sync_managed_frame_state(true);
+        }
         let anchor = {
             let scene = self.scene.borrow();
             scene
@@ -590,6 +617,9 @@ impl Engine {
             self.physics_step(fixed);
             self.fixed_accumulator.set(self.fixed_accumulator.get() - fixed as f64);
             self.fixed_time.set(self.fixed_time.get() + fixed as f64);
+            if ready {
+                self.sync_managed_frame_state(true);
+            }
             steps += 1;
         }
         if steps == 8 {

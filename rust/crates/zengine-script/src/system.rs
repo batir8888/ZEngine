@@ -1691,6 +1691,16 @@ impl ScriptSystem {
         }
     }
 
+    /// Pushes per-frame `Time` and `Screen` values into managed static caches (`active == 0` restores direct FFI).
+    pub fn sync_frame_state(&self, floats: &[f32; 8], ints: &[i32; 4]) {
+        if !self.ready() {
+            return;
+        }
+        let Some(f) = self.managed_api().and_then(|a| a.sync_frame_state) else { return };
+        // SAFETY: managed entry point; `floats` has 8 elements and `ints` has 4 elements.
+        unsafe { f(floats.as_ptr(), ints.as_ptr()) };
+    }
+
     /// Current field values of a live instance (`ScriptComponent::managed_handle`), for the play-mode inspector.
     pub fn live_fields(&self, handle: isize) -> Json {
         let empty = || Json::Object(Default::default());

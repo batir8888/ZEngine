@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using ZEngine.Interop;
@@ -161,18 +162,13 @@ namespace ZEngine
         public int Cast(float2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance = float.PositiveInfinity, bool ignoreSiblingColliders = true)
         {
             if (results == null || results.Length == 0) return 0;
-            var hits = Physics2D.ColliderCastAll(id, direction, contactFilter, distance, ignoreSiblingColliders);
-            int n = Math.Min(hits.Length, results.Length);
-            Array.Copy(hits, results, n);
-            return n;
+            return Physics2D.ColliderCastInto(id, direction, contactFilter, distance, ignoreSiblingColliders, results, null);
         }
 
         public int Cast(float2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity, bool ignoreSiblingColliders = true)
         {
             results.Clear();
-            var hits = Physics2D.ColliderCastAll(id, direction, contactFilter, distance, ignoreSiblingColliders);
-            results.AddRange(hits);
-            return hits.Length;
+            return Physics2D.ColliderCastInto(id, direction, contactFilter, distance, ignoreSiblingColliders, null, results);
         }
     }
 
@@ -513,24 +509,46 @@ namespace ZEngine
         public static RaycastHit2D Linecast(float2 start, float2 end, int layerMask = DefaultRaycastLayers)
             => Raycast(start, end - start, math.length(end - start), layerMask);
 
+        static unsafe Collider2D? FirstCollider(int kind, float* args, int layerMask)
+        {
+            const int SmallCap = 8;
+            uint* ids = stackalloc uint[SmallCap];
+            int n = Math.Min(Native.Api.Phys2dQuery(kind, args, layerMask, Triggers, null, ids, SmallCap), SmallCap);
+            for (int i = 0; i < n; i++)
+                if (GameObject.FromId(ids[i])?.GetComponent<Collider2D>() is { } c) return c;
+            return null;
+        }
+
         public static unsafe Collider2D[] OverlapCircleAll(float2 point, float radius, int layerMask = AllLayers)
         {
             float* a = stackalloc float[3] { point.x, point.y, radius };
             return Colliders(CircleKind, a, layerMask);
         }
-        public static Collider2D? OverlapCircle(float2 point, float radius, int layerMask = AllLayers) => OverlapCircleAll(point, radius, layerMask) is { Length: > 0 } a ? a[0] : null;
+        public static unsafe Collider2D? OverlapCircle(float2 point, float radius, int layerMask = AllLayers)
+        {
+            float* a = stackalloc float[3] { point.x, point.y, radius };
+            return FirstCollider(CircleKind, a, layerMask);
+        }
         public static unsafe Collider2D[] OverlapBoxAll(float2 point, float2 size, float angle, int layerMask = AllLayers)
         {
             float* a = stackalloc float[5] { point.x, point.y, size.x, size.y, angle };
             return Colliders(BoxKind, a, layerMask);
         }
-        public static Collider2D? OverlapBox(float2 point, float2 size, float angle, int layerMask = AllLayers) => OverlapBoxAll(point, size, angle, layerMask) is { Length: > 0 } a ? a[0] : null;
+        public static unsafe Collider2D? OverlapBox(float2 point, float2 size, float angle, int layerMask = AllLayers)
+        {
+            float* a = stackalloc float[5] { point.x, point.y, size.x, size.y, angle };
+            return FirstCollider(BoxKind, a, layerMask);
+        }
         public static unsafe Collider2D[] OverlapPointAll(float2 point, int layerMask = AllLayers)
         {
             float* a = stackalloc float[2] { point.x, point.y };
             return Colliders(PointKind, a, layerMask);
         }
-        public static Collider2D? OverlapPoint(float2 point, int layerMask = AllLayers) => OverlapPointAll(point, layerMask) is { Length: > 0 } a ? a[0] : null;
+        public static unsafe Collider2D? OverlapPoint(float2 point, int layerMask = AllLayers)
+        {
+            float* a = stackalloc float[2] { point.x, point.y };
+            return FirstCollider(PointKind, a, layerMask);
+        }
         public static unsafe RaycastHit2D CircleCast(float2 origin, float radius, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
         {
             float* a = stackalloc float[6] { origin.x, origin.y, radius, direction.x, direction.y, Far(distance) };
@@ -552,18 +570,61 @@ namespace ZEngine
             return Hits(BoxCastAllKind, a, layerMask);
         }
 
-        internal static unsafe RaycastHit2D[] ColliderCastAll(uint colliderId, float2 direction, ContactFilter2D filter, float distance, bool ignoreSiblings)
+        internal static unsafe int ColliderCastInto(
+            uint colliderId, float2 direction, ContactFilter2D filter, float distance, bool ignoreSiblings,
+            RaycastHit2D[]? arrayOut, List<RaycastHit2D>? listOut)
         {
             float cidBits = BitConverter.Int32BitsToSingle(unchecked((int)colliderId));
             float* a = stackalloc float[5] { cidBits, direction.x, direction.y, Far(distance), ignoreSiblings ? 1f : 0f };
             int mask = filter.useLayerMask ? filter.layerMask : AllLayers;
             int trig = filter.useTriggers ? 1 : 0;
-            var raw = Hits(ColliderCastKind, a, mask, trig);
-            if (!filter.useDepth && !filter.useNormalAngle) return raw;
-            var filtered = new List<RaycastHit2D>(raw.Length);
-            foreach (var h in raw)
-                if (filter.Matches(h)) filtered.Add(h);
-            return filtered.ToArray();
+            bool needFilter = filter.useDepth || filter.useNormalAngle;
+            float* h = stackalloc float[6 * StackResults];
+            uint* ids = stackalloc uint[2 * StackResults];
+            int total = Native.Api.Phys2dQuery(ColliderCastKind, a, mask, trig, h, ids, StackResults);
+            if (total <= 0) return 0;
+            if (total <= StackResults)
+                return CollectCastHits(h, ids, total, needFilter, in filter, arrayOut, listOut);
+            float[] hb = ArrayPool<float>.Shared.Rent(6 * total);
+            uint[] ib = ArrayPool<uint>.Shared.Rent(2 * total);
+            try
+            {
+                fixed (float* hp = hb)
+                fixed (uint* ip = ib)
+                {
+                    int n = Math.Min(Native.Api.Phys2dQuery(ColliderCastKind, a, mask, trig, hp, ip, total), total);
+                    return CollectCastHits(hp, ip, n, needFilter, in filter, arrayOut, listOut);
+                }
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(hb);
+                ArrayPool<uint>.Shared.Return(ib);
+            }
+        }
+
+        static unsafe int CollectCastHits(
+            float* h, uint* ids, int n, bool needFilter, in ContactFilter2D filter,
+            RaycastHit2D[]? arrayOut, List<RaycastHit2D>? listOut)
+        {
+            int written = 0;
+            int maxArr = arrayOut != null ? arrayOut.Length : int.MaxValue;
+            for (int i = 0; i < n; i++)
+            {
+                RaycastHit2D hit = RaycastHit2D.From(h + i * 6, ids + i * 2);
+                if (needFilter && !filter.Matches(hit)) continue;
+                if (arrayOut != null)
+                {
+                    if (written >= maxArr) break;
+                    arrayOut[written++] = hit;
+                }
+                else
+                {
+                    listOut!.Add(hit);
+                    written++;
+                }
+            }
+            return written;
         }
 
         public static int GetLayerCollisionMask(int layer)

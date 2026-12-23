@@ -88,22 +88,53 @@ namespace ZEngine
     // ------------------------------------------------------------------ Time
     public static unsafe class Time
     {
-        public static float time => Native.Api.TimeTime();
-        public static float deltaTime => Native.Api.TimeDeltaTime();
-        public static float fixedDeltaTime => Native.Api.TimeFixedDeltaTime();
-        public static int frameCount => Native.Api.TimeFrameCount();
+        internal static bool s_frameSyncActive;
+        static float s_time, s_deltaTime, s_fixedDeltaTime, s_unscaledDeltaTime, s_unscaledTime, s_fixedTime, s_timeScale = 1f, s_captureDeltaTime;
+        internal static int s_frameCount;
+
+        internal static void SyncFrame(float* floats, int frameCount, bool active)
+        {
+            s_time = floats[0];
+            s_deltaTime = floats[1];
+            s_fixedDeltaTime = floats[2];
+            s_unscaledDeltaTime = floats[3];
+            s_unscaledTime = floats[4];
+            s_fixedTime = floats[5];
+            s_timeScale = floats[6];
+            s_captureDeltaTime = floats[7];
+            s_frameCount = frameCount;
+            s_frameSyncActive = active;
+        }
+
+        internal static void ResetFrameCache()
+        {
+            s_frameSyncActive = false;
+            s_timeScale = 1f;
+            s_captureDeltaTime = 0f;
+            s_frameCount = 0;
+        }
+
+        public static float time => s_frameSyncActive ? s_time : Native.Api.TimeTime();
+        public static float deltaTime => s_frameSyncActive ? s_deltaTime : Native.Api.TimeDeltaTime();
+        public static float fixedDeltaTime => s_frameSyncActive ? s_fixedDeltaTime : Native.Api.TimeFixedDeltaTime();
+        public static int frameCount => s_frameSyncActive ? s_frameCount : Native.Api.TimeFrameCount();
         // Frame time without the time scale.
-        public static float unscaledDeltaTime => Native.Api.TimeExtra(0, 0f);
+        public static float unscaledDeltaTime => s_frameSyncActive ? s_unscaledDeltaTime : Native.Api.TimeExtra(0, 0f);
         public static float timeScale
         {
-            get => Native.Api.TimeGetScale();
-            set => Native.Api.TimeSetScale(value);
+            get => s_frameSyncActive ? s_timeScale : Native.Api.TimeGetScale();
+            set
+            {
+                float clamped = MathF.Max(0f, value);
+                s_timeScale = clamped;
+                Native.Api.TimeSetScale(clamped);
+            }
         }
         // Time of the last fixed step (it advances by fixedDeltaTime per FixedUpdate).
-        public static float fixedTime => Native.Api.TimeExtra(2, 0f);
+        public static float fixedTime => s_frameSyncActive ? s_fixedTime : Native.Api.TimeExtra(2, 0f);
         public static float fixedUnscaledDeltaTime => fixedDeltaTime;
         // Real seconds since play started, ignoring the time scale and pauses.
-        public static float unscaledTime => Native.Api.TimeExtra(1, 0f);
+        public static float unscaledTime => s_frameSyncActive ? s_unscaledTime : Native.Api.TimeExtra(1, 0f);
         public static float timeSinceLevelLoad => time;
         public static float smoothDeltaTime => deltaTime;
         public static double timeAsDouble => time;
@@ -111,8 +142,13 @@ namespace ZEngine
         // captures at a steady rate). 0 = real time. Reset when play mode ends.
         public static float captureDeltaTime
         {
-            get => Native.Api.TimeExtra(3, 0f);
-            set => Native.Api.TimeExtra(4, value);
+            get => s_frameSyncActive ? s_captureDeltaTime : Native.Api.TimeExtra(3, 0f);
+            set
+            {
+                float clamped = float.IsFinite(value) ? MathF.Max(0f, value) : 0f;
+                s_captureDeltaTime = clamped;
+                Native.Api.TimeExtra(4, clamped);
+            }
         }
         // captureDeltaTime as frames per second (0 = off).
         public static int captureFramerate
@@ -395,25 +431,49 @@ namespace ZEngine
 
     public static unsafe class Screen
     {
-        public static int width { get { int* wh = stackalloc int[2]; Native.Api.ScreenSize(wh); return wh[0]; } }
-        public static int height { get { int* wh = stackalloc int[2]; Native.Api.ScreenSize(wh); return wh[1]; } }
+        static bool s_frameSyncActive;
+        static int s_width, s_height;
+
+        internal static void SyncFrame(int w, int h, bool active)
+        {
+            s_width = w;
+            s_height = h;
+            s_frameSyncActive = active;
+        }
+
+        internal static void ResetFrameCache() => s_frameSyncActive = false;
+
+        public static int width
+        {
+            get
+            {
+                if (s_frameSyncActive) return s_width;
+                int* wh = stackalloc int[2];
+                Native.Api.ScreenSize(wh);
+                return wh[0];
+            }
+        }
+        public static int height
+        {
+            get
+            {
+                if (s_frameSyncActive) return s_height;
+                int* wh = stackalloc int[2];
+                Native.Api.ScreenSize(wh);
+                return wh[1];
+            }
+        }
 
         public static Rect safeArea
         {
             get
             {
-                string s = Native.ServiceString("screen.safeArea");
-                if (!string.IsNullOrEmpty(s))
+                if (s_frameSyncActive) return new Rect(0f, 0f, Math.Max(0, s_width), Math.Max(0, s_height));
+                if (Native.Api.BinaryOp != null)
                 {
-                    string[] p = s.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                    if (p.Length >= 4 &&
-                        float.TryParse(p[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float x) &&
-                        float.TryParse(p[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float y) &&
-                        float.TryParse(p[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float w) &&
-                        float.TryParse(p[3], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float h))
-                    {
-                        return new Rect(x, y, w, h);
-                    }
+                    float* r = stackalloc float[4];
+                    if (Native.Api.BinaryOp(14, null, null, null, 0, (byte*)r, 16) != 0)
+                        return new Rect(r[0], r[1], r[2], r[3]);
                 }
                 return new Rect(0f, 0f, width, height);
             }
@@ -850,22 +910,46 @@ namespace ZEngine
         public static float rightTrigger => Native.Api.GamepadAxis(5);
         public static bool GetButton(GamepadButton b) => Native.Api.GamepadButton((int)b) != 0;
 
+        static (GamepadType kind, int vendor, int product) ReadIds()
+        {
+            if (Native.Api.BinaryOp != null)
+            {
+                int* hdr = stackalloc int[3];
+                if (Native.Api.BinaryOp(17, null, null, null, 0, (byte*)hdr, 12) >= 0)
+                    return ((GamepadType)hdr[0], hdr[1], hdr[2]);
+            }
+            var info = ReadInfo();
+            return (info.kind, info.vendor, info.product);
+        }
+
         static (GamepadType kind, int vendor, int product, string name) ReadInfo()
         {
+            if (Native.Api.BinaryOp != null)
+            {
+                byte* buf = stackalloc byte[268];
+                int n = Native.Api.BinaryOp(17, null, null, null, 0, buf, 268);
+                if (n >= 0)
+                {
+                    int* hdr = (int*)buf;
+                    int copyLen = Math.Min(n, 256);
+                    string nm = copyLen > 0 ? Encoding.UTF8.GetString(buf + 12, copyLen) : "";
+                    return ((GamepadType)hdr[0], hdr[1], hdr[2], nm);
+                }
+            }
             string raw = Native.ServiceString("input.gamepadInfo");
             if (string.IsNullOrEmpty(raw)) return (GamepadType.Unknown, 0, 0, "");
             var parts = raw.Split('|', 4);
             int k = parts.Length > 0 && int.TryParse(parts[0], out int kv) ? kv : 0;
             int vid = parts.Length > 1 && int.TryParse(parts[1], out int vv) ? vv : 0;
             int pid = parts.Length > 2 && int.TryParse(parts[2], out int pv) ? pv : 0;
-            string n = parts.Length > 3 ? parts[3] : "";
-            return ((GamepadType)k, vid, pid, n);
+            string n2 = parts.Length > 3 ? parts[3] : "";
+            return ((GamepadType)k, vid, pid, n2);
         }
 
-        public static GamepadType type => ReadInfo().kind;
+        public static GamepadType type => ReadIds().kind;
         public static string name => ReadInfo().name;
-        public static int vendorId => ReadInfo().vendor;
-        public static int productId => ReadInfo().product;
+        public static int vendorId => ReadIds().vendor;
+        public static int productId => ReadIds().product;
         public static bool isPlayStation => type is GamepadType.DualShock or GamepadType.DualSense;
         public static bool isXbox => type == GamepadType.Xbox;
     }
@@ -886,7 +970,7 @@ namespace ZEngine
     public enum TouchType { Direct, Indirect, Stylus }
 
     // Pen / stylus state for the current frame (Pen.current).
-    public sealed class Pen
+    public sealed unsafe class Pen
     {
         public bool inRange, tip, eraser, barrelButton;
         public bool tipPressedThisFrame, tipReleasedThisFrame, barrelButtonPressedThisFrame;
@@ -894,7 +978,7 @@ namespace ZEngine
         public float pressure, twist;
         public static bool supported => Current().supportedFlag;
         bool supportedFlag;
-        static Pen? s_pen;
+        static readonly Pen s_pen = new();
         static int s_frame = -1;
 
         // Null when no pen is near the screen.
@@ -902,11 +986,27 @@ namespace ZEngine
 
         internal static Pen Current()
         {
-            if (s_pen != null && s_frame == Time.frameCount) return s_pen;
-            var p = new Pen();
-            string[] v = Native.ServiceString("input.pen").Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            float F(int i) => i < v.Length ? float.Parse(v[i], System.Globalization.CultureInfo.InvariantCulture) : 0f;
-            if (v.Length >= 16)
+            int frame = Time.frameCount;
+            if (s_frame == frame) return s_pen;
+            Pen p = s_pen;
+            if (Native.Api.BinaryOp != null)
+            {
+                float* v = stackalloc float[16];
+                if (Native.Api.BinaryOp(16, null, null, null, 0, (byte*)v, 64) != 0)
+                {
+                    p.inRange = v[0] != 0f; p.tip = v[1] != 0f;
+                    p.position = new float2(v[2], v[3]); p.delta = new float2(v[4], v[5]);
+                    p.pressure = v[6]; p.tilt = new float2(v[7], v[8]); p.twist = v[9];
+                    p.eraser = v[10] != 0f; p.barrelButton = v[11] != 0f;
+                    p.tipPressedThisFrame = v[12] != 0f; p.tipReleasedThisFrame = v[13] != 0f; p.barrelButtonPressedThisFrame = v[14] != 0f;
+                    p.supportedFlag = v[15] != 0f;
+                    s_frame = frame;
+                    return p;
+                }
+            }
+            string[] sv = Native.ServiceString("input.pen").Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            float F(int i) => i < sv.Length ? float.Parse(sv[i], System.Globalization.CultureInfo.InvariantCulture) : 0f;
+            if (sv.Length >= 16)
             {
                 p.inRange = F(0) != 0; p.tip = F(1) != 0;
                 p.position = new float2(F(2), F(3)); p.delta = new float2(F(4), F(5));
@@ -915,8 +1015,7 @@ namespace ZEngine
                 p.tipPressedThisFrame = F(12) != 0; p.tipReleasedThisFrame = F(13) != 0; p.barrelButtonPressedThisFrame = F(14) != 0;
                 p.supportedFlag = F(15) != 0;
             }
-            s_pen = p;
-            s_frame = Time.frameCount;
+            s_frame = frame;
             return p;
         }
     }
@@ -936,6 +1035,41 @@ namespace ZEngine
                 int frame = Time.frameCount;
                 if (frame == s_touchFrame) return s_touches;
                 s_touchFrame = frame;
+                if (Native.Api.BinaryOp != null)
+                {
+                    const int MaxStack = 16;
+                    float* buf = stackalloc float[MaxStack * 10];
+                    int count = Native.Api.BinaryOp(15, null, null, null, 0, (byte*)buf, MaxStack * 40);
+                    if (count <= 0)
+                    {
+                        s_touches = Array.Empty<Touch>();
+                        return s_touches;
+                    }
+                    int n = Math.Min(count, MaxStack);
+                    Touch[] arr = s_touches.Length == n ? s_touches : new Touch[n];
+                    float dt = Time.deltaTime;
+                    for (int i = 0; i < n; i++)
+                    {
+                        float* r = buf + i * 10;
+                        float2 pos = new(r[1], r[2]);
+                        arr[i] = new Touch
+                        {
+                            fingerId = (int)r[0],
+                            position = pos,
+                            rawPosition = pos,
+                            deltaPosition = new float2(r[3], r[4]),
+                            phase = (TouchPhase)(int)r[5],
+                            pressure = r[6],
+                            maximumPossiblePressure = 1f,
+                            radius = r[7],
+                            tapCount = (int)r[8],
+                            deltaTime = dt,
+                            type = TouchType.Direct,
+                        };
+                    }
+                    s_touches = arr;
+                    return s_touches;
+                }
                 var list = new List<Touch>();
                 foreach (string rec in Native.ServiceString("input.touches").Split(';', StringSplitOptions.RemoveEmptyEntries))
                 {

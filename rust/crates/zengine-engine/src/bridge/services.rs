@@ -1442,6 +1442,488 @@ unsafe extern "C" fn binary_op(
                 .is_some_and(|mr| mr.property_block.as_object().is_some_and(|m| !m.is_empty()));
             i32::from(has)
         }
+        // 7: `Camera` projection snapshot (`in_len` = camera comp id) -> 23 f32s (92 bytes) in `out_ptr`.
+        7 => {
+            if out_ptr.is_null() || out_cap < 23 * 4 {
+                return 0;
+            }
+            let comp = in_len as u32;
+            let (mut vals, target_tex) = {
+                let scene = e.scene().borrow();
+                let Some(entry) = scene.component(comp) else { return 0 };
+                let Some(cam) = entry.data.downcast_ref::<zengine_scene::components::Camera>() else { return 0 };
+                let owner = entry.owner;
+                let pos = scene.position(owner);
+                let rot = scene.rotation(owner);
+                let flags: u32 =
+                    u32::from(cam.orthographic) | (u32::from(cam.physical) << 1) | (((cam.gate_fit as u32) & 0xF) << 2);
+                let vals = [
+                    pos.x,
+                    pos.y,
+                    pos.z,
+                    rot.x,
+                    rot.y,
+                    rot.z,
+                    rot.w,
+                    cam.field_of_view,
+                    cam.near_clip,
+                    cam.far_clip,
+                    cam.ortho_size,
+                    cam.viewport_position.x,
+                    cam.viewport_position.y,
+                    cam.viewport_size.x,
+                    cam.viewport_size.y,
+                    f32::from_bits(flags),
+                    cam.focal_length,
+                    cam.sensor_size.x,
+                    cam.sensor_size.y,
+                    cam.lens_shift.x,
+                    cam.lens_shift.y,
+                    e.screen_width.get() as f32,
+                    e.screen_height.get() as f32,
+                ];
+                let tex = if cam.target_texture.is_empty() { None } else { Some(cam.target_texture.clone()) };
+                (vals, tex)
+            };
+            if let Some(tex_ref) = target_tex
+                && let Some(t) = e.db().borrow_mut().load_texture(&tex_ref).filter(|t| t.render_target)
+            {
+                vals[21] = t.width as f32;
+                vals[22] = t.height as f32;
+            }
+            // SAFETY: `out_ptr` holds at least 92 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr().cast::<u8>(), out_ptr, 23 * 4) };
+            1
+        }
+        // 8: 3D `Physics.RaycastBatch` (`in_ptr` = N * 36B commands, `out_ptr` = N * 32B hits).
+        8 => {
+            if in_ptr.is_null() || out_ptr.is_null() || in_len < 36 || out_cap < 32 {
+                return 0;
+            }
+            let n = ((in_len as usize) / 36).min((out_cap as usize) / 32);
+            // SAFETY: bounds checked above.
+            let inp = unsafe { std::slice::from_raw_parts(in_ptr, n * 36) };
+            // SAFETY: bounds checked above.
+            let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, n * 32) };
+            let rf = |b: &[u8], o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let ri = |b: &[u8], o: usize| i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let write_miss = |dst: &mut [u8]| dst.fill(0);
+            let write_hit = |dst: &mut [u8], go: u32, dist: f32, p: zengine_math::Vec3, nm: zengine_math::Vec3| {
+                dst[0..4].copy_from_slice(&go.to_le_bytes());
+                dst[4..8].copy_from_slice(&dist.to_le_bytes());
+                dst[8..12].copy_from_slice(&p.x.to_le_bytes());
+                dst[12..16].copy_from_slice(&p.y.to_le_bytes());
+                dst[16..20].copy_from_slice(&p.z.to_le_bytes());
+                dst[20..24].copy_from_slice(&nm.x.to_le_bytes());
+                dst[24..28].copy_from_slice(&nm.y.to_le_bytes());
+                dst[28..32].copy_from_slice(&nm.z.to_le_bytes());
+            };
+            let active = e.physics().borrow().active();
+            if active {
+                let ph = e.physics().borrow();
+                for i in 0..n {
+                    let cmd = &inp[i * 36..(i + 1) * 36];
+                    let origin = zengine_math::Vec3::new(rf(cmd, 0), rf(cmd, 4), rf(cmd, 8));
+                    let dir = zengine_math::Vec3::new(rf(cmd, 12), rf(cmd, 16), rf(cmd, 20));
+                    let max_d = rf(cmd, 24);
+                    let mask = ri(cmd, 28);
+                    let triggers = ri(cmd, 32) != 0;
+                    let dst = &mut out[i * 32..(i + 1) * 32];
+                    if let Some(h) = ph.raycast(origin, dir, max_d, mask, triggers) {
+                        write_hit(dst, h.object, h.distance, h.point, h.normal);
+                    } else {
+                        write_miss(dst);
+                    }
+                }
+            } else {
+                let mut db = e.db().borrow_mut();
+                let mut scene = e.scene().borrow_mut();
+                for i in 0..n {
+                    let cmd = &inp[i * 36..(i + 1) * 36];
+                    let origin = zengine_math::Vec3::new(rf(cmd, 0), rf(cmd, 4), rf(cmd, 8));
+                    let dir = zengine_math::Vec3::new(rf(cmd, 12), rf(cmd, 16), rf(cmd, 20));
+                    let max_d = rf(cmd, 24);
+                    let max_d = if max_d > 0.0 { max_d } else { 1e5 };
+                    let ray = zengine_math::Ray { origin, dir: dir.normalize() };
+                    let dst = &mut out[i * 32..(i + 1) * 32];
+                    if let Some(h) = zengine_assets::raycast(&mut db, &mut scene, &ray, max_d, None) {
+                        write_hit(dst, h.object, h.distance, h.point, h.normal);
+                    } else {
+                        write_miss(dst);
+                    }
+                }
+            }
+            n as i32
+        }
+        // 9: `Camera.main` lookup -> camera comp id (O(cameras), checks active "MainCamera" first, else first camera).
+        9 => {
+            let scene = e.scene().borrow();
+            let cams = scene.view::<zengine_scene::components::Camera>();
+            for &cid in cams.iter() {
+                if let Some(c) = scene.component(cid)
+                    && scene.get(c.owner).is_some_and(|o| o.tag == "MainCamera")
+                    && scene.active_in_hierarchy(c.owner)
+                {
+                    return cid as i32;
+                }
+            }
+            // Match `GameObject.FindWithTag("MainCamera")?.GetComponent<Camera>()` when an active object has the tag
+            // without a Camera component: return 0 rather than falling back to an untagged camera.
+            if scene
+                .objects()
+                .iter()
+                .any(|&g| scene.get(g).is_some_and(|o| o.tag == "MainCamera") && scene.active_in_hierarchy(g))
+            {
+                return 0;
+            }
+            cams.first().copied().unwrap_or(0) as i32
+        }
+        // 11: single `Transform` full read (`in_len` = go_id) -> 17 f32s (pos3, rot4, lossyScale3, localPos3, localRot4).
+        11 => {
+            if out_ptr.is_null() || out_cap < 17 * 4 {
+                return 0;
+            }
+            let go = in_len as u32;
+            let scene = e.scene().borrow();
+            if !scene.is_alive(go) {
+                return 0;
+            }
+            let pos = scene.position(go);
+            let rot = scene.rotation(go);
+            let sc = scene.lossy_scale(go);
+            let tr = scene.transform(go);
+            let lp = tr.local_position;
+            let lr = tr.local_rotation;
+            let vals = [
+                pos.x, pos.y, pos.z, rot.x, rot.y, rot.z, rot.w, sc.x, sc.y, sc.z, lp.x, lp.y, lp.z, lr.x, lr.y, lr.z,
+                lr.w,
+            ];
+            // SAFETY: `out_ptr` holds at least 68 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr().cast::<u8>(), out_ptr, 17 * 4) };
+            1
+        }
+        // 12: single `Transform` batched write (`in_len` = go_id, `in_ptr` = 32B: [px,py,pz, qx,qy,qz,qw, mode_u32]).
+        // mode 0 = world position + rotation, mode 1 = local position + rotation.
+        12 => {
+            if in_ptr.is_null() {
+                return 0;
+            }
+            let go = in_len as u32;
+            // SAFETY: caller passes 32 bytes.
+            let b = unsafe { std::slice::from_raw_parts(in_ptr, 32) };
+            let rf = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let mode = u32::from_le_bytes([b[28], b[29], b[30], b[31]]);
+            let p = zengine_math::Vec3::new(rf(0), rf(4), rf(8));
+            let q = zengine_math::Quat::new(rf(12), rf(16), rf(20), rf(24)).normalized();
+            let mut scene = e.scene().borrow_mut();
+            if !scene.is_alive(go) {
+                return 0;
+            }
+            if mode == 1 {
+                let mut tr = scene.transform_mut(go);
+                tr.local_position = p;
+                tr.local_rotation = q;
+            } else {
+                let (lp, lq) = match scene.transform(go).parent() {
+                    Some(parent) => (
+                        scene.local_to_world(parent).inverse().transform_point(p),
+                        (scene.rotation(parent).inverse() * q).normalized(),
+                    ),
+                    None => (p, q),
+                };
+                let mut tr = scene.transform_mut(go);
+                tr.local_position = lp;
+                tr.local_rotation = lq;
+            }
+            1
+        }
+        // 13: `Transform.Find` path lookup (`in_len` = go_id, `s1` = "a/b/c") -> found child go_id or 0.
+        13 => {
+            let mut cur = in_len as u32;
+            // SAFETY: NUL-terminated path (or null).
+            let path = unsafe { cstr_cow(s1) };
+            if path.is_empty() {
+                return 0;
+            }
+            let scene = e.scene().borrow();
+            if !scene.is_alive(cur) {
+                return 0;
+            }
+            let mut matched_any = false;
+            for seg in path.split('/') {
+                if seg.is_empty() {
+                    continue;
+                }
+                matched_any = true;
+                let Some(next) = scene
+                    .transform(cur)
+                    .children()
+                    .iter()
+                    .copied()
+                    .find(|&ch| scene.get(ch).is_some_and(|o| o.name == seg))
+                else {
+                    return 0;
+                };
+                cur = next;
+            }
+            if matched_any { cur as i32 } else { 0 }
+        }
+        // 14: `Screen.safeArea` numeric -> 4 f32s [0, 0, w, h] in `out_ptr`.
+        14 => {
+            if out_ptr.is_null() || out_cap < 16 {
+                return 0;
+            }
+            let vals = [0.0f32, 0.0, e.screen_width.get().max(0) as f32, e.screen_height.get().max(0) as f32];
+            // SAFETY: `out_ptr` holds at least 16 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr().cast::<u8>(), out_ptr, 16) };
+            1
+        }
+        // 15: `Input.touches` numeric -> 10 f32s (40 bytes) per touch in `out_ptr`, returns total count.
+        15 => {
+            if !e.input_enabled.get() {
+                return 0;
+            }
+            let is = e.input_scale.get().max(1e-3);
+            let o = e.input_origin.get();
+            let h = e.screen_height.get() as f32;
+            let i = input::input();
+            let ts = i.touches();
+            let max_n = (out_cap.max(0) as usize) / 40;
+            if !out_ptr.is_null() {
+                for (idx, p) in ts.iter().enumerate().take(max_n) {
+                    let phase = match p.phase {
+                        TouchPhase::Began => 0.0f32,
+                        TouchPhase::Moved => 1.0,
+                        TouchPhase::Stationary => 2.0,
+                        TouchPhase::Ended => 3.0,
+                        TouchPhase::Canceled => 4.0,
+                    };
+                    let rec = [
+                        p.finger_id as f32,
+                        (p.position.x - o.x) / is,
+                        h - (p.position.y - o.y) / is,
+                        p.delta.x / is,
+                        -p.delta.y / is,
+                        phase,
+                        p.pressure,
+                        p.radius / is,
+                        p.tap_count as f32,
+                        0.0,
+                    ];
+                    // SAFETY: `idx < max_n` guarantees `out_ptr` holds `(idx + 1) * 40` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr().cast::<u8>(), out_ptr.add(idx * 40), 40) };
+                }
+            }
+            ts.len() as i32
+        }
+        // 16: `Pen.Current` numeric -> 16 f32s (64 bytes) in `out_ptr`.
+        16 => {
+            if out_ptr.is_null() || out_cap < 64 {
+                return 0;
+            }
+            let is = e.input_scale.get().max(1e-3);
+            let o = e.input_origin.get();
+            let h = e.screen_height.get() as f32;
+            let on = e.input_enabled.get();
+            let i = input::input();
+            let p = i.pen();
+            let b = |x: bool| if x { 1.0f32 } else { 0.0 };
+            let vals = [
+                b(on && p.in_range),
+                b(on && p.contact),
+                (p.position.x - o.x) / is,
+                h - (p.position.y - o.y) / is,
+                p.delta.x / is,
+                -p.delta.y / is,
+                if on { p.pressure } else { 0.0 },
+                p.tilt_x,
+                p.tilt_y,
+                p.twist,
+                b(p.eraser),
+                b(on && p.barrel),
+                b(on && p.tip_pressed),
+                b(on && p.tip_released),
+                b(on && p.barrel_pressed),
+                b(input::pen_supported()),
+            ];
+            // SAFETY: `out_ptr` holds at least 64 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr().cast::<u8>(), out_ptr, 64) };
+            1
+        }
+        // 17: `Gamepad` info numeric -> 3 i32s (kind, vendor, product) at 0..12 + UTF-8 name at 12..; returns name len.
+        17 => {
+            if out_ptr.is_null() || out_cap < 12 {
+                return -1;
+            }
+            let info = input::gamepad_info();
+            let hdr = [info.kind as i32, info.vendor_id as i32, info.product_id as i32];
+            // SAFETY: `out_ptr` holds at least 12 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(hdr.as_ptr().cast::<u8>(), out_ptr, 12) };
+            let name_bytes = info.name.as_bytes();
+            let avail = (out_cap as usize).saturating_sub(12);
+            let copy_n = name_bytes.len().min(avail);
+            if copy_n > 0 {
+                // SAFETY: `out_ptr.add(12)` holds `avail >= copy_n` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(name_bytes.as_ptr(), out_ptr.add(12), copy_n) };
+            }
+            name_bytes.len() as i32
+        }
+        // 18: `SpriteRenderer.bounds` numeric (`in_len` = go_id) -> 6 f32s (center3, size3) in `out_ptr`.
+        18 => {
+            if out_ptr.is_null() || out_cap < 24 {
+                return 0;
+            }
+            let go = in_len as u32;
+            let mut db = e.db().borrow_mut();
+            let mut scene = e.scene().borrow_mut();
+            let Some(b) = zengine_assets::object_bounds(&mut db, &mut scene, go) else {
+                return 0;
+            };
+            let c = b.center();
+            let s = b.max - b.min;
+            let vals = [c.x, c.y, c.z, s.x, s.y, s.z];
+            // SAFETY: `out_ptr` holds at least 24 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr().cast::<u8>(), out_ptr, 24) };
+            1
+        }
+        // 19: numeric `Tilemap` / `GridLayout` operations (`in_ptr`: [sub_op: u32, comp_id: u32, ...]).
+        19 => {
+            if in_ptr.is_null() || in_len < 8 {
+                return 0;
+            }
+            // SAFETY: `in_ptr` holds `in_len` bytes.
+            let b = unsafe { std::slice::from_raw_parts(in_ptr, in_len as usize) };
+            let ru32 = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let ri32 = |o: usize| i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let rf32 = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let sub = ru32(0);
+            let comp = ru32(4);
+            match sub {
+                // 0: grid_of, 1: toCell, 2: toWorld, 3: bounds, 4: cell(flags+color), 7: hasTile, 8: count, 9: get
+                0..=4 | 7..=9 => {
+                    let scene = e.scene().borrow();
+                    let Some(entry) = scene.component(comp) else { return 0 };
+                    let owner = entry.owner;
+                    if matches!(sub, 0..=2) {
+                        let grid = if entry.data.is::<zengine_scene::components::Grid>() {
+                            Some(comp)
+                        } else if entry.data.is::<zengine_scene::components::Tilemap>() {
+                            zengine_scene::components::grid_of(&scene, owner)
+                        } else {
+                            None
+                        };
+                        if sub == 0 {
+                            return grid.unwrap_or(0) as i32;
+                        }
+                        let Some(gr) = grid.and_then(|g| scene.get_as::<zengine_scene::components::Grid>(g)) else {
+                            return 0;
+                        };
+                        let w = scene.local_to_world(owner);
+                        if sub == 1 {
+                            if in_len < 20 || out_ptr.is_null() || out_cap < 8 {
+                                return 0;
+                            }
+                            let (x, y) = gr.local_to_cell(w.inverse().transform_point(zengine_math::Vec3::new(
+                                rf32(8),
+                                rf32(12),
+                                rf32(16),
+                            )));
+                            let res = [x, y];
+                            // SAFETY: `out_ptr` holds at least 8 bytes.
+                            unsafe { std::ptr::copy_nonoverlapping(res.as_ptr().cast::<u8>(), out_ptr, 8) };
+                            return 1;
+                        }
+                        if in_len < 16 || out_ptr.is_null() || out_cap < 12 {
+                            return 0;
+                        }
+                        let p = w.transform_point(gr.cell_center_local(ri32(8), ri32(12)));
+                        let res = [p.x, p.y, p.z];
+                        // SAFETY: `out_ptr` holds at least 12 bytes.
+                        unsafe { std::ptr::copy_nonoverlapping(res.as_ptr().cast::<u8>(), out_ptr, 12) };
+                        return 1;
+                    }
+                    let Some(tm) = scene.get_as::<zengine_scene::components::Tilemap>(comp) else { return 0 };
+                    match sub {
+                        3 => match tm.bounds() {
+                            Some((x0, y0, x1, y1)) if !out_ptr.is_null() && out_cap >= 16 => {
+                                let res = [x0, y0, x1, y1];
+                                // SAFETY: `out_ptr` holds at least 16 bytes.
+                                unsafe { std::ptr::copy_nonoverlapping(res.as_ptr().cast::<u8>(), out_ptr, 16) };
+                                1
+                            }
+                            _ => 0,
+                        },
+                        4 => {
+                            if in_len < 16 || out_ptr.is_null() || out_cap < 20 {
+                                return 0;
+                            }
+                            let Some(cell) = tm.cell(ri32(8), ri32(12)) else { return 0 };
+                            let col = cell.color;
+                            let res = [f32::from_bits(cell.flags as u32), col.r, col.g, col.b, col.a];
+                            // SAFETY: `out_ptr` holds at least 20 bytes.
+                            unsafe { std::ptr::copy_nonoverlapping(res.as_ptr().cast::<u8>(), out_ptr, 20) };
+                            1
+                        }
+                        7 => {
+                            if in_len < 16 {
+                                return 0;
+                            }
+                            i32::from(!tm.tile(ri32(8), ri32(12)).is_empty())
+                        }
+                        8 => tm.cell_count() as i32,
+                        9 => {
+                            if in_len < 16 {
+                                return 0;
+                            }
+                            let t = tm.tile(ri32(8), ri32(12));
+                            // SAFETY: `out_ptr` holds `out_cap` bytes (or null).
+                            unsafe { copy_str(t, out_ptr.cast::<c_char>(), out_cap) }
+                        }
+                        _ => 0,
+                    }
+                }
+                // 5: setColor, 6: setFlags, 10: setTile, 11: clearAll
+                5 | 6 | 10 | 11 => {
+                    let mut scene = e.scene().borrow_mut();
+                    let Some(tm) = scene.get_as_mut::<zengine_scene::components::Tilemap>(comp) else { return 0 };
+                    match sub {
+                        5 => {
+                            if in_len < 32 {
+                                return 0;
+                            }
+                            tm.set_color(
+                                ri32(8),
+                                ri32(12),
+                                zengine_math::Color::rgba(rf32(16), rf32(20), rf32(24), rf32(28)),
+                            );
+                            1
+                        }
+                        6 => {
+                            if in_len < 20 {
+                                return 0;
+                            }
+                            tm.set_flags(ri32(8), ri32(12), ri32(16) as u8);
+                            1
+                        }
+                        10 => {
+                            if in_len < 20 {
+                                return 0;
+                            }
+                            // SAFETY: NUL-terminated tile reference (or null).
+                            let rf = unsafe { cstr_cow(s1) };
+                            tm.set_tile(ri32(8), ri32(12), rf.as_ref(), ri32(16) as u8);
+                            1
+                        }
+                        11 => {
+                            tm.clear_all();
+                            1
+                        }
+                        _ => 0,
+                    }
+                }
+                _ => 0,
+            }
+        }
         _ => fallback,
     })
 }

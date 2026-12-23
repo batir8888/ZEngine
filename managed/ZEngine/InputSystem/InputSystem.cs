@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using ZEngine.Interop;
@@ -71,77 +72,164 @@ namespace ZEngine.InputSystem
             return b >= 0 ? path[(b + 2)..] : path;
         }
 
+        internal enum ControlDevice : byte { None, Keyboard, MouseButton, MousePosition, MouseDelta, MouseScroll, MouseScrollY, GamepadButton, GamepadAxis, GamepadStick, GamepadDpad, Touchscreen, Pen }
+
+        internal readonly struct ParsedControl
+        {
+            public readonly ControlDevice Device;
+            public readonly int Code;
+            public readonly int Sub;
+            public ParsedControl(ControlDevice device, int code = 0, int sub = 0) { Device = device; Code = code; Sub = sub; }
+        }
+
+        static readonly Dictionary<string, ParsedControl> s_parsedControls = new(StringComparer.Ordinal);
+
+        internal static ParsedControl Parse(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return default;
+            if (s_parsedControls.TryGetValue(path, out ParsedControl cached)) return cached;
+            ParsedControl parsed = ParseSlow(path);
+            if (s_parsedControls.Count < 4096) s_parsedControls[path] = parsed;
+            return parsed;
+        }
+
+        static ParsedControl ParseSlow(string path)
+        {
+            ReadOnlySpan<char> span = path.AsSpan();
+            int b = span.IndexOf('>');
+            if (span.Length == 0 || span[0] != '<' || b <= 1) return default;
+            ReadOnlySpan<char> device = span.Slice(1, b - 1);
+            ReadOnlySpan<char> control = (b + 1 < span.Length && span[b + 1] == '/') ? span[(b + 2)..] : span;
+            string ctrlStr = control.ToString();
+            if (device.SequenceEqual("Keyboard"))
+                return s_keys.TryGetValue(ctrlStr, out int vk) ? new ParsedControl(ControlDevice.Keyboard, vk) : default;
+            if (device.SequenceEqual("Mouse"))
+            {
+                return ctrlStr switch
+                {
+                    "leftButton" => new ParsedControl(ControlDevice.MouseButton, 0),
+                    "rightButton" => new ParsedControl(ControlDevice.MouseButton, 1),
+                    "middleButton" => new ParsedControl(ControlDevice.MouseButton, 2),
+                    "position" => new ParsedControl(ControlDevice.MousePosition),
+                    "delta" => new ParsedControl(ControlDevice.MouseDelta),
+                    "scroll" => new ParsedControl(ControlDevice.MouseScroll),
+                    "scroll/y" => new ParsedControl(ControlDevice.MouseScrollY),
+                    _ => default,
+                };
+            }
+            if (device.SequenceEqual("Gamepad"))
+            {
+                if (s_padButtons.TryGetValue(ctrlStr, out int btn)) return new ParsedControl(ControlDevice.GamepadButton, btn);
+                return ctrlStr switch
+                {
+                    "leftStick" => new ParsedControl(ControlDevice.GamepadStick, 0, 1),
+                    "rightStick" => new ParsedControl(ControlDevice.GamepadStick, 2, 3),
+                    "leftStick/x" => new ParsedControl(ControlDevice.GamepadAxis, 0),
+                    "leftStick/y" => new ParsedControl(ControlDevice.GamepadAxis, 1),
+                    "rightStick/x" => new ParsedControl(ControlDevice.GamepadAxis, 2),
+                    "rightStick/y" => new ParsedControl(ControlDevice.GamepadAxis, 3),
+                    "leftTrigger" => new ParsedControl(ControlDevice.GamepadAxis, 4),
+                    "rightTrigger" => new ParsedControl(ControlDevice.GamepadAxis, 5),
+                    "dpad" => new ParsedControl(ControlDevice.GamepadDpad),
+                    _ => default,
+                };
+            }
+            if (device.SequenceEqual("Touchscreen"))
+            {
+                int finger = ctrlStr.StartsWith("touch1", StringComparison.Ordinal) ? 1 : 0;
+                int slash = ctrlStr.IndexOf('/');
+                string part = slash >= 0 ? ctrlStr[(slash + 1)..] : ctrlStr;
+                int sub = part switch { "press" => 0, "position" => 1, "delta" => 2, "pressure" => 3, _ => -1 };
+                return sub >= 0 ? new ParsedControl(ControlDevice.Touchscreen, finger, sub) : default;
+            }
+            if (device.SequenceEqual("Pen"))
+            {
+                int sub = ctrlStr switch
+                {
+                    "tip" => 0, "pressure" => 1, "position" => 2, "delta" => 3, "tilt" => 4,
+                    "twist" => 5, "barrelButton" => 6, "eraser" => 7, "inRange" => 8, _ => -1,
+                };
+                return sub >= 0 ? new ParsedControl(ControlDevice.Pen, sub) : default;
+            }
+            return default;
+        }
+
+        internal static float2 ReadParsed(in ParsedControl c)
+        {
+            switch (c.Device)
+            {
+                case ControlDevice.Keyboard:
+                    return new float2(Native.Api.InputKeyDown(c.Code) != 0 ? 1f : 0f, 0f);
+                case ControlDevice.MouseButton:
+                    return new float2(Native.Api.InputMouseDown(c.Code) != 0 ? 1f : 0f, 0f);
+                case ControlDevice.MousePosition:
+                {
+                    float* v = stackalloc float[2];
+                    Native.Api.InputMousePosition(v);
+                    return new float2(v[0], v[1]);
+                }
+                case ControlDevice.MouseDelta:
+                {
+                    float* d = stackalloc float[2];
+                    Native.Api.InputMouseDelta(d);
+                    return new float2(d[0], d[1]);
+                }
+                case ControlDevice.MouseScroll:
+                    return new float2(0f, Native.Api.InputMouseWheel());
+                case ControlDevice.MouseScrollY:
+                    return new float2(Native.Api.InputMouseWheel(), 0f);
+                case ControlDevice.GamepadButton:
+                    return new float2(Native.Api.GamepadButton(c.Code) != 0 ? 1f : 0f, 0f);
+                case ControlDevice.GamepadAxis:
+                    return new float2(Native.Api.GamepadAxis(c.Code), 0f);
+                case ControlDevice.GamepadStick:
+                    return new float2(Native.Api.GamepadAxis(c.Code), Native.Api.GamepadAxis(c.Sub));
+                case ControlDevice.GamepadDpad:
+                    return new float2(
+                        (Native.Api.GamepadButton(13) != 0 ? 1 : 0) - (Native.Api.GamepadButton(12) != 0 ? 1 : 0),
+                        (Native.Api.GamepadButton(10) != 0 ? 1 : 0) - (Native.Api.GamepadButton(11) != 0 ? 1 : 0));
+                case ControlDevice.Touchscreen:
+                {
+                    Touch[] ts = Input.touches;
+                    Touch? t = null;
+                    for (int i = 0; i < ts.Length; i++) if (ts[i].fingerId == c.Code) { t = ts[i]; break; }
+                    bool down = t is { } tt && tt.phase != TouchPhase.Ended && tt.phase != TouchPhase.Canceled;
+                    return c.Sub switch
+                    {
+                        0 => new float2(down ? 1f : 0f, 0f),
+                        1 => t?.position ?? default,
+                        2 => t?.deltaPosition ?? default,
+                        3 => new float2(down ? t!.Value.pressure : 0f, 0f),
+                        _ => default,
+                    };
+                }
+                case ControlDevice.Pen:
+                {
+                    Pen p = Pen.Current();
+                    return c.Code switch
+                    {
+                        0 => new float2(p.tip ? 1f : 0f, 0f),
+                        1 => new float2(p.pressure, 0f),
+                        2 => p.position,
+                        3 => p.delta,
+                        4 => p.tilt,
+                        5 => new float2(p.twist, 0f),
+                        6 => new float2(p.barrelButton ? 1f : 0f, 0f),
+                        7 => new float2(p.eraser ? 1f : 0f, 0f),
+                        8 => new float2(p.inRange ? 1f : 0f, 0f),
+                        _ => default,
+                    };
+                }
+                default:
+                    return default;
+            }
+        }
+
         // Value of a control as a 2D vector (buttons and axes use x).
         public static float2 Read(string path)
         {
-            string device = DeviceOf(path), control = ControlOf(path);
-            switch (device)
-            {
-                case "Keyboard":
-                    return new float2(s_keys.TryGetValue(control, out int vk) && Native.Api.InputKeyDown(vk) != 0 ? 1f : 0f, 0f);
-                case "Mouse":
-                    switch (control)
-                    {
-                        case "leftButton": return new float2(Native.Api.InputMouseDown(0) != 0 ? 1 : 0, 0);
-                        case "rightButton": return new float2(Native.Api.InputMouseDown(1) != 0 ? 1 : 0, 0);
-                        case "middleButton": return new float2(Native.Api.InputMouseDown(2) != 0 ? 1 : 0, 0);
-                        case "position": { float* v = stackalloc float[2]; Native.Api.InputMousePosition(v); return new float2(v[0], v[1]); }
-                        case "delta": { float* d = stackalloc float[2]; Native.Api.InputMouseDelta(d); return new float2(d[0], d[1]); }
-                        case "scroll": return new float2(0, Native.Api.InputMouseWheel());
-                        case "scroll/y": return new float2(Native.Api.InputMouseWheel(), 0);
-                    }
-                    break;
-                case "Gamepad":
-                    if (s_padButtons.TryGetValue(control, out int b)) return new float2(Native.Api.GamepadButton(b) != 0 ? 1 : 0, 0);
-                    switch (control)
-                    {
-                        case "leftStick": return new float2(Native.Api.GamepadAxis(0), Native.Api.GamepadAxis(1));
-                        case "rightStick": return new float2(Native.Api.GamepadAxis(2), Native.Api.GamepadAxis(3));
-                        case "leftStick/x": return new float2(Native.Api.GamepadAxis(0), 0);
-                        case "leftStick/y": return new float2(Native.Api.GamepadAxis(1), 0);
-                        case "rightStick/x": return new float2(Native.Api.GamepadAxis(2), 0);
-                        case "rightStick/y": return new float2(Native.Api.GamepadAxis(3), 0);
-                        case "leftTrigger": return new float2(Native.Api.GamepadAxis(4), 0);
-                        case "rightTrigger": return new float2(Native.Api.GamepadAxis(5), 0);
-                        case "dpad":
-                            return new float2((Native.Api.GamepadButton(13) != 0 ? 1 : 0) - (Native.Api.GamepadButton(12) != 0 ? 1 : 0),
-                                               (Native.Api.GamepadButton(10) != 0 ? 1 : 0) - (Native.Api.GamepadButton(11) != 0 ? 1 : 0));
-                    }
-                    break;
-            }
-            if (device == "Touchscreen")
-            {
-                Touch[] ts = Input.touches;
-                int finger = control.StartsWith("touch1", StringComparison.Ordinal) ? 1 : 0;
-                Touch? t = null;
-                foreach (Touch x in ts) if (x.fingerId == finger) t = x;
-                string part = control.Contains('/') ? control[(control.IndexOf('/') + 1)..] : control;
-                bool down = t is { } tt && tt.phase != TouchPhase.Ended && tt.phase != TouchPhase.Canceled;
-                switch (part)
-                {
-                    case "press": return new float2(down ? 1 : 0, 0);
-                    case "position": return t?.position ?? default;
-                    case "delta": return t?.deltaPosition ?? default;
-                    case "pressure": return new float2(down ? t!.Value.pressure : 0f, 0);
-                }
-            }
-            if (device == "Pen")
-            {
-                Pen p = Pen.Current();
-                switch (control)
-                {
-                    case "tip": return new float2(p.tip ? 1 : 0, 0);
-                    case "pressure": return new float2(p.pressure, 0);
-                    case "position": return p.position;
-                    case "delta": return p.delta;
-                    case "tilt": return p.tilt;
-                    case "twist": return new float2(p.twist, 0);
-                    case "barrelButton": return new float2(p.barrelButton ? 1 : 0, 0);
-                    case "eraser": return new float2(p.eraser ? 1 : 0, 0);
-                    case "inRange": return new float2(p.inRange ? 1 : 0, 0);
-                }
-            }
-            return default;
+            ParsedControl c = Parse(path);
+            return ReadParsed(in c);
         }
 
         public static bool IsButton(string path)
@@ -156,7 +244,14 @@ namespace ZEngine.InputSystem
         // Tests can feed control values; overridden paths ignore the device.
         internal static readonly Dictionary<string, float2> Simulated = new(StringComparer.OrdinalIgnoreCase);
 
-        internal static float2 Value(string path) => Simulated.TryGetValue(path, out float2 v) ? v : Read(path);
+        internal static float2 Value(string path) => Simulated.Count > 0 && Simulated.TryGetValue(path, out float2 v) ? v : Read(path);
+
+        internal static float2 Value(InputBinding b)
+        {
+            string ep = b.effectivePath;
+            if (Simulated.Count > 0 && Simulated.TryGetValue(ep, out float2 v)) return v;
+            return ReadParsed(in b.ResolveControl(ep));
+        }
     }
 
     // ------------------------------------------------------------------ bindings
@@ -171,6 +266,19 @@ namespace ZEngine.InputSystem
         public bool isComposite;
         public bool isPartOfComposite;
         public string effectivePath => string.IsNullOrEmpty(overridePath) ? path : overridePath!;
+
+        string? _parsedPath;
+        InputControls.ParsedControl _parsed;
+
+        internal ref readonly InputControls.ParsedControl ResolveControl(string ep)
+        {
+            if (!ReferenceEquals(_parsedPath, ep))
+            {
+                _parsed = InputControls.Parse(ep);
+                _parsedPath = ep;
+            }
+            return ref _parsed;
+        }
 
         public static string MaskByGroup(string group) => group;
     }
@@ -260,15 +368,14 @@ namespace ZEngine.InputSystem
             InputSystem.Unregister(this);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public T ReadValue<T>() where T : struct
         {
-            object v;
-            if (typeof(T) == typeof(float2)) v = _value;
-            else if (typeof(T) == typeof(float)) v = _value.x;
-            else if (typeof(T) == typeof(bool)) v = _pressed;
-            else if (typeof(T) == typeof(float3)) v = new float3(_value.x, _value.y, 0);
-            else throw new InvalidOperationException($"Cannot read {typeof(T).Name} from action '{name}'");
-            return (T)v;
+            if (typeof(T) == typeof(float2)) { float2 v = _value; return Unsafe.As<float2, T>(ref v); }
+            if (typeof(T) == typeof(float)) { float v = _value.x; return Unsafe.As<float, T>(ref v); }
+            if (typeof(T) == typeof(bool)) { bool v = _pressed; return Unsafe.As<bool, T>(ref v); }
+            if (typeof(T) == typeof(float3)) { float3 v = new(_value.x, _value.y, 0f); return Unsafe.As<float3, T>(ref v); }
+            throw new InvalidOperationException($"Cannot read {typeof(T).Name} from action '{name}'");
         }
 
         public bool IsPressed() => _pressed;
@@ -385,7 +492,7 @@ namespace ZEngine.InputSystem
                     {
                         InputBinding part = bindings[j];
                         if (!InputSystem.InMask(part.groups, mask)) continue;
-                        float2 pv = InputSystem.ApplyProcessors(part.processors, InputControls.Value(part.effectivePath));
+                        float2 pv = InputSystem.ApplyProcessors(part.processors, InputControls.Value(part));
                         if (!parts.TryGetValue(part.name, out float2 cur) || math.length(pv) > math.length(cur)) parts[part.name] = pv;
                     }
                     v = Composite(b.path, parts);
@@ -393,7 +500,7 @@ namespace ZEngine.InputSystem
                 else
                 {
                     if (!InputSystem.InMask(b.groups, mask)) continue;
-                    v = InputSystem.ApplyProcessors(b.processors, InputControls.Value(b.effectivePath));
+                    v = InputSystem.ApplyProcessors(b.processors, InputControls.Value(b));
                 }
                 float m = math.length(v);
                 if (m > bestMag) { best = v; bestMag = m; }

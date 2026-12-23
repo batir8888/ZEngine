@@ -13,14 +13,27 @@ namespace ZEngine
 
     public sealed class SpriteRenderer : Behaviour
     {
+        string? _cachedSpriteRef;
+        Sprite? _cachedSprite;
+
         public Sprite? sprite
         {
             get
             {
                 string r = Native.GetString(id, "sprite");
-                return string.IsNullOrEmpty(r) ? null : Sprite.FromRef(r);
+                if (string.IsNullOrEmpty(r)) { _cachedSpriteRef = null; _cachedSprite = null; return null; }
+                if (string.Equals(_cachedSpriteRef, r, StringComparison.Ordinal)) return _cachedSprite;
+                _cachedSpriteRef = r;
+                _cachedSprite = Sprite.FromRef(r);
+                return _cachedSprite;
             }
-            set => Native.SetString(id, "sprite", value?.reference ?? "");
+            set
+            {
+                string r = value?.reference ?? "";
+                Native.SetString(id, "sprite", r);
+                _cachedSpriteRef = r.Length > 0 ? r : null;
+                _cachedSprite = value;
+            }
         }
 
         /// Direct access to the underlying sprite asset reference string (`guid` or `guid#subsprite`).
@@ -153,6 +166,16 @@ namespace ZEngine
         {
             get
             {
+                unsafe
+                {
+                    if (Native.Api.BinaryOp != null)
+                    {
+                        float* v = stackalloc float[6];
+                        return Native.Api.BinaryOp(18, null, null, null, unchecked((int)goId), (byte*)v, 24) != 0
+                            ? new Bounds(new float3(v[0], v[1], v[2]), new float3(v[3], v[4], v[5]))
+                            : default;
+                    }
+                }
                 string raw = Native.ServiceString("render.objectBounds", goId.ToString(CultureInfo.InvariantCulture));
                 if (string.IsNullOrEmpty(raw)) return default;
                 var parts = raw.Split(' ');

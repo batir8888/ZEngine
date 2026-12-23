@@ -54,6 +54,10 @@ namespace ZEngine.Interop
                 m->AnimationEvent = &AnimationEvent;
                 m->EditorTick = &EditorTick;
                 m->InvokeBatch = &InvokeBatch;
+                m->SyncFrameState = &SyncFrameState;
+                Time.ResetFrameCache();
+                Screen.ResetFrameCache();
+                Camera.InvalidateMainCache();
                 return 1;
             }
             catch (Exception)
@@ -91,6 +95,16 @@ namespace ZEngine.Interop
         }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static void SyncFrameState(float* floats, int* ints)
+        {
+            if (floats == null || ints == null) return;
+            bool active = ints[3] != 0;
+            Time.SyncFrame(floats, ints[0], active);
+            Screen.SyncFrame(ints[1], ints[2], active);
+            if (!active) Camera.InvalidateMainCache();
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         static void DestroyScript(nint handle)
         {
             try { ScriptHost.DestroyScript(handle); }
@@ -114,7 +128,13 @@ namespace ZEngine.Interop
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         static void UnloadScripts()
         {
-            try { ScriptHost.Unload(); }
+            try
+            {
+                Time.ResetFrameCache();
+                Screen.ResetFrameCache();
+                Camera.InvalidateMainCache();
+                ScriptHost.Unload();
+            }
             catch (Exception e) { Report(e); }
         }
 

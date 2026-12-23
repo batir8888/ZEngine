@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using ZEngine.Interop;
@@ -355,6 +356,9 @@ namespace ZEngine
     /// Reference to an audio asset (`.wav`, `.ogg`, `.mp3`, `.flac`) assignable in script fields and loaded via `Resources.Load<AudioClip>`.
     public sealed class AudioClip : AssetObject
     {
+        static readonly ConcurrentDictionary<string, AudioClip> s_cache = new(StringComparer.Ordinal);
+        internal static void ClearCache() => s_cache.Clear();
+
         internal string reference;
         internal AudioClip(string assetRef, string clipName)
         {
@@ -365,8 +369,11 @@ namespace ZEngine
         public static AudioClip? FromRef(string? assetRef)
         {
             if (string.IsNullOrEmpty(assetRef)) return null;
+            if (s_cache.TryGetValue(assetRef, out AudioClip? cached)) return cached;
             string path = Native.ServiceString("asset.pathFromRef", assetRef);
-            return new AudioClip(assetRef, AssetNameFromPath(path));
+            var clip = new AudioClip(assetRef, AssetNameFromPath(path));
+            if (s_cache.Count < 8192) s_cache.TryAdd(assetRef, clip);
+            return clip;
         }
 
         public static implicit operator string(AudioClip? clip) => clip?.reference ?? "";
@@ -375,6 +382,9 @@ namespace ZEngine
     /// Reference to a TrueType/OpenType font asset (`.ttf`, `.otf`) assignable in script fields and UI Text.
     public sealed class Font : AssetObject
     {
+        static readonly ConcurrentDictionary<string, Font> s_cache = new(StringComparer.Ordinal);
+        internal static void ClearCache() => s_cache.Clear();
+
         internal string reference;
         internal Font(string assetRef, string fontName)
         {
@@ -385,8 +395,11 @@ namespace ZEngine
         public static Font? FromRef(string? assetRef)
         {
             if (string.IsNullOrEmpty(assetRef)) return null;
+            if (s_cache.TryGetValue(assetRef, out Font? cached)) return cached;
             string path = Native.ServiceString("asset.pathFromRef", assetRef);
-            return new Font(assetRef, AssetNameFromPath(path));
+            var font = new Font(assetRef, AssetNameFromPath(path));
+            if (s_cache.Count < 4096) s_cache.TryAdd(assetRef, font);
+            return font;
         }
 
         public static implicit operator string(Font? font) => font?.reference ?? "";
@@ -456,39 +469,49 @@ namespace ZEngine
             return s;
         }
 
+        static readonly ConcurrentDictionary<string, Sprite> s_cache = new(StringComparer.Ordinal);
+        internal static void ClearCache() => s_cache.Clear();
+
         public static Sprite? FromRef(string? assetRef)
         {
             if (string.IsNullOrEmpty(assetRef)) return null;
+            if (s_cache.TryGetValue(assetRef, out Sprite? cached)) return cached;
             string json = Native.ServiceString("asset.spriteInfo", assetRef);
+            Sprite sprite;
             if (string.IsNullOrEmpty(json))
             {
                 int hash = assetRef.IndexOf('#');
                 string texRef = hash >= 0 ? assetRef[..hash] : assetRef;
                 string subName = hash >= 0 ? assetRef[(hash + 1)..] : "";
-                return new Sprite(assetRef, subName, texRef, new Rect(0, 0, 100, 100), new float2(0.5f, 0.5f), float4.zero, 100f);
+                sprite = new Sprite(assetRef, subName, texRef, new Rect(0, 0, 100, 100), new float2(0.5f, 0.5f), float4.zero, 100f);
             }
-            try
+            else
             {
-                using var doc = System.Text.Json.JsonDocument.Parse(json);
-                var r = doc.RootElement;
-                string n = r.TryGetProperty("name", out var pn) ? pn.GetString() ?? "" : "";
-                string texRef = r.TryGetProperty("textureRef", out var pt) ? pt.GetString() ?? "" : assetRef;
-                Rect rc = default;
-                if (r.TryGetProperty("rect", out var pr) && pr.GetArrayLength() >= 4)
-                    rc = new Rect(pr[0].GetSingle(), pr[1].GetSingle(), pr[2].GetSingle(), pr[3].GetSingle());
-                float2 pv = new(0.5f, 0.5f);
-                if (r.TryGetProperty("pivot", out var pp) && pp.GetArrayLength() >= 2)
-                    pv = new float2(pp[0].GetSingle(), pp[1].GetSingle());
-                float4 bd = float4.zero;
-                if (r.TryGetProperty("border", out var pb) && pb.GetArrayLength() >= 4)
-                    bd = new float4(pb[0].GetSingle(), pb[1].GetSingle(), pb[2].GetSingle(), pb[3].GetSingle());
-                float ppu = r.TryGetProperty("ppu", out var pu) ? pu.GetSingle() : 100f;
-                return new Sprite(assetRef, n, texRef, rc, pv, bd, ppu);
+                try
+                {
+                    using var doc = System.Text.Json.JsonDocument.Parse(json);
+                    var r = doc.RootElement;
+                    string n = r.TryGetProperty("name", out var pn) ? pn.GetString() ?? "" : "";
+                    string texRef = r.TryGetProperty("textureRef", out var pt) ? pt.GetString() ?? "" : assetRef;
+                    Rect rc = default;
+                    if (r.TryGetProperty("rect", out var pr) && pr.GetArrayLength() >= 4)
+                        rc = new Rect(pr[0].GetSingle(), pr[1].GetSingle(), pr[2].GetSingle(), pr[3].GetSingle());
+                    float2 pv = new(0.5f, 0.5f);
+                    if (r.TryGetProperty("pivot", out var pp) && pp.GetArrayLength() >= 2)
+                        pv = new float2(pp[0].GetSingle(), pp[1].GetSingle());
+                    float4 bd = float4.zero;
+                    if (r.TryGetProperty("border", out var pb) && pb.GetArrayLength() >= 4)
+                        bd = new float4(pb[0].GetSingle(), pb[1].GetSingle(), pb[2].GetSingle(), pb[3].GetSingle());
+                    float ppu = r.TryGetProperty("ppu", out var pu) ? pu.GetSingle() : 100f;
+                    sprite = new Sprite(assetRef, n, texRef, rc, pv, bd, ppu);
+                }
+                catch
+                {
+                    sprite = new Sprite(assetRef, "", assetRef, new Rect(0, 0, 100, 100), new float2(0.5f, 0.5f), float4.zero, 100f);
+                }
             }
-            catch
-            {
-                return new Sprite(assetRef, "", assetRef, new Rect(0, 0, 100, 100), new float2(0.5f, 0.5f), float4.zero, 100f);
-            }
+            if (s_cache.Count < 8192) s_cache.TryAdd(assetRef, sprite);
+            return sprite;
         }
     }
 }

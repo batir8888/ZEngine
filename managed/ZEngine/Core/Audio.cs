@@ -76,13 +76,30 @@ namespace ZEngine
         public bool loop { get => Native.GetBool(id, "loop"); set => Native.SetBool(id, "loop", value); }
         public bool playOnAwake { get => Native.GetBool(id, "playOnAwake", true); set => Native.SetBool(id, "playOnAwake", value); }
         public float spatialBlend { get => Native.GetFloat(id, "spatialBlend"); set => Native.SetFloat(id, "spatialBlend", value); }
+        string? _cachedClipRef;
+        AudioClip? _cachedClip;
+
         // Audio asset reference (GUID string).
         public string clip { get => Native.GetString(id, "clip"); set => Native.SetString(id, "clip", value); }
         /// Typed AudioClip wrapper for the current clip reference.
         public AudioClip? clipAsset
         {
-            get { string r = clip; return string.IsNullOrEmpty(r) ? null : AudioClip.FromRef(r); }
-            set => clip = value?.reference ?? "";
+            get
+            {
+                string r = clip;
+                if (string.IsNullOrEmpty(r)) { _cachedClipRef = null; _cachedClip = null; return null; }
+                if (string.Equals(_cachedClipRef, r, System.StringComparison.Ordinal)) return _cachedClip;
+                _cachedClipRef = r;
+                _cachedClip = AudioClip.FromRef(r);
+                return _cachedClip;
+            }
+            set
+            {
+                string r = value?.reference ?? "";
+                clip = r;
+                _cachedClipRef = r.Length > 0 ? r : null;
+                _cachedClip = value;
+            }
         }
         public string group { get => Native.GetString(id, "group"); set => Native.SetString(id, "group", value); }
         public bool mute { get => Native.GetBool(id, "mute"); set => Native.SetBool(id, "mute", value); }

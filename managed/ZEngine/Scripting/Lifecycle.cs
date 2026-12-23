@@ -133,6 +133,10 @@ namespace ZEngine
                     return "{\"json\":" + JsonSerializer.Serialize(ScriptHost.NewScriptableJson(root.GetProperty("type").GetString() ?? "")) + "}";
                 case "scriptableReset":   // play mode starts or stops: its own instances (changes made while playing are not kept)
                     ScriptableAssets.Clear();
+                    Sprite.ClearCache();
+                    AudioClip.ClearCache();
+                    Font.ClearCache();
+                    Camera.InvalidateMainCache();
                     SceneManager.ResetEvents();
                     Jobs.JobsRuntime.OnPlayStarting();
                     return "{}";

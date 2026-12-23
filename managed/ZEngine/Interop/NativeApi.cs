@@ -238,5 +238,6 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<uint, byte*, byte*, float, int, float, int> AnimationEvent;
         public delegate* unmanaged[Cdecl]<int, byte*, int, int> EditorTick;
         public delegate* unmanaged[Cdecl]<nint*, int, int, int> InvokeBatch;
+        public delegate* unmanaged[Cdecl]<float*, int*, void> SyncFrameState;
     }
 }
