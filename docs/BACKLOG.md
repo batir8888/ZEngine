@@ -57,12 +57,6 @@
 
 ## Сборка, пакеты, веб-шейдеры, BasisU, Remote и CLI
 
-### I-3. Менеджер пакетов и VCS (`zengine-project`)
-
-Статус: открыто.
-
-- **I-3.1.** Оптимизировать разрешение пакетов и вызовы `git` (`zengine-project/src/packages.rs`, `available`/`versions_of`/`fetch_git`/`resolve`, стр. 530–616, 781–786, 865–950; `vcs.rs`, `with_meta_files`/`run_process`/`status`/`commit`/`lock`, стр. 135–217, 306–370, 460–468): не вызывать принудительный `available(true)` (синхронные HTTP и обходы папок) в `resolve()` без реестровых зависимостей, распараллелить скачивание/клонирование и не клонировать `Vec<RegistryPackage>`; в `fetch_git` делать `fs::rename` после удаления `.git` вместо рекурсивного `copy_tree`; объединить 3–4 последовательных вызова `git` в `status`/`commit`, убрать поллинг `try_wait` (`sleep(1..20ms)`) и O(N²) `with_meta_files`.
-
 ### I-4. Remote RPC и CLI (`zengine-remote`, `zengine-cli`)
 
 Статус: открыто.

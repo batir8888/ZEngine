@@ -343,9 +343,9 @@ impl DevToolsExt for EditorApp {
                         }
                         out.push(PkgRow {
                             latest: p.info.version.clone(),
-                            name: p.info.name,
-                            display_name: p.info.display_name,
-                            version: p.info.version,
+                            name: p.info.name.clone(),
+                            display_name: p.info.display_name.clone(),
+                            version: p.info.version.clone(),
                             installed: false,
                             source: PackageSource::Registry,
                         });
@@ -472,9 +472,9 @@ impl DevToolsExt for EditorApp {
             let mut registry = String::new();
             let info = match &rp {
                 Some(rp) => Some(rp.info.clone()),
-                None => pm.available(false).into_iter().find(|a| a.info.name == name_sel).map(|a| {
+                None => pm.available(false).iter().find(|a| a.info.name == name_sel).map(|a| {
                     registry = a.registry.clone();
-                    a.info
+                    a.info.clone()
                 }),
             };
             let versions = pm.versions_of(&name_sel);

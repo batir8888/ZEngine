@@ -89,6 +89,7 @@ fn git_provider() {
     write_text_file(project.join("Library/cache.bin"), "generated").unwrap();
 
     let st = git.status(&project).unwrap();
+    assert_eq!(st.branch, "(no commits)");
     assert_eq!(st.find("Assets/a.txt").map(|f| f.state), Some(VcsState::Untracked));
     assert!(st.find("Assets/a.txt.meta").is_some());
     assert!(st.find("Library/cache.bin").is_none()); // ignored

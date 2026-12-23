@@ -174,3 +174,89 @@ pub fn load_shared_library(path: &Path) -> Option<Library> {
     // and the .NET host, as the C++ engine did.
     unsafe { Library::new(path).ok() }
 }
+
+/// Waits for `child` to exit, up to `timeout` (`None` waits indefinitely).
+/// Returns `Ok(Some(status))` if the child exited within the timeout, or `Ok(None)` if it is still running.
+/// Uses OS wait primitives (`WaitForSingleObject` on Windows, `pidfd_open` + `poll` on Linux) to avoid polling sleeps.
+pub fn wait_child_timeout(
+    child: &mut std::process::Child,
+    timeout: Option<std::time::Duration>,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let Some(dur) = timeout else {
+        return child.wait().map(Some);
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let handle = child.as_raw_handle();
+        let ms = dur.as_millis().min(u32::MAX as u128 - 1) as u32;
+        // SAFETY: `child` owns the live process handle for the duration of this call.
+        let r = unsafe { WaitForSingleObject(handle, ms) };
+        match r {
+            WAIT_OBJECT_0 => child.wait().map(Some),
+            WAIT_TIMEOUT => Ok(None),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + dur;
+        // SAFETY: opening a pidfd before reaping prevents PID reuse while polling.
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0u32) } as libc::c_int;
+        if pidfd >= 0 {
+            let mut pfd = libc::pollfd { fd: pidfd, events: libc::POLLIN, revents: 0 };
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let ms = rem.as_millis().min(i32::MAX as u128) as libc::c_int;
+                // SAFETY: `pfd` points to one valid `pollfd` struct.
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    // SAFETY: `pidfd` is an open file descriptor owned by this scope.
+                    unsafe { libc::close(pidfd) };
+                    return Err(err);
+                }
+                // SAFETY: `pidfd` is an open file descriptor owned by this scope.
+                unsafe { libc::close(pidfd) };
+                if rc == 0 {
+                    return Ok(None);
+                }
+                return child.wait().map(Some);
+            }
+        }
+        let mut nap = Duration::from_millis(1);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            std::thread::sleep(nap.min(rem));
+            nap = (nap * 2).min(Duration::from_millis(20));
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + dur;
+        let mut nap = Duration::from_millis(1);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            std::thread::sleep(nap.min(rem));
+            nap = (nap * 2).min(Duration::from_millis(20));
+        }
+    }
+}

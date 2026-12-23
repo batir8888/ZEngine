@@ -318,3 +318,31 @@ fn bad_specs_are_errors() {
     assert!(errors[2].contains("is named 'com.actually.other'"));
     assert!(pm.resolved().is_empty() && pm.generation() == 0);
 }
+
+#[test]
+fn resolve_without_registry_deps_skips_http_registry() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut s = stream;
+            let _ = s.write_all(b"HTTP/1.0 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("Project");
+    pkg(&project.join("Packages/com.emb.only"), r#"{"name":"com.emb.only","version":"1.0.0"}"#);
+    let mut pm = PackageManager::new();
+    pm.set_project(&project, Path::new(""));
+    assert!(pm.save_manifest(&json!({ "dependencies": {}, "registry": format!("http://{addr}/") })));
+    let mut errors = Vec::new();
+    assert!(pm.resolve(&mut errors), "{errors:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "resolve() must not contact HTTP registries without registry deps");
+}

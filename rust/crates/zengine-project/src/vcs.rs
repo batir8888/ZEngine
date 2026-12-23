@@ -4,13 +4,14 @@
 //! (it drives the `git` command line); further providers are added with [`register`]. Paths are relative to the
 //! project root with '/' separators. Operations on an asset also cover its .meta file.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use zengine_core::Json;
 use zengine_core::files::write_text_file;
@@ -133,9 +134,10 @@ pub fn find(name: &str) -> Option<Arc<dyn VcsProvider>> {
 
 /// Adds `"<path>.meta"` for every asset path that has one on disk, keeping the order.
 pub fn with_meta_files(root: &Path, paths: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::with_capacity(paths.len() * 2);
+    let mut seen: HashSet<String> = HashSet::with_capacity(paths.len() * 2);
     let mut add = |p: String| {
-        if !out.contains(&p) {
+        if seen.insert(p.clone()) {
             out.push(p);
         }
     };
@@ -191,22 +193,15 @@ pub fn run_process<S: AsRef<OsStr>>(exe: &str, args: &[S], cwd: &Path, timeout: 
         let _ = reader.read_to_end(&mut out);
         out
     });
-    let deadline = timeout.map(|t| Instant::now() + t);
     let mut timed_out = false;
-    let mut nap = Duration::from_millis(1);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) => {}
-            Err(_) => break None,
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+    let status = match zengine_platform::os::wait_child_timeout(&mut child, timeout) {
+        Ok(Some(s)) => Some(s),
+        Ok(None) => {
             timed_out = true;
             let _ = child.kill();
-            break child.wait().ok();
+            child.wait().ok()
         }
-        std::thread::sleep(nap);
-        nap = (nap * 2).min(Duration::from_millis(20));
+        Err(_) => None,
     };
     let out = reader_thread.join().unwrap_or_default();
     let mut output = String::from_utf8_lossy(&out).into_owned();
@@ -253,7 +248,25 @@ impl GitProvider {
     }
 
     /// The project folder relative to the repository top (git reports paths from there).
+    /// Walks `root.ancestors()` for `.git` first to avoid spawning `git rev-parse --show-prefix`.
     fn prefix(&self, root: &Path) -> String {
+        if let Ok(abs) = std::path::absolute(root) {
+            for anc in abs.ancestors() {
+                if anc.join(".git").exists() {
+                    if let Ok(rel) = abs.strip_prefix(anc) {
+                        if rel.as_os_str().is_empty() {
+                            return String::new();
+                        }
+                        let mut s = rel.to_string_lossy().replace('\\', "/");
+                        if !s.ends_with('/') {
+                            s.push('/');
+                        }
+                        return s;
+                    }
+                    break;
+                }
+            }
+        }
         let r = self.git(root, &["rev-parse", "--show-prefix"]);
         if r.ok { trim_end(&r.output) } else { String::new() }
     }
@@ -304,46 +317,93 @@ impl VcsProvider for GitProvider {
     }
 
     fn status(&self, root: &Path) -> Option<VcsStatus> {
-        let b = self.git(root, &["rev-parse", "--abbrev-ref", "HEAD"]);
-        let branch = if b.ok { trim_end(&b.output) } else { "(no commits)".to_owned() };
         let prefix = self.prefix(root);
-        let r = self.git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."]);
+        let r = self.git(root, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--", "."]);
         if !r.ok {
             return None;
         }
         let s = r.output.as_bytes();
+        let mut branch_head = String::new();
+        let mut initial_branch = false;
         let mut files = Vec::new();
         let mut i = 0;
-        while i + 3 < s.len() {
-            let Some(end) = s[i..].iter().position(|&c| c == 0).map(|p| p + i) else { break };
-            let (x, y) = (s[i], s[i + 1]);
-            let path = String::from_utf8_lossy(&s[i + 3..end]).into_owned();
-            i = end + 1;
-            if x == b'R' || x == b'C' {
-                // rename: the original path follows
-                i = s[i..].iter().position(|&c| c == 0).map_or(s.len(), |p| i + p + 1);
+        let nth_space_after = |rec: &[u8], spaces: usize| -> Option<usize> {
+            let mut count = 0;
+            for (idx, &b) in rec.iter().enumerate() {
+                if b == b' ' {
+                    count += 1;
+                    if count == spaces {
+                        return Some(idx + 1);
+                    }
+                }
             }
-            let Some(rel) = path.strip_prefix(prefix.as_str()) else { continue };
-            let state = if x == b'?' && y == b'?' {
-                VcsState::Untracked
-            } else if x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D') {
-                VcsState::Conflicted
-            } else if x == b'R' {
-                VcsState::Renamed
-            } else if x == b'A' {
-                VcsState::Added
-            } else if x == b'D' || y == b'D' {
-                VcsState::Deleted
-            } else {
-                VcsState::Modified
-            };
-            files.push(VcsFile {
-                path: rel.to_owned(),
-                state,
-                staged: x != b' ' && x != b'?',
-                locked_by: String::new(),
-            });
+            None
+        };
+        while i < s.len() {
+            let end = s[i..].iter().position(|&c| c == 0).map_or(s.len(), |p| i + p);
+            let rec = &s[i..end];
+            i = (end + 1).min(s.len());
+            if rec.is_empty() {
+                continue;
+            }
+            match rec[0] {
+                b'#' => {
+                    if let Some(rest) = rec.strip_prefix(b"# branch.oid ") {
+                        if rest == b"(initial)" {
+                            initial_branch = true;
+                        }
+                    } else if let Some(rest) = rec.strip_prefix(b"# branch.head ") {
+                        branch_head = String::from_utf8_lossy(rest).into_owned();
+                    }
+                }
+                b'?' if rec.len() >= 2 => {
+                    let path = String::from_utf8_lossy(&rec[2..]);
+                    let Some(rel) = path.strip_prefix(prefix.as_str()) else { continue };
+                    files.push(VcsFile {
+                        path: rel.to_owned(),
+                        state: VcsState::Untracked,
+                        staged: false,
+                        locked_by: String::new(),
+                    });
+                }
+                b'1' | b'2' | b'u' if rec.len() >= 4 => {
+                    let kind = rec[0];
+                    let (x, y) = (rec[2], rec[3]);
+                    let path_off = match kind {
+                        b'1' => nth_space_after(rec, 8),
+                        b'2' => {
+                            // Renamed/copied entry: a second NUL-terminated origPath follows this record.
+                            i = s[i..].iter().position(|&c| c == 0).map_or(s.len(), |p| i + p + 1);
+                            nth_space_after(rec, 9)
+                        }
+                        _ => nth_space_after(rec, 10),
+                    };
+                    let Some(off) = path_off else { continue };
+                    let path = String::from_utf8_lossy(&rec[off..]);
+                    let Some(rel) = path.strip_prefix(prefix.as_str()) else { continue };
+                    let state = if kind == b'u' {
+                        VcsState::Conflicted
+                    } else if kind == b'2' && x == b'R' {
+                        VcsState::Renamed
+                    } else if x == b'A' {
+                        VcsState::Added
+                    } else if x == b'D' || y == b'D' {
+                        VcsState::Deleted
+                    } else {
+                        VcsState::Modified
+                    };
+                    files.push(VcsFile { path: rel.to_owned(), state, staged: x != b'.', locked_by: String::new() });
+                }
+                _ => {}
+            }
         }
+        let branch = if initial_branch || branch_head.is_empty() {
+            "(no commits)".to_owned()
+        } else if branch_head == "(detached)" {
+            "HEAD".to_owned()
+        } else {
+            branch_head
+        };
         Some(VcsStatus { branch, files })
     }
 
@@ -351,9 +411,16 @@ impl VcsProvider for GitProvider {
         if files.is_empty() {
             return VcsResult::err("Nothing selected to commit");
         }
-        if trim_end(&self.git(root, &["config", "user.name"]).output).is_empty()
-            || trim_end(&self.git(root, &["config", "user.email"]).output).is_empty()
-        {
+        let cfg = self.git(root, &["config", "--get-regexp", "^user\\.(name|email)$"]);
+        let (mut has_name, mut has_email) = (false, false);
+        for line in cfg.output.lines() {
+            if let Some(v) = line.strip_prefix("user.name") {
+                has_name = !v.trim().is_empty();
+            } else if let Some(v) = line.strip_prefix("user.email") {
+                has_email = !v.trim().is_empty();
+            }
+        }
+        if !has_name || !has_email {
             return VcsResult::err(
                 "Git does not know who you are: set user.name and user.email (git config --global user.name \"...\")",
             );
@@ -458,11 +525,38 @@ impl VcsProvider for GitProvider {
     }
 
     fn lock(&self, root: &Path, files: &[String], lock: bool) -> VcsResult {
+        let verb = if lock { "lock" } else { "unlock" };
+        if files.len() <= 1 {
+            let mut total = VcsResult { ok: true, output: String::new() };
+            for p in files {
+                let r = self.git_t(root, &["lfs", verb, p], 60_000);
+                total.ok &= r.ok;
+                total.output += &r.output;
+            }
+            return total;
+        }
+        use std::sync::atomic::AtomicUsize;
+        let next = AtomicUsize::new(0);
+        let results: Vec<Mutex<Option<VcsResult>>> = (0..files.len()).map(|_| Mutex::new(None)).collect();
+        let workers = files.len().min(4);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(p) = files.get(i) else { break };
+                        let r = self.git_t(root, &["lfs", verb, p], 60_000);
+                        *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                    }
+                });
+            }
+        });
         let mut total = VcsResult { ok: true, output: String::new() };
-        for p in files {
-            let r = self.git_t(root, &["lfs", if lock { "lock" } else { "unlock" }, p], 60_000);
-            total.ok &= r.ok;
-            total.output += &r.output;
+        for slot in results {
+            if let Some(r) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                total.ok &= r.ok;
+                total.output += &r.output;
+            }
         }
         total
     }

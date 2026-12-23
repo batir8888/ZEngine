@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::Map;
@@ -398,7 +400,9 @@ fn join_url(base: &str, rel: &str) -> String {
 }
 
 fn tmp_name(seed: &str) -> String {
-    format!("tmp-{}", hex(fnv(&format!("{seed}{}", zengine_platform::os::tick_count_ms()))))
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("tmp-{}", hex(fnv(&format!("{seed}-{n}-{}", zengine_platform::os::tick_count_ms()))))
 }
 
 fn read_json(path: &Path) -> Option<Json> {
@@ -527,29 +531,30 @@ impl PackageManager {
 
     /// Every version every registry offers (sorted by name, newest version first). Cached until the manifest
     /// changes or `refresh` is set.
-    pub fn available(&mut self, refresh: bool) -> Vec<RegistryPackage> {
+    pub fn available(&mut self, refresh: bool) -> &[RegistryPackage] {
         if self.available_valid && !refresh {
-            return self.available.clone();
+            return &self.available;
         }
-        let mut available = Vec::new();
         let regs = self.registries();
+        let cache_dir = self.cache_dir();
         let in_scope =
             |scope: &str, name: &str| name == scope || name.strip_prefix(scope).is_some_and(|r| r.starts_with('.'));
-        for reg in &regs {
+        let load_reg = |reg: &PackageRegistry| -> Vec<RegistryPackage> {
+            let mut out = Vec::new();
             let scoped = |name: &str| reg.scopes.is_empty() || reg.scopes.iter().any(|s| in_scope(s, name));
             if is_http(&reg.url) {
-                let idx = self.cache_dir().join("registries").join(format!("{}.json", hex(fnv(&reg.url))));
+                let idx = cache_dir.join("registries").join(format!("{}.json", hex(fnv(&reg.url))));
                 if let Err(err) = download(&join_url(&reg.url, "index.json"), &idx)
                     && !idx.exists()
                 {
                     log_warn!("{err}");
-                    continue;
+                    return out;
                 }
-                let Some(Json::Object(j)) = read_json(&idx) else { continue };
+                let Some(Json::Object(j)) = read_json(&idx) else { return out };
                 let packages: Vec<&Json> = match j.get("packages") {
                     Some(Json::Array(a)) => a.iter().collect(),
                     Some(Json::Object(o)) => o.values().collect(),
-                    _ => continue,
+                    _ => return out,
                 };
                 for p in packages {
                     let rp = RegistryPackage {
@@ -559,15 +564,15 @@ impl PackageManager {
                         archive_url: join_url(&reg.url, &str_or(p, "archive", "")),
                     };
                     if !rp.info.name.is_empty() && scoped(&rp.info.name) {
-                        available.push(rp);
+                        out.push(rp);
                     }
                 }
-                continue;
+                return out;
             }
             // Folder registry: every folder (up to three levels deep) with a package.json is one package version.
             let dir = PathBuf::from(reg.url.strip_prefix("file:").unwrap_or(&reg.url));
             if !dir.is_dir() {
-                continue;
+                return out;
             }
             fn walk(
                 d: &Path,
@@ -594,7 +599,33 @@ impl PackageManager {
                     walk(&s, depth + 1, reg, scoped, out);
                 }
             }
-            walk(&dir, 0, reg, &scoped, &mut available);
+            walk(&dir, 0, reg, &scoped, &mut out);
+            out
+        };
+
+        let mut available = Vec::new();
+        if regs.len() <= 1 {
+            for reg in &regs {
+                available.extend(load_reg(reg));
+            }
+        } else {
+            let slots: Vec<Mutex<Vec<RegistryPackage>>> = (0..regs.len()).map(|_| Mutex::new(Vec::new())).collect();
+            let next = AtomicUsize::new(0);
+            let workers = regs.len().min(4);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(reg) = regs.get(i) else { break };
+                            *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = load_reg(reg);
+                        }
+                    });
+                }
+            });
+            for slot in slots {
+                available.extend(slot.into_inner().unwrap_or_else(|e| e.into_inner()));
+            }
         }
         // Scoped registries own their names: drop the same names from other registries.
         let owner_of = |name: &str| -> Option<&str> {
@@ -608,11 +639,11 @@ impl PackageManager {
         available.dedup_by(|b, a| a.info.name == b.info.name && a.info.version == b.info.version);
         self.available = available;
         self.available_valid = true;
-        self.available.clone()
+        &self.available
     }
 
     pub fn versions_of(&mut self, name: &str) -> Vec<String> {
-        self.available(false).into_iter().filter(|p| p.info.name == name).map(|p| p.info.version).collect()
+        self.available(false).iter().filter(|p| p.info.name == name).map(|p| p.info.version.clone()).collect()
     }
 
     /// Releases first: a pre-release is only "latest" when nothing else exists.
@@ -780,8 +811,8 @@ impl PackageManager {
         }
         let out_dir = self.cache_dir().join(format!("{key}-{}", short(&hash)));
         remove_tree(&out_dir);
-        let ok = copy_tree(&pkg, &out_dir);
-        remove_tree(&out_dir.join(".git"));
+        remove_tree(&pkg.join(".git"));
+        let ok = fs::rename(&pkg, &out_dir).is_ok() || copy_tree(&pkg, &out_dir);
         remove_tree(&tmp);
         if ok { Ok((out_dir, hash)) } else { Err("Could not copy the cloned package".into()) }
     }
@@ -826,17 +857,23 @@ impl PackageManager {
             };
             fixed.insert(info.name, rp);
         }
+        enum FixedTask {
+            Error(String),
+            Ready { name: String, spec: String, source: PackageSource, dir: PathBuf },
+            Archive { name: String, spec: String, archive: PathBuf },
+            Git { name: String, spec: String, locked: String },
+        }
         let empty = Map::new();
+        let mut tasks: Vec<FixedTask> = Vec::new();
         for (name, spec_j) in manifest["dependencies"].as_object().unwrap_or(&empty) {
             let Some(spec) = spec_j.as_str() else {
-                errors.push(format!("{name}: the version must be a string"));
+                tasks.push(FixedTask::Error(format!("{name}: the version must be a string")));
                 continue;
             };
             if let Some(f) = fixed.get_mut(name) {
                 f.spec = format!("{spec} (embedded)");
                 continue;
             }
-            let mut rp = ResolvedPackage { direct: true, spec: spec.to_owned(), ..Default::default() };
             if let Some(rel) = spec.strip_prefix("file:") {
                 let mut p = PathBuf::from(rel);
                 if p.is_relative() {
@@ -844,117 +881,219 @@ impl PackageManager {
                 }
                 let p = weakly_canonical(&p);
                 if p.is_dir() {
-                    rp.source = PackageSource::Local;
-                    rp.dir = p;
+                    tasks.push(FixedTask::Ready {
+                        name: name.clone(),
+                        spec: spec.to_owned(),
+                        source: PackageSource::Local,
+                        dir: p,
+                    });
                 } else if is_archive(&p) {
-                    rp.source = PackageSource::Archive;
-                    match self.fetch_archive(&p, name) {
-                        Ok(d) => rp.dir = d,
-                        Err(e) => {
-                            errors.push(format!("{name}: {e}"));
-                            continue;
-                        }
-                    }
+                    tasks.push(FixedTask::Archive { name: name.clone(), spec: spec.to_owned(), archive: p });
                 } else {
-                    errors.push(format!("{name}: {spec} is neither a folder nor an archive"));
-                    continue;
+                    tasks.push(FixedTask::Error(format!("{name}: {spec} is neither a folder nor an archive")));
                 }
             } else if is_git_spec(spec) {
-                rp.source = PackageSource::Git;
                 let locked = locked_git.get(&format!("{name}|{spec}")).cloned().unwrap_or_default();
-                match self.fetch_git(spec, name, &locked) {
-                    Ok((d, h)) => (rp.dir, rp.git_hash) = (d, h),
+                tasks.push(FixedTask::Git { name: name.clone(), spec: spec.to_owned(), locked });
+            } else {
+                direct_registry.insert(name.clone(), spec.to_owned());
+            }
+        }
+
+        // Fetch archives and Git repositories in parallel when multiple are requested.
+        let fetch_indices: Vec<usize> = tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| matches!(t, FixedTask::Archive { .. } | FixedTask::Git { .. }).then_some(i))
+            .collect();
+        type FetchOutcome = Result<(PathBuf, String), String>;
+        let mut fetched: Vec<Option<FetchOutcome>> = (0..tasks.len()).map(|_| None).collect();
+        if fetch_indices.len() <= 1 {
+            for idx in fetch_indices {
+                fetched[idx] = Some(match &tasks[idx] {
+                    FixedTask::Archive { name, archive, .. } => {
+                        self.fetch_archive(archive, name).map(|d| (d, String::new()))
+                    }
+                    FixedTask::Git { name, spec, locked } => self.fetch_git(spec, name, locked),
+                    _ => unreachable!(),
+                });
+            }
+        } else {
+            let slots: Vec<Mutex<Option<FetchOutcome>>> = (0..fetch_indices.len()).map(|_| Mutex::new(None)).collect();
+            let next = AtomicUsize::new(0);
+            let workers = fetch_indices.len().min(4);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        loop {
+                            let k = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&idx) = fetch_indices.get(k) else { break };
+                            let res = match &tasks[idx] {
+                                FixedTask::Archive { name, archive, .. } => {
+                                    self.fetch_archive(archive, name).map(|d| (d, String::new()))
+                                }
+                                FixedTask::Git { name, spec, locked } => self.fetch_git(spec, name, locked),
+                                _ => unreachable!(),
+                            };
+                            *slots[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                        }
+                    });
+                }
+            });
+            for (k, idx) in fetch_indices.into_iter().enumerate() {
+                fetched[idx] = slots[k].lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
+
+        for (idx, task) in tasks.into_iter().enumerate() {
+            let (name, spec, source, dir, git_hash) = match task {
+                FixedTask::Error(e) => {
+                    errors.push(e);
+                    continue;
+                }
+                FixedTask::Ready { name, spec, source, dir } => (name, spec, source, dir, String::new()),
+                FixedTask::Archive { name, spec, .. } => match fetched[idx].take().expect("archive result") {
+                    Ok((d, h)) => (name, spec, PackageSource::Archive, d, h),
                     Err(e) => {
                         errors.push(format!("{name}: {e}"));
                         continue;
                     }
-                }
-            } else {
-                direct_registry.insert(name.clone(), spec.to_owned());
-                continue;
-            }
-            let Some(info) = PackageInfo::load(&rp.dir) else {
-                errors.push(format!("{name}: package.json is missing or invalid in {}", path_str(&rp.dir)));
+                },
+                FixedTask::Git { name, spec, .. } => match fetched[idx].take().expect("git result") {
+                    Ok((d, h)) => (name, spec, PackageSource::Git, d, h),
+                    Err(e) => {
+                        errors.push(format!("{name}: {e}"));
+                        continue;
+                    }
+                },
+            };
+            let Some(info) = PackageInfo::load(&dir) else {
+                errors.push(format!("{name}: package.json is missing or invalid in {}", path_str(&dir)));
                 continue;
             };
-            if info.name != *name {
+            if info.name != name {
                 errors.push(format!("{name}: the package at {spec} is named '{}'", info.name));
                 continue;
             }
-            rp.info = info;
-            fixed.insert(name.clone(), rp);
+            fixed.insert(
+                name,
+                ResolvedPackage { info, source, spec, dir, git_hash, direct: true, ..Default::default() },
+            );
         }
 
-        // Registry packages: iterate until the chosen versions stop changing.
-        let available = self.available(true);
-        let find_avail = |n: &str, v: &str| available.iter().find(|p| p.info.name == n && p.info.version == v);
-        let mut chosen: BTreeMap<String, String> = BTreeMap::new(); // registry name -> version
-        for _ in 0..32 {
-            let mut requests: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new(); // name -> (version, requester)
-            for (n, v) in &direct_registry {
-                requests.entry(n.clone()).or_default().push((v.clone(), "manifest".into()));
-            }
-            let mut add_deps = |info: &PackageInfo| {
-                for (dn, dv) in &info.dependencies {
-                    if !fixed.contains_key(dn) {
-                        requests.entry(dn.clone()).or_default().push((dv.clone(), info.name.clone()));
+        // Only refresh registries when the manifest or a fixed package actually needs a registry dependency.
+        let needs_registry = !direct_registry.is_empty()
+            || fixed.values().any(|p| p.info.dependencies.keys().any(|dn| !fixed.contains_key(dn)));
+
+        let mut result: Vec<ResolvedPackage> = fixed.values().cloned().collect();
+        if needs_registry {
+            self.available(true);
+            let avail_ref = &self.available;
+            let find_avail = |n: &str, v: &str| avail_ref.iter().find(|p| p.info.name == n && p.info.version == v);
+            let mut chosen: BTreeMap<String, String> = BTreeMap::new(); // registry name -> version
+            for _ in 0..32 {
+                let mut requests: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+                for (n, v) in &direct_registry {
+                    requests.entry(n.clone()).or_default().push((v.clone(), "manifest".into()));
+                }
+                let mut add_deps = |info: &PackageInfo| {
+                    for (dn, dv) in &info.dependencies {
+                        if !fixed.contains_key(dn) {
+                            requests.entry(dn.clone()).or_default().push((dv.clone(), info.name.clone()));
+                        }
+                    }
+                };
+                for p in fixed.values() {
+                    add_deps(&p.info);
+                }
+                for (n, v) in &chosen {
+                    if let Some(rp) = find_avail(n, v) {
+                        add_deps(&rp.info);
                     }
                 }
-            };
-            for p in fixed.values() {
-                add_deps(&p.info);
+                let mut next = BTreeMap::new();
+                for (n, reqs) in requests {
+                    if let Some(v) = direct_registry.get(&n) {
+                        next.insert(n, v.clone()); // a direct dependency always wins
+                        continue;
+                    }
+                    let mut best = String::new();
+                    for (v, _from) in reqs {
+                        if best.is_empty() || compare_sem_ver(&v, &best) > 0 {
+                            best = v;
+                        }
+                    }
+                    next.insert(n, best);
+                }
+                if next == chosen {
+                    break;
+                }
+                chosen = next;
             }
+
+            let mut to_fetch: Vec<(&str, &RegistryPackage)> = Vec::new();
             for (n, v) in &chosen {
                 if let Some(rp) = find_avail(n, v) {
-                    add_deps(&rp.info);
+                    to_fetch.push((n.as_str(), rp));
+                } else {
+                    let versions: Vec<&str> =
+                        avail_ref.iter().filter(|p| p.info.name == *n).map(|p| p.info.version.as_str()).collect();
+                    let avail = if versions.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (available: {})", versions.join(", "))
+                    };
+                    errors.push(format!("{n}@{v} was not found in any registry{avail}"));
                 }
             }
-            let mut next = BTreeMap::new();
-            for (n, reqs) in requests {
-                if let Some(v) = direct_registry.get(&n) {
-                    next.insert(n, v.clone()); // a direct dependency always wins
-                    continue;
-                }
-                let mut best = String::new();
-                for (v, _from) in reqs {
-                    if best.is_empty() || compare_sem_ver(&v, &best) > 0 {
-                        best = v;
-                    }
-                }
-                next.insert(n, best);
-            }
-            if next == chosen {
-                break;
-            }
-            chosen = next;
-        }
 
-        let mut result: Vec<ResolvedPackage> = fixed.into_values().collect();
-        for (n, v) in &chosen {
-            let Some(rp) = find_avail(n, v) else {
-                let versions = self.versions_of(n);
-                let avail =
-                    if versions.is_empty() { String::new() } else { format!(" (available: {})", versions.join(", ")) };
-                errors.push(format!("{n}@{v} was not found in any registry{avail}"));
-                continue;
+            // Fetch registry packages in parallel when multiple are needed.
+            let fetched_reg: Vec<Result<PathBuf, String>> = if to_fetch.len() <= 1 {
+                to_fetch.iter().map(|(_, rp)| self.fetch_registry(rp)).collect()
+            } else {
+                let slots: Vec<Mutex<Option<Result<PathBuf, String>>>> =
+                    (0..to_fetch.len()).map(|_| Mutex::new(None)).collect();
+                let next = AtomicUsize::new(0);
+                let workers = to_fetch.len().min(4);
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        s.spawn(|| {
+                            loop {
+                                let k = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(_, rp)) = to_fetch.get(k) else { break };
+                                let res = self.fetch_registry(rp);
+                                *slots[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                            }
+                        });
+                    }
+                });
+                slots
+                    .into_iter()
+                    .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("registry fetch result"))
+                    .collect()
             };
-            let direct = direct_registry.contains_key(n);
-            let mut r = ResolvedPackage {
-                info: rp.info.clone(),
-                registry: rp.registry.clone(),
-                source: if rp.registry == OFFLINE_CACHE { PackageSource::Builtin } else { PackageSource::Registry },
-                direct,
-                spec: if direct { direct_registry[n].clone() } else { "dependency".into() },
-                ..Default::default()
-            };
-            match self.fetch_registry(rp) {
-                Ok(d) => r.dir = d,
-                Err(e) => {
-                    errors.push(format!("{n}: {e}"));
-                    continue;
+
+            for ((n, rp), res) in to_fetch.into_iter().zip(fetched_reg) {
+                match res {
+                    Ok(dir) => {
+                        let direct = direct_registry.contains_key(n);
+                        result.push(ResolvedPackage {
+                            info: rp.info.clone(),
+                            registry: rp.registry.clone(),
+                            source: if rp.registry == OFFLINE_CACHE {
+                                PackageSource::Builtin
+                            } else {
+                                PackageSource::Registry
+                            },
+                            direct,
+                            spec: if direct { direct_registry[n].clone() } else { "dependency".into() },
+                            dir,
+                            ..Default::default()
+                        });
+                    }
+                    Err(e) => errors.push(format!("{n}: {e}")),
                 }
             }
-            result.push(r);
         }
 
         // Requirements, depth and compatibility.
