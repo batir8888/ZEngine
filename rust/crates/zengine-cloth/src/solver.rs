@@ -2,11 +2,131 @@
 //! was built from by its constraints.
 
 use zengine_math::{Quat, Vec3};
-use zengine_scene::components::{CLOTH_COLLIDE_EDGE, CLOTH_COLLIDE_NONE, CLOTH_SPRING, Cloth};
+use zengine_scene::components::{
+    CLOTH_COLLIDE_EDGE, CLOTH_COLLIDE_NONE, CLOTH_SPRING, Cloth, ClothCommands, DepthCurve,
+};
 
 use crate::collide::{Contact, Shape};
-use crate::contact::{Contacts, Pass, Surface};
+use crate::contact::{Contacts, Neighbours, Pass, Surface};
 use crate::math::{angle_between, angle_of, finite, from_to, part_of, per_step, spring_step, turn_toward};
+
+/// Lightweight snapshot of the simulation parameters of a [`Cloth`] component, omitting large setup-only arrays
+/// such as `paint_mask`, `root_bones`, `fixed_bones`, `additional_renderers`, `colliders`, and `paint_map`.
+#[derive(Clone, Debug)]
+pub(crate) struct SimCloth {
+    pub cloth_type: i32,
+    pub blend_weight: f32,
+    pub frequency: f32,
+    pub cull_distance: f32,
+    pub paused: bool,
+    pub bend_stiffness: f32,
+    pub backstop_radius: f32,
+    pub backstop_distance: f32,
+    pub gravity: f32,
+    pub damping: f32,
+    pub stiffness: f32,
+    pub lateral_stiffness: f32,
+    pub restoration: f32,
+    pub restoration_tip: f32,
+    pub restoration_damping: f32,
+    pub angle_limit: f32,
+    pub tether_stretch: f32,
+    pub tether_compression: f32,
+    pub max_distance: f32,
+    pub spring_stiffness: f32,
+    pub spring_limit: f32,
+    pub spring_normal_ratio: f32,
+    pub spring_axis: Vec3,
+    pub collision_mode: i32,
+    pub radius: f32,
+    pub radius_tip: f32,
+    pub friction: f32,
+    pub self_collision: bool,
+    pub thickness: f32,
+    pub inertia: f32,
+    pub depth_inertia: f32,
+    pub movement_speed_limit: f32,
+    pub rotation_speed_limit: f32,
+    pub particle_speed_limit: f32,
+    pub teleport_distance: f32,
+    pub teleport_angle: f32,
+    pub teleport_mode: i32,
+    pub wind: f32,
+    pub resolve_rest_penetration: bool,
+    pub contact_iterations: i32,
+    pub contact_relaxation: f32,
+    pub restoration_curve: DepthCurve,
+    pub radius_curve: DepthCurve,
+    pub damping_curve: DepthCurve,
+    pub inertia_curve: DepthCurve,
+    pub max_distance_curve: DepthCurve,
+    pub commands: ClothCommands,
+}
+
+impl SimCloth {
+    pub(crate) fn from_cloth(c: &Cloth) -> Self {
+        Self {
+            cloth_type: c.cloth_type,
+            blend_weight: c.blend_weight,
+            frequency: c.frequency,
+            cull_distance: c.cull_distance,
+            paused: c.paused,
+            bend_stiffness: c.bend_stiffness,
+            backstop_radius: c.backstop_radius,
+            backstop_distance: c.backstop_distance,
+            gravity: c.gravity,
+            damping: c.damping,
+            stiffness: c.stiffness,
+            lateral_stiffness: c.lateral_stiffness,
+            restoration: c.restoration,
+            restoration_tip: c.restoration_tip,
+            restoration_damping: c.restoration_damping,
+            angle_limit: c.angle_limit,
+            tether_stretch: c.tether_stretch,
+            tether_compression: c.tether_compression,
+            max_distance: c.max_distance,
+            spring_stiffness: c.spring_stiffness,
+            spring_limit: c.spring_limit,
+            spring_normal_ratio: c.spring_normal_ratio,
+            spring_axis: c.spring_axis,
+            collision_mode: c.collision_mode,
+            radius: c.radius,
+            radius_tip: c.radius_tip,
+            friction: c.friction,
+            self_collision: c.self_collision,
+            thickness: c.thickness,
+            inertia: c.inertia,
+            depth_inertia: c.depth_inertia,
+            movement_speed_limit: c.movement_speed_limit,
+            rotation_speed_limit: c.rotation_speed_limit,
+            particle_speed_limit: c.particle_speed_limit,
+            teleport_distance: c.teleport_distance,
+            teleport_angle: c.teleport_angle,
+            teleport_mode: c.teleport_mode,
+            wind: c.wind,
+            resolve_rest_penetration: c.resolve_rest_penetration,
+            contact_iterations: c.contact_iterations,
+            contact_relaxation: c.contact_relaxation,
+            restoration_curve: c.restoration_curve.clone(),
+            radius_curve: c.radius_curve.clone(),
+            damping_curve: c.damping_curve.clone(),
+            inertia_curve: c.inertia_curve.clone(),
+            max_distance_curve: c.max_distance_curve.clone(),
+            commands: c.commands,
+        }
+    }
+}
+
+fn curve_hash(c: &DepthCurve) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &(x, y) in &c.keys {
+        h ^= x.to_bits() as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= y.to_bits() as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^ (c.keys.len() as u64)
+}
 
 /// No particle (a root's parent, a free particle's anchor).
 pub const NONE: u32 = u32::MAX;
@@ -178,6 +298,19 @@ pub(crate) struct Particles {
     /// Length of the chain from the root, in the pose of the step.
     lengths: Vec<f32>,
     touches: Vec<Touch>,
+    // ---- cached per-topology and per-step tables
+    inv_masses: Vec<f32>,
+    /// Precomputed `(wa, wb, 1.0 / (wa + wb))` per link (0 inv_sum for fixed pairs).
+    link_weights: Vec<(f32, f32, f32)>,
+    /// Rest lengths of links computed once per substep and reused across both `distances()` passes.
+    link_rest_lens: Vec<f32>,
+    /// Cached per-particle collision radii (`radius * radius_curve(depth)`).
+    radii: Vec<f32>,
+    radii_key: (u32, u32, u64),
+    max_radius: f32,
+    /// Cached per-particle velocity retention factor `1 - per_step(0.2 * d, h)` (avoids `powf` in `integrate`).
+    damping_keep: Vec<f32>,
+    damping_key: (u32, u32, u64),
 }
 
 impl Particles {
@@ -194,7 +327,67 @@ impl Particles {
             turns: vec![Quat::IDENTITY; count],
             lengths: vec![0.0; count],
             touches: vec![Touch::default(); count],
+            inv_masses: Vec::new(),
+            link_weights: Vec::new(),
+            link_rest_lens: Vec::new(),
+            radii: Vec::new(),
+            radii_key: (u32::MAX, u32::MAX, u64::MAX),
+            max_radius: 0.0,
+            damping_keep: Vec::new(),
+            damping_key: (u32::MAX, u32::MAX, u64::MAX),
         }
+    }
+
+    fn ensure_topo_cache(&mut self, topology: &Topology) {
+        if self.inv_masses.len() != topology.len() {
+            self.inv_masses.clear();
+            self.inv_masses.extend((0..topology.len()).map(|i| topology.inverse_mass(i)));
+        }
+        if self.link_weights.len() != topology.links.len() {
+            self.link_weights.clear();
+            self.link_weights.reserve(topology.links.len());
+            for link in &topology.links {
+                let wa = self.inv_masses[link.a as usize];
+                let wb = self.inv_masses[link.b as usize];
+                let sum = wa + wb;
+                self.link_weights.push((wa, wb, if sum > 0.0 { 1.0 / sum } else { 0.0 }));
+            }
+        }
+    }
+
+    fn ensure_radii(&mut self, topology: &Topology, s: &SimCloth) {
+        let key = (s.radius.to_bits(), s.radius_tip.to_bits(), curve_hash(&s.radius_curve));
+        if self.radii.len() == topology.len() && self.radii_key == key {
+            return;
+        }
+        self.radii.clear();
+        self.radii.reserve(topology.len());
+        let mut max_r = 0.0f32;
+        for &d in &topology.depths {
+            let r = (s.radius * s.radius_curve.evaluate(d, 1.0, s.radius_tip)).max(0.0);
+            max_r = max_r.max(r);
+            self.radii.push(r);
+        }
+        self.max_radius = max_r;
+        self.radii_key = key;
+    }
+
+    fn ensure_damping_keep(&mut self, topology: &Topology, s: &SimCloth, h: f32) {
+        if s.damping_curve.is_empty() {
+            return;
+        }
+        let key = (s.damping.to_bits(), h.to_bits(), curve_hash(&s.damping_curve));
+        if self.damping_keep.len() == topology.len() && self.damping_key == key {
+            return;
+        }
+        let base_damp = s.damping.clamp(0.0, 1.0);
+        self.damping_keep.clear();
+        self.damping_keep.reserve(topology.len());
+        for &depth in &topology.depths {
+            let d = (base_damp * s.damping_curve.evaluate(depth, 1.0, 1.0)).clamp(0.0, 1.0);
+            self.damping_keep.push(1.0 - per_step(0.2 * d, h));
+        }
+        self.damping_key = key;
     }
 
     /// Puts every particle on the animated pose, at rest.
@@ -232,11 +425,21 @@ impl Particles {
         }
     }
 
-    pub(crate) fn step(&mut self, topology: &Topology, s: &Cloth, step: &Step, contacts: &mut Contacts) {
+    pub(crate) fn step(
+        &mut self,
+        topology: &Topology,
+        cache_id: u64,
+        neighbours: Option<&Neighbours>,
+        s: &SimCloth,
+        step: &Step,
+        contacts: &mut Contacts,
+    ) {
         self.step_pre_contacts(topology, s, step);
         if s.thickness > 0.0 && (s.self_collision || !step.surfaces.is_empty()) {
             let pass = Pass {
                 topology,
+                cache_id,
+                neighbours,
                 base: &step.base.positions,
                 surfaces: step.surfaces,
                 itself: s.self_collision,
@@ -250,15 +453,17 @@ impl Particles {
     }
 
     /// Integrates external forces and internal structural/bending constraints before cloth-vs-cloth contacts.
-    pub(crate) fn step_pre_contacts(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
+    pub(crate) fn step_pre_contacts(&mut self, topology: &Topology, s: &SimCloth, step: &Step) {
         let h = step.dt;
+        self.ensure_topo_cache(topology);
         self.start.copy_from_slice(&self.positions);
         self.carried.fill(Vec3::ZERO);
         self.carry_inertia(topology, s, step);
         self.integrate(topology, s, step);
         self.chain_lengths(topology, &step.base.positions);
         self.tether(topology, s, &step.base.positions);
-        self.distances(topology, s, &step.base.positions, h);
+        self.compute_link_rest_lens(topology, &step.base.positions);
+        self.distances(topology, s, h);
         self.angles(topology, s, &step.base.positions, h);
         self.bending(topology, s, h);
         self.touches.fill(Touch::default());
@@ -268,9 +473,9 @@ impl Particles {
     }
 
     /// Finishes distance/limit constraints, final collider push-out and velocities after cloth-vs-cloth contacts.
-    pub(crate) fn step_post_contacts(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
+    pub(crate) fn step_post_contacts(&mut self, topology: &Topology, s: &SimCloth, step: &Step) {
         let h = step.dt;
-        self.distances(topology, s, &step.base.positions, h);
+        self.distances(topology, s, h);
         self.spring_limit(topology, s, step.base);
         self.motion_limit(topology, s, step.base);
         if s.collision_mode != CLOTH_COLLIDE_NONE && !step.colliders.is_empty() {
@@ -282,7 +487,7 @@ impl Particles {
 
     /// Moves part of the object's own motion into the particles: with full inertia they stay where they were and the
     /// constraints drag them, with none they ride along.
-    fn carry_inertia(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
+    fn carry_inertia(&mut self, topology: &Topology, s: &SimCloth, step: &Step) {
         let (moved, turned) = step.from.motion_to(&step.to);
         let angle = angle_of(turned);
         if moved.dot(moved) < 1e-14 && angle < 1e-6 {
@@ -315,11 +520,14 @@ impl Particles {
         }
     }
 
-    fn integrate(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
+    fn integrate(&mut self, topology: &Topology, s: &SimCloth, step: &Step) {
         let h = step.dt;
         let base_damp = s.damping.clamp(0.0, 1.0);
         let scalar_keep = 1.0 - per_step(0.2 * base_damp, h);
         let has_damping_curve = !s.damping_curve.is_empty();
+        if has_damping_curve {
+            self.ensure_damping_keep(topology, s, h);
+        }
         // Spring bones rest on their animated pose: gravity is already part of it.
         let gravity = if s.cloth_type == CLOTH_SPRING { Vec3::ZERO } else { step.gravity * s.gravity };
         let spring = spring_step(s.spring_stiffness, h);
@@ -330,12 +538,7 @@ impl Particles {
                 self.velocities[i] = Vec3::ZERO;
                 continue;
             }
-            let keep = if has_damping_curve {
-                let d = (base_damp * s.damping_curve.evaluate(topology.depths[i], 1.0, 1.0)).clamp(0.0, 1.0);
-                1.0 - per_step(0.2 * d, h)
-            } else {
-                scalar_keep
-            };
+            let keep = if has_damping_curve { self.damping_keep[i] } else { scalar_keep };
             let mut v = self.velocities[i] * keep + gravity * h;
             if s.wind != 0.0 {
                 v += (step.wind)(self.positions[i]) * (s.wind * h);
@@ -358,7 +561,7 @@ impl Particles {
 
     /// Keeps every particle between the straight distance to its anchor (compressed) and the length of the chain
     /// between them (stretched): chains neither collapse nor drift apart however fast the roots move.
-    fn tether(&mut self, topology: &Topology, s: &Cloth, base: &[Vec3]) {
+    fn tether(&mut self, topology: &Topology, s: &SimCloth, base: &[Vec3]) {
         for i in 0..self.positions.len() {
             let anchor = topology.anchors[i];
             if anchor == NONE || topology.attributes[i] == Attribute::Fixed {
@@ -377,15 +580,24 @@ impl Particles {
         }
     }
 
-    fn distances(&mut self, topology: &Topology, s: &Cloth, base: &[Vec3], h: f32) {
+    fn compute_link_rest_lens(&mut self, topology: &Topology, base: &[Vec3]) {
+        self.link_rest_lens.clear();
+        self.link_rest_lens.reserve(topology.links.len());
+        for link in &topology.links {
+            self.link_rest_lens.push((base[link.b as usize] - base[link.a as usize]).length());
+        }
+    }
+
+    fn distances(&mut self, topology: &Topology, s: &SimCloth, h: f32) {
         let structural = per_step(s.stiffness, h);
         let lateral = per_step(s.lateral_stiffness, h);
-        for link in &topology.links {
-            let (a, b) = (link.a as usize, link.b as usize);
-            let (wa, wb) = (topology.inverse_mass(a), topology.inverse_mass(b));
-            if wa + wb <= 0.0 {
+        for ((link, &(wa, wb, inv_sum)), &rest_len) in
+            topology.links.iter().zip(&self.link_weights).zip(&self.link_rest_lens)
+        {
+            if inv_sum <= 0.0 {
                 continue;
             }
+            let (a, b) = (link.a as usize, link.b as usize);
             let d = self.positions[b] - self.positions[a];
             let len = d.length();
             if len <= 1e-6 {
@@ -395,7 +607,7 @@ impl Particles {
                 LinkKind::Structural => structural,
                 LinkKind::Lateral => lateral,
             };
-            let correction = d * ((len - (base[b] - base[a]).length()) / len * k / (wa + wb));
+            let correction = d * ((len - rest_len) / len * k * inv_sum);
             self.positions[a] += correction * wa;
             self.positions[b] -= correction * wb;
         }
@@ -403,7 +615,7 @@ impl Particles {
 
     /// From the roots to the tips: each segment is held within the angle limit of its animated direction, as turned
     /// by the segments before it, and eased back toward it.
-    fn angles(&mut self, topology: &Topology, s: &Cloth, base: &[Vec3], h: f32) {
+    fn angles(&mut self, topology: &Topology, s: &SimCloth, base: &[Vec3], h: f32) {
         if s.restoration <= 0.0 && s.angle_limit >= 180.0 {
             return;
         }
@@ -447,7 +659,7 @@ impl Particles {
         }
     }
 
-    fn bending(&mut self, topology: &Topology, s: &Cloth, h: f32) {
+    fn bending(&mut self, topology: &Topology, s: &SimCloth, h: f32) {
         let k = per_step(s.bend_stiffness, h);
         if k <= 0.0 {
             return;
@@ -455,7 +667,7 @@ impl Particles {
         for bend in &topology.bends {
             let corners = bend.corners.map(|i| i as usize);
             let mut p = corners.map(|i| self.positions[i]);
-            unfold(&mut p, corners.map(|i| topology.inverse_mass(i)), bend.rest, k);
+            unfold(&mut p, corners.map(|i| self.inv_masses[i]), bend.rest, k);
             for (i, p) in corners.into_iter().zip(p) {
                 self.positions[i] = p;
             }
@@ -463,7 +675,7 @@ impl Particles {
     }
 
     /// Spring particles stay within `spring_limit` of their animated position, less of it along the spring axis.
-    fn spring_limit(&mut self, topology: &Topology, s: &Cloth, base: &Pose) {
+    fn spring_limit(&mut self, topology: &Topology, s: &SimCloth, base: &Pose) {
         let limit = s.spring_limit.max(0.0);
         let ratio = s.spring_normal_ratio.clamp(0.0, 1.0);
         for i in 0..self.positions.len() {
@@ -483,7 +695,7 @@ impl Particles {
         }
     }
 
-    fn motion_limit(&mut self, topology: &Topology, s: &Cloth, base: &Pose) {
+    fn motion_limit(&mut self, topology: &Topology, s: &SimCloth, base: &Pose) {
         let backstop = s.backstop_radius > 0.0 && base.normals.len() == self.positions.len();
         if s.max_distance <= 0.0 && !backstop {
             return;
@@ -518,11 +730,34 @@ impl Particles {
         t.count += 1;
     }
 
-    fn collisions(&mut self, topology: &Topology, s: &Cloth, step: &Step, absorb_rest: bool) {
-        let radius = |i: usize| (s.radius * s.radius_curve.evaluate(topology.depths[i], 1.0, s.radius_tip)).max(0.0);
+    fn collisions(&mut self, topology: &Topology, s: &SimCloth, step: &Step, absorb_rest: bool) {
+        if self.positions.is_empty() {
+            return;
+        }
+        self.ensure_radii(topology, s);
+        let pad = Vec3::new(self.max_radius, self.max_radius, self.max_radius);
+        let mut cloth_lo = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
+        let mut cloth_hi = Vec3::new(f32::MIN, f32::MIN, f32::MIN);
+        for &p in &self.positions {
+            cloth_lo = cloth_lo.min(p);
+            cloth_hi = cloth_hi.max(p);
+        }
+        let cloth_lo_pad = cloth_lo - pad;
+        let cloth_hi_pad = cloth_hi + pad;
+
         for (k, shape) in step.colliders.iter().enumerate() {
-            let before = step.colliders_before.get(k).unwrap_or(shape);
             let (low, high) = shape.bounds();
+            // Whole-cloth AABB cull against collider bounds before scanning edges or particles.
+            if cloth_lo_pad.x > high.x
+                || cloth_lo_pad.y > high.y
+                || cloth_lo_pad.z > high.z
+                || cloth_hi_pad.x < low.x
+                || cloth_hi_pad.y < low.y
+                || cloth_hi_pad.z < low.z
+            {
+                continue;
+            }
+            let before = step.colliders_before.get(k).unwrap_or(shape);
             // Whether the box from `a` to `b`, grown by `r`, misses the collider's.
             let apart = |a: Vec3, b: Vec3, r: f32| {
                 let (min, max) = (a.min(b), a.max(b));
@@ -536,22 +771,23 @@ impl Particles {
             if s.collision_mode == CLOTH_COLLIDE_EDGE {
                 for &[a, b] in &topology.edges {
                     let (a, b) = (a as usize, b as usize);
-                    let (wa, wb) = (topology.inverse_mass(a), topology.inverse_mass(b));
+                    let (wa, wb) = (self.inv_masses[a], self.inv_masses[b]);
                     if wa + wb <= 0.0 {
                         continue;
                     }
+                    let (ra, rb) = (self.radii[a], self.radii[b]);
                     let (p0, p1) = (self.positions[a], self.positions[b]);
-                    if apart(p0, p1, radius(a).max(radius(b))) {
+                    if apart(p0, p1, ra.max(rb)) {
                         continue;
                     }
                     // A segment held by a pinned end inside the collider cannot get out (hair rooted in a head):
                     // its other end is left to the point test.
-                    if (wa <= 0.0 && shape.touch_point(p0, radius(a)).is_some())
-                        || (wb <= 0.0 && shape.touch_point(p1, radius(b)).is_some())
+                    if (wa <= 0.0 && shape.touch_point(p0, ra).is_some())
+                        || (wb <= 0.0 && shape.touch_point(p1, rb).is_some())
                     {
                         continue;
                     }
-                    let Some(hit) = shape.touch_segment(p0, p1, radius(a), radius(b)) else { continue };
+                    let Some(hit) = shape.touch_segment(p0, p1, ra, rb) else { continue };
                     let (ta, tb) = (1.0 - hit.along, hit.along);
                     // Near a pinned end the free one would have to move many times the depth: left alone too.
                     if (wa <= 0.0 && tb < 0.5) || (wb <= 0.0 && ta < 0.5) {
@@ -577,11 +813,11 @@ impl Particles {
                 }
             }
             for i in 0..self.positions.len() {
-                if topology.attributes[i] == Attribute::Fixed || apart(self.positions[i], self.positions[i], radius(i))
-                {
+                let r = self.radii[i];
+                if topology.attributes[i] == Attribute::Fixed || apart(self.positions[i], self.positions[i], r) {
                     continue;
                 }
-                if let Some(contact) = shape.touch_point(self.positions[i], radius(i)) {
+                if let Some(contact) = shape.touch_point(self.positions[i], r) {
                     let delta = contact.normal * contact.depth;
                     let had_contact = self.touches[i].count > 0;
                     self.positions[i] += delta;
@@ -595,7 +831,7 @@ impl Particles {
         }
     }
 
-    fn finish_velocities(&mut self, topology: &Topology, s: &Cloth, h: f32, gravity_mag: f32) {
+    fn finish_velocities(&mut self, topology: &Topology, s: &SimCloth, h: f32, gravity_mag: f32) {
         let drag = per_step(s.friction, h);
         let g_step = gravity_mag * h;
         let normal_sleep = g_step * 1.5;
@@ -669,7 +905,17 @@ pub(crate) fn fold_angle(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Option<f32> {
 /// Moves the four corners the share `k` of the way to the fold angle `rest` (Bridson et al. 2003).
 fn unfold(p: &mut [Vec3; 4], w: [f32; 4], rest: f32, k: f32) {
     let [a, b, c, d] = *p;
-    let Some(angle) = fold_angle(a, b, c, d) else { return };
+    let edge = d - c;
+    let n1 = (c - a).cross(d - a);
+    let n2 = (d - b).cross(c - b);
+    let len = edge.length();
+    let n1_sq = n1.dot(n1);
+    let n2_sq = n2.dot(n2);
+    if len <= 1e-6 || n1_sq <= 1e-14 || n2_sq <= 1e-14 {
+        return;
+    }
+    let inv_len = 1.0 / len;
+    let angle = (n1.cross(n2).dot(edge) * inv_len).atan2(n1.dot(n2));
     let mut error = angle - rest;
     if error > std::f32::consts::PI {
         error -= std::f32::consts::TAU;
@@ -678,17 +924,13 @@ fn unfold(p: &mut [Vec3; 4], w: [f32; 4], rest: f32, k: f32) {
     }
     // A limit on the correction of a step: folds that are far off come back over several.
     let error = error.clamp(-0.5, 0.5);
-    let edge = d - c;
-    let len = edge.length();
-    let n1 = (c - a).cross(d - a);
-    let n2 = (d - b).cross(c - b);
-    let (n1, n2) = (n1 / n1.dot(n1), n2 / n2.dot(n2));
+    let (n1, n2) = (n1 / n1_sq, n2 / n2_sq);
     // The angle changes by minus these per unit each corner moves.
     let grad = [
         n1 * len,
         n2 * len,
-        n1 * ((a - d).dot(edge) / len) + n2 * ((b - d).dot(edge) / len),
-        n1 * ((c - a).dot(edge) / len) + n2 * ((c - b).dot(edge) / len),
+        n1 * ((a - d).dot(edge) * inv_len) + n2 * ((b - d).dot(edge) * inv_len),
+        n1 * ((c - a).dot(edge) * inv_len) + n2 * ((c - b).dot(edge) * inv_len),
     ];
     let sum: f32 = grad.iter().zip(w).map(|(g, w)| w * g.dot(*g)).sum();
     if sum <= 1e-12 {

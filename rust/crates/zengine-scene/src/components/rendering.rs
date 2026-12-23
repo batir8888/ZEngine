@@ -538,6 +538,30 @@ impl SkinnedMeshRenderer {
         let Some(bones) = self.bones.as_array() else { return Vec::new() };
         bones.iter().map(|b| ref_id(b).filter(|&id| id != 0 && scene.is_alive(id))).collect()
     }
+
+    /// Compares `bones` against an already-resolved bone list without allocating or deep `Json` equality.
+    pub fn bones_match(&self, scene: &Scene, expected: &[Option<ObjectId>]) -> bool {
+        let Some(bones) = self.bones.as_array() else {
+            return expected.is_empty();
+        };
+        if bones.len() != expected.len() {
+            return false;
+        }
+        bones.iter().zip(expected).all(|(b, &exp)| ref_id(b).filter(|&id| id != 0 && scene.is_alive(id)) == exp)
+    }
+
+    /// Streams the resolved bone object ids directly into `h` without allocating a `Vec`.
+    pub fn hash_bone_objects<H: std::hash::Hasher>(&self, scene: &Scene, h: &mut H) {
+        use std::hash::Hash;
+        let Some(bones) = self.bones.as_array() else {
+            0usize.hash(h);
+            return;
+        };
+        bones.len().hash(h);
+        for b in bones {
+            ref_id(b).filter(|&id| id != 0 && scene.is_alive(id)).hash(h);
+        }
+    }
 }
 
 impl Component for SkinnedMeshRenderer {

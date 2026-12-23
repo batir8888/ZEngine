@@ -2,7 +2,7 @@
 //! each chain), read from the animated transforms and written back to them.
 
 use zengine_core::{FastSet, ObjectId};
-use zengine_math::{Quat, Vec3};
+use zengine_math::{Mat4, Quat, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{
     CLOTH_LINES, CLOTH_LOOP, CLOTH_SPRING, Cloth, ClothCapsuleCollider, ClothPlaneCollider, ClothSphereCollider,
@@ -10,7 +10,7 @@ use zengine_scene::components::{
 };
 
 use crate::math::{finite, from_to};
-use crate::solver::{Attribute, Link, LinkKind, NONE, Pose, Topology};
+use crate::solver::{Attribute, Link, LinkKind, NONE, Pose, SimCloth, Topology};
 use crate::system::Rig;
 
 /// Length of the virtual particle of a bone that has no segment above it.
@@ -37,6 +37,8 @@ struct Own {
     rotation: Quat,
     local_position: Vec3,
     local_rotation: Quat,
+    parent_rotation: Quat,
+    parent_world_inv: Mat4,
 }
 
 /// What was written to a bone and what it held before.
@@ -159,7 +161,8 @@ pub(crate) fn build(scene: &Scene, cloth: &Cloth) -> Option<(Bones, Topology)> {
     }
     let mut rig = Bones { own: vec![Own::default(); nodes.len()], written: Vec::new(), turns: Vec::new(), nodes };
     let mut pose = Pose::default();
-    if !rig.read(scene, cloth, &mut pose) {
+    let sim = SimCloth::from_cloth(cloth);
+    if !rig.read(scene, &sim, &mut pose) {
         return None;
     }
     let topology = topology(cloth, &rig.nodes, &chains, &pose.positions);
@@ -253,11 +256,11 @@ fn span_quads(nodes: &[Node], tied: &FastSet<(usize, usize)>, t: &mut Topology) 
 }
 
 impl Rig for Bones {
-    fn is_valid(&self, scene: &Scene) -> bool {
+    fn is_valid(&self, scene: &Scene, _check_bones: bool) -> bool {
         self.nodes.iter().all(|n| n.bone == 0 || (scene.is_alive(n.bone) && parent_of(scene, n.bone) == n.scene_parent))
     }
 
-    fn read(&mut self, scene: &Scene, cloth: &Cloth, pose: &mut Pose) -> bool {
+    fn gather_scene(&mut self, scene: &Scene, cloth: &SimCloth, pose: &mut Pose) -> bool {
         pose.positions.clear();
         pose.normals.clear();
         pose.axes.clear();
@@ -269,10 +272,20 @@ impl Rig for Bones {
                 scene.local_to_world(above).transform_point(node.tip)
             } else {
                 let t = scene.transform(node.bone);
+                let (parent_rotation, parent_world_inv) = if node.parent == NONE && node.scene_parent != 0 {
+                    (
+                        scene.rotation(node.scene_parent),
+                        if spring { scene.local_to_world(node.scene_parent).inverse() } else { Mat4::IDENTITY },
+                    )
+                } else {
+                    (Quat::IDENTITY, Mat4::IDENTITY)
+                };
                 self.own[i] = Own {
                     rotation: scene.rotation(node.bone),
                     local_position: t.local_position,
                     local_rotation: t.local_rotation,
+                    parent_rotation,
+                    parent_world_inv,
                 };
                 scene.position(node.bone)
             };
@@ -285,7 +298,11 @@ impl Rig for Bones {
         pose.positions.iter().all(|&p| finite(p))
     }
 
-    fn write(&mut self, scene: &mut Scene, cloth: &Cloth, pose: &Pose, positions: &[Vec3]) {
+    fn build_pose(&mut self, _cloth: &SimCloth, _pose: &mut Pose) -> bool {
+        true
+    }
+
+    fn compute_write(&mut self, cloth: &SimCloth, pose: &Pose, positions: &[Vec3]) {
         let blend = cloth.blend_weight.clamp(0.0, 1.0);
         self.written.clear();
         if blend <= 0.0 {
@@ -293,14 +310,12 @@ impl Rig for Bones {
         }
         self.turns.clear();
         self.turns.resize(self.nodes.len(), Quat::IDENTITY);
-        // Everything is worked out from this frame's reading first; roots read their parents before any write.
         for (i, node) in self.nodes.iter().enumerate() {
             if node.bone == 0 {
                 continue;
             }
             let own = self.own[i];
             let above = if node.parent == NONE { Quat::IDENTITY } else { self.turns[node.parent as usize] };
-            // The bone turns so that the directions to its children (on average) match the simulated ones.
             let (mut animated, mut simulated) = (Vec3::ZERO, Vec3::ZERO);
             for &c in &node.children {
                 animated += pose.positions[c as usize] - pose.positions[i];
@@ -308,18 +323,17 @@ impl Rig for Bones {
             }
             self.turns[i] = (from_to(above.rotate(animated), simulated) * above).normalized();
             let parent_rotation = match node.parent {
-                NONE if node.scene_parent == 0 => Quat::IDENTITY,
-                NONE => scene.rotation(node.scene_parent),
+                NONE => own.parent_rotation,
                 p => self.turns[p as usize] * self.own[p as usize].rotation,
             };
             let local = (parent_rotation.inverse() * (self.turns[i] * own.rotation)).normalized();
             let rotation = Quat::slerp(own.local_rotation, local, blend);
-            // Only spring roots leave their place.
             let mut position = own.local_position;
             if node.parent == NONE && cloth.cloth_type == CLOTH_SPRING {
-                let moved = match node.scene_parent {
-                    0 => positions[i],
-                    p => scene.local_to_world(p).inverse().transform_point(positions[i]),
+                let moved = if node.scene_parent == 0 {
+                    positions[i]
+                } else {
+                    own.parent_world_inv.transform_point(positions[i])
                 };
                 position = own.local_position.lerp(moved, blend);
             }
@@ -329,6 +343,9 @@ impl Rig for Bones {
                 rotation: (own.local_rotation, rotation),
             });
         }
+    }
+
+    fn commit_write(&mut self, scene: &mut Scene, _cloth: &SimCloth, _pose: &Pose, _positions: &[Vec3]) {
         for w in &self.written {
             let mut t = scene.transform_mut(w.bone);
             t.local_position = w.position.1;

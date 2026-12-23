@@ -17,7 +17,10 @@ pub(crate) struct Grid {
     boxes: Vec<Bounds>,
     /// The first cell of each box.
     firsts: Vec<[i32; 3]>,
+    /// Precomputed `(low, high, cell_count)` per box, avoiding 3x repeated `cells()` calls in `build`.
+    ranges: Vec<([i32; 3], [i32; 3], i64)>,
     cell: f32,
+    inv_cell: f32,
     mask: u32,
     /// Where each bucket's entries start in `entries` (one more than there are buckets).
     starts: Vec<u32>,
@@ -27,8 +30,9 @@ pub(crate) struct Grid {
 }
 
 /// The first and last cell of a box, and how many cells that is.
-fn cells(b: &Bounds, cell: f32) -> ([i32; 3], [i32; 3], i64) {
-    let at = |v: f32| (v / cell).floor().clamp(-1.0e9, 1.0e9) as i32;
+#[inline]
+fn cells_inv(b: &Bounds, inv_cell: f32) -> ([i32; 3], [i32; 3], i64) {
+    let at = |v: f32| (v * inv_cell).floor().clamp(-1.0e9, 1.0e9) as i32;
     let low = [at(b.0.x), at(b.0.y), at(b.0.z)];
     let high = [at(b.1.x), at(b.1.y), at(b.1.z)];
     let count = (0..3).map(|i| i64::from(high[i]) - i64::from(low[i]) + 1).fold(1i64, i64::saturating_mul);
@@ -45,6 +49,7 @@ fn each_cell(low: [i32; 3], high: [i32; 3], mut f: impl FnMut([i32; 3])) {
     }
 }
 
+#[inline]
 fn hash(c: [i32; 3]) -> u32 {
     (c[0] as u32).wrapping_mul(73_856_093)
         ^ (c[1] as u32).wrapping_mul(19_349_663)
@@ -55,15 +60,22 @@ impl Grid {
     /// Takes `boxes` (numbered from zero) into cells of size `cell`.
     pub(crate) fn build(&mut self, cell: f32, boxes: impl Iterator<Item = Bounds>) {
         self.cell = cell.max(1e-4);
+        self.inv_cell = 1.0 / self.cell;
         self.boxes.clear();
         self.boxes.extend(boxes);
         self.big.clear();
         self.firsts.clear();
-        let mut wanted = 0;
-        for b in &self.boxes {
-            let (low, _, count) = cells(b, self.cell);
+        self.ranges.clear();
+        self.firsts.reserve(self.boxes.len());
+        self.ranges.reserve(self.boxes.len());
+        let mut wanted = 0i64;
+        for (i, b) in self.boxes.iter().enumerate() {
+            let (low, high, count) = cells_inv(b, self.inv_cell);
             self.firsts.push(low);
-            if count <= MOST_CELLS {
+            self.ranges.push((low, high, count));
+            if count > MOST_CELLS {
+                self.big.push(i as u32);
+            } else {
                 wanted += count;
             }
         }
@@ -71,11 +83,9 @@ impl Grid {
         self.mask = buckets as u32 - 1;
         self.starts.clear();
         self.starts.resize(buckets + 1, 0);
-        // Count each bucket, turn the counts into ends, then fill backwards so the ends become starts.
-        for (i, b) in self.boxes.iter().enumerate() {
-            let (low, high, count) = cells(b, self.cell);
+        // Count each bucket from precomputed ranges, turn counts into ends, then fill backwards.
+        for &(low, high, count) in &self.ranges {
             if count > MOST_CELLS {
-                self.big.push(i as u32);
                 continue;
             }
             each_cell(low, high, |c| self.starts[(hash(c) & self.mask) as usize] += 1);
@@ -87,8 +97,7 @@ impl Grid {
         }
         self.entries.clear();
         self.entries.resize(sum as usize, ([0; 3], 0));
-        for (i, b) in self.boxes.iter().enumerate() {
-            let (low, high, count) = cells(b, self.cell);
+        for (i, &(low, high, count)) in self.ranges.iter().enumerate() {
             if count > MOST_CELLS {
                 continue;
             }
@@ -105,7 +114,7 @@ impl Grid {
         if self.boxes.is_empty() {
             return;
         }
-        let (low, high, count) = cells(query, self.cell);
+        let (low, high, count) = cells_inv(query, self.inv_cell);
         if count > MOST_CELLS {
             (0..self.boxes.len() as u32).filter(|&i| overlap(query, &self.boxes[i as usize])).for_each(found);
             return;

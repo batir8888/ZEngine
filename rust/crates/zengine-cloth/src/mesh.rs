@@ -10,7 +10,7 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Mesh, Texture, TextureFormat};
-use zengine_core::{FastMap, FastSet, Json, ObjectId};
+use zengine_core::{FastMap, FastSet, ObjectId};
 use zengine_math::{Mat4, Quat, Vec2, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{
@@ -19,7 +19,7 @@ use zengine_scene::components::{
 };
 
 use crate::math::{finite, from_to, orthogonal, part_of};
-use crate::solver::{Attribute, Bend, Link, LinkKind, NONE, Pose, Topology, fold_angle};
+use crate::solver::{Attribute, Bend, Link, LinkKind, NONE, Pose, SimCloth, Topology, fold_angle};
 use crate::system::Rig;
 
 /// Vertices closer than this are one particle even without `reduction`: the seams of UVs and hard edges.
@@ -56,7 +56,6 @@ struct Skinned {
     owner: ObjectId,
     is_skinned: bool,
     mesh_ref: String,
-    bone_list: Json,
     mesh: Arc<Mesh>,
     bones: Vec<Option<ObjectId>>,
 }
@@ -95,6 +94,7 @@ struct Part {
     // ---- this frame
     palette: Vec<Mat4>,
     world: Mat4,
+    weights: Vec<f32>,
     offsets: Vec<f32>,
     normal_offsets: Vec<f32>,
 }
@@ -111,6 +111,8 @@ pub(crate) struct MeshRig {
     fixed: Vec<bool>,
     triangles: Vec<[u32; 3]>,
     // ---- this frame
+    has_script_deformer: bool,
+    script_offsets: Vec<(Vec3, Vec3)>,
     skins: Vec<Mat4>,
     /// Position and normal in the part's mesh space after the blend shapes and the script's deformer; the normal as
     /// the renderer sums it up, not normalized.
@@ -479,7 +481,6 @@ fn skinned(
             owner,
             is_skinned: true,
             mesh_ref: renderer.mesh.clone(),
-            bone_list: renderer.bones.clone(),
             bones: renderer.bone_objects(scene),
             mesh,
         })
@@ -494,7 +495,6 @@ fn skinned(
             owner,
             is_skinned: false,
             mesh_ref: renderer.mesh.clone(),
-            bone_list: Json::Null,
             bones: Vec::new(),
             mesh,
         })
@@ -808,6 +808,7 @@ pub(crate) fn build(
             own,
             palette: Vec::new(),
             world: Mat4::IDENTITY,
+            weights: Vec::new(),
             offsets: vec![0.0; nodes * 3],
             normal_offsets: vec![0.0; nodes * 3],
         });
@@ -833,6 +834,8 @@ pub(crate) fn build(
         morphs,
         fixed: t.attributes.iter().map(|&a| a == Attribute::Fixed).collect(),
         triangles,
+        has_script_deformer: false,
+        script_offsets: Vec::new(),
         skins: vec![Mat4::IDENTITY; count],
         rest: vec![(Vec3::ZERO, Vec3::ZERO); count],
         animated_normals: Vec::new(),
@@ -867,13 +870,13 @@ fn set_node(offsets: &mut [f32], normals: &mut [f32], i: usize, offset: Vec3, tu
 }
 
 impl Rig for MeshRig {
-    fn is_valid(&self, scene: &Scene) -> bool {
+    fn is_valid(&self, scene: &Scene, check_bones: bool) -> bool {
         self.parts.iter().all(|part| {
             let part = &part.skinned;
             if part.is_skinned {
                 scene
                     .get_as::<SkinnedMeshRenderer>(part.renderer)
-                    .is_some_and(|r| r.mesh == part.mesh_ref && r.bones == part.bone_list)
+                    .is_some_and(|r| r.mesh == part.mesh_ref && (!check_bones || r.bones_match(scene, &part.bones)))
             } else {
                 scene.get_as::<MeshRenderer>(part.renderer).is_some_and(|r| r.mesh == part.mesh_ref)
                     && scene.is_alive(part.owner)
@@ -891,39 +894,69 @@ impl Rig for MeshRig {
                 .is_none_or(|(guid, tex)| db.load_texture(guid).is_some_and(|t| Arc::ptr_eq(&t, tex)))
     }
 
-    fn read(&mut self, scene: &Scene, _cloth: &Cloth, pose: &mut Pose) -> bool {
-        // Per part: its renderer's blend shape weights and the script's deformer.
-        let mut renderers = Vec::with_capacity(self.parts.len());
+    fn gather_scene(&mut self, scene: &Scene, _cloth: &SimCloth, _pose: &mut Pose) -> bool {
+        let mut any_script = false;
         for part in &mut self.parts {
+            part.weights.clear();
             if part.skinned.is_skinned {
                 let Some(renderer) = scene.get_as::<SkinnedMeshRenderer>(part.skinned.renderer) else {
                     return false;
                 };
                 bone_palette(scene, &part.skinned.mesh, &part.skinned.bones, &mut part.palette);
-                let script = renderer.deformer_of(part.skinned.mesh.vertices.len());
-                renderers.push((renderer.blend_shape_weights.as_slice(), script));
+                part.weights.extend_from_slice(&renderer.blend_shape_weights);
+                if renderer.deformer_of(part.skinned.mesh.vertices.len()).is_some() {
+                    any_script = true;
+                }
             } else {
                 let Some(renderer) = scene.get_as::<MeshRenderer>(part.skinned.renderer) else { return false };
                 part.world = scene.local_to_world(part.skinned.owner);
-                let script = renderer.deformer_of(part.skinned.mesh.vertices.len());
-                renderers.push((&[][..], script));
+                if renderer.deformer_of(part.skinned.mesh.vertices.len()).is_some() {
+                    any_script = true;
+                }
             }
         }
+        self.has_script_deformer = any_script;
+        if any_script {
+            self.script_offsets.clear();
+            self.script_offsets.reserve(self.sources.len());
+            for &(k, v) in &self.sources {
+                let part = &self.parts[k as usize];
+                let nv = part.skinned.mesh.vertices.len();
+                let off = if part.skinned.is_skinned {
+                    scene
+                        .get_as::<SkinnedMeshRenderer>(part.skinned.renderer)
+                        .and_then(|r| r.deformer_of(nv))
+                        .map_or((Vec3::ZERO, Vec3::ZERO), |d| d.offset_of(v as usize))
+                } else {
+                    scene
+                        .get_as::<MeshRenderer>(part.skinned.renderer)
+                        .and_then(|r| r.deformer_of(nv))
+                        .map_or((Vec3::ZERO, Vec3::ZERO), |d| d.offset_of(v as usize))
+                };
+                self.script_offsets.push(off);
+            }
+        }
+        true
+    }
+
+    fn build_pose(&mut self, _cloth: &SimCloth, pose: &mut Pose) -> bool {
         pose.positions.clear();
         pose.normals.clear();
         pose.axes.clear();
+        pose.positions.reserve(self.sources.len());
+        pose.normals.reserve(self.sources.len());
         for (p, &(k, v)) in self.sources.iter().enumerate() {
-            let (part, (weights, script)) = (&self.parts[k as usize], renderers[k as usize]);
+            let part = &self.parts[k as usize];
             let mesh = &part.skinned.mesh;
             let vertex = &mesh.vertices[v as usize];
             let (mut position, mut normal) = (vertex.position, vertex.normal);
             for m in &self.morphs[p] {
-                let w = weights.get(m.shape as usize).copied().unwrap_or(0.0);
+                let w = part.weights.get(m.shape as usize).copied().unwrap_or(0.0);
                 position += m.position * w;
                 normal += m.normal * w;
             }
-            if let Some(script) = script {
-                let (moved, turned) = script.offset_of(v as usize);
+            if self.has_script_deformer {
+                let (moved, turned) = self.script_offsets[p];
                 position += moved;
                 normal += turned;
             }
@@ -936,16 +969,19 @@ impl Rig for MeshRig {
         pose.positions.iter().all(|&p| finite(p))
     }
 
-    fn write(&mut self, scene: &mut Scene, cloth: &Cloth, pose: &Pose, positions: &[Vec3]) {
+    fn compute_write(&mut self, cloth: &SimCloth, pose: &Pose, positions: &[Vec3]) {
         let blend = cloth.blend_weight.clamp(0.0, 1.0);
         surface_normals(&self.triangles, &pose.positions, &mut self.animated_normals);
         surface_normals(&self.triangles, positions, &mut self.simulated_normals);
+        let has_basis = !self.basis.is_empty();
         for p in 0..self.sources.len() {
             let (mut offset, mut turned, mut moved) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
             let mut turn = Quat::IDENTITY;
+            let mut back_mat = None;
             if !self.fixed[p] {
                 let (rest, rest_normal) = self.rest[p];
                 let back = self.skins[p].inverse();
+                back_mat = Some(back);
                 offset = (back.transform_point(positions[p]) - rest) * blend;
                 moved = (positions[p] - pose.positions[p]) * blend;
                 // The shading normal turns as the surface around the particle did.
@@ -969,11 +1005,12 @@ impl Rig for MeshRig {
             }
             (self.shared[p], self.moved[p], self.turns[p]) = ((offset, turned), moved, turn);
             self.lifted[p] = lifted;
-            if !self.basis.is_empty() {
+            if has_basis {
                 let blended_turn = part_of(turn, blend);
-                if !self.fixed[p] && blended_turn != Quat::IDENTITY {
+                if let Some(back) = back_mat
+                    && blended_turn != Quat::IDENTITY
+                {
                     let skin = self.skins[p];
-                    let back = skin.inverse();
                     for (a, &b) in self.basis[p].iter().enumerate() {
                         let b_part = space.map_or(b, |(_, out)| out.transform_dir(b));
                         let r_part = back.transform_dir(blended_turn.rotate(skin.transform_dir(b_part)));
@@ -1043,6 +1080,11 @@ impl Rig for MeshRig {
                 set_node(&mut part.offsets, &mut part.normal_offsets, node, offset, turned);
             }
             part.deformer.set(0, &part.offsets, &part.normal_offsets);
+        }
+    }
+
+    fn commit_write(&mut self, scene: &mut Scene, _cloth: &SimCloth, _pose: &Pose, _positions: &[Vec3]) {
+        for part in &self.parts {
             let update_in_place = |slot: &mut Option<Box<zengine_scene::components::VertexDeformer>>| {
                 if let Some(existing) = slot.as_deref_mut()
                     && existing.same_binding(&part.deformer)

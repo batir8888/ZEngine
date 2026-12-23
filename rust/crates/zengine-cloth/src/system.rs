@@ -13,8 +13,8 @@ use zengine_scene::components::{
 };
 
 use crate::collide::{self, Shape};
-use crate::contact::{Contacts, CoupledBody, Surface};
-use crate::solver::{Attribute, Frame, Particles, Pose, Step, Topology};
+use crate::contact::{Contacts, CoupledBody, Neighbours, Surface};
+use crate::solver::{Attribute, Frame, Particles, Pose, SimCloth, Step, Topology};
 use crate::{bones, mesh};
 
 /// Most steps a frame takes; a longer frame slows the cloth down.
@@ -22,16 +22,25 @@ const MAX_STEPS: u32 = 4;
 
 /// What a simulation reads its animated pose from and writes its result to.
 pub(crate) trait Rig: Send {
-    /// Whether what it was built from is still there and as it was.
-    fn is_valid(&self, scene: &Scene) -> bool;
+    /// Whether what it was built from is still there and as it was (`check_bones = false` skips re-parsing
+    /// `SkinnedMeshRenderer::bones` when no external write touched skinned renderers since the last frame).
+    fn is_valid(&self, scene: &Scene, check_bones: bool) -> bool;
     /// Whether the assets it was built from have not been imported again.
     fn is_current(&self, _db: &mut AssetDatabase) -> bool {
         true
     }
-    /// The animated pose of this frame. False when it cannot be read.
-    fn read(&mut self, scene: &Scene, cloth: &Cloth, pose: &mut Pose) -> bool;
-    /// Shows the simulated positions in place of the pose that was read.
-    fn write(&mut self, scene: &mut Scene, cloth: &Cloth, pose: &Pose, positions: &[Vec3]);
+    /// Sequential phase of reading from `Scene` (palettes, world transforms, blend weights).
+    fn gather_scene(&mut self, scene: &Scene, cloth: &SimCloth, pose: &mut Pose) -> bool;
+    /// Parallelizable CPU phase that finishes computing `pose` without touching `Scene`.
+    fn build_pose(&mut self, cloth: &SimCloth, pose: &mut Pose) -> bool;
+    /// Convenience full read (`gather_scene` + `build_pose`).
+    fn read(&mut self, scene: &Scene, cloth: &SimCloth, pose: &mut Pose) -> bool {
+        self.gather_scene(scene, cloth, pose) && self.build_pose(cloth, pose)
+    }
+    /// Parallelizable CPU phase of `write` that computes deformer offsets / target bone rotations without touching `Scene`.
+    fn compute_write(&mut self, cloth: &SimCloth, pose: &Pose, positions: &[Vec3]);
+    /// Sequential phase of `write` that commits computed results into `Scene`.
+    fn commit_write(&mut self, scene: &mut Scene, cloth: &SimCloth, pose: &Pose, positions: &[Vec3]);
     /// Before a frame's logic: gives back what `write` replaced of the pose it reads.
     fn restore(&mut self, scene: &mut Scene);
     /// The simulation ends: nothing of it stays in the scene.
@@ -56,6 +65,8 @@ struct Instance {
     owner: ObjectId,
     rig: Box<dyn Rig>,
     topology: Topology,
+    /// Prebuilt adjacency table for contact filtering, reused across frames and clusters.
+    neighbours: Neighbours,
     particles: Particles,
     /// False until the first update, which puts the particles on the pose.
     started: bool,
@@ -79,6 +90,8 @@ struct Instance {
     contacts: Contacts,
     /// The cloths this one lists as colliders, as it sees them.
     others: Vec<Other>,
+    /// Scratch buffer reused when ordering `others`.
+    other_ids_scratch: Vec<ObjectId>,
     /// The update that last ran it.
     seen: u64,
     /// The update in which it last jumped to the pose (start, reset, teleport).
@@ -161,7 +174,8 @@ fn debug_of(cloth: &Cloth, topology: &Topology, positions: &[Vec3]) -> ClothDebu
 }
 
 /// A number that changes with the settings a rig is built from, and for mesh cloth with what the renderer draws.
-fn setup_key(scene: &Scene, owner: ObjectId, c: &Cloth) -> u64 {
+/// Uses `bones_hash_cache` (when provided) to avoid re-parsing `SkinnedMeshRenderer::bones` JSON every frame.
+fn setup_key(scene: &Scene, owner: ObjectId, c: &Cloth, mut bones_cache: Option<&mut FastMap<ObjectId, u64>>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (
         owner,
@@ -185,7 +199,17 @@ fn setup_key(scene: &Scene, owner: ObjectId, c: &Cloth) -> u64 {
             (object, alive).hash(&mut h);
             if alive {
                 if let Some(r) = scene.get_component::<SkinnedMeshRenderer>(object) {
-                    (1u8, &r.mesh, r.bone_objects(scene)).hash(&mut h);
+                    (1u8, &r.mesh).hash(&mut h);
+                    if let Some(cache) = bones_cache.as_deref_mut() {
+                        let bh = *cache.entry(object).or_insert_with(|| {
+                            let mut bh = std::collections::hash_map::DefaultHasher::new();
+                            r.hash_bone_objects(scene, &mut bh);
+                            bh.finish()
+                        });
+                        bh.hash(&mut h);
+                    } else {
+                        r.hash_bone_objects(scene, &mut h);
+                    }
                 } else if let Some(r) = scene.get_component::<MeshRenderer>(object) {
                     (2u8, &r.mesh).hash(&mut h);
                 }
@@ -235,21 +259,22 @@ impl Preview {
     pub fn show(&mut self, db: &mut AssetDatabase, scene: &Scene, component: ObjectId) -> Option<ClothDebug> {
         let owner = scene.component_owner(component)?;
         let cloth = scene.get_as::<Cloth>(component)?;
-        let key = setup_key(scene, owner, cloth);
+        let key = setup_key(scene, owner, cloth, None);
         let paint = current_paint_map(db, cloth);
         let keep = self.built.as_ref().is_some_and(|(k, saved_paint, built)| {
             // Chains are cheap to build and follow every change of the hierarchy that way.
             *k == key
                 && same_texture(saved_paint, &paint)
                 && cloth.cloth_type == CLOTH_MESH
-                && built.as_ref().map_or(true, |(rig, _)| rig.is_valid(scene) && rig.is_current(db))
+                && built.as_ref().map_or(true, |(rig, _)| rig.is_valid(scene, true) && rig.is_current(db))
         });
         if !keep {
             self.built = Some((key, paint, build_rig(db, scene, owner, cloth)));
         }
         let (_, _, built) = self.built.as_mut()?;
         let (rig, topology) = built.as_mut().ok()?;
-        rig.read(scene, cloth, &mut self.pose).then(|| debug_of(cloth, topology, &self.pose.positions))
+        let sim = SimCloth::from_cloth(cloth);
+        rig.read(scene, &sim, &mut self.pose).then(|| debug_of(cloth, topology, &self.pose.positions))
     }
 }
 
@@ -260,12 +285,14 @@ pub fn preview(db: &mut AssetDatabase, scene: &Scene, component: ObjectId) -> Op
 
 impl Instance {
     fn new(key: u64, owner: ObjectId, rig: Box<dyn Rig>, topology: Topology) -> Instance {
+        let neighbours = Neighbours::of(&topology);
         Instance {
             key,
             owner,
             particles: Particles::new(topology.len()),
             rig,
             topology,
+            neighbours,
             started: false,
             pose: Pose::default(),
             frame: Frame::default(),
@@ -281,6 +308,7 @@ impl Instance {
             drawn_before: Vec::new(),
             contacts: Contacts::default(),
             others: Vec::new(),
+            other_ids_scratch: Vec::new(),
             seen: 0,
             jumped: 0,
         }
@@ -298,55 +326,27 @@ impl Instance {
         }
     }
 
-    /// Gathers scene poses and colliders, handles reset/teleport/cull, and prepares the step parameters.
-    #[allow(clippy::type_complexity)]
-    fn prepare(
+    /// Sequential phase of `prepare`: reads bone palettes, frame, and colliders from `Scene`.
+    fn gather_prepare(
         &mut self,
         scene: &Scene,
-        cloth: &Cloth,
-        env: &Environment,
-        dt: f32,
+        cloth: &SimCloth,
+        collider_ids: &[ObjectId],
         listed: &[(ObjectId, &Instance)],
         update: u64,
-    ) -> Option<(Frame, u32, u32, f32, f32)> {
-        if !self.rig.read(scene, cloth, &mut self.next_pose) {
+    ) -> Option<Frame> {
+        if !self.rig.gather_scene(scene, cloth, &mut self.next_pose) {
             return None;
         }
         let frame = Frame { position: scene.position(self.owner), rotation: scene.rotation(self.owner) };
-        collide::gather(scene, &cloth.colliders, &mut self.next_colliders);
-        let frequency = if cloth.frequency > 0.0 { cloth.frequency.clamp(30.0, 240.0) } else { 90.0 };
-        let h = 1.0 / frequency;
-        let culled = cloth.cull_distance > 0.0
-            && env.camera.is_some_and(|cam| {
-                let d = frame.position - cam;
-                d.dot(d) > cloth.cull_distance * cloth.cull_distance
-            });
-        let paused = cloth.paused || culled;
-        let leapt = self.started && self.frame.jumped(&frame, cloth.teleport_distance, cloth.teleport_angle);
-        // A paused or culled cloth goes along with its object however far: nothing of its shape is up to the teleport mode.
-        let teleported = leapt && !paused;
-        if !self.started || cloth.commands.reset || (teleported && cloth.teleport_mode == CLOTH_TELEPORT_RESET) {
-            self.particles.reset(&self.next_pose);
-            self.jump_to(frame);
-            self.remainder = 0.0;
-            self.started = true;
-            self.jumped = update;
-        } else if teleported || paused {
-            // An object that did not move leaves the shape untouched to the last bit.
-            if self.frame != frame {
-                let from = self.frame;
-                self.particles.carry(&from, &frame);
-            }
-            self.jump_to(frame);
-            if leapt {
-                self.jumped = update;
-            }
-        }
+        collide::gather(scene, collider_ids, &mut self.next_colliders);
         self.others.retain(|o| listed.iter().any(|&(id, _)| id == o.id));
+        self.other_ids_scratch.clear();
         for &(id, other) in listed {
             if other.motion(update).is_none() {
                 continue;
             }
+            self.other_ids_scratch.push(id);
             if !self.others.iter().any(|o| o.id == id) {
                 self.others.push(Other { id, ..Other::default() });
             }
@@ -356,21 +356,62 @@ impl Instance {
                 o.followed = false;
             }
         }
-        let ids: Vec<ObjectId> =
-            listed.iter().filter(|(_, other)| other.motion(update).is_some()).map(|&(id, _)| id).collect();
+        let ids = &self.other_ids_scratch;
         self.others.sort_by_key(|o| ids.iter().position(|&id| id == o.id).unwrap_or(usize::MAX));
+        Some(frame)
+    }
+
+    /// Parallelizable CPU phase of `prepare`: builds the skinned pose and handles reset/teleport/cull/step count.
+    fn finish_prepare(
+        &mut self,
+        cloth: &SimCloth,
+        camera: Option<Vec3>,
+        dt: f32,
+        frame: Frame,
+        update: u64,
+    ) -> Option<(u32, u32, f32, f32)> {
+        if !self.rig.build_pose(cloth, &mut self.next_pose) {
+            return None;
+        }
+        let frequency = if cloth.frequency > 0.0 { cloth.frequency.clamp(30.0, 240.0) } else { 90.0 };
+        let h = 1.0 / frequency;
+        let culled = cloth.cull_distance > 0.0
+            && camera.is_some_and(|cam| {
+                let d = frame.position - cam;
+                d.dot(d) > cloth.cull_distance * cloth.cull_distance
+            });
+        let paused = cloth.paused || culled;
+        let leapt = self.started && self.frame.jumped(&frame, cloth.teleport_distance, cloth.teleport_angle);
+        let teleported = leapt && !paused;
+        if !self.started || cloth.commands.reset || (teleported && cloth.teleport_mode == CLOTH_TELEPORT_RESET) {
+            self.particles.reset(&self.next_pose);
+            self.jump_to(frame);
+            self.remainder = 0.0;
+            self.started = true;
+            self.jumped = update;
+        } else if teleported || paused {
+            if self.frame != frame {
+                let from = self.frame;
+                self.particles.carry(&from, &frame);
+            }
+            self.jump_to(frame);
+            if leapt {
+                self.jumped = update;
+            }
+        }
         let dt = if dt.is_finite() && !paused { dt.max(0.0) } else { 0.0 };
         let total = self.remainder + dt;
         let wanted = (total / h + 1e-3).floor() as u32;
         let steps = if paused { 0 } else { wanted.min(MAX_STEPS) };
-        Some((frame, steps, wanted, h, dt))
+        Some((steps, wanted, h, dt))
     }
 
     /// Runs XPBD substeps without touching [`Scene`] (safe to run concurrently across independent cloths).
     #[allow(clippy::too_many_arguments)]
     fn solve(
         &mut self,
-        cloth: &Cloth,
+        id: ObjectId,
+        cloth: &SimCloth,
         gravity: Vec3,
         wind_sources: &[WindSource],
         time: f32,
@@ -415,14 +456,19 @@ impl Instance {
                     other.followed = true;
                 }
             }
-            let surfaces: Vec<Surface> = self
-                .others
-                .iter()
-                .zip(seen)
-                .map(|(o, (_, topology))| Surface { now: &o.now, before: &o.before, base: &o.base, topology })
-                .collect();
+            let surfaces: Vec<Surface<'_>> = if seen.is_empty() {
+                Vec::new()
+            } else {
+                self.others
+                    .iter()
+                    .zip(seen)
+                    .map(|(o, (_, topology))| Surface { now: &o.now, before: &o.before, base: &o.base, topology })
+                    .collect()
+            };
             self.particles.step(
                 &self.topology,
+                id as u64,
+                Some(&self.neighbours),
                 cloth,
                 &Step {
                     dt: h,
@@ -454,9 +500,14 @@ impl Instance {
         self.particles.blended(&self.next_pose, (self.remainder / h).clamp(0.0, 1.0), &mut self.drawn);
     }
 
-    /// Writes solved particle positions back into the scene and rotates double-buffered frame state.
-    fn finish(&mut self, scene: &mut Scene, cloth: &Cloth, frame: Frame, steps: u32) -> bool {
-        self.rig.write(scene, cloth, &self.next_pose, &self.drawn);
+    /// Parallelizable CPU phase of `finish`: computes deformer/bone write buffers without touching `Scene`.
+    fn compute_finish(&mut self, cloth: &SimCloth) {
+        self.rig.compute_write(cloth, &self.next_pose, &self.drawn);
+    }
+
+    /// Sequential phase of `finish`: commits deformer/bone results into `Scene` and swaps frame buffers.
+    fn commit_finish(&mut self, scene: &mut Scene, cloth: &SimCloth, frame: Frame, steps: u32) -> bool {
+        self.rig.commit_write(scene, cloth, &self.next_pose, &self.drawn);
         std::mem::swap(&mut self.pose, &mut self.next_pose);
         std::mem::swap(&mut self.colliders, &mut self.next_colliders);
         self.frame = frame;
@@ -465,22 +516,29 @@ impl Instance {
 
     /// Advances by `dt` and writes the result, colliding with the cloths `listed`. True when it took a step, which
     /// applies velocity commands.
+    #[allow(clippy::too_many_arguments)]
     fn advance(
         &mut self,
+        id: ObjectId,
         scene: &mut Scene,
-        cloth: &Cloth,
+        cloth: &SimCloth,
+        collider_ids: &[ObjectId],
         env: &Environment,
         dt: f32,
         listed: &[(ObjectId, &Instance)],
         update: u64,
     ) -> bool {
-        let Some((frame, steps, wanted, h, dt)) = self.prepare(scene, cloth, env, dt, listed, update) else {
+        let Some(frame) = self.gather_prepare(scene, cloth, collider_ids, listed, update) else {
+            return false;
+        };
+        let Some((steps, wanted, h, dt)) = self.finish_prepare(cloth, env.camera, dt, frame, update) else {
             return false;
         };
         let seen: Vec<(Motion<'_>, &Topology)> =
             listed.iter().filter_map(|&(_, other)| Some((other.motion(update)?, &other.topology))).collect();
-        self.solve(cloth, env.gravity, env.wind, env.time, &seen, frame, steps, wanted, h, dt);
-        self.finish(scene, cloth, frame, steps)
+        self.solve(id, cloth, env.gravity, env.wind, env.time, &seen, frame, steps, wanted, h, dt);
+        self.compute_finish(cloth);
+        self.commit_finish(scene, cloth, frame, steps)
     }
 }
 
@@ -549,9 +607,17 @@ pub struct ClothSystem {
     instances: FastMap<ObjectId, Instance>,
     /// Scratch contacts buffer reused when two-way coupled clusters solve together.
     cluster_contacts: Contacts,
+    /// Reusable substep scratch for coupled clusters.
+    cluster_step_targets: Vec<Frame>,
     /// Cloths that had nothing to simulate, by the `(setup_key, paint_map)` they failed with: not tried again until
     /// one of those changes.
     failed: FastMap<ObjectId, (u64, Option<Arc<Texture>>)>,
+    /// Cached bone-list hashes per renderer object, invalidated only on external `SkinnedMeshRenderer` or structure edits.
+    bones_hash_cache: FastMap<ObjectId, u64>,
+    scene_uid: u64,
+    last_struct_ver: u64,
+    last_skmr_stamp: u64,
+    skmr_dirty_any: bool,
     updates: u64,
 }
 
@@ -564,6 +630,49 @@ impl ClothSystem {
     pub fn clear(&mut self) {
         self.instances.clear();
         self.failed.clear();
+        self.bones_hash_cache.clear();
+        self.scene_uid = 0;
+    }
+
+    fn sync_bones_cache(&mut self, scene: &mut Scene) {
+        let uid = scene.uid();
+        if self.scene_uid != uid {
+            scene.track_changes::<SkinnedMeshRenderer>();
+            self.scene_uid = uid;
+            self.bones_hash_cache.clear();
+            self.last_struct_ver = scene.structure_version();
+            self.last_skmr_stamp = scene.change_stamp();
+            self.skmr_dirty_any = true;
+            return;
+        }
+        let sv = scene.structure_version();
+        if sv != self.last_struct_ver {
+            self.bones_hash_cache.clear();
+            self.last_struct_ver = sv;
+            self.last_skmr_stamp = scene.change_stamp();
+            self.skmr_dirty_any = true;
+            return;
+        }
+        let since = self.last_skmr_stamp;
+        self.last_skmr_stamp = scene.change_stamp();
+        let Some(changes) = scene.changes_since::<SkinnedMeshRenderer>(since) else {
+            self.bones_hash_cache.clear();
+            self.skmr_dirty_any = true;
+            return;
+        };
+        if changes.is_empty() {
+            self.skmr_dirty_any = false;
+            return;
+        }
+        self.skmr_dirty_any = true;
+        for &(_, comp_id) in changes {
+            if let Some(owner) = scene.component_owner(comp_id) {
+                self.bones_hash_cache.remove(&owner);
+            } else {
+                self.bones_hash_cache.clear();
+                break;
+            }
+        }
     }
 
     /// Gives bones back their own pose. Called before a frame's logic, so that scripts and animation work from it
@@ -577,6 +686,7 @@ impl ClothSystem {
     /// Advances every cloth by `dt` from the pose the frame's logic left and writes the results into the scene.
     pub fn update(&mut self, db: &mut AssetDatabase, scene: &mut Scene, env: &Environment, dt: f32) {
         self.updates += 1;
+        self.sync_bones_cache(scene);
         let mut list: Vec<(u32, ObjectId, ObjectId)> = Vec::new();
         for &id in scene.view::<Cloth>().iter() {
             let Some(entry) = scene.component(id) else { continue };
@@ -643,31 +753,56 @@ impl ClothSystem {
         } else {
             struct Job {
                 id: ObjectId,
-                cloth: Cloth,
+                cloth: SimCloth,
                 instance: Instance,
-                params: (Frame, u32, u32, f32, f32),
+                frame: Frame,
+                ran: bool,
+                steps: u32,
             }
             let mut jobs = Vec::with_capacity(independent.len());
             for (id, owner) in independent {
-                let Some(cloth) = scene.get_as::<Cloth>(id).cloned() else { continue };
-                let Some(mut instance) = self.acquire_instance(db, scene, id, owner, &cloth) else { continue };
-                if let Some(params) = instance.prepare(scene, &cloth, env, dt, &[], self.updates) {
-                    jobs.push(std::sync::Mutex::new(Job { id, cloth, instance, params }));
+                let Some(sim) = scene.get_as::<Cloth>(id).map(SimCloth::from_cloth) else { continue };
+                let Some(mut instance) = self.acquire_instance(db, scene, id, owner) else { continue };
+                let frame_opt = {
+                    let colliders = scene.get_as::<Cloth>(id).map_or(&[][..], |c| c.colliders.as_slice());
+                    instance.gather_prepare(scene, &sim, colliders, &[], self.updates)
+                };
+                if let Some(frame) = frame_opt {
+                    jobs.push(Job { id, cloth: sim, instance, frame, ran: false, steps: 0 });
                 } else {
                     instance.seen = self.updates;
                     self.instances.insert(id, instance);
                 }
             }
+            let updates = self.updates;
+            // SAFETY: each worker accesses a distinct index `i` in `jobs[..jobs.len()]`.
+            let jobs_ptr = jobs.as_mut_ptr() as usize;
             zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
-                let mut g = jobs[i].lock().unwrap_or_else(|e| e.into_inner());
-                let Job { cloth, instance, params, .. } = &mut *g;
-                let (frame, steps, wanted, h, dt) = *params;
-                instance.solve(cloth, env.gravity, env.wind, env.time, &[], frame, steps, wanted, h, dt);
+                let job = unsafe { &mut *(jobs_ptr as *mut Job).add(i) };
+                if let Some((steps, wanted, h, dt)) =
+                    job.instance.finish_prepare(&job.cloth, env.camera, dt, job.frame, updates)
+                {
+                    job.instance.solve(
+                        job.id,
+                        &job.cloth,
+                        env.gravity,
+                        env.wind,
+                        env.time,
+                        &[],
+                        job.frame,
+                        steps,
+                        wanted,
+                        h,
+                        dt,
+                    );
+                    job.instance.compute_finish(&job.cloth);
+                    job.ran = true;
+                    job.steps = steps;
+                }
             });
-            for slot in jobs {
-                let mut job = slot.into_inner().unwrap_or_else(|e| e.into_inner());
-                let (frame, steps, ..) = job.params;
-                let stepped = job.instance.finish(scene, &job.cloth, frame, steps);
+            for mut job in jobs {
+                let stepped =
+                    if job.ran { job.instance.commit_finish(scene, &job.cloth, job.frame, job.steps) } else { false };
                 job.instance.seen = self.updates;
                 if let Some(c) = scene.get_as_mut::<Cloth>(job.id) {
                     c.commands.reset = false;
@@ -704,14 +839,15 @@ impl ClothSystem {
                 }
             }
             if cluster_ids.len() == 1 {
-                let Some(cloth) = scene.get_as::<Cloth>(id).cloned() else { continue };
-                let Some(mut instance) = self.acquire_instance(db, scene, id, owner, &cloth) else { continue };
+                let Some(sim) = scene.get_as::<Cloth>(id).map(SimCloth::from_cloth) else { continue };
+                let Some(mut instance) = self.acquire_instance(db, scene, id, owner) else { continue };
+                let collider_ids = scene.get_as::<Cloth>(id).map(|c| c.colliders.clone()).unwrap_or_default();
                 let others: Vec<(ObjectId, &Instance)> = listed[&id]
                     .iter()
                     .filter(|&other| running.contains(other))
                     .filter_map(|&other| Some((other, self.instances.get(&other)?)))
                     .collect();
-                let stepped = instance.advance(scene, &cloth, env, dt, &others, self.updates);
+                let stepped = instance.advance(id, scene, &sim, &collider_ids, env, dt, &others, self.updates);
                 instance.seen = self.updates;
                 if let Some(c) = scene.get_as_mut::<Cloth>(id) {
                     c.commands.reset = false;
@@ -733,6 +869,9 @@ impl ClothSystem {
             }
             keep
         });
+        // Record stamp after our own `cloth_deformer` writes so they do not trigger bone re-parsing next frame.
+        self.last_struct_ver = scene.structure_version();
+        self.last_skmr_stamp = scene.change_stamp();
     }
 
     /// No simulation is running.
@@ -746,19 +885,24 @@ impl ClothSystem {
         scene: &mut Scene,
         id: ObjectId,
         owner: ObjectId,
-        cloth: &Cloth,
     ) -> Option<Instance> {
-        let key = setup_key(scene, owner, cloth);
-        let paint = current_paint_map(db, cloth);
+        let (key, paint) = {
+            let cloth = scene.get_as::<Cloth>(id)?;
+            let key = setup_key(scene, owner, cloth, Some(&mut self.bones_hash_cache));
+            let paint = current_paint_map(db, cloth);
+            (key, paint)
+        };
         let mut instance = self.instances.remove(&id);
+        let check_bones = self.skmr_dirty_any;
         if let Some(i) = &mut instance
-            && (i.key != key || !i.rig.is_valid(scene) || !i.rig.is_current(db))
+            && (i.key != key || !i.rig.is_valid(scene, check_bones) || !i.rig.is_current(db))
         {
             i.rig.release(scene);
             instance = None;
         }
         if instance.is_none() && !self.failed.get(&id).is_some_and(|(k, p)| *k == key && same_texture(p, &paint)) {
-            match build_rig(db, scene, owner, cloth) {
+            let cloth = scene.get_as::<Cloth>(id)?.clone();
+            match build_rig(db, scene, owner, &cloth) {
                 Ok((rig, topology)) => {
                     self.failed.remove(&id);
                     instance = Some(Instance::new(key, owner, rig, topology));
@@ -803,29 +947,39 @@ impl ClothSystem {
         }
         struct Member {
             id: ObjectId,
-            cloth: Cloth,
+            cloth: SimCloth,
             instance: Instance,
             frame: Frame,
             dt: f32,
+            m_wanted: u32,
+            m_h: f32,
+            ready: bool,
             peers: Vec<u32>,
             ext_peers: Vec<u32>,
         }
         let mut members: Vec<Member> = Vec::with_capacity(cluster_ids.len());
-        let mut h = f32::MAX;
-        let mut wanted = 0u32;
         for &(id, owner) in cluster_ids {
-            let Some(cloth) = scene.get_as::<Cloth>(id).cloned() else { continue };
-            let Some(mut instance) = self.acquire_instance(db, scene, id, owner, &cloth) else { continue };
+            let Some(sim) = scene.get_as::<Cloth>(id).map(SimCloth::from_cloth) else { continue };
+            let Some(mut instance) = self.acquire_instance(db, scene, id, owner) else { continue };
             let ext_list: Vec<(ObjectId, &Instance)> =
                 ext_ids.iter().filter_map(|&eid| Some((eid, self.instances.get(&eid)?))).collect();
-            if let Some((frame, _, m_wanted, m_h, m_dt)) =
-                instance.prepare(scene, &cloth, env, dt, &ext_list, self.updates)
-            {
-                h = h.min(m_h);
-                if m_dt > 0.0 {
-                    wanted = wanted.max(m_wanted);
-                }
-                members.push(Member { id, cloth, instance, frame, dt: m_dt, peers: Vec::new(), ext_peers: Vec::new() });
+            let frame_opt = {
+                let colliders = scene.get_as::<Cloth>(id).map_or(&[][..], |c| c.colliders.as_slice());
+                instance.gather_prepare(scene, &sim, colliders, &ext_list, self.updates)
+            };
+            if let Some(frame) = frame_opt {
+                members.push(Member {
+                    id,
+                    cloth: sim,
+                    instance,
+                    frame,
+                    dt: 0.0,
+                    m_wanted: 0,
+                    m_h: f32::MAX,
+                    ready: false,
+                    peers: Vec::new(),
+                    ext_peers: Vec::new(),
+                });
             } else {
                 instance.seen = self.updates;
                 self.instances.insert(id, instance);
@@ -833,6 +987,55 @@ impl ClothSystem {
         }
         if members.is_empty() {
             return;
+        }
+        let updates = self.updates;
+        let run_parallel = members.len() >= 2 && !cfg!(target_os = "emscripten");
+        if run_parallel {
+            let ptr = members.as_mut_ptr() as usize;
+            zengine_platform::JobSystem::get().parallel_for(members.len(), |i| {
+                let m = unsafe { &mut *(ptr as *mut Member).add(i) };
+                if let Some((_, m_wanted, m_h, m_dt)) =
+                    m.instance.finish_prepare(&m.cloth, env.camera, dt, m.frame, updates)
+                {
+                    m.dt = m_dt;
+                    m.m_wanted = m_wanted;
+                    m.m_h = m_h;
+                    m.ready = true;
+                }
+            });
+        } else {
+            for m in &mut members {
+                if let Some((_, m_wanted, m_h, m_dt)) =
+                    m.instance.finish_prepare(&m.cloth, env.camera, dt, m.frame, updates)
+                {
+                    m.dt = m_dt;
+                    m.m_wanted = m_wanted;
+                    m.m_h = m_h;
+                    m.ready = true;
+                }
+            }
+        }
+        // Return any member whose pose failed to build.
+        let mut kept_members = Vec::with_capacity(members.len());
+        for mut m in members {
+            if m.ready {
+                kept_members.push(m);
+            } else {
+                m.instance.seen = self.updates;
+                self.instances.insert(m.id, m.instance);
+            }
+        }
+        let mut members = kept_members;
+        if members.is_empty() {
+            return;
+        }
+        let mut h = f32::MAX;
+        let mut wanted = 0u32;
+        for m in &members {
+            h = h.min(m.m_h);
+            if m.dt > 0.0 {
+                wanted = wanted.max(m.m_wanted);
+            }
         }
         let steps = wanted.min(MAX_STEPS);
         for a in 0..members.len() {
@@ -869,7 +1072,12 @@ impl ClothSystem {
             .collect();
 
         let wind = |p: Vec3| if env.wind.is_empty() { Vec3::ZERO } else { WindZone::wind_at(env.wind, p, env.time) };
-        let updates = self.updates;
+        let run_parallel = members.len() >= 2 && !cfg!(target_os = "emscripten");
+        let mut step_targets = std::mem::take(&mut self.cluster_step_targets);
+        step_targets.resize(members.len(), Frame::default());
+        let contact_iters = members.iter().map(|m| m.cloth.contact_iterations.clamp(1, 12) as usize).max().unwrap_or(3);
+        let contact_relax = members.iter().map(|m| m.cloth.contact_relaxation.clamp(0.1, 1.0)).fold(0.8f32, f32::min);
+
         for k in 1..=steps {
             let at = if wanted > steps {
                 k as f32 / steps as f32
@@ -894,54 +1102,99 @@ impl ClothSystem {
                     }
                 }
             }
-            let mut step_targets = Vec::with_capacity(members.len());
-            for m in &mut members {
-                let inst = &mut m.instance;
-                inst.step_pose.between(&inst.pose, &inst.next_pose, at);
-                let to = inst.frame.between(&m.frame, at);
-                inst.mid_colliders.clear();
-                inst.mid_colliders.extend(
-                    inst.next_colliders
-                        .iter()
-                        .enumerate()
-                        .map(|(i, c)| Shape::between(inst.colliders.get(i).unwrap_or(c), c, at)),
-                );
-                if k == 1 {
-                    inst.particles.push(&inst.topology, m.cloth.commands.add_velocity, m.cloth.commands.set_velocity);
+            if run_parallel {
+                let m_ptr = members.as_mut_ptr() as usize;
+                let t_ptr = step_targets.as_mut_ptr() as usize;
+                let wind_ref = &wind;
+                zengine_platform::JobSystem::get().parallel_for(members.len(), |i| {
+                    let m = unsafe { &mut *(m_ptr as *mut Member).add(i) };
+                    let target = unsafe { &mut *(t_ptr as *mut Frame).add(i) };
+                    let inst = &mut m.instance;
+                    inst.step_pose.between(&inst.pose, &inst.next_pose, at);
+                    let to = inst.frame.between(&m.frame, at);
+                    inst.mid_colliders.clear();
+                    inst.mid_colliders.extend(
+                        inst.next_colliders
+                            .iter()
+                            .enumerate()
+                            .map(|(ci, c)| Shape::between(inst.colliders.get(ci).unwrap_or(c), c, at)),
+                    );
+                    if k == 1 {
+                        inst.particles.push(
+                            &inst.topology,
+                            m.cloth.commands.add_velocity,
+                            m.cloth.commands.set_velocity,
+                        );
+                    }
+                    *target = to;
+                    let step = Step {
+                        dt: h,
+                        base: &inst.step_pose,
+                        from: inst.step_frame,
+                        to,
+                        colliders: &inst.mid_colliders,
+                        colliders_before: &inst.step_colliders,
+                        gravity: env.gravity,
+                        wind: wind_ref,
+                        surfaces: &[],
+                    };
+                    inst.particles.step_pre_contacts(&inst.topology, &m.cloth, &step);
+                });
+            } else {
+                for (m, target) in members.iter_mut().zip(step_targets.iter_mut()) {
+                    let inst = &mut m.instance;
+                    inst.step_pose.between(&inst.pose, &inst.next_pose, at);
+                    let to = inst.frame.between(&m.frame, at);
+                    inst.mid_colliders.clear();
+                    inst.mid_colliders.extend(
+                        inst.next_colliders
+                            .iter()
+                            .enumerate()
+                            .map(|(ci, c)| Shape::between(inst.colliders.get(ci).unwrap_or(c), c, at)),
+                    );
+                    if k == 1 {
+                        inst.particles.push(
+                            &inst.topology,
+                            m.cloth.commands.add_velocity,
+                            m.cloth.commands.set_velocity,
+                        );
+                    }
+                    *target = to;
+                    let step = Step {
+                        dt: h,
+                        base: &inst.step_pose,
+                        from: inst.step_frame,
+                        to,
+                        colliders: &inst.mid_colliders,
+                        colliders_before: &inst.step_colliders,
+                        gravity: env.gravity,
+                        wind: &wind,
+                        surfaces: &[],
+                    };
+                    inst.particles.step_pre_contacts(&inst.topology, &m.cloth, &step);
                 }
-                step_targets.push(to);
-                let step = Step {
-                    dt: h,
-                    base: &inst.step_pose,
-                    from: inst.step_frame,
-                    to,
-                    colliders: &inst.mid_colliders,
-                    colliders_before: &inst.step_colliders,
-                    gravity: env.gravity,
-                    wind: &wind,
-                    surfaces: &[],
-                };
-                inst.particles.step_pre_contacts(&inst.topology, &m.cloth, &step);
             }
-            let ext_surfaces: Vec<Surface<'_>> = ext_ids
-                .iter()
-                .enumerate()
-                .filter_map(|(ei, &eid)| {
-                    let ext = self.instances.get(&eid)?;
-                    let o = &ext_states[ei];
-                    Some(Surface { now: &o.now, before: &o.before, base: &o.base, topology: &ext.topology })
-                })
-                .collect();
+            let ext_surfaces: Vec<Surface<'_>> = if ext_ids.is_empty() {
+                Vec::new()
+            } else {
+                ext_ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ei, &eid)| {
+                        let ext = self.instances.get(&eid)?;
+                        let o = &ext_states[ei];
+                        Some(Surface { now: &o.now, before: &o.before, base: &o.base, topology: &ext.topology })
+                    })
+                    .collect()
+            };
             {
-                let contact_iters =
-                    members.iter().map(|m| m.cloth.contact_iterations.clamp(1, 12) as usize).max().unwrap_or(3);
-                let contact_relax =
-                    members.iter().map(|m| m.cloth.contact_relaxation.clamp(0.1, 1.0)).fold(0.8f32, f32::min);
                 let mut coupled: Vec<CoupledBody<'_>> = members
                     .iter_mut()
                     .map(|m| CoupledBody {
                         particles: &mut m.instance.particles,
                         topology: &m.instance.topology,
+                        cache_id: m.id as u64,
+                        neighbours: Some(&m.instance.neighbours),
                         base: &m.instance.step_pose.positions,
                         thickness: m.cloth.thickness,
                         self_collision: m.cloth.self_collision,
@@ -956,42 +1209,92 @@ impl ClothSystem {
             for o in &mut ext_states {
                 std::mem::swap(&mut o.before, &mut o.now);
             }
-            for (m, to) in members.iter_mut().zip(step_targets) {
-                let inst = &mut m.instance;
-                let step = Step {
-                    dt: h,
-                    base: &inst.step_pose,
-                    from: inst.step_frame,
-                    to,
-                    colliders: &inst.mid_colliders,
-                    colliders_before: &inst.step_colliders,
-                    gravity: env.gravity,
-                    wind: &wind,
-                    surfaces: &[],
-                };
-                inst.particles.step_post_contacts(&inst.topology, &m.cloth, &step);
-                inst.particles.finish_step(&inst.step_pose);
-                inst.step_frame = to;
-                std::mem::swap(&mut inst.step_colliders, &mut inst.mid_colliders);
+            if run_parallel {
+                let m_ptr = members.as_mut_ptr() as usize;
+                let t_ref = &step_targets;
+                let wind_ref = &wind;
+                zengine_platform::JobSystem::get().parallel_for(members.len(), |i| {
+                    let m = unsafe { &mut *(m_ptr as *mut Member).add(i) };
+                    let to = t_ref[i];
+                    let inst = &mut m.instance;
+                    let step = Step {
+                        dt: h,
+                        base: &inst.step_pose,
+                        from: inst.step_frame,
+                        to,
+                        colliders: &inst.mid_colliders,
+                        colliders_before: &inst.step_colliders,
+                        gravity: env.gravity,
+                        wind: wind_ref,
+                        surfaces: &[],
+                    };
+                    inst.particles.step_post_contacts(&inst.topology, &m.cloth, &step);
+                    inst.particles.finish_step(&inst.step_pose);
+                    inst.step_frame = to;
+                    std::mem::swap(&mut inst.step_colliders, &mut inst.mid_colliders);
+                });
+            } else {
+                for (m, &to) in members.iter_mut().zip(&step_targets) {
+                    let inst = &mut m.instance;
+                    let step = Step {
+                        dt: h,
+                        base: &inst.step_pose,
+                        from: inst.step_frame,
+                        to,
+                        colliders: &inst.mid_colliders,
+                        colliders_before: &inst.step_colliders,
+                        gravity: env.gravity,
+                        wind: &wind,
+                        surfaces: &[],
+                    };
+                    inst.particles.step_post_contacts(&inst.topology, &m.cloth, &step);
+                    inst.particles.finish_step(&inst.step_pose);
+                    inst.step_frame = to;
+                    std::mem::swap(&mut inst.step_colliders, &mut inst.mid_colliders);
+                }
             }
         }
+        self.cluster_step_targets = step_targets;
         if let Some(first) = members.first_mut() {
             first.instance.others = ext_states;
         }
-        for mut m in members {
-            let total = m.instance.remainder + m.dt;
-            let left = total - steps as f32 * h;
-            m.instance.remainder = if wanted > steps { left % h } else { left.max(0.0) };
-            if !m.instance.particles.is_finite() {
-                m.instance.particles.reset(&m.instance.next_pose);
+        if run_parallel {
+            let m_ptr = members.as_mut_ptr() as usize;
+            zengine_platform::JobSystem::get().parallel_for(members.len(), |i| {
+                let m = unsafe { &mut *(m_ptr as *mut Member).add(i) };
+                let total = m.instance.remainder + m.dt;
+                let left = total - steps as f32 * h;
+                m.instance.remainder = if wanted > steps { left % h } else { left.max(0.0) };
+                if !m.instance.particles.is_finite() {
+                    m.instance.particles.reset(&m.instance.next_pose);
+                }
+                std::mem::swap(&mut m.instance.drawn, &mut m.instance.drawn_before);
+                m.instance.particles.blended(
+                    &m.instance.next_pose,
+                    (m.instance.remainder / h).clamp(0.0, 1.0),
+                    &mut m.instance.drawn,
+                );
+                m.instance.compute_finish(&m.cloth);
+            });
+        } else {
+            for m in &mut members {
+                let total = m.instance.remainder + m.dt;
+                let left = total - steps as f32 * h;
+                m.instance.remainder = if wanted > steps { left % h } else { left.max(0.0) };
+                if !m.instance.particles.is_finite() {
+                    m.instance.particles.reset(&m.instance.next_pose);
+                }
+                std::mem::swap(&mut m.instance.drawn, &mut m.instance.drawn_before);
+                m.instance.particles.blended(
+                    &m.instance.next_pose,
+                    (m.instance.remainder / h).clamp(0.0, 1.0),
+                    &mut m.instance.drawn,
+                );
+                m.instance.compute_finish(&m.cloth);
             }
-            std::mem::swap(&mut m.instance.drawn, &mut m.instance.drawn_before);
-            m.instance.particles.blended(
-                &m.instance.next_pose,
-                (m.instance.remainder / h).clamp(0.0, 1.0),
-                &mut m.instance.drawn,
-            );
-            let stepped = m.instance.finish(scene, &m.cloth, m.frame, steps);
+        }
+        for mut m in members {
+            let stepped = m.instance.commit_finish(scene, &m.cloth, m.frame, steps);
             m.instance.seen = self.updates;
             if let Some(c) = scene.get_as_mut::<Cloth>(m.id) {
                 c.commands.reset = false;

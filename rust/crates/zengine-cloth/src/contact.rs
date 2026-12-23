@@ -2,6 +2,7 @@
 //! surfaces of the cloths it lists as colliders, which do not yield to it: particles from triangles, and where chains
 //! span no surface, segments from segments. A contact keeps each side where it was when the step began.
 
+use zengine_core::FastMap;
 use zengine_math::Vec3;
 
 use crate::collide::{Contact, closest_on_segments};
@@ -26,6 +27,9 @@ pub(crate) struct Surface<'a> {
 pub(crate) struct CoupledBody<'a> {
     pub particles: &'a mut Particles,
     pub topology: &'a Topology,
+    /// Stable cache key for [`Neighbours`] (e.g. cloth component id; `0` falls back to topology pointer).
+    pub cache_id: u64,
+    pub neighbours: Option<&'a Neighbours>,
     pub base: &'a [Vec3],
     pub thickness: f32,
     pub self_collision: bool,
@@ -70,13 +74,13 @@ fn kept(posed: f32, thickness: f32, rest_overlap: bool) -> Option<f32> {
 
 /// Which particles each one is tied to, by a link or as corners of a triangle.
 #[derive(Default, Debug)]
-struct Neighbours {
+pub(crate) struct Neighbours {
     starts: Vec<u32>,
     list: Vec<u32>,
 }
 
 impl Neighbours {
-    fn of(t: &Topology) -> Neighbours {
+    pub(crate) fn of(t: &Topology) -> Neighbours {
         let mut pairs: Vec<(u32, u32)> = Vec::new();
         for l in &t.links {
             pairs.extend([(l.a, l.b), (l.b, l.a)]);
@@ -264,21 +268,37 @@ fn cubic_roots_01(c0: f32, c1: f32, c2: f32, c3: f32) -> ([f32; 4], usize) {
     };
     for w in knots[..nk].windows(2) {
         let (mut lo, mut hi) = (w[0], w[1]);
-        let (mut flo, fhi) = (eval(lo), eval(hi));
+        let (mut flo, mut fhi) = (eval(lo), eval(hi));
         if flo.abs() <= 1e-6 {
             push(lo);
         } else if flo * fhi <= 0.0 {
-            for _ in 0..24 {
-                let mid = 0.5 * (lo + hi);
-                let fm = eval(mid);
-                if flo * fm <= 0.0 {
-                    hi = mid;
+            // Safeguarded secant / bisection hybrid: converges in ~4-6 steps instead of 24 fixed bisections.
+            let mut x = 0.5 * (lo + hi);
+            for iter in 0..14 {
+                if hi - lo <= 1e-5 {
+                    break;
+                }
+                let denom = fhi - flo;
+                let cand = if (iter & 1) == 0 && denom.abs() > 1e-12 {
+                    let s = lo - flo * (hi - lo) / denom;
+                    if s > lo + 0.05 * (hi - lo) && s < hi - 0.05 * (hi - lo) { s } else { 0.5 * (lo + hi) }
                 } else {
-                    lo = mid;
+                    0.5 * (lo + hi)
+                };
+                x = cand;
+                let fm = eval(x);
+                if fm.abs() <= 1e-6 {
+                    break;
+                }
+                if flo * fm <= 0.0 {
+                    hi = x;
+                    fhi = fm;
+                } else {
+                    lo = x;
                     flo = fm;
                 }
             }
-            push(0.5 * (lo + hi));
+            push(x);
         }
     }
     if eval(1.0).abs() <= 1e-6 {
@@ -420,21 +440,35 @@ fn segment_push(
     (depth > 0.0).then_some((Push { normal, depth }, s, t))
 }
 
+/// Cached adjacency entry keyed by cloth id / topology signature.
+#[derive(Debug)]
+struct CachedNeighbours {
+    len: usize,
+    links: usize,
+    triangles: usize,
+    neighbours: Neighbours,
+}
+
 /// The scratch of a cloth (or coupled cluster) contact solve.
 #[derive(Default, Debug)]
 pub(crate) struct Contacts {
-    neighbours: Vec<Neighbours>,
+    neighbours_cache: FastMap<u64, CachedNeighbours>,
     triangles: Grid,
     triangle_list: Vec<Prim>,
     segments: Grid,
     segment_list: Vec<Prim>,
     boxes: Vec<Bounds>,
+    body_bounds: Vec<Bounds>,
+    active_body: Vec<bool>,
+    pair_table: Vec<Option<(f32, bool)>>,
     pairs: Vec<Pair>,
 }
 
 /// What a contact pass works with besides the particles.
 pub(crate) struct Pass<'a, 'b> {
     pub topology: &'a Topology,
+    pub cache_id: u64,
+    pub neighbours: Option<&'a Neighbours>,
     /// The animated pose at the end of the step.
     pub base: &'a [Vec3],
     pub surfaces: &'a [Surface<'b>],
@@ -451,6 +485,8 @@ impl Contacts {
         let mut body = [CoupledBody {
             particles,
             topology: pass.topology,
+            cache_id: pass.cache_id,
+            neighbours: pass.neighbours,
             base: pass.base,
             thickness: pass.thickness,
             self_collision: pass.itself,
@@ -458,39 +494,7 @@ impl Contacts {
             peers: &[],
             external_peers: &external_peers,
         }];
-        self.solve_coupled(&mut body, pass.surfaces, pass.dt);
-    }
-
-    /// Two-way (or mixed) cloth-vs-cloth solve over mutually interacting active bodies in `cluster` plus read-only
-    /// `external` surfaces.
-    pub(crate) fn solve_coupled(&mut self, cluster: &mut [CoupledBody<'_>], external: &[Surface<'_>], dt: f32) {
-        if cluster.is_empty() {
-            return;
-        }
-        if self.neighbours.len() != cluster.len() {
-            self.neighbours.resize_with(cluster.len(), Neighbours::default);
-        }
-        for (nb, body) in self.neighbours.iter_mut().zip(cluster.iter()) {
-            if nb.starts.len() != body.topology.len() + 1 {
-                *nb = Neighbours::of(body.topology);
-            }
-        }
-        let mut moved = Vec3::ZERO;
-        let mut total_particles = 0usize;
-        for body in cluster.iter() {
-            for (&a, &b) in body.particles.positions.iter().zip(&body.particles.start) {
-                moved += a - b;
-            }
-            total_particles += body.particles.positions.len();
-        }
-        let drift = moved / total_particles.max(1) as f32;
-        let world = World { surfaces: external, drift };
-        self.find(cluster, &world);
-        for _ in 0..ITERATIONS {
-            for &pair in &self.pairs {
-                resolve(cluster, &world, dt, pair, RELAXATION);
-            }
-        }
+        self.solve_coupled_tuned(&mut body, pass.surfaces, pass.dt, ITERATIONS, RELAXATION);
     }
 
     pub(crate) fn solve_coupled_tuned(
@@ -504,12 +508,27 @@ impl Contacts {
         if cluster.is_empty() {
             return;
         }
-        if self.neighbours.len() != cluster.len() {
-            self.neighbours.resize_with(cluster.len(), Neighbours::default);
-        }
-        for (nb, body) in self.neighbours.iter_mut().zip(cluster.iter()) {
-            if nb.starts.len() != body.topology.len() + 1 {
-                *nb = Neighbours::of(body.topology);
+        // Ensure cached Neighbours exist for any body that did not supply a prebuilt one.
+        for body in cluster.iter() {
+            if body.neighbours.is_some() {
+                continue;
+            }
+            let key = if body.cache_id != 0 { body.cache_id } else { body.topology as *const Topology as u64 };
+            let stale = self.neighbours_cache.get(&key).is_none_or(|c| {
+                c.len != body.topology.len()
+                    || c.links != body.topology.links.len()
+                    || c.triangles != body.topology.triangles.len()
+            });
+            if stale {
+                self.neighbours_cache.insert(
+                    key,
+                    CachedNeighbours {
+                        len: body.topology.len(),
+                        links: body.topology.links.len(),
+                        triangles: body.topology.triangles.len(),
+                        neighbours: Neighbours::of(body.topology),
+                    },
+                );
             }
         }
         let mut moved = Vec3::ZERO;
@@ -556,6 +575,7 @@ impl Contacts {
     fn find(&mut self, cluster: &[CoupledBody<'_>], world: &World) {
         let dyn_count = cluster.len() as u32;
         let bodies = dyn_count + world.surfaces.len() as u32;
+        let bodies_u = bodies as usize;
         let max_h = cluster.iter().map(|b| b.thickness).fold(0.0f32, f32::max);
         let any_self = cluster.iter().any(|b| b.self_collision && b.thickness > 0.0);
         let any_multi = dyn_count > 1 || !world.surfaces.is_empty();
@@ -563,9 +583,17 @@ impl Contacts {
         if max_h <= 0.0 || (!any_self && !any_multi) {
             return;
         }
+        // Precompute O(1) pair settings lookup table for inner grid query loops.
+        self.pair_table.clear();
+        self.pair_table.resize(cluster.len() * bodies_u, None);
+        for a in 0..dyn_count {
+            for b in 0..bodies {
+                self.pair_table[a as usize * bodies_u + b as usize] = Self::pair_settings(cluster, a, b);
+            }
+        }
         let mut edge_sum = 0.0f32;
         let mut edge_count = 0usize;
-        let mut max_motion = 0.0f32;
+        let mut max_motion_sq = 0.0f32;
         for (b, body) in cluster.iter().enumerate() {
             let b = b as u32;
             for &[u, v] in &body.topology.edges {
@@ -573,49 +601,50 @@ impl Contacts {
                 edge_count += 1;
             }
             for i in 0..body.topology.len() as u32 {
-                let m = (World::now(cluster, world.surfaces, b, i) - world.before(cluster, b, i)).length();
-                max_motion = max_motion.max(m);
+                let d = World::now(cluster, world.surfaces, b, i) - world.before(cluster, b, i);
+                max_motion_sq = max_motion_sq.max(d.dot(d));
             }
         }
+        let max_motion = max_motion_sq.sqrt();
         let mean = if edge_count > 0 { edge_sum / edge_count as f32 } else { 0.0 };
         let cell = mean.max(max_h + max_motion);
         let grow = Vec3::new(max_h, max_h, max_h);
-        let body_bounds: Vec<Bounds> = (0..bodies)
-            .map(|body| {
-                let empty = (Vec3::new(f32::MAX, f32::MAX, f32::MAX), Vec3::new(f32::MIN, f32::MIN, f32::MIN));
-                let (lo, hi) =
-                    (0..World::topology(cluster, world.surfaces, body).len() as u32).fold(empty, |acc, i| {
-                        let (a, b) = world.swept(cluster, body, [i]);
-                        (acc.0.min(a), acc.1.max(b))
-                    });
-                (lo - grow, hi + grow)
-            })
-            .collect();
+        self.body_bounds.clear();
+        self.body_bounds.reserve(bodies_u);
+        for body in 0..bodies {
+            let empty = (Vec3::new(f32::MAX, f32::MAX, f32::MAX), Vec3::new(f32::MIN, f32::MIN, f32::MIN));
+            let (lo, hi) = (0..World::topology(cluster, world.surfaces, body).len() as u32).fold(empty, |acc, i| {
+                let (a, b) = world.swept(cluster, body, [i]);
+                (acc.0.min(a), acc.1.max(b))
+            });
+            self.body_bounds.push((lo - grow, hi + grow));
+        }
 
         // A body participates if it collides with itself or overlaps at least one other body it interacts with.
-        let mut active_body = vec![false; bodies as usize];
+        self.active_body.clear();
+        self.active_body.resize(bodies_u, false);
         for a in 0..dyn_count {
             if cluster[a as usize].self_collision && cluster[a as usize].thickness > 0.0 {
-                active_body[a as usize] = true;
+                self.active_body[a as usize] = true;
             }
             for b in 0..bodies {
                 if a != b
-                    && Self::pair_settings(cluster, a, b).is_some()
-                    && overlap(&body_bounds[a as usize], &body_bounds[b as usize])
+                    && self.pair_table[a as usize * bodies_u + b as usize].is_some()
+                    && overlap(&self.body_bounds[a as usize], &self.body_bounds[b as usize])
                 {
-                    active_body[a as usize] = true;
-                    active_body[b as usize] = true;
+                    self.active_body[a as usize] = true;
+                    self.active_body[b as usize] = true;
                 }
             }
         }
-        if active_body.iter().all(|&x| !x) {
+        if self.active_body.iter().all(|&x| !x) {
             return;
         }
 
         self.triangle_list.clear();
         self.boxes.clear();
         for body in 0..bodies {
-            if !active_body[body as usize] {
+            if !self.active_body[body as usize] {
                 continue;
             }
             for (index, &corners) in World::topology(cluster, world.surfaces, body).triangles.iter().enumerate() {
@@ -632,7 +661,7 @@ impl Contacts {
         self.boxes.clear();
         if need_edges {
             for body in 0..bodies {
-                if !active_body[body as usize] {
+                if !self.active_body[body as usize] {
                     continue;
                 }
                 let topo = World::topology(cluster, world.surfaces, body);
@@ -645,27 +674,37 @@ impl Contacts {
             self.segments.build(cell, self.boxes.iter().copied());
         }
 
-        let (neighbours, pairs) = (&self.neighbours, &mut self.pairs);
+        let pair_table = &self.pair_table;
+        let neighbours_cache = &self.neighbours_cache;
+        let get_nb = |b: u32| -> Option<&Neighbours> {
+            let cb = &cluster[b as usize];
+            if let Some(nb) = cb.neighbours {
+                return Some(nb);
+            }
+            let key = if cb.cache_id != 0 { cb.cache_id } else { cb.topology as *const Topology as u64 };
+            neighbours_cache.get(&key).map(|c| &c.neighbours)
+        };
+        let pairs = &mut self.pairs;
         // Particles of each dynamic body against triangles.
         for body in 0..dyn_count {
-            if !active_body[body as usize] {
+            if !self.active_body[body as usize] {
                 continue;
             }
+            let nb = get_nb(body);
+            let row = body as usize * bodies_u;
             let len = cluster[body as usize].topology.len() as u32;
             for i in 0..len {
                 let (low, high) = world.swept(cluster, body, [i]);
                 let at = (low - grow, high + grow);
+                let wi = World::weight(cluster, body, i);
                 self.triangles.query(&at, |found| {
                     let t = self.triangle_list[found as usize];
-                    let Some((h, resolve_rest)) = Self::pair_settings(cluster, body, t.body) else { return };
+                    let Some((h, resolve_rest)) = pair_table[row + t.body as usize] else { return };
                     let c = World::topology(cluster, world.surfaces, t.body).triangles[t.index as usize];
-                    if body == t.body && c.iter().any(|&c| c == i || neighbours[body as usize].tied(i, c)) {
+                    if body == t.body && c.iter().any(|&c| c == i || nb.is_some_and(|n| n.tied(i, c))) {
                         return;
                     }
-                    if World::weight(cluster, body, i)
-                        + c.iter().map(|&c| World::weight(cluster, t.body, c)).sum::<f32>()
-                        <= 0.0
-                    {
+                    if wi + c.iter().map(|&c| World::weight(cluster, t.body, c)).sum::<f32>() <= 0.0 {
                         return;
                     }
                     let at_p = World::pose(cluster, world.surfaces, body, i);
@@ -694,32 +733,31 @@ impl Contacts {
             return;
         }
         for body in 0..dyn_count {
-            if !active_body[body as usize] {
+            if !self.active_body[body as usize] {
                 continue;
             }
+            let nb = get_nb(body);
+            let row = body as usize * bodies_u;
             let topo = cluster[body as usize].topology;
             for (e, &[i, j]) in topo.edges.iter().enumerate() {
                 let (low, high) = world.swept(cluster, body, [i, j]);
                 let at = (low - grow, high + grow);
+                let wij = World::weight(cluster, body, i) + World::weight(cluster, body, j);
                 self.segments.query(&at, |found| {
                     let s = self.segment_list[found as usize];
                     if s.body < dyn_count && (s.body, s.index) <= (body, e as u32) {
                         return;
                     }
-                    let Some((h, resolve_rest)) = Self::pair_settings(cluster, body, s.body) else { return };
+                    let Some((h, resolve_rest)) = pair_table[row + s.body as usize] else { return };
                     let other_topo = World::topology(cluster, world.surfaces, s.body);
                     let [k, l] = other_topo.edges[s.index as usize];
                     if body == s.body {
-                        let nb = &neighbours[body as usize];
-                        let tied = |a: u32, b: u32| a == b || nb.tied(a, b);
+                        let tied = |a: u32, b: u32| a == b || nb.is_some_and(|n| n.tied(a, b));
                         if tied(i, k) || tied(i, l) || tied(j, k) || tied(j, l) {
                             return;
                         }
                     }
-                    let weight = World::weight(cluster, body, i)
-                        + World::weight(cluster, body, j)
-                        + World::weight(cluster, s.body, k)
-                        + World::weight(cluster, s.body, l);
+                    let weight = wij + World::weight(cluster, s.body, k) + World::weight(cluster, s.body, l);
                     if weight <= 0.0 {
                         return;
                     }
