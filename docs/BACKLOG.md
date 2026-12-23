@@ -57,14 +57,6 @@
 
 ## Скриптинг C# и мост FFI
 
-### S-1. Мост FFI, кэш объектов и маршалинг
-
-Статус: открыто.
-
-- **S-1.1.** Убрать двойную блокировку и полный обход `describe()` на каждый вызов свойства/сервиса (`managed/ZEngine/Interop/Native.cs`, стр. 12–32, 71–133, 256–334; `zengine-engine/src/bridge/mod.rs`, стр. 179–188; `objects.rs`, стр. 47–95, 181–200, 702–844; `services.rs`, стр. 78–137, 290–295, 494–604; `systems.rs`, стр. 126, 362; `world.rs`, стр. 92–1232): кэшировать статические `prop_key`/`service_key` без `lock` + `Dictionary` в C# и глобального `Mutex` в Rust (плюс снизить накладные расходы `bridge()` — TLS `RefCell` + `Weak::upgrade` + `catch_unwind` на каждый вызов, а в `Native.Id` убрать лишний `s + "\0"`, синхронизировать доступ и снять жёсткий лимит 4096); добавить быстрый dispatch/ранний выход вместо обхода всех свойств `describe()` (починить `ptr::eq` или перейти на прямые индексы); перевести `prop_get_k` и read-only сервисы (`script.getFields`, `tile.get`, `p2d.connected`/`points`, `render.getBlock`, `cloth.getRefs`, `tf_get_*`) на `borrow()` без `get_as_mut`/COW-снимков; кэшировать `.vfx` в `vfx.get`/`vfx.has`; убрать аллокации `String`/`Vec` в `shader_set_global_*`, `nav_*`, `ecs_op(56)`, `comp_call`/`compute_call`, `blend_shapes` op 3, `scene_op`, `resources.find` и двойную пометку dirty в `tf_write_many`.
-- **S-1.2.** Исправить O(N²) подвисание кэша `GameObject.FromId` / `Component.FromId` (`managed/ZEngine/Core/GameObject.cs`, стр. 49–65; `Core/Component.cs`, стр. 214–224): использовать растущий watermark (как `Object.s_managedById`) вместо фиксированного `Count > 20000`, иначе при >20 000 живых объектов/компонентов каждый промах кэша делает 20 000+ синхронных FFI-вызовов.
-- **S-1.3.** Убрать heap-аллокации строк, JSON и Base64 на горячих путях FFI (`Native.cs`, стр. 26–68, 247–254; `Core/Shaders.cs`, стр. 16–142, 213–263; `Profiling/Profiler.cs`, стр. 162–212; `Core/GameObject.cs:100`; `Core/CommandBuffer.cs`, стр. 96–353; `Core/AssetData.cs`, стр. 57–95; `Timeline/Timeline.cs`, стр. 476–515; `Playables/Playables.cs`, стр. 388–515; `Core/ParticleSystem.cs`, стр. 44–86; `Scripting/Lifecycle.cs:277-288`; `EditorApi/EditorApi.cs:568-608`): добавить `stackalloc` в `Native.Utf8` (бьёт по `Shader.*`, `ComputeShader.*`, `ProfilerMarker`, `Audio.*`, `SetString`); сделать `CompareTag` без аллокации `string` и ускорить `Marshal_PtrToStringUTF8` через `MemoryMarshal`; перевести `CommandBuffer`, `MaterialPropertyBlock`, `ParticleSystem.Emit`, `Playables`, `TimelineRuntime.Update`, `gcStats` и `EditorHost.Tick`/`SyncEditModeInstances` на бинарные/dirty-пути без по-кадрового JSON и замыканий; перевести `Mesh.UploadMeshData` и `Native.VfsReadBytes` (включая загрузку `.dll`/`.pdb` в веб-плеере) на сырые байты без Base64.
-
 ### S-2. Диспетчеризация жизненного цикла, коллбэки и ECS-фасад
 
 Статус: открыто.

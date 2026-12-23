@@ -4,7 +4,7 @@ use std::ffi::{CStr, c_char};
 use std::ptr;
 
 use zengine_core::ObjectId;
-use zengine_ecs::{ComponentKind, Entity, EntityQueryDesc, QueryOptions, RenderMeshDesc};
+use zengine_ecs::{ComponentKind, Entity, EntityQueryDesc, QueryOptions};
 use zengine_script::NativeApi;
 
 use super::bridge;
@@ -260,19 +260,16 @@ unsafe extern "C" fn ecs_op(
                 let (mesh, material) = if !in_ptr.is_null() && in_len > 0 {
                     let bytes = unsafe { std::slice::from_raw_parts(in_ptr, in_len as usize) };
                     let mut parts = bytes.split(|&c| c == 0);
-                    let m = parts.next().and_then(|s| std::str::from_utf8(s).ok()).unwrap_or("").to_owned();
-                    let mat = parts.next().and_then(|s| std::str::from_utf8(s).ok()).unwrap_or("").to_owned();
+                    let m = parts.next().and_then(|s| std::str::from_utf8(s).ok()).unwrap_or("");
+                    let mat = parts.next().and_then(|s| std::str::from_utf8(s).ok()).unwrap_or("");
                     (m, mat)
                 } else {
-                    (String::new(), String::new())
+                    ("", "")
                 };
                 let layer = (b & 0xFFFF) as i16 as i32;
                 let cast_shadows = ((b >> 16) & 1) != 0;
                 let receive_shadows = ((b >> 17) & 1) != 0;
-                w.set_render_mesh(
-                    unpack_entity(a),
-                    RenderMeshDesc { mesh, material, layer, cast_shadows, receive_shadows },
-                ) as i64
+                w.set_render_mesh_ref(unpack_entity(a), mesh, material, layer, cast_shadows, receive_shadows) as i64
             }
             // 57: UPDATE_TRANSFORMS(world_id, a=since_version)
             57 => {

@@ -1,3 +1,4 @@
+using System;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -5,7 +6,7 @@ using ZEngine.Interop;
 
 namespace ZEngine
 {
-    public sealed class ParticleSystem : Behaviour
+    public sealed unsafe class ParticleSystem : Behaviour
     {
         public struct EmitParams
         {
@@ -40,6 +41,35 @@ namespace ZEngine
             public void ResetStartColor() => _hasStartColor = false;
             public void ResetRotation() => _hasRotation = false;
             public void ResetAngularVelocity() => _hasAngularVelocity = false;
+
+            internal void WriteBinary(uint compId, int count, Span<byte> dst)
+            {
+                uint flags = (_hasPosition ? 1u : 0u)
+                    | (_hasVelocity ? 2u : 0u)
+                    | (_hasStartLifetime ? 4u : 0u)
+                    | (_hasStartSize ? 8u : 0u)
+                    | (_hasStartColor ? 16u : 0u)
+                    | (_hasRotation ? 32u : 0u)
+                    | (_hasAngularVelocity ? 64u : 0u)
+                    | (applyShapeToPosition ? 128u : 0u);
+                BitConverter.TryWriteBytes(dst.Slice(0, 4), compId);
+                BitConverter.TryWriteBytes(dst.Slice(4, 4), count);
+                BitConverter.TryWriteBytes(dst.Slice(8, 4), flags);
+                BitConverter.TryWriteBytes(dst.Slice(12, 4), _position.x);
+                BitConverter.TryWriteBytes(dst.Slice(16, 4), _position.y);
+                BitConverter.TryWriteBytes(dst.Slice(20, 4), _position.z);
+                BitConverter.TryWriteBytes(dst.Slice(24, 4), _velocity.x);
+                BitConverter.TryWriteBytes(dst.Slice(28, 4), _velocity.y);
+                BitConverter.TryWriteBytes(dst.Slice(32, 4), _velocity.z);
+                BitConverter.TryWriteBytes(dst.Slice(36, 4), _startLifetime);
+                BitConverter.TryWriteBytes(dst.Slice(40, 4), _startSize);
+                BitConverter.TryWriteBytes(dst.Slice(44, 4), _startColor.r);
+                BitConverter.TryWriteBytes(dst.Slice(48, 4), _startColor.g);
+                BitConverter.TryWriteBytes(dst.Slice(52, 4), _startColor.b);
+                BitConverter.TryWriteBytes(dst.Slice(56, 4), _startColor.a);
+                BitConverter.TryWriteBytes(dst.Slice(60, 4), _rotation);
+                BitConverter.TryWriteBytes(dst.Slice(64, 4), _angularVelocity);
+            }
 
             internal string ToJson()
             {
@@ -83,7 +113,17 @@ namespace ZEngine
         public void Stop(bool clear = false) => Native.Call(id, "Stop", "", clear ? 1f : 0f);
         public void Clear() => Native.Call(id, "Clear");
         public void Emit(int count) => Native.Call(id, "Emit", "", count);
-        public void Emit(EmitParams emitParams, int count) => Native.Call(id, "Emit", emitParams.ToJson(), count);
+        public void Emit(EmitParams emitParams, int count)
+        {
+            if (Native.Api.BinaryOp != null)
+            {
+                byte* buf = stackalloc byte[68];
+                emitParams.WriteBinary(id, count, new Span<byte>(buf, 68));
+                Native.Api.BinaryOp(5, null, null, buf, 68, null, 0);
+                return;
+            }
+            Native.Call(id, "Emit", emitParams.ToJson(), count);
+        }
 
         public float emissionRate { get => Native.GetFloat(id, "rate", 20f); set => Native.SetFloat(id, "rate", value); }
         public float duration { get => Native.GetFloat(id, "duration", 5f); set => Native.SetFloat(id, "duration", value); }

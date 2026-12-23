@@ -211,10 +211,16 @@ namespace ZEngine
             if (comp is null) return null;
             comp.id = compId;
             comp.goId = go;
-            if (s_cache.Count > 20000) Prune();
+            if (s_cache.Count >= s_pruneAt)
+            {
+                Prune();
+                s_pruneAt = Math.Max(20000, s_cache.Count * 2);
+            }
             s_cache[compId] = comp;
             return comp;
         }
+
+        static int s_pruneAt = 20000;
 
         static void Prune()
         {
@@ -248,6 +254,7 @@ namespace ZEngine
         internal static void ClearCache()
         {
             s_cache.Clear();
+            s_pruneAt = 20000;
             s_scripts.Clear();
             s_prefabComponents.Clear();
         }
@@ -424,7 +431,10 @@ namespace ZEngine
             => Native.Service("render.setBlock", id.ToString(System.Globalization.CultureInfo.InvariantCulture), block?.ToJson() ?? "{}");
         public void GetPropertyBlock(MaterialPropertyBlock block)
             => block.FromJson(Native.ServiceStringLarge("render.getBlock", id.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-        public bool HasPropertyBlock() => Native.ServiceStringLarge("render.getBlock", id.ToString(System.Globalization.CultureInfo.InvariantCulture)) is { Length: > 2 };
+        public unsafe bool HasPropertyBlock()
+            => Native.Api.BinaryOp != null
+                ? Native.Api.BinaryOp(6, null, null, null, unchecked((int)id), null, 0) != 0
+                : Native.ServiceStringLarge("render.getBlock", id.ToString(System.Globalization.CultureInfo.InvariantCulture)) is { Length: > 2 };
         // Keywords enabled for this renderer only (in addition to the material's and the global ones).
         public void EnableKeyword(string keyword) => Native.Service("render.keyword", id.ToString(System.Globalization.CultureInfo.InvariantCulture), keyword + "|1");
         public void DisableKeyword(string keyword) => Native.Service("render.keyword", id.ToString(System.Globalization.CultureInfo.InvariantCulture), keyword + "|0");

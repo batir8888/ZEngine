@@ -1,5 +1,7 @@
 using System;
-using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace ZEngine.Interop
@@ -9,33 +11,56 @@ namespace ZEngine.Interop
     {
         internal static NativeApi Api;
 
-        static readonly Dictionary<string, byte[]> s_cache = new();
+        static readonly ConcurrentDictionary<string, byte[]> s_cache = new(StringComparer.Ordinal);
 
-        // UTF-8 + NUL, cached (for identifiers such as type and property names).
+        // UTF-8 + NUL, cached without lock contention (for identifiers such as type and property names).
         internal static byte[] Id(string s)
         {
-            if (!s_cache.TryGetValue(s, out byte[]? b))
-            {
-                b = Encoding.UTF8.GetBytes(s + "\0");
-                if (s_cache.Count < 4096) s_cache[s] = b;
-            }
+            if (s_cache.TryGetValue(s, out byte[]? b)) return b;
+            b = Utf8(s);
+            s_cache.TryAdd(s, b);
             return b;
         }
 
-        static readonly byte[] s_empty = { 0 };
+        internal static readonly byte[] s_empty = { 0 };
         internal static byte[] Utf8(string s)
         {
-            if (s.Length == 0) return s_empty;
+            if (string.IsNullOrEmpty(s)) return s_empty;
             var b = new byte[Encoding.UTF8.GetByteCount(s) + 1];   // one allocation, NUL-terminated (no "s + \0" string first)
             Encoding.UTF8.GetBytes(s, b);
             return b;
+        }
+
+        // Encodes `s` + NUL terminator into `dst` on the stack without allocating when it fits.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool TryUtf8(string? s, Span<byte> dst)
+        {
+            if (string.IsNullOrEmpty(s))
+            {
+                dst[0] = 0;
+                return true;
+            }
+            if (s.Length * 3 + 1 <= dst.Length)
+            {
+                int n = Encoding.UTF8.GetBytes(s, dst);
+                dst[n] = 0;
+                return true;
+            }
+            int need = Encoding.UTF8.GetByteCount(s);
+            if (need < dst.Length)
+            {
+                Encoding.UTF8.GetBytes(s, dst);
+                dst[need] = 0;
+                return true;
+            }
+            return false;
         }
 
         internal static string Read(delegate* unmanaged[Cdecl]<uint, byte*, int, int> fn, uint id)
         {
             byte* buf = stackalloc byte[256];
             int n = fn(id, buf, 256);
-            if (n < 256) return Encoding.UTF8.GetString(buf, n);
+            if (n < 256) return n <= 0 ? string.Empty : Encoding.UTF8.GetString(buf, n);
             byte[] big = new byte[n + 1];
             fixed (byte* p = big) fn(id, p, big.Length);
             return Encoding.UTF8.GetString(big, 0, n);
@@ -60,24 +85,29 @@ namespace ZEngine.Interop
 
         internal static string FromUtf8(byte* p) => p == null ? string.Empty : Marshal_PtrToStringUTF8(p);
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static string Marshal_PtrToStringUTF8(byte* p)
         {
-            int len = 0;
-            while (p[len] != 0) len++;
-            return Encoding.UTF8.GetString(p, len);
+            ReadOnlySpan<byte> span = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(p);
+            return span.Length == 0 ? string.Empty : Encoding.UTF8.GetString(span);
         }
 
         // ---- property helpers --------------------------------------------------
-        static readonly Dictionary<string, int> s_propKeys = new();
+        static readonly ConcurrentDictionary<string, int> s_propKeys = new(StringComparer.Ordinal);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static int PropKey(string name)
         {
-            lock (s_propKeys)
-            {
-                if (s_propKeys.TryGetValue(name, out int key)) return key;
-                fixed (byte* n = Id(name)) key = Api.PropKey(n);
-                if (key >= 0 && s_propKeys.Count < 4096) s_propKeys[name] = key;
-                return key;
-            }
+            if (s_propKeys.TryGetValue(name, out int key)) return key;
+            return PropKeySlow(name);
+        }
+        static int PropKeySlow(string name)
+        {
+            int key;
+            byte* stack = stackalloc byte[128];
+            if (TryUtf8(name, new Span<byte>(stack, 128))) key = Api.PropKey(stack);
+            else fixed (byte* n = Utf8(name)) key = Api.PropKey(n);
+            if (key >= 0) s_propKeys.TryAdd(name, key);
+            return key;
         }
         internal static float GetFloat(uint comp, string name, float def = 0f)
         {
@@ -110,17 +140,22 @@ namespace ZEngine.Interop
             Api.PropSetK(comp, PropKey(name), 2, null, v ? 1 : 0, null);
         }
         // Engine services by interned key (falling back to N_EngineCall when unavailable).
-        static readonly Dictionary<string, int> s_serviceKeys = new();
+        static readonly ConcurrentDictionary<string, int> s_serviceKeys = new(StringComparer.Ordinal);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static int ServiceKey(string service)
         {
             if (Api.ServiceKey == null) return -1;
-            lock (s_serviceKeys)
-            {
-                if (s_serviceKeys.TryGetValue(service, out int key)) return key;
-                fixed (byte* s = Id(service)) key = Api.ServiceKey(s);
-                if (key >= 0 && s_serviceKeys.Count < 4096) s_serviceKeys[service] = key;
-                return key;
-            }
+            if (s_serviceKeys.TryGetValue(service, out int key)) return key;
+            return ServiceKeySlow(service);
+        }
+        static int ServiceKeySlow(string service)
+        {
+            int key;
+            byte* stack = stackalloc byte[128];
+            if (TryUtf8(service, new Span<byte>(stack, 128))) key = Api.ServiceKey(stack);
+            else fixed (byte* s = Utf8(service)) key = Api.ServiceKey(s);
+            if (key >= 0) s_serviceKeys.TryAdd(service, key);
+            return key;
         }
         static int CallService(string service, byte* x, byte* y, float f, float* r, byte* buf, int cap)
         {
@@ -135,18 +170,36 @@ namespace ZEngine.Interop
         {
             if (key < 0 || Api.ServiceK == null) return 0f;
             float r = f;
+            byte* sx = stackalloc byte[256];
+            byte* sy = stackalloc byte[128];
+            if (TryUtf8(a1, new Span<byte>(sx, 256)) && TryUtf8(a2, new Span<byte>(sy, 128)))
+            {
+                Api.ServiceK(key, sx, sy, f, &r, null, 0);
+                return r;
+            }
             fixed (byte* x = Utf8(a1))
             fixed (byte* y = Utf8(a2)) Api.ServiceK(key, x, y, f, &r, null, 0);
             return r;
         }
         internal static bool Service(string service, string a1 = "", string a2 = "", float f = 0f)
         {
+            byte* sx = stackalloc byte[256];
+            byte* sy = stackalloc byte[256];
+            if (TryUtf8(a1, new Span<byte>(sx, 256)) && TryUtf8(a2, new Span<byte>(sy, 256)))
+                return CallService(service, sx, sy, f, null, null, 0) != 0;
             fixed (byte* x = Utf8(a1))
             fixed (byte* y = Utf8(a2)) return CallService(service, x, y, f, null, null, 0) != 0;
         }
         internal static float ServiceFloat(string service, string a1 = "", float f = 0f)
         {
             float r = f;
+            byte* sx = stackalloc byte[256];
+            if (TryUtf8(a1, new Span<byte>(sx, 256)))
+            {
+                byte zero = 0;
+                CallService(service, sx, &zero, f, &r, null, 0);
+                return r;
+            }
             fixed (byte* x = Utf8(a1))
             fixed (byte* y = s_empty) CallService(service, x, y, f, &r, null, 0);
             return r;
@@ -154,13 +207,18 @@ namespace ZEngine.Interop
         internal static string ServiceString(string service, string a1 = "", string a2 = "")
         {
             byte* buf = stackalloc byte[1024];
+            byte* sx = stackalloc byte[256];
+            byte* sy = stackalloc byte[256];
             int n;
-            fixed (byte* x = Utf8(a1))
-            fixed (byte* y = Utf8(a2)) n = CallService(service, x, y, 0f, null, buf, 1024);
+            if (TryUtf8(a1, new Span<byte>(sx, 256)) && TryUtf8(a2, new Span<byte>(sy, 256)))
+                n = CallService(service, sx, sy, 0f, null, buf, 1024);
+            else
+                fixed (byte* x = Utf8(a1))
+                fixed (byte* y = Utf8(a2)) n = CallService(service, x, y, 0f, null, buf, 1024);
             if (n == 0) return a2;
-            int len = 0;
-            while (len < 1023 && buf[len] != 0) len++;
-            return Encoding.UTF8.GetString(buf, len);
+            int len = new ReadOnlySpan<byte>(buf, 1023).IndexOf((byte)0);
+            if (len < 0) len = 1023;
+            return len == 0 ? string.Empty : Encoding.UTF8.GetString(buf, len);
         }
 
         // Editor commands may mutate assets. Fetch a larger response from the
@@ -193,22 +251,34 @@ namespace ZEngine.Interop
         {
             int key = Api.ServiceK != null ? ServiceKey(service) : -1;
             byte[]? s = key < 0 ? Id(service) : null;
-            byte[] x = Utf8(a1), y = Utf8(a2);
+            byte* sx = stackalloc byte[256];
+            byte* sy = stackalloc byte[256];
+            bool sxOk = TryUtf8(a1, new Span<byte>(sx, 256));
+            bool syOk = TryUtf8(a2, new Span<byte>(sy, 256));
+            byte[]? hx = sxOk ? null : Utf8(a1);
+            byte[]? hy = syOk ? null : Utf8(a2);
             byte[] buf = s_largeReply ??= new byte[4096];   // reused between calls (grows to the largest reply)
             while (true)
             {
                 int cap = buf.Length;
                 buf[0] = 0;   // a reply that writes nothing reads as empty
                 int n;
-                fixed (byte* px = x)
-                fixed (byte* py = y)
+                fixed (byte* fhx = hx)
+                fixed (byte* fhy = hy)
                 fixed (byte* pb = buf)
                 {
+                    byte* px = sxOk ? sx : fhx;
+                    byte* py = syOk ? sy : fhy;
                     if (key >= 0) n = Api.ServiceK(key, px, py, 0f, null, pb, cap);
                     else fixed (byte* ps = s) n = Api.EngineCall(ps, px, py, 0f, null, pb, cap);
                 }
                 if (n == 0) return "";
-                if (n <= cap || cap >= (64 << 20)) return Encoding.UTF8.GetString(buf, 0, Array.IndexOf(buf, (byte)0) is int z && z >= 0 ? z : cap);
+                if (n <= cap || cap >= (64 << 20))
+                {
+                    int z = buf.AsSpan(0, cap).IndexOf((byte)0);
+                    int len = z >= 0 ? z : cap;
+                    return len == 0 ? "" : Encoding.UTF8.GetString(buf, 0, len);
+                }
                 buf = s_largeReply = new byte[n + 1];
             }
         }
@@ -223,23 +293,30 @@ namespace ZEngine.Interop
             if (Api.ServiceK == null && Api.EngineCall == null) return null;
             int key = Api.ServiceK != null ? ServiceKey("fs.readText") : -1;
             byte[]? s = key < 0 ? Id("fs.readText") : null;
-            byte[] x = Utf8(path);
+            byte* sx = stackalloc byte[512];
+            bool sxOk = TryUtf8(path, new Span<byte>(sx, 512));
+            byte[]? hx = sxOk ? null : Utf8(path);
             byte[] buf = s_largeReply ??= new byte[4096];
+            byte zero = 0;
             while (true)
             {
                 int cap = buf.Length;
                 buf[0] = 0;
                 int n;
-                fixed (byte* px = x)
-                fixed (byte* py = s_empty)
+                fixed (byte* fhx = hx)
                 fixed (byte* pb = buf)
                 {
-                    if (key >= 0) n = Api.ServiceK(key, px, py, 0f, null, pb, cap);
-                    else fixed (byte* ps = s) n = Api.EngineCall(ps, px, py, 0f, null, pb, cap);
+                    byte* px = sxOk ? sx : fhx;
+                    if (key >= 0) n = Api.ServiceK(key, px, &zero, 0f, null, pb, cap);
+                    else fixed (byte* ps = s) n = Api.EngineCall(ps, px, &zero, 0f, null, pb, cap);
                 }
                 if (n == 0) return null;
                 if (n <= cap || cap >= (64 << 20))
-                    return Encoding.UTF8.GetString(buf, 0, Array.IndexOf(buf, (byte)0) is int z && z >= 0 ? z : cap);
+                {
+                    int z = buf.AsSpan(0, cap).IndexOf((byte)0);
+                    int len = z >= 0 ? z : cap;
+                    return len == 0 ? "" : Encoding.UTF8.GetString(buf, 0, len);
+                }
                 buf = s_largeReply = new byte[n + 1];
             }
         }
@@ -247,6 +324,39 @@ namespace ZEngine.Interop
         internal static byte[]? VfsReadBytes(string path)
         {
             if (System.IO.File.Exists(path)) return System.IO.File.ReadAllBytes(path);
+            if (Api.BinaryOp != null)
+            {
+                byte[] scratch = s_largeReply ??= new byte[4096];
+                byte* sx = stackalloc byte[512];
+                int len;
+                if (TryUtf8(path, new Span<byte>(sx, 512)))
+                {
+                    fixed (byte* pb = scratch)
+                        len = Api.BinaryOp(0, sx, null, null, 0, pb, scratch.Length);
+                }
+                else
+                {
+                    fixed (byte* px = Utf8(path))
+                    fixed (byte* pb = scratch)
+                        len = Api.BinaryOp(0, px, null, null, 0, pb, scratch.Length);
+                }
+                if (len < 0) return null;
+                if (len == 0) return Array.Empty<byte>();
+                byte[] result = GC.AllocateUninitializedArray<byte>(len);
+                if (len <= scratch.Length)
+                {
+                    Buffer.BlockCopy(scratch, 0, result, 0, len);
+                }
+                else
+                {
+                    fixed (byte* dst = result)
+                    {
+                        if (Api.BinaryOp(10, null, null, null, 0, dst, len) != len)
+                            return null;
+                    }
+                }
+                return result;
+            }
             if (Api.ServiceK == null && Api.EngineCall == null) return null;
             string b64 = ServiceStringLarge("fs.readBase64", path);
             if (b64.Length == 0) return null;
@@ -269,6 +379,13 @@ namespace ZEngine.Interop
         internal static float ServiceValue(string service, string a1, string a2, float fallback = 0f)
         {
             float r = fallback;
+            byte* sx = stackalloc byte[256];
+            byte* sy = stackalloc byte[256];
+            if (TryUtf8(a1, new Span<byte>(sx, 256)) && TryUtf8(a2, new Span<byte>(sy, 256)))
+            {
+                CallService(service, sx, sy, 0f, &r, null, 0);
+                return r;
+            }
             fixed (byte* x = Utf8(a1))
             fixed (byte* y = Utf8(a2)) CallService(service, x, y, 0f, &r, null, 0);
             return r;
@@ -300,12 +417,23 @@ namespace ZEngine.Interop
         }
         internal static bool Call(uint comp, string method, string arg = "", float f = 0f)
         {
+            byte* sa = stackalloc byte[256];
+            if (TryUtf8(arg, new Span<byte>(sa, 256)))
+            {
+                fixed (byte* m = Id(method)) return Api.CompCall(comp, m, sa, f, null) != 0;
+            }
             fixed (byte* m = Id(method))
             fixed (byte* a = Utf8(arg)) return Api.CompCall(comp, m, a, f, null) != 0;
         }
         internal static float CallFloat(uint comp, string method, string arg = "", float def = 0f)
         {
             float r = def;
+            byte* sa = stackalloc byte[256];
+            if (TryUtf8(arg, new Span<byte>(sa, 256)))
+            {
+                fixed (byte* m = Id(method)) Api.CompCall(comp, m, sa, 0f, &r);
+                return r;
+            }
             fixed (byte* m = Id(method))
             fixed (byte* a = Utf8(arg)) Api.CompCall(comp, m, a, 0f, &r);
             return r;
@@ -314,7 +442,9 @@ namespace ZEngine.Interop
         {
             byte* buf = stackalloc byte[256];
             int n;
-            fixed (byte* m = Id(method)) n = Api.CompQueryString(comp, m, buf, 256);
+            byte* sm = stackalloc byte[128];
+            if (TryUtf8(method, new Span<byte>(sm, 128))) n = Api.CompQueryString(comp, sm, buf, 256);
+            else fixed (byte* m = Utf8(method)) n = Api.CompQueryString(comp, m, buf, 256);
             return n <= 0 ? string.Empty : Encoding.UTF8.GetString(buf, Math.Min(n, 255));
         }
         internal static string GetString(uint comp, string name)
@@ -323,14 +453,21 @@ namespace ZEngine.Interop
             byte* buf = stackalloc byte[512];
             int len = Api.PropGetK(comp, key, 5, null, null, buf, 512);
             if (len < 0) return string.Empty;
-            if (len < 512) return Encoding.UTF8.GetString(buf, len);
+            if (len < 512) return len == 0 ? string.Empty : Encoding.UTF8.GetString(buf, len);
             byte[] big = new byte[len + 1];
             fixed (byte* p = big) Api.PropGetK(comp, key, 5, null, null, p, big.Length);
             return Encoding.UTF8.GetString(big, 0, len);
         }
         internal static void SetString(uint comp, string name, string v)
         {
-            fixed (byte* s = Utf8(v)) Api.PropSetK(comp, PropKey(name), 5, null, 0, s);
+            int key = PropKey(name);
+            byte* sv = stackalloc byte[256];
+            if (TryUtf8(v, new Span<byte>(sv, 256)))
+            {
+                Api.PropSetK(comp, key, 5, null, 0, sv);
+                return;
+            }
+            fixed (byte* s = Utf8(v)) Api.PropSetK(comp, key, 5, null, 0, s);
         }
     }
 }

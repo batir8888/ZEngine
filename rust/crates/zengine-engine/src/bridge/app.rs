@@ -356,12 +356,6 @@ unsafe extern "C" fn compute_call(
         if op == 9 {
             return with_renderer(|r| r.compute_shaders()).unwrap_or(false) as i32;
         }
-        // SAFETY: NUL-terminated strings.
-        let (mut shader, name) = unsafe { (text(s1), text(s2)) };
-        let mut db = e.db().borrow_mut();
-        if shader.contains('/') || shader.contains('.') {
-            shader = db.ref_from_path(&shader);
-        }
         let int = |i: usize| -> i32 {
             // SAFETY: `n_ints` ints.
             if ints.is_null() || i as i32 >= n_ints { 0 } else { unsafe { *ints.add(i) } }
@@ -371,6 +365,76 @@ unsafe extern "C" fn compute_call(
             if p.is_null() || n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p, n) } }
         };
         let data_len = bytes.max(0) as usize;
+        // Fast path for buffer, readback and RTAS ops that do not touch shader assets or `s1`/`s2`.
+        match op {
+            5 => return with_renderer(|r| r.compute_create_buffer(int(0), int(1))).unwrap_or(-1),
+            6 => {
+                return with_renderer(|r| {
+                    r.compute_set_data(int(0), raw(data.cast(), data_len), int(1).max(0) as usize) as i32
+                })
+                .unwrap_or(-1);
+            }
+            7 => {
+                let buf: &mut [u8] = if data.is_null() || data_len == 0 {
+                    &mut []
+                } else {
+                    // SAFETY: `bytes` writable bytes.
+                    unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), data_len) }
+                };
+                return with_renderer(|r| r.compute_get_data(int(0), buf, int(1).max(0) as usize) as i32).unwrap_or(-1);
+            }
+            8 => {
+                return with_renderer(|r| {
+                    r.compute_release_buffer(int(0));
+                    1
+                })
+                .unwrap_or(-1);
+            }
+            11 => return with_renderer(|r| r.rtas_create(int(0) != 0, int(1) as u32)).unwrap_or(-1),
+            12 => {
+                return with_renderer(|r| {
+                    r.rtas_release(int(0));
+                    1
+                })
+                .unwrap_or(-1);
+            }
+            14 => {
+                return with_renderer(|r| {
+                    r.rtas_remove(int(0), int(1), int(2) as u32);
+                    1
+                })
+                .unwrap_or(-1);
+            }
+            16 => {
+                return with_renderer(|r| {
+                    r.rtas_clear(int(0));
+                    1
+                })
+                .unwrap_or(-1);
+            }
+            18 => return with_renderer(|r| r.rtas_instance_count(int(0)) as i32).unwrap_or(-1),
+            19 => return with_renderer(|r| r.ray_tracing() as i32).unwrap_or(-1),
+            20 => {
+                return with_renderer(|r| r.compute_read_start(int(0), int(1).max(0) as usize, int(2).max(0) as usize))
+                    .unwrap_or(-1);
+            }
+            21 => {
+                let buf: &mut [u8] = if data.is_null() || data_len == 0 {
+                    &mut []
+                } else {
+                    // SAFETY: `bytes` writable bytes.
+                    unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), data_len) }
+                };
+                return with_renderer(|r| r.compute_read_poll(int(0), buf, int(1) != 0)).unwrap_or(-1);
+            }
+            _ => {}
+        }
+        // SAFETY: NUL-terminated strings.
+        let (mut shader, name) = unsafe { (super::cstr_cow(s1), super::cstr_cow(s2)) };
+        let mut db = e.db().borrow_mut();
+        if shader.contains('/') || shader.contains('.') {
+            shader = std::borrow::Cow::Owned(db.ref_from_path(&shader));
+        }
         with_renderer(|r| match op {
             0 => r.compute_find_kernel(&mut db, &shader, &name),
             1 => {
@@ -386,21 +450,6 @@ unsafe extern "C" fn compute_call(
                 1
             }
             4 => r.compute_dispatch(&mut db, &shader, int(0), int(1) as u32, int(2) as u32, int(3) as u32) as i32,
-            5 => r.compute_create_buffer(int(0), int(1)),
-            6 => r.compute_set_data(int(0), raw(data.cast(), data_len), int(1).max(0) as usize) as i32,
-            7 => {
-                let buf: &mut [u8] = if data.is_null() || data_len == 0 {
-                    &mut []
-                } else {
-                    // SAFETY: `bytes` writable bytes.
-                    unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), data_len) }
-                };
-                r.compute_get_data(int(0), buf, int(1).max(0) as usize) as i32
-            }
-            8 => {
-                r.compute_release_buffer(int(0));
-                1
-            }
             10 => match (out.is_null(), r.compute_thread_group_size(&mut db, &shader, int(0))) {
                 (false, Some(g)) => {
                     // SAFETY: room for three ints.
@@ -413,19 +462,9 @@ unsafe extern "C" fn compute_call(
                 }
                 _ => 0,
             },
-            // Ray tracing acceleration structures (ints: id first).
-            11 => r.rtas_create(int(0) != 0, int(1) as u32),
-            12 => {
-                r.rtas_release(int(0));
-                1
-            }
             13 => {
                 let mut scene = e.scene().borrow_mut();
                 r.rtas_add_renderer(&mut db, &mut scene, int(0), int(1) as u32, int(2) as u8, int(3) as u32)
-            }
-            14 => {
-                r.rtas_remove(int(0), int(1), int(2) as u32);
-                1
             }
             15 => {
                 let mut scene = e.scene().borrow_mut();
@@ -437,25 +476,7 @@ unsafe extern "C" fn compute_call(
                 r.rtas_update(&mut db, &mut scene, int(0), int(1) as u32, mask, id);
                 1
             }
-            16 => {
-                r.rtas_clear(int(0));
-                1
-            }
             17 => r.rtas_build(&mut db, &mut e.scene().borrow_mut(), int(0)) as i32,
-            18 => r.rtas_instance_count(int(0)) as i32,
-            19 => r.ray_tracing() as i32,
-            // Reads that do not wait for the GPU (AsyncGPUReadback): start (ints: buffer, offset, length) gives an
-            // id, poll (ints: id, wait) fills `data` with 1, or tells 0 while the copy runs and -1 when it failed.
-            20 => r.compute_read_start(int(0), int(1).max(0) as usize, int(2).max(0) as usize),
-            21 => {
-                let buf: &mut [u8] = if data.is_null() || data_len == 0 {
-                    &mut []
-                } else {
-                    // SAFETY: `bytes` writable bytes.
-                    unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), data_len) }
-                };
-                r.compute_read_poll(int(0), buf, int(1) != 0)
-            }
             _ => -1,
         })
         .unwrap_or(-1)

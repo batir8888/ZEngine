@@ -298,7 +298,7 @@ fn managed_service_names_have_rust_handlers() {
     for s in &services {
         let quoted = format!("\"{s}\"");
         let found = if let Some((_, op)) = s.split_once('.')
-            && matches!(s.split('.').next(), Some("prefs" | "uitk" | "p2d" | "tile" | "nav" | "editor"))
+            && matches!(s.split('.').next(), Some("prefs" | "uitk" | "p2d" | "tile" | "nav" | "editor" | "profiler"))
         {
             rust_src.contains(&quoted) || rust_src.contains(&format!("\"{op}\""))
         } else {

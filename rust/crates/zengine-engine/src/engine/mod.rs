@@ -90,6 +90,8 @@ type SharedHook = dyn Fn(&Engine);
 
 thread_local! {
     static CURRENT: RefCell<Weak<Engine>> = const { RefCell::new(Weak::new()) };
+    /// Fast non-owning pointer to the thread's current live `Engine`; cleared at the start of `Drop::drop`.
+    static CURRENT_PTR: Cell<*const Engine> = const { Cell::new(std::ptr::null()) };
 }
 
 pub type CameraCommandBuffers = FastMap<ObjectId, Vec<(CameraEvent, Arc<CommandBuffer>)>>;
@@ -323,13 +325,41 @@ impl Engine {
     }
 
     /// The thread's current engine (C++ `Engine::Get()`): what the C# bridge's `extern "C"` functions use.
+    #[inline]
     pub fn current() -> Option<Rc<Engine>> {
+        let ptr = CURRENT_PTR.with(Cell::get);
+        if !ptr.is_null() {
+            // SAFETY: `CURRENT_PTR` is only set from a live `Rc<Engine>` (strong_count > 0) and cleared at the very
+            // beginning of `Drop for Engine`.
+            return Some(unsafe {
+                Rc::increment_strong_count(ptr);
+                Rc::from_raw(ptr)
+            });
+        }
         CURRENT.with(|c| c.borrow().upgrade())
+    }
+
+    /// Runs `f` with the thread's current engine without `RefCell` borrow or `Weak::upgrade` overhead.
+    #[inline]
+    pub fn with_current<R>(f: impl FnOnce(&Engine) -> R) -> Option<R> {
+        let ptr = CURRENT_PTR.with(Cell::get);
+        if !ptr.is_null() {
+            // SAFETY: see `Engine::current`. Holding an `Rc` keeps `Engine` alive for the duration of `f`.
+            let rc = unsafe {
+                Rc::increment_strong_count(ptr);
+                Rc::from_raw(ptr)
+            };
+            return Some(f(&rc));
+        }
+        let rc = CURRENT.with(|c| c.borrow().upgrade())?;
+        Some(f(&rc))
     }
 
     /// Makes this engine the thread's current one.
     pub fn make_current(&self) {
         CURRENT.with(|c| *c.borrow_mut() = self.me.clone());
+        let ptr = if self.me.strong_count() > 0 { self as *const Engine } else { std::ptr::null() };
+        CURRENT_PTR.with(|p| p.set(ptr));
     }
 
     /// Registers a callback invoked on the background compiler thread when an async script rebuild finishes.
@@ -689,6 +719,12 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        let me = self as *const Engine;
+        CURRENT_PTR.with(|p| {
+            if p.get() == me {
+                p.set(std::ptr::null());
+            }
+        });
         self.shutdown();
     }
 }

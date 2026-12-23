@@ -100,7 +100,7 @@ pub struct EcsWorld {
     last_transform_version: u32,
     /// Native shared RenderMesh table (`shared_value_index -> RenderMeshDesc`).
     render_meshes: Vec<RenderMeshDesc>,
-    render_mesh_map: FxHashMap<RenderMeshDesc, i32>,
+    render_mesh_buckets: FxHashMap<u64, SmallVec<[i32; 2]>>,
     /// Bidirectional `GameObjectId <-> Entity` companion map + flat list for zero-allocation sync.
     go_to_entity: FxHashMap<ObjectId, Entity>,
     entity_to_go: FxHashMap<Entity, ObjectId>,
@@ -154,7 +154,7 @@ impl EcsWorld {
             render_structural_version: 1,
             last_transform_version: 0,
             render_meshes: Vec::new(),
-            render_mesh_map: FxHashMap::default(),
+            render_mesh_buckets: FxHashMap::default(),
             go_to_entity: FxHashMap::default(),
             entity_to_go: FxHashMap::default(),
             companions: Vec::new(),
@@ -728,13 +728,63 @@ impl EcsWorld {
 
     // ------------------------------------------------------------------ RenderMesh & Scene GPU instancing
 
-    pub fn intern_render_mesh(&mut self, desc: RenderMeshDesc) -> i32 {
-        if let Some(&idx) = self.render_mesh_map.get(&desc) {
-            return idx;
+    fn hash_render_mesh(mesh: &str, material: &str, layer: i32, cast_shadows: bool, receive_shadows: bool) -> u64 {
+        let mut h = FxHasher::default();
+        mesh.hash(&mut h);
+        material.hash(&mut h);
+        layer.hash(&mut h);
+        cast_shadows.hash(&mut h);
+        receive_shadows.hash(&mut h);
+        h.finish()
+    }
+
+    pub fn intern_render_mesh_ref(
+        &mut self,
+        mesh: &str,
+        material: &str,
+        layer: i32,
+        cast_shadows: bool,
+        receive_shadows: bool,
+    ) -> i32 {
+        let hash = Self::hash_render_mesh(mesh, material, layer, cast_shadows, receive_shadows);
+        if let Some(bucket) = self.render_mesh_buckets.get(&hash) {
+            for &idx in bucket {
+                let d = &self.render_meshes[idx as usize];
+                if d.layer == layer
+                    && d.cast_shadows == cast_shadows
+                    && d.receive_shadows == receive_shadows
+                    && d.mesh == mesh
+                    && d.material == material
+                {
+                    return idx;
+                }
+            }
         }
         let idx = self.render_meshes.len() as i32;
-        self.render_meshes.push(desc.clone());
-        self.render_mesh_map.insert(desc, idx);
+        self.render_meshes.push(RenderMeshDesc {
+            mesh: mesh.to_owned(),
+            material: material.to_owned(),
+            layer,
+            cast_shadows,
+            receive_shadows,
+        });
+        self.render_mesh_buckets.entry(hash).or_default().push(idx);
+        idx
+    }
+
+    pub fn intern_render_mesh(&mut self, desc: RenderMeshDesc) -> i32 {
+        let hash =
+            Self::hash_render_mesh(&desc.mesh, &desc.material, desc.layer, desc.cast_shadows, desc.receive_shadows);
+        if let Some(bucket) = self.render_mesh_buckets.get(&hash) {
+            for &idx in bucket {
+                if self.render_meshes[idx as usize] == desc {
+                    return idx;
+                }
+            }
+        }
+        let idx = self.render_meshes.len() as i32;
+        self.render_meshes.push(desc);
+        self.render_mesh_buckets.entry(hash).or_default().push(idx);
         idx
     }
 
@@ -745,6 +795,24 @@ impl EcsWorld {
     /// Sets `RenderMesh` + ensures `LocalToWorld` exists on `e` so the native renderer draws it.
     pub fn set_render_mesh(&mut self, e: Entity, desc: RenderMeshDesc) -> bool {
         let val = self.intern_render_mesh(desc);
+        self.apply_render_mesh_value(e, val)
+    }
+
+    /// Zero-allocation variant of [`EcsWorld::set_render_mesh`] when the `(mesh, material)` pair is already interned.
+    pub fn set_render_mesh_ref(
+        &mut self,
+        e: Entity,
+        mesh: &str,
+        material: &str,
+        layer: i32,
+        cast_shadows: bool,
+        receive_shadows: bool,
+    ) -> bool {
+        let val = self.intern_render_mesh_ref(mesh, material, layer, cast_shadows, receive_shadows);
+        self.apply_render_mesh_value(e, val)
+    }
+
+    fn apply_render_mesh_value(&mut self, e: Entity, val: i32) -> bool {
         let rm_t = self.registry.builtin.render_mesh;
         let l2w_t = self.registry.builtin.local_to_world;
         if !self.set_shared_component(e, rm_t, val) {

@@ -545,6 +545,9 @@ namespace ZEngineEditor
         }
 
         static int s_inspectorTick;
+        static readonly List<EditorWindow> s_tickWindows = new();
+        [ThreadStatic] static System.Buffers.ArrayBufferWriter<byte>? t_tickBuf;
+        [ThreadStatic] static Utf8JsonWriter? t_tickWriter;
 
         internal static string Tick(JsonElement root)
         {
@@ -567,45 +570,54 @@ namespace ZEngineEditor
             InspectorHost.Tick();
             ScriptHost.SyncEditModeInstances();
             bool inspectorUpdate = ++s_inspectorTick % 6 == 0;   // ~10 times a second at 60 fps
-            foreach (EditorWindow w in Windows.ToArray())
+            if (Windows.Count > 0)
             {
-                if (selection) Message(w, "OnSelectionChange");
-                if (hierarchy) Message(w, "OnHierarchyChange");
-                if (project) Message(w, "OnProjectChange");
-                Message(w, "Update");
-                if (inspectorUpdate) Message(w, "OnInspectorUpdate");
+                s_tickWindows.Clear();
+                s_tickWindows.AddRange(Windows);
+                for (int i = 0; i < s_tickWindows.Count; i++)
+                {
+                    EditorWindow w = s_tickWindows[i];
+                    if (selection) Message(w, "OnSelectionChange");
+                    if (hierarchy) Message(w, "OnHierarchyChange");
+                    if (project) Message(w, "OnProjectChange");
+                    Message(w, "Update");
+                    if (inspectorUpdate) Message(w, "OnInspectorUpdate");
+                }
+                s_tickWindows.Clear();
             }
 
             if (Windows.Count == 0) return "";   // the usual case: no script windows open
-            using var ms = new MemoryStream();
-            using (var wr = new Utf8JsonWriter(ms))
+            var buf = t_tickBuf ??= new System.Buffers.ArrayBufferWriter<byte>(512);
+            buf.Clear();
+            var wr = t_tickWriter ??= new Utf8JsonWriter(buf);
+            wr.Reset(buf);
+            wr.WriteStartObject();
+            wr.WriteStartArray("windows");
+            for (int i = 0; i < Windows.Count; i++)
             {
+                EditorWindow w = Windows[i];
                 wr.WriteStartObject();
-                wr.WriteStartArray("windows");
-                foreach (EditorWindow w in Windows)
+                wr.WriteNumber("id", w.windowId);
+                wr.WriteString("title", w.titleContent.text);
+                wr.WriteString("type", w.GetType().FullName);
+                wr.WriteNumber("index", w.instanceIndex);
+                wr.WriteNumber("minW", w.minSize.x);
+                wr.WriteNumber("minH", w.minSize.y);
+                if (w.wantsFocus) { wr.WriteBoolean("focus", true); w.wantsFocus = false; }
+                if (w.positionRequested)
                 {
-                    wr.WriteStartObject();
-                    wr.WriteNumber("id", w.windowId);
-                    wr.WriteString("title", w.titleContent.text);
-                    wr.WriteString("type", w.GetType().FullName);
-                    wr.WriteNumber("index", w.instanceIndex);
-                    wr.WriteNumber("minW", w.minSize.x);
-                    wr.WriteNumber("minH", w.minSize.y);
-                    if (w.wantsFocus) { wr.WriteBoolean("focus", true); w.wantsFocus = false; }
-                    if (w.positionRequested)
-                    {
-                        Rect r = w.position;
-                        wr.WriteStartArray("rect");
-                        wr.WriteNumberValue(r.x); wr.WriteNumberValue(r.y); wr.WriteNumberValue(r.width); wr.WriteNumberValue(r.height);
-                        wr.WriteEndArray();
-                        w.positionRequested = false;
-                    }
-                    wr.WriteEndObject();
+                    Rect r = w.position;
+                    wr.WriteStartArray("rect");
+                    wr.WriteNumberValue(r.x); wr.WriteNumberValue(r.y); wr.WriteNumberValue(r.width); wr.WriteNumberValue(r.height);
+                    wr.WriteEndArray();
+                    w.positionRequested = false;
                 }
-                wr.WriteEndArray();
                 wr.WriteEndObject();
             }
-            return Encoding.UTF8.GetString(ms.ToArray());
+            wr.WriteEndArray();
+            wr.WriteEndObject();
+            wr.Flush();
+            return Encoding.UTF8.GetString(buf.WrittenSpan);
         }
 
         internal static void WindowGUI(JsonElement root)

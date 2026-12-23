@@ -429,6 +429,19 @@ pub struct NativeApi {
             out_cap: i32,
         ) -> i64,
     >,
+    /// Binary payload bridge for zero-JSON / zero-Base64 paths (VFS bytes, runtime mesh upload, binary ID queries,
+    /// timeline directors, ParticleSystem.Emit, MaterialPropertyBlock checks).
+    pub binary_op: Option<
+        unsafe extern "C" fn(
+            op: i32,
+            s1: Str,
+            s2: Str,
+            in_ptr: *const u8,
+            in_len: i32,
+            out_ptr: *mut u8,
+            out_cap: i32,
+        ) -> i32,
+    >,
 }
 
 impl NativeApi {
@@ -560,7 +573,7 @@ impl Default for ManagedApi {
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
 // The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
-const _: () = assert!(size_of::<NativeApi>() == (8 + 143 * P).next_multiple_of(8));
+const _: () = assert!(size_of::<NativeApi>() == (8 + 144 * P).next_multiple_of(8));
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -603,6 +616,7 @@ const _: () = assert!(offset_of!(NativeApi, prop_key) == 8 + 135 * P);
 const _: () = assert!(offset_of!(NativeApi, prop_get_k) == 8 + 136 * P);
 const _: () = assert!(offset_of!(NativeApi, prop_set_k) == 8 + 137 * P);
 const _: () = assert!(offset_of!(NativeApi, ecs_op) == 8 + 142 * P);
+const _: () = assert!(offset_of!(NativeApi, binary_op) == 8 + 143 * P);
 const _: () = assert!(offset_of!(NativeApi, service_key) == 8 + 138 * P);
 const _: () = assert!(offset_of!(NativeApi, service_k) == 8 + 139 * P);
 const _: () = assert!(offset_of!(NativeApi, shader_op) == 8 + 140 * P);

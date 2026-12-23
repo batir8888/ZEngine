@@ -4,25 +4,32 @@
 //! except the long replies (script fields, editor services, touches, asset text, timeline data, ...) which return
 //! the string length + 1 so that callers can retry with a bigger buffer.
 
-use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char};
+use std::ffi::c_char;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::json;
 use zengine_core::{Json, files};
 use zengine_platform::input::{self, TouchPhase};
-use zengine_scene::components::{PlayableDirector, ScriptComponent};
+use zengine_scene::components::{
+    EmitterTransform, ParticleEmitParams, ParticleSystem, PlayableDirector, ScriptComponent,
+};
 use zengine_script::NativeApi;
 
-use super::{atoi, bridge, copy_out, copy_str, editor_hooks, id_of, uitk, world};
+use super::{atoi, bridge, copy_out, copy_str, cstr_cow, editor_hooks, id_of, uitk, world};
 use crate::{Engine, PlayState};
 
 thread_local! {
     // An editor script retrieves an oversized result synchronously, before
     // issuing another command. The first call may have mutated the project.
-    static EDITOR_REPLY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static EDITOR_REPLY: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Thread-local mirror of `SERVICE_KEYS.names` so hot `service_k` calls avoid locking the global mutex.
+    static LOCAL_SERVICE_NAMES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    /// Pending oversized VFS binary read from `binary_op(0)` drained synchronously by `binary_op(10)`.
+    static PENDING_VFS_BYTES: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
 }
 
 /// Where an `engine_call` answer goes.
@@ -59,15 +66,6 @@ impl Reply {
     }
 }
 
-/// Zero-allocation borrow of a NUL-terminated UTF-8 C string (falls back to owned lossy copy only for invalid UTF-8).
-unsafe fn cstr_cow<'a>(p: *const c_char) -> Cow<'a, str> {
-    if p.is_null() {
-        return Cow::Borrowed("");
-    }
-    // SAFETY: caller guarantees `p` is a valid NUL-terminated string.
-    unsafe { CStr::from_ptr(p) }.to_string_lossy()
-}
-
 const MAX_INTERNED_SERVICES: usize = 65_536;
 
 struct ServiceKeyTable {
@@ -101,10 +99,22 @@ fn intern_service_key(name: &str) -> i32 {
     key
 }
 
+#[inline]
 fn resolve_service_key(key: i32) -> Option<&'static str> {
     let idx = usize::try_from(key).ok()?;
-    let table = service_key_table().lock().unwrap_or_else(|e| e.into_inner());
-    table.names.get(idx).copied()
+    LOCAL_SERVICE_NAMES.with(|cache| {
+        if let Some(&name) = cache.borrow().get(idx) {
+            return Some(name);
+        }
+        let table = service_key_table().lock().unwrap_or_else(|e| e.into_inner());
+        let name = table.names.get(idx).copied()?;
+        let mut local = cache.borrow_mut();
+        let have = local.len();
+        if have < table.names.len() {
+            local.extend_from_slice(&table.names[have..]);
+        }
+        Some(name)
+    })
 }
 
 unsafe extern "C" fn service_key(name: *const c_char) -> i32 {
@@ -136,22 +146,68 @@ unsafe extern "C" fn service_k(
     })
 }
 
-fn scene_index_of_path(e: &Engine, path: &str) -> i32 {
-    // Slash- and case-insensitive: the same file can be spelled several ways.
-    let norm = |p: &str| p.replace('\\', "/").to_ascii_lowercase();
-    let want = norm(path);
-    let scenes = e.settings().scenes_in_build();
-    scenes.iter().position(|p| norm(p) == want).map_or(-1, |i| i as i32)
+#[inline]
+fn norm_path_byte(b: u8) -> u8 {
+    if b == b'\\' { b'/' } else { b.to_ascii_lowercase() }
 }
 
-fn scene_active_name(e: &Engine) -> String {
+/// Zero-allocation slash- and ASCII-case-insensitive path comparison.
+#[inline]
+fn eq_path_ci(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| norm_path_byte(x) == norm_path_byte(y))
+}
+
+/// Zero-allocation check whether `path` starts with `prefix` followed by `/` or `\`.
+#[inline]
+fn starts_with_path_dir_ci(path: &str, prefix: &str) -> bool {
+    let pb = path.as_bytes();
+    let nb = prefix.as_bytes();
+    pb.len() > nb.len()
+        && matches!(pb[nb.len()], b'/' | b'\\')
+        && pb[..nb.len()].iter().zip(nb).all(|(&x, &y)| norm_path_byte(x) == norm_path_byte(y))
+}
+
+/// Extracts the extensionless slice after the last `Resources/` segment without heap allocation.
+fn rel_in_resources_slice(asset_path: &str) -> Option<&str> {
+    const NEEDLE: &[u8] = b"resources";
+    let b = asset_path.as_bytes();
+    if b.len() <= NEEDLE.len() {
+        return None;
+    }
+    let mut found_start = None;
+    for i in (0..=b.len() - NEEDLE.len() - 1).rev() {
+        let sep_after = matches!(b[i + NEEDLE.len()], b'/' | b'\\');
+        let sep_before = i == 0 || matches!(b[i - 1], b'/' | b'\\');
+        if sep_after
+            && sep_before
+            && b[i..i + NEEDLE.len()].iter().zip(NEEDLE).all(|(&x, &y)| x.to_ascii_lowercase() == y)
+        {
+            found_start = Some(i + NEEDLE.len() + 1);
+            break;
+        }
+    }
+    let rest = &asset_path[found_start?..];
+    let last_sep = rest.rfind(['/', '\\']);
+    let no_ext = match rest.rfind('.') {
+        Some(dot) if last_sep.is_none_or(|sl| dot > sl) => &rest[..dot],
+        _ => rest,
+    };
+    Some(no_ext)
+}
+
+fn scene_index_of_path(e: &Engine, path: &str) -> i32 {
+    // Slash- and case-insensitive: the same file can be spelled several ways.
+    let scenes = e.settings().scenes_in_build();
+    scenes.iter().position(|p| eq_path_ci(p, path)).map_or(-1, |i| i as i32)
+}
+
+fn scene_active_name_ref(scene: &zengine_scene::Scene) -> &str {
     // The file name, not the name stored inside the file (a copied or renamed scene keeps the old one).
-    let scene = e.scene().borrow();
     if scene.path.is_empty() {
-        return scene.name.clone();
+        return &scene.name;
     }
     let file = scene.path.rsplit(['/', '\\']).next().unwrap_or("");
-    file.rfind('.').map_or(file, |d| &file[..d]).to_owned()
+    file.rfind('.').map_or(file, |d| &file[..d])
 }
 
 unsafe extern "C" fn scene_op(op: i32, index: i32, path: *const c_char, buf: *mut c_char, cap: i32) -> i32 {
@@ -211,14 +267,14 @@ unsafe extern "C" fn scene_op(op: i32, index: i32, path: *const c_char, buf: *mu
             usize::try_from(index).ok().and_then(|i| scenes.get(i)).map_or(-1, |sc| sc.handle)
         }
         12 => {
-            let p = e.scene().borrow().path.clone();
+            let scene = e.scene().borrow();
             // SAFETY: `cap` bytes (or null).
-            unsafe { copy_str(&p, buf, cap) }
+            unsafe { copy_str(&scene.path, buf, cap) }
         }
         13 => {
-            let n = scene_active_name(e);
+            let scene = e.scene().borrow();
             // SAFETY: `cap` bytes (or null).
-            unsafe { copy_str(&n, buf, cap) }
+            unsafe { copy_str(scene_active_name_ref(&scene), buf, cap) }
         }
         _ => fallback,
     })
@@ -287,12 +343,14 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             _ => {}
         }
     }
-    if s == "script.getFields" || s == "script.setFields" {
+    if s == "script.getFields" {
+        let scene = e.scene().borrow();
+        let Some(sc) = scene.get_as::<ScriptComponent>(id_of(k)) else { return 0 };
+        return r.large(&dump(&sc.fields));
+    }
+    if s == "script.setFields" {
         let mut scene = e.scene().borrow_mut();
         let Some(sc) = scene.get_as_mut::<ScriptComponent>(id_of(k)) else { return 0 };
-        if s == "script.getFields" {
-            return r.large(&dump(&sc.fields));
-        }
         let Ok(Json::Object(j)) = serde_json::from_str::<Json>(v) else { return 0 };
         if !sc.fields.is_object() {
             sc.fields = json!({});
@@ -349,7 +407,10 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
         }
         "scene.indexOfPath" => return r.num(scene_index_of_path(e, k) as f32),
         "scene.activePath" => return r.str(&e.scene().borrow().path),
-        "scene.activeName" => return r.str(&scene_active_name(e)),
+        "scene.activeName" => {
+            let scene = e.scene().borrow();
+            return r.str(scene_active_name_ref(&scene));
+        }
         "scene.pendingCount" => return r.num(e.pending_scene_op_count() as f32),
         "scene.loadedCount" => return r.num(e.loaded_scenes().len() as f32),
         "scene.loadedPathAt" => {
@@ -492,7 +553,7 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             return r.num(go as f32);
         }
         "resources.find" | "resources.findAll" => {
-            let norm = k.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
+            let want_path = k.trim_matches(['/', '\\']);
             let want_type = v.trim();
             let db = e.db().borrow();
             let type_name = |t: zengine_assets::AssetType| -> &'static str {
@@ -521,33 +582,16 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
                     || type_name(t).eq_ignore_ascii_case(want_type)
                     || (want_type.eq_ignore_ascii_case("Sprite") && t == zengine_assets::AssetType::Texture)
             };
-            let rel_in_resources = |asset_path: &str| -> Option<String> {
-                let p = asset_path.replace('\\', "/");
-                let low = p.to_ascii_lowercase();
-                let start = if let Some(idx) = low.rfind("/resources/") {
-                    idx + "/resources/".len()
-                } else if low.starts_with("resources/") {
-                    "resources/".len()
-                } else {
-                    return None;
-                };
-                let rest = &p[start..];
-                let no_ext = match rest.rfind('.') {
-                    Some(dot) if rest.rfind('/').is_none_or(|sl| dot > sl) => &rest[..dot],
-                    _ => rest,
-                };
-                Some(no_ext.to_ascii_lowercase())
-            };
             if s == "resources.find" {
-                if norm.is_empty() {
+                if want_path.is_empty() {
                     return r.str("");
                 }
                 for rec in db.all() {
                     if !type_matches(rec.asset_type) {
                         continue;
                     }
-                    if let Some(rel) = rel_in_resources(&rec.path)
-                        && rel == norm
+                    if let Some(rel) = rel_in_resources_slice(&rec.path)
+                        && eq_path_ci(rel, want_path)
                     {
                         return r.str(&format!("{}|{}", rec.guid, type_name(rec.asset_type)));
                     }
@@ -557,17 +601,17 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
                     || want_type.eq_ignore_ascii_case("Sprite")
                     || want_type.eq_ignore_ascii_case("Object")
                 {
-                    let split = norm.rsplit_once('#').or_else(|| norm.rsplit_once('/'));
-                    if let Some((parent_rel, sub_low)) = split {
+                    let split = want_path.rsplit_once('#').or_else(|| want_path.rsplit_once(['/', '\\']));
+                    if let Some((parent_rel, sub_name)) = split {
                         for rec in db.all() {
                             if rec.asset_type != zengine_assets::AssetType::Texture {
                                 continue;
                             }
-                            if let Some(rel) = rel_in_resources(&rec.path)
-                                && rel == parent_rel
+                            if let Some(rel) = rel_in_resources_slice(&rec.path)
+                                && eq_path_ci(rel, parent_rel)
                             {
                                 let meta = db.sprite_meta(&rec.path);
-                                if let Some(sr) = meta.sprites.iter().find(|s| s.name.eq_ignore_ascii_case(sub_low)) {
+                                if let Some(sr) = meta.sprites.iter().find(|s| s.name.eq_ignore_ascii_case(sub_name)) {
                                     return r.str(&format!("{}#{}|Sprite", rec.guid, sr.name));
                                 }
                             }
@@ -576,14 +620,14 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
                 }
                 return r.str("");
             } else {
-                let mut lines: Vec<String> = Vec::new();
+                let mut out = String::new();
                 for rec in db.all() {
                     if !type_matches(rec.asset_type) {
                         continue;
                     }
-                    let Some(rel) = rel_in_resources(&rec.path) else { continue };
-                    let exact = !norm.is_empty() && rel == norm;
-                    let under = norm.is_empty() || exact || rel.starts_with(&format!("{norm}/"));
+                    let Some(rel) = rel_in_resources_slice(&rec.path) else { continue };
+                    let under =
+                        want_path.is_empty() || eq_path_ci(rel, want_path) || starts_with_path_dir_ci(rel, want_path);
                     if !under {
                         continue;
                     }
@@ -592,14 +636,20 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
                         let meta = db.sprite_meta(&rec.path);
                         if !meta.sprites.is_empty() {
                             for sr in &meta.sprites {
-                                lines.push(format!("{}#{}|Sprite", rec.guid, sr.name));
+                                if !out.is_empty() {
+                                    out.push('\n');
+                                }
+                                let _ = write!(out, "{}#{}|Sprite", rec.guid, sr.name);
                             }
                             continue;
                         }
                     }
-                    lines.push(format!("{}|{}", rec.guid, type_name(rec.asset_type)));
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    let _ = write!(out, "{}|{}", rec.guid, type_name(rec.asset_type));
                 }
-                return r.large(&lines.join("\n"));
+                return r.large(&out);
             }
         }
         "asset.readText" | "asset.writeText" => {
@@ -1234,9 +1284,172 @@ pub(super) fn stem(path: &str) -> String {
     Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Binary payload bridge (`NativeApi::binary_op`) for zero-JSON / zero-Base64 paths.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn binary_op(
+    op: i32,
+    s1: *const c_char,
+    s2: *const c_char,
+    in_ptr: *const u8,
+    in_len: i32,
+    out_ptr: *mut u8,
+    out_cap: i32,
+) -> i32 {
+    let fallback = if matches!(op, 0 | 10) { -1 } else { 0 };
+    bridge("binary_op", fallback, |e| match op {
+        // 0: raw VFS file read (`s1` = path). Writes into `out_ptr` if it fits; on overflow caches bytes for op 10.
+        0 => {
+            PENDING_VFS_BYTES.with(|slot| slot.borrow_mut().take());
+            // SAFETY: NUL-terminated path (or null).
+            let path = unsafe { cstr_cow(s1) };
+            if path.is_empty() {
+                return -1;
+            }
+            let Ok(bytes) = files::read_binary_file(path.as_ref()) else { return -1 };
+            let len = bytes.len();
+            let cap = out_cap.max(0) as usize;
+            if !out_ptr.is_null() && len <= cap {
+                if len > 0 {
+                    // SAFETY: `out_ptr` holds at least `cap >= len` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, len) };
+                }
+                return len as i32;
+            }
+            PENDING_VFS_BYTES.with(|slot| *slot.borrow_mut() = Some(bytes));
+            len as i32
+        }
+        // 10: drain cached oversized VFS file bytes from op 0 into `out_ptr`.
+        10 => PENDING_VFS_BYTES.with(|slot| {
+            let Some(bytes) = slot.borrow_mut().take() else { return -1 };
+            let cap = out_cap.max(0) as usize;
+            let n = bytes.len().min(cap);
+            if !out_ptr.is_null() && n > 0 {
+                // SAFETY: `out_ptr` holds `cap >= n` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, n) };
+            }
+            bytes.len() as i32
+        }),
+        // 1: raw runtime mesh upload (`s1` = existingRef, `s2` = meshName, `in_ptr` = [vcount, icount, flags, raw...]).
+        1 => {
+            if in_ptr.is_null() || in_len < 12 {
+                return 0;
+            }
+            // SAFETY: `in_ptr` holds `in_len` bytes, and `s1`/`s2` are NUL-terminated or null.
+            let (existing, mesh_name, bytes) =
+                unsafe { (cstr_cow(s1), cstr_cow(s2), std::slice::from_raw_parts(in_ptr, in_len as usize)) };
+            let vcount = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            let icount = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+            let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+            let Some(key) = world::upload_runtime_mesh(e, &existing, &mesh_name, vcount, icount, flags, &bytes[12..])
+            else {
+                return 0;
+            };
+            // SAFETY: `out_ptr` holds `out_cap` bytes (or null).
+            unsafe { copy_str(&key, out_ptr.cast::<c_char>(), out_cap) }
+        }
+        // 2: binary `scene.findComponents` (`s1` = typeName, `s2` = "1" includeInactive) -> u32 IDs in `out_ptr`.
+        2 => {
+            // SAFETY: NUL-terminated strings (or null).
+            let (tname, inc) = unsafe { (cstr_cow(s1), cstr_cow(s2)) };
+            let scene = e.scene().borrow();
+            let ids = scene.component_ids_by_name(&tname, inc.as_ref() == "1");
+            let max_ids = (out_cap.max(0) as usize) / size_of::<u32>();
+            let n = ids.len().min(max_ids);
+            if !out_ptr.is_null() && n > 0 {
+                // SAFETY: `out_ptr` holds `out_cap >= n * 4` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr().cast::<u8>(), out_ptr, n * size_of::<u32>()) };
+            }
+            ids.len() as i32
+        }
+        // 3: binary `scene.findByTag` (`s1` = tag) -> u32 IDs in `out_ptr`.
+        3 => {
+            // SAFETY: NUL-terminated tag (or null).
+            let tag = unsafe { cstr_cow(s1) };
+            let scene = e.scene().borrow();
+            let ids = scene.object_ids_by_tag(&tag);
+            let max_ids = (out_cap.max(0) as usize) / size_of::<u32>();
+            let n = ids.len().min(max_ids);
+            if !out_ptr.is_null() && n > 0 {
+                // SAFETY: `out_ptr` holds `out_cap >= n * 4` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr().cast::<u8>(), out_ptr, n * size_of::<u32>()) };
+            }
+            ids.len() as i32
+        }
+        // 4: binary `timeline.directors` -> active enabled PlayableDirector u32 IDs in `out_ptr`.
+        4 => {
+            let scene = e.scene().borrow();
+            let view = scene.view::<PlayableDirector>();
+            if view.is_empty() {
+                return 0;
+            }
+            let max_ids = (out_cap.max(0) as usize) / size_of::<u32>();
+            let mut total = 0usize;
+            for &id in view.iter() {
+                if let Some(c) = scene.component(id)
+                    && c.enabled
+                    && scene.active_in_hierarchy(c.owner)
+                {
+                    if !out_ptr.is_null() && total < max_ids {
+                        let dst = unsafe { out_ptr.add(total * size_of::<u32>()) };
+                        // SAFETY: `out_ptr` holds `out_cap >= (total + 1) * 4` bytes.
+                        unsafe { std::ptr::copy_nonoverlapping(id.to_ne_bytes().as_ptr(), dst, size_of::<u32>()) };
+                    }
+                    total += 1;
+                }
+            }
+            total as i32
+        }
+        // 5: binary `ParticleSystem.Emit` (68-byte little-endian payload in `in_ptr`).
+        5 => {
+            if in_ptr.is_null() || in_len < 68 {
+                return 0;
+            }
+            // SAFETY: `in_ptr` holds at least 68 bytes.
+            let b = unsafe { std::slice::from_raw_parts(in_ptr, 68) };
+            let ru32 = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let rf32 = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let comp = ru32(0);
+            let count = ru32(4) as i32;
+            let flags = ru32(8);
+            let mut scene = e.scene().borrow_mut();
+            let Some(owner) = scene.component_owner(comp) else { return 0 };
+            let emitter = EmitterTransform::of(&scene, owner);
+            let Some(ps) = scene.get_as_mut::<ParticleSystem>(comp) else { return 0 };
+            if flags == 0 {
+                ps.emit(count, Some(&emitter));
+                return 1;
+            }
+            let params = ParticleEmitParams {
+                position: (flags & 1 != 0).then(|| zengine_math::Vec3::new(rf32(12), rf32(16), rf32(20))),
+                velocity: (flags & 2 != 0).then(|| zengine_math::Vec3::new(rf32(24), rf32(28), rf32(32))),
+                start_lifetime: (flags & 4 != 0).then(|| rf32(36)),
+                start_size: (flags & 8 != 0).then(|| rf32(40)),
+                start_color: (flags & 16 != 0)
+                    .then(|| zengine_math::Color::rgba(rf32(44), rf32(48), rf32(52), rf32(56))),
+                rotation: (flags & 32 != 0).then(|| rf32(60)),
+                angular_velocity: (flags & 64 != 0).then(|| rf32(64)),
+                apply_shape_to_position: flags & 128 != 0,
+            };
+            ps.emit_with_params(count, Some(&emitter), &params);
+            1
+        }
+        // 6: `MeshRenderer.HasPropertyBlock` (`in_len` carries `comp_id as i32`).
+        6 => {
+            let comp = in_len as u32;
+            let scene = e.scene().borrow();
+            let has = scene
+                .get_as::<zengine_scene::components::MeshRenderer>(comp)
+                .is_some_and(|mr| mr.property_block.as_object().is_some_and(|m| !m.is_empty()));
+            i32::from(has)
+        }
+        _ => fallback,
+    })
+}
+
 pub(super) fn fill(a: &mut NativeApi) {
     a.engine_call = Some(engine_call);
     a.service_key = Some(service_key);
     a.service_k = Some(service_k);
     a.scene_op = Some(scene_op);
+    a.binary_op = Some(binary_op);
 }

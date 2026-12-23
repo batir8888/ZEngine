@@ -71,6 +71,7 @@ namespace ZEngine
     // Generic JSON commands from the host: {"cmd":"typeInfo"} | {"cmd":"runtimeInit","loadType":n} | {"cmd":"editorInit"}
     internal static class Lifecycle
     {
+        [ThreadStatic] static StringBuilder? t_gcStatsSb;
         // Per-frame host work (ManagedApi.FrameUpdate): 0 = GPU read-backs, input actions and the ECS initialization group (before Update),
         // 1 = timelines and playables, 2 = the ECS fixed step group (each fixed step), 3 = the ECS simulation group (after
         // Update), 4 = the ECS presentation group (before LateUpdate).
@@ -278,13 +279,17 @@ namespace ZEngine
                 {
                     ZEngine.Profiling.Profiler.SyncDeepFlag();
                     var info = GC.GetGCMemoryInfo();
-                    return "{\"allocated\":" + GC.GetTotalAllocatedBytes(false) +
-                           ",\"heapSize\":" + info.HeapSizeBytes +
-                           ",\"gen0\":" + GC.CollectionCount(0) +
-                           ",\"gen1\":" + GC.CollectionCount(1) +
-                           ",\"gen2\":" + GC.CollectionCount(2) +
-                           ",\"pausePct\":" + info.PauseTimePercentage.ToString(System.Globalization.CultureInfo.InvariantCulture) +
-                           ",\"pauseMs\":" + GC.GetTotalPauseDuration().TotalMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture) + "}";
+                    var sb = t_gcStatsSb ??= new StringBuilder(160);
+                    sb.Clear();
+                    sb.Append("{\"allocated\":").Append(GC.GetTotalAllocatedBytes(false))
+                      .Append(",\"heapSize\":").Append(info.HeapSizeBytes)
+                      .Append(",\"gen0\":").Append(GC.CollectionCount(0))
+                      .Append(",\"gen1\":").Append(GC.CollectionCount(1))
+                      .Append(",\"gen2\":").Append(GC.CollectionCount(2))
+                      .Append(",\"pausePct\":").Append(info.PauseTimePercentage.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                      .Append(",\"pauseMs\":").Append(GC.GetTotalPauseDuration().TotalMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                      .Append('}');
+                    return sb.ToString();
                 }
                 case "memoryReport":
                 {

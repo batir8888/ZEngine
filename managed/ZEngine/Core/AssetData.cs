@@ -1,6 +1,8 @@
 using System;
-using ZEngine.Interop;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using ZEngine.Interop;
 
 // Asset data objects built by scripts, e.g. in a ScriptedImporter (ZEngineEditor.AssetImporters) that turns a custom
 // file format into meshes, textures and materials of the project.
@@ -63,33 +65,79 @@ namespace ZEngine
             bool hasUv = uv.Length == vc;
             bool hasUv2 = uv2.Length == vc;
             uint flags = (hasN ? 1u : 0u) | (hasUv ? 2u : 0u) | (hasUv2 ? 4u : 0u);
-            int totalBytes = vc * (12 + (hasN ? 12 : 0) + (hasUv ? 8 : 0) + (hasUv2 ? 8 : 0)) + ic * 4;
-            var buf = new byte[totalBytes];
-            int off = 0;
-            void WriteFloat(float val)
+            int payloadBytes = vc * (12 + (hasN ? 12 : 0) + (hasUv ? 8 : 0) + (hasUv2 ? 8 : 0)) + ic * 4;
+            int headerBytes = Native.Api.BinaryOp != null ? 12 : 0;
+            int totalBytes = headerBytes + payloadBytes;
+            byte[] buf = ArrayPool<byte>.Shared.Rent(totalBytes);
+            try
             {
-                int bits = BitConverter.SingleToInt32Bits(val);
-                buf[off++] = (byte)bits;
-                buf[off++] = (byte)(bits >> 8);
-                buf[off++] = (byte)(bits >> 16);
-                buf[off++] = (byte)(bits >> 24);
+                Span<byte> dst = buf.AsSpan(0, totalBytes);
+                int off = 0;
+                if (headerBytes != 0)
+                {
+                    BitConverter.TryWriteBytes(dst.Slice(0, 4), (uint)vc);
+                    BitConverter.TryWriteBytes(dst.Slice(4, 4), (uint)ic);
+                    BitConverter.TryWriteBytes(dst.Slice(8, 4), flags);
+                    off = 12;
+                }
+                ReadOnlySpan<byte> vBytes = MemoryMarshal.AsBytes(vertices.AsSpan());
+                vBytes.CopyTo(dst.Slice(off));
+                off += vBytes.Length;
+                if (hasN)
+                {
+                    ReadOnlySpan<byte> nBytes = MemoryMarshal.AsBytes(normals.AsSpan());
+                    nBytes.CopyTo(dst.Slice(off));
+                    off += nBytes.Length;
+                }
+                if (hasUv)
+                {
+                    ReadOnlySpan<byte> uvBytes = MemoryMarshal.AsBytes(uv.AsSpan());
+                    uvBytes.CopyTo(dst.Slice(off));
+                    off += uvBytes.Length;
+                }
+                if (hasUv2)
+                {
+                    ReadOnlySpan<byte> uv2Bytes = MemoryMarshal.AsBytes(uv2.AsSpan());
+                    uv2Bytes.CopyTo(dst.Slice(off));
+                    off += uv2Bytes.Length;
+                }
+                if (ic > 0)
+                {
+                    ReadOnlySpan<byte> iBytes = MemoryMarshal.AsBytes(triangles.AsSpan());
+                    iBytes.CopyTo(dst.Slice(off));
+                }
+
+                string res;
+                if (Native.Api.BinaryOp != null)
+                {
+                    byte* outBuf = stackalloc byte[128];
+                    byte* s1 = stackalloc byte[128];
+                    byte* s2 = stackalloc byte[256];
+                    string meshName = name ?? "";
+                    int n;
+                    fixed (byte* inPtr = buf)
+                    {
+                        if (Native.TryUtf8(runtimeRef, new Span<byte>(s1, 128)) && Native.TryUtf8(meshName, new Span<byte>(s2, 256)))
+                            n = Native.Api.BinaryOp(1, s1, s2, inPtr, totalBytes, outBuf, 128);
+                        else
+                            fixed (byte* p1 = Native.Utf8(runtimeRef))
+                            fixed (byte* p2 = Native.Utf8(meshName))
+                                n = Native.Api.BinaryOp(1, p1, p2, inPtr, totalBytes, outBuf, 128);
+                    }
+                    res = n > 0 ? System.Text.Encoding.UTF8.GetString(outBuf, Math.Min(n, 127)) : "";
+                }
+                else
+                {
+                    string safeName = (name ?? "").Replace('|', '_');
+                    string meta = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{runtimeRef}|{safeName}|{vc}|{ic}|{flags}");
+                    res = Native.ServiceString("render.meshUpload", meta, Convert.ToBase64String(buf, 0, payloadBytes));
+                }
+                if (!string.IsNullOrEmpty(res)) runtimeRef = res;
             }
-            for (int i = 0; i < vc; i++) { WriteFloat(vertices[i].x); WriteFloat(vertices[i].y); WriteFloat(vertices[i].z); }
-            if (hasN) for (int i = 0; i < vc; i++) { WriteFloat(normals[i].x); WriteFloat(normals[i].y); WriteFloat(normals[i].z); }
-            if (hasUv) for (int i = 0; i < vc; i++) { WriteFloat(uv[i].x); WriteFloat(uv[i].y); }
-            if (hasUv2) for (int i = 0; i < vc; i++) { WriteFloat(uv2[i].x); WriteFloat(uv2[i].y); }
-            for (int i = 0; i < ic; i++)
+            finally
             {
-                uint idx = (uint)triangles[i];
-                buf[off++] = (byte)idx;
-                buf[off++] = (byte)(idx >> 8);
-                buf[off++] = (byte)(idx >> 16);
-                buf[off++] = (byte)(idx >> 24);
+                ArrayPool<byte>.Shared.Return(buf);
             }
-            string safeName = (name ?? "").Replace('|', '_');
-            string meta = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{runtimeRef}|{safeName}|{vc}|{ic}|{flags}");
-            string res = Native.ServiceString("render.meshUpload", meta, Convert.ToBase64String(buf));
-            if (!string.IsNullOrEmpty(res)) runtimeRef = res;
             RecalculateBounds();
             return runtimeRef;
         }

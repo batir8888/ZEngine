@@ -332,21 +332,31 @@ namespace ZEngine.Playables
             PlayableGraphRegistry.Remove(this);
         }
 
+        readonly HashSet<Playable> _visited = new();
+
         // Advances by `deltaTime` and writes the outputs (Manual mode: call it yourself; 0 re-evaluates in place).
         public void Evaluate(float deltaTime = 0f)
         {
             if (!_valid) return;
             _frame++;
-            var visited = new HashSet<Playable>();
-            foreach (PlayableOutput o in outputs)
+            _visited.Clear();
+            for (int i = 0; i < outputs.Count; i++)
             {
+                PlayableOutput o = outputs[i];
                 if (o.source == Playable.Null || !o.source.IsValid()) continue;
-                Prepare(o.source, deltaTime, o.weight, 1.0, visited);
+                Prepare(o.source, deltaTime, o.weight, 1.0, _visited);
             }
             // Behaviours under script outputs see the output's user data.
-            foreach (PlayableOutput o in outputs)
-                if (o.source != Playable.Null && o.source.IsValid()) Process(o.source, o.weight, o.userData, new HashSet<Playable>());
-            foreach (PlayableOutput o in outputs) o.Write();
+            for (int i = 0; i < outputs.Count; i++)
+            {
+                PlayableOutput o = outputs[i];
+                if (o.source != Playable.Null && o.source.IsValid())
+                {
+                    _visited.Clear();
+                    Process(o.source, o.weight, o.userData, _visited);
+                }
+            }
+            for (int i = 0; i < outputs.Count; i++) outputs[i].Write();
         }
 
         void Prepare(Playable p, float dt, float weight, double speed, HashSet<Playable> visited)
@@ -383,18 +393,23 @@ namespace ZEngine.Playables
     internal static class PlayableGraphRegistry
     {
         static readonly List<PlayableGraph> s_graphs = new();
+        static readonly List<PlayableGraph> s_iter = new();
         internal static void Add(PlayableGraph g) => s_graphs.Add(g);
         internal static void Remove(PlayableGraph g) => s_graphs.Remove(g);
         internal static void Update(float dt)
         {
             if (s_graphs.Count == 0) return;
             float unscaled = Time.unscaledDeltaTime;
-            foreach (var g in s_graphs.ToArray()) g.Tick(dt, unscaled);
+            s_iter.Clear();
+            s_iter.AddRange(s_graphs);
+            for (int i = 0; i < s_iter.Count; i++) s_iter[i].Tick(dt, unscaled);
+            s_iter.Clear();
         }
         internal static void DestroyAll()
         {
             foreach (var g in s_graphs.ToArray()) g.Destroy();
             s_graphs.Clear();
+            s_iter.Clear();
         }
     }
 }
@@ -463,9 +478,8 @@ namespace ZEngine.Animations
                     additive = IsLayerAdditive((uint)i),
                     mask = _masks.TryGetValue(i, out string[]? m) ? m : Array.Empty<string>(),
                 };
-                var sub = new List<AnimLayer> { layer };
-                src.CollectAnimation(i == 0 ? weight * inputs[i].weight : 1f, sub);
-                layers.AddRange(sub);
+                layers.Add(layer);
+                src.CollectAnimation(i == 0 ? weight * inputs[i].weight : 1f, layers);
             }
         }
     }
@@ -474,6 +488,9 @@ namespace ZEngine.Animations
     public sealed class AnimationPlayableOutput : PlayableOutput
     {
         Animator? _target;
+        string _targetIdStr = "";
+        readonly List<AnimLayer> _layers = new();
+        readonly StringBuilder _sb = new(256);
 
         public static AnimationPlayableOutput Create(PlayableGraph graph, string name, Animator target)
         {
@@ -485,33 +502,41 @@ namespace ZEngine.Animations
         public Animator? GetTarget() => _target;
         public void SetTarget(Animator? value)
         {
-            if (_target != null) Native.Service("anim.suspend", _target.gameObject.id.ToString(CultureInfo.InvariantCulture), "0");
+            if (_target != null) Native.Service("anim.suspend", _targetIdStr, "0");
             _target = value;
-            if (_target != null) Native.Service("anim.suspend", _target.gameObject.id.ToString(CultureInfo.InvariantCulture), "1");
+            _targetIdStr = _target != null ? _target.gameObject.id.ToString(CultureInfo.InvariantCulture) : "";
+            if (_target != null) Native.Service("anim.suspend", _targetIdStr, "1");
         }
 
         internal override void Write()
         {
             if (_target == null || source == Playable.Null || !source.IsValid() || weight <= 0) return;
-            var layers = new List<AnimLayer>();
-            source.CollectAnimation(1f, layers);
-            var sb = new StringBuilder();
-            sb.Append(weight.ToString("R", CultureInfo.InvariantCulture)).Append('\n');
-            foreach (AnimLayer l in layers)
+            _layers.Clear();
+            source.CollectAnimation(1f, _layers);
+            _sb.Clear();
+            _sb.AppendFormat(CultureInfo.InvariantCulture, "{0:R}\n", weight);
+            for (int li = 0; li < _layers.Count; li++)
             {
+                AnimLayer l = _layers[li];
                 if (l.samples.Count == 0) continue;
-                sb.Append(l.weight.ToString("R", CultureInfo.InvariantCulture)).Append(' ').Append(l.additive ? 1 : 0).Append(' ');
-                sb.Append(string.Join(';', Array.ConvertAll(l.mask, m => m.Length == 0 ? "<root>" : m)));
-                sb.Append('|');
+                _sb.AppendFormat(CultureInfo.InvariantCulture, "{0:R} ", l.weight);
+                _sb.Append(l.additive ? '1' : '0').Append(' ');
+                for (int mi = 0; mi < l.mask.Length; mi++)
+                {
+                    if (mi > 0) _sb.Append(';');
+                    string m = l.mask[mi];
+                    _sb.Append(m.Length == 0 ? "<root>" : m);
+                }
+                _sb.Append('|');
                 for (int i = 0; i < l.samples.Count; i++)
                 {
-                    if (i > 0) sb.Append(',');
+                    if (i > 0) _sb.Append(',');
                     var (clip, t, w) = l.samples[i];
-                    sb.Append(clip).Append(' ').Append(t.ToString("R", CultureInfo.InvariantCulture)).Append(' ').Append(w.ToString("R", CultureInfo.InvariantCulture));
+                    _sb.Append(clip).AppendFormat(CultureInfo.InvariantCulture, " {0:R} {1:R}", t, w);
                 }
-                sb.Append('\n');
+                _sb.Append('\n');
             }
-            Native.Service("anim.applyLayers", _target.gameObject.id.ToString(CultureInfo.InvariantCulture), sb.ToString());
+            Native.Service("anim.applyLayers", _targetIdStr, _sb.ToString());
         }
 
         internal override void Release() => SetTarget(null);

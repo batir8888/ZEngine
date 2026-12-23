@@ -7,6 +7,7 @@ namespace ZEngine
     public sealed unsafe partial class GameObject : Object
     {
         static readonly Dictionary<uint, GameObject> s_cache = new();
+        static int s_pruneAt = 20000;
         static readonly Dictionary<string, GameObject> s_prefabs = new();
         Transform? _transform;
         internal string? prefabGuid;
@@ -37,7 +38,9 @@ namespace ZEngine
 
         public GameObject(string name)
         {
-            fixed (byte* n = Native.Utf8(name)) id = Native.Api.GoCreate(n, 0);
+            byte* sn = stackalloc byte[256];
+            if (Native.TryUtf8(name, new Span<byte>(sn, 256))) id = Native.Api.GoCreate(sn, 0);
+            else fixed (byte* n = Native.Utf8(name)) id = Native.Api.GoCreate(n, 0);
             s_cache[id] = this;
         }
 
@@ -52,7 +55,11 @@ namespace ZEngine
             if (s_cache.TryGetValue(id, out GameObject? go)) return go;
             if (Native.Api.GoExists(id) == 0) return null;
             go = new GameObject(id);
-            if (s_cache.Count > 20000) Prune();
+            if (s_cache.Count >= s_pruneAt)
+            {
+                Prune();
+                s_pruneAt = Math.Max(20000, s_cache.Count * 2);
+            }
             s_cache[id] = go;
             return go;
         }
@@ -67,6 +74,7 @@ namespace ZEngine
         internal static void ClearCache()
         {
             s_cache.Clear();
+            s_pruneAt = 20000;
             s_prefabs.Clear();
         }
 
@@ -78,14 +86,21 @@ namespace ZEngine
             set
             {
                 if (IsPrefabAsset) { _prefabName = value ?? ""; return; }
-                fixed (byte* p = Native.Utf8(value)) Native.Api.GoSetName(id, p);
+                byte* sp = stackalloc byte[256];
+                if (Native.TryUtf8(value, new Span<byte>(sp, 256))) Native.Api.GoSetName(id, sp);
+                else fixed (byte* p = Native.Utf8(value)) Native.Api.GoSetName(id, p);
             }
         }
 
         public string tag
         {
             get => Native.Read(Native.Api.GoGetTag, id);
-            set { fixed (byte* p = Native.Utf8(value)) Native.Api.GoSetTag(id, p); }
+            set
+            {
+                byte* sp = stackalloc byte[256];
+                if (Native.TryUtf8(value, new Span<byte>(sp, 256))) Native.Api.GoSetTag(id, sp);
+                else fixed (byte* p = Native.Utf8(value)) Native.Api.GoSetTag(id, p);
+            }
         }
 
         public int layer
@@ -97,7 +112,23 @@ namespace ZEngine
         public bool activeSelf => Native.Api.GoGetActiveSelf(id) != 0;
         public bool activeInHierarchy => Native.Api.GoGetActiveInHierarchy(id) != 0;
         public void SetActive(bool value) => Native.Api.GoSetActive(id, value ? 1 : 0);
-        public bool CompareTag(string t) => tag == t;
+        public bool CompareTag(string t)
+        {
+            if (t == null) return false;
+            byte* buf = stackalloc byte[256];
+            int n = Native.Api.GoGetTag(id, buf, 256);
+            if (n < 256)
+            {
+                byte* want = stackalloc byte[256];
+                if (Native.TryUtf8(t, new Span<byte>(want, 256)))
+                {
+                    int wantLen = new ReadOnlySpan<byte>(want, 256).IndexOf((byte)0);
+                    return wantLen == n && new ReadOnlySpan<byte>(buf, n).SequenceEqual(new ReadOnlySpan<byte>(want, wantLen));
+                }
+                return false;
+            }
+            return tag == t;
+        }
 
         public Transform transform
         {

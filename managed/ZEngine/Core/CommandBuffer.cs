@@ -1,6 +1,7 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
-using System.IO;
+using System.Text;
 using System.Text.Json;
 using ZEngine.Interop;
 
@@ -90,59 +91,86 @@ namespace ZEngine.Rendering
         }
     }
 
-    // Scriptable GPU command list serialized to JSON on submission (NativeAOT / WebAssembly safe, no reflection).
+    // Scriptable GPU command list stored as flat command structs (no per-command closures, cached JSON on reuse).
     public sealed class CommandBuffer : IDisposable
     {
-        readonly List<Action<Utf8JsonWriter>> _commands = new();
+        enum CmdKind : byte
+        {
+            SetRT,
+            ClearRT,
+            Blit,
+            DrawMesh,
+            SetFloat,
+            SetVec,
+            SetColor,
+            EnableKw,
+            DisableKw,
+            GetTempRT,
+            RelTempRT,
+            Dispatch,
+        }
+
+        struct Cmd
+        {
+            public CmdKind Kind;
+            public RenderTargetIdentifier Rt0;
+            public RenderTargetIdentifier Rt1;
+            public string? Str0;
+            public string? Str1;
+            public int I0, I1, I2, I3;
+            public bool B0, B1;
+            public float4 V0;
+            public float F0;
+            public float4x4 Mat;
+            public KeyValuePair<string, MaterialPropertyBlock.PropVal>[]? Props;
+        }
+
+        [ThreadStatic] static ArrayBufferWriter<byte>? t_buf;
+        [ThreadStatic] static Utf8JsonWriter? t_writer;
+
+        readonly List<Cmd> _commands = new();
+        bool _dirty = true;
+        string _cachedJson = "";
+        string _cachedName = "";
 
         public string name { get; set; } = "";
         public int sizeInBytes => _commands.Count;
         public int commandCount => _commands.Count;
 
-        public void Clear() => _commands.Clear();
+        public void Clear() { _commands.Clear(); _dirty = true; }
         public void Release() => Clear();
         public void Dispose() { Release(); GC.SuppressFinalize(this); }
 
         public void SetRenderTarget(RenderTargetIdentifier rt)
         {
-            _commands.Add(w =>
-            {
-                w.WriteStartObject();
-                w.WriteString("op", "setRT");
-                w.WritePropertyName("target");
-                rt.WriteJson(w);
-                w.WriteEndObject();
-            });
+            _commands.Add(new Cmd { Kind = CmdKind.SetRT, Rt0 = rt });
+            _dirty = true;
         }
 
         public void ClearRenderTarget(bool clearDepth, bool clearColor, Color backgroundColor, float depth = 1.0f)
         {
-            _commands.Add(w =>
+            _commands.Add(new Cmd
             {
-                w.WriteStartObject();
-                w.WriteString("op", "clearRT");
-                w.WriteBoolean("depth", clearDepth);
-                w.WriteBoolean("color", clearColor);
-                WriteColor(w, "rgba", backgroundColor);
-                w.WriteNumber("z", depth);
-                w.WriteEndObject();
+                Kind = CmdKind.ClearRT,
+                B0 = clearDepth,
+                B1 = clearColor,
+                V0 = new float4(backgroundColor.r, backgroundColor.g, backgroundColor.b, backgroundColor.a),
+                F0 = depth,
             });
+            _dirty = true;
         }
 
         public void Blit(RenderTargetIdentifier source, RenderTargetIdentifier dest, string? material = null, int pass = -1)
         {
-            _commands.Add(w =>
+            _commands.Add(new Cmd
             {
-                w.WriteStartObject();
-                w.WriteString("op", "blit");
-                w.WritePropertyName("src");
-                source.WriteJson(w);
-                w.WritePropertyName("dst");
-                dest.WriteJson(w);
-                if (material != null) w.WriteString("mat", material);
-                w.WriteNumber("pass", pass);
-                w.WriteEndObject();
+                Kind = CmdKind.Blit,
+                Rt0 = source,
+                Rt1 = dest,
+                Str0 = material,
+                I0 = pass,
             });
+            _dirty = true;
         }
 
         public void Blit(RenderTexture source, RenderTexture dest, string? material = null, int pass = -1) =>
@@ -156,113 +184,65 @@ namespace ZEngine.Rendering
             int shaderPass = -1,
             MaterialPropertyBlock? properties = null)
         {
-            string? propsJson = properties is { isEmpty: false } ? properties.ToJson() : null;
-            _commands.Add(w =>
+            _commands.Add(new Cmd
             {
-                w.WriteStartObject();
-                w.WriteString("op", "drawMesh");
-                w.WriteString("mesh", mesh ?? "");
-                w.WriteString("mat", material ?? "builtin:Default");
-                w.WritePropertyName("matrix");
-                w.WriteStartArray();
-                WriteCol(w, matrix.c0);
-                WriteCol(w, matrix.c1);
-                WriteCol(w, matrix.c2);
-                WriteCol(w, matrix.c3);
-                w.WriteEndArray();
-                w.WriteNumber("submesh", submeshIndex);
-                w.WriteNumber("pass", shaderPass);
-                if (propsJson != null)
-                {
-                    w.WritePropertyName("props");
-                    using var doc = JsonDocument.Parse(propsJson);
-                    doc.RootElement.WriteTo(w);
-                }
-                w.WriteEndObject();
+                Kind = CmdKind.DrawMesh,
+                Str0 = mesh ?? "",
+                Str1 = material ?? "builtin:Default",
+                Mat = matrix,
+                I0 = submeshIndex,
+                I1 = shaderPass,
+                Props = properties is { isEmpty: false } ? properties.Snapshot() : null,
             });
+            _dirty = true;
         }
 
         public void SetGlobalFloat(string name, float value)
         {
-            _commands.Add(w =>
-            {
-                w.WriteStartObject();
-                w.WriteString("op", "setFloat");
-                w.WriteString("name", name ?? "");
-                w.WriteNumber("value", value);
-                w.WriteEndObject();
-            });
+            _commands.Add(new Cmd { Kind = CmdKind.SetFloat, Str0 = name ?? "", F0 = value });
+            _dirty = true;
         }
 
         public void SetGlobalVector(string name, float4 value)
         {
-            _commands.Add(w =>
-            {
-                w.WriteStartObject();
-                w.WriteString("op", "setVec");
-                w.WriteString("name", name ?? "");
-                WriteFloat4(w, "value", value);
-                w.WriteEndObject();
-            });
+            _commands.Add(new Cmd { Kind = CmdKind.SetVec, Str0 = name ?? "", V0 = value });
+            _dirty = true;
         }
 
         public void SetGlobalColor(string name, Color value)
         {
-            _commands.Add(w =>
+            _commands.Add(new Cmd
             {
-                w.WriteStartObject();
-                w.WriteString("op", "setColor");
-                w.WriteString("name", name ?? "");
-                WriteColor(w, "value", value);
-                w.WriteEndObject();
+                Kind = CmdKind.SetColor,
+                Str0 = name ?? "",
+                V0 = new float4(value.r, value.g, value.b, value.a),
             });
+            _dirty = true;
         }
 
         public void EnableShaderKeyword(string keyword)
         {
-            _commands.Add(w =>
-            {
-                w.WriteStartObject();
-                w.WriteString("op", "enableKw");
-                w.WriteString("kw", keyword ?? "");
-                w.WriteEndObject();
-            });
+            _commands.Add(new Cmd { Kind = CmdKind.EnableKw, Str0 = keyword ?? "" });
+            _dirty = true;
         }
 
         public void DisableShaderKeyword(string keyword)
         {
-            _commands.Add(w =>
-            {
-                w.WriteStartObject();
-                w.WriteString("op", "disableKw");
-                w.WriteString("kw", keyword ?? "");
-                w.WriteEndObject();
-            });
+            _commands.Add(new Cmd { Kind = CmdKind.DisableKw, Str0 = keyword ?? "" });
+            _dirty = true;
         }
 
         public void GetTemporaryRT(int nameID, int width, int height, int depthBuffer = 0)
         {
             _ = depthBuffer;
-            _commands.Add(w =>
-            {
-                w.WriteStartObject();
-                w.WriteString("op", "getTempRT");
-                w.WriteNumber("id", nameID);
-                w.WriteNumber("w", width);
-                w.WriteNumber("h", height);
-                w.WriteEndObject();
-            });
+            _commands.Add(new Cmd { Kind = CmdKind.GetTempRT, I0 = nameID, I1 = width, I2 = height });
+            _dirty = true;
         }
 
         public void ReleaseTemporaryRT(int nameID)
         {
-            _commands.Add(w =>
-            {
-                w.WriteStartObject();
-                w.WriteString("op", "relTempRT");
-                w.WriteNumber("id", nameID);
-                w.WriteEndObject();
-            });
+            _commands.Add(new Cmd { Kind = CmdKind.RelTempRT, I0 = nameID });
+            _dirty = true;
         }
 
         public void DispatchCompute(ComputeShader computeShader, int kernelIndex, int threadGroupsX, int threadGroupsY, int threadGroupsZ) =>
@@ -270,36 +250,132 @@ namespace ZEngine.Rendering
 
         public void DispatchCompute(string shaderRef, int kernelIndex, int threadGroupsX, int threadGroupsY, int threadGroupsZ)
         {
-            _commands.Add(w =>
+            _commands.Add(new Cmd
             {
-                w.WriteStartObject();
-                w.WriteString("op", "dispatch");
-                w.WriteString("shader", shaderRef ?? "");
-                w.WriteNumber("kernel", kernelIndex);
-                w.WritePropertyName("groups");
-                w.WriteStartArray();
-                w.WriteNumberValue(Math.Max(0, threadGroupsX));
-                w.WriteNumberValue(Math.Max(0, threadGroupsY));
-                w.WriteNumberValue(Math.Max(0, threadGroupsZ));
-                w.WriteEndArray();
-                w.WriteEndObject();
+                Kind = CmdKind.Dispatch,
+                Str0 = shaderRef ?? "",
+                I0 = kernelIndex,
+                I1 = Math.Max(0, threadGroupsX),
+                I2 = Math.Max(0, threadGroupsY),
+                I3 = Math.Max(0, threadGroupsZ),
             });
+            _dirty = true;
         }
 
         internal string ToJson()
         {
-            using var ms = new MemoryStream();
-            using (var w = new Utf8JsonWriter(ms))
+            string curName = name ?? "";
+            if (!_dirty && _cachedName == curName) return _cachedJson;
+            ArrayBufferWriter<byte> buf = t_buf ??= new ArrayBufferWriter<byte>(512);
+            buf.Clear();
+            Utf8JsonWriter w = t_writer ??= new Utf8JsonWriter(buf);
+            w.Reset(buf);
+            w.WriteStartObject();
+            w.WriteString("name", curName);
+            w.WritePropertyName("commands");
+            w.WriteStartArray();
+            for (int i = 0; i < _commands.Count; i++)
             {
+                ref readonly Cmd c = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_commands)[i];
                 w.WriteStartObject();
-                w.WriteString("name", name ?? "");
-                w.WritePropertyName("commands");
-                w.WriteStartArray();
-                foreach (Action<Utf8JsonWriter> write in _commands) write(w);
-                w.WriteEndArray();
+                switch (c.Kind)
+                {
+                    case CmdKind.SetRT:
+                        w.WriteString("op", "setRT");
+                        w.WritePropertyName("target");
+                        c.Rt0.WriteJson(w);
+                        break;
+                    case CmdKind.ClearRT:
+                        w.WriteString("op", "clearRT");
+                        w.WriteBoolean("depth", c.B0);
+                        w.WriteBoolean("color", c.B1);
+                        WriteFloat4(w, "rgba", c.V0);
+                        w.WriteNumber("z", c.F0);
+                        break;
+                    case CmdKind.Blit:
+                        w.WriteString("op", "blit");
+                        w.WritePropertyName("src");
+                        c.Rt0.WriteJson(w);
+                        w.WritePropertyName("dst");
+                        c.Rt1.WriteJson(w);
+                        if (c.Str0 != null) w.WriteString("mat", c.Str0);
+                        w.WriteNumber("pass", c.I0);
+                        break;
+                    case CmdKind.DrawMesh:
+                        w.WriteString("op", "drawMesh");
+                        w.WriteString("mesh", c.Str0!);
+                        w.WriteString("mat", c.Str1!);
+                        w.WritePropertyName("matrix");
+                        w.WriteStartArray();
+                        WriteCol(w, c.Mat.c0);
+                        WriteCol(w, c.Mat.c1);
+                        WriteCol(w, c.Mat.c2);
+                        WriteCol(w, c.Mat.c3);
+                        w.WriteEndArray();
+                        w.WriteNumber("submesh", c.I0);
+                        w.WriteNumber("pass", c.I1);
+                        if (c.Props != null)
+                        {
+                            w.WritePropertyName("props");
+                            w.WriteStartObject();
+                            for (int p = 0; p < c.Props.Length; p++)
+                                MaterialPropertyBlock.WriteEntry(w, c.Props[p].Key, c.Props[p].Value);
+                            w.WriteEndObject();
+                        }
+                        break;
+                    case CmdKind.SetFloat:
+                        w.WriteString("op", "setFloat");
+                        w.WriteString("name", c.Str0!);
+                        w.WriteNumber("value", c.F0);
+                        break;
+                    case CmdKind.SetVec:
+                        w.WriteString("op", "setVec");
+                        w.WriteString("name", c.Str0!);
+                        WriteFloat4(w, "value", c.V0);
+                        break;
+                    case CmdKind.SetColor:
+                        w.WriteString("op", "setColor");
+                        w.WriteString("name", c.Str0!);
+                        WriteFloat4(w, "value", c.V0);
+                        break;
+                    case CmdKind.EnableKw:
+                        w.WriteString("op", "enableKw");
+                        w.WriteString("kw", c.Str0!);
+                        break;
+                    case CmdKind.DisableKw:
+                        w.WriteString("op", "disableKw");
+                        w.WriteString("kw", c.Str0!);
+                        break;
+                    case CmdKind.GetTempRT:
+                        w.WriteString("op", "getTempRT");
+                        w.WriteNumber("id", c.I0);
+                        w.WriteNumber("w", c.I1);
+                        w.WriteNumber("h", c.I2);
+                        break;
+                    case CmdKind.RelTempRT:
+                        w.WriteString("op", "relTempRT");
+                        w.WriteNumber("id", c.I0);
+                        break;
+                    case CmdKind.Dispatch:
+                        w.WriteString("op", "dispatch");
+                        w.WriteString("shader", c.Str0!);
+                        w.WriteNumber("kernel", c.I0);
+                        w.WritePropertyName("groups");
+                        w.WriteStartArray();
+                        w.WriteNumberValue(c.I1);
+                        w.WriteNumberValue(c.I2);
+                        w.WriteNumberValue(c.I3);
+                        w.WriteEndArray();
+                        break;
+                }
                 w.WriteEndObject();
             }
-            return System.Text.Encoding.UTF8.GetString(ms.ToArray());
+            w.WriteEndArray();
+            w.WriteEndObject();
+            w.Flush();
+            _dirty = false;
+            _cachedName = curName;
+            return _cachedJson = Encoding.UTF8.GetString(buf.WrittenSpan);
         }
 
         static void WriteCol(Utf8JsonWriter w, float4 c)
@@ -317,17 +393,6 @@ namespace ZEngine.Rendering
             WriteCol(w, v);
             w.WriteEndArray();
         }
-
-        static void WriteColor(Utf8JsonWriter w, string prop, Color c)
-        {
-            w.WritePropertyName(prop);
-            w.WriteStartArray();
-            w.WriteNumberValue(c.r);
-            w.WriteNumberValue(c.g);
-            w.WriteNumberValue(c.b);
-            w.WriteNumberValue(c.a);
-            w.WriteEndArray();
-        }
     }
 }
 
@@ -335,6 +400,8 @@ namespace ZEngine
 {
     public static class Graphics
     {
+        [ThreadStatic] static ZEngine.Rendering.CommandBuffer? t_blitCb;
+
         public static void ExecuteCommandBuffer(ZEngine.Rendering.CommandBuffer buffer)
         {
             if (buffer == null) return;
@@ -347,7 +414,8 @@ namespace ZEngine
             string? material = null,
             int pass = -1)
         {
-            var cb = new ZEngine.Rendering.CommandBuffer { name = "Graphics.Blit" };
+            var cb = t_blitCb ??= new ZEngine.Rendering.CommandBuffer { name = "Graphics.Blit" };
+            cb.Clear();
             cb.Blit(source, dest, material, pass);
             ExecuteCommandBuffer(cb);
         }

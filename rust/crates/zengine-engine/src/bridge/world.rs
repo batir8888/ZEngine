@@ -2,10 +2,12 @@
 //! ("anim."), shaders and renderers ("shader.", "render.", "vfx."), cloth ("cloth."), plus direct navigation FFI
 //! (`NativeApi::nav_*`).
 
+use std::cell::RefCell;
 use std::ffi::{CStr, c_char};
+use std::fmt::Write as _;
 
 use serde_json::json;
-use zengine_core::{Json, ObjectId, log_info};
+use zengine_core::{FastMap, Json, ObjectId, log_info};
 use zengine_math::{Color, Vec2, Vec3};
 use zengine_scene::Component;
 use zengine_scene::components::{
@@ -61,34 +63,65 @@ pub(super) fn tile(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
         return r.str(&zengine_tilemap::library::register_transient(&t));
     }
     let id = id_of(k);
-    let mut scene = e.scene().borrow_mut();
-    let Some(entry) = scene.component(id) else { return 0 };
-    let owner = entry.owner;
-    let is_map = entry.data.is::<Tilemap>();
-    let grid = if entry.data.is::<Grid>() {
-        Some(id)
-    } else if is_map {
-        grid_of(&scene, owner)
-    } else {
-        None
-    };
-    if s == "tile.grid" {
-        return r.num(grid.map_or(0.0, |g| g as f32));
-    }
-    if s == "tile.toCell" || s == "tile.toWorld" {
-        let Some(gr) = grid.and_then(|g| scene.get_as::<Grid>(g)) else { return 0 };
-        let w = scene.local_to_world(owner);
-        if s == "tile.toCell" {
-            let mut p = [0.0f32; 3];
-            scan_f32(v, &mut p);
-            let (x, y) = gr.local_to_cell(w.inverse().transform_point(Vec3::new(p[0], p[1], p[2])));
-            return r.str(&format!("{x} {y}"));
+    if matches!(
+        s,
+        "tile.grid" | "tile.toCell" | "tile.toWorld" | "tile.get" | "tile.cell" | "tile.count" | "tile.bounds"
+    ) {
+        let scene = e.scene().borrow();
+        let Some(entry) = scene.component(id) else { return 0 };
+        let owner = entry.owner;
+        let is_map = entry.data.is::<Tilemap>();
+        let grid = if entry.data.is::<Grid>() {
+            Some(id)
+        } else if is_map {
+            grid_of(&scene, owner)
+        } else {
+            None
+        };
+        if s == "tile.grid" {
+            return r.num(grid.map_or(0.0, |g| g as f32));
         }
-        let mut c = [0i32; 2];
-        scan_i32(v, &mut c);
-        let p = w.transform_point(gr.cell_center_local(c[0], c[1]));
-        return r.str(&format!("{} {} {}", gf(p.x), gf(p.y), gf(p.z)));
+        if s == "tile.toCell" || s == "tile.toWorld" {
+            let Some(gr) = grid.and_then(|g| scene.get_as::<Grid>(g)) else { return 0 };
+            let w = scene.local_to_world(owner);
+            if s == "tile.toCell" {
+                let mut p = [0.0f32; 3];
+                scan_f32(v, &mut p);
+                let (x, y) = gr.local_to_cell(w.inverse().transform_point(Vec3::new(p[0], p[1], p[2])));
+                return r.str(&format!("{x} {y}"));
+            }
+            let mut c = [0i32; 2];
+            scan_i32(v, &mut c);
+            let p = w.transform_point(gr.cell_center_local(c[0], c[1]));
+            return r.str(&format!("{} {} {}", gf(p.x), gf(p.y), gf(p.z)));
+        }
+        let Some(tm) = scene.get_as::<Tilemap>(id) else { return 0 };
+        return match s {
+            "tile.get" => {
+                let mut c = [0i32; 2];
+                scan_i32(v, &mut c);
+                r.str(tm.tile(c[0], c[1]))
+            }
+            "tile.cell" => {
+                let mut c = [0i32; 2];
+                scan_i32(v, &mut c);
+                match tm.cell(c[0], c[1]) {
+                    Some(cell) => {
+                        let col = cell.color;
+                        r.str(&format!("{} {} {} {} {}", cell.flags, gf(col.r), gf(col.g), gf(col.b), gf(col.a)))
+                    }
+                    None => r.str(""),
+                }
+            }
+            "tile.count" => r.num(tm.cell_count() as f32),
+            "tile.bounds" => match tm.bounds() {
+                Some((x0, y0, x1, y1)) => r.str(&format!("{x0} {y0} {x1} {y1}")),
+                None => r.str(""),
+            },
+            _ => 0,
+        };
     }
+    let mut scene = e.scene().borrow_mut();
     let Some(tm) = scene.get_as_mut::<Tilemap>(id) else { return 0 };
     match s {
         "tile.set" => {
@@ -103,22 +136,6 @@ pub(super) fn tile(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
             }
             r.num(1.0)
         }
-        "tile.get" => {
-            let mut c = [0i32; 2];
-            scan_i32(v, &mut c);
-            r.str(tm.tile(c[0], c[1]))
-        }
-        "tile.cell" => {
-            let mut c = [0i32; 2];
-            scan_i32(v, &mut c);
-            match tm.cell(c[0], c[1]) {
-                Some(cell) => {
-                    let col = cell.color;
-                    r.str(&format!("{} {} {} {} {}", cell.flags, gf(col.r), gf(col.g), gf(col.b), gf(col.a)))
-                }
-                None => r.str(""),
-            }
-        }
         "tile.setFlags" => {
             let mut c = [0i32; 3];
             scan_i32(v, &mut c);
@@ -129,8 +146,13 @@ pub(super) fn tile(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
             let mut c = [0i32; 2];
             let mut col = [0.0f32; 4];
             if scan_i32(v, &mut c) == 2 {
-                let rest: Vec<&str> = v.split_whitespace().skip(2).collect();
-                scan_f32(&rest.join(" "), &mut col);
+                for (slot, tok) in col.iter_mut().zip(v.split_whitespace().skip(2)) {
+                    if let Some(x) = super::parse_float_prefix(tok) {
+                        *slot = x;
+                    } else {
+                        break;
+                    }
+                }
             }
             tm.set_color(c[0], c[1], Color::rgba(col[0], col[1], col[2], col[3]));
             r.num(1.0)
@@ -155,16 +177,30 @@ pub(super) fn tile(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
             tm.clear_all();
             r.num(1.0)
         }
-        "tile.count" => r.num(tm.cell_count() as f32),
-        "tile.bounds" => match tm.bounds() {
-            Some((x0, y0, x1, y1)) => r.str(&format!("{x0} {y0} {x1} {y1}")),
-            None => r.str(""),
-        },
         _ => 0,
     }
 }
 
 // ---- 2D physics ------------------------------------------------------------------------------------------------
+
+fn joint_base_ref(c: &dyn Component) -> Option<&Joint2DBase> {
+    if let Some(j) = c.downcast_ref::<HingeJoint2D>() {
+        return Some(&j.base);
+    }
+    if let Some(j) = c.downcast_ref::<DistanceJoint2D>() {
+        return Some(&j.base);
+    }
+    if let Some(j) = c.downcast_ref::<SpringJoint2D>() {
+        return Some(&j.base);
+    }
+    if let Some(j) = c.downcast_ref::<SliderJoint2D>() {
+        return Some(&j.base);
+    }
+    if let Some(j) = c.downcast_ref::<WheelJoint2D>() {
+        return Some(&j.base);
+    }
+    c.downcast_ref::<FixedJoint2D>().map(|j| &j.base)
+}
 
 fn joint_base_mut(c: &mut dyn Component) -> Option<&mut Joint2DBase> {
     if c.is::<HingeJoint2D>() {
@@ -183,6 +219,19 @@ fn joint_base_mut(c: &mut dyn Component) -> Option<&mut Joint2DBase> {
         return c.downcast_mut::<WheelJoint2D>().map(|j| &mut j.base);
     }
     c.downcast_mut::<FixedJoint2D>().map(|j| &mut j.base)
+}
+
+fn points_ref(c: &dyn Component) -> Option<&Json> {
+    if let Some(p) = c.downcast_ref::<PolygonCollider2D>() {
+        return Some(&p.points);
+    }
+    if let Some(l) = c.downcast_ref::<Light2D>() {
+        return Some(&l.shape_path);
+    }
+    if let Some(s) = c.downcast_ref::<ShadowCaster2D>() {
+        return Some(&s.shape_path);
+    }
+    c.downcast_ref::<EdgeCollider2D>().map(|p| &p.points)
 }
 
 /// The point list of a polygon / edge collider or the shape path of a 2D light or shadow caster.
@@ -234,20 +283,25 @@ pub(super) fn physics_2d(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i3
             r.num(1.0)
         }
         "p2d.connected" => {
+            if v.is_empty() {
+                let scene = e.scene().borrow();
+                let Some(j) = scene.component(go).and_then(|c| joint_base_ref(&c.data)) else {
+                    return r.num(0.0);
+                };
+                return r.num(j.connected_body as f32);
+            }
             let mut scene = e.scene().borrow_mut();
             let Some(j) = scene.component_mut(go).and_then(|c| joint_base_mut(&mut c.data)) else {
                 return r.num(0.0);
             };
-            if !v.is_empty() {
-                j.connected_body = id_of(v);
-            }
+            j.connected_body = id_of(v);
             r.num(j.connected_body as f32)
         }
         "p2d.points" => {
             // PolygonCollider2D / EdgeCollider2D points as "x y;x y;..."
-            let mut scene = e.scene().borrow_mut();
-            let Some(pts) = scene.component_mut(go).and_then(|c| points_mut(&mut c.data)) else { return 0 };
             if !v.is_empty() {
+                let mut scene = e.scene().borrow_mut();
+                let Some(pts) = scene.component_mut(go).and_then(|c| points_mut(&mut c.data)) else { return 0 };
                 let mut arr = Vec::new();
                 for item in v.split(';') {
                     let mut p = [0.0f32; 2];
@@ -258,12 +312,15 @@ pub(super) fn physics_2d(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i3
                 *pts = Json::Array(arr);
                 return r.num(1.0);
             }
-            let mut out = String::new();
-            for p in pts.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            let scene = e.scene().borrow();
+            let Some(pts) = scene.component(go).and_then(|c| points_ref(&c.data)) else { return 0 };
+            let slice = pts.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let mut out = String::with_capacity(slice.len() * 16);
+            for p in slice {
                 if let Some(a) = p.as_array().filter(|a| a.len() >= 2) {
                     let x = a[0].as_f64().unwrap_or(0.0) as f32;
                     let y = a[1].as_f64().unwrap_or(0.0) as f32;
-                    out += &format!("{} {};", gf(x), gf(y));
+                    let _ = write!(out, "{} {};", gf(x), gf(y));
                 }
             }
             r.large(&out)
@@ -446,7 +503,6 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
         // k = "<existingRef>|<name>|<vCount>|<iCount>|<flags>" (flags: 1=normals, 2=uv, 4=uv2)
         // v = base64 of tightly packed little-endian f32/u32 arrays.
         "render.meshUpload" => {
-            static NEXT_MESH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
             let mut parts = k.split('|');
             let existing = parts.next().unwrap_or("");
             let mesh_name = parts.next().unwrap_or("RuntimeMesh");
@@ -454,91 +510,10 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
             let icount: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
             let flags: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
             let raw = zengine_core::base64::decode(v);
-            let has_n = (flags & 1) != 0;
-            let has_uv = (flags & 2) != 0;
-            let has_uv2 = (flags & 4) != 0;
-            let need = vcount
-                .saturating_mul(
-                    12 + if has_n { 12 } else { 0 } + if has_uv { 8 } else { 0 } + if has_uv2 { 8 } else { 0 },
-                )
-                .saturating_add(icount.saturating_mul(4));
-            if vcount == 0 || raw.len() < need {
-                return 0;
+            match upload_runtime_mesh(e, existing, mesh_name, vcount, icount, flags, &raw) {
+                Some(key) => r.str(&key),
+                None => 0,
             }
-            let read_f32 = |off: &mut usize| -> f32 {
-                let b = [raw[*off], raw[*off + 1], raw[*off + 2], raw[*off + 3]];
-                *off += 4;
-                f32::from_le_bytes(b)
-            };
-            let read_u32 = |off: &mut usize| -> u32 {
-                let b = [raw[*off], raw[*off + 1], raw[*off + 2], raw[*off + 3]];
-                *off += 4;
-                u32::from_le_bytes(b)
-            };
-            let mut off = 0usize;
-            let mut vertices = Vec::with_capacity(vcount);
-            for _ in 0..vcount {
-                let x = read_f32(&mut off);
-                let y = read_f32(&mut off);
-                let z = read_f32(&mut off);
-                vertices.push(zengine_assets::Vertex {
-                    position: zengine_math::Vec3::new(x, y, z),
-                    normal: zengine_math::Vec3::UP,
-                    uv: zengine_math::Vec2::new(0.0, 0.0),
-                });
-            }
-            if has_n {
-                for vtx in &mut vertices {
-                    vtx.normal = zengine_math::Vec3::new(read_f32(&mut off), read_f32(&mut off), read_f32(&mut off));
-                }
-            }
-            if has_uv {
-                for vtx in &mut vertices {
-                    vtx.uv = zengine_math::Vec2::new(read_f32(&mut off), read_f32(&mut off));
-                }
-            }
-            let mut uv1 = Vec::new();
-            if has_uv2 {
-                uv1.reserve(vcount);
-                for _ in 0..vcount {
-                    uv1.push(zengine_math::Vec2::new(read_f32(&mut off), read_f32(&mut off)));
-                }
-            }
-            let mut indices = Vec::with_capacity(icount);
-            for _ in 0..icount {
-                indices.push(read_u32(&mut off));
-            }
-            if !has_n {
-                let mut acc = vec![zengine_math::Vec3::ZERO; vcount];
-                for tri in indices.as_chunks::<3>().0 {
-                    let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                    if a < vcount && b < vcount && c < vcount {
-                        let fnrm = (vertices[b].position - vertices[a].position)
-                            .cross(vertices[c].position - vertices[a].position);
-                        acc[a] += fnrm;
-                        acc[b] += fnrm;
-                        acc[c] += fnrm;
-                    }
-                }
-                for (vtx, n) in vertices.iter_mut().zip(acc) {
-                    vtx.normal = if n.dot(n) > 1e-12 { n.normalize() } else { zengine_math::Vec3::UP };
-                }
-            }
-            let mut mesh = zengine_assets::Mesh {
-                name: if mesh_name.is_empty() { "RuntimeMesh".into() } else { mesh_name.to_owned() },
-                vertices,
-                indices,
-                uv1,
-                ..Default::default()
-            };
-            mesh.recalculate_bounds();
-            let key = if existing.starts_with("mesh:") {
-                existing.to_owned()
-            } else {
-                format!("mesh:{}", NEXT_MESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-            };
-            e.db().borrow_mut().register_transient_mesh(&key, Some(std::sync::Arc::new(mesh)));
-            r.str(&key)
         }
         "render.meshRelease" => {
             if k.starts_with("mesh:") {
@@ -666,18 +641,17 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
         "vfx.get" | "vfx.has" => {
             let scene = e.scene().borrow();
             let Some(ve) = scene.get_as::<zengine_scene::components::VisualEffect>(id_of(k)) else { return 0 };
-            let db = e.db().borrow();
-            let path = db.path_from_ref(&ve.visual_effect_asset);
-            let graph = zengine_core::files::read_text_file(db.absolute_path(&path))
-                .ok()
-                .and_then(|t| serde_json::from_str::<Json>(&t).ok())
-                .and_then(|j| zengine_render::vfx::VfxAsset::from_json(&j));
-            let exposed = graph.as_ref().and_then(|g| g.properties.iter().find(|p| p.name == v));
+            let abs = {
+                let db = e.db().borrow();
+                let path = db.path_from_ref(&ve.visual_effect_asset);
+                if path.is_empty() { std::path::PathBuf::new() } else { db.absolute_path(&path) }
+            };
+            let exposed = vfx_exposed_property(&abs, v);
             if s == "vfx.has" {
                 return r.num(if exposed.is_some() { 1.0 } else { 0.0 });
             }
-            let value = ve.overrides().get(v).copied().or(exposed.map(|p| p.value)).unwrap_or([0.0; 4]);
-            r.str(&value.map(|f| f.to_string()).join(" "))
+            let value = ve.overrides().get(v).copied().or(exposed).unwrap_or([0.0; 4]);
+            r.str(&format!("{} {} {} {}", value[0], value[1], value[2], value[3]))
         }
         // ReflectionProbe.RenderProbe: a Via Scripting probe draws its cubemap again; the request count.
         "render.probeRender" => {
@@ -700,11 +674,15 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
                 Json::Array(v.split_whitespace().map(|b| json!({"$ref": b.parse::<u32>().unwrap_or(0)})).collect());
             r.num(1.0)
         }
-        "render.setBlock" | "render.getBlock" | "render.keyword" => {
+        "render.getBlock" => {
+            let scene = e.scene().borrow();
+            let Some(mr) = scene.get_as::<MeshRenderer>(id_of(k)) else { return 0 };
+            r.str(&dump(&mr.property_block))
+        }
+        "render.setBlock" | "render.keyword" => {
             let mut scene = e.scene().borrow_mut();
             let Some(mr) = scene.get_as_mut::<MeshRenderer>(id_of(k)) else { return 0 };
             match s {
-                "render.getBlock" => r.str(&dump(&mr.property_block)),
                 "render.setBlock" => {
                     mr.property_block = match serde_json::from_str::<Json>(v) {
                         Ok(j @ Json::Object(_)) => j,
@@ -759,23 +737,165 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
 /// The object lists of a Cloth: "cloth.getRefs" answers their ids, "cloth.setRefs" takes "list|id id ...".
 pub(super) fn cloth(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
     let (list, ids) = v.split_once('|').unwrap_or((v, ""));
-    let mut scene = e.scene().borrow_mut();
-    let Some(c) = scene.get_as_mut::<Cloth>(id_of(k)) else { return 0 };
-    let refs = match list {
-        "rootBones" => &mut c.root_bones,
-        "colliders" => &mut c.colliders,
-        "fixedBones" => &mut c.fixed_bones,
-        "additionalRenderers" => &mut c.additional_renderers,
-        _ => return 0,
-    };
-    match s {
-        "cloth.getRefs" => r.large(&refs.iter().map(ObjectId::to_string).collect::<Vec<_>>().join(" ")),
-        "cloth.setRefs" => {
-            *refs = ids.split_whitespace().map(|id| id.parse().unwrap_or(0)).collect();
-            r.num(1.0)
+    if s == "cloth.getRefs" {
+        let scene = e.scene().borrow();
+        let Some(c) = scene.get_as::<Cloth>(id_of(k)) else { return 0 };
+        let refs = match list {
+            "rootBones" => &c.root_bones,
+            "colliders" => &c.colliders,
+            "fixedBones" => &c.fixed_bones,
+            "additionalRenderers" => &c.additional_renderers,
+            _ => return 0,
+        };
+        let mut out = String::with_capacity(refs.len() * 11);
+        for (idx, id) in refs.iter().enumerate() {
+            if idx > 0 {
+                out.push(' ');
+            }
+            let _ = write!(out, "{id}");
         }
-        _ => 0,
+        return r.large(&out);
     }
+    if s == "cloth.setRefs" {
+        let mut scene = e.scene().borrow_mut();
+        let Some(c) = scene.get_as_mut::<Cloth>(id_of(k)) else { return 0 };
+        let refs = match list {
+            "rootBones" => &mut c.root_bones,
+            "colliders" => &mut c.colliders,
+            "fixedBones" => &mut c.fixed_bones,
+            "additionalRenderers" => &mut c.additional_renderers,
+            _ => return 0,
+        };
+        *refs = ids.split_whitespace().map(|id| id.parse().unwrap_or(0)).collect();
+        return r.num(1.0);
+    }
+    0
+}
+
+thread_local! {
+    static VFX_CACHE: RefCell<FastMap<std::path::PathBuf, (u64, Option<zengine_render::vfx::VfxAsset>)>> =
+        RefCell::new(FastMap::default());
+}
+
+fn vfx_exposed_property(abs: &std::path::Path, prop: &str) -> Option<[f32; 4]> {
+    if abs.as_os_str().is_empty() {
+        return None;
+    }
+    let stamp = zengine_core::files::file_stamp(abs);
+    VFX_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((cached_stamp, graph)) = cache.get(abs)
+            && *cached_stamp == stamp
+        {
+            return graph.as_ref().and_then(|g| g.properties.iter().find(|p| p.name == prop).map(|p| p.value));
+        }
+        let graph = zengine_core::files::read_text_file(abs)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Json>(&t).ok())
+            .and_then(|j| zengine_render::vfx::VfxAsset::from_json(&j));
+        let val = graph.as_ref().and_then(|g| g.properties.iter().find(|p| p.name == prop).map(|p| p.value));
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(abs.to_path_buf(), (stamp, graph));
+        val
+    })
+}
+
+/// Shared raw binary uploader for runtime GPU meshes (`render.meshUpload` and `binary_op(1)`).
+pub(super) fn upload_runtime_mesh(
+    e: &Engine,
+    existing: &str,
+    mesh_name: &str,
+    vcount: usize,
+    icount: usize,
+    flags: u32,
+    raw: &[u8],
+) -> Option<String> {
+    static NEXT_MESH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let has_n = (flags & 1) != 0;
+    let has_uv = (flags & 2) != 0;
+    let has_uv2 = (flags & 4) != 0;
+    let need = vcount
+        .saturating_mul(12 + if has_n { 12 } else { 0 } + if has_uv { 8 } else { 0 } + if has_uv2 { 8 } else { 0 })
+        .saturating_add(icount.saturating_mul(4));
+    if vcount == 0 || raw.len() < need {
+        return None;
+    }
+    let read_f32 = |off: &mut usize| -> f32 {
+        let b = [raw[*off], raw[*off + 1], raw[*off + 2], raw[*off + 3]];
+        *off += 4;
+        f32::from_le_bytes(b)
+    };
+    let read_u32 = |off: &mut usize| -> u32 {
+        let b = [raw[*off], raw[*off + 1], raw[*off + 2], raw[*off + 3]];
+        *off += 4;
+        u32::from_le_bytes(b)
+    };
+    let mut off = 0usize;
+    let mut vertices = Vec::with_capacity(vcount);
+    for _ in 0..vcount {
+        let x = read_f32(&mut off);
+        let y = read_f32(&mut off);
+        let z = read_f32(&mut off);
+        vertices.push(zengine_assets::Vertex {
+            position: zengine_math::Vec3::new(x, y, z),
+            normal: zengine_math::Vec3::UP,
+            uv: zengine_math::Vec2::new(0.0, 0.0),
+        });
+    }
+    if has_n {
+        for vtx in &mut vertices {
+            vtx.normal = zengine_math::Vec3::new(read_f32(&mut off), read_f32(&mut off), read_f32(&mut off));
+        }
+    }
+    if has_uv {
+        for vtx in &mut vertices {
+            vtx.uv = zengine_math::Vec2::new(read_f32(&mut off), read_f32(&mut off));
+        }
+    }
+    let mut uv1 = Vec::new();
+    if has_uv2 {
+        uv1.reserve(vcount);
+        for _ in 0..vcount {
+            uv1.push(zengine_math::Vec2::new(read_f32(&mut off), read_f32(&mut off)));
+        }
+    }
+    let mut indices = Vec::with_capacity(icount);
+    for _ in 0..icount {
+        indices.push(read_u32(&mut off));
+    }
+    if !has_n {
+        let mut acc = vec![zengine_math::Vec3::ZERO; vcount];
+        for tri in indices.as_chunks::<3>().0 {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if a < vcount && b < vcount && c < vcount {
+                let fnrm =
+                    (vertices[b].position - vertices[a].position).cross(vertices[c].position - vertices[a].position);
+                acc[a] += fnrm;
+                acc[b] += fnrm;
+                acc[c] += fnrm;
+            }
+        }
+        for (vtx, n) in vertices.iter_mut().zip(acc) {
+            vtx.normal = if n.dot(n) > 1e-12 { n.normalize() } else { zengine_math::Vec3::UP };
+        }
+    }
+    let mut mesh = zengine_assets::Mesh {
+        name: if mesh_name.is_empty() { "RuntimeMesh".into() } else { mesh_name.to_owned() },
+        vertices,
+        indices,
+        uv1,
+        ..Default::default()
+    };
+    mesh.recalculate_bounds();
+    let key = if existing.starts_with("mesh:") {
+        existing.to_owned()
+    } else {
+        format!("mesh:{}", NEXT_MESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    };
+    e.db().borrow_mut().register_transient_mesh(&key, Some(std::sync::Arc::new(mesh)));
+    Some(key)
 }
 
 // ---- navigation --------------------------------------------------------------------------------------------------
@@ -897,8 +1017,8 @@ unsafe extern "C" fn nav_query(
         2 => {
             // SAFETY: 3 floats each (or null).
             let (src, dst) = unsafe { (read3(p0), read3(p1)) };
-            let areas = e.settings().nav_areas.clone();
-            let path = e.navigation().borrow().calculate_path(src, dst, area_mask, &areas);
+            let settings = e.settings();
+            let path = e.navigation().borrow().calculate_path(src, dst, area_mask, &settings.nav_areas);
             match path {
                 // SAFETY: caller provides `cap * 3` floats in `out` and one i32 in `status`.
                 Some(p) => unsafe { write_corners(p.status, &p.corners, out, cap, status) },
@@ -925,9 +1045,9 @@ unsafe extern "C" fn nav_agent_op(
             }
             // SAFETY: 3 floats.
             let target = unsafe { read3(vec) };
-            let areas = e.settings().nav_areas.clone();
+            let settings = e.settings();
             let mut scene = e.scene().borrow_mut();
-            e.navigation().borrow_mut().set_destination(&mut scene, comp, target, &areas) as i32
+            e.navigation().borrow_mut().set_destination(&mut scene, comp, target, &settings.nav_areas) as i32
         }
         1 => {
             if let Some(a) = e.scene().borrow_mut().get_as_mut::<NavMeshAgent>(comp) {
@@ -1039,8 +1159,8 @@ unsafe extern "C" fn nav_area(op: i32, index: i32, name: *const c_char, value: *
             e.settings().nav_area_from_name(s)
         }
         1 => {
-            let areas = e.settings().nav_areas.clone();
-            let cost = e.navigation().borrow().area_cost(index, &areas);
+            let settings = e.settings();
+            let cost = e.navigation().borrow().area_cost(index, &settings.nav_areas);
             // SAFETY: one float or null.
             unsafe { write(value, &[cost]) };
             1
@@ -1103,13 +1223,18 @@ unsafe extern "C" fn p2d_op(op: i32, a: u32, b: u32, f: f32, p: *const f32, out:
             1
         }
         7 => {
+            if f == 0.0 {
+                let scene = e.scene().borrow();
+                let Some(j) = scene.component(a).and_then(|c| joint_base_ref(&c.data)) else {
+                    return 0;
+                };
+                return j.connected_body as i32;
+            }
             let mut scene = e.scene().borrow_mut();
             let Some(j) = scene.component_mut(a).and_then(|c| joint_base_mut(&mut c.data)) else {
                 return 0;
             };
-            if f != 0.0 {
-                j.connected_body = b;
-            }
+            j.connected_body = b;
             j.connected_body as i32
         }
         8 => {
@@ -1205,7 +1330,11 @@ unsafe extern "C" fn sorting_layer_op(op: i32, index: i32, name: *const c_char, 
 
 fn shader_set_keyword(name: &str, enable: bool) {
     let mut g = zengine_render::shader::shader_globals();
-    let changed = if enable { g.keywords.insert(name.to_owned()) } else { g.keywords.remove(name) };
+    let changed = if enable {
+        if g.keywords.contains(name) { false } else { g.keywords.insert(name.to_owned()) }
+    } else {
+        g.keywords.remove(name)
+    };
     if changed {
         g.version += 1;
     }
@@ -1217,14 +1346,32 @@ fn shader_is_keyword(name: &str) -> bool {
 
 fn shader_set_global_vec4(name: &str, x: [f32; 4]) {
     let mut g = zengine_render::shader::shader_globals();
-    g.values.insert(name.to_owned(), zengine_math::Vec4::new(x[0], x[1], x[2], x[3]));
+    let val = zengine_math::Vec4::new(x[0], x[1], x[2], x[3]);
+    if let Some(slot) = g.values.get_mut(name) {
+        if *slot == val {
+            return;
+        }
+        *slot = val;
+    } else {
+        g.values.insert(name.to_owned(), val);
+    }
     g.version += 1;
 }
 
 fn shader_set_global_texture(name: &str, tex: &str) {
     let mut g = zengine_render::shader::shader_globals();
     if tex.is_empty() {
-        g.textures.remove(name);
+        if g.textures.remove(name).is_some() {
+            g.version += 1;
+        }
+        return;
+    }
+    if let Some(slot) = g.textures.get_mut(name) {
+        if slot == tex {
+            return;
+        }
+        slot.clear();
+        slot.push_str(tex);
     } else {
         g.textures.insert(name.to_owned(), tex.to_owned());
     }

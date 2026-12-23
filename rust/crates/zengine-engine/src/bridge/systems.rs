@@ -9,7 +9,7 @@ use zengine_scene::components::{
 };
 use zengine_script::NativeApi;
 
-use super::{atoi, bridge, copy_str, scan_f32, text, write};
+use super::{atoi, bridge, copy_str, cstr_cow, scan_f32, text, write};
 
 unsafe extern "C" fn audio_play(comp: u32) -> i32 {
     bridge("audio_play", 0, |e| {
@@ -123,7 +123,9 @@ unsafe extern "C" fn comp_call(
             return 0;
         }
         // SAFETY: NUL-terminated strings.
-        let (m, s) = unsafe { (text(method), text(sarg)) };
+        let (m, s) = unsafe { (cstr_cow(method), cstr_cow(sarg)) };
+        let m = m.as_ref();
+        let s = s.as_ref();
         let ret = |v: f32| {
             // SAFETY: one float.
             unsafe { write(result, &[v]) };
@@ -140,7 +142,7 @@ unsafe extern "C" fn comp_call(
             }
             let mut scene = e.scene().borrow_mut();
             let Some(cloth) = scene.get_as_mut::<Cloth>(comp) else { return 0 };
-            return match m.as_str() {
+            return match m {
                 "Reset" => {
                     cloth.commands.reset = true;
                     1
@@ -148,21 +150,30 @@ unsafe extern "C" fn comp_call(
                 // The velocity as "x y z"; a non-zero number replaces the particles' velocities with it.
                 "AddVelocity" => {
                     let mut v = [0.0f32; 3];
-                    if scan_f32(&s, &mut v) != 3 || !v.iter().all(|f| f.is_finite()) {
+                    if scan_f32(s, &mut v) != 3 || !v.iter().all(|f| f.is_finite()) {
                         return 0;
                     }
                     cloth.add_velocity(Vec3::new(v[0], v[1], v[2]), farg != 0.0);
                     1
                 }
-                "ApplyPreset" => cloth.apply_preset(&s) as i32,
+                "ApplyPreset" => cloth.apply_preset(s) as i32,
                 _ => 0,
             };
         }
         if is_particles {
+            if m == "IsPlaying" || m == "ParticleCount" {
+                let scene = e.scene().borrow();
+                let Some(ps) = scene.get_as::<ParticleSystem>(comp) else { return 0 };
+                return if m == "IsPlaying" {
+                    ret(if ps.playing { 1.0 } else { 0.0 })
+                } else {
+                    ret(ps.particles.len() as f32)
+                };
+            }
             let mut scene = e.scene().borrow_mut();
             let emitter = EmitterTransform::of(&scene, owner);
             let Some(ps) = scene.get_as_mut::<ParticleSystem>(comp) else { return 0 };
-            return match m.as_str() {
+            return match m {
                 "Play" => {
                     ps.play(Some(&emitter));
                     1
@@ -177,7 +188,7 @@ unsafe extern "C" fn comp_call(
                 }
                 "Emit" => {
                     if !s.is_empty()
-                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&s)
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(s)
                     {
                         let vec3 = |key: &str| {
                             let a = v.get(key)?.as_array()?;
@@ -215,8 +226,6 @@ unsafe extern "C" fn comp_call(
                     }
                     1
                 }
-                "IsPlaying" => ret(if ps.playing { 1.0 } else { 0.0 }),
-                "ParticleCount" => ret(ps.particles.len() as f32),
                 _ => 0,
             };
         }
@@ -227,25 +236,25 @@ unsafe extern "C" fn comp_call(
         let mut an = e.animation().borrow_mut();
         let mut db = e.db().borrow_mut();
         let scene = e.scene().borrow();
-        match m.as_str() {
-            "Play" => an.play(&mut db, &scene, comp, &s, farg, 0) as i32,
+        match m {
+            "Play" => an.play(&mut db, &scene, comp, s, farg, 0) as i32,
             "PlayInLayer" => {
                 let Some(bar) = s.rfind('|') else { return 0 };
                 let Some(l) = layer(atoi(&s[bar + 1..])) else { return 0 };
                 an.play(&mut db, &scene, comp, &s[..bar], farg, l) as i32
             }
             "SetLayerWeight" => {
-                layer(atoi(&s)).is_some_and(|l| an.set_layer_weight(&mut db, &scene, comp, l, farg)) as i32
+                layer(atoi(s)).is_some_and(|l| an.set_layer_weight(&mut db, &scene, comp, l, farg)) as i32
             }
-            "GetLayerWeight" => match layer(atoi(&s)).and_then(|l| an.layer_weight(comp, l)) {
+            "GetLayerWeight" => match layer(atoi(s)).and_then(|l| an.layer_weight(comp, l)) {
                 Some(w) => ret(w),
                 None => 0,
             },
             "LayerCount" => ret(an.layer_count(comp) as f32),
-            "SetFloat" => an.set_float(&mut db, &scene, comp, &s, farg) as i32,
-            "SetTrigger" => an.set_trigger(&mut db, &scene, comp, &s, true) as i32,
-            "ResetTrigger" => an.set_trigger(&mut db, &scene, comp, &s, false) as i32,
-            "GetFloat" => match an.get_float(&mut db, &scene, comp, &s) {
+            "SetFloat" => an.set_float(&mut db, &scene, comp, s, farg) as i32,
+            "SetTrigger" => an.set_trigger(&mut db, &scene, comp, s, true) as i32,
+            "ResetTrigger" => an.set_trigger(&mut db, &scene, comp, s, false) as i32,
+            "GetFloat" => match an.get_float(&mut db, &scene, comp, s) {
                 Some(v) => ret(v),
                 None => 0,
             },
@@ -301,38 +310,81 @@ unsafe extern "C" fn blend_shapes(
     cap: i32,
 ) -> i32 {
     bridge("blend_shapes", -1, |e| {
+        let mutating = matches!(op, 4 | 7 | 9 | 11);
+        if !mutating {
+            let scene = e.scene().borrow();
+            let Some(sm) = scene.get_as::<SkinnedMeshRenderer>(comp) else { return -1 };
+            let Some(mesh) = e.db().borrow_mut().load_mesh(&sm.mesh) else {
+                return if matches!(op, 0 | 5) { 0 } else { -1 };
+            };
+            if op == 5 {
+                return mesh.sub_mesh_count() as i32;
+            }
+            if op >= 6 {
+                let Ok(i) = usize::try_from(index) else { return -1 };
+                if i >= mesh.sub_mesh_count() {
+                    return -1;
+                }
+                return match op {
+                    6 => i32::from(sm.sub_mesh_visible(i)),
+                    // SAFETY: the caller provides cap bytes for the result.
+                    8 => unsafe { copy_str(sm.sub_mesh_material(i), name, cap) },
+                    10 if !values.is_null() && count == 4 => {
+                        let c = sm.sub_mesh_tint(i);
+                        // SAFETY: four output floats.
+                        unsafe { write(values, &[c.r, c.g, c.b, c.a]) };
+                        1
+                    }
+                    _ => -1,
+                };
+            }
+            let shapes = &mesh.blend_shapes;
+            let at = usize::try_from(index).ok().filter(|&i| i < shapes.len() || op == 0 || op == 2);
+            let n = usize::try_from(count).unwrap_or(0);
+            return match (op, at) {
+                (0, _) => shapes.len() as i32,
+                // SAFETY: `cap` bytes.
+                (1, Some(i)) => unsafe { copy_str(&shapes[i].name, name, cap) },
+                (2, _) if !name.is_null() => {
+                    // SAFETY: a NUL-terminated name.
+                    let wanted = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+                    shapes.iter().position(|s| s.name.as_bytes() == wanted).map_or(-1, |i| i as i32)
+                }
+                (3, Some(i)) => {
+                    let n = n.min(shapes.len() - i);
+                    if !values.is_null() {
+                        for k in 0..n {
+                            let w = sm.blend_shape_weights.get(i + k).copied().unwrap_or(0.0);
+                            // SAFETY: `count` >= n floats.
+                            unsafe { *values.add(k) = w };
+                        }
+                    }
+                    n as i32
+                }
+                _ => -1,
+            };
+        }
         let mut scene = e.scene().borrow_mut();
         let Some(sm) = scene.get_as::<SkinnedMeshRenderer>(comp) else { return -1 };
         let Some(mesh) = e.db().borrow_mut().load_mesh(&sm.mesh) else {
-            return if matches!(op, 0 | 5) { 0 } else { -1 };
+            return -1;
         };
-        if op == 5 {
-            return mesh.sub_mesh_count() as i32;
-        }
         if op >= 6 {
             let Ok(i) = usize::try_from(index) else { return -1 };
             if i >= mesh.sub_mesh_count() {
                 return -1;
             }
             return match op {
-                6 => i32::from(sm.sub_mesh_visible(i)),
                 7 => {
                     let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp) else { return -1 };
                     sm.sub_mesh_mut(i).visible = count != 0;
                     1
                 }
-                // SAFETY: the caller provides cap bytes for the result, or a NUL-terminated input.
-                8 => unsafe { copy_str(sm.sub_mesh_material(i), name, cap) },
                 9 if !name.is_null() => {
                     let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp) else { return -1 };
                     let dest = if i == 0 { &mut sm.material } else { &mut sm.sub_mesh_mut(i).material };
+                    // SAFETY: NUL-terminated input.
                     *dest = unsafe { text(name) };
-                    1
-                }
-                10 if !values.is_null() && count == 4 => {
-                    let c = sm.sub_mesh_tint(i);
-                    // SAFETY: four output floats.
-                    unsafe { write(values, &[c.r, c.g, c.b, c.a]) };
                     1
                 }
                 11 if !values.is_null() && count == 4 => {
@@ -346,24 +398,9 @@ unsafe extern "C" fn blend_shapes(
             };
         }
         let shapes = &mesh.blend_shapes;
-        let at = usize::try_from(index).ok().filter(|&i| i < shapes.len() || op == 0 || op == 2);
+        let at = usize::try_from(index).ok().filter(|&i| i < shapes.len());
         let n = usize::try_from(count).unwrap_or(0);
         match (op, at) {
-            (0, _) => shapes.len() as i32,
-            // SAFETY: `cap` bytes.
-            (1, Some(i)) => unsafe { copy_str(&shapes[i].name, name, cap) },
-            (2, _) if !name.is_null() => {
-                // SAFETY: a NUL-terminated name.
-                let wanted = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
-                shapes.iter().position(|s| s.name.as_bytes() == wanted).map_or(-1, |i| i as i32)
-            }
-            (3, Some(i)) => {
-                let n = n.min(shapes.len() - i);
-                let w: Vec<f32> = (i..i + n).map(|k| sm.blend_shape_weights.get(k).copied().unwrap_or(0.0)).collect();
-                // SAFETY: `count` >= n floats.
-                unsafe { write(values, &w) };
-                n as i32
-            }
             (4, Some(i)) if !values.is_null() => {
                 let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp) else { return -1 };
                 let n = n.min(shapes.len() - i);
@@ -506,7 +543,8 @@ unsafe extern "C" fn comp_query_string(comp: u32, method: *const c_char, buf: *m
             return -1;
         }
         // SAFETY: NUL-terminated method.
-        let m = unsafe { text(method) };
+        let m = unsafe { cstr_cow(method) };
+        let m = m.as_ref();
         let is_animator = {
             let scene = e.scene().borrow();
             let Some(c) = scene.component(comp) else { return -1 };

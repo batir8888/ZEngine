@@ -1,8 +1,6 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
-using System.Globalization;
-using System.Linq;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using ZEngine.Interop;
@@ -15,33 +13,52 @@ namespace ZEngine
     {
         public static void EnableKeyword(string keyword)
         {
-            fixed (byte* n = Native.Utf8(keyword ?? "")) Native.Api.ShaderOp(4, n, null, null, null);
+            byte* sn = stackalloc byte[256];
+            if (Native.TryUtf8(keyword, new Span<byte>(sn, 256))) Native.Api.ShaderOp(4, sn, null, null, null);
+            else fixed (byte* n = Native.Utf8(keyword ?? "")) Native.Api.ShaderOp(4, n, null, null, null);
         }
         public static void DisableKeyword(string keyword)
         {
-            fixed (byte* n = Native.Utf8(keyword ?? "")) Native.Api.ShaderOp(5, n, null, null, null);
+            byte* sn = stackalloc byte[256];
+            if (Native.TryUtf8(keyword, new Span<byte>(sn, 256))) Native.Api.ShaderOp(5, sn, null, null, null);
+            else fixed (byte* n = Native.Utf8(keyword ?? "")) Native.Api.ShaderOp(5, n, null, null, null);
         }
         public static bool IsKeywordEnabled(string keyword)
         {
+            byte* sn = stackalloc byte[256];
+            if (Native.TryUtf8(keyword, new Span<byte>(sn, 256))) return Native.Api.ShaderOp(6, sn, null, null, null) != 0;
             fixed (byte* n = Native.Utf8(keyword ?? "")) return Native.Api.ShaderOp(6, n, null, null, null) != 0;
         }
         public static void SetGlobalFloat(string name, float value)
         {
-            fixed (byte* n = Native.Utf8(name ?? "")) Native.Api.ShaderOp(0, n, &value, null, null);
+            byte* sn = stackalloc byte[256];
+            if (Native.TryUtf8(name, new Span<byte>(sn, 256))) Native.Api.ShaderOp(0, sn, &value, null, null);
+            else fixed (byte* n = Native.Utf8(name ?? "")) Native.Api.ShaderOp(0, n, &value, null, null);
         }
         public static void SetGlobalInt(string name, int value) => SetGlobalFloat(name, value);
         public static void SetGlobalVector(string name, float4 value)
         {
             float* v = stackalloc float[4] { value.x, value.y, value.z, value.w };
-            fixed (byte* n = Native.Utf8(name ?? "")) Native.Api.ShaderOp(1, n, v, null, null);
+            byte* sn = stackalloc byte[256];
+            if (Native.TryUtf8(name, new Span<byte>(sn, 256))) Native.Api.ShaderOp(1, sn, v, null, null);
+            else fixed (byte* n = Native.Utf8(name ?? "")) Native.Api.ShaderOp(1, n, v, null, null);
         }
         public static void SetGlobalColor(string name, Color value)
         {
             float* v = stackalloc float[4] { value.r, value.g, value.b, value.a };
-            fixed (byte* n = Native.Utf8(name ?? "")) Native.Api.ShaderOp(2, n, v, null, null);
+            byte* sn = stackalloc byte[256];
+            if (Native.TryUtf8(name, new Span<byte>(sn, 256))) Native.Api.ShaderOp(2, sn, v, null, null);
+            else fixed (byte* n = Native.Utf8(name ?? "")) Native.Api.ShaderOp(2, n, v, null, null);
         }
         public static void SetGlobalTexture(string name, string textureRef)
         {
+            byte* sn = stackalloc byte[256];
+            byte* st = stackalloc byte[256];
+            if (Native.TryUtf8(name, new Span<byte>(sn, 256)) && Native.TryUtf8(textureRef, new Span<byte>(st, 256)))
+            {
+                Native.Api.ShaderOp(3, sn, null, st, null);
+                return;
+            }
             fixed (byte* n = Native.Utf8(name ?? ""))
             fixed (byte* t = Native.Utf8(textureRef ?? ""))
                 Native.Api.ShaderOp(3, n, null, t, null);
@@ -63,62 +80,118 @@ namespace ZEngine
         {
             if (string.IsNullOrEmpty(name)) return 0;
             uint hash = 2166136261u;
-            foreach (byte b in Encoding.UTF8.GetBytes(name))
+            int need = name.Length * 3 <= 256 ? 256 : Encoding.UTF8.GetByteCount(name);
+            if (need <= 256)
             {
-                hash ^= b;
-                hash *= 16777619u;
+                Span<byte> buf = stackalloc byte[256];
+                int len = Encoding.UTF8.GetBytes(name, buf);
+                for (int i = 0; i < len; i++)
+                {
+                    hash ^= buf[i];
+                    hash *= 16777619u;
+                }
+                return unchecked((int)hash);
             }
-            return unchecked((int)hash);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(need);
+            try
+            {
+                int len = Encoding.UTF8.GetBytes(name, rented);
+                for (int i = 0; i < len; i++)
+                {
+                    hash ^= rented[i];
+                    hash *= 16777619u;
+                }
+                return unchecked((int)hash);
+            }
+            finally { ArrayPool<byte>.Shared.Return(rented); }
         }
     }
 
     // Values for custom shader properties of one renderer (MeshRenderer.SetPropertyBlock).
     public sealed class MaterialPropertyBlock
     {
-        readonly Dictionary<string, object> _values = new(StringComparer.Ordinal);
+        internal enum PropKind : byte { Float = 0, Vec4 = 1, Texture = 2 }
+
+        internal readonly struct PropVal
+        {
+            public readonly PropKind Kind;
+            public readonly float X, Y, Z, W;
+            public readonly string? Str;
+
+            public PropVal(float f) { Kind = PropKind.Float; X = f; Y = Z = W = 0f; Str = null; }
+            public PropVal(float x, float y, float z, float w) { Kind = PropKind.Vec4; X = x; Y = y; Z = z; W = w; Str = null; }
+            public PropVal(string s) { Kind = PropKind.Texture; X = Y = Z = W = 0f; Str = s; }
+        }
+
+        [ThreadStatic] static ArrayBufferWriter<byte>? t_buf;
+        [ThreadStatic] static Utf8JsonWriter? t_writer;
+
+        readonly Dictionary<string, PropVal> _values = new(StringComparer.Ordinal);
+        bool _dirty = true;
+        string _cachedJson = "{}";
 
         public bool isEmpty => _values.Count == 0;
-        public void Clear() => _values.Clear();
-        public void SetFloat(string name, float value) => _values[name] = value;
-        public void SetInt(string name, int value) => _values[name] = (float)value;
-        public void SetVector(string name, float4 value) => _values[name] = new[] { value.x, value.y, value.z, value.w };
-        public void SetColor(string name, Color value) => _values[name] = new[] { value.r, value.g, value.b, value.a };
+        public void Clear() { _values.Clear(); _dirty = true; _cachedJson = "{}"; }
+        public void SetFloat(string name, float value) { _values[name] = new PropVal(value); _dirty = true; }
+        public void SetInt(string name, int value) { _values[name] = new PropVal((float)value); _dirty = true; }
+        public void SetVector(string name, float4 value) { _values[name] = new PropVal(value.x, value.y, value.z, value.w); _dirty = true; }
+        public void SetColor(string name, Color value) { _values[name] = new PropVal(value.r, value.g, value.b, value.a); _dirty = true; }
         // Texture asset reference ("builtin:<Name>" or a GUID).
-        public void SetTexture(string name, string textureRef) => _values[name] = textureRef;
-        public float GetFloat(string name) => _values.TryGetValue(name, out object? v) && v is float f ? f : 0f;
-        public float4 GetVector(string name) => _values.TryGetValue(name, out object? v) && v is float[] a ? new float4(a[0], a[1], a[2], a[3]) : default;
-        public Color GetColor(string name) => _values.TryGetValue(name, out object? v) && v is float[] a ? new Color(a[0], a[1], a[2], a[3]) : default;
+        public void SetTexture(string name, string textureRef) { _values[name] = new PropVal(textureRef); _dirty = true; }
+        public float GetFloat(string name) => _values.TryGetValue(name, out PropVal v) && v.Kind == PropKind.Float ? v.X : 0f;
+        public float4 GetVector(string name) => _values.TryGetValue(name, out PropVal v) && v.Kind == PropKind.Vec4 ? new float4(v.X, v.Y, v.Z, v.W) : default;
+        public Color GetColor(string name) => _values.TryGetValue(name, out PropVal v) && v.Kind == PropKind.Vec4 ? new Color(v.X, v.Y, v.Z, v.W) : default;
         public bool HasProperty(string name) => _values.ContainsKey(name);
 
-        // Written by hand: serializing the object values through JsonSerializer needs dynamic code (NativeAOT players).
+        internal KeyValuePair<string, PropVal>[]? Snapshot()
+        {
+            if (_values.Count == 0) return null;
+            var arr = new KeyValuePair<string, PropVal>[_values.Count];
+            int i = 0;
+            foreach (KeyValuePair<string, PropVal> kv in _values) arr[i++] = kv;
+            return arr;
+        }
+
+        internal static void WriteEntry(Utf8JsonWriter w, string key, in PropVal v)
+        {
+            w.WritePropertyName(key);
+            switch (v.Kind)
+            {
+                case PropKind.Float: w.WriteNumberValue(v.X); break;
+                case PropKind.Texture: w.WriteStringValue(v.Str); break;
+                case PropKind.Vec4:
+                    w.WriteStartArray();
+                    w.WriteNumberValue(v.X); w.WriteNumberValue(v.Y); w.WriteNumberValue(v.Z); w.WriteNumberValue(v.W);
+                    w.WriteEndArray();
+                    break;
+            }
+        }
+
+        // Written by hand: serializing the values through JsonSerializer needs dynamic code (NativeAOT players).
         internal string ToJson()
         {
-            using var ms = new System.IO.MemoryStream();
-            using (var w = new Utf8JsonWriter(ms))
+            if (!_dirty) return _cachedJson;
+            if (_values.Count == 0)
             {
-                w.WriteStartObject();
-                foreach (KeyValuePair<string, object> kv in _values)
-                {
-                    w.WritePropertyName(kv.Key);
-                    switch (kv.Value)
-                    {
-                        case float f: w.WriteNumberValue(f); break;
-                        case string s: w.WriteStringValue(s); break;
-                        case float[] a:
-                            w.WriteStartArray();
-                            foreach (float x in a) w.WriteNumberValue(x);
-                            w.WriteEndArray();
-                            break;
-                        default: w.WriteNullValue(); break;
-                    }
-                }
-                w.WriteEndObject();
+                _dirty = false;
+                return _cachedJson = "{}";
             }
-            return Encoding.UTF8.GetString(ms.ToArray());
+            ArrayBufferWriter<byte> buf = t_buf ??= new ArrayBufferWriter<byte>(256);
+            buf.Clear();
+            Utf8JsonWriter w = t_writer ??= new Utf8JsonWriter(buf);
+            w.Reset(buf);
+            w.WriteStartObject();
+            foreach (KeyValuePair<string, PropVal> kv in _values) WriteEntry(w, kv.Key, kv.Value);
+            w.WriteEndObject();
+            w.Flush();
+            _dirty = false;
+            return _cachedJson = Encoding.UTF8.GetString(buf.WrittenSpan);
         }
+
         internal void FromJson(string json)
         {
             _values.Clear();
+            _dirty = true;
             try
             {
                 using JsonDocument doc = JsonDocument.Parse(json);
@@ -126,13 +199,20 @@ namespace ZEngine
                 {
                     switch (p.Value.ValueKind)
                     {
-                        case JsonValueKind.Number: _values[p.Name] = p.Value.GetSingle(); break;
-                        case JsonValueKind.String: _values[p.Name] = p.Value.GetString()!; break;
+                        case JsonValueKind.Number: _values[p.Name] = new PropVal(p.Value.GetSingle()); break;
+                        case JsonValueKind.String: _values[p.Name] = new PropVal(p.Value.GetString()!); break;
                         case JsonValueKind.Array:
-                            var a = new float[4];
+                            float a0 = 0f, a1 = 0f, a2 = 0f, a3 = 0f;
                             int i = 0;
-                            foreach (JsonElement e in p.Value.EnumerateArray()) if (i < 4) a[i++] = e.GetSingle();
-                            _values[p.Name] = a;
+                            foreach (JsonElement e in p.Value.EnumerateArray())
+                            {
+                                if (i == 0) a0 = e.GetSingle();
+                                else if (i == 1) a1 = e.GetSingle();
+                                else if (i == 2) a2 = e.GetSingle();
+                                else if (i == 3) a3 = e.GetSingle();
+                                i++;
+                            }
+                            _values[p.Name] = new PropVal(a0, a1, a2, a3);
                             break;
                     }
                 }
@@ -203,7 +283,7 @@ namespace ZEngine
     {
         readonly byte[] _ref;
         public string assetPath { get; }
-        ComputeShader(string path) { assetPath = path; _ref = Encoding.UTF8.GetBytes(path + "\0"); }
+        ComputeShader(string path) { assetPath = path; _ref = Native.Utf8(path); }
 
         public static bool supported => Native.Api.ComputeCall != null && Native.Api.ComputeCall(9, null, null, null, 0, null, 0, null, 0, null) == 1;
 
@@ -213,7 +293,12 @@ namespace ZEngine
         int Call(int op, string? name, int* ints, int nInts, float* floats = null, int nFloats = 0, int* outp = null)
         {
             if (Native.Api.ComputeCall == null) return -1;
-            byte[] n = Encoding.UTF8.GetBytes((name ?? "") + "\0");
+            byte* sn = stackalloc byte[256];
+            if (Native.TryUtf8(name, new Span<byte>(sn, 256)))
+            {
+                fixed (byte* r = _ref) return Native.Api.ComputeCall(op, r, sn, ints, nInts, floats, nFloats, null, 0, outp);
+            }
+            byte[] n = Native.Utf8(name ?? "");
             fixed (byte* r = _ref) fixed (byte* nm = n) return Native.Api.ComputeCall(op, r, nm, ints, nInts, floats, nFloats, null, 0, outp);
         }
 
@@ -233,17 +318,21 @@ namespace ZEngine
             x = (uint)o[0]; y = (uint)o[1]; z = (uint)o[2];
         }
 
-        public void SetFloat(string name, float v) => SetFloats(name, v);
+        public void SetFloat(string name, float v) => Call(1, name, null, 0, &v, 1);
         public void SetFloats(string name, params float[] values) { fixed (float* p = values) Call(1, name, null, 0, p, values.Length); }
-        public void SetInt(string name, int v) => SetInts(name, v);
+        public void SetInt(string name, int v) => Call(2, name, &v, 1);
         public void SetInts(string name, params int[] values) { fixed (int* p = values) Call(2, name, p, values.Length); }
         public void SetBool(string name, bool v) => SetInt(name, v ? 1 : 0);
-        public void SetVector(string name, float4 v) => SetFloats(name, v.x, v.y, v.z, v.w);
+        public void SetVector(string name, float4 v)
+        {
+            float* p = stackalloc float[4] { v.x, v.y, v.z, v.w };
+            Call(1, name, null, 0, p, 4);
+        }
         public void SetMatrix(string name, float4x4 m)
         {
-            var f = new float[16];
+            float* f = stackalloc float[16];
             for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) f[r * 4 + c] = m[c][r];   // row-major
-            SetFloats(name, f);
+            Call(1, name, null, 0, f, 16);
         }
         public void SetBuffer(int kernel, string name, ComputeBuffer buffer)
         {

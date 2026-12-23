@@ -176,8 +176,9 @@ fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Runs `f` with the current engine; `default` without one or when `f` panics (the panic is logged).
+#[inline]
 pub(crate) fn bridge<R>(name: &str, default: R, f: impl FnOnce(&Engine) -> R) -> R {
-    match catch_unwind(AssertUnwindSafe(|| Engine::current().map(|e| f(&e)))) {
+    match catch_unwind(AssertUnwindSafe(|| Engine::with_current(f))) {
         Ok(Some(r)) => r,
         Ok(None) => default,
         Err(p) => {
@@ -210,6 +211,19 @@ pub(crate) unsafe fn arg<'a>(p: *const c_char) -> Option<std::borrow::Cow<'a, st
     }
     // SAFETY: see above.
     Some(unsafe { CStr::from_ptr(p) }.to_string_lossy())
+}
+
+/// Zero-allocation borrow of a NUL-terminated UTF-8 C string (falls back to owned lossy copy only for invalid UTF-8).
+///
+/// # Safety
+/// `p` is null or points to a NUL-terminated string that outlives the call.
+#[inline]
+pub(crate) unsafe fn cstr_cow<'a>(p: *const c_char) -> std::borrow::Cow<'a, str> {
+    if p.is_null() {
+        return std::borrow::Cow::Borrowed("");
+    }
+    // SAFETY: caller guarantees `p` is a valid NUL-terminated string.
+    unsafe { CStr::from_ptr(p) }.to_string_lossy()
 }
 
 /// [`arg`] with "" for null.

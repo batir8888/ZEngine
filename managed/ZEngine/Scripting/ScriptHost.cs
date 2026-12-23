@@ -1372,18 +1372,7 @@ namespace ZEngine
         {
             ScriptInstance? inst = Resolve(handle);
             if (inst == null || !s_types.TryGetValue(inst.Target.GetType().FullName ?? "", out ScriptType? st)) return "{}";
-            using var ms = new MemoryStream();
-            using (var w = new Utf8JsonWriter(ms))
-            {
-                w.WriteStartObject();
-                foreach (FieldDesc f in GetFields(st))
-                {
-                    w.WritePropertyName(f.Name);
-                    WriteValue(w, f, f.Info!.GetValue(inst.Target));
-                }
-                w.WriteEndObject();
-            }
-            return Encoding.UTF8.GetString(ms.ToArray());
+            return Encoding.UTF8.GetString(SerializeObjectUtf8(inst.Target, typeof(MonoBehaviour)));
         }
 
         static void WriteEnumNames(Utf8JsonWriter w, Type enumType)

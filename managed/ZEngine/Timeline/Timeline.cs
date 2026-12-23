@@ -379,6 +379,7 @@ namespace ZEngine.Timeline
         static readonly Dictionary<uint, DirectorRuntime> s_previews = new();
         static int s_lastScanFrame = -1;
         static string s_lastDirectorList = "";
+        static readonly List<uint> s_lastDirectorIds = new();
         internal static bool previewing;
 
         internal static TrackAsset? CreateTrack(string type)
@@ -473,42 +474,111 @@ namespace ZEngine.Timeline
         static readonly List<uint> s_gone = new();
         static readonly List<DirectorRuntime> s_iter = new();
 
-        internal static void Update(float dt)
+        static unsafe void SyncDirectorsBinary()
+        {
+            uint* stackIds = stackalloc uint[64];
+            int count = Native.Api.BinaryOp(4, null, null, null, 0, (byte*)stackIds, 64 * sizeof(uint));
+            if (count == 0)
+            {
+                if (s_lastDirectorIds.Count == 0 && s_directors.Count == 0) return;
+                s_lastDirectorIds.Clear();
+                foreach (var d in s_directors.Values) d.Teardown();
+                s_directors.Clear();
+                return;
+            }
+            if (count <= 64)
+            {
+                ApplyDirectorIds(new ReadOnlySpan<uint>(stackIds, count));
+                return;
+            }
+            uint[] rented = System.Buffers.ArrayPool<uint>.Shared.Rent(count);
+            try
+            {
+                fixed (uint* ptr = rented)
+                {
+                    int actual = Native.Api.BinaryOp(4, null, null, null, 0, (byte*)ptr, rented.Length * sizeof(uint));
+                    ApplyDirectorIds(new ReadOnlySpan<uint>(ptr, Math.Min(actual, rented.Length)));
+                }
+            }
+            finally { System.Buffers.ArrayPool<uint>.Shared.Return(rented); }
+        }
+
+        static void ApplyDirectorIds(ReadOnlySpan<uint> ids)
+        {
+            if (ids.Length == s_lastDirectorIds.Count)
+            {
+                bool same = true;
+                for (int i = 0; i < ids.Length; i++)
+                    if (ids[i] != s_lastDirectorIds[i]) { same = false; break; }
+                if (same) return;
+            }
+            s_lastDirectorIds.Clear();
+            s_alive.Clear();
+            for (int i = 0; i < ids.Length; i++)
+            {
+                uint id = ids[i];
+                s_lastDirectorIds.Add(id);
+                s_alive.Add(id);
+                if (!s_directors.ContainsKey(id) && Create(id, true) is { } d)
+                {
+                    s_directors[id] = d;
+                    if (d.playing) d.Evaluate(false);
+                }
+            }
+            s_gone.Clear();
+            foreach (uint k in s_directors.Keys)
+                if (!s_alive.Contains(k)) s_gone.Add(k);
+            for (int i = 0; i < s_gone.Count; i++)
+            {
+                uint gone = s_gone[i];
+                s_directors[gone].Teardown();
+                s_directors.Remove(gone);
+            }
+        }
+
+        internal static unsafe void Update(float dt)
         {
             int frame = Time.frameCount;
             if (frame != s_lastScanFrame)
             {
                 s_lastScanFrame = frame;
-                string list = Native.ServiceStringLarge("timeline.directors");
-                if (list != s_lastDirectorList)
+                if (Native.Api.BinaryOp != null)
                 {
-                    s_lastDirectorList = list;
-                    s_alive.Clear();
-                    ReadOnlySpan<char> span = list.AsSpan();
-                    int pos = 0;
-                    while (pos < span.Length)
+                    SyncDirectorsBinary();
+                }
+                else
+                {
+                    string list = Native.ServiceStringLarge("timeline.directors");
+                    if (list != s_lastDirectorList)
                     {
-                        while (pos < span.Length && span[pos] == ' ') pos++;
-                        int start = pos;
-                        while (pos < span.Length && span[pos] != ' ') pos++;
-                        if (pos > start && uint.TryParse(span.Slice(start, pos - start), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint id))
+                        s_lastDirectorList = list;
+                        s_alive.Clear();
+                        ReadOnlySpan<char> span = list.AsSpan();
+                        int pos = 0;
+                        while (pos < span.Length)
                         {
-                            s_alive.Add(id);
-                            if (!s_directors.ContainsKey(id) && Create(id, true) is { } d)
+                            while (pos < span.Length && span[pos] == ' ') pos++;
+                            int start = pos;
+                            while (pos < span.Length && span[pos] != ' ') pos++;
+                            if (pos > start && uint.TryParse(span.Slice(start, pos - start), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint id))
                             {
-                                s_directors[id] = d;
-                                if (d.playing) d.Evaluate(false);
+                                s_alive.Add(id);
+                                if (!s_directors.ContainsKey(id) && Create(id, true) is { } d)
+                                {
+                                    s_directors[id] = d;
+                                    if (d.playing) d.Evaluate(false);
+                                }
                             }
                         }
-                    }
-                    s_gone.Clear();
-                    foreach (uint k in s_directors.Keys)
-                        if (!s_alive.Contains(k)) s_gone.Add(k);
-                    for (int i = 0; i < s_gone.Count; i++)
-                    {
-                        uint gone = s_gone[i];
-                        s_directors[gone].Teardown();
-                        s_directors.Remove(gone);
+                        s_gone.Clear();
+                        foreach (uint k in s_directors.Keys)
+                            if (!s_alive.Contains(k)) s_gone.Add(k);
+                        for (int i = 0; i < s_gone.Count; i++)
+                        {
+                            uint gone = s_gone[i];
+                            s_directors[gone].Teardown();
+                            s_directors.Remove(gone);
+                        }
                     }
                 }
             }
@@ -546,6 +616,8 @@ namespace ZEngine.Timeline
             foreach (var d in s_directors.Values) d.Teardown();
             s_directors.Clear();
             s_lastScanFrame = -1;
+            s_lastDirectorList = "";
+            s_lastDirectorIds.Clear();
         }
 
         // Edit mode: shows the timeline at a time (no audio, no messages). The editor restores the scene afterwards.
