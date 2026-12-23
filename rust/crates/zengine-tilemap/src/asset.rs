@@ -1,8 +1,43 @@
 //! Tile assets (.tile: simple, rule, animated) and tile palettes (.palette), with their JSON formats.
 
+use std::sync::{Arc, RwLock};
+
 use serde_json::{Map, json};
 use zengine_core::Json;
 use zengine_math::{Color, Vec2};
+
+pub(crate) type ShapeList = Arc<[Vec<Vec2>]>;
+type CachedShapesEntry = (u64, String, ShapeList);
+
+/// Per-`TileAsset` cache of sprite `.meta` physics shapes keyed by `(db_version, sprite_ref)` so
+/// `custom_tile_shapes` does not re-read `.meta` files and re-parse JSON for every cell.
+#[derive(Default, Debug)]
+pub struct SpriteShapesCache(Arc<RwLock<Option<CachedShapesEntry>>>);
+
+impl SpriteShapesCache {
+    pub(crate) fn get(&self, db_ver: u64, sprite: &str) -> Option<ShapeList> {
+        let g = self.0.read().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().filter(|(v, s, _)| *v == db_ver && s == sprite).map(|(_, _, sh)| Arc::clone(sh))
+    }
+
+    pub(crate) fn set(&self, db_ver: u64, sprite: &str, shapes: ShapeList) {
+        let mut g = self.0.write().unwrap_or_else(|e| e.into_inner());
+        *g = Some((db_ver, sprite.to_owned(), shapes));
+    }
+}
+
+impl Clone for SpriteShapesCache {
+    fn clone(&self) -> Self {
+        let cur = self.0.read().unwrap_or_else(|e| e.into_inner()).clone();
+        Self(Arc::new(RwLock::new(cur)))
+    }
+}
+
+impl PartialEq for SpriteShapesCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileKind {
@@ -86,6 +121,9 @@ pub struct TileAsset {
     /// Custom physics shape polygons in normalized `[0..1, 0..1]` cell space (bottom-left origin), used when
     /// `collider == TileCollider::Sprite` (falls back to the sprite's `.meta` `physicsShape`, then to full cell).
     pub physics_shapes: Vec<Vec<Vec2>>,
+    /// Cached `.meta` physics shapes resolved from `sprite` (avoids per-cell `.meta` reads).
+    #[doc(hidden)]
+    pub sprite_shapes_cache: SpriteShapesCache,
 }
 
 impl Default for TileAsset {
@@ -102,6 +140,7 @@ impl Default for TileAsset {
             collider: TileCollider::Sprite as i32,
             rules: Vec::new(),
             physics_shapes: Vec::new(),
+            sprite_shapes_cache: SpriteShapesCache::default(),
         }
     }
 }
@@ -163,6 +202,7 @@ impl TileAsset {
             },
             rules: Vec::new(),
             physics_shapes: parse_shapes(o.get("physicsShapes")),
+            sprite_shapes_cache: SpriteShapesCache::default(),
         };
         if let Some(f) = o.get("frame").and_then(Json::as_f64) {
             t.frames = vec![f as i32];

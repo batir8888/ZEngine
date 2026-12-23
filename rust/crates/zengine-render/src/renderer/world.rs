@@ -5,7 +5,6 @@
 //! Populated once in the world-update phase (`RenderWorld::extract`) so that view preparation and command recording
 //! never borrow `&Scene`.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use zengine_assets::AssetDatabase;
@@ -51,8 +50,8 @@ pub(crate) struct WorldLodGroup {
 
 /// Cached resolved cells and cell tints of a tilemap (rebuilt only when revision or tile library changes).
 pub(crate) struct WorldTilemapCells {
-    pub cells: HashMap<i64, Color>,
-    pub resolved: HashMap<i64, Resolved>,
+    pub cells: FastMap<i64, Color>,
+    pub resolved: FastMap<i64, Resolved>,
 }
 
 /// Extracted tilemap renderer data for a 2D view.

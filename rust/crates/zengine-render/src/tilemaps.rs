@@ -6,7 +6,6 @@
 //! place without rebuilding the chunk. Each chunk carries a monotonic `version` so backends can keep retained GPU
 //! vertex buffers with zero per-frame copies or uploads on static frames.
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -253,7 +252,7 @@ fn rebuild_chunk(
     m: &MapView<'_>,
     tex_cache: &mut FastMap<String, Option<Arc<Texture>>>,
     db: &mut AssetDatabase,
-    resolved: &HashMap<i64, Resolved>,
+    resolved: &FastMap<i64, Resolved>,
     ch: &mut TileChunk,
     next_version: &mut u64,
 ) {
@@ -315,7 +314,7 @@ fn ensure_lit_verts(ch: &mut TileChunk) {
     ch.lit_synced_version = ch.version;
 }
 
-fn hash_chunk_cells(cells: &[(i64, Color, f32)], resolved: &HashMap<i64, Resolved>) -> u64 {
+fn hash_chunk_cells(cells: &[(i64, Color, f32)], resolved: &FastMap<i64, Resolved>) -> u64 {
     let mut h = rustc_hash::FxHasher::default();
     cells.len().hash(&mut h);
     for &(k, tint, _) in cells {

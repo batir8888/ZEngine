@@ -146,6 +146,9 @@ pub fn tile_key_y(k: i64) -> i32 {
     (k & 0xFFFF_FFFF) as u32 as i32
 }
 
+/// Size of one tilemap dirty-tracking chunk along each axis (in cells).
+pub const TILEMAP_CHUNK_SIZE: i32 = 16;
+
 /// A layer of cells below a Grid.
 pub struct Tilemap {
     pub color: Color,
@@ -154,6 +157,11 @@ pub struct Tilemap {
     tiles: Vec<String>,
     cells: FastMap<i64, TileCell>,
     revision: u64,
+    /// Revision of the last change that invalidated the whole map (load, clear, bulk touch).
+    full_rebuild_rev: u64,
+    /// Per-chunk (`TILEMAP_CHUNK_SIZE` x `TILEMAP_CHUNK_SIZE`) latest revision of edits affecting that chunk
+    /// (including immediate neighbor chunks on borders for rule-tile re-evaluation).
+    chunk_revs: FastMap<i64, u64>,
     /// Serialized cells (rebuilt when the revision changes).
     cells_json: (u64, Json, Json, Json),
     /// Rule / asset resolution state kept by zengine-tilemap between frames.
@@ -169,6 +177,8 @@ impl Default for Tilemap {
             tiles: Vec::new(),
             cells: FastMap::default(),
             revision: 1,
+            full_rebuild_rev: 1,
+            chunk_revs: FastMap::default(),
             cells_json: (0, Json::Null, Json::Null, Json::Null),
             resolve_cache: None,
         }
@@ -259,9 +269,36 @@ impl Tilemap {
         self.revision
     }
 
-    /// Marks the cells changed (every edit does).
+    /// Revision of the latest full-map invalidation (load, clear, bulk touch).
+    pub fn full_rebuild_rev(&self) -> u64 {
+        self.full_rebuild_rev
+    }
+
+    /// Per-chunk (`TILEMAP_CHUNK_SIZE`) latest edit revision for incremental cache updates.
+    pub fn chunk_revs(&self) -> &FastMap<i64, u64> {
+        &self.chunk_revs
+    }
+
+    /// Marks the entire map changed (bulk operations / deserialization).
     pub fn touch(&mut self) {
         self.revision += 1;
+        self.full_rebuild_rev = self.revision;
+        self.chunk_revs.clear();
+    }
+
+    fn mark_cell_dirty(&mut self, x: i32, y: i32) {
+        self.revision += 1;
+        let rev = self.revision;
+        // Include adjacent chunks when editing a cell on a chunk border (rule tiles inspect 8 neighbors).
+        let cx0 = (x - 1).div_euclid(TILEMAP_CHUNK_SIZE);
+        let cx1 = (x + 1).div_euclid(TILEMAP_CHUNK_SIZE);
+        let cy0 = (y - 1).div_euclid(TILEMAP_CHUNK_SIZE);
+        let cy1 = (y + 1).div_euclid(TILEMAP_CHUNK_SIZE);
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                self.chunk_revs.insert(tile_key(cx, cy), rev);
+            }
+        }
     }
 
     pub fn cells(&self) -> &FastMap<i64, TileCell> {
@@ -313,7 +350,7 @@ impl Tilemap {
         let k = tile_key(x, y);
         if r.is_empty() {
             if self.cells.remove(&k).is_some() {
-                self.touch();
+                self.mark_cell_dirty(x, y);
             }
             return;
         }
@@ -322,7 +359,7 @@ impl Tilemap {
             return;
         }
         self.cells.insert(k, TileCell { tile: idx, flags, color: Color::WHITE });
-        self.touch();
+        self.mark_cell_dirty(x, y);
     }
 
     pub fn set_flags(&mut self, x: i32, y: i32, flags: u8) {
@@ -330,14 +367,14 @@ impl Tilemap {
             && c.flags != flags
         {
             c.flags = flags;
-            self.touch();
+            self.mark_cell_dirty(x, y);
         }
     }
 
     pub fn set_color(&mut self, x: i32, y: i32, color: Color) {
         if let Some(c) = self.cells.get_mut(&tile_key(x, y)) {
             c.color = color;
-            self.touch();
+            self.mark_cell_dirty(x, y);
         }
     }
 
@@ -469,13 +506,36 @@ impl Component for TilemapRenderer {
 }
 
 /// Collision shapes of the solid cells of the Tilemap on the same object.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct TilemapCollider2D {
     pub base: Collider2DBase,
     /// Runtime: polygons in the tilemap object's local XY plane, and a key that changes whenever they would.
     /// Filled by `zengine_tilemap::update_tilemap_colliders` before the 2D physics step.
     pub polygons: Vec<Vec<Vec2>>,
     pub shape_key: String,
+    /// Per-chunk cached collider polygons kept by zengine-tilemap for incremental rebuilds.
+    pub collider_cache: Option<Box<dyn Any + Send>>,
+}
+
+impl Clone for TilemapCollider2D {
+    fn clone(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            polygons: self.polygons.clone(),
+            shape_key: self.shape_key.clone(),
+            collider_cache: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for TilemapCollider2D {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TilemapCollider2D")
+            .field("base", &self.base)
+            .field("polygons", &self.polygons.len())
+            .field("shape_key", &self.shape_key)
+            .finish()
+    }
 }
 
 impl Component for TilemapCollider2D {

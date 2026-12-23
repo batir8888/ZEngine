@@ -65,8 +65,8 @@ pub use terrain::{
     TerrainGeometry, TerrainNeighbors, build_geomipmap_indices,
 };
 pub use tilemap::{
-    Grid, GridLayout, TILE_FLIP_X, TILE_FLIP_Y, TILE_ROT_MASK, TileCell, Tilemap, TilemapCollider2D, TilemapRenderer,
-    grid_of, tile_key, tile_key_x, tile_key_y,
+    Grid, GridLayout, TILE_FLIP_X, TILE_FLIP_Y, TILE_ROT_MASK, TILEMAP_CHUNK_SIZE, TileCell, Tilemap,
+    TilemapCollider2D, TilemapRenderer, grid_of, tile_key, tile_key_x, tile_key_y,
 };
 pub use timeline::PlayableDirector;
 pub use ui::{

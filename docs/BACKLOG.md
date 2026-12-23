@@ -55,14 +55,6 @@
 
 Статус: **выполнено 2026-12-22** (`G-6.1..G-6.3`, GPU-тест на 128 источниках света, компиляция DXIL + SPIR-V, откат на WebGL 2 без compute).
 
-## Симуляция: физика, анимация, ткань, навигация и тайлмапы
-
-### F-5. Тайлмапы (`zengine-tilemap`)
-
-Статус: открыто.
-
-- **F-5.1.** Кэшировать `.meta`-формы, добавить dirty-чанки и ускорить rule-tiles (`zengine-tilemap/src/collider.rs`, `custom_tile_shapes`/`build_polygons_for_tilemap`/`update_tilemap_colliders`, стр. 41–88, 133–168, 230–281; `resolve.rs`, стр. 52–165; `library.rs`, стр. 38–68): кэшировать `custom_tile_shapes` на `TileAsset` (сейчас синхронное чтение `.meta` и парсинг JSON на каждую клетку, плюс каждый кадр из `lights2d.rs:438`); перевести `resolved_cells` и коллайдеры на dirty-чанки вместо пересборки всей карты и инвалидации от глобального `db.version()` (заменить `HashMap` на `FastMap`); вычислять 8-битную маску соседей один раз на клетку в rule-tiles; убрать глобальный `LIBRARY` mutex и `stat`-вызовы `asset_file_stamp` каждые 500 мс в Play-режиме.
-
 ## Ассеты, звук, UI и редактор
 
 ### U-1. Ассеты и пикинг (`zengine-assets`)
