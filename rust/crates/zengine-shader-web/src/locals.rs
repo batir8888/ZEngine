@@ -78,17 +78,24 @@ struct FnPlan {
 }
 
 fn plan_function(module: &Module, f: &Function) -> Option<FnPlan> {
-    let bad: HashSet<Handle<LocalVariable>> =
-        f.local_variables.iter().filter(|(_, lv)| !is_constructible(&module.types, lv.ty)).map(|(h, _)| h).collect();
-    if bad.is_empty() {
+    let n_locals = f.local_variables.len();
+    let mut is_bad = vec![false; n_locals];
+    let mut bad_list = Vec::new();
+    for (h, lv) in f.local_variables.iter() {
+        if !is_constructible(&module.types, lv.ty) {
+            is_bad[h.index()] = true;
+            bad_list.push(h);
+        }
+    }
+    if bad_list.is_empty() {
         return None;
     }
 
     // Record stores and check that bad locals are only used in Store.pointer / Load.pointer.
     let mut stores: HashMap<Handle<LocalVariable>, Vec<Handle<Expression>>> = HashMap::new();
-    let mut forbidden: HashSet<Handle<LocalVariable>> = HashSet::new();
+    let mut forbidden = vec![false; n_locals];
     let local_of_ptr = |p: Handle<Expression>| match f.expressions[p] {
-        Expression::LocalVariable(lv) if bad.contains(&lv) => Some(lv),
+        Expression::LocalVariable(lv) if is_bad[lv.index()] => Some(lv),
         _ => None,
     };
 
@@ -99,16 +106,16 @@ fn plan_function(module: &Module, f: &Function) -> Option<FnPlan> {
             if let Some(lv) = local_of_ptr(child)
                 && !matches!(*expr, Expression::Load { pointer } if pointer == child)
             {
-                forbidden.insert(lv);
+                forbidden[lv.index()] = true;
             }
         });
     }
     check_body_lv_uses(&f.body, &local_of_ptr, &mut forbidden);
 
-    let candidates: HashMap<Handle<LocalVariable>, Handle<Expression>> = bad
+    let candidates: HashMap<Handle<LocalVariable>, Handle<Expression>> = bad_list
         .iter()
         .copied()
-        .filter(|lv| !forbidden.contains(lv) && stores.get(lv).is_some_and(|v| v.len() == 1))
+        .filter(|lv| !forbidden[lv.index()] && stores.get(lv).is_some_and(|v| v.len() == 1))
         .map(|lv| (lv, stores[&lv][0]))
         .collect();
     if candidates.is_empty() {
@@ -188,21 +195,21 @@ fn collect_stores(
 fn check_body_lv_uses(
     block: &Block,
     local_of_ptr: &impl Fn(Handle<Expression>) -> Option<Handle<LocalVariable>>,
-    forbidden: &mut HashSet<Handle<LocalVariable>>,
+    forbidden: &mut [bool],
 ) {
     for stmt in block.iter() {
         match stmt {
             Statement::Block(b) => check_body_lv_uses(b, local_of_ptr, forbidden),
             Statement::If { condition, accept, reject } => {
                 if let Some(lv) = local_of_ptr(*condition) {
-                    forbidden.insert(lv);
+                    forbidden[lv.index()] = true;
                 }
                 check_body_lv_uses(accept, local_of_ptr, forbidden);
                 check_body_lv_uses(reject, local_of_ptr, forbidden);
             }
             Statement::Switch { selector, cases } => {
                 if let Some(lv) = local_of_ptr(*selector) {
-                    forbidden.insert(lv);
+                    forbidden[lv.index()] = true;
                 }
                 cases.iter().for_each(|c| check_body_lv_uses(&c.body, local_of_ptr, forbidden));
             }
@@ -210,20 +217,20 @@ fn check_body_lv_uses(
                 if let Some(h) = *break_if
                     && let Some(lv) = local_of_ptr(h)
                 {
-                    forbidden.insert(lv);
+                    forbidden[lv.index()] = true;
                 }
                 check_body_lv_uses(body, local_of_ptr, forbidden);
                 check_body_lv_uses(continuing, local_of_ptr, forbidden);
             }
             Statement::Store { pointer: _, value } => {
                 if let Some(lv) = local_of_ptr(*value) {
-                    forbidden.insert(lv);
+                    forbidden[lv.index()] = true;
                 }
             }
             other => {
                 visit_stmt_handles(other, &mut |h| {
                     if let Some(lv) = local_of_ptr(h) {
-                        forbidden.insert(lv);
+                        forbidden[lv.index()] = true;
                     }
                 });
             }
@@ -294,12 +301,12 @@ fn apply_plan(f: &mut Function, plan: &FnPlan, u32_ty: Handle<Type>, scalar_type
         by_root_lv.entry(root_lv).or_default().push((idx_h, ptr));
     }
 
-    let mut old_to_new: HashMap<Handle<Expression>, Handle<Expression>> = HashMap::new();
+    let mut old_to_new: Vec<Option<Handle<Expression>>> = vec![None; orig_exprs.len()];
     // Copy pre-emit expressions first so every rematerialized expression can point to them safely.
     for (old_h, expr) in orig_exprs.iter() {
         if expr.needs_pre_emit() {
             let nh = new_exprs.append(expr.clone(), orig_exprs.get_span(old_h));
-            old_to_new.insert(old_h, nh);
+            old_to_new[old_h.index()] = Some(nh);
         }
     }
 
@@ -313,22 +320,22 @@ fn apply_plan(f: &mut Function, plan: &FnPlan, u32_ty: Handle<Type>, scalar_type
             && let Some(&(root_lv, root_h)) = plan.eliminated.get(&lv)
         {
             if orig_exprs[root_h].needs_pre_emit() {
-                old_to_new.insert(old_h, old_to_new[&root_h]);
+                old_to_new[old_h.index()] = old_to_new[root_h.index()];
                 emit_ranges[old_h.index()] = None;
             } else {
                 let start = new_exprs.len() as u32;
                 let span = orig_exprs.get_span(old_h);
                 let nh = materialize_chain(root_h, root_lv, &orig_exprs, &old_to_new, &idx_ptrs, &mut new_exprs, span);
                 let end = new_exprs.len() as u32;
-                old_to_new.insert(old_h, nh);
+                old_to_new[old_h.index()] = Some(nh);
                 emit_ranges[old_h.index()] = Some(start..end);
             }
         } else {
             let mut mapped = expr.clone();
-            visit_expr_handles_mut(&mut mapped, &mut |h| *h = old_to_new[h]);
+            visit_expr_handles_mut(&mut mapped, &mut |h| *h = old_to_new[h.index()].expect("mapped expr"));
             let nh = new_exprs.append(mapped, orig_exprs.get_span(old_h));
             let pos = nh.index() as u32;
-            old_to_new.insert(old_h, nh);
+            old_to_new[old_h.index()] = Some(nh);
             emit_ranges[old_h.index()] = Some(pos..pos + 1);
         }
     }
@@ -336,7 +343,7 @@ fn apply_plan(f: &mut Function, plan: &FnPlan, u32_ty: Handle<Type>, scalar_type
     f.expressions = new_exprs;
     let old_named = std::mem::take(&mut f.named_expressions);
     for (h, name) in old_named {
-        if let Some(&nh) = old_to_new.get(&h) {
+        if let Some(nh) = old_to_new.get(h.index()).copied().flatten() {
             f.named_expressions.insert(nh, name);
         }
     }
@@ -354,13 +361,13 @@ fn materialize_chain(
     h: Handle<Expression>,
     root_lv: Handle<LocalVariable>,
     orig: &Arena<Expression>,
-    old_to_new: &HashMap<Handle<Expression>, Handle<Expression>>,
+    old_to_new: &[Option<Handle<Expression>>],
     idx_ptrs: &HashMap<(Handle<LocalVariable>, Handle<Expression>), Handle<Expression>>,
     out: &mut Arena<Expression>,
     span: Span,
 ) -> Handle<Expression> {
     match &orig[h] {
-        e if e.needs_pre_emit() => old_to_new[&h],
+        e if e.needs_pre_emit() => old_to_new[h.index()].expect("mapped pre-emit"),
         Expression::AccessIndex { base, index } => {
             let base = materialize_chain(*base, root_lv, orig, old_to_new, idx_ptrs, out, span);
             out.append(Expression::AccessIndex { base, index: *index }, span)
@@ -370,7 +377,7 @@ fn materialize_chain(
             let index = if let Some(&ptr) = idx_ptrs.get(&(root_lv, h)) {
                 out.append(Expression::Load { pointer: ptr }, span)
             } else {
-                old_to_new[index]
+                old_to_new[index.index()].expect("mapped index")
             };
             out.append(Expression::Access { base, index }, span)
         }
@@ -382,7 +389,7 @@ fn materialize_chain(
             let vector = materialize_chain(*vector, root_lv, orig, old_to_new, idx_ptrs, out, span);
             out.append(Expression::Swizzle { size: *size, vector, pattern: *pattern }, span)
         }
-        _ => old_to_new[&h],
+        _ => old_to_new[h.index()].expect("mapped expr"),
     }
 }
 
@@ -392,10 +399,11 @@ fn rewrite_block(
     new_exprs: &Arena<Expression>,
     plan: &FnPlan,
     by_root_lv: &RootSpills,
-    old_to_new: &HashMap<Handle<Expression>, Handle<Expression>>,
+    old_to_new: &[Option<Handle<Expression>>],
     emit_ranges: &[Option<std::ops::Range<u32>>],
 ) -> Block {
     let mut out = Block::new();
+    let map = |h: Handle<Expression>| old_to_new[h.index()].expect("mapped expr");
     for (stmt, span) in block.span_into_iter() {
         match stmt {
             Statement::Emit(range) => {
@@ -424,11 +432,11 @@ fn rewrite_block(
                 {
                     if let Some(spills) = by_root_lv.get(&lv) {
                         for &(idx_h, idx_ptr) in spills {
-                            out.push(Statement::Store { pointer: idx_ptr, value: old_to_new[&idx_h] }, span);
+                            out.push(Statement::Store { pointer: idx_ptr, value: map(idx_h) }, span);
                         }
                     }
                 } else {
-                    out.push(Statement::Store { pointer: old_to_new[&pointer], value: old_to_new[&value] }, span);
+                    out.push(Statement::Store { pointer: map(pointer), value: map(value) }, span);
                 }
             }
             Statement::Block(b) => out.push(
@@ -437,7 +445,7 @@ fn rewrite_block(
             ),
             Statement::If { condition, accept, reject } => out.push(
                 Statement::If {
-                    condition: old_to_new[&condition],
+                    condition: map(condition),
                     accept: rewrite_block(accept, orig_exprs, new_exprs, plan, by_root_lv, old_to_new, emit_ranges),
                     reject: rewrite_block(reject, orig_exprs, new_exprs, plan, by_root_lv, old_to_new, emit_ranges),
                 },
@@ -445,7 +453,7 @@ fn rewrite_block(
             ),
             Statement::Switch { selector, cases } => out.push(
                 Statement::Switch {
-                    selector: old_to_new[&selector],
+                    selector: map(selector),
                     cases: cases
                         .into_iter()
                         .map(|mut c| {
@@ -469,12 +477,12 @@ fn rewrite_block(
                         old_to_new,
                         emit_ranges,
                     ),
-                    break_if: break_if.map(|h| old_to_new[&h]),
+                    break_if: break_if.map(map),
                 },
                 span,
             ),
             mut other => {
-                visit_stmt_handles_mut(&mut other, &mut |h| *h = old_to_new[h]);
+                visit_stmt_handles_mut(&mut other, &mut |h| *h = map(*h));
                 out.push(other, span);
             }
         }
@@ -483,13 +491,185 @@ fn rewrite_block(
 }
 
 fn visit_expr_handles(expr: &Expression, f: &mut impl FnMut(Handle<Expression>)) {
-    let mut copy = expr.clone();
-    visit_expr_handles_mut(&mut copy, &mut |h| f(*h));
+    match expr {
+        Expression::Compose { components, .. } => components.iter().copied().for_each(&mut *f),
+        Expression::Access { base, index } => {
+            f(*base);
+            f(*index);
+        }
+        Expression::AccessIndex { base, .. } | Expression::ArrayLength(base) => f(*base),
+        Expression::Splat { value, .. } => f(*value),
+        Expression::Swizzle { vector, .. } => f(*vector),
+        Expression::Load { pointer } => f(*pointer),
+        Expression::ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+            f(*image);
+            f(*sampler);
+            f(*coordinate);
+            array_index.iter().copied().for_each(&mut *f);
+            offset.iter().copied().for_each(&mut *f);
+            match level {
+                SampleLevel::Exact(h) | SampleLevel::Bias(h) => f(*h),
+                SampleLevel::Gradient { x, y } => {
+                    f(*x);
+                    f(*y);
+                }
+                SampleLevel::Auto | SampleLevel::Zero => {}
+            }
+            depth_ref.iter().copied().for_each(&mut *f);
+        }
+        Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+            f(*image);
+            f(*coordinate);
+            array_index.iter().copied().for_each(&mut *f);
+            sample.iter().copied().for_each(&mut *f);
+            level.iter().copied().for_each(&mut *f);
+        }
+        Expression::ImageQuery { image, query } => {
+            f(*image);
+            if let naga::ImageQuery::Size { level: Some(h) } = query {
+                f(*h);
+            }
+        }
+        Expression::Unary { expr: e, .. } | Expression::Derivative { expr: e, .. } | Expression::As { expr: e, .. } => {
+            f(*e);
+        }
+        Expression::Binary { left, right, .. } => {
+            f(*left);
+            f(*right);
+        }
+        Expression::Select { condition, accept, reject } => {
+            f(*condition);
+            f(*accept);
+            f(*reject);
+        }
+        Expression::Relational { argument, .. } => f(*argument),
+        Expression::Math { arg, arg1, arg2, arg3, .. } => {
+            f(*arg);
+            arg1.iter().copied().for_each(&mut *f);
+            arg2.iter().copied().for_each(&mut *f);
+            arg3.iter().copied().for_each(&mut *f);
+        }
+        Expression::RayQueryVertexPositions { query, .. } | Expression::RayQueryGetIntersection { query, .. } => {
+            f(*query);
+        }
+        Expression::CooperativeLoad { data: CooperativeData { pointer, stride, .. }, .. } => {
+            f(*pointer);
+            f(*stride);
+        }
+        Expression::CooperativeMultiplyAdd { a, b, c } => {
+            f(*a);
+            f(*b);
+            f(*c);
+        }
+        Expression::Literal(_)
+        | Expression::Constant(_)
+        | Expression::Override(_)
+        | Expression::ZeroValue(_)
+        | Expression::FunctionArgument(_)
+        | Expression::GlobalVariable(_)
+        | Expression::LocalVariable(_)
+        | Expression::CallResult(_)
+        | Expression::AtomicResult { .. }
+        | Expression::WorkGroupUniformLoadResult { .. }
+        | Expression::RayQueryProceedResult
+        | Expression::SubgroupBallotResult
+        | Expression::SubgroupOperationResult { .. } => {}
+    }
 }
 
 fn visit_stmt_handles(stmt: &Statement, f: &mut impl FnMut(Handle<Expression>)) {
-    let mut copy = stmt.clone();
-    visit_stmt_handles_mut(&mut copy, &mut |h| f(*h));
+    match stmt {
+        Statement::Return { value } => value.iter().copied().for_each(f),
+        Statement::Store { pointer, value } => {
+            f(*pointer);
+            f(*value);
+        }
+        Statement::ImageStore { image, coordinate, array_index, value } => {
+            f(*image);
+            f(*coordinate);
+            array_index.iter().copied().for_each(&mut *f);
+            f(*value);
+        }
+        Statement::Atomic { pointer, fun, value, result } => {
+            f(*pointer);
+            if let AtomicFunction::Exchange { compare: Some(c) } = fun {
+                f(*c);
+            }
+            f(*value);
+            result.iter().copied().for_each(&mut *f);
+        }
+        Statement::ImageAtomic { image, coordinate, array_index, value, .. } => {
+            f(*image);
+            f(*coordinate);
+            array_index.iter().copied().for_each(&mut *f);
+            f(*value);
+        }
+        Statement::WorkGroupUniformLoad { pointer, result } => {
+            f(*pointer);
+            f(*result);
+        }
+        Statement::Call { arguments, result, .. } => {
+            arguments.iter().copied().for_each(&mut *f);
+            result.iter().copied().for_each(&mut *f);
+        }
+        Statement::RayQuery { query, fun } => {
+            f(*query);
+            match fun {
+                RayQueryFunction::Initialize { acceleration_structure, descriptor } => {
+                    f(*acceleration_structure);
+                    f(*descriptor);
+                }
+                RayQueryFunction::Proceed { result } => f(*result),
+                RayQueryFunction::GenerateIntersection { hit_t } => f(*hit_t),
+                RayQueryFunction::ConfirmIntersection | RayQueryFunction::Terminate => {}
+            }
+        }
+        Statement::RayPipelineFunction(RayPipelineFunction::TraceRay {
+            acceleration_structure,
+            descriptor,
+            payload,
+        }) => {
+            f(*acceleration_structure);
+            f(*descriptor);
+            f(*payload);
+        }
+        Statement::SubgroupBallot { result, predicate } => {
+            f(*result);
+            predicate.iter().copied().for_each(&mut *f);
+        }
+        Statement::SubgroupGather { mode, argument, result } => {
+            match mode {
+                GatherMode::Broadcast(h)
+                | GatherMode::Shuffle(h)
+                | GatherMode::ShuffleDown(h)
+                | GatherMode::ShuffleUp(h)
+                | GatherMode::ShuffleXor(h)
+                | GatherMode::QuadBroadcast(h) => f(*h),
+                GatherMode::BroadcastFirst | GatherMode::QuadSwap(_) => {}
+            }
+            f(*argument);
+            f(*result);
+        }
+        Statement::SubgroupCollectiveOperation { argument, result, .. } => {
+            f(*argument);
+            f(*result);
+        }
+        Statement::CooperativeStore { target, data: CooperativeData { pointer, stride, .. } } => {
+            f(*target);
+            f(*pointer);
+            f(*stride);
+        }
+        Statement::Emit(_)
+        | Statement::Block(_)
+        | Statement::If { .. }
+        | Statement::Switch { .. }
+        | Statement::Loop { .. }
+        | Statement::Break
+        | Statement::Continue
+        | Statement::Kill
+        | Statement::ControlBarrier(_)
+        | Statement::MemoryBarrier(_) => {}
+    }
 }
 
 fn visit_expr_handles_mut(expr: &mut Expression, f: &mut impl FnMut(&mut Handle<Expression>)) {

@@ -9,9 +9,9 @@ use zengine_render::wgsl::{Access, Entry, EntryKind, SampleType, StorageFormat, 
 /// bound by their DXIL registers, see `vulkan::compile_stage`), with the layout entries its resources need.
 pub fn translate(code: &[u8]) -> Result<WgslStage, String> {
     let placed = zengine_render::vulkan::spirv::place(code)?;
-    let bytes: Vec<u8> = placed.words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
-    let mut module = naga::front::spv::parse_u8_slice(&bytes, &options)
+    let mut module = naga::front::spv::Frontend::new(placed.words.iter().copied(), &options)
+        .parse()
         .map_err(|e| format!("{}: SPIR-V not understood by naga: {e}", placed.entry))?;
     crate::fix_non_constructible_locals(&mut module);
     let caps = naga::valid::Capabilities::CUBE_ARRAY_TEXTURES | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
@@ -38,7 +38,8 @@ pub fn translate(code: &[u8]) -> Result<WgslStage, String> {
     let unfiltered: HashSet<_> =
         uses.sampling_set.iter().filter(|k| raw.contains(&k.sampler)).map(|k| k.image).collect();
 
-    // Narrow what the code declares to what it does.
+    // Narrow what the code declares to what it does; only re-validate when a global was actually narrowed.
+    let mut globals_changed = false;
     let handles: Vec<_> = module.global_variables.iter().map(|(h, _)| h).collect();
     for &h in &handles {
         let used = uses[h];
@@ -50,6 +51,7 @@ pub fn translate(code: &[u8]) -> Result<WgslStage, String> {
             && !used.contains(naga::valid::GlobalUse::ATOMIC)
         {
             module.global_variables[h].space = AddressSpace::Storage { access: StorageAccess::LOAD };
+            globals_changed = true;
         }
         let var = &module.global_variables[h];
         if let TypeInner::Image { dim, arrayed, class: ImageClass::Storage { format, access } } =
@@ -67,10 +69,12 @@ pub fn translate(code: &[u8]) -> Result<WgslStage, String> {
                 };
                 let ty = module.types.insert(ty, naga::Span::UNDEFINED);
                 module.global_variables[h].ty = ty;
+                globals_changed = true;
             }
         }
     }
-    let info = validate(&module)?;
+    let info = if globals_changed { validate(&module)? } else { info };
+    let uses = info.get_entry_point(index);
 
     let mut entries: [Vec<Entry>; 4] = Default::default();
     for (h, var) in module.global_variables.iter() {

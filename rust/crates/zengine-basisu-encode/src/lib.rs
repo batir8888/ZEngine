@@ -204,9 +204,26 @@ fn swizzle_normal_rrrg(rgba: &mut [u8]) {
 /// - `High` compression or `NormalMap` (with `Normal`/`High`): UASTC LDR 4x4 + RDO (transcodes to BC7 / BC5 / ASTC 4x4).
 /// - `Normal` / `Low` color & masks: ETC1S (smallest web download).
 ///
-/// Only for textures whose import cache is a desktop BC format; None for the others and when the source does not decode.
+/// Requires an existing BC desktop import cache on disk (`job.cache`); returns `None` if `job.cache` is absent or
+/// non-BC. Use [`basis_texture_cache_from_source`] to encode directly from the source image without a BC cache.
 pub fn basis_texture_cache(job: &TextureJob) -> Option<Vec<u8>> {
     if !texture_cache_format(&job.cache).is_some_and(TextureFormat::is_bc) {
+        return None;
+    }
+    basis_texture_cache_from_source(job)
+}
+
+/// Encodes `job`'s source image directly into a Basis Universal web cache (`ETC1S` or `UASTC` KTX2), without
+/// requiring a pre-built desktop BC import cache on disk (so web builds can skip unused desktop BC compression).
+/// Returns `None` when compression is disabled, when an existing cache is non-BC (e.g. non-4x4 fallback), or when
+/// the source fails to decode / is not a multiple of 4 in size.
+pub fn basis_texture_cache_from_source(job: &TextureJob) -> Option<Vec<u8>> {
+    if job.settings.compression == TextureImportSettings::COMPRESSION_NONE {
+        return None;
+    }
+    if let Some(fmt) = texture_cache_format(&job.cache)
+        && !fmt.is_bc()
+    {
         return None;
     }
     let (stamp, settings) = (source_stamp(&job.file), settings_hash(&job.settings));

@@ -82,29 +82,35 @@ fn web_name(rel: &str) -> String {
     if rel.ends_with(".wasm") { format!("{rel}.z") } else { rel.to_owned() }
 }
 
+/// Stages a compressed `.wasm` file at `staged` if missing or older than `src` (level 6 default compression,
+/// much faster than level 9 with negligible size difference). Safe to call in parallel across files.
+fn stage_web_wasm(src: &Path, staged: &Path) -> Result<(), String> {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let current = matches!((modified(src), modified(staged)), (Some(s), Some(t)) if t >= s);
+    if current {
+        return Ok(());
+    }
+    use std::io::Write;
+    let bytes = std::fs::read(src).map_err(|e| format!("Cannot compress {}: {e}", src.display()))?;
+    let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&bytes)
+        .and_then(|_| z.finish())
+        .and_then(|d| {
+            std::fs::create_dir_all(staged.parent().unwrap_or(Path::new("")))?;
+            std::fs::write(staged, d)
+        })
+        .map_err(|e| format!("Cannot compress {}: {e}", src.display()))
+}
+
 /// Puts the web player file `src` at `dst` (named by [`web_name`]): a `.wasm` deflated, staged in `staged` and
 /// deflated again only when `src` is newer.
 fn sync_web_file(src: &Path, staged: &Path, dst: &Path, r: &mut BuildReport) -> bool {
     if !src.to_string_lossy().ends_with(".wasm") {
         return sync_file(src, dst, r);
     }
-    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let current = matches!((modified(src), modified(staged)), (Some(s), Some(t)) if t >= s);
-    if !current {
-        use std::io::Write;
-        let deflated = std::fs::read(src).and_then(|bytes| {
-            let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
-            z.write_all(&bytes)?;
-            z.finish()
-        });
-        let staged_ok = deflated.and_then(|d| {
-            std::fs::create_dir_all(staged.parent().unwrap_or(Path::new("")))?;
-            std::fs::write(staged, d)
-        });
-        if let Err(e) = staged_ok {
-            r.warnings.push(format!("Cannot compress {}: {e}", src.display()));
-            return false;
-        }
+    if let Err(e) = stage_web_wasm(src, staged) {
+        r.warnings.push(e);
+        return false;
     }
     sync_file(staged, dst, r)
 }
@@ -606,12 +612,21 @@ fn build_illink_args(
 /// so a rebuilt game is never mixed with files of the previous one, whatever caching the hosting does.
 fn web_build_version(web_out: &Path, files: &[(String, u64)]) -> String {
     use std::hash::Hasher;
+    use std::io::Read;
     let mut h = std::hash::DefaultHasher::new();
     let mut names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
     names.sort_unstable();
+    let mut buf = vec![0u8; 64 * 1024];
     for name in names {
         h.write(name.as_bytes());
-        h.write(&std::fs::read(web_out.join(name)).unwrap_or_default());
+        if let Ok(mut f) = std::fs::File::open(web_out.join(name)) {
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => h.write(&buf[..n]),
+                }
+            }
+        }
     }
     format!("{:016x}", h.finish())
 }
@@ -637,15 +652,6 @@ fn is_already_compressed(rel: &str, bytes: &[u8]) -> bool {
             || bytes.starts_with(zengine_gi::data::PACKED_MAGIC_V3))
 }
 
-/// Packs the files `rels` of `dir` into `pak` for the web player: `ZENGPAK2`, the length of the index as a
-/// little-endian u32, the JSON index `[{path, size, packed}]`, then the files back to back. A file that deflate makes
-/// at least a tenth smaller goes raw-deflated, `packed` bytes long (the page inflates it with
-/// `DecompressionStream("deflate-raw")`); the others go as they are, without `packed`. Returns the package's size.
-fn write_web_pak(dir: &Path, rels: &BTreeSet<String>, pak: &Path) -> Result<u64, String> {
-    let entries: BTreeMap<String, PathBuf> = rels.iter().map(|rel| (rel.clone(), dir.join(rel))).collect();
-    write_pak_incremental(&entries, pak, None).map(|res| res.pak_size)
-}
-
 struct PakBuildResult {
     pak_size: u64,
     stored_sizes: BTreeMap<String, u64>,
@@ -656,7 +662,8 @@ struct PakBuildResult {
 /// Packs `entries` (`rel_path -> src_path`) into a `ZENGPAK2` archive at `pak`.
 /// When `stamp_path` is provided and an existing `pak` is present, unchanged files (matching source size and mtime)
 /// reuse their already-compressed bytes verbatim from the previous `pak`, skipping both recompression and disk writes
-/// altogether if every entry matches.
+/// altogether if every entry matches. New/changed entries are compressed in bounded parallel chunks and streamed to
+/// a temporary payload file so peak RAM stays bounded regardless of total game size.
 fn write_pak_incremental(
     entries: &BTreeMap<String, PathBuf>,
     pak: &Path,
@@ -717,8 +724,25 @@ fn write_pak_incremental(
         return Ok(PakBuildResult { pak_size: pak_meta.len(), stored_sizes, copied: 0, skipped: reused });
     }
 
-    // Compress new/changed entries in parallel across all cores.
-    let next = AtomicUsize::new(0);
+    if let Some(dir) = pak.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let write_err = |e: std::io::Error| format!("{}: {e}", pak.display());
+
+    // Stream compressed entries in bounded parallel batches to a temporary payload file so we never retain the
+    // entire compressed game archive in RAM.
+    let mut payload_tmp_path = pak.as_os_str().to_owned();
+    payload_tmp_path.push(".payload.tmp");
+    let payload_tmp_path = PathBuf::from(payload_tmp_path);
+
+    struct PayloadEntry {
+        offset: u64,
+        stored: u64,
+        size: u64,
+        deflated: bool,
+    }
+    let mut new_meta: Vec<Option<PayloadEntry>> = (0..items.len()).map(|_| None).collect();
+
     let pack = |rel: &str, src: &Path| -> Result<(Vec<u8>, u64, bool), String> {
         let bytes = std::fs::read(src).map_err(|e| format!("{rel}: {e}"))?;
         let size = bytes.len() as u64;
@@ -732,31 +756,50 @@ fn write_pak_incremental(
         }
         Ok((bytes, size, false))
     };
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(need_compress.len().max(1));
-    let mut compressed_list: Vec<(usize, Result<(Vec<u8>, u64, bool), String>)> = if need_compress.is_empty() {
-        Vec::new()
-    } else {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    s.spawn(|| {
-                        let mut done = Vec::new();
-                        loop {
-                            let k = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&idx) = need_compress.get(k) else { break done };
-                            let (rel, src, _) = items[idx];
-                            done.push((idx, pack(rel, src)));
-                        }
-                    })
-                })
-                .collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-        })
-    };
-    compressed_list.sort_by_key(|(idx, _)| *idx);
-    let mut compressed_map: BTreeMap<usize, (Vec<u8>, u64, bool)> = BTreeMap::new();
-    for (idx, res) in compressed_list {
-        compressed_map.insert(idx, res?);
+
+    if !need_compress.is_empty() {
+        let payload_file = std::fs::File::create(&payload_tmp_path).map_err(write_err)?;
+        let mut payload_writer = std::io::BufWriter::new(payload_file);
+        let mut payload_cursor = 0u64;
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let batch_len = (workers * 2).max(4);
+        let write_res: Result<(), String> = (|| {
+            for batch in need_compress.chunks(batch_len) {
+                let next = AtomicUsize::new(0);
+                let w = workers.min(batch.len().max(1));
+                let mut done: Vec<(usize, Result<(Vec<u8>, u64, bool), String>)> = std::thread::scope(|s| {
+                    let handles: Vec<_> = (0..w)
+                        .map(|_| {
+                            s.spawn(|| {
+                                let mut out = Vec::new();
+                                loop {
+                                    let k = next.fetch_add(1, Ordering::Relaxed);
+                                    let Some(&idx) = batch.get(k) else { break out };
+                                    let (rel, src, _) = items[idx];
+                                    out.push((idx, pack(rel, src)));
+                                }
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                });
+                done.sort_by_key(|(idx, _)| *idx);
+                for (idx, res) in done {
+                    let (data, size, deflated) = res?;
+                    let stored = data.len() as u64;
+                    payload_writer.write_all(&data).map_err(write_err)?;
+                    new_meta[idx] = Some(PayloadEntry { offset: payload_cursor, stored, size, deflated });
+                    payload_cursor += stored;
+                }
+            }
+            payload_writer.flush().map_err(write_err)?;
+            Ok(())
+        })();
+        drop(payload_writer);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&payload_tmp_path);
+            return Err(e);
+        }
     }
 
     let mut index: Vec<Json> = Vec::with_capacity(items.len());
@@ -775,38 +818,43 @@ fn write_pak_incremental(
                 payload_total += stored;
             }
             Plan::Compress => {
-                let (data, size, deflated) = &compressed_map[&i];
-                let mut e = json!({"path": rel, "size": size});
-                if *deflated {
-                    e["packed"] = data.len().into();
+                let m = new_meta[i].as_ref().expect("packed entry metadata");
+                let mut e = json!({"path": rel, "size": m.size});
+                if m.deflated {
+                    e["packed"] = m.stored.into();
                 }
                 index.push(e);
-                stored_sizes.insert((*rel).clone(), data.len() as u64);
-                payload_total += data.len() as u64;
+                stored_sizes.insert((*rel).clone(), m.stored);
+                payload_total += m.stored;
             }
         }
     }
-    let index_bytes = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
+    let index_bytes = match serde_json::to_vec(&index) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = std::fs::remove_file(&payload_tmp_path);
+            return Err(e.to_string());
+        }
+    };
 
-    // Drop the cached archive handle before writing/renaming; open a fresh reader only if reusing bytes.
+    // Drop the cached archive handle before writing/renaming; open fresh readers for streaming copies.
     drop(prev_pak);
     let mut old_file =
         if reused > 0 { Some(std::fs::File::open(pak).map_err(|e| format!("{}: {e}", pak.display()))?) } else { None };
+    let mut new_file =
+        if !need_compress.is_empty() { Some(std::fs::File::open(&payload_tmp_path).map_err(write_err)?) } else { None };
 
-    if let Some(dir) = pak.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let mut tmp = pak.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let write_err = |e: std::io::Error| format!("{}: {e}", pak.display());
-    {
+    let finalize_res: Result<(), String> = (|| {
         let file = std::fs::File::create(&tmp).map_err(write_err)?;
         let mut out = std::io::BufWriter::new(file);
         out.write_all(zengine_core::pak::PAK_MAGIC).map_err(write_err)?;
         out.write_all(&(index_bytes.len() as u32).to_le_bytes()).map_err(write_err)?;
         out.write_all(&index_bytes).map_err(write_err)?;
         let mut copy_buf = vec![0u8; 64 * 1024];
+        let mut new_pos = 0u64;
         for (i, plan) in plans.iter().enumerate() {
             match plan {
                 Plan::Reuse { offset, size, packed } => {
@@ -821,14 +869,33 @@ fn write_pak_incremental(
                     }
                 }
                 Plan::Compress => {
-                    let (data, _, _) = &compressed_map[&i];
-                    out.write_all(data).map_err(write_err)?;
+                    let m = new_meta[i].as_ref().expect("packed entry metadata");
+                    let src = new_file.as_mut().expect("payload tmp open");
+                    if new_pos != m.offset {
+                        src.seek(SeekFrom::Start(m.offset)).map_err(write_err)?;
+                        new_pos = m.offset;
+                    }
+                    let mut left = m.stored;
+                    while left > 0 {
+                        let chunk = (left as usize).min(copy_buf.len());
+                        src.read_exact(&mut copy_buf[..chunk]).map_err(write_err)?;
+                        out.write_all(&copy_buf[..chunk]).map_err(write_err)?;
+                        left -= chunk as u64;
+                        new_pos += chunk as u64;
+                    }
                 }
             }
         }
         out.flush().map_err(write_err)?;
-    }
+        Ok(())
+    })();
     drop(old_file);
+    drop(new_file);
+    let _ = std::fs::remove_file(&payload_tmp_path);
+    if let Err(e) = finalize_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     if std::fs::rename(&tmp, pak).is_err() {
         std::fs::copy(&tmp, pak).map_err(write_err)?;
         let _ = std::fs::remove_file(&tmp);
@@ -869,13 +936,230 @@ pub(crate) struct PlayerSupport {
     dxc: Option<PathBuf>,
 }
 
+/// Combines two IEEE 802.3 CRC-32 values (`crc1` of first segment, `crc2` of second segment of length `len2`).
+fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: u64) -> u32 {
+    if len2 == 0 {
+        return crc1;
+    }
+    fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+        let mut sum = 0u32;
+        let mut i = 0;
+        while vec != 0 {
+            if (vec & 1) != 0 {
+                sum ^= mat[i];
+            }
+            vec >>= 1;
+            i += 1;
+        }
+        sum
+    }
+    fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
+        for n in 0..32 {
+            square[n] = gf2_matrix_times(mat, mat[n]);
+        }
+    }
+    let mut even = [0u32; 32];
+    let mut odd = [0u32; 32];
+    odd[0] = 0xedb8_8320;
+    let mut row = 1u32;
+    for slot in &mut odd[1..] {
+        *slot = row;
+        row <<= 1;
+    }
+    gf2_matrix_square(&mut even, &odd);
+    gf2_matrix_square(&mut odd, &even);
+    loop {
+        gf2_matrix_square(&mut even, &odd);
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&even, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+        gf2_matrix_square(&mut odd, &even);
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&odd, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+    }
+    crc1 ^ crc2
+}
+
+/// Compresses one independent uncompressed chunk into a byte-aligned non-final raw deflate block (`FlushCompress::Sync`)
+/// and computes its IEEE CRC-32. Because each chunk starts with an empty LZ77 dictionary, chunks can be compressed in
+/// parallel and freely interleaved with raw stored blocks inside one single-member gzip stream.
+fn compress_sync_chunk(data: &[u8]) -> std::io::Result<(Vec<u8>, u32)> {
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    let mut compress = flate2::Compress::new(flate2::Compression::fast(), false);
+    let mut out = Vec::with_capacity(data.len() / 2 + 64);
+    let mut buf = [0u8; 32 * 1024];
+    let mut input = data;
+    while !input.is_empty() {
+        let in_before = compress.total_in();
+        let out_before = compress.total_out();
+        compress.compress(input, &mut buf, flate2::FlushCompress::None).map_err(std::io::Error::other)?;
+        let consumed = (compress.total_in() - in_before) as usize;
+        let produced = (compress.total_out() - out_before) as usize;
+        if produced > 0 {
+            out.extend_from_slice(&buf[..produced]);
+        }
+        input = &input[consumed..];
+    }
+    loop {
+        let before = compress.total_out();
+        let status = compress.compress(&[], &mut buf, flate2::FlushCompress::Sync).map_err(std::io::Error::other)?;
+        let wrote = (compress.total_out() - before) as usize;
+        if wrote > 0 {
+            out.extend_from_slice(&buf[..wrote]);
+        }
+        match status {
+            flate2::Status::StreamEnd => break,
+            flate2::Status::Ok | flate2::Status::BufError if wrote == 0 => break,
+            _ => {}
+        }
+    }
+    Ok((out, crc.sum()))
+}
+
+/// Single-member RFC 1952 gzip writer that compresses normal files across parallel `Sync`-flushed deflate chunks and
+/// streams already-compressed payloads (such as `game.pak`) as raw RFC 1951 stored blocks with zero re-compression.
+struct SmartGzWriter<W: std::io::Write> {
+    inner: W,
+    pending: Vec<Vec<u8>>,
+    current: Vec<u8>,
+    batch_limit: usize,
+    crc: u32,
+    total_in: u32,
+}
+
+impl<W: std::io::Write> SmartGzWriter<W> {
+    const CHUNK_SIZE: usize = 512 * 1024;
+
+    fn new(mut inner: W) -> std::io::Result<Self> {
+        // Minimal 10-byte RFC 1952 gzip header (DEFLATE, no flags, mtime=0, xfl=0, OS=unknown).
+        inner.write_all(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff])?;
+        let batch_limit = zengine_platform::JobSystem::get().worker_count().clamp(1, 16);
+        Ok(Self { inner, pending: Vec::new(), current: Vec::new(), batch_limit, crc: 0, total_in: 0 })
+    }
+
+    fn flush_pending(&mut self) -> std::io::Result<()> {
+        if !self.current.is_empty() {
+            self.pending.push(std::mem::take(&mut self.current));
+        }
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let chunks = std::mem::take(&mut self.pending);
+        let results: Vec<std::io::Result<(Vec<u8>, u32, usize)>> = if chunks.len() == 1 {
+            let len = chunks[0].len();
+            vec![compress_sync_chunk(&chunks[0]).map(|(out, c)| (out, c, len))]
+        } else {
+            let slots: Vec<std::sync::Mutex<Option<std::io::Result<(Vec<u8>, u32, usize)>>>> =
+                (0..chunks.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            zengine_platform::JobSystem::get().parallel_for(chunks.len(), |i| {
+                let len = chunks[i].len();
+                let res = compress_sync_chunk(&chunks[i]).map(|(out, c)| (out, c, len));
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            });
+            slots
+                .into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("chunk result"))
+                .collect()
+        };
+        for res in results {
+            let (compressed, chunk_crc, len) = res?;
+            self.inner.write_all(&compressed)?;
+            self.crc = crc32_combine(self.crc, chunk_crc, len as u64);
+            self.total_in = self.total_in.wrapping_add(len as u32);
+        }
+        Ok(())
+    }
+
+    /// Streams `len` raw bytes from `reader` directly into the deflate stream as uncompressed RFC 1951 stored blocks
+    /// (bypassing deflate compression for already-compressed files like `game.pak`).
+    fn write_stored_reader(&mut self, reader: &mut impl std::io::Read, mut len: u64) -> std::io::Result<()> {
+        // Emit all pending compressed chunks first so the deflate stream is byte-aligned.
+        self.flush_pending()?;
+        let mut buf = vec![0u8; 65535];
+        let mut local_crc = flate2::Crc::new();
+        let total = len;
+        while len > 0 {
+            let chunk = (len as usize).min(65535);
+            reader.read_exact(&mut buf[..chunk])?;
+            local_crc.update(&buf[..chunk]);
+            let l = chunk as u16;
+            let nl = !l;
+            let hdr = [0x00u8, (l & 0xff) as u8, (l >> 8) as u8, (nl & 0xff) as u8, (nl >> 8) as u8];
+            self.inner.write_all(&hdr)?;
+            self.inner.write_all(&buf[..chunk])?;
+            len -= chunk as u64;
+        }
+        self.crc = crc32_combine(self.crc, local_crc.sum(), total);
+        self.total_in = self.total_in.wrapping_add(total as u32);
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::io::Result<W> {
+        self.flush_pending()?;
+        // Emit a minimal final (BFINAL=1) empty deflate block to close the stream cleanly.
+        let mut final_c = flate2::Compress::new(flate2::Compression::fast(), false);
+        let mut tail = [0u8; 64];
+        loop {
+            let before = final_c.total_out();
+            let status =
+                final_c.compress(&[], &mut tail, flate2::FlushCompress::Finish).map_err(std::io::Error::other)?;
+            let wrote = (final_c.total_out() - before) as usize;
+            if wrote > 0 {
+                self.inner.write_all(&tail[..wrote])?;
+            }
+            if matches!(status, flate2::Status::StreamEnd) || wrote == 0 {
+                break;
+            }
+        }
+        self.inner.write_all(&self.crc.to_le_bytes())?;
+        self.inner.write_all(&self.total_in.to_le_bytes())?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for SmartGzWriter<W> {
+    fn write(&mut self, mut input: &[u8]) -> std::io::Result<usize> {
+        let total = input.len();
+        while !input.is_empty() {
+            let space = Self::CHUNK_SIZE.saturating_sub(self.current.len());
+            let take = space.min(input.len());
+            self.current.extend_from_slice(&input[..take]);
+            input = &input[take..];
+            if self.current.len() >= Self::CHUNK_SIZE {
+                self.pending.push(std::mem::take(&mut self.current));
+                if self.pending.len() >= self.batch_limit {
+                    self.flush_pending()?;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_pending()?;
+        self.inner.flush()
+    }
+}
+
 /// Packs the build folder `out_dir` (its files `rels`) into `<out_dir>.tar.gz`, below a folder named like it, with
-/// the executable bit on `executables`.
+/// the executable bit on `executables`. Already-compressed `game.pak` is streamed via raw deflate stored blocks.
 fn write_tar_gz(out_dir: &Path, rels: &BTreeSet<String>, executables: &[&str]) -> Result<PathBuf, String> {
+    use std::io::Write;
     let name = out_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Build".into());
     let archive = out_dir.with_file_name(format!("{name}.tar.gz"));
     let file = std::fs::File::create(&archive).map_err(|e| format!("{}: {e}", archive.display()))?;
-    let gz = flate2::write::GzEncoder::new(std::io::BufWriter::new(file), flate2::Compression::default());
+    let gz = SmartGzWriter::new(std::io::BufWriter::new(file)).map_err(|e| e.to_string())?;
     let mut tar = tar::Builder::new(gz);
     for rel in rels {
         let src = out_dir.join(rel);
@@ -886,10 +1170,23 @@ fn write_tar_gz(out_dir: &Path, rels: &BTreeSet<String>, executables: &[&str]) -
         h.set_mode(if executables.contains(&rel.as_str()) { 0o755 } else { 0o644 });
         let mtime = meta.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
         h.set_mtime(mtime.map_or(0, |d| d.as_secs()));
-        tar.append_data(&mut h, format!("{name}/{rel}"), &mut f).map_err(|e| e.to_string())?;
+        let tar_path = format!("{name}/{rel}");
+        if rel == "game.pak" && tar_path.len() <= 99 {
+            h.set_path(&tar_path).map_err(|e| e.to_string())?;
+            h.set_cksum();
+            let w = tar.get_mut();
+            w.write_all(h.as_bytes()).map_err(|e| e.to_string())?;
+            w.write_stored_reader(&mut f, meta.len()).map_err(|e| e.to_string())?;
+            let rem = (meta.len() % 512) as usize;
+            if rem != 0 {
+                w.write_all(&[0u8; 512][..512 - rem]).map_err(|e| e.to_string())?;
+            }
+        } else {
+            tar.append_data(&mut h, &tar_path, &mut f).map_err(|e| e.to_string())?;
+        }
     }
     let gz = tar.into_inner().map_err(|e| e.to_string())?;
-    gz.finish().and_then(|mut w| std::io::Write::flush(&mut w)).map_err(|e| e.to_string())?;
+    gz.finish().map_err(|e| e.to_string())?;
     Ok(archive)
 }
 
@@ -1279,21 +1576,22 @@ fn collect_build_assets(
         }
         let Some(rec) = db.find_by_path(&path).cloned() else { continue };
         guids.insert(rec.guid.to_string());
-        for g in db.referenced_guids(&path) {
+        let abs = db.absolute_path(&path);
+        let ext = abs.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let is_text = rec.asset_type.is_textual()
+            || matches!(ext.as_str(), "shader" | "hlsl" | "cginc" | "shadergraph" | "compute" | "vfx" | "uxml" | "uss");
+        // Read textual assets at most once and feed the text to both GUID reference discovery and path/ref scanning.
+        let text = if is_text { zengine_core::files::read_text_file(&abs).ok() } else { None };
+        for g in db.referenced_guids_with_text(&path, text.as_deref()) {
             if let Some(dep) = db.find_by_guid(zengine_core::Guid::parse(&g)).map(|r| r.path.clone())
                 && !paths.contains(&dep)
             {
                 queue.push(dep);
             }
         }
-        let abs = db.absolute_path(&path);
-        let ext = abs.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        if (rec.asset_type.is_textual()
-            || matches!(ext.as_str(), "shader" | "hlsl" | "cginc" | "shadergraph" | "compute" | "vfx" | "uxml" | "uss"))
-            && let Ok(text) = zengine_core::files::read_text_file(&abs)
-        {
+        if let Some(text) = &text {
             let mut extra = Vec::new();
-            collect_text_asset_refs(&text, db, &mut extra);
+            collect_text_asset_refs(text, db, &mut extra);
             for dep in extra {
                 if !paths.contains(&dep) {
                     queue.push(dep);
@@ -1302,9 +1600,7 @@ fn collect_build_assets(
         }
         if rec.asset_type == AssetType::Model {
             let mut exts = Vec::new();
-            for ext_path in
-                zengine_anim::model_external_images(&abs).into_iter().chain(zengine_anim::gltf_external_buffers(&abs))
-            {
+            for ext_path in zengine_anim::model_externals(&abs) {
                 let norm = lexical_normal(&ext_path);
                 if let Ok(rel) = norm.strip_prefix(root) {
                     exts.push(rel.to_string_lossy().replace('\\', "/"));
@@ -1818,15 +2114,10 @@ impl BuildPipelineExt for EditorApp {
         if let Err(err) = std::fs::create_dir_all(out_dir) {
             return fail(r, format!("Cannot create output folder: {err}"));
         }
-        // Web: the game folder is staged in the project, then packed into the output folder's game.pak.
+        // Web builds pack content straight from source/cache paths into game.pak (no Library/WebBuild copy).
         let web_out = out_dir.to_path_buf();
-        let staging = self.project_root.join("Library").join("WebBuild");
-        let out_dir: &Path = if web { &staging } else { out_dir };
-        if web && let Err(err) = std::fs::create_dir_all(out_dir) {
-            return fail(r, format!("Cannot create {}: {err}", out_dir.display()));
-        }
         let mut written: BTreeSet<String> = BTreeSet::new(); // relative paths on disk in out_dir
-        let mut pak_entries: BTreeMap<String, PathBuf> = BTreeMap::new(); // desktop content packed into game.pak
+        let mut pak_entries: BTreeMap<String, PathBuf> = BTreeMap::new(); // content packed directly into game.pak
         let mut copy_ok = true; // false when a directory walk stopped early
         macro_rules! put {
             ($r:expr, $src:expr, $rel:expr) => {{
@@ -1839,7 +2130,7 @@ impl BuildPipelineExt for EditorApp {
         macro_rules! put_content {
             ($r:expr, $src:expr, $rel:expr) => {{
                 let rel_s: &str = $rel;
-                if web || rel_s.starts_with("Assets/StreamingAssets/") {
+                if !web && rel_s.starts_with("Assets/StreamingAssets/") {
                     if sync_file($src, &out_dir.join(rel_s), $r) {
                         written.insert(rel_s.to_string());
                     }
@@ -2075,27 +2366,20 @@ impl BuildPipelineExt for EditorApp {
         );
 
         // ---- texture import cache: reachable textures decoded (and compressed) now, so the player loads ready data ----
-        // (web builds: the files that go in place of the BC ones, by the path of the import cache they replace)
+        // Web builds encode compressed textures straight to ETC1S/UASTC KTX2 in Library/BuildTextures without running
+        // unused desktop BC compression first, and only import remaining (uncompressed / non-4x4) textures into Library/Imported.
         let mut web_textures: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut web_texture_guids: HashSet<String> = HashSet::new();
         if !server {
-            progress!("Import textures", 0.0, "");
-            let mut db = self.db();
-            let textures: Vec<String> = db
-                .all()
-                .iter()
-                .filter(|x| x.asset_type == AssetType::Texture && reachable.guids.contains(&x.guid.to_string()))
-                .map(|x| x.guid.to_string())
-                .collect();
-            let decoded = db.import_textures(&textures, false);
-            drop(db);
-            if decoded > 0 {
-                log_info!("Build: imported {decoded} texture(s) into the cache");
-            }
-            step(&mut r, "Import textures", &mut step_start);
+            let textures: Vec<String> = {
+                let db = self.db();
+                db.all()
+                    .iter()
+                    .filter(|x| x.asset_type == AssetType::Texture && reachable.guids.contains(&x.guid.to_string()))
+                    .map(|x| x.guid.to_string())
+                    .collect()
+            };
 
-            // ---- web textures: the BC import cache of each compressed texture goes as an ETC1S KTX2 file, which
-            // the player transcodes to what the GPU samples (BC, ETC2, ASTC, else RGBA8), staged in
-            // Library/BuildTextures and kept for the next build while the source and its settings stay ----
             if web {
                 progress!("Encode web textures", 0.0, "");
                 let db = self.db();
@@ -2114,10 +2398,12 @@ impl BuildPipelineExt for EditorApp {
                     progress!("Encode web textures", start as f32 / jobs.len() as f32, &jobs[start].1.name);
                     zengine_platform::JobSystem::get().parallel_for(end - start, |i| {
                         let (guid, job) = &jobs[start + i];
-                        let is_bc = zengine_assets::import::texture_cache_format(&job.cache)
-                            .is_some_and(zengine_assets::TextureFormat::is_bc);
+                        let want_basis = job.settings.compression
+                            != zengine_assets::TextureImportSettings::COMPRESSION_NONE
+                            && zengine_assets::import::texture_cache_format(&job.cache)
+                                .is_none_or(zengine_assets::TextureFormat::is_bc);
                         let web_cap = job.settings.effective_web_max_size();
-                        if !is_bc && (job.settings.web_max_size <= 0 || web_cap >= job.settings.max_size) {
+                        if !want_basis && (job.settings.web_max_size <= 0 || web_cap >= job.settings.max_size) {
                             return;
                         }
                         let file = staging.join(guid).join(format!("texture-{web_cap}.ptex"));
@@ -2125,8 +2411,8 @@ impl BuildPipelineExt for EditorApp {
                         let stamp = zengine_assets::import::source_stamp(&job.file);
                         let current = zengine_assets::import::texture_cache_current(&file, stamp, settings);
                         let made = current
-                            || if is_bc {
-                                zengine_basisu_encode::basis_texture_cache(job).is_some_and(|bytes| {
+                            || if want_basis {
+                                zengine_basisu_encode::basis_texture_cache_from_source(job).is_some_and(|bytes| {
                                     encoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
                                         && std::fs::write(&file, bytes).is_ok()
@@ -2155,6 +2441,7 @@ impl BuildPipelineExt for EditorApp {
                 }
                 for ((guid, _), file) in jobs.iter().zip(staged) {
                     if let Some(file) = file.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                        web_texture_guids.insert(guid.clone());
                         web_textures.insert(format!("Library/Imported/{guid}/texture.ptex"), file);
                     }
                 }
@@ -2164,6 +2451,24 @@ impl BuildPipelineExt for EditorApp {
                     encoded.into_inner()
                 );
                 step(&mut r, "Encode web textures", &mut step_start);
+
+                // Only import textures that did not get a dedicated web texture cache (uncompressed or non-4x4).
+                let remaining: Vec<String> = textures.into_iter().filter(|g| !web_texture_guids.contains(g)).collect();
+                if !remaining.is_empty() {
+                    progress!("Import textures", 0.0, "");
+                    let decoded = self.db().import_textures(&remaining, false);
+                    if decoded > 0 {
+                        log_info!("Build: imported {decoded} texture(s) into the cache");
+                    }
+                    step(&mut r, "Import textures", &mut step_start);
+                }
+            } else {
+                progress!("Import textures", 0.0, "");
+                let decoded = self.db().import_textures(&textures, false);
+                if decoded > 0 {
+                    log_info!("Build: imported {decoded} texture(s) into the cache");
+                }
+                step(&mut r, "Import textures", &mut step_start);
             }
         }
 
@@ -2284,9 +2589,9 @@ impl BuildPipelineExt for EditorApp {
             step(&mut r, "Compile shaders", &mut step_start);
         }
 
-        // ---- OBJ meshes: parsed into their import cache, which goes in place of the OBJ files (below) ----
+        // ---- OBJ meshes: parsed in parallel into their import cache, which goes in place of the OBJ files ----
         {
-            let mut db = self.db();
+            let db = self.db();
             let objs: Vec<String> = db
                 .all()
                 .iter()
@@ -2297,9 +2602,7 @@ impl BuildPipelineExt for EditorApp {
                 })
                 .map(|x| x.guid.to_string())
                 .collect();
-            for g in &objs {
-                db.load_mesh(g);
-            }
+            db.import_obj_meshes(&objs);
         }
 
         // ---- sources left out: reachable textures, OBJ meshes and models go as their import cache alone when up to
@@ -2322,30 +2625,45 @@ impl BuildPipelineExt for EditorApp {
                 .filter(|x| reachable.guids.contains(&x.guid.to_string()))
                 .filter(|x| !(server && x.asset_type == AssetType::Texture)) // servers ship no textures
                 .filter(|x| !uncached_model_externals.contains(&x.path))
-                .filter(|x| db.current_import_cache(x).is_some())
+                .filter(|x| web_texture_guids.contains(&x.guid.to_string()) || db.current_import_cache(x).is_some())
                 .map(|x| (x.path.clone(), x.guid.to_string()))
                 .collect()
         };
 
         // ---- content (reachable files under Assets, excluding script sources and cache_only sources) ----
+        // Encode `.lighting` (BC6H / planar half-float) and `.zmodel` -> GLB in parallel across cores.
         progress!("Copy content", 0.0, "");
         let root = self.project_root.clone();
         let is_script = |p: &Path| matches!(inner_ext(p).as_str(), ".cs" | ".asmdef" | ".asmref");
         let (files, err) = walk_files(&root.join("Assets"));
-        let n = files.len().max(1) as f32;
-        for (i, f) in files.iter().enumerate() {
-            if is_script(f) || server_skips(f) {
-                continue;
+        let asset_candidates: Vec<(PathBuf, String)> = files
+            .into_iter()
+            .filter_map(|f| {
+                if is_script(&f) || server_skips(&f) {
+                    return None;
+                }
+                let rel = rel_path(&f, &root);
+                if !allowed_files.contains(&rel) || cache_only.contains_key(&rel) {
+                    return None;
+                }
+                Some((f, rel))
+            })
+            .collect();
+        let packed_assets: Vec<std::sync::Mutex<Option<PathBuf>>> =
+            asset_candidates.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let use_bc6h = !web;
+        zengine_platform::JobSystem::get().parallel_for(asset_candidates.len(), |i| {
+            let (ref f, ref rel) = asset_candidates[i];
+            let packed = packed_lighting(f, &root, rel, use_bc6h).or_else(|| packed_zmodel(f, &root, rel));
+            if packed.is_some() {
+                *packed_assets[i].lock().unwrap_or_else(|e| e.into_inner()) = packed;
             }
-            let rel = rel_path(f, &root);
-            if !allowed_files.contains(&rel) || cache_only.contains_key(&rel) {
-                continue;
-            }
-            progress!("Copy content", 0.6 * i as f32 / n, &rel);
-            let packed = packed_lighting(f, &root, &rel, !web)
-                .or_else(|| packed_zmodel(f, &root, &rel))
-                .unwrap_or_else(|| f.clone());
-            put_content!(&mut r, &packed, &rel);
+        });
+        let n = asset_candidates.len().max(1) as f32;
+        for (i, ((f, rel), packed)) in asset_candidates.iter().zip(packed_assets).enumerate() {
+            progress!("Copy content", 0.6 * i as f32 / n, rel);
+            let src = packed.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| f.clone());
+            put_content!(&mut r, &src, rel);
         }
         if let Some(err) = err {
             copy_ok = false;
@@ -2358,16 +2676,36 @@ impl BuildPipelineExt for EditorApp {
         for (name, dir) in zengine_project::PackageManager::read_mounts(&root) {
             progress!("Copy content", 0.6, &format!("Packages/{name}"));
             let (files, err) = walk_files(&dir);
-            for f in files {
-                let rel = rel_path(&f, &dir);
-                if rel.contains("~/") || rel.starts_with('.') {
-                    continue; // Samples~, .git, ...
+            let pkg_candidates: Vec<(PathBuf, String)> = files
+                .into_iter()
+                .filter_map(|f| {
+                    let rel = rel_path(&f, &dir);
+                    if rel.contains("~/") || rel.starts_with('.') {
+                        return None; // Samples~, .git, ...
+                    }
+                    let rel = format!("Packages/{name}/{rel}");
+                    if is_script(&f)
+                        || server_skips(&f)
+                        || !allowed_files.contains(&rel)
+                        || cache_only.contains_key(&rel)
+                    {
+                        return None;
+                    }
+                    Some((f, rel))
+                })
+                .collect();
+            let packed_pkg: Vec<std::sync::Mutex<Option<PathBuf>>> =
+                pkg_candidates.iter().map(|_| std::sync::Mutex::new(None)).collect();
+            zengine_platform::JobSystem::get().parallel_for(pkg_candidates.len(), |i| {
+                let (ref f, ref rel) = pkg_candidates[i];
+                let packed = packed_lighting(f, &root, rel, use_bc6h);
+                if packed.is_some() {
+                    *packed_pkg[i].lock().unwrap_or_else(|e| e.into_inner()) = packed;
                 }
-                let rel = format!("Packages/{name}/{rel}");
-                if is_script(&f) || server_skips(&f) || !allowed_files.contains(&rel) || cache_only.contains_key(&rel) {
-                    continue;
-                }
-                put_content!(&mut r, &packed_lighting(&f, &root, &rel, !web).unwrap_or(f), &rel);
+            });
+            for ((f, rel), packed) in pkg_candidates.into_iter().zip(packed_pkg) {
+                let src = packed.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or(f);
+                put_content!(&mut r, &src, &rel);
             }
             if let Some(err) = err {
                 copy_ok = false;
@@ -2388,22 +2726,25 @@ impl BuildPipelineExt for EditorApp {
         // Artifacts of reachable imported assets (texture/mesh/model cache, ScriptedImporter output).
         // Both desktop and web pack these into deflated game.pak (ZENGPAK2).
         let (files, err) = walk_files(&root.join("Library").join("Imported"));
-        let imported_items: Vec<(PathBuf, String)> = files
-            .into_iter()
-            .filter(|f| !(server && f.file_name().is_some_and(|n| n == "texture.ptex")))
-            .filter_map(|f| {
-                let rel = rel_path(&f, &root);
-                let guid = rel.split('/').nth(2)?;
-                reachable.guids.contains(guid).then_some((f, rel))
-            })
-            .collect();
-        let imported_sources: Vec<PathBuf> = if !web {
-            imported_items.iter().map(|(f, _)| f.clone()).collect()
-        } else {
-            imported_items.iter().map(|(f, rel)| web_textures.get(rel).cloned().unwrap_or_else(|| f.clone())).collect()
-        };
-        let n = imported_items.len().max(1) as f32;
-        for (i, ((_, rel), src)) in imported_items.iter().zip(&imported_sources).enumerate() {
+        let mut imported_map: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for f in files {
+            if server && f.file_name().is_some_and(|n| n == "texture.ptex") {
+                continue;
+            }
+            let rel = rel_path(&f, &root);
+            let Some(guid) = rel.split('/').nth(2) else { continue };
+            if reachable.guids.contains(guid) {
+                imported_map.insert(rel, f);
+            }
+        }
+        if web {
+            // Web-encoded ETC1S/UASTC textures override or stand in for Library/Imported/<guid>/texture.ptex directly.
+            for (rel, src) in &web_textures {
+                imported_map.insert(rel.clone(), src.clone());
+            }
+        }
+        let n = imported_map.len().max(1) as f32;
+        for (i, (rel, src)) in imported_map.iter().enumerate() {
             progress!("Copy content", 0.8 + 0.2 * i as f32 / n, rel);
             put_content!(&mut r, src, rel);
         }
@@ -2436,10 +2777,11 @@ impl BuildPipelineExt for EditorApp {
         progress!("Compile player scripts", 0.0, "C# (Roslyn), without ZENGINE_EDITOR");
 
         // ---- scripts for the player (no ZENGINE_EDITOR, editor-only assemblies left out, optimized) ----
-        // NativeAOT compiles them in Library/AotBuild; desktop CoreCLR compiles into Library/BuildScripts/<rid>
-        // (then packed into game.pak); web compiles into Library/WebBuild/Library/ScriptAssemblies.
+        // NativeAOT compiles them in Library/AotBuild; CoreCLR (desktop & web) compiles into Library/BuildScripts/<rid>
+        // and packs straight into game.pak.
         let aot_dir = root.join("Library").join("AotBuild");
         let desktop_scripts_dir = root.join("Library").join("BuildScripts").join(target.rid());
+        let web_scripts_dir = root.join("Library").join("BuildScripts").join("web");
         if aot && !e.scripts().ready() {
             return fail(
                 r,
@@ -2460,7 +2802,7 @@ impl BuildPipelineExt for EditorApp {
             } else if !web {
                 desktop_scripts_dir.clone()
             } else {
-                out_dir.join("Library").join("ScriptAssemblies")
+                web_scripts_dir.clone()
             };
             if aot {
                 let _ = std::fs::remove_dir_all(&scripts_out);
@@ -2499,11 +2841,7 @@ impl BuildPipelineExt for EditorApp {
                     }
                     let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let rel = format!("Library/ScriptAssemblies/{n}");
-                    if web {
-                        written.insert(rel);
-                    } else {
-                        pak_entries.insert(rel, f);
-                    }
+                    pak_entries.insert(rel, f);
                 }
             }
         }
@@ -2656,8 +2994,8 @@ impl BuildPipelineExt for EditorApp {
 
         progress!("Finalize", 0.0, "");
         // ---- incremental: files of earlier builds that are not part of this one are removed (Logs stay) ----
-        // Skipped when a copy walk stopped early: files of the previous build may still be valid.
-        if copy_ok {
+        // Skipped for web (web output folder is cleaned/populated below) and when a copy walk stopped early.
+        if !web && copy_ok {
             let (files, _) = walk_files(out_dir);
             for f in files {
                 let key = rel_path(&f, out_dir);
@@ -2668,9 +3006,7 @@ impl BuildPipelineExt for EditorApp {
                     r.removed += 1;
                 }
             }
-            if !web {
-                remove_empty_dirs(out_dir);
-            }
+            remove_empty_dirs(out_dir);
         }
         // File list for the report: external files by their disk size, packed desktop files by their stored size in game.pak.
         for rel in &written {
@@ -2719,12 +3055,23 @@ impl BuildPipelineExt for EditorApp {
             }
             step(&mut r, "Pack tar.gz", &mut step_start);
         }
-        // Web: the page, the player and game.pak in the output folder (the staged game stays for the next build).
+        // Web: the page, the player and incremental game.pak directly in the output folder (no Library/WebBuild copy).
         if let Some(player) = &web_player {
             progress!("Pack web", 0.0, "game.pak");
             let mut files = Vec::new();
-            match write_web_pak(out_dir, &written, &web_out.join("game.pak")) {
-                Ok(size) => files.push(("game.pak".to_string(), size)),
+            let web_hash = {
+                use std::hash::Hasher;
+                let mut h = std::hash::DefaultHasher::new();
+                h.write(web_out.to_string_lossy().as_bytes());
+                h.finish()
+            };
+            let web_stamp = root.join("Library").join("BuildPak").join(format!("web-{web_hash:016x}.json"));
+            match write_pak_incremental(&pak_entries, &web_out.join("game.pak"), Some(&web_stamp)) {
+                Ok(res) => {
+                    r.copied += res.copied as i32;
+                    r.skipped += res.skipped as i32;
+                    files.push(("game.pak".to_string(), res.pak_size));
+                }
                 Err(err) => return fail(r, format!("Cannot pack the game: {err}")),
             }
             // The player of the other kind may be left from an earlier build, and files of earlier versions of this
@@ -2762,7 +3109,7 @@ impl BuildPipelineExt for EditorApp {
                             roots.extend(extra);
                         }
                     }
-                    let scripts = out_dir.join("Library").join("ScriptAssemblies");
+                    let scripts = web_scripts_dir.clone();
                     let cmd = json!({"cmd": "webAssemblies", "framework": src.to_string_lossy(),
                         "scripts": scripts.to_string_lossy(), "roots": roots});
                     let reply = self.with_scripts_renderer(|_| e.scripts().call(&cmd));
@@ -2802,10 +3149,8 @@ impl BuildPipelineExt for EditorApp {
                                 });
                                 let dll_out = trim_root.join("dll");
                                 let wasm_out = trim_root.join("wasm");
-                                let _ = std::fs::remove_dir_all(&trim_root);
-                                let _ = std::fs::create_dir_all(&dll_out);
-                                let _ = std::fs::create_dir_all(&wasm_out);
-                                let script_dlls: Vec<String> = std::fs::read_dir(&scripts)
+                                let stamp_file = trim_root.join("stamp.json");
+                                let mut script_dlls: Vec<String> = std::fs::read_dir(&scripts)
                                     .ok()
                                     .into_iter()
                                     .flatten()
@@ -2815,131 +3160,254 @@ impl BuildPipelineExt for EditorApp {
                                         name.ends_with(".dll").then_some(name)
                                     })
                                     .collect();
+                                script_dlls.sort();
                                 let features = web_boot_feature_switches(&js);
                                 let core_assemblies = web_boot_core_assemblies(&js);
-                                let illink_args = build_illink_args(
-                                    &tools.il_dirs,
-                                    &scripts,
-                                    &script_dlls,
-                                    &reflection_preserved,
-                                    &core_assemblies,
-                                    link_xml.is_file().then_some(link_xml.as_path()),
-                                    tools.substitutions.as_deref(),
-                                    &features,
-                                    &dll_out,
-                                );
-                                let out = std::process::Command::new(&tools.dotnet)
-                                    .arg(&tools.illink)
-                                    .args(&illink_args)
-                                    .output();
-                                match out {
-                                    Ok(res) if res.status.success() => {
-                                        let combined = format!(
-                                            "{}\n{}",
-                                            String::from_utf8_lossy(&res.stdout),
-                                            String::from_utf8_lossy(&res.stderr)
-                                        );
-                                        let il_warns = combined.lines().filter(|l| l.contains("warning IL2")).count();
-                                        if il_warns > 0 {
-                                            log_info!(
-                                                "Build: ILLink completed with {il_warns} IL2xxx analysis warning(s)"
-                                            );
+                                // Cache key across script DLLs, link.xml, boot js, reflection list, and trimmer tools.
+                                let il_stamp = {
+                                    use std::hash::Hasher;
+                                    let mut h = std::hash::DefaultHasher::new();
+                                    let hash_file = |p: &Path, h: &mut std::hash::DefaultHasher| {
+                                        h.write(p.to_string_lossy().as_bytes());
+                                        if let Ok(m) = std::fs::metadata(p) {
+                                            h.write_u64(m.len());
+                                            if let Ok(t) = m.modified()
+                                                && let Ok(d) = t.duration_since(SystemTime::UNIX_EPOCH)
+                                            {
+                                                h.write_u128(d.as_nanos());
+                                            }
                                         }
-                                        let conv_cmd = json!({
-                                            "cmd": "webcilConvert",
-                                            "converter": tools.webcil.to_string_lossy(),
-                                            "inputDir": dll_out.to_string_lossy(),
-                                            "outputDir": wasm_out.to_string_lossy(),
-                                            "skip": script_dlls,
-                                        });
-                                        let conv_reply = self.with_scripts_renderer(|_| e.scripts().call(&conv_cmd));
-                                        if let Some(err) = conv_reply.get("error").and_then(Json::as_str) {
+                                    };
+                                    h.write(js.as_bytes());
+                                    for d in &script_dlls {
+                                        hash_file(&scripts.join(d), &mut h);
+                                    }
+                                    hash_file(&tools.illink, &mut h);
+                                    hash_file(&tools.webcil, &mut h);
+                                    if let Some(sub) = &tools.substitutions {
+                                        hash_file(sub, &mut h);
+                                    }
+                                    if link_xml.is_file() {
+                                        hash_file(&link_xml, &mut h);
+                                    }
+                                    for s in &reflection_preserved {
+                                        h.write(s.as_bytes());
+                                        h.write_u8(0);
+                                    }
+                                    for s in &core_assemblies {
+                                        h.write(s.as_bytes());
+                                        h.write_u8(0);
+                                    }
+                                    format!("{:016x}", h.finish())
+                                };
+                                let all_src_asms: HashSet<String> = web_boot_config(&js)
+                                    .map(|(_, _, cfg)| {
+                                        let mut s = HashSet::new();
+                                        for ptr in ["/resources/coreAssembly", "/resources/assembly"] {
+                                            if let Some(arr) = cfg.pointer(ptr).and_then(Json::as_array) {
+                                                for item in arr {
+                                                    if let Some(n) = item.get("name").and_then(Json::as_str) {
+                                                        s.insert(n.to_owned());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        s
+                                    })
+                                    .unwrap_or_default();
+
+                                // Reuse cached ILLink + webcil outputs when all inputs match the stamp.
+                                if let Ok(cached_text) = std::fs::read_to_string(&stamp_file)
+                                    && let Ok(cached_json) = serde_json::from_str::<Json>(&cached_text)
+                                    && cached_json.get("stamp").and_then(Json::as_str) == Some(il_stamp.as_str())
+                                    && let Some(kept_arr) = cached_json.get("kept").and_then(Json::as_array)
+                                    && staged.is_file()
+                                {
+                                    let kept_names: Vec<String> =
+                                        kept_arr.iter().filter_map(Json::as_str).map(str::to_owned).collect();
+                                    if !kept_names.is_empty() && kept_names.iter().all(|n| wasm_out.join(n).is_file()) {
+                                        let kept_set: HashSet<String> = kept_names.iter().cloned().collect();
+                                        rels.retain(|rel| !all_src_asms.contains(rel) || kept_set.contains(rel));
+                                        for name in kept_names {
+                                            rels.insert(name.clone());
+                                            trimmed_files.insert(name);
+                                        }
+                                        trimmed_wasm_dir = Some(wasm_out.clone());
+                                        boot = staged.clone();
+                                        il_trimmed = true;
+                                        log_info!(
+                                            "Build: reused cached ILLink output ({} trimmed assemblies)",
+                                            trimmed_files.len()
+                                        );
+                                    }
+                                }
+
+                                if !il_trimmed {
+                                    let _ = std::fs::remove_dir_all(&trim_root);
+                                    let _ = std::fs::create_dir_all(&dll_out);
+                                    let _ = std::fs::create_dir_all(&wasm_out);
+                                    let illink_args = build_illink_args(
+                                        &tools.il_dirs,
+                                        &scripts,
+                                        &script_dlls,
+                                        &reflection_preserved,
+                                        &core_assemblies,
+                                        link_xml.is_file().then_some(link_xml.as_path()),
+                                        tools.substitutions.as_deref(),
+                                        &features,
+                                        &dll_out,
+                                    );
+                                    // Non-blocking spawn with pipe drain threads so editor progress stays responsive.
+                                    let spawn_res = std::process::Command::new(&tools.dotnet)
+                                        .arg(&tools.illink)
+                                        .args(&illink_args)
+                                        .stdout(std::process::Stdio::piped())
+                                        .stderr(std::process::Stdio::piped())
+                                        .spawn();
+                                    let out = match spawn_res {
+                                        Ok(mut child) => {
+                                            use std::io::Read;
+                                            let stdout_t = child.stdout.take().map(|mut s| {
+                                                std::thread::spawn(move || {
+                                                    let mut b = Vec::new();
+                                                    let _ = s.read_to_end(&mut b);
+                                                    b
+                                                })
+                                            });
+                                            let stderr_t = child.stderr.take().map(|mut s| {
+                                                std::thread::spawn(move || {
+                                                    let mut b = Vec::new();
+                                                    let _ = s.read_to_end(&mut b);
+                                                    b
+                                                })
+                                            });
+                                            let started = Instant::now();
+                                            let status = loop {
+                                                match child.try_wait() {
+                                                    Ok(Some(st)) => break Ok(st),
+                                                    Ok(None) => {
+                                                        let t = started.elapsed().as_secs_f32();
+                                                        if self.report_progress(
+                                                            "Pack web",
+                                                            0.5 * (1.0 - (-t / 15.0).exp()),
+                                                            "Trimming .NET assemblies (ILLink)",
+                                                        ) {
+                                                            let _ = child.kill();
+                                                            let _ = child.wait();
+                                                            return fail(r, BUILD_CANCELLED.into());
+                                                        }
+                                                        std::thread::sleep(std::time::Duration::from_millis(25));
+                                                    }
+                                                    Err(err) => break Err(err),
+                                                }
+                                            };
+                                            let stdout = stdout_t.and_then(|t| t.join().ok()).unwrap_or_default();
+                                            let stderr = stderr_t.and_then(|t| t.join().ok()).unwrap_or_default();
+                                            status.map(|status| std::process::Output { status, stdout, stderr })
+                                        }
+                                        Err(e) => Err(e),
+                                    };
+                                    match out {
+                                        Ok(res) if res.status.success() => {
+                                            let combined = format!(
+                                                "{}\n{}",
+                                                String::from_utf8_lossy(&res.stdout),
+                                                String::from_utf8_lossy(&res.stderr)
+                                            );
+                                            let il_warns =
+                                                combined.lines().filter(|l| l.contains("warning IL2")).count();
+                                            if il_warns > 0 {
+                                                log_info!(
+                                                    "Build: ILLink completed with {il_warns} IL2xxx analysis warning(s)"
+                                                );
+                                            }
+                                            let conv_cmd = json!({
+                                                "cmd": "webcilConvert",
+                                                "converter": tools.webcil.to_string_lossy(),
+                                                "inputDir": dll_out.to_string_lossy(),
+                                                "outputDir": wasm_out.to_string_lossy(),
+                                                "skip": script_dlls,
+                                            });
+                                            let conv_reply =
+                                                self.with_scripts_renderer(|_| e.scripts().call(&conv_cmd));
+                                            if let Some(err) = conv_reply.get("error").and_then(Json::as_str) {
+                                                let msg = format!(
+                                                    "Webcil conversion after ILLink failed ({err}); falling back to assembly-level trimming"
+                                                );
+                                                log_warn!("Build: {msg}");
+                                                r.warnings.push(msg);
+                                            } else {
+                                                let mut kept: HashMap<String, (u64, String)> = HashMap::new();
+                                                if let (Some(sizes), Some(hashes)) = (
+                                                    conv_reply.get("sizes").and_then(Json::as_object),
+                                                    conv_reply.get("hashes").and_then(Json::as_object),
+                                                ) {
+                                                    for (name, sz) in sizes {
+                                                        if let (Some(s), Some(h)) =
+                                                            (sz.as_u64(), hashes.get(name).and_then(Json::as_str))
+                                                        {
+                                                            kept.insert(name.clone(), (s, h.to_owned()));
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(trimmed_js) = web_boot_with_trimmed(&js, &kept) {
+                                                    let current =
+                                                        std::fs::read_to_string(&staged).is_ok_and(|t| t == trimmed_js);
+                                                    let _ = std::fs::create_dir_all(
+                                                        staged.parent().unwrap_or(Path::new("")),
+                                                    );
+                                                    if current || std::fs::write(&staged, &trimmed_js).is_ok() {
+                                                        let total_bytes: u64 = kept.values().map(|(s, _)| *s).sum();
+                                                        log_info!(
+                                                            "Build: ILLink trimmed _framework to {} assemblies ({:.2} MiB uncompressed webcil)",
+                                                            kept.len(),
+                                                            total_bytes as f64 / (1024.0 * 1024.0)
+                                                        );
+                                                        let mut kept_list: Vec<&str> =
+                                                            kept.keys().map(String::as_str).collect();
+                                                        kept_list.sort_unstable();
+                                                        let _ = std::fs::write(
+                                                            &stamp_file,
+                                                            serde_json::to_string(&json!({
+                                                                "stamp": il_stamp,
+                                                                "kept": kept_list,
+                                                            }))
+                                                            .unwrap_or_default(),
+                                                        );
+                                                        rels.retain(|rel| {
+                                                            !all_src_asms.contains(rel) || kept.contains_key(rel)
+                                                        });
+                                                        for name in kept.keys() {
+                                                            rels.insert(name.clone());
+                                                            trimmed_files.insert(name.clone());
+                                                        }
+                                                        trimmed_wasm_dir = Some(wasm_out);
+                                                        boot = staged.clone();
+                                                        il_trimmed = true;
+                                                    }
+                                                } else {
+                                                    let msg = "ILLink output is missing a required coreAssembly; falling back to assembly-level trimming".to_owned();
+                                                    log_warn!("Build: {msg}");
+                                                    r.warnings.push(msg);
+                                                }
+                                            }
+                                        }
+                                        Ok(res) => {
+                                            let stderr = String::from_utf8_lossy(&res.stderr);
+                                            let stdout = String::from_utf8_lossy(&res.stdout);
+                                            log_warn!("Build: ILLink exited with {}: {stdout}{stderr}", res.status);
+                                            r.warnings.push(format!(
+                                                "ILLink exited with {}; falling back to assembly-level trimming",
+                                                res.status
+                                            ));
+                                        }
+                                        Err(err) => {
                                             let msg = format!(
-                                                "Webcil conversion after ILLink failed ({err}); falling back to assembly-level trimming"
+                                                "Cannot run ILLink ({err}); falling back to assembly-level trimming"
                                             );
                                             log_warn!("Build: {msg}");
                                             r.warnings.push(msg);
-                                        } else {
-                                            let mut kept: HashMap<String, (u64, String)> = HashMap::new();
-                                            if let (Some(sizes), Some(hashes)) = (
-                                                conv_reply.get("sizes").and_then(Json::as_object),
-                                                conv_reply.get("hashes").and_then(Json::as_object),
-                                            ) {
-                                                for (name, sz) in sizes {
-                                                    if let (Some(s), Some(h)) =
-                                                        (sz.as_u64(), hashes.get(name).and_then(Json::as_str))
-                                                    {
-                                                        kept.insert(name.clone(), (s, h.to_owned()));
-                                                    }
-                                                }
-                                            }
-                                            if let Some(trimmed_js) = web_boot_with_trimmed(&js, &kept) {
-                                                let current =
-                                                    std::fs::read_to_string(&staged).is_ok_and(|t| t == trimmed_js);
-                                                let _ =
-                                                    std::fs::create_dir_all(staged.parent().unwrap_or(Path::new("")));
-                                                if current || std::fs::write(&staged, &trimmed_js).is_ok() {
-                                                    let total_bytes: u64 = kept.values().map(|(s, _)| *s).sum();
-                                                    log_info!(
-                                                        "Build: ILLink trimmed _framework to {} assemblies ({:.2} MiB uncompressed webcil)",
-                                                        kept.len(),
-                                                        total_bytes as f64 / (1024.0 * 1024.0)
-                                                    );
-                                                    // Keep non-assembly files (js, native wasm, icu, ...) plus trimmed assemblies.
-                                                    let all_src_asms: HashSet<String> = web_boot_config(&js)
-                                                        .map(|(_, _, cfg)| {
-                                                            let mut s = HashSet::new();
-                                                            for ptr in
-                                                                ["/resources/coreAssembly", "/resources/assembly"]
-                                                            {
-                                                                if let Some(arr) =
-                                                                    cfg.pointer(ptr).and_then(Json::as_array)
-                                                                {
-                                                                    for item in arr {
-                                                                        if let Some(n) =
-                                                                            item.get("name").and_then(Json::as_str)
-                                                                        {
-                                                                            s.insert(n.to_owned());
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                            s
-                                                        })
-                                                        .unwrap_or_default();
-                                                    rels.retain(|rel| {
-                                                        !all_src_asms.contains(rel) || kept.contains_key(rel)
-                                                    });
-                                                    for name in kept.keys() {
-                                                        rels.insert(name.clone());
-                                                        trimmed_files.insert(name.clone());
-                                                    }
-                                                    trimmed_wasm_dir = Some(wasm_out);
-                                                    boot = staged.clone();
-                                                    il_trimmed = true;
-                                                }
-                                            } else {
-                                                let msg = "ILLink output is missing a required coreAssembly; falling back to assembly-level trimming".to_owned();
-                                                log_warn!("Build: {msg}");
-                                                r.warnings.push(msg);
-                                            }
                                         }
-                                    }
-                                    Ok(res) => {
-                                        let stderr = String::from_utf8_lossy(&res.stderr);
-                                        let stdout = String::from_utf8_lossy(&res.stdout);
-                                        log_warn!("Build: ILLink exited with {}: {stdout}{stderr}", res.status);
-                                        r.warnings.push(format!(
-                                            "ILLink exited with {}; falling back to assembly-level trimming",
-                                            res.status
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        let msg = format!(
-                                            "Cannot run ILLink ({err}); falling back to assembly-level trimming"
-                                        );
-                                        log_warn!("Build: {msg}");
-                                        r.warnings.push(msg);
                                     }
                                 }
                             }
@@ -2984,20 +3452,51 @@ impl BuildPipelineExt for EditorApp {
                 } else {
                     deflated.clone()
                 };
-                for rel in &rels {
-                    let (name, staged) = (web_name(rel), staged_root.join("_framework").join(web_name(rel)));
-                    let dst = framework.join(&name);
-                    let from = if rel == "dotnet.js" {
-                        boot.clone()
-                    } else if let Some(ref wdir) = trimmed_wasm_dir
-                        && trimmed_files.contains(rel)
-                    {
-                        wdir.join(rel)
+                // Deflate missing/stale `_framework/*.wasm` files in parallel across all cores before syncing.
+                let fw_jobs: Vec<(String, PathBuf, PathBuf, PathBuf)> = rels
+                    .iter()
+                    .map(|rel| {
+                        let name = web_name(rel);
+                        let staged = staged_root.join("_framework").join(&name);
+                        let dst = framework.join(&name);
+                        let from = if rel == "dotnet.js" {
+                            boot.clone()
+                        } else if let Some(ref wdir) = trimmed_wasm_dir
+                            && trimmed_files.contains(rel)
+                        {
+                            wdir.join(rel)
+                        } else {
+                            src.join(rel)
+                        };
+                        (name, from, staged, dst)
+                    })
+                    .collect();
+                let wasm_jobs: Vec<usize> = fw_jobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, from, _, _))| from.to_string_lossy().ends_with(".wasm"))
+                    .map(|(i, _)| i)
+                    .collect();
+                let wasm_errs: Vec<std::sync::Mutex<Option<String>>> =
+                    wasm_jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+                zengine_platform::JobSystem::get().parallel_for(wasm_jobs.len(), |k| {
+                    let (_, ref from, ref staged, _) = fw_jobs[wasm_jobs[k]];
+                    if let Err(err) = stage_web_wasm(from, staged) {
+                        *wasm_errs[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                    }
+                });
+                for err in wasm_errs {
+                    if let Some(msg) = err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                        r.warnings.push(msg);
+                    }
+                }
+                for (name, from, staged, dst) in &fw_jobs {
+                    if from.to_string_lossy().ends_with(".wasm") {
+                        sync_file(staged, dst, &mut r);
                     } else {
-                        src.join(rel)
-                    };
-                    sync_web_file(&from, &staged, &dst, &mut r);
-                    files.push((format!("_framework/{name}"), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
+                        sync_file(from, dst, &mut r);
+                    }
+                    files.push((format!("_framework/{name}"), std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0)));
                 }
             } else {
                 let _ = std::fs::remove_dir_all(&framework);
@@ -3443,5 +3942,27 @@ mod link_xml_tests {
         assert!(args.windows(2).any(|w| w[0] == "--substitutions" && w[1].ends_with("WasmIntrinsics.xml")));
         assert!(args.windows(3).any(|w| w == ["--feature", "System.Globalization.Invariant", "true"]));
         assert!(args.windows(2).any(|w| w == ["--trim-mode", "link"]));
+    }
+
+    #[test]
+    fn smart_gz_writer_round_trips_parallel_compressed_and_stored_blocks() {
+        use std::io::{Read, Write};
+        let part1: Vec<u8> = (0..(1200 * 1024)).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let stored: Vec<u8> = (0..(200 * 1024)).map(|i| ((i * 73 + 19) % 256) as u8).collect();
+        let part2: Vec<u8> = b"managed/ZEngine.dll header and trailing bytes!".repeat(20_000);
+
+        let mut gz = super::SmartGzWriter::new(Vec::new()).unwrap();
+        gz.write_all(&part1).unwrap();
+        gz.write_stored_reader(&mut std::io::Cursor::new(&stored), stored.len() as u64).unwrap();
+        gz.write_all(&part2).unwrap();
+        let encoded = gz.finish().unwrap();
+
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(encoded.as_slice()).read_to_end(&mut decoded).unwrap();
+        let mut expected = Vec::with_capacity(part1.len() + stored.len() + part2.len());
+        expected.extend_from_slice(&part1);
+        expected.extend_from_slice(&stored);
+        expected.extend_from_slice(&part2);
+        assert_eq!(decoded, expected);
     }
 }

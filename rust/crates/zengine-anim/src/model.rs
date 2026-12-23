@@ -755,6 +755,39 @@ pub fn model_external_images(file: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// All external files a model (.gltf, .glb, .fbx) references on disk (external images + external glTF buffers),
+/// reading and parsing the model file only once.
+pub fn model_externals(file: &Path) -> Vec<PathBuf> {
+    if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("fbx")) {
+        return crate::fbx::fbx_external_images(file);
+    }
+    let Some(bytes) = files::read_binary_file(file).ok().filter(|b| b.len() >= 12) else { return Vec::new() };
+    let is_glb = bytes.starts_with(b"glTF");
+    let doc = if is_glb {
+        serde_json::from_slice::<Json>(&read_glb(&bytes).0).ok()
+    } else {
+        serde_json::from_slice::<Json>(&bytes).ok()
+    };
+    let Some(doc) = doc else { return Vec::new() };
+    let base = file.parent().map(Path::to_owned).unwrap_or_default();
+    let mut out: Vec<PathBuf> = array(&doc, "images")
+        .iter()
+        .filter_map(|im| im.get("uri").and_then(Json::as_str))
+        .filter(|uri| !uri.starts_with("data:"))
+        .map(|uri| base.join(url_decode(uri)))
+        .collect();
+    if !is_glb && file.extension().is_some_and(|e| e.eq_ignore_ascii_case("gltf")) {
+        out.extend(
+            array(&doc, "buffers")
+                .iter()
+                .filter_map(|b| b.get("uri").and_then(Json::as_str))
+                .filter(|uri| !uri.starts_with("data:"))
+                .map(|uri| base.join(url_decode(uri))),
+        );
+    }
+    out
+}
+
 /// Parses a .gltf (with external or embedded buffers) or .glb file. `model_ref` is the model's asset GUID; it is
 /// used to build the sub-asset references stored in materials and clips.
 pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {

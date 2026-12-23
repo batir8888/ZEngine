@@ -1250,6 +1250,37 @@ impl AssetDatabase {
         mesh
     }
 
+    /// Imports a batch of OBJ meshes into their import cache (`Library/Imported/<guid>/mesh.pmesh`) in parallel.
+    pub fn import_obj_meshes(&self, refs: &[String]) -> usize {
+        let jobs: Vec<(PathBuf, PathBuf, String, String)> = refs
+            .iter()
+            .filter_map(|r| {
+                let path = self.path_from_ref(r);
+                if path.is_empty() {
+                    return None;
+                }
+                let rec = self.find_by_path(&path)?;
+                let file = self.absolute_path(&path);
+                let cache = self.imported_dir(&rec.guid.to_string()).join("mesh.pmesh");
+                if self.current_import_cache(rec).is_some() {
+                    return None;
+                }
+                Some((file, cache, stem(&path), path))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return 0;
+        }
+        let imported = std::sync::atomic::AtomicUsize::new(0);
+        JobSystem::get().parallel_for(jobs.len(), |i| {
+            let (file, cache, name, path) = &jobs[i];
+            if load_obj_file(file, Some(cache.as_path()), name, path).is_some() {
+                imported.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        imported.into_inner()
+    }
+
     /// OBJ text is parsed once: the mesh is kept in the import cache (Library/Imported/<guid>/mesh.pmesh).
     fn load_obj(&self, r: &str) -> Option<Mesh> {
         let path = self.path_from_ref(r);
@@ -1818,6 +1849,12 @@ impl AssetDatabase {
 
     /// GUIDs mentioned by an asset (its content and import settings), sorted, without its own.
     pub fn referenced_guids(&mut self, path: &str) -> Vec<String> {
+        self.referenced_guids_with_text(path, None)
+    }
+
+    /// Like [`Self::referenced_guids`], reusing `pre_read_text` when the caller already loaded the textual asset
+    /// file from disk (avoiding a redundant file read during build asset discovery).
+    pub fn referenced_guids_with_text(&mut self, path: &str, pre_read_text: Option<&str>) -> Vec<String> {
         let Some(rec) = self.find_by_path(path).filter(|r| !r.is_folder).cloned() else { return Vec::new() };
         let file = self.absolute_path(path);
         let meta = meta_path(&file);
@@ -1828,10 +1865,12 @@ impl AssetDatabase {
             return g.clone();
         }
         let mut guids = Vec::new();
-        if rec.asset_type.is_textual()
-            && let Ok(text) = files::read_text_file(&file)
-        {
-            collect_guids(&text, &mut guids);
+        if rec.asset_type.is_textual() {
+            if let Some(text) = pre_read_text {
+                collect_guids(text, &mut guids);
+            } else if let Ok(text) = files::read_text_file(&file) {
+                collect_guids(&text, &mut guids);
+            }
         }
         // Import settings (e.g. remapped materials), not the asset's own guid.
         if let Some(imp) =

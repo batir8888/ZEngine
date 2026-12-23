@@ -535,7 +535,11 @@ impl Engine {
     }
     pub fn save_project_settings(&self) -> bool {
         let path = self.project_root().join("ProjectSettings").join("ProjectSettings.json");
-        files::write_text_file(path, &dump(&self.settings.borrow().to_json())).is_ok()
+        let text = dump(&self.settings.borrow().to_json());
+        if files::read_text_file(&path).is_ok_and(|cur| cur == text) {
+            return true;
+        }
+        files::write_text_file(path, &text).is_ok()
     }
     pub fn project_root(&self) -> PathBuf {
         self.config.borrow().project_root.clone()

@@ -13,9 +13,9 @@ use zengine_render::vulkan::spirv::{SET_CONSTANTS, SET_SAMPLERS, SET_TEXTURES};
 pub fn translate(code: &[u8], stage: Stage) -> Result<GlslStage, String> {
     let placed = zengine_render::vulkan::spirv::place(code)?;
     let entry = placed.entry.clone();
-    let bytes: Vec<u8> = placed.words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
-    let mut module = naga::front::spv::parse_u8_slice(&bytes, &options)
+    let mut module = naga::front::spv::Frontend::new(placed.words.iter().copied(), &options)
+        .parse()
         .map_err(|e| format!("{entry}: SPIR-V not understood by naga: {e}"))?;
     crate::fix_non_constructible_locals(&mut module);
     parallel_loop_phis(&mut module);
@@ -180,6 +180,10 @@ fn parallel_phi_stores(
             Statement::Loop { body, continuing, .. } => {
                 parallel_phi_stores(body, expressions, locals);
                 parallel_phi_stores(continuing, expressions, locals);
+                let stores = continuing.iter().filter(|s| matches!(s, Statement::Store { .. })).count();
+                if stores < 2 {
+                    continue;
+                }
                 let mut inside = HashSet::new();
                 emitted(continuing, &mut inside);
                 let late: Vec<(usize, naga::Handle<naga::Type>)> = continuing
@@ -195,8 +199,7 @@ fn parallel_phi_stores(
                         _ => None,
                     })
                     .collect();
-                let stores = continuing.iter().filter(|s| matches!(s, Statement::Store { .. })).count();
-                if late.is_empty() || stores < 2 {
+                if late.is_empty() {
                     continue;
                 }
                 let temps: Vec<_> = late

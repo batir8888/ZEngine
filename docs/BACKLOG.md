@@ -57,13 +57,6 @@
 
 ## Сборка, пакеты, веб-шейдеры, BasisU, Remote и CLI
 
-### I-2. Пайплайн сборки, `.pak` и веб-шейдеры (`zengine-editor-tools`, `zengine-shader-web`)
-
-Статус: открыто.
-
-- **I-2.1.** Ускорить сборку игр и упаковку `.pak` (`zengine-editor-tools/src/build_pipeline.rs`, стр. 87–110, 607–647, 720–830, 874–894, 1257–1317, 1842, 2080–2167, 2290–2349, 2709–3013): в веб-сборке пропускать неиспользуемое BC-сжатие текстур перед повторным декодированием для BasisU; включить инкрементальный `.pak` в `write_web_pak` (`stamp_path`) и убрать копирование через `Library/WebBuild/`; писать `write_pak_incremental` потоково вместо удержания всего сжатого архива в `compressed_map` в RAM; кэшировать `trim_web_assemblies` (`illink` + `webcil` + параллельный deflate вместо однопоточного level 9 и блокирующего `.output()`); распараллелить `.lighting` BC6H, `.zmodel`→GLB, импорт OBJ и `write_tar_gz` (без пережатия уже сжатого `game.pak`); потоково хэшировать `web_build_version` и убрать двойное чтение текстов/glTF в `collect_build_assets`.
-- **I-2.2.** Оптимизировать трансляцию веб-шейдеров (`zengine-shader-web/src/wgsl.rs`, стр. 12–26, 43–73; `glsl.rs`, стр. 16–19, 180–201; `locals.rs`, стр. 97, 224, 269–297, 485–493): убрать безусловную повторную полную валидацию Naga в `wgsl::translate` при неизменённых глобальных переменных; кормить `naga::front::spv::Frontend::new` напрямую из `placed.words` без копии в `Vec<u8>`; убрать клонирование `Expression`/`Statement` при read-only обходе в `locals.rs` (`HashMap` → плотный `Vec`) и ранние аллокации в `parallel_phi_stores`.
-
 ### I-3. Менеджер пакетов и VCS (`zengine-project`)
 
 Статус: открыто.

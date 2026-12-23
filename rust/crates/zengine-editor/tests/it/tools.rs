@@ -595,7 +595,7 @@ fn player_build_copies_the_game_incrementally() {
         };
         assert_eq!(data.len(), size, "{rel}");
         if rel == "ProjectSettings/ProjectSettings.json" {
-            assert_eq!(data, std::fs::read(app.project_root.join("Library/WebBuild").join(rel)).unwrap());
+            assert_eq!(data, std::fs::read(app.project_root.join(rel)).unwrap());
         }
         if rel == web_ptex {
             assert_eq!(format_of(&data), zengine_assets::TextureFormat::Basis as i32, "the web build's texture");
@@ -609,6 +609,18 @@ fn player_build_copies_the_game_incrementally() {
     assert!(paths.contains(&web_ptex.as_str()), "{paths:?}");
     // The browser has no system fonts: an editor without fonts/ (run from rust/target) ships the repository's.
     assert!(paths.contains(&"fonts/DefaultFont.ttf"), "{paths:?}");
+    // Web builds skip unused desktop BC7 compression when no desktop cache exists, and never create Library/WebBuild.
+    assert!(!app.project_root.join(&web_ptex).exists(), "web build skips unused BC7 import");
+    assert!(!app.project_root.join("Library/WebBuild").exists(), "web build packs directly without Library/WebBuild");
+    // Rebuilding unchanged web build hits incremental game.pak reuse (0 recompressed entries).
+    let (ok, msg) = app.build_player(&web_out);
+    assert!(ok, "{msg}");
+    assert_eq!(app.build_pipeline.last_build.copied, 0, "incremental web pak skips unchanged entries");
+    assert!(app.build_pipeline.last_build.skipped > 0);
+    // If the project already has a BC7 desktop cache, a web build keeps it intact while shipping Basis in game.pak.
+    app.db().import_textures(std::slice::from_ref(&web_tex), false);
+    let (ok, msg) = app.build_player(&web_out);
+    assert!(ok, "{msg}");
     let project_ptex = std::fs::read(app.project_root.join(&web_ptex)).unwrap();
     assert_eq!(format_of(&project_ptex), zengine_assets::TextureFormat::Bc7 as i32, "the project keeps BC7");
     assert!(!paths.iter().any(|p| p.starts_with("managed/") || p.starts_with("dotnet/")), "{paths:?}");
