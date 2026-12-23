@@ -35,9 +35,17 @@ pub struct Archetype {
     /// Indices into `chunks` that have `count < capacity`.
     pub not_full: Vec<usize>,
     pub entity_count: usize,
+    /// Incremented only when a chunk is allocated or freed (not on row additions/removals within existing chunks).
+    pub chunk_version: u64,
+    /// Cached flag: archetype contains `RenderMesh` + `LocalToWorld` and neither `Disabled` nor `Prefab`.
+    pub is_renderable: bool,
+    /// Cached flag: archetype contains `CompanionLink`.
+    pub is_companion: bool,
     /// Transition cache: `type_index -> target archetype_index` on add/remove.
     pub add_edges: FxHashMap<i32, i32>,
     pub remove_edges: FxHashMap<i32, i32>,
+    /// Transition cache: `(type_index, shared_value_index) -> target archetype_index` on `set_shared_component`.
+    pub shared_edges: FxHashMap<(i32, i32), i32>,
 }
 
 // Archetype chunks are owned exclusively by `EcsWorld` (single-owner mutable access; jobs only read/write disjoint chunks).
@@ -46,6 +54,10 @@ unsafe impl Send for Archetype {}
 impl Archetype {
     pub fn new(index: i32, key: ArchetypeKey, registry: &TypeRegistry, store: isize) -> Self {
         let data = alloc_archetype_data(registry, &key.types, &key.shared_values, store);
+        let b = registry.builtin;
+        let has = |t: i32| key.types.binary_search(&t).is_ok();
+        let is_renderable = has(b.render_mesh) && has(b.local_to_world) && !has(b.disabled) && !has(b.prefab);
+        let is_companion = has(b.companion_link);
         Self {
             index,
             key,
@@ -53,8 +65,12 @@ impl Archetype {
             chunks: Vec::new(),
             not_full: Vec::new(),
             entity_count: 0,
+            chunk_version: 0,
+            is_renderable,
+            is_companion,
             add_edges: FxHashMap::default(),
             remove_edges: FxHashMap::default(),
+            shared_edges: FxHashMap::default(),
         }
     }
 
@@ -80,6 +96,7 @@ impl Archetype {
             }
             self.chunks.push(c);
             self.not_full.push(ci);
+            self.chunk_version = self.chunk_version.wrapping_add(1);
             ci
         };
 
@@ -168,6 +185,7 @@ impl Archetype {
                 // Keep empty chunk out of `not_full` and recycle by removing it from `chunks` via swap-remove.
                 self.remove_from_not_full(c);
                 free_chunk(c);
+                self.chunk_version = self.chunk_version.wrapping_add(1);
                 let last_ci = self.chunks.len() - 1;
                 if chunk_idx < last_ci {
                     let swapped = self.chunks.swap_remove(chunk_idx);

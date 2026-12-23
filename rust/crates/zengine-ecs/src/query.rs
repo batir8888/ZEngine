@@ -71,8 +71,9 @@ impl EntityQueryDesc {
 #[derive(Clone, Debug)]
 pub struct EntityQuery {
     pub desc: EntityQueryDesc,
-    cached_structural_version: i32,
+    cached_archetype_count: usize,
     matching_archetypes: Vec<usize>,
+    matching_chunk_versions: Vec<u64>,
     cached_chunks: Vec<*mut Chunk>,
 }
 
@@ -80,26 +81,48 @@ unsafe impl Send for EntityQuery {}
 
 impl EntityQuery {
     pub fn new(desc: EntityQueryDesc) -> Self {
-        Self { desc, cached_structural_version: -1, matching_archetypes: Vec::new(), cached_chunks: Vec::new() }
+        Self {
+            desc,
+            cached_archetype_count: 0,
+            matching_archetypes: Vec::new(),
+            matching_chunk_versions: Vec::new(),
+            cached_chunks: Vec::new(),
+        }
     }
 
-    pub fn refresh(&mut self, archetypes: &[Archetype], structural_version: i32, builtin: &BuiltinTypes) {
-        if self.cached_structural_version == structural_version {
-            return;
+    pub fn refresh(&mut self, archetypes: &[Archetype], _structural_version: i32, builtin: &BuiltinTypes) {
+        let mut dirty = false;
+        if self.cached_archetype_count < archetypes.len() {
+            for (i, arch) in archetypes.iter().enumerate().skip(self.cached_archetype_count) {
+                if self.desc.matches(arch, builtin) {
+                    self.matching_archetypes.push(i);
+                    self.matching_chunk_versions.push(u64::MAX);
+                    dirty = true;
+                }
+            }
+            self.cached_archetype_count = archetypes.len();
         }
-        self.matching_archetypes.clear();
-        self.cached_chunks.clear();
-        for (i, arch) in archetypes.iter().enumerate() {
-            if self.desc.matches(arch, builtin) {
-                self.matching_archetypes.push(i);
-                for &c in &arch.chunks {
-                    if unsafe { (*c).count > 0 } {
-                        self.cached_chunks.push(c);
-                    }
+        if !dirty {
+            for (&arch_idx, &ver) in self.matching_archetypes.iter().zip(&self.matching_chunk_versions) {
+                if archetypes[arch_idx].chunk_version != ver {
+                    dirty = true;
+                    break;
                 }
             }
         }
-        self.cached_structural_version = structural_version;
+        if !dirty {
+            return;
+        }
+        self.cached_chunks.clear();
+        for (slot, &arch_idx) in self.matching_archetypes.iter().enumerate() {
+            let arch = &archetypes[arch_idx];
+            self.matching_chunk_versions[slot] = arch.chunk_version;
+            for &c in &arch.chunks {
+                if unsafe { (*c).count > 0 } {
+                    self.cached_chunks.push(c);
+                }
+            }
+        }
     }
 
     #[inline]

@@ -153,14 +153,6 @@
 
 ## Ядро, сцена, ECS и математика
 
-### C-1. `zengine-ecs`: инкрементальные трансформы, батчи и аллокации
-
-Статус: открыто.
-
-- **C-1.1.** Передавать реальную `since_version` вместо `0` в `EcsWorld::update_transforms` (`zengine-engine/src/engine/play.rs`, стр. 337, 355; `zengine-ecs/src/world.rs`, стр. 595–629, 709–715): сейчас `update_transforms(0)` отключает пропуск чистых чанков, пересчитывает 100 % корневых матриц и каждый кадр помечает все чанки изменёнными, ломая инкрементальный путь `sync_render_batches`.
-- **C-1.2.** Переработать Pass 2 `EcsWorld::update_transforms` и распараллелить Pass 1 (`zengine-ecs/src/world.rs`, стр. 603–678): Pass 2 каждый кадр аллоцирует `child_entities: Vec` без проверки `change_versions`, делает до 8 итераций со случайными поисками `get_component` (бинарный поиск в архетипе) и полным пересчётом `lt.to_matrix() * parent_mat` (плюс обрезает глубину > 8); Pass 1 по независимым чанкам выполняется в один поток.
-- **C-1.3.** Сузить инвалидацию `structural_version` и убрать аллокации спавна/ECB/компаньонов (`zengine-ecs/src/world.rs`, стр. 125–152, 178, 210, 314, 363–380, 690–782, 926–992; `query.rs`, стр. 86–103; `ecb.rs`, стр. 6–84): любой спавн/удаление сбрасывает кэши всех `EntityQuery` и fast-path `sync_render_batches` (полная пересборка `FxHashMap`/`Vec<Vec<Mat4>>` + `set_instances`, а сам fast-path аллоцирует `offsets` и делает O(A×B) `.position()`); `create_entity`/`set_shared_component` делают до 5 аллокаций на вызов; `EntityCommandBuffer` хранит `Vec` в каждом `Command` вместо байтовой арены; `sync_companions_*` каждый кадр аллоцируют `pairs` и обходят все пары без dirty-трекинга.
-
 ### C-2. `zengine-scene`: квадратичные операции, трансформы и поиски
 
 Статус: открыто.

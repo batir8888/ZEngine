@@ -334,7 +334,7 @@ impl Engine {
         {
             let mut ecs = self.ecs.borrow_mut();
             if let Some(w) = ecs.default_world_mut() {
-                w.update_transforms(0);
+                w.update_transforms_incremental();
                 w.sync_companions_to_scene(&mut self.scene.borrow_mut());
             }
         }

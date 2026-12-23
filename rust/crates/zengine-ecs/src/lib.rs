@@ -232,4 +232,85 @@ mod tests {
         assert_eq!(world.game_object_of_entity(prop_e), Some(hydrated));
         assert_eq!(scene.get_component::<MeshRenderer>(hydrated).unwrap().mesh, "builtin:Cube");
     }
+
+    #[test]
+    fn incremental_parallel_transforms_deep_hierarchy_and_narrow_render_invalidation() {
+        let mut scene = Scene::default();
+        let mut world = EcsWorld::new("TransformPerfTest");
+        let b = world.builtin();
+        let tag_t = world.registry.register_rust::<FrozenTag>(ComponentKind::Tag, false);
+
+        // Create 1,200 root entities (many chunks -> exercises parallel Pass 1).
+        let mut roots = Vec::with_capacity(1200);
+        for i in 0..1200 {
+            let e = world.create_entity(&[b.local_transform, b.local_to_world]);
+            world.set_component(e, b.local_transform, LocalTransform::from_position(Vec3::new(i as f32, 0.0, 0.0)));
+            world.set_render_mesh(
+                e,
+                RenderMeshDesc {
+                    mesh: "builtin:Cube".into(),
+                    material: "builtin:Default".into(),
+                    ..Default::default()
+                },
+            );
+            roots.push(e);
+        }
+
+        // Build a 16-level deep parent chain (exceeds old depth-8 limit) + a 2-node cycle to verify cycle safety.
+        let mut parent = roots[0];
+        let mut chain = Vec::new();
+        for _ in 0..16 {
+            let child = world.create_entity(&[b.local_transform, b.local_to_world, b.parent]);
+            world.set_component(child, b.local_transform, LocalTransform::from_position(Vec3::new(0.0, 1.0, 0.0)));
+            world.set_component(child, b.parent, Parent { value: parent });
+            chain.push(child);
+            parent = child;
+        }
+        let cyc_a = world.create_entity(&[b.local_transform, b.local_to_world, b.parent]);
+        let cyc_b = world.create_entity(&[b.local_transform, b.local_to_world, b.parent]);
+        world.set_component(cyc_a, b.local_transform, LocalTransform::from_position(Vec3::new(1.0, 0.0, 0.0)));
+        world.set_component(cyc_b, b.local_transform, LocalTransform::from_position(Vec3::new(2.0, 0.0, 0.0)));
+        world.set_component(cyc_a, b.parent, Parent { value: cyc_b });
+        world.set_component(cyc_b, b.parent, Parent { value: cyc_a });
+
+        world.update_transforms_incremental();
+        world.sync_render_batches(&mut scene);
+        assert_eq!(scene.instances().len(), 1);
+        assert_eq!(scene.instances()[0].matrices.len(), 1200);
+        // Deepest child (level 16) must accumulate +16 on Y from root 0.
+        let leaf_pos =
+            world.get_component::<LocalToWorld>(*chain.last().unwrap(), b.local_to_world).unwrap().value.translation();
+        assert!((leaf_pos - Vec3::new(0.0, 16.0, 0.0)).length() < 1e-4, "leaf_pos = {leaf_pos:?}");
+
+        // Static frame: incremental update and sync must be no-ops (instances version stays unchanged).
+        let ver_before = scene.instances_version();
+        let gv_before = world.global_version;
+        world.update_transforms_incremental();
+        world.sync_render_batches(&mut scene);
+        assert_eq!(world.global_version, gv_before, "clean frame must not bump global_version");
+        assert_eq!(scene.instances_version(), ver_before, "clean frame must not rewrite scene instances");
+
+        // Spawning non-renderable entities must NOT trigger full render batch rebuild!
+        let q_render =
+            world.create_query(EntityQueryDesc { all: vec![b.render_mesh, b.local_to_world], ..Default::default() });
+        let chunks_before = world.query_chunks(q_render).len();
+        for _ in 0..50 {
+            let _ = world.create_entity(&[tag_t]);
+        }
+        world.update_transforms_incremental();
+        world.sync_render_batches(&mut scene);
+        assert_eq!(scene.instances_version(), ver_before, "non-renderable spawn must not invalidate render batches");
+        assert_eq!(world.query_chunks(q_render).len(), chunks_before);
+
+        // Move root 0: both its GPU instance and the 16-level leaf must update incrementally.
+        world.set_component(roots[0], b.local_transform, LocalTransform::from_position(Vec3::new(5.0, 0.0, 0.0)));
+        world.update_transforms_incremental();
+        world.sync_render_batches(&mut scene);
+        let leaf_pos2 =
+            world.get_component::<LocalToWorld>(*chain.last().unwrap(), b.local_to_world).unwrap().value.translation();
+        assert!((leaf_pos2 - Vec3::new(5.0, 16.0, 0.0)).length() < 1e-4, "leaf_pos2 = {leaf_pos2:?}");
+        assert_eq!(scene.instances_version(), ver_before, "moving root must use incremental move_instances");
+        assert!(scene.instance_stamps(0)[0] > 0, "moved chunk 0 must be stamped");
+        assert!((scene.instances()[0].matrices[0].translation() - Vec3::new(5.0, 0.0, 0.0)).length() < 1e-4);
+    }
 }

@@ -1,9 +1,11 @@
 //! `EcsWorld`: owns entities, archetypes, 16 KiB SoA chunks, queries, event bus, native transform hierarchy,
 //! direct `Scene` GPU-instancing submission, and bidirectional `GameObject <-> Entity` companion sync.
 
+use std::hash::{Hash, Hasher};
 use std::ptr;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
+use smallvec::SmallVec;
 use zengine_core::ObjectId;
 use zengine_math::{Mat4, Vec3};
 use zengine_scene::components::MeshRenderer;
@@ -44,6 +46,31 @@ pub struct EcsStats {
     pub ecbs: u32,
 }
 
+/// Linked `GameObject <-> Entity` record kept flat for zero-allocation incremental companion sync.
+#[derive(Clone, Copy, Debug)]
+struct CompanionEntry {
+    go: ObjectId,
+    entity: Entity,
+    tf_version: u32,
+}
+
+/// Reusable scratch buffers for `EcsWorld::update_transforms` (zero per-frame heap allocations).
+#[derive(Default)]
+struct TransformScratch {
+    /// `(chunk_ptr_as_usize, lt_col, l2w_col, count)` for dirty root chunks processed in Pass 1.
+    root_chunks: Vec<(usize, usize, usize, usize)>,
+    /// Per-archetype `(lt_col, l2w_col, par_col)` cache (`-1` when absent) to eliminate binary search in Pass 2.
+    arch_cols: Vec<(i32, i32, i32)>,
+    /// Per-entity generation marker for resolved nodes in Pass 2.
+    resolved_gen: Vec<u32>,
+    /// Per-entity generation marker for active DFS stack (cycle guard).
+    visiting_gen: Vec<u32>,
+    /// Current DFS pass generation.
+    pass_gen: u32,
+    /// Iterative DFS ancestor chain `(entity, arch_idx, chunk_ptr, row, lt_col, l2w_col)`.
+    chain: Vec<(Entity, usize, *mut Chunk, usize, usize, usize)>,
+}
+
 /// Native ECS world holding all entity data, queries, events, render batches, and companion links.
 pub struct EcsWorld {
     pub name: String,
@@ -51,7 +78,7 @@ pub struct EcsWorld {
     locations: Vec<EntityLocation>,
     free_list: Vec<i32>,
     archetypes: Vec<Archetype>,
-    archetype_map: FxHashMap<ArchetypeKey, i32>,
+    archetype_buckets: FxHashMap<u64, SmallVec<[i32; 2]>>,
     names: FxHashMap<i32, String>,
     queries: Vec<Option<EntityQuery>>,
     ecbs: Vec<Option<EntityCommandBuffer>>,
@@ -59,18 +86,43 @@ pub struct EcsWorld {
     pub global_version: u32,
     /// Monotonically incremented on every structural change (create/destroy/add/remove/shared).
     pub structural_version: i32,
+    /// Incremented only when renderable (`RenderMesh + LocalToWorld`) membership changes.
+    render_structural_version: u64,
+    /// Last `global_version` consumed by `update_transforms`.
+    last_transform_version: u32,
     /// Native shared RenderMesh table (`shared_value_index -> RenderMeshDesc`).
     render_meshes: Vec<RenderMeshDesc>,
     render_mesh_map: FxHashMap<RenderMeshDesc, i32>,
-    /// Bidirectional `GameObjectId <-> Entity` companion map.
+    /// Bidirectional `GameObjectId <-> Entity` companion map + flat list for zero-allocation sync.
     go_to_entity: FxHashMap<ObjectId, Entity>,
     entity_to_go: FxHashMap<Entity, ObjectId>,
+    companions: Vec<CompanionEntry>,
+    companion_index: FxHashMap<ObjectId, usize>,
+    companion_scene_uid: u64,
+    companion_structure_version: u64,
+    companion_active_version: u64,
+    companion_ecs_version: u32,
     /// Double-buffered `GameObject <-> Entities` event bus.
     pub events: EventBus,
     /// Last submitted render batch structural version (for incremental `Scene::move_instances`).
-    render_submitted_structural: i32,
+    render_submitted_version: u64,
     render_last_version: u32,
     render_batch_values: Vec<i32>,
+    /// Cached `(arch_idx, l2w_col, batch_idx)` entries for O(1) incremental `sync_render_batches`.
+    render_arch_batches: Vec<(usize, usize, usize)>,
+    render_offsets_scratch: Vec<usize>,
+    transform_scratch: TransformScratch,
+}
+
+#[inline]
+fn hash_pairs(pairs: &[(i32, i32)]) -> u64 {
+    let mut h = FxHasher::default();
+    pairs.len().hash(&mut h);
+    for &(t, s) in pairs {
+        t.hash(&mut h);
+        s.hash(&mut h);
+    }
+    h.finish()
 }
 
 impl EcsWorld {
@@ -81,20 +133,31 @@ impl EcsWorld {
             locations: Vec::new(),
             free_list: Vec::new(),
             archetypes: Vec::new(),
-            archetype_map: FxHashMap::default(),
+            archetype_buckets: FxHashMap::default(),
             names: FxHashMap::default(),
             queries: Vec::new(),
             ecbs: Vec::new(),
             global_version: 1,
             structural_version: 1,
+            render_structural_version: 1,
+            last_transform_version: 0,
             render_meshes: Vec::new(),
             render_mesh_map: FxHashMap::default(),
             go_to_entity: FxHashMap::default(),
             entity_to_go: FxHashMap::default(),
+            companions: Vec::new(),
+            companion_index: FxHashMap::default(),
+            companion_scene_uid: 0,
+            companion_structure_version: u64::MAX,
+            companion_active_version: u64::MAX,
+            companion_ecs_version: 0,
             events: EventBus::new(),
-            render_submitted_structural: -1,
+            render_submitted_version: 0,
             render_last_version: 0,
             render_batch_values: Vec::new(),
+            render_arch_batches: Vec::new(),
+            render_offsets_scratch: Vec::new(),
+            transform_scratch: TransformScratch::default(),
         };
         // Archetype 0: empty archetype (no components).
         world.get_or_create_archetype(ArchetypeKey { types: Vec::new(), shared_values: Vec::new() });
@@ -122,33 +185,57 @@ impl EcsWorld {
 
     // ------------------------------------------------------------------ Archetypes
 
-    pub fn get_or_create_archetype(&mut self, mut key: ArchetypeKey) -> i32 {
-        // Ensure types are sorted and deduplicated alongside shared_values.
-        if key.types.len() > 1 {
-            let mut pairs: Vec<(i32, i32)> = key.types.into_iter().zip(key.shared_values).collect();
-            pairs.sort_unstable_by_key(|&(t, _)| t);
-            pairs.dedup_by_key(|(t, _)| *t);
-            key.types = pairs.iter().map(|&(t, _)| t).collect();
-            key.shared_values = pairs.iter().map(|&(_, s)| s).collect();
+    fn find_or_create_archetype_pairs(&mut self, pairs: &mut SmallVec<[(i32, i32); 16]>) -> i32 {
+        if pairs.len() > 1 {
+            // Skip sort/dedup when already strictly ascending (common for transition edges).
+            let sorted = pairs.windows(2).all(|w| w[0].0 < w[1].0);
+            if !sorted {
+                pairs.sort_unstable_by_key(|&(t, _)| t);
+                pairs.dedup_by_key(|(t, _)| *t);
+            }
         }
-        if let Some(&idx) = self.archetype_map.get(&key) {
-            return idx;
+        let h = hash_pairs(pairs);
+        if let Some(bucket) = self.archetype_buckets.get(&h) {
+            for &idx in bucket {
+                let k = &self.archetypes[idx as usize].key;
+                if k.types.len() == pairs.len()
+                    && k.types
+                        .iter()
+                        .zip(&k.shared_values)
+                        .zip(pairs.iter())
+                        .all(|((&t, &s), &(pt, ps))| t == pt && s == ps)
+                {
+                    return idx;
+                }
+            }
         }
+        let mut types = Vec::with_capacity(pairs.len());
+        let mut shared_values = Vec::with_capacity(pairs.len());
+        for &(t, s) in pairs.iter() {
+            types.push(t);
+            shared_values.push(s);
+        }
+        let key = ArchetypeKey { types, shared_values };
         let idx = self.archetypes.len() as i32;
-        let arch = Archetype::new(idx, key.clone(), &self.registry, 0);
+        let arch = Archetype::new(idx, key, &self.registry, 0);
         self.archetypes.push(arch);
-        self.archetype_map.insert(key, idx);
+        self.archetype_buckets.entry(h).or_default().push(idx);
         self.structural_version = self.structural_version.wrapping_add(1);
         idx
     }
 
+    pub fn get_or_create_archetype(&mut self, key: ArchetypeKey) -> i32 {
+        let mut pairs: SmallVec<[(i32, i32); 16]> = key.types.into_iter().zip(key.shared_values).collect();
+        self.find_or_create_archetype_pairs(&mut pairs)
+    }
+
     pub fn create_archetype_from_types(&mut self, types: &[i32]) -> i32 {
-        let mut shared = Vec::with_capacity(types.len());
+        let mut pairs: SmallVec<[(i32, i32); 16]> = SmallVec::with_capacity(types.len());
         for &t in types {
             let is_shared = self.registry.get(t).is_some_and(|i| i.kind == ComponentKind::Shared);
-            shared.push(if is_shared { 0 } else { -1 });
+            pairs.push((t, if is_shared { 0 } else { -1 }));
         }
-        self.get_or_create_archetype(ArchetypeKey { types: types.to_vec(), shared_values: shared })
+        self.find_or_create_archetype_pairs(&mut pairs)
     }
 
     // ------------------------------------------------------------------ Entity lifecycle
@@ -173,15 +260,31 @@ impl EcsWorld {
         };
         let entity = Entity::new(index, version);
         let gv = self.global_version;
-        let (chunk_index, row) = self.archetypes[archetype_index as usize].allocate_row(entity, gv);
+        let arch = &mut self.archetypes[archetype_index as usize];
+        let (chunk_index, row) = arch.allocate_row(entity, gv);
+        let is_renderable = arch.is_renderable;
         self.locations[index as usize] = EntityLocation { version, archetype_index, chunk_index, row };
         self.structural_version = self.structural_version.wrapping_add(1);
+        if is_renderable {
+            self.render_structural_version = self.render_structural_version.wrapping_add(1);
+        }
         entity
     }
 
     pub fn create_entity(&mut self, types: &[i32]) -> Entity {
         let arch = self.create_archetype_from_types(types);
         self.create_entity_in_archetype(arch)
+    }
+
+    fn remove_companion_entry(&mut self, go_id: ObjectId) {
+        if let Some(pos) = self.companion_index.remove(&go_id) {
+            let last = self.companions.len() - 1;
+            self.companions.swap_remove(pos);
+            if pos < last {
+                let moved_go = self.companions[pos].go;
+                self.companion_index.insert(moved_go, pos);
+            }
+        }
     }
 
     pub fn destroy_entity(&mut self, e: Entity) -> bool {
@@ -191,9 +294,11 @@ impl EcsWorld {
         // Clean up companion link if present.
         if let Some(go_id) = self.entity_to_go.remove(&e) {
             self.go_to_entity.remove(&go_id);
+            self.remove_companion_entry(go_id);
         }
         self.names.remove(&e.index);
         let loc = self.locations[e.index as usize];
+        let is_renderable = self.archetypes[loc.archetype_index as usize].is_renderable;
         let res = self.archetypes[loc.archetype_index as usize].remove_row(
             loc.chunk_index as usize,
             loc.row,
@@ -208,6 +313,9 @@ impl EcsWorld {
         dead.row = -1;
         self.free_list.push(e.index);
         self.structural_version = self.structural_version.wrapping_add(1);
+        if is_renderable {
+            self.render_structural_version = self.render_structural_version.wrapping_add(1);
+        }
         true
     }
 
@@ -312,6 +420,11 @@ impl EcsWorld {
         self.locations[e.index as usize] =
             EntityLocation { version: e.version, archetype_index: dst_arch, chunk_index: dst_ci, row: dst_row };
         self.structural_version = self.structural_version.wrapping_add(1);
+        if self.archetypes[src_loc.archetype_index as usize].is_renderable
+            || self.archetypes[dst_arch as usize].is_renderable
+        {
+            self.render_structural_version = self.render_structural_version.wrapping_add(1);
+        }
         true
     }
 
@@ -327,11 +440,12 @@ impl EcsWorld {
         let dst_arch = if let Some(&cached) = self.archetypes[src_idx].add_edges.get(&type_index) {
             cached
         } else {
-            let mut key = self.archetypes[src_idx].key.clone();
             let is_shared = self.registry.get(type_index).is_some_and(|i| i.kind == ComponentKind::Shared);
-            key.types.push(type_index);
-            key.shared_values.push(if is_shared { 0 } else { -1 });
-            let dst = self.get_or_create_archetype(key);
+            let k = &self.archetypes[src_idx].key;
+            let mut pairs: SmallVec<[(i32, i32); 16]> = SmallVec::with_capacity(k.types.len() + 1);
+            pairs.extend(k.types.iter().copied().zip(k.shared_values.iter().copied()));
+            pairs.push((type_index, if is_shared { 0 } else { -1 }));
+            let dst = self.find_or_create_archetype_pairs(&mut pairs);
             self.archetypes[src_idx].add_edges.insert(type_index, dst);
             dst
         };
@@ -350,10 +464,14 @@ impl EcsWorld {
         let dst_arch = if let Some(&cached) = self.archetypes[src_idx].remove_edges.get(&type_index) {
             cached
         } else {
-            let mut key = self.archetypes[src_idx].key.clone();
-            key.types.remove(pos);
-            key.shared_values.remove(pos);
-            let dst = self.get_or_create_archetype(key);
+            let k = &self.archetypes[src_idx].key;
+            let mut pairs: SmallVec<[(i32, i32); 16]> = SmallVec::with_capacity(k.types.len().saturating_sub(1));
+            for i in 0..k.types.len() {
+                if i != pos {
+                    pairs.push((k.types[i], k.shared_values[i]));
+                }
+            }
+            let dst = self.find_or_create_archetype_pairs(&mut pairs);
             self.archetypes[src_idx].remove_edges.insert(type_index, dst);
             dst
         };
@@ -365,17 +483,28 @@ impl EcsWorld {
             return false;
         }
         let loc = self.locations[e.index as usize];
-        let mut key = self.archetypes[loc.archetype_index as usize].key.clone();
-        if let Some(pos) = key.types.iter().position(|&t| t == type_index) {
-            if key.shared_values[pos] == shared_value_index {
-                return true;
-            }
-            key.shared_values[pos] = shared_value_index;
-        } else {
-            key.types.push(type_index);
-            key.shared_values.push(shared_value_index);
+        let src_idx = loc.archetype_index as usize;
+        let existing_pos = self.archetypes[src_idx].index_of(type_index);
+        if let Some(pos) = existing_pos
+            && self.archetypes[src_idx].key.shared_values[pos] == shared_value_index
+        {
+            return true;
         }
-        let dst = self.get_or_create_archetype(key);
+        let dst = if let Some(&cached) = self.archetypes[src_idx].shared_edges.get(&(type_index, shared_value_index)) {
+            cached
+        } else {
+            let k = &self.archetypes[src_idx].key;
+            let mut pairs: SmallVec<[(i32, i32); 16]> = SmallVec::with_capacity(k.types.len() + 1);
+            pairs.extend(k.types.iter().copied().zip(k.shared_values.iter().copied()));
+            if let Some(pos) = existing_pos {
+                pairs[pos].1 = shared_value_index;
+            } else {
+                pairs.push((type_index, shared_value_index));
+            }
+            let dst = self.find_or_create_archetype_pairs(&mut pairs);
+            self.archetypes[src_idx].shared_edges.insert((type_index, shared_value_index), dst);
+            dst
+        };
         self.move_entity_to_archetype(e, dst)
     }
 
@@ -590,116 +719,253 @@ impl EcsWorld {
         true
     }
 
+    /// Incremental `TransformSystem` step using the world's last consumed version (skips clean root & child chunks).
+    pub fn update_transforms_incremental(&mut self) {
+        self.update_transforms(self.last_transform_version);
+    }
+
     /// Native Rust `TransformSystem`: computes `LocalToWorld` from `LocalTransform` + `Parent` hierarchy,
-    /// skipping unchanged root chunks via `change_versions`.
+    /// skipping unchanged chunks via `change_versions`, running Pass 1 in parallel over independent chunks, and
+    /// resolving arbitrary-depth child chains in a single O(N) topological DFS pass.
     pub fn update_transforms(&mut self, since_version: u32) {
         let lt_t = self.registry.builtin.local_transform;
         let l2w_t = self.registry.builtin.local_to_world;
         let par_t = self.registry.builtin.parent;
         let dis_t = self.registry.builtin.disabled;
         let pre_t = self.registry.builtin.prefab;
-        let gv = self.bump_version();
 
-        // Pass 1: root entities (have LocalTransform + LocalToWorld, no Parent).
-        for arch in &self.archetypes {
-            if arch.has_type(par_t) || arch.has_type(dis_t) || arch.has_type(pre_t) {
-                continue;
-            }
-            let (Some(lt_col), Some(l2w_col)) = (arch.index_of(lt_t), arch.index_of(l2w_t)) else {
-                continue;
-            };
-            for &c in &arch.chunks {
-                unsafe {
-                    let count = (*c).count as usize;
-                    if count == 0 {
-                        continue;
-                    }
-                    let versions = Chunk::change_versions(c);
-                    if since_version != 0 && *versions.add(lt_col) <= since_version {
-                        continue;
-                    }
-                    let lts = Chunk::column(c, lt_col) as *const LocalTransform;
-                    let l2ws = Chunk::column(c, l2w_col) as *mut LocalToWorld;
-                    for r in 0..count {
-                        (*l2ws.add(r)).value = (*lts.add(r)).to_matrix();
-                    }
-                    *versions.add(l2w_col) = gv;
-                }
-            }
-        }
+        // Pass 1: collect dirty root chunks (have LocalTransform + LocalToWorld, no Parent).
+        self.transform_scratch.root_chunks.clear();
+        let mut has_any_children = false;
+        let mut any_hierarchy_dirty = since_version == 0;
 
-        // Pass 2: child entities (have LocalTransform + LocalToWorld + Parent).
-        let mut child_entities: Vec<(Entity, Entity, LocalTransform)> = Vec::new();
         for arch in &self.archetypes {
             if arch.has_type(dis_t) || arch.has_type(pre_t) {
                 continue;
             }
-            let (Some(lt_col), Some(l2w_col), Some(par_col)) =
-                (arch.index_of(lt_t), arch.index_of(l2w_t), arch.index_of(par_t))
-            else {
-                continue;
-            };
-            let _ = l2w_col;
-            for &c in &arch.chunks {
-                unsafe {
-                    let count = (*c).count as usize;
-                    let ents = Chunk::entities(c);
-                    let lts = Chunk::column(c, lt_col) as *const LocalTransform;
-                    let pars = Chunk::column(c, par_col) as *const Parent;
-                    for r in 0..count {
-                        child_entities.push((*ents.add(r), (*pars.add(r)).value, *lts.add(r)));
+            let lt_col = arch.index_of(lt_t);
+            let l2w_col = arch.index_of(l2w_t);
+            let par_col = arch.index_of(par_t);
+            if let (Some(lt_col), Some(l2w_col)) = (lt_col, l2w_col) {
+                if par_col.is_none() {
+                    for &c in &arch.chunks {
+                        unsafe {
+                            let count = (*c).count as usize;
+                            if count == 0 {
+                                continue;
+                            }
+                            let versions = Chunk::change_versions(c);
+                            if since_version == 0 || *versions.add(lt_col) > since_version {
+                                self.transform_scratch.root_chunks.push((c as usize, lt_col, l2w_col, count));
+                                any_hierarchy_dirty = true;
+                            } else if !any_hierarchy_dirty && *versions.add(l2w_col) > since_version {
+                                any_hierarchy_dirty = true;
+                            }
+                        }
+                    }
+                } else if let Some(par_col) = par_col {
+                    for &c in &arch.chunks {
+                        unsafe {
+                            if (*c).count == 0 {
+                                continue;
+                            }
+                            has_any_children = true;
+                            if !any_hierarchy_dirty {
+                                let versions = Chunk::change_versions(c);
+                                if *versions.add(lt_col) > since_version
+                                    || *versions.add(par_col) > since_version
+                                    || *versions.add(l2w_col) > since_version
+                                {
+                                    any_hierarchy_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !any_hierarchy_dirty && let Some(l2w_col) = l2w_col {
+                // Non-LocalTransform root whose LocalToWorld may be mutated directly as a parent.
+                for &c in &arch.chunks {
+                    unsafe {
+                        if (*c).count > 0 && *Chunk::change_versions(c).add(l2w_col) > since_version {
+                            any_hierarchy_dirty = true;
+                            break;
+                        }
                     }
                 }
             }
         }
-        if !child_entities.is_empty() {
-            // Up to 8 hierarchy depth passes to propagate deep parent chains without recursion.
-            for _depth in 0..8 {
-                let mut any_changed = false;
-                for &(e, parent, lt) in &child_entities {
-                    let parent_mat = if self.exists(parent) {
-                        self.get_component::<LocalToWorld>(parent, l2w_t).map_or(Mat4::IDENTITY, |m| m.value)
-                    } else {
-                        Mat4::IDENTITY
-                    };
-                    let world_mat = lt.to_matrix() * parent_mat;
-                    if let Some(prev) = self.get_component::<LocalToWorld>(e, l2w_t)
-                        && prev.value == world_mat
-                    {
+
+        let any_root_dirty = !self.transform_scratch.root_chunks.is_empty();
+        if !any_root_dirty && (!has_any_children || !any_hierarchy_dirty) {
+            return;
+        }
+
+        let write_gv = self.bump_version();
+
+        if any_root_dirty {
+            let chunks = &self.transform_scratch.root_chunks;
+            let update_chunk = |&(ptr, lt_col, l2w_col, count): &(usize, usize, usize, usize)| unsafe {
+                let c = ptr as *mut Chunk;
+                let lts = Chunk::column(c, lt_col) as *const LocalTransform;
+                let l2ws = Chunk::column(c, l2w_col) as *mut LocalToWorld;
+                for r in 0..count {
+                    (*l2ws.add(r)).value = (*lts.add(r)).to_matrix();
+                }
+                *Chunk::change_versions(c).add(l2w_col) = write_gv;
+            };
+            if chunks.len() >= 4 && !cfg!(target_os = "emscripten") {
+                zengine_platform::JobSystem::get().parallel_for(chunks.len(), |i| update_chunk(&chunks[i]));
+            } else {
+                for entry in chunks {
+                    update_chunk(entry);
+                }
+            }
+        }
+
+        // Pass 2: arbitrary-depth child entities resolved in one topological iterative DFS pass with pre-cached
+        // per-archetype column indices (zero binary searches, zero heap allocations).
+        if has_any_children && any_hierarchy_dirty {
+            let scratch = &mut self.transform_scratch;
+            scratch.arch_cols.clear();
+            scratch.arch_cols.reserve(self.archetypes.len());
+            for arch in &self.archetypes {
+                if arch.has_type(dis_t) || arch.has_type(pre_t) {
+                    scratch.arch_cols.push((-1, -1, -1));
+                } else {
+                    scratch.arch_cols.push((
+                        arch.index_of(lt_t).map_or(-1, |i| i as i32),
+                        arch.index_of(l2w_t).map_or(-1, |i| i as i32),
+                        arch.index_of(par_t).map_or(-1, |i| i as i32),
+                    ));
+                }
+            }
+
+            let num_slots = self.locations.len();
+            if scratch.resolved_gen.len() < num_slots {
+                scratch.resolved_gen.resize(num_slots, 0);
+                scratch.visiting_gen.resize(num_slots, 0);
+            }
+            scratch.pass_gen = scratch.pass_gen.wrapping_add(1);
+            if scratch.pass_gen == 0 {
+                scratch.resolved_gen.fill(0);
+                scratch.visiting_gen.fill(0);
+                scratch.pass_gen = 1;
+            }
+            let pass_gen = scratch.pass_gen;
+
+            for (arch_idx, arch) in self.archetypes.iter().enumerate() {
+                let (lt_col, l2w_col, par_col) = scratch.arch_cols[arch_idx];
+                if lt_col < 0 || l2w_col < 0 || par_col < 0 {
+                    continue;
+                }
+                let (lt_col_u, l2w_col_u, par_col_u) = (lt_col as usize, l2w_col as usize, par_col as usize);
+                for &c in &arch.chunks {
+                    let count = unsafe { (*c).count as usize };
+                    if count == 0 {
                         continue;
                     }
-                    self.set_component(e, l2w_t, LocalToWorld { value: world_mat });
-                    any_changed = true;
-                }
-                if !any_changed {
-                    break;
+                    let ents = unsafe { Chunk::entities(c) };
+                    for r in 0..count {
+                        let start_e = unsafe { *ents.add(r) };
+                        let start_idx = start_e.index as usize;
+                        if scratch.resolved_gen[start_idx] == pass_gen {
+                            continue;
+                        }
+                        scratch.chain.clear();
+                        let mut cur_e = start_e;
+                        let mut cur_arch = arch_idx;
+                        let mut cur_chunk = c;
+                        let mut cur_row = r;
+                        let mut cur_lt = lt_col_u;
+                        let mut cur_l2w = l2w_col_u;
+                        let mut cur_par = par_col_u;
+
+                        // Walk ancestors until hitting a root, an already-resolved child, a missing parent, or a cycle.
+                        let base_mat = loop {
+                            scratch.visiting_gen[cur_e.index as usize] = pass_gen;
+                            scratch.chain.push((cur_e, cur_arch, cur_chunk, cur_row, cur_lt, cur_l2w));
+                            let parent_e = unsafe {
+                                let p_ptr = (Chunk::column(cur_chunk, cur_par) as *const Parent).add(cur_row);
+                                ptr::read_unaligned(p_ptr).value
+                            };
+                            if parent_e.version == 0 || parent_e.index < 0 {
+                                break Mat4::IDENTITY;
+                            }
+                            let Some(&ploc) = self.locations.get(parent_e.index as usize) else {
+                                break Mat4::IDENTITY;
+                            };
+                            if ploc.version != parent_e.version || !ploc.is_alive() {
+                                break Mat4::IDENTITY;
+                            }
+                            let p_arch_idx = ploc.archetype_index as usize;
+                            let (p_lt, p_l2w, p_par) = scratch.arch_cols[p_arch_idx];
+                            if p_l2w < 0 {
+                                break Mat4::IDENTITY;
+                            }
+                            let p_chunk = self.archetypes[p_arch_idx].chunks[ploc.chunk_index as usize];
+                            let p_row = ploc.row as usize;
+                            let p_slot = parent_e.index as usize;
+                            // Root (or non-child parent) or already resolved this pass: read its world matrix directly.
+                            if p_par < 0 || p_lt < 0 || scratch.resolved_gen[p_slot] == pass_gen {
+                                break unsafe {
+                                    let m_ptr =
+                                        (Chunk::column(p_chunk, p_l2w as usize) as *const LocalToWorld).add(p_row);
+                                    ptr::read_unaligned(m_ptr).value
+                                };
+                            }
+                            // Cycle guard: break cycles cleanly using identity.
+                            if scratch.visiting_gen[p_slot] == pass_gen {
+                                break Mat4::IDENTITY;
+                            }
+                            cur_e = parent_e;
+                            cur_arch = p_arch_idx;
+                            cur_chunk = p_chunk;
+                            cur_row = p_row;
+                            cur_lt = p_lt as usize;
+                            cur_l2w = p_l2w as usize;
+                            cur_par = p_par as usize;
+                        };
+
+                        // Unwind top-down from closest ancestor to `start_e`.
+                        let mut parent_mat = base_mat;
+                        while let Some((node_e, _, node_chunk, node_row, n_lt, n_l2w)) = scratch.chain.pop() {
+                            unsafe {
+                                let lt = ptr::read_unaligned(
+                                    (Chunk::column(node_chunk, n_lt) as *const LocalTransform).add(node_row),
+                                );
+                                let world_mat = lt.to_matrix() * parent_mat;
+                                let l2w_ptr = (Chunk::column(node_chunk, n_l2w) as *mut LocalToWorld).add(node_row);
+                                if ptr::read_unaligned(l2w_ptr).value != world_mat {
+                                    ptr::write_unaligned(l2w_ptr, LocalToWorld { value: world_mat });
+                                    *Chunk::change_versions(node_chunk).add(n_l2w) = write_gv;
+                                }
+                                parent_mat = world_mat;
+                            }
+                            scratch.resolved_gen[node_e.index as usize] = pass_gen;
+                        }
+                    }
                 }
             }
         }
+
+        self.last_transform_version = write_gv;
+        // Advance `global_version` past `write_gv` so subsequent mutations stamp strictly higher versions.
+        self.bump_version();
     }
 
     /// Direct Rust submission of `RenderMesh + LocalToWorld` batches into `Scene` (zero FFI copy!).
-    /// Uses incremental `Scene::move_instances` when `structural_version` is unchanged.
+    /// Uses incremental `Scene::move_instances` whenever renderable archetype membership is unchanged.
     pub fn sync_render_batches(&mut self, scene: &mut Scene) {
         let rm_t = self.registry.builtin.render_mesh;
         let l2w_t = self.registry.builtin.local_to_world;
-        let dis_t = self.registry.builtin.disabled;
-        let pre_t = self.registry.builtin.prefab;
 
-        // Fast path: no structural changes — push only chunks whose LocalToWorld changed since last render.
-        if self.render_submitted_structural == self.structural_version && !self.render_batch_values.is_empty() {
-            let mut offsets = vec![0usize; self.render_batch_values.len()];
-            for arch in &self.archetypes {
-                if arch.has_type(dis_t) || arch.has_type(pre_t) {
-                    continue;
-                }
-                let (Some(rm_col), Some(l2w_col)) = (arch.index_of(rm_t), arch.index_of(l2w_t)) else {
-                    continue;
-                };
-                let val_idx = arch.key.shared_values[rm_col];
-                let Some(batch_idx) = self.render_batch_values.iter().position(|&v| v == val_idx) else {
-                    continue;
-                };
+        // Fast path: renderable membership unchanged — push only chunks whose LocalToWorld changed since last render.
+        if self.render_submitted_version == self.render_structural_version && !self.render_batch_values.is_empty() {
+            self.render_offsets_scratch.clear();
+            self.render_offsets_scratch.resize(self.render_batch_values.len(), 0);
+            let mut any_moved = false;
+            for &(arch_idx, l2w_col, batch_idx) in &self.render_arch_batches {
+                let arch = &self.archetypes[arch_idx];
                 for &c in &arch.chunks {
                     unsafe {
                         let count = (*c).count as usize;
@@ -709,13 +975,17 @@ impl EcsWorld {
                         let ver = *Chunk::change_versions(c).add(l2w_col);
                         if ver > self.render_last_version {
                             let mats = std::slice::from_raw_parts(Chunk::column(c, l2w_col) as *const Mat4, count);
-                            scene.move_instances(batch_idx, offsets[batch_idx], mats);
+                            scene.move_instances(batch_idx, self.render_offsets_scratch[batch_idx], mats);
+                            any_moved = true;
                         }
-                        offsets[batch_idx] += count;
+                        self.render_offsets_scratch[batch_idx] += count;
                     }
                 }
             }
-            self.render_last_version = self.global_version;
+            if any_moved {
+                self.render_last_version = self.global_version;
+                self.bump_version();
+            }
             return;
         }
 
@@ -723,21 +993,29 @@ impl EcsWorld {
         let mut batch_of: FxHashMap<i32, usize> = FxHashMap::default();
         let mut values: Vec<i32> = Vec::new();
         let mut matrices_per_batch: Vec<Vec<Mat4>> = Vec::new();
+        let mut raw_arch_batches: Vec<(usize, usize, usize)> = Vec::new();
 
-        for arch in &self.archetypes {
-            if arch.has_type(dis_t) || arch.has_type(pre_t) {
+        for (arch_idx, arch) in self.archetypes.iter().enumerate() {
+            if !arch.is_renderable {
                 continue;
             }
             let (Some(rm_col), Some(l2w_col)) = (arch.index_of(rm_t), arch.index_of(l2w_t)) else {
                 continue;
             };
             let val_idx = arch.key.shared_values[rm_col];
+            let Some(desc) = self.render_meshes.get(val_idx as usize) else {
+                continue;
+            };
+            if desc.mesh.is_empty() {
+                continue;
+            }
             let b_idx = *batch_of.entry(val_idx).or_insert_with(|| {
                 let id = values.len();
                 values.push(val_idx);
                 matrices_per_batch.push(Vec::new());
                 id
             });
+            raw_arch_batches.push((arch_idx, l2w_col, b_idx));
             for &c in &arch.chunks {
                 unsafe {
                     let count = (*c).count as usize;
@@ -751,13 +1029,16 @@ impl EcsWorld {
         }
 
         let mut batches = Vec::with_capacity(values.len());
+        let mut compact_values = Vec::with_capacity(values.len());
+        let mut remap = vec![usize::MAX; values.len()];
         for (i, &val_idx) in values.iter().enumerate() {
-            let Some(desc) = self.render_meshes.get(val_idx as usize) else {
-                continue;
-            };
-            if desc.mesh.is_empty() || matrices_per_batch[i].is_empty() {
+            if matrices_per_batch[i].is_empty() {
                 continue;
             }
+            let desc = &self.render_meshes[val_idx as usize];
+            let new_idx = batches.len();
+            remap[i] = new_idx;
+            compact_values.push(val_idx);
             batches.push(InstanceBatch {
                 mesh: desc.mesh.clone(),
                 material: desc.material.clone(),
@@ -773,12 +1054,21 @@ impl EcsWorld {
             });
         }
         if batches.is_empty() && self.render_batch_values.is_empty() {
+            self.render_submitted_version = self.render_structural_version;
             return;
         }
+        self.render_arch_batches.clear();
+        for (arch_idx, l2w_col, old_b) in raw_arch_batches {
+            let new_b = remap[old_b];
+            if new_b != usize::MAX {
+                self.render_arch_batches.push((arch_idx, l2w_col, new_b));
+            }
+        }
         scene.set_instances(batches);
-        self.render_batch_values = values;
-        self.render_submitted_structural = self.structural_version;
+        self.render_batch_values = compact_values;
+        self.render_submitted_version = self.render_structural_version;
         self.render_last_version = self.global_version;
+        self.bump_version();
     }
 
     // ------------------------------------------------------------------ Bidirectional GameObject <-> Entity bridge
@@ -819,6 +1109,12 @@ impl EcsWorld {
         }
         self.go_to_entity.insert(go_id, e);
         self.entity_to_go.insert(e, go_id);
+        let tf_version = if scene.get(go_id).is_some() { scene.transform(go_id).version() } else { 0 };
+        let idx = self.companions.len();
+        self.companions.push(CompanionEntry { go: go_id, entity: e, tf_version });
+        self.companion_index.insert(go_id, idx);
+        // Force active/structure recheck for newly linked companions on the next sync.
+        self.companion_active_version = u64::MAX;
         e
     }
 
@@ -826,6 +1122,7 @@ impl EcsWorld {
     pub fn unlink_game_object(&mut self, go_id: ObjectId) -> Option<Entity> {
         let e = self.go_to_entity.remove(&go_id)?;
         self.entity_to_go.remove(&e);
+        self.remove_companion_entry(go_id);
         let cl = self.registry.builtin.companion_link;
         self.remove_component(e, cl);
         Some(e)
@@ -924,70 +1221,106 @@ impl EcsWorld {
 
     /// Pulls `Scene` changes (moved GameObjects, destroyed GameObjects, active state) into linked ECS entities.
     pub fn sync_companions_from_scene(&mut self, scene: &Scene) {
-        if self.go_to_entity.is_empty() {
+        if self.companions.is_empty() {
             return;
         }
         let b = self.registry.builtin;
-        let pairs: Vec<(ObjectId, Entity)> = self.go_to_entity.iter().map(|(&g, &e)| (g, e)).collect();
-        for (go_id, e) in pairs {
-            if !self.exists(e) {
-                self.go_to_entity.remove(&go_id);
+        let same_scene = self.companion_scene_uid == scene.uid();
+        let check_structure = !same_scene || self.companion_structure_version != scene.structure_version();
+        let check_active = !same_scene || self.companion_active_version != scene.active_version();
+
+        let mut i = 0;
+        while i < self.companions.len() {
+            let entry = self.companions[i];
+            if !self.exists(entry.entity) {
+                self.go_to_entity.remove(&entry.go);
+                self.remove_companion_entry(entry.go);
                 continue;
             }
-            if scene.get(go_id).is_none() {
-                self.destroy_entity(e);
+            if check_structure && scene.get(entry.go).is_none() {
+                self.destroy_entity(entry.entity);
                 continue;
             }
-            let active = scene.active_in_hierarchy(go_id);
-            let is_disabled = self.has_component(e, b.disabled);
-            if !active && !is_disabled {
-                self.add_component(e, b.disabled);
-            } else if active && is_disabled {
-                self.remove_component(e, b.disabled);
+            if check_active {
+                let active = scene.active_in_hierarchy(entry.go);
+                let is_disabled = self.has_component(entry.entity, b.disabled);
+                if !active && !is_disabled {
+                    self.add_component(entry.entity, b.disabled);
+                } else if active && is_disabled {
+                    self.remove_component(entry.entity, b.disabled);
+                }
             }
-            let cur_go = Self::read_go_local_transform(scene, go_id);
-            if let Some(mut link) = self.get_component::<CompanionLink>(e, b.companion_link)
-                && cur_go != link.synced
+            if let Some(tf_ver) = scene.get(entry.go).map(|_| scene.transform(entry.go).version())
+                && (!same_scene || tf_ver != entry.tf_version)
             {
-                self.set_component(e, b.local_transform, cur_go);
-                link.synced = cur_go;
-                self.set_component(e, b.companion_link, link);
+                let cur_go = Self::read_go_local_transform(scene, entry.go);
+                if let Some(mut link) = self.get_component::<CompanionLink>(entry.entity, b.companion_link)
+                    && cur_go != link.synced
+                {
+                    self.set_component(entry.entity, b.local_transform, cur_go);
+                    link.synced = cur_go;
+                    self.set_component(entry.entity, b.companion_link, link);
+                }
+                self.companions[i].tf_version = tf_ver;
             }
+            i += 1;
         }
+        self.companion_scene_uid = scene.uid();
+        self.companion_structure_version = scene.structure_version();
+        self.companion_active_version = scene.active_version();
     }
 
-    /// Pushes ECS `LocalTransform` changes back to linked `Scene` GameObjects.
+    /// Pushes ECS `LocalTransform` changes back to linked `Scene` GameObjects by scanning only dirty companion chunks.
     pub fn sync_companions_to_scene(&mut self, scene: &mut Scene) {
-        if self.go_to_entity.is_empty() {
+        if self.companions.is_empty() {
             return;
         }
         let b = self.registry.builtin;
-        let pairs: Vec<(ObjectId, Entity)> = self.go_to_entity.iter().map(|(&g, &e)| (g, e)).collect();
-        for (go_id, e) in pairs {
-            if !self.exists(e) {
-                self.go_to_entity.remove(&go_id);
-                if scene.get(go_id).is_some() {
-                    scene.destroy_immediate(go_id);
-                }
+        let mut any_dirty = false;
+        let same_scene = self.companion_scene_uid == scene.uid();
+        for arch in &self.archetypes {
+            if !arch.is_companion {
                 continue;
             }
-            if scene.get(go_id).is_none() {
-                continue;
-            }
-            let (Some(lt), Some(mut link)) = (
-                self.get_component::<LocalTransform>(e, b.local_transform),
-                self.get_component::<CompanionLink>(e, b.companion_link),
-            ) else {
+            let (Some(lt_col), Some(cl_col)) = (arch.index_of(b.local_transform), arch.index_of(b.companion_link))
+            else {
                 continue;
             };
-            if lt != link.synced {
-                let mut tf = scene.transform_mut(go_id);
-                tf.local_position = lt.position;
-                tf.local_rotation = lt.rotation;
-                tf.local_scale = Vec3::new(lt.scale, lt.scale, lt.scale);
-                link.synced = lt;
-                self.set_component(e, b.companion_link, link);
+            for &c in &arch.chunks {
+                unsafe {
+                    let count = (*c).count as usize;
+                    if count == 0 {
+                        continue;
+                    }
+                    if *Chunk::change_versions(c).add(lt_col) <= self.companion_ecs_version {
+                        continue;
+                    }
+                    any_dirty = true;
+                    let lts = Chunk::column(c, lt_col) as *const LocalTransform;
+                    let cls = Chunk::column(c, cl_col) as *mut CompanionLink;
+                    for r in 0..count {
+                        let lt = ptr::read_unaligned(lts.add(r));
+                        let mut link = ptr::read_unaligned(cls.add(r));
+                        if lt != link.synced && scene.get(link.game_object_id).is_some() {
+                            {
+                                let mut tf = scene.transform_mut(link.game_object_id);
+                                tf.local_position = lt.position;
+                                tf.local_rotation = lt.rotation;
+                                tf.local_scale = Vec3::new(lt.scale, lt.scale, lt.scale);
+                            }
+                            link.synced = lt;
+                            ptr::write_unaligned(cls.add(r), link);
+                            if same_scene && let Some(&idx) = self.companion_index.get(&link.game_object_id) {
+                                self.companions[idx].tf_version = scene.transform(link.game_object_id).version();
+                            }
+                        }
+                    }
+                }
             }
+        }
+        if any_dirty {
+            self.companion_ecs_version = self.global_version;
+            self.bump_version();
         }
     }
 

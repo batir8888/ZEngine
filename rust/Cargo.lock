@@ -4193,8 +4193,10 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "smallvec",
  "zengine-core",
  "zengine-math",
+ "zengine-platform",
  "zengine-scene",
 ]
 

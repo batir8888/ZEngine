@@ -8,7 +8,9 @@ license.workspace = true
 [dependencies]
 zengine-core = { workspace = true }
 zengine-math = { workspace = true }
+zengine-platform = { workspace = true }
 zengine-scene = { workspace = true }
 rustc-hash = { workspace = true }
+smallvec = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
