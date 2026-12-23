@@ -89,15 +89,11 @@ pub(super) fn update_environment(
             let slot = Arc::new(Mutex::new(None));
             sky.making = Some((key, slot.clone()));
             let job = panorama.clone();
-            #[cfg(not(target_os = "emscripten"))]
-            std::thread::spawn(move || {
+            // Dispatch onto the engine worker pool instead of spawning a raw OS thread (backlog G-15.5).
+            zengine_platform::JobSystem::get().submit(move || {
                 let image = make(job, to_sun, color);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(image);
             });
-            #[cfg(target_os = "emscripten")]
-            {
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(make(job, to_sun, color));
-            }
         }
         *auto_sky = Some(sky);
     } else {

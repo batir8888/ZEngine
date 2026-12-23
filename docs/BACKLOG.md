@@ -55,16 +55,6 @@
 
 Статус: **выполнено 2026-12-22** (`G-6.1..G-6.3`, GPU-тест на 128 источниках света, компиляция DXIL + SPIR-V, откат на WebGL 2 без compute).
 
-### G-15. VFX, Terrain, 2D-свет/спрайты, тайлмапы, зонды отражений и небо
-
-Статус: открыто.
-
-- **G-15.1.** Оптимизировать GPU `VisualEffect` и отсечение CPU-частиц (`renderer/own/effects.rs`, `simulate_effects`/`sort_runs`, стр. 117, 198–217, 267–291; `vfx.rs`, стр. 927–998; `overlays.rs`, стр. 198–222, 392–427; `frame.rs`, стр. 94–111): заменить глобальную битоническую сортировку `O(N log² N)` (~136 проходов с барьером для 64k, сортируется `capacity.next_power_of_two()` вместо живых) на локальную shared-memory / radix-сортировку с компакцией живых и indirect draw вместо отрисовки 100 % `capacity`, убрать отдельный `device.submit` и `format!` на эффект; добавить фрустум-отсечение CPU `ParticleSystem` и убрать `3× powf` на частицу.
-- **G-15.2.** Оптимизировать шейдер `TerrainSplat` (`shaders.rs`, `TERRAIN_SPLAT_SHADER`, стр. 112–320): кэшировать `(sin, cos)` один раз в `TerrainLattice` вместо 21 вызова `TerrainRotate2D` на активный слой (до 168 `sin`/`cos` на пиксель) и сократить число выборок текстур (сейчас до 37 `SampleGrad` на пиксель с anti-tiling и macro).
-- **G-15.3.** Ускорить 2D-освещение и спрайты (`renderer/lights2d.rs`, `shadow_row`/`shadow_casters_2d`, стр. 122–159, 418–469; `renderer/sprite_quads.rs`, `gather`, стр. 85–198; `overlays.rs`, стр. 178, 267–342): добавить AABB-отсечение, кэш статики и многопоточность (или GPU, см. `G-6`) в `shadow_row`; кэшировать полигоны fallback-тайлмапа вместо вызова `build_polygons_from_cells` и `l.rows.concat()` каждый кадр; в `SpriteQuads::gather` при активном `lights_2d` не собирать дублирующий буфер `self.verts`, убрать O(N²) префиксную сумму для освещённых тайлмапов, кэшировать `db.load_material` и заменить линейный поиск `sorting_layer_index`.
-- **G-15.4.** Оптимизировать рендер тайлмапов (`tilemaps.rs`, `emit_cell`/`rebuild_chunk`/`append_tilemap`, стр. 99–184, 230–299): добавить чанкинг и фрустум-отсечение для изометрических и гекс-тайлмапов (сейчас аллокация и O(N log N) сортировка всех клеток каждый кадр); не пересобирать все 256 клеток прямоугольного чанка каждый кадр из-за одного анимированного тайла (`db.load_texture` + `3× powf` на клетку); перейти на dirty-чанки, матрицу трансформа в шейдере (без запекания `world` в вершины) и retained GPU-буферы.
-- **G-15.5.** Оптимизировать зонды отражений и префильтрацию неба (`reflection_probes.rs`, `draw_probe`/`prefilter_probe`, стр. 151–222; `scene/mod.rs`, стр. 1654–1659; `environment.rs`, стр. 88–108; `zengine-gi-data/src/sky.rs`, стр. 146–274; `resources.rs`, стр. 572–585): добавить time-slicing 6 граней `draw_probe` без CPU-блокировок на `scene_fences`, 13 submit'ов и ~150 временных GPU view в `prefilter_probe` (рисовать напрямую в слои cube/array); распараллелить или перенести на GPU префильтрацию неба, заменить сырые `std::thread::spawn` на `JobSystem` и убрать пересоздание текстуры с отдельным submit в `sky_texture`.
-
 ### G-17. Загрузка/стриминг текстур, кастомные шейдеры, лайтмапы, VT и кэш PSO
 
 Статус: открыто.

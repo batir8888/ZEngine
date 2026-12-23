@@ -185,19 +185,6 @@ pub(super) fn draw_cb(vp: &ViewParams<'_>, world: &Mat4, capacity: u32, asset: &
     c
 }
 
-/// The (j, k) of each step of a bitonic sort of `n` entries (a power of two).
-pub(super) fn sort_steps(n: u32, mut step: impl FnMut(u32, u32)) {
-    let mut k = 2;
-    while k <= n {
-        let mut j = k / 2;
-        while j > 0 {
-            step(j, k);
-            j /= 2;
-        }
-        k *= 2;
-    }
-}
-
 /// The texture an effect's output samples.
 pub(super) fn effect_texture(asset: &VfxAsset, mesh: bool) -> &str {
     match (asset.texture.is_empty(), mesh) {

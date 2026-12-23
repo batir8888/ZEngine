@@ -3,12 +3,66 @@
 use super::super::mesh_pool;
 use super::super::*;
 use super::resources::{OwnMesh, upload_mesh};
-use crate::cb::{LIGHT2D_POLY_TEX_WIDTH, LIGHT2D_TEXELS_PER_LIGHT, ObjectCb, SpriteLitVertex, SpriteVertex};
+use crate::cb::{self, LIGHT2D_POLY_TEX_WIDTH, LIGHT2D_TEXELS_PER_LIGHT, ObjectCb, SpriteLitVertex, SpriteVertex};
 use crate::renderer::frame;
 use crate::renderer::lights2d::{self, Lights2dFrame, SHADOW_BINS};
-use crate::renderer::sprite_quads::LitQuads;
+use crate::renderer::sprite_quads::{LitDrawItem, LitQuads, TileChunkId, UnlitDrawItem};
 use crate::renderer::world::RenderWorld;
-use crate::rhi;
+use crate::rhi::{self, BufferUsage};
+
+/// Retained GPU vertex buffers for cached local-space tilemap chunks (backlog G-15.4).
+pub(super) struct TilemapGpuCache<B: OwnBackend> {
+    buffers: FastMap<TileChunkId, (u64, u64, Arc<B::Buffer>)>,
+}
+
+impl<B: OwnBackend> Default for TilemapGpuCache<B> {
+    fn default() -> Self {
+        Self { buffers: FastMap::default() }
+    }
+}
+
+impl<B: OwnBackend> TilemapGpuCache<B> {
+    /// Ensures the retained GPU vertex buffer for `chunk` matches `version`, uploading only when dirty.
+    fn sync(
+        &mut self,
+        device: &B::Device,
+        list: &mut B::CommandList,
+        chunk: TileChunkId,
+        version: u64,
+        frame: u64,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        if let Some((ver, last_frame, buf)) = self.buffers.get_mut(&chunk) {
+            *last_frame = frame;
+            if *ver == version {
+                return Ok(());
+            }
+            let len = bytes.len() as u64;
+            if buf.size() >= len {
+                list.write_buffer(buf, 0, bytes)?;
+                *ver = version;
+                return Ok(());
+            }
+        }
+        let alloc = (bytes.len() as u64).max(64).next_power_of_two();
+        let buf = Arc::new(device.create_buffer(alloc, BufferUsage::VERTEX)?);
+        if !bytes.is_empty() {
+            list.write_buffer(&buf, 0, bytes)?;
+        }
+        self.buffers.insert(chunk, (version, frame, buf));
+        Ok(())
+    }
+
+    fn get(&self, chunk: &TileChunkId) -> Option<Arc<B::Buffer>> {
+        self.buffers.get(chunk).map(|(_, _, b)| b.clone())
+    }
+
+    fn prune(&mut self, frame: u64) {
+        if self.buffers.len() > 64 {
+            self.buffers.retain(|_, (_, last, _)| frame.saturating_sub(*last) <= 600);
+        }
+    }
+}
 
 /// Grow-on-demand GPU textures holding 2D light records (`t25`), freeform polygon points (`t26`),
 /// and 1D polar shadow map rows (`t27`).
@@ -19,10 +73,14 @@ pub(super) struct Lights2dTextures {
     pub(super) shadow: Option<(View, u32)>,
 }
 
-/// A run of lit sprite quads: its textures and sampler, vertices, sorting layer and shadow caster id.
+/// A run of lit sprite or tilemap quads: its retained buffer (if tilemap), model matrix, textures, sampler, range,
+/// sorting layer, and shadow caster id.
 pub(super) struct LitRun<B: OwnBackend> {
     /// The frame debugger's event, while capturing.
     pub(super) event: Option<FrameEvent>,
+    pub(super) buffer: Option<Arc<B::Buffer>>,
+    pub(super) model: Mat4,
+    pub(super) first: u32,
     pub(super) view: Option<View>,
     pub(super) normal: Option<View>,
     pub(super) sampler: B::Sampler,
@@ -32,7 +90,17 @@ pub(super) struct LitRun<B: OwnBackend> {
     pub(super) unlit: bool,
 }
 
-type SpriteRun<B> = (Option<View>, <B as OwnBackend>::Sampler, u32, Option<FrameEvent>);
+/// A run of unlit sprite or tilemap quads.
+pub(super) struct SpriteRun<B: OwnBackend> {
+    pub(super) buffer: Option<Arc<B::Buffer>>,
+    pub(super) model: Mat4,
+    pub(super) first: u32,
+    pub(super) view: Option<View>,
+    pub(super) sampler: B::Sampler,
+    pub(super) count: u32,
+    pub(super) event: Option<FrameEvent>,
+}
+
 type ParticleRun = (Option<View>, bool, u32, u32, Option<FrameEvent>);
 
 /// Prepared 2D sprite, particle billboard, and visual effect batches for the current view.
@@ -60,6 +128,7 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
     meshes: &mut Cache<Mesh, OwnMesh<B>>,
     mesh_pool: &mesh_pool::MeshPool<B>,
     sprites: &mut crate::renderer::sprite_quads::SpriteQuads,
+    tilemap_gpu: &mut TilemapGpuCache<B>,
     effects: &mut super::super::effects::Effects<B>,
     lights_2d_tex: &mut Lights2dTextures,
     rc2d: &mut super::super::radiance_cascades::RadianceCascades2d<B>,
@@ -75,6 +144,8 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
     let cam_fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
     let order = world.draw_2d_order(vp.camera_pos, cam_fwd, vp);
     sprites.begin_view(db, order.len());
+    let tm_frame = sprites.tilemap_frame();
+    tilemap_gpu.prune(tm_frame);
     let mut cookie_error = None;
     let lights_2d = if order.is_empty() && world.lights_2d.is_empty() {
         None
@@ -97,13 +168,19 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
             || (!lod_hidden.is_empty() && lod_hidden.contains(&go))
     };
     let mut lit = lights_2d.as_ref().map(|l| LitQuads::new(&l.no_self_shadow));
-    sprites.gather(db, world, vp, &order, frustum, sprite_hidden, lit.as_mut());
-    let (lit_verts, lit_batches) = lit.map_or_else(Default::default, |l| (l.verts, l.batches));
-    let mut lights_2d = lights_2d.filter(|l| !lit_verts.is_empty() || !l.volumetric_verts.is_empty());
-    let mut sprite_runs = Vec::with_capacity(sprites.batches.len());
-    let mut lit_runs: Vec<LitRun<B>> = Vec::with_capacity(lit_batches.len());
+    sprites.gather(db, world, vp, &order, frustum, sprite_hidden, lit.as_mut(), |chunk_id, ver, bytes| {
+        tilemap_gpu.sync(device, list, chunk_id, ver, tm_frame, bytes)
+    })?;
+    let (lit_verts, lit_items) = lit.map_or_else(Default::default, |l| (l.verts, l.items));
+    let mut lights_2d = lights_2d.filter(|l| !lit_items.is_empty() || !l.volumetric_verts.is_empty());
+    let mut sprite_runs = Vec::with_capacity(sprites.items.len());
+    let mut lit_runs: Vec<LitRun<B>> = Vec::with_capacity(lit_items.len());
     if let Some(l) = &mut lights_2d {
-        for b in lit_batches {
+        for item in lit_items {
+            let (buffer, model, first, b) = match item {
+                LitDrawItem::Dynamic { first, batch } => (None, Mat4::IDENTITY, first, batch),
+                LitDrawItem::TileChunk { chunk, world, first, batch } => (tilemap_gpu.get(&chunk), world, first, batch),
+            };
             let view = match &b.tex {
                 Some(t) => upload::<B>(device, textures, t)?.map(|(view, _)| view),
                 None => None,
@@ -121,6 +198,9 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
             });
             lit_runs.push(LitRun {
                 event,
+                buffer,
+                model,
+                first,
                 view,
                 normal,
                 sampler,
@@ -168,8 +248,8 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
             )?;
             l.poly_view = Some(view);
         }
-        if !l.rows.is_empty() {
-            let n = l.rows.len() as u32;
+        if l.row_count > 0 {
+            let n = l.row_count;
             if lights_2d_tex.shadow.as_ref().is_none_or(|(_, rows)| *rows < n) {
                 let rows = n.next_power_of_two().max(4);
                 let desc = TextureDesc::d2(SHADOW_BINS, rows, Format::Rg32Float, Usage::SAMPLED);
@@ -178,7 +258,7 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
             }
             let view = lights_2d_tex.shadow.as_ref().expect("made").0.clone();
             let target = view.as_own::<B>().expect("made here");
-            list.write_texture_box(target, [0; 3], [SHADOW_BINS, n, 1], bytemuck::cast_slice(&l.rows.concat()))?;
+            list.write_texture_box(target, [0; 3], [SHADOW_BINS, n, 1], bytemuck::cast_slice(&l.rows))?;
             l.shadow = Some(view);
         }
         // Optional screen-space 2D Radiance Cascades GI (WebGL 2 / no-compute falls back cleanly).
@@ -212,7 +292,13 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
             }
         }
     } else {
-        for (tex, point, count) in sprites.batches.drain(..) {
+        for item in sprites.items.drain(..) {
+            let (buffer, model, tex, point, first, count) = match item {
+                UnlitDrawItem::Dynamic { tex, point, first, count } => (None, Mat4::IDENTITY, tex, point, first, count),
+                UnlitDrawItem::TileChunk { chunk, world, tex, point, first, count } => {
+                    (tilemap_gpu.get(&chunk), world, tex, point, first, count)
+                }
+            };
             let view = match &tex {
                 Some(t) => upload::<B>(device, textures, t)?.map(|(view, _)| view),
                 None => None,
@@ -222,12 +308,20 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
                 let name = tex.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
                 crate::capture::sprite_event("Particle/Sprite", &name, count)
             });
-            sprite_runs.push((view, if point { point_sampler } else { clamped_sampler }, count, event));
+            sprite_runs.push(SpriteRun {
+                buffer,
+                model,
+                first,
+                view,
+                sampler: if point { point_sampler } else { clamped_sampler },
+                count,
+                event,
+            });
         }
     }
     cpu_track("CPU.Sprites", sprites_start);
 
-    // The instances of the particle systems (all in one stream) and what each system draws with.
+    // The instances of the particle systems (all in one stream), frustum-culled by system AABB and per particle.
     let particles_start = std::time::Instant::now();
     particle_instances.clear();
     let mut particle_runs = Vec::new();
@@ -236,20 +330,27 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
             if sprite_hidden(entry.go, entry.layer) {
                 continue;
             }
+            if !entry.bounds.is_valid() || !frustum.intersects_aabb(&entry.bounds) {
+                continue;
+            }
             let first = particle_instances.len() as u32;
             frame::append_particles(
                 &entry.particles,
                 entry.size_end,
                 entry.world_space,
                 &entry.world,
+                frustum,
                 particle_instances,
             );
+            let count = particle_instances.len() as u32 - first;
+            if count == 0 {
+                continue;
+            }
             let texture = if entry.texture.is_empty() { "builtin:Soft" } else { entry.texture.as_str() };
             let view = match db.load_texture(texture) {
                 Some(t) => upload::<B>(device, textures, &t)?.map(|(view, _)| view),
                 None => None,
             };
-            let count = particle_instances.len() as u32 - first;
             let event = capturing.then(|| {
                 let name = world.name_of(entry.go);
                 let shown = if entry.texture.is_empty() { "Soft (builtin)" } else { entry.texture.as_str() };
@@ -260,16 +361,16 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
     }
     // Visual effects (simulated by `update_effects`): what each draws with.
     let effect_runs = if vp.particles {
-        let mesh_of = |m: &Arc<Mesh>| -> Result<Option<Arc<OwnMesh<B>>>, String> {
+        let mesh_of = |l: &mut B::CommandList, m: &Arc<Mesh>| -> Result<Option<Arc<OwnMesh<B>>>, String> {
             if let Some(g) = meshes.get(m) {
                 return Ok(Some(g));
             }
-            let Some(g) = upload_mesh::<B>(device, mesh_pool, list, m)? else { return Ok(None) };
+            let Some(g) = upload_mesh::<B>(device, mesh_pool, l, m)? else { return Ok(None) };
             let g = Arc::new(g);
             meshes.insert(m, g.clone());
             Ok(Some(g))
         };
-        effects.runs(device, db, world, vp, capturing, textures, mesh_of, sprite_hidden)?
+        effects.runs(device, list, db, world, vp, capturing, textures, mesh_of, sprite_hidden)?
     } else {
         Vec::new()
     };
@@ -330,8 +431,7 @@ pub(super) fn draw_overlays<B: OwnBackend>(
         if let Some(gi) = &l.rc2d_gi {
             shared_binds[RC2D_GI] = Bind::Texture(gi.as_own::<B>().ok_or(foreign)?);
         }
-        if !overlays.lit_verts.is_empty() {
-            list.set_vertex_data(0, bytemuck::cast_slice(&overlays.lit_verts))?;
+        if !overlays.lit_runs.is_empty() {
             let mut key =
                 PipelineKey::with_id(lit_sprite.id, VertexKind::Sprite, Some(main_format), Some(DEPTH_FORMAT));
             (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
@@ -339,14 +439,30 @@ pub(super) fn draw_overlays<B: OwnBackend>(
             key.depth_mode = DepthMode::Test;
             key.blend = Blend::Alpha;
             list.set_pipeline(pipelines.get(device, lit_sprite, &key)?);
-            let mut first = 0;
+            let mut bound_vb: usize = usize::MAX;
             for run in &overlays.lit_runs {
                 if let Some(e) = &run.event
                     && !capture.record(|| e.clone())
                 {
                     continue;
                 }
+                match &run.buffer {
+                    Some(buf) => {
+                        let ptr = Arc::as_ptr(buf) as usize;
+                        if bound_vb != ptr {
+                            list.set_vertex_buffer(0, buf, 0);
+                            bound_vb = ptr;
+                        }
+                    }
+                    None => {
+                        if bound_vb != 0 {
+                            list.set_vertex_data(0, bytemuck::cast_slice(&overlays.lit_verts))?;
+                            bound_vb = 0;
+                        }
+                    }
+                }
                 let mut o = ObjectCb::zeroed();
+                o.world = cb::mat(&run.model);
                 o.tint = [
                     run.layer,
                     run.caster,
@@ -362,13 +478,15 @@ pub(super) fn draw_overlays<B: OwnBackend>(
                 list.set_resources(&binds)?;
                 // The shader's sampler is `s2`.
                 list.set_samplers(&[run.sampler; 3])?;
-                list.draw_from(run.count, 1, first, 0);
+                list.draw_from(run.count, 1, run.first, 0);
                 stats.draw_calls += 1;
-                first += run.count;
             }
         }
         // Additive volumetric 2D light beams & shadows.
         if !l.volumetric_verts.is_empty() {
+            let mut o = ObjectCb::zeroed();
+            o.world = cb::mat(&Mat4::IDENTITY);
+            list.set_constants(1, bytemuck::bytes_of(&o))?;
             list.set_vertex_data(0, bytemuck::cast_slice(&l.volumetric_verts))?;
             let mut key =
                 PipelineKey::with_id(volumetric_light_2d.id, VertexKind::Sprite, Some(main_format), Some(DEPTH_FORMAT));
@@ -382,28 +500,49 @@ pub(super) fn draw_overlays<B: OwnBackend>(
             list.draw_from(l.volumetric_verts.len() as u32, 1, 0, 0);
             stats.draw_calls += 1;
         }
-    } else if !sprites_verts.is_empty() {
-        list.set_vertex_data(0, bytemuck::cast_slice(sprites_verts))?;
+    } else if !overlays.sprite_runs.is_empty() {
         let mut key = PipelineKey::with_id(sprite.id, VertexKind::Particle, Some(main_format), Some(DEPTH_FORMAT));
         (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
         key.cull = rhi::Cull::None;
         key.depth_mode = DepthMode::Test;
         key.blend = Blend::Alpha;
         list.set_pipeline(pipelines.get(device, sprite, &key)?);
-        let mut first = 0;
-        for (view, sampler, count, event) in &overlays.sprite_runs {
-            if let Some(e) = event
+        let mut bound_vb: usize = usize::MAX;
+        let mut last_model: Option<Mat4> = None;
+        for run in &overlays.sprite_runs {
+            if let Some(e) = &run.event
                 && !capture.record(|| e.clone())
             {
                 continue;
             }
-            let view = view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or("a texture of another renderer")?;
+            match &run.buffer {
+                Some(buf) => {
+                    let ptr = Arc::as_ptr(buf) as usize;
+                    if bound_vb != ptr {
+                        list.set_vertex_buffer(0, buf, 0);
+                        bound_vb = ptr;
+                    }
+                }
+                None => {
+                    if bound_vb != 0 {
+                        list.set_vertex_data(0, bytemuck::cast_slice(sprites_verts))?;
+                        bound_vb = 0;
+                    }
+                }
+            }
+            if last_model != Some(run.model) {
+                let mut o = ObjectCb::zeroed();
+                o.world = cb::mat(&run.model);
+                list.set_constants(1, bytemuck::bytes_of(&o))?;
+                last_model = Some(run.model);
+            }
+            let view =
+                run.view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or("a texture of another renderer")?;
             list.set_resources(&[Bind::Texture(view)])?;
             // The shader's sampler is `s2`.
-            list.set_samplers(&[*sampler; 3])?;
-            list.draw_from(*count, 1, first, 0);
+            list.set_samplers(&[run.sampler; 3])?;
+            list.draw_from(run.count, 1, run.first, 0);
             stats.draw_calls += 1;
-            first += count;
         }
     }
     // Particle systems: a billboard per instance, depth tested but not written.
@@ -430,7 +569,7 @@ pub(super) fn draw_overlays<B: OwnBackend>(
             stats.draw_calls += 1;
         }
     }
-    // Visual effects, after the particle systems: quads from the particle buffer, or a mesh per particle.
+    // Visual effects, after the particle systems: compacted live quads or meshes drawn via GPU indirect args.
     for run in &overlays.effect_runs {
         if let Some(e) = &run.event
             && !capture.record(|| e.clone())
@@ -451,9 +590,7 @@ pub(super) fn draw_overlays<B: OwnBackend>(
         binds[5] = Bind::Buffer(&run.buffer, super::super::effects::particle_range(run.capacity));
         let view = run.view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or("a texture of another renderer")?;
         binds[6] = Bind::Texture(view);
-        if let Some((sort, entries)) = &run.sort {
-            binds[7] = Bind::Buffer(sort, super::super::effects::sort_range(*entries));
-        }
+        binds[7] = Bind::Buffer(&run.sort.0, super::super::effects::sort_range(run.sort.1));
         list.set_resources(&binds)?;
         // The effect's sampler is `s6`.
         list.set_samplers(&[clamped_sampler; 7])?;
@@ -461,9 +598,12 @@ pub(super) fn draw_overlays<B: OwnBackend>(
             Some(m) => {
                 list.set_vertex_buffer(0, &m.vb, m.vb_offset());
                 list.set_index_buffer(&m.ib, m.ib_offset(), true);
-                list.draw_indexed(m.indices, run.capacity, 0, 0, 0);
+                list.draw_indexed_indirect(&run.indirect, 0);
             }
-            None => list.draw_from(run.capacity * 6, 1, 0, 0),
+            None => {
+                list.set_index_buffer(&run.quad_ib, 0, true);
+                list.draw_indexed_indirect(&run.indirect, 0);
+            }
         }
         stats.draw_calls += 1;
     }

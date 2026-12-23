@@ -19,7 +19,7 @@ use zengine_scene::{INSTANCE_CHUNK, Scene, SceneSettings};
 use zengine_tilemap::{Resolved, cached_cells, library};
 
 use super::{LightInfo, ViewParams};
-use crate::sprites::{LodState, sorting_layer_index};
+use crate::sprites::LodState;
 
 /// Snapshot of one entity instance batch (for motion vectors and real-time GI raytracing).
 pub(crate) struct WorldInstanceBatch {
@@ -110,6 +110,7 @@ pub(crate) struct WorldParticleSystem {
     pub go: ObjectId,
     pub layer: i32,
     pub world: Mat4,
+    pub bounds: Aabb,
     pub texture: String,
     pub size_end: f32,
     pub world_space: bool,
@@ -285,12 +286,23 @@ impl RenderWorld {
                 continue;
             }
             let layer = scene.get(go).map_or(0, |g| g.layer);
+            let world = scene.local_to_world(go);
             let mut particles = self.particle_pool.pop().unwrap_or_default();
             particles.extend_from_slice(&sys.particles);
+            let max_size_mul = sys.size_end.max(1.0);
+            let mut bounds = Aabb::default();
+            for p in &particles {
+                let c = if sys.world_space { p.position } else { world.transform_point(p.position) };
+                let r = 0.71 * p.size.abs() * max_size_mul;
+                let ext = Vec3::new(r, r, r);
+                bounds.encapsulate_point(c - ext);
+                bounds.encapsulate_point(c + ext);
+            }
             self.particles.push(WorldParticleSystem {
                 go,
                 layer,
-                world: scene.local_to_world(go),
+                world,
+                bounds,
                 texture: sys.texture.clone(),
                 size_end: sys.size_end,
                 world_space: sys.world_space,
@@ -869,6 +881,9 @@ impl RenderWorld {
             return Vec::new();
         }
         type Sort2dKey = (i32, i32, i32, i32, u32, u32);
+        let layer_map: FastMap<&str, i32> =
+            vp.sorting_layers.iter().enumerate().map(|(i, s)| (s.as_str(), i as i32 + 1)).collect();
+        let layer_of = |name: &str| layer_map.get(name).copied().unwrap_or(0);
         let mut items: Vec<(usize, Sort2dKey)> = Vec::with_capacity(self.items_2d.len());
         for (idx, it) in self.items_2d.iter().enumerate() {
             let dist = match vp.transparency_sort_mode {
@@ -876,9 +891,9 @@ impl RenderWorld {
                 3 => it.pos.dot(vp.transparency_sort_axis),
                 _ => (it.pos - cam_pos).dot(cam_fwd),
             };
-            let layer = sorting_layer_index(&vp.sorting_layers, &it.sorting_layer);
+            let layer = layer_of(&it.sorting_layer);
             let (gl, go) = match &it.sorting_group {
-                Some((sg_layer, sg_order)) => (sorting_layer_index(&vp.sorting_layers, sg_layer), *sg_order),
+                Some((sg_layer, sg_order)) => (layer_of(sg_layer), *sg_order),
                 None => (layer, it.sorting_order),
             };
             let back_to_front = {

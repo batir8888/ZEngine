@@ -97,13 +97,22 @@ const TERRAIN_SPLAT_SHADER: &str = r#"Shader "ZEngine/TerrainSplat" {
             float2 uv0;
             float2 uv1;
             float2 uv2;
-            float ang0;
-            float ang1;
-            float ang2;
+            float2 cs0;
+            float2 cs1;
+            float2 cs2;
             float3 w;
         };
 
-        TerrainLattice ComputeTerrainLattice(float2 uv) {
+        float2 TerrainRotCS(float2 v, float2 cs) {
+            return float2(v.x * cs.x - v.y * cs.y, v.x * cs.y + v.y * cs.x);
+        }
+
+        float2 TerrainRotInvCS(float2 v, float2 cs) {
+            return float2(v.x * cs.x + v.y * cs.y, -v.x * cs.y + v.y * cs.x);
+        }
+
+        // Hex-lattice anti-tiling with cached (cos, sin) and pruned negligible weights (backlog G-15.2).
+        TerrainLattice ComputeTerrainLattice(float2 uv, float strength) {
             float2 skewed = float2(uv.x + 0.57735027 * uv.y, 1.15470054 * uv.y);
             float2 baseId = floor(skewed);
             float2 f = frac(skewed);
@@ -115,21 +124,71 @@ const TERRAIN_SPLAT_SHADER: &str = r#"Shader "ZEngine/TerrainSplat" {
                 ? float3(1.0 - f.x, f.x - f.y, f.y)
                 : float3(1.0 - f.y, f.y - f.x, f.x);
             bw = bw * bw * bw;
+            bw = bw * step(0.01, bw);
             bw /= max(bw.x + bw.y + bw.z, 1e-5);
 
             float2 h0 = TerrainHash22(v0);
             float2 h1 = TerrainHash22(v1);
             float2 h2 = TerrainHash22(v2);
 
+            float s0, c0, s1, c1, s2, c2;
+            sincos(h0.x * 6.2831853 * strength, s0, c0);
+            sincos(h1.x * 6.2831853 * strength, s1, c1);
+            sincos(h2.x * 6.2831853 * strength, s2, c2);
+
             TerrainLattice L;
-            L.ang0 = h0.x * 6.2831853;
-            L.ang1 = h1.x * 6.2831853;
-            L.ang2 = h2.x * 6.2831853;
-            L.uv0 = TerrainRotate2D(uv, L.ang0) + h0;
-            L.uv1 = TerrainRotate2D(uv, L.ang1) + h1;
-            L.uv2 = TerrainRotate2D(uv, L.ang2) + h2;
+            L.cs0 = float2(c0, s0);
+            L.cs1 = float2(c1, s1);
+            L.cs2 = float2(c2, s2);
+            L.uv0 = TerrainRotCS(uv, L.cs0) + h0 * strength;
+            L.uv1 = TerrainRotCS(uv, L.cs1) + h1 * strength;
+            L.uv2 = TerrainRotCS(uv, L.cs2) + h2 * strength;
             L.w = bw;
             return L;
+        }
+
+        void SampleTerrainLayer(
+            Texture2D albTex, SamplerState albSam, Texture2D nrmTex, SamplerState nrmSam,
+            float2 uv, float2 dx, float2 dy, float antiTiling, float macroScale, float macroStrength,
+            out float3 a, out float3 n
+        ) {
+            if (antiTiling > 1e-3) {
+                TerrainLattice L = ComputeTerrainLattice(uv, antiTiling);
+                a = float3(0.0, 0.0, 0.0);
+                float3 sn = float3(0.0, 0.0, 0.0);
+                if (L.w.x > 0.0) {
+                    float2 rx = TerrainRotCS(dx, L.cs0);
+                    float2 ry = TerrainRotCS(dy, L.cs0);
+                    a += albTex.SampleGrad(albSam, L.uv0, rx, ry).rgb * L.w.x;
+                    float3 n0 = DecodeTerrainNormal(nrmTex.SampleGrad(nrmSam, L.uv0, rx, ry).xyz);
+                    n0.xy = TerrainRotInvCS(n0.xy, L.cs0);
+                    sn += n0 * L.w.x;
+                }
+                if (L.w.y > 0.0) {
+                    float2 rx = TerrainRotCS(dx, L.cs1);
+                    float2 ry = TerrainRotCS(dy, L.cs1);
+                    a += albTex.SampleGrad(albSam, L.uv1, rx, ry).rgb * L.w.y;
+                    float3 n1 = DecodeTerrainNormal(nrmTex.SampleGrad(nrmSam, L.uv1, rx, ry).xyz);
+                    n1.xy = TerrainRotInvCS(n1.xy, L.cs1);
+                    sn += n1 * L.w.y;
+                }
+                if (L.w.z > 0.0) {
+                    float2 rx = TerrainRotCS(dx, L.cs2);
+                    float2 ry = TerrainRotCS(dy, L.cs2);
+                    a += albTex.SampleGrad(albSam, L.uv2, rx, ry).rgb * L.w.z;
+                    float3 n2 = DecodeTerrainNormal(nrmTex.SampleGrad(nrmSam, L.uv2, rx, ry).xyz);
+                    n2.xy = TerrainRotInvCS(n2.xy, L.cs2);
+                    sn += n2 * L.w.z;
+                }
+                n = normalize(sn);
+            } else {
+                a = albTex.SampleGrad(albSam, uv, dx, dy).rgb;
+                n = DecodeTerrainNormal(nrmTex.SampleGrad(nrmSam, uv, dx, dy).xyz);
+            }
+            if (macroStrength > 1e-3) {
+                float3 ma = albTex.SampleGrad(albSam, uv * macroScale + float2(0.37, 0.71), dx * macroScale, dy * macroScale).rgb;
+                a = lerp(a, ma, 0.5 * macroStrength);
+            }
         }
 
         void SampleTerrainSurface(VSOut i, out float3 albedo, out float3 worldN, out float rough, out float metal) {
@@ -155,6 +214,8 @@ const TERRAIN_SPLAT_SHADER: &str = r#"Shader "ZEngine/TerrainSplat" {
                 float hMask = smoothstep(h0, h1, h01) * heightAmt;
                 w = lerp(w, TerrainLayerMask(_HeightParams.w), hMask);
             }
+            // Drop negligible (<1%) bleed weights before sampling layers to avoid redundant texture taps.
+            w *= step(0.01, w);
             float wNorm = w.r + w.g + w.b + w.a;
             w = wNorm > 1e-4 ? (w / wNorm) : float4(1.0, 0.0, 0.0, 0.0);
 
@@ -174,138 +235,31 @@ const TERRAIN_SPLAT_SHADER: &str = r#"Shader "ZEngine/TerrainSplat" {
             albedo = float3(0.0, 0.0, 0.0);
             float3 tsN = float3(0.0, 0.0, 0.0);
 
-            if (w.r > 1e-4) {
-                float3 a = float3(0.0, 0.0, 0.0);
-                float3 n = float3(0.0, 0.0, 1.0);
-                if (antiTiling > 1e-4) {
-                    TerrainLattice L = ComputeTerrainLattice(uv0);
-                    float3 sa = _Layer0Albedo.SampleGrad(sampler_Layer0Albedo, L.uv0, TerrainRotate2D(dx0, L.ang0), TerrainRotate2D(dy0, L.ang0)).rgb * L.w.x
-                              + _Layer0Albedo.SampleGrad(sampler_Layer0Albedo, L.uv1, TerrainRotate2D(dx0, L.ang1), TerrainRotate2D(dy0, L.ang1)).rgb * L.w.y
-                              + _Layer0Albedo.SampleGrad(sampler_Layer0Albedo, L.uv2, TerrainRotate2D(dx0, L.ang2), TerrainRotate2D(dy0, L.ang2)).rgb * L.w.z;
-                    float3 n0 = DecodeTerrainNormal(_Layer0Normal.SampleGrad(sampler_Layer0Normal, L.uv0, TerrainRotate2D(dx0, L.ang0), TerrainRotate2D(dy0, L.ang0)).xyz);
-                    float3 n1 = DecodeTerrainNormal(_Layer0Normal.SampleGrad(sampler_Layer0Normal, L.uv1, TerrainRotate2D(dx0, L.ang1), TerrainRotate2D(dy0, L.ang1)).xyz);
-                    float3 n2 = DecodeTerrainNormal(_Layer0Normal.SampleGrad(sampler_Layer0Normal, L.uv2, TerrainRotate2D(dx0, L.ang2), TerrainRotate2D(dy0, L.ang2)).xyz);
-                    n0.xy = TerrainRotate2D(n0.xy, -L.ang0);
-                    n1.xy = TerrainRotate2D(n1.xy, -L.ang1);
-                    n2.xy = TerrainRotate2D(n2.xy, -L.ang2);
-                    float3 sn = normalize(n0 * L.w.x + n1 * L.w.y + n2 * L.w.z);
-                    if (antiTiling < 0.9999) {
-                        a = lerp(_Layer0Albedo.SampleGrad(sampler_Layer0Albedo, uv0, dx0, dy0).rgb, sa, antiTiling);
-                        n = normalize(lerp(DecodeTerrainNormal(_Layer0Normal.SampleGrad(sampler_Layer0Normal, uv0, dx0, dy0).xyz), sn, antiTiling));
-                    } else {
-                        a = sa;
-                        n = sn;
-                    }
-                } else {
-                    a = _Layer0Albedo.SampleGrad(sampler_Layer0Albedo, uv0, dx0, dy0).rgb;
-                    n = DecodeTerrainNormal(_Layer0Normal.SampleGrad(sampler_Layer0Normal, uv0, dx0, dy0).xyz);
-                }
-                if (macroStrength > 1e-4) {
-                    float3 ma = _Layer0Albedo.SampleGrad(sampler_Layer0Albedo, uv0 * macroScale + float2(0.37, 0.71), dx0 * macroScale, dy0 * macroScale).rgb;
-                    a = lerp(a, lerp(a, ma, 0.5), macroStrength);
-                }
+            if (w.r > 0.0) {
+                float3 a, n;
+                SampleTerrainLayer(_Layer0Albedo, sampler_Layer0Albedo, _Layer0Normal, sampler_Layer0Normal,
+                    uv0, dx0, dy0, antiTiling, macroScale, macroStrength, a, n);
                 albedo += a * w.r;
                 tsN += n * w.r;
             }
-
-            if (w.g > 1e-4) {
-                float3 a = float3(0.0, 0.0, 0.0);
-                float3 n = float3(0.0, 0.0, 1.0);
-                if (antiTiling > 1e-4) {
-                    TerrainLattice L = ComputeTerrainLattice(uv1);
-                    float3 sa = _Layer1Albedo.SampleGrad(sampler_Layer1Albedo, L.uv0, TerrainRotate2D(dx1, L.ang0), TerrainRotate2D(dy1, L.ang0)).rgb * L.w.x
-                              + _Layer1Albedo.SampleGrad(sampler_Layer1Albedo, L.uv1, TerrainRotate2D(dx1, L.ang1), TerrainRotate2D(dy1, L.ang1)).rgb * L.w.y
-                              + _Layer1Albedo.SampleGrad(sampler_Layer1Albedo, L.uv2, TerrainRotate2D(dx1, L.ang2), TerrainRotate2D(dy1, L.ang2)).rgb * L.w.z;
-                    float3 n0 = DecodeTerrainNormal(_Layer1Normal.SampleGrad(sampler_Layer1Normal, L.uv0, TerrainRotate2D(dx1, L.ang0), TerrainRotate2D(dy1, L.ang0)).xyz);
-                    float3 n1 = DecodeTerrainNormal(_Layer1Normal.SampleGrad(sampler_Layer1Normal, L.uv1, TerrainRotate2D(dx1, L.ang1), TerrainRotate2D(dy1, L.ang1)).xyz);
-                    float3 n2 = DecodeTerrainNormal(_Layer1Normal.SampleGrad(sampler_Layer1Normal, L.uv2, TerrainRotate2D(dx1, L.ang2), TerrainRotate2D(dy1, L.ang2)).xyz);
-                    n0.xy = TerrainRotate2D(n0.xy, -L.ang0);
-                    n1.xy = TerrainRotate2D(n1.xy, -L.ang1);
-                    n2.xy = TerrainRotate2D(n2.xy, -L.ang2);
-                    float3 sn = normalize(n0 * L.w.x + n1 * L.w.y + n2 * L.w.z);
-                    if (antiTiling < 0.9999) {
-                        a = lerp(_Layer1Albedo.SampleGrad(sampler_Layer1Albedo, uv1, dx1, dy1).rgb, sa, antiTiling);
-                        n = normalize(lerp(DecodeTerrainNormal(_Layer1Normal.SampleGrad(sampler_Layer1Normal, uv1, dx1, dy1).xyz), sn, antiTiling));
-                    } else {
-                        a = sa;
-                        n = sn;
-                    }
-                } else {
-                    a = _Layer1Albedo.SampleGrad(sampler_Layer1Albedo, uv1, dx1, dy1).rgb;
-                    n = DecodeTerrainNormal(_Layer1Normal.SampleGrad(sampler_Layer1Normal, uv1, dx1, dy1).xyz);
-                }
-                if (macroStrength > 1e-4) {
-                    float3 ma = _Layer1Albedo.SampleGrad(sampler_Layer1Albedo, uv1 * macroScale + float2(0.37, 0.71), dx1 * macroScale, dy1 * macroScale).rgb;
-                    a = lerp(a, lerp(a, ma, 0.5), macroStrength);
-                }
+            if (w.g > 0.0) {
+                float3 a, n;
+                SampleTerrainLayer(_Layer1Albedo, sampler_Layer1Albedo, _Layer1Normal, sampler_Layer1Normal,
+                    uv1, dx1, dy1, antiTiling, macroScale, macroStrength, a, n);
                 albedo += a * w.g;
                 tsN += n * w.g;
             }
-
-            if (w.b > 1e-4) {
-                float3 a = float3(0.0, 0.0, 0.0);
-                float3 n = float3(0.0, 0.0, 1.0);
-                if (antiTiling > 1e-4) {
-                    TerrainLattice L = ComputeTerrainLattice(uv2);
-                    float3 sa = _Layer2Albedo.SampleGrad(sampler_Layer2Albedo, L.uv0, TerrainRotate2D(dx2, L.ang0), TerrainRotate2D(dy2, L.ang0)).rgb * L.w.x
-                              + _Layer2Albedo.SampleGrad(sampler_Layer2Albedo, L.uv1, TerrainRotate2D(dx2, L.ang1), TerrainRotate2D(dy2, L.ang1)).rgb * L.w.y
-                              + _Layer2Albedo.SampleGrad(sampler_Layer2Albedo, L.uv2, TerrainRotate2D(dx2, L.ang2), TerrainRotate2D(dy2, L.ang2)).rgb * L.w.z;
-                    float3 n0 = DecodeTerrainNormal(_Layer2Normal.SampleGrad(sampler_Layer2Normal, L.uv0, TerrainRotate2D(dx2, L.ang0), TerrainRotate2D(dy2, L.ang0)).xyz);
-                    float3 n1 = DecodeTerrainNormal(_Layer2Normal.SampleGrad(sampler_Layer2Normal, L.uv1, TerrainRotate2D(dx2, L.ang1), TerrainRotate2D(dy2, L.ang1)).xyz);
-                    float3 n2 = DecodeTerrainNormal(_Layer2Normal.SampleGrad(sampler_Layer2Normal, L.uv2, TerrainRotate2D(dx2, L.ang2), TerrainRotate2D(dy2, L.ang2)).xyz);
-                    n0.xy = TerrainRotate2D(n0.xy, -L.ang0);
-                    n1.xy = TerrainRotate2D(n1.xy, -L.ang1);
-                    n2.xy = TerrainRotate2D(n2.xy, -L.ang2);
-                    float3 sn = normalize(n0 * L.w.x + n1 * L.w.y + n2 * L.w.z);
-                    if (antiTiling < 0.9999) {
-                        a = lerp(_Layer2Albedo.SampleGrad(sampler_Layer2Albedo, uv2, dx2, dy2).rgb, sa, antiTiling);
-                        n = normalize(lerp(DecodeTerrainNormal(_Layer2Normal.SampleGrad(sampler_Layer2Normal, uv2, dx2, dy2).xyz), sn, antiTiling));
-                    } else {
-                        a = sa;
-                        n = sn;
-                    }
-                } else {
-                    a = _Layer2Albedo.SampleGrad(sampler_Layer2Albedo, uv2, dx2, dy2).rgb;
-                    n = DecodeTerrainNormal(_Layer2Normal.SampleGrad(sampler_Layer2Normal, uv2, dx2, dy2).xyz);
-                }
-                if (macroStrength > 1e-4) {
-                    float3 ma = _Layer2Albedo.SampleGrad(sampler_Layer2Albedo, uv2 * macroScale + float2(0.37, 0.71), dx2 * macroScale, dy2 * macroScale).rgb;
-                    a = lerp(a, lerp(a, ma, 0.5), macroStrength);
-                }
+            if (w.b > 0.0) {
+                float3 a, n;
+                SampleTerrainLayer(_Layer2Albedo, sampler_Layer2Albedo, _Layer2Normal, sampler_Layer2Normal,
+                    uv2, dx2, dy2, antiTiling, macroScale, macroStrength, a, n);
                 albedo += a * w.b;
                 tsN += n * w.b;
             }
-
-            if (w.a > 1e-4) {
-                float3 a = float3(0.0, 0.0, 0.0);
-                float3 n = float3(0.0, 0.0, 1.0);
-                if (antiTiling > 1e-4) {
-                    TerrainLattice L = ComputeTerrainLattice(uv3);
-                    float3 sa = _Layer3Albedo.SampleGrad(sampler_Layer3Albedo, L.uv0, TerrainRotate2D(dx3, L.ang0), TerrainRotate2D(dy3, L.ang0)).rgb * L.w.x
-                              + _Layer3Albedo.SampleGrad(sampler_Layer3Albedo, L.uv1, TerrainRotate2D(dx3, L.ang1), TerrainRotate2D(dy3, L.ang1)).rgb * L.w.y
-                              + _Layer3Albedo.SampleGrad(sampler_Layer3Albedo, L.uv2, TerrainRotate2D(dx3, L.ang2), TerrainRotate2D(dy3, L.ang2)).rgb * L.w.z;
-                    float3 n0 = DecodeTerrainNormal(_Layer3Normal.SampleGrad(sampler_Layer3Normal, L.uv0, TerrainRotate2D(dx3, L.ang0), TerrainRotate2D(dy3, L.ang0)).xyz);
-                    float3 n1 = DecodeTerrainNormal(_Layer3Normal.SampleGrad(sampler_Layer3Normal, L.uv1, TerrainRotate2D(dx3, L.ang1), TerrainRotate2D(dy3, L.ang1)).xyz);
-                    float3 n2 = DecodeTerrainNormal(_Layer3Normal.SampleGrad(sampler_Layer3Normal, L.uv2, TerrainRotate2D(dx3, L.ang2), TerrainRotate2D(dy3, L.ang2)).xyz);
-                    n0.xy = TerrainRotate2D(n0.xy, -L.ang0);
-                    n1.xy = TerrainRotate2D(n1.xy, -L.ang1);
-                    n2.xy = TerrainRotate2D(n2.xy, -L.ang2);
-                    float3 sn = normalize(n0 * L.w.x + n1 * L.w.y + n2 * L.w.z);
-                    if (antiTiling < 0.9999) {
-                        a = lerp(_Layer3Albedo.SampleGrad(sampler_Layer3Albedo, uv3, dx3, dy3).rgb, sa, antiTiling);
-                        n = normalize(lerp(DecodeTerrainNormal(_Layer3Normal.SampleGrad(sampler_Layer3Normal, uv3, dx3, dy3).xyz), sn, antiTiling));
-                    } else {
-                        a = sa;
-                        n = sn;
-                    }
-                } else {
-                    a = _Layer3Albedo.SampleGrad(sampler_Layer3Albedo, uv3, dx3, dy3).rgb;
-                    n = DecodeTerrainNormal(_Layer3Normal.SampleGrad(sampler_Layer3Normal, uv3, dx3, dy3).xyz);
-                }
-                if (macroStrength > 1e-4) {
-                    float3 ma = _Layer3Albedo.SampleGrad(sampler_Layer3Albedo, uv3 * macroScale + float2(0.37, 0.71), dx3 * macroScale, dy3 * macroScale).rgb;
-                    a = lerp(a, lerp(a, ma, 0.5), macroStrength);
-                }
+            if (w.a > 0.0) {
+                float3 a, n;
+                SampleTerrainLayer(_Layer3Albedo, sampler_Layer3Albedo, _Layer3Normal, sampler_Layer3Normal,
+                    uv3, dx3, dy3, antiTiling, macroScale, macroStrength, a, n);
                 albedo += a * w.a;
                 tsN += n * w.a;
             }

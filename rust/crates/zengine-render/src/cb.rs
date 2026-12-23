@@ -338,7 +338,10 @@ pub fn gamma_to_linear(c: f32) -> f32 {
     if c.is_nan() || c <= 0.0 {
         return 0.0;
     }
-    if c >= 1.0 {
+    if c == 1.0 {
+        return 1.0;
+    }
+    if c > 1.0 {
         return c.powf(2.2);
     }
     let x = c * STEPS as f32;

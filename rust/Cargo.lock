@@ -4418,6 +4418,7 @@ dependencies = [
  "zengine-basisu",
  "zengine-core",
  "zengine-math",
+ "zengine-platform",
  "zengine-scene",
 ]
 

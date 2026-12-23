@@ -897,20 +897,40 @@ pub(in super::super) fn custom_binds<'a, B: OwnBackend>(
     Ok((binds, table))
 }
 
-/// A sky image as a texture with its mips; None for an empty one.
-pub(super) fn sky_texture<B: OwnBackend>(device: &B::Device, image: &SkyImage) -> Result<Option<View>, String> {
+/// Reusable GPU texture for the automatic sky atmosphere (avoids recreating the texture and submitting an extra
+/// command list every time the sun moves, backlog G-15.5).
+pub(super) struct SkyGpuTexture<B: OwnBackend> {
+    texture: B::Texture,
+    view: View,
+    width: u32,
+    height: u32,
+    mips: u32,
+}
+
+/// Uploads `image` into a reusable GPU sky texture on the frame's `list` (no extra `device.submit`).
+pub(super) fn sky_texture<B: OwnBackend>(
+    cache: &mut Option<SkyGpuTexture<B>>,
+    device: &B::Device,
+    list: &mut B::CommandList,
+    image: &SkyImage,
+) -> Result<Option<View>, String> {
     if image.mips.is_empty() {
         return Ok(None);
     }
-    let mut desc = TextureDesc::d2(image.width, image.height, Format::Rgba16Float, Usage::SAMPLED);
-    desc.mips = image.mips.len() as u32;
-    let texture = device.create_texture(&desc)?;
-    let mut list = device.command_list()?;
-    for (level, bytes) in image.mips.iter().enumerate() {
-        list.write_texture(&texture, level as u32, 0, bytes)?;
+    let mips = image.mips.len() as u32;
+    let need_new = cache.as_ref().is_none_or(|c| c.width != image.width || c.height != image.height || c.mips != mips);
+    if need_new {
+        let mut desc = TextureDesc::d2(image.width, image.height, Format::Rgba16Float, Usage::SAMPLED);
+        desc.mips = mips;
+        let texture = device.create_texture(&desc)?;
+        let view = View::own(Arc::new(device.create_view(&texture, &whole(&desc))?));
+        *cache = Some(SkyGpuTexture { texture, view, width: image.width, height: image.height, mips });
     }
-    device.submit(list)?;
-    Ok(Some(View::own(Arc::new(device.create_view(&texture, &whole(&desc))?))))
+    let slot = cache.as_ref().expect("made");
+    for (level, bytes) in image.mips.iter().enumerate() {
+        list.write_texture(&slot.texture, level as u32, 0, bytes)?;
+    }
+    Ok(Some(slot.view.clone()))
 }
 
 /// A lightmapped renderer's mesh on the GPU: the split vertices and the lightmap UVs (the second stream), placed in a

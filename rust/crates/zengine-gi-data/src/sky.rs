@@ -143,6 +143,8 @@ fn radical_inverse_vdc(mut bits: u32) -> f32 {
 }
 
 /// GGX-prefiltered equirectangular mip level for `roughness` in (0, 1], reading from the base mip chain.
+/// Precomputes Hammersley local-space sample vectors + mip indices once and parallelizes rows across `JobSystem`
+/// (backlog G-15.5).
 fn prefilter_ggx_level(chain: &[(Vec<Rgb>, usize, usize)], nw: usize, nh: usize, roughness: f32) -> Vec<Rgb> {
     let a = (roughness * roughness).max(1e-3);
     let a2 = a * a;
@@ -156,36 +158,43 @@ fn prefilter_ggx_level(chain: &[(Vec<Rgb>, usize, usize)], nw: usize, nh: usize,
     let (base_w, base_h) = (chain[0].1, chain[0].2);
     let src_max_mip = (chain.len() - 1) as f32;
     let sa_texel = 4.0 * std::f32::consts::PI / (base_w * base_h).max(1) as f32;
+    // All sample-space directions and source mip levels depend only on (i, roughness, base_size), not on texel (x, y).
+    let pre: Vec<(f32, f32, f32, usize)> = (0..samples)
+        .map(|i| {
+            let u1 = i as f32 / samples as f32;
+            let u2 = radical_inverse_vdc(i);
+            let (s_phi, c_phi) = (std::f32::consts::TAU * u1).sin_cos();
+            let cos_theta = ((1.0 - u2) / (1.0 + (a2 - 1.0) * u2)).max(0.0).sqrt();
+            let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+            let ndh = cos_theta.max(1e-4);
+            let d_denom = ndh * ndh * (a2 - 1.0) + 1.0;
+            let ndf = a2 / (std::f32::consts::PI * d_denom * d_denom).max(1e-6);
+            let pdf = (ndf * 0.25).max(1e-5);
+            let sa_sample = 1.0 / (samples as f32 * pdf).max(1e-6);
+            let mip = (0.5 * (sa_sample / sa_texel).log2()).clamp(0.0, src_max_mip) as usize;
+            (c_phi * sin_theta, s_phi * sin_theta, cos_theta, mip)
+        })
+        .collect();
     let mut out = vec![[0.0f32; 3]; nw * nh];
-    for y in 0..nh {
-        for x in 0..nw {
+    let out_ptr = out.as_mut_ptr() as usize;
+    let pre_ref = &pre;
+    zengine_platform::JobSystem::get().parallel_for(nh, move |y| {
+        // SAFETY: each row `y` owns the strictly disjoint slice `out[y * nw .. (y + 1) * nw]`.
+        let row = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut Rgb).add(y * nw), nw) };
+        for (x, pixel) in row.iter_mut().enumerate() {
             let n = direction(x, y, nw, nh);
             let up = if n.y.abs() < 0.999 { Vec3::UP } else { Vec3::RIGHT };
             let tangent = up.cross(n).normalize();
             let bitangent = n.cross(tangent);
             let mut sum = [0.0f32; 3];
             let mut total_w = 0.0f32;
-            for i in 0..samples {
-                let u1 = i as f32 / samples as f32;
-                let u2 = radical_inverse_vdc(i);
-                let phi = std::f32::consts::TAU * u1;
-                let cos_theta = ((1.0 - u2) / (1.0 + (a2 - 1.0) * u2)).max(0.0).sqrt();
-                let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
-                let hx = phi.cos() * sin_theta;
-                let hy = phi.sin() * sin_theta;
-                let hz = cos_theta;
-                let h = (tangent * hx + bitangent * hy + n * hz).normalize();
-                let ndh = cos_theta.max(1e-4);
-                let l = (h * (2.0 * ndh) - n).normalize();
+            for &(hx, hy, hz, mip) in pre_ref {
+                let h = tangent * hx + bitangent * hy + n * hz;
+                let l = h * (2.0 * hz) - n;
                 let ndl = n.dot(l);
                 if ndl <= 0.0 {
                     continue;
                 }
-                let d_denom = ndh * ndh * (a2 - 1.0) + 1.0;
-                let ndf = a2 / (std::f32::consts::PI * d_denom * d_denom).max(1e-6);
-                let pdf = (ndf * ndh / (4.0 * ndh)).max(1e-5);
-                let sa_sample = 1.0 / (samples as f32 * pdf).max(1e-6);
-                let mip = (0.5 * (sa_sample / sa_texel).log2()).clamp(0.0, src_max_mip) as usize;
                 let (src, sw, sh) = (&chain[mip].0, chain[mip].1, chain[mip].2);
                 let c = sample_equirect(src, sw, sh, l);
                 for k in 0..3 {
@@ -193,9 +202,9 @@ fn prefilter_ggx_level(chain: &[(Vec<Rgb>, usize, usize)], nw: usize, nh: usize,
                 }
                 total_w += ndl;
             }
-            out[y * nw + x] = if total_w > 1e-5 { sum.map(|v| v / total_w) } else { [0.0; 3] };
+            *pixel = if total_w > 1e-5 { sum.map(|v| v / total_w) } else { [0.0; 3] };
         }
-    }
+    });
     out
 }
 
@@ -264,12 +273,15 @@ impl SkyImage {
         let (w, h) = (SKY_WIDTH as usize, SKY_HEIGHT as usize);
         let to_sun = to_sun.normalize();
         let sun_lit = sun_transmittance(to_sun);
-        let mut pixels = Vec::with_capacity(w * h);
-        for y in 0..h {
-            for x in 0..w {
-                pixels.push(scattered(direction(x, y, w, h), to_sun, sun, sun_lit));
+        let mut pixels = vec![[0.0f32; 3]; w * h];
+        let ptr = pixels.as_mut_ptr() as usize;
+        zengine_platform::JobSystem::get().parallel_for(h, move |y| {
+            // SAFETY: each row `y` owns the strictly disjoint slice `pixels[y * w .. (y + 1) * w]`.
+            let row = unsafe { std::slice::from_raw_parts_mut((ptr as *mut Rgb).add(y * w), w) };
+            for (x, pixel) in row.iter_mut().enumerate() {
+                *pixel = scattered(direction(x, y, w, h), to_sun, sun, sun_lit);
             }
-        }
+        });
         SkyImage::new(pixels, w, h, true)
     }
 

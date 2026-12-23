@@ -1,30 +1,58 @@
-//! The quads of the sprite pass, the same for every backend: SpriteRenderers and tilemaps in their 2D order, as
-//! triangle-list vertices and runs of one texture and filter. With 2D lights in view the same quads also go into a lit
-//! stream with their axes, sorting layers, shadow caster ids and normal maps.
+//! The quads of the sprite pass, the same for every backend: SpriteRenderers (dynamic stream) and Tilemaps (cached
+//! local-space chunks with retained GPU buffers) in exact 2D sorting order. Under 2D lights, sprites emit directly
+//! into the lit stream without duplicating the unlit vertex buffer (backlog G-15.3 / G-15.4).
 
 use std::sync::Arc;
 
-use zengine_assets::{AssetDatabase, Texture};
+use zengine_assets::{AssetDatabase, Material, Texture};
 use zengine_core::{FastMap, ObjectId};
-use zengine_math::{Aabb, Frustum, Vec3};
+use zengine_math::{Aabb, Frustum, Mat4, Vec3};
 
 use super::ViewParams;
-use super::lights2d::{LitBatch, lit_vertex, push_lit, world_axis};
+use super::lights2d::{Lights2dCache, LitBatch, push_lit, world_axis};
 use super::world::{RenderWorld, World2dKind};
 use crate::cb::{self, SpriteLitVertex, SpriteVertex};
-use crate::tilemaps::{self, SpriteBatch, TilemapCaches};
+use crate::tilemaps::{self, TilemapCaches, VisibleTileChunk};
 
 /// A SpriteRenderer's sprite reference and its texture.
 type SpriteTexture = (String, Option<Arc<Texture>>);
 
+/// Key identifying a cached local-space tilemap chunk in a backend's retained GPU vertex-buffer cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TileChunkId {
+    pub tr: ObjectId,
+    pub chunk_key: i64,
+    pub lit: bool,
+}
+
+/// One unlit 2D draw item in exact back-to-front 2D order: either a run from [`SpriteQuads::verts`] or a retained
+/// local-space tilemap chunk batch.
+pub(crate) enum UnlitDrawItem {
+    Dynamic { tex: Option<Arc<Texture>>, point: bool, first: u32, count: u32 },
+    TileChunk { chunk: TileChunkId, world: Mat4, tex: Option<Arc<Texture>>, point: bool, first: u32, count: u32 },
+}
+
+/// One 2D-lit draw item in exact back-to-front 2D order: either a run from [`LitQuads::verts`] or a retained
+/// local-space tilemap chunk batch.
+pub(super) enum LitDrawItem {
+    Dynamic { first: u32, batch: LitBatch },
+    TileChunk { chunk: TileChunkId, world: Mat4, first: u32, batch: LitBatch },
+}
+
 #[derive(Default)]
 pub(crate) struct SpriteQuads {
-    /// The quads of the last [`SpriteQuads::gather`], six vertices each.
+    /// Dynamic sprite quads of the last unlit [`SpriteQuads::gather`], six vertices each (empty when 2D lights are on).
     pub verts: Vec<SpriteVertex>,
-    /// Those vertices by runs of one texture and filter.
-    pub batches: Vec<SpriteBatch>,
+    /// Unlit draw sequence in exact 2D order (sprites and tilemap chunks interleaved).
+    pub items: Vec<UnlitDrawItem>,
     /// Sprite textures by SpriteRenderer component: (asset resolve epoch, component -> (reference, texture)).
     textures: (u64, FastMap<ObjectId, SpriteTexture>),
+    /// Cached sprite materials by reference: (asset resolve epoch, ref -> material).
+    materials: (u64, FastMap<String, Option<Arc<Material>>>),
+    /// Cached `sorting_layer_name -> index` lookup rebuilt only when project sorting layers change.
+    sorting_layers: (Vec<String>, FastMap<String, i32>),
+    /// Persistent static-frame cache for 2D polar shadow rows.
+    pub(super) lights2d_cache: Lights2dCache,
     tilemaps: TilemapCaches,
 }
 
@@ -33,12 +61,29 @@ pub(super) struct LitQuads<'a> {
     /// The caster id of each object whose ShadowCaster2D does not shadow itself.
     no_self_shadow: &'a FastMap<ObjectId, f32>,
     pub verts: Vec<SpriteLitVertex>,
-    pub batches: Vec<LitBatch>,
+    pub items: Vec<LitDrawItem>,
+    /// Pending consecutive dynamic batches before merging/flushing into `items`.
+    pending_batches: Vec<LitBatch>,
+    pending_base: u32,
 }
 
 impl<'a> LitQuads<'a> {
     pub fn new(no_self_shadow: &'a FastMap<ObjectId, f32>) -> Self {
-        LitQuads { no_self_shadow, verts: Vec::new(), batches: Vec::new() }
+        LitQuads { no_self_shadow, verts: Vec::new(), items: Vec::new(), pending_batches: Vec::new(), pending_base: 0 }
+    }
+
+    fn flush_dynamic(&mut self) {
+        let mut cursor = self.pending_base;
+        for b in self.pending_batches.drain(..) {
+            let count = b.count;
+            self.items.push(LitDrawItem::Dynamic { first: cursor, batch: b });
+            cursor += count;
+        }
+        self.pending_base = self.verts.len() as u32;
+    }
+
+    pub fn finish(&mut self) {
+        self.flush_dynamic();
     }
 }
 
@@ -51,6 +96,14 @@ impl SpriteQuads {
             self.textures.0 = epoch;
             self.textures.1.clear();
         }
+        if self.materials.0 != epoch {
+            self.materials.0 = epoch;
+            self.materials.1.clear();
+        }
+    }
+
+    pub fn tilemap_frame(&self) -> u64 {
+        self.tilemaps.frame()
     }
 
     /// The texture of SpriteRenderer `id` showing `sprite` (looked up again when the reference changes).
@@ -69,8 +122,37 @@ impl SpriteQuads {
         t
     }
 
-    /// The quads of the view's sprites and tilemaps: `order` (indices into [`RenderWorld::items_2d`]) without the
-    /// objects `hidden` tells and what is off screen. [`SpriteQuads::begin_view`] came first.
+    fn sprite_material(&mut self, db: &mut AssetDatabase, mat_ref: &str) -> Option<Arc<Material>> {
+        if mat_ref.is_empty() {
+            return None;
+        }
+        if let Some(m) = self.materials.1.get(mat_ref) {
+            return m.clone();
+        }
+        let m = db.load_material(mat_ref);
+        self.materials.1.insert(mat_ref.to_owned(), m.clone());
+        m
+    }
+
+    fn ensure_sorting_layers(&mut self, layers: &[String]) {
+        if self.sorting_layers.0.as_slice() != layers {
+            self.sorting_layers.0.clear();
+            self.sorting_layers.0.extend_from_slice(layers);
+            self.sorting_layers.1.clear();
+            for (i, name) in layers.iter().enumerate() {
+                self.sorting_layers.1.insert(name.clone(), i as i32 + 1);
+            }
+        }
+    }
+
+    #[inline]
+    fn sorting_layer_idx(&self, name: &str) -> i32 {
+        self.sorting_layers.1.get(name).copied().unwrap_or(0)
+    }
+
+    /// Gathers the view's sprites and visible tilemap chunks in `order` (indices into [`RenderWorld::items_2d`]).
+    /// `upload_chunk` receives each visible tilemap chunk `(chunk_id, version, vertex_bytes)` so the backend can
+    /// retain/update its GPU vertex buffer with zero per-frame copies when unchanged (backlog G-15.4).
     #[allow(clippy::too_many_arguments)]
     pub fn gather(
         &mut self,
@@ -81,10 +163,14 @@ impl SpriteQuads {
         frustum: &Frustum,
         hidden: impl Fn(ObjectId, i32) -> bool,
         mut lit: Option<&mut LitQuads<'_>>,
-    ) {
+        mut upload_chunk: impl FnMut(TileChunkId, u64, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.verts.clear();
-        self.batches.clear();
+        self.items.clear();
+        self.ensure_sorting_layers(&vp.sorting_layers);
         let now = tilemaps::now();
+        let mut upload_err: Option<String> = None;
+
         for &idx in order {
             let item = &world.items_2d[idx];
             let (go, id, world_mat) = (item.go, item.cid, item.world);
@@ -93,24 +179,62 @@ impl SpriteQuads {
             }
             let sp = match &item.kind {
                 World2dKind::Tilemap(tm) => {
-                    // Tilemap: one quad per cell, batched by texture.
-                    let layer = crate::sprites::sorting_layer_index(&vp.sorting_layers, &item.sorting_layer) as f32;
-                    let (v0, b0) = (self.verts.len(), self.batches.len());
-                    let (verts, batches) = (&mut self.verts, &mut self.batches);
-                    tilemaps::append_tilemap(&mut self.tilemaps, db, id, world_mat, tm, now, frustum, verts, batches);
-                    if let Some(l) = lit.as_deref_mut().filter(|_| verts.len() > v0) {
-                        let axis = world_axis(&world_mat, 1.0, 1.0);
-                        // The new vertices by batch (the first may continue the batch before).
-                        let mut start: usize = batches[..b0.saturating_sub(1)].iter().map(|b| b.2 as usize).sum();
-                        for (tex, point, count) in batches[b0.saturating_sub(1)..].iter().cloned() {
-                            let (a, b) = (start.max(v0), start + count as usize);
-                            start = b;
-                            if a >= b {
-                                continue;
+                    let is_lit = lit.is_some();
+                    let layer = self.sorting_layer_idx(&item.sorting_layer) as f32;
+                    if let Some(l) = lit.as_deref_mut() {
+                        l.flush_dynamic();
+                    }
+                    tilemaps::visit_visible_chunks(
+                        &mut self.tilemaps,
+                        db,
+                        id,
+                        world_mat,
+                        tm,
+                        now,
+                        frustum,
+                        is_lit,
+                        |ch: VisibleTileChunk<'_>| {
+                            if upload_err.is_some() {
+                                return;
                             }
-                            l.verts.extend(verts[a..b].iter().map(|v| lit_vertex(v, axis)));
-                            push_lit(&mut l.batches, LitBatch::new(tex, point, (b - a) as u32, layer, 0.0));
-                        }
+                            let chunk_id = TileChunkId { tr: id, chunk_key: ch.chunk_key, lit: is_lit };
+                            let bytes: &[u8] = if is_lit {
+                                bytemuck::cast_slice(ch.lit_verts)
+                            } else {
+                                bytemuck::cast_slice(ch.verts)
+                            };
+                            if let Err(e) = upload_chunk(chunk_id, ch.version, bytes) {
+                                upload_err = Some(e);
+                                return;
+                            }
+                            let mut cursor = 0u32;
+                            if let Some(l) = lit.as_deref_mut() {
+                                for (tex, point, count) in ch.batches {
+                                    l.items.push(LitDrawItem::TileChunk {
+                                        chunk: chunk_id,
+                                        world: world_mat,
+                                        first: cursor,
+                                        batch: LitBatch::new(tex.clone(), *point, *count, layer, 0.0),
+                                    });
+                                    cursor += *count;
+                                }
+                            } else {
+                                for (tex, point, count) in ch.batches {
+                                    self.items.push(UnlitDrawItem::TileChunk {
+                                        chunk: chunk_id,
+                                        world: world_mat,
+                                        tex: tex.clone(),
+                                        point: *point,
+                                        first: cursor,
+                                        count: *count,
+                                    });
+                                    cursor += *count;
+                                }
+                            }
+                        },
+                    );
+                    if let Some(e) = upload_err {
+                        return Err(e);
                     }
                     continue;
                 }
@@ -121,7 +245,7 @@ impl SpriteQuads {
             let mut is_unlit = sp.unlit;
             let mut mat_normal: Option<String> = None;
             if !sp.material.is_empty()
-                && let Some(mat) = db.load_material(&sp.material)
+                && let Some(mat) = self.sprite_material(db, &sp.material)
             {
                 if mat.shader.eq_ignore_ascii_case("Unlit") {
                     is_unlit = true;
@@ -163,48 +287,99 @@ impl SpriteQuads {
             }
             let rgb = [cb::gamma_to_linear(color.r), cb::gamma_to_linear(color.g), cb::gamma_to_linear(color.b)];
             let lin = [rgb[0], rgb[1], rgb[2], color.a];
-            let v_start = self.verts.len();
-            emit_sprite_quads(
-                &mut self.verts,
-                &world_mat,
-                &metrics,
-                [u0, v0, u1, v1],
-                sp.draw_mode,
-                sp.flip_x,
-                sp.flip_y,
-                lin,
-            );
-            let added = (self.verts.len() - v_start) as u32;
-            if added == 0 {
-                continue;
-            }
             let point = sp.point_filter;
             if let Some(l) = lit.as_deref_mut() {
+                // Emit directly into `lit.verts` without touching `self.verts` (backlog G-15.3).
                 let flip = |f: bool| if f { -1.0 } else { 1.0 };
                 let axis = world_axis(&world_mat, flip(sp.flip_x), flip(sp.flip_y));
-                l.verts.extend(self.verts[v_start..].iter().map(|v| lit_vertex(v, axis)));
-                let layer = crate::sprites::sorting_layer_index(&vp.sorting_layers, &sp.sorting_layer) as f32;
-                let caster = l.no_self_shadow.get(&go).copied().unwrap_or(0.0);
-                let batch = LitBatch::new(tex.clone(), point, added, layer, caster)
-                    .with_material(mat_normal.as_deref(), is_unlit);
-                push_lit(&mut l.batches, batch);
-            }
-            match self.batches.last_mut() {
-                Some(b) if b.1 == point && b.0.as_ref().map(Arc::as_ptr) == tex.as_ref().map(Arc::as_ptr) => {
-                    b.2 += added;
+                let v_start = l.verts.len();
+                let mut sink = LitSink { verts: &mut l.verts, axis };
+                emit_sprite_quads(
+                    &mut sink,
+                    &world_mat,
+                    &metrics,
+                    [u0, v0, u1, v1],
+                    sp.draw_mode,
+                    sp.flip_x,
+                    sp.flip_y,
+                    lin,
+                );
+                let added = (l.verts.len() - v_start) as u32;
+                if added == 0 {
+                    continue;
                 }
-                _ => self.batches.push((tex, point, added)),
+                let layer = self.sorting_layer_idx(&sp.sorting_layer) as f32;
+                let caster = l.no_self_shadow.get(&go).copied().unwrap_or(0.0);
+                let batch =
+                    LitBatch::new(tex, point, added, layer, caster).with_material(mat_normal.as_deref(), is_unlit);
+                push_lit(&mut l.pending_batches, batch);
+            } else {
+                let v_start = self.verts.len();
+                let mut sink = UnlitSink { verts: &mut self.verts };
+                emit_sprite_quads(
+                    &mut sink,
+                    &world_mat,
+                    &metrics,
+                    [u0, v0, u1, v1],
+                    sp.draw_mode,
+                    sp.flip_x,
+                    sp.flip_y,
+                    lin,
+                );
+                let added = (self.verts.len() - v_start) as u32;
+                if added == 0 {
+                    continue;
+                }
+                match self.items.last_mut() {
+                    Some(UnlitDrawItem::Dynamic { tex: last_tex, point: last_pt, count, .. })
+                        if *last_pt == point && last_tex.as_ref().map(Arc::as_ptr) == tex.as_ref().map(Arc::as_ptr) =>
+                    {
+                        *count += added;
+                    }
+                    _ => self.items.push(UnlitDrawItem::Dynamic { tex, point, first: v_start as u32, count: added }),
+                }
             }
         }
+        if let Some(l) = lit {
+            l.finish();
+        }
+        Ok(())
     }
 }
 
 /// Cap on tiles emitted by one Tiled sprite (guards against huge `size` with tiny sprites).
 const MAX_SPRITE_TILES: usize = 4096;
 
+trait QuadSink {
+    fn push(&mut self, pos: [f32; 3], uv: [f32; 2], color: [f32; 4]);
+}
+
+struct UnlitSink<'a> {
+    verts: &'a mut Vec<SpriteVertex>,
+}
+
+impl QuadSink for UnlitSink<'_> {
+    #[inline]
+    fn push(&mut self, pos: [f32; 3], uv: [f32; 2], color: [f32; 4]) {
+        self.verts.push(SpriteVertex { pos, uv, color });
+    }
+}
+
+struct LitSink<'a> {
+    verts: &'a mut Vec<SpriteLitVertex>,
+    axis: [f32; 4],
+}
+
+impl QuadSink for LitSink<'_> {
+    #[inline]
+    fn push(&mut self, pos: [f32; 3], uv: [f32; 2], color: [f32; 4]) {
+        self.verts.push(SpriteLitVertex { pos, uv, color, axis: self.axis });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_quad(
-    verts: &mut Vec<SpriteVertex>,
+    sink: &mut impl QuadSink,
     world_mat: &zengine_math::Mat4,
     x0: f32,
     y0: f32,
@@ -227,7 +402,7 @@ fn push_quad(
     ];
     let uv = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
     for k in [0, 1, 2, 0, 2, 3] {
-        verts.push(SpriteVertex { pos: [q[k].x, q[k].y, q[k].z], uv: uv[k], color });
+        sink.push([q[k].x, q[k].y, q[k].z], uv[k], color);
     }
 }
 
@@ -251,7 +426,7 @@ fn tile_axis(a: f32, b: f32, step: f32, t0: f32, t1: f32, cap: usize) -> Vec<(f3
 
 #[allow(clippy::too_many_arguments)]
 fn emit_sprite_quads(
-    verts: &mut Vec<SpriteVertex>,
+    sink: &mut impl QuadSink,
     world_mat: &zengine_math::Mat4,
     m: &zengine_assets::SpriteMetrics,
     uv: [f32; 4],
@@ -270,7 +445,7 @@ fn emit_sprite_quads(
         std::mem::swap(&mut v0, &mut v1);
     }
     if draw_mode == SpriteDrawMode::Simple as i32 {
-        push_quad(verts, world_mat, x0, y0, x1, y1, u0, v0, u1, v1, color);
+        push_quad(sink, world_mat, x0, y0, x1, y1, u0, v0, u1, v1, color);
         return;
     }
     let w = (x1 - x0).max(0.0);
@@ -291,11 +466,11 @@ fn emit_sprite_quads(
             let ys = tile_axis(y0, y1, nat_h, v1, v0, y_cap);
             for &(ya, yb, vb, vt) in &ys {
                 for &(xa, xb, ua, ub) in &xs {
-                    push_quad(verts, world_mat, xa, ya, xb, yb, ua, vt, ub, vb, color);
+                    push_quad(sink, world_mat, xa, ya, xb, yb, ua, vt, ub, vb, color);
                 }
             }
         } else {
-            push_quad(verts, world_mat, x0, y0, x1, y1, u0, v0, u1, v1, color);
+            push_quad(sink, world_mat, x0, y0, x1, y1, u0, v0, u1, v1, color);
         }
         return;
     }
@@ -343,7 +518,7 @@ fn emit_sprite_quads(
             let tile_x = tiled && col == 1;
             let tile_y = tiled && row == 1;
             if !tile_x && !tile_y {
-                push_quad(verts, world_mat, xa, ya, xb, yb, us[col], vs[row + 1], us[col + 1], vs[row], color);
+                push_quad(sink, world_mat, xa, ya, xb, yb, us[col], vs[row + 1], us[col + 1], vs[row], color);
                 emitted += 1;
             } else {
                 let budget = MAX_SPRITE_TILES.saturating_sub(emitted);
@@ -363,7 +538,7 @@ fn emit_sprite_quads(
                 };
                 for &(y_a, y_b, v_bot, v_top) in &y_seg {
                     for &(x_a, x_b, u_l, u_r) in &x_seg {
-                        push_quad(verts, world_mat, x_a, y_a, x_b, y_b, u_l, v_top, u_r, v_bot, color);
+                        push_quad(sink, world_mat, x_a, y_a, x_b, y_b, u_l, v_top, u_r, v_bot, color);
                         emitted += 1;
                     }
                 }

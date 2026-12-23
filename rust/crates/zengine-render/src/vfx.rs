@@ -32,11 +32,14 @@ pub const MAX_VFX_CAPACITY: u32 = 4_000_000;
 pub const VFX_PARTICLE_BYTES: u64 = 64;
 
 /// The entry points of an effect's program: (entry, stage).
-pub const VFX_STAGES: [(&str, Stage); 7] = [
+pub const VFX_STAGES: [(&str, Stage); 10] = [
     ("CSSpawn", Stage::Compute),
     ("CSUpdate", Stage::Compute),
-    ("CSSortKeys", Stage::Compute),
+    ("CSCompact", Stage::Compute),
+    ("CSPrepareIndirect", Stage::Compute),
+    ("CSSortLocal", Stage::Compute),
     ("CSSortStep", Stage::Compute),
+    ("CSSortLocalMerge", Stage::Compute),
     ("VSVfx", Stage::Vertex),
     ("VSVfxMesh", Stage::Vertex),
     ("PSVfx", Stage::Fragment),
@@ -764,7 +767,8 @@ fn blocks_code(a: &VfxAsset, blocks: &[VfxBlock], context: VfxContext, errors: &
 const VFX_COMMON: &str = r#"#include "ZEngine.hlsl"
 struct VfxParticle { float4 posAge; float4 velLife; float4 color; float4 misc; };   // misc: size, rotation, seed, alive
 RWStructuredBuffer<VfxParticle> vfxParticles : register(u0);
-RWStructuredBuffer<uint2> vfxSort : register(u1);              // (key, slot): sorted back to front
+RWStructuredBuffer<uint2> vfxSort : register(u1);              // (key, slot): compacted live particles, optionally sorted; [sortCap] = (live, paddedN)
+RWStructuredBuffer<uint> vfxIndirect : register(u2);           // [0..5] DrawIndexedIndirect, [8 + s*4..+3] DispatchIndirect for sort stages
 StructuredBuffer<VfxParticle> vfxParticlesRO : register(t5);
 StructuredBuffer<uint2> vfxSortRO : register(t7);
 Texture2D vfxTex : register(t6);
@@ -907,40 +911,157 @@ void CSUpdate(uint3 id : SV_DispatchThreadID) {
     p.misc.x = size;
     vfxParticles[i] = p;
 }
-// One (key, slot) per entry of the sort (a power of two): far particles first, dead ones and padding last.
+// Compacts alive particles into vfxSort[0..live] with group-local prefix sum (one atomic per 256-slot group)
+// and computes back-to-front distance keys when sorting is enabled (vfxInfo.w > 0.5).
+groupshared uint gsPrefix[256];
+groupshared uint gsGroupBase;
 [numthreads(256, 1, 1)]
-void CSSortKeys(uint3 id : SV_DispatchThreadID) {
-    uint i = id.x + id.y * 65535u * 256u;
-    if (i >= (uint)vfxSortInfo.z) return;
-    uint key = 0xFFFFFFFFu;
-    if (i < (uint)vfxInfo.x) {
-        VfxParticle p = vfxParticles[i];
-        if (p.misc.w > 0.5) {
+void CSCompact(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
+    uint lid = gtid.x;
+    uint i = id.x;
+    uint cap = (uint)vfxInfo.x;
+    uint alive = 0u;
+    VfxParticle p;
+    if (i < cap) {
+        p = vfxParticles[i];
+        alive = p.misc.w > 0.5 ? 1u : 0u;
+    }
+    gsPrefix[lid] = alive;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint off = 1u; off < 256u; off <<= 1u) {
+        uint val = lid >= off ? gsPrefix[lid - off] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        gsPrefix[lid] += val;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lid == 255u) {
+        uint total = gsPrefix[255];
+        uint base = 0u;
+        if (total > 0u) {
+            InterlockedAdd(vfxIndirect[1], total, base);
+        }
+        gsGroupBase = base;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (alive != 0u) {
+        uint dst = gsGroupBase + gsPrefix[lid] - 1u;
+        uint key = i;
+        if (vfxInfo.w > 0.5) {
             float3 wpos = vfxInfo.z > 0.5 ? p.posAge.xyz : mul(float4(p.posAge.xyz, 1.0), vfxWorld).xyz;
             key = ~asuint(distance(wpos, vfxCamPos.xyz));
         }
+        vfxSort[dst] = uint2(key, i);
     }
-    vfxSort[i] = uint2(key, i);
 }
-// One step (j, k) of the bitonic sort, ascending keys.
+// Finalizes DrawIndexedIndirect args and per-stage DispatchIndirect args sized to live particles only.
+[numthreads(1, 1, 1)]
+void CSPrepareIndirect(uint3 id : SV_DispatchThreadID) {
+    uint live = vfxIndirect[1];
+    uint sortCap = (uint)vfxSortInfo.z;
+    vfxIndirect[0] = (uint)vfxSortInfo.w;
+    vfxIndirect[2] = 0u;
+    vfxIndirect[3] = 0u;
+    vfxIndirect[4] = 0u;
+    uint padded = 0u;
+    if (vfxInfo.w > 0.5 && live > 1u) {
+        uint p = 512u;
+        while (p < live && p < sortCap) {
+            p <<= 1u;
+        }
+        padded = min(p, sortCap);
+    }
+    vfxSort[sortCap] = uint2(live, padded);
+    uint localGroups = padded >= 512u ? (padded >> 9u) : 0u;
+    vfxIndirect[8] = localGroups;
+    vfxIndirect[9] = 1u;
+    vfxIndirect[10] = 1u;
+    vfxIndirect[11] = 0u;
+    for (uint s = 1u; s < 14u; ++s) {
+        uint k = 512u << s;
+        uint g = (padded >= k) ? (padded >> 9u) : 0u;
+        uint off = 8u + s * 4u;
+        vfxIndirect[off] = g;
+        vfxIndirect[off + 1u] = 1u;
+        vfxIndirect[off + 2u] = 1u;
+        vfxIndirect[off + 3u] = 0u;
+    }
+}
+// Local bitonic sort of 512-element blocks entirely in shared memory (replaces all k <= 512 global steps).
+groupshared uint2 gsSort[512];
+[numthreads(256, 1, 1)]
+void CSSortLocal(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint tid = gtid.x;
+    uint base = gid.x * 512u;
+    uint sortCap = (uint)vfxSortInfo.z;
+    uint live = vfxSort[sortCap].x;
+    uint i0 = base + tid;
+    uint i1 = base + tid + 256u;
+    gsSort[tid] = i0 < live ? vfxSort[i0] : uint2(0xFFFFFFFFu, 0u);
+    gsSort[tid + 256u] = i1 < live ? vfxSort[i1] : uint2(0xFFFFFFFFu, 0u);
+    GroupMemoryBarrierWithGroupSync();
+    for (uint k = 2u; k <= 512u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            uint lowMask = j - 1u;
+            uint i = ((tid & ~lowMask) << 1u) | (tid & lowMask);
+            uint l = i | j;
+            uint2 a = gsSort[i];
+            uint2 b = gsSort[l];
+            bool ascending = ((base + i) & k) == 0u;
+            if ((a.x > b.x) == ascending) {
+                gsSort[i] = b;
+                gsSort[l] = a;
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    vfxSort[i0] = gsSort[tid];
+    vfxSort[i1] = gsSort[tid + 256u];
+}
+// One global bitonic compare-exchange step (j >= 512), 1 thread per pair (256 threads = 512 elements).
 [numthreads(256, 1, 1)]
 void CSSortStep(uint3 id : SV_DispatchThreadID) {
-    uint i = id.x + id.y * 65535u * 256u;
+    uint tid = id.x;
     uint j = (uint)vfxSortInfo.x;
     uint k = (uint)vfxSortInfo.y;
-    uint l = i ^ j;
-    if (l <= i || l >= (uint)vfxSortInfo.z) return;
+    uint lowMask = j - 1u;
+    uint i = ((tid & ~lowMask) << 1u) | (tid & lowMask);
+    uint l = i | j;
     uint2 a = vfxSort[i];
     uint2 b = vfxSort[l];
-    bool ascending = (i & k) == 0;
+    bool ascending = (i & k) == 0u;
     if ((a.x > b.x) == ascending) {
         vfxSort[i] = b;
         vfxSort[l] = a;
     }
 }
+// Local shared-memory tail merge (j = 256..1) for global bitonic stage k >= 1024.
+[numthreads(256, 1, 1)]
+void CSSortLocalMerge(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint tid = gtid.x;
+    uint base = gid.x * 512u;
+    uint k = (uint)vfxSortInfo.y;
+    bool ascending = (base & k) == 0u;
+    uint i0 = base + tid;
+    uint i1 = base + tid + 256u;
+    gsSort[tid] = vfxSort[i0];
+    gsSort[tid + 256u] = vfxSort[i1];
+    GroupMemoryBarrierWithGroupSync();
+    for (uint j = 256u; j > 0u; j >>= 1u) {
+        uint lowMask = j - 1u;
+        uint i = ((tid & ~lowMask) << 1u) | (tid & lowMask);
+        uint l = i | j;
+        uint2 a = gsSort[i];
+        uint2 b = gsSort[l];
+        if ((a.x > b.x) == ascending) {
+            gsSort[i] = b;
+            gsSort[l] = a;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    vfxSort[i0] = gsSort[tid];
+    vfxSort[i1] = gsSort[tid + 256u];
+}
 struct VfxOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };
-// The particle drawn as instance or quad `n` (in sorted order when sorted).
-uint VfxSlot(uint n) { return vfxInfo.w > 0.5 ? vfxSortRO[n].y : n; }
 // Output blocks over particle `p` (its slot `index`): colour and size of this frame.
 void VfxOutput(VfxParticle p, uint index, inout float4 color, inout float size) {
     float t = saturate(p.posAge.w / max(p.velLife.w, 1e-4));
@@ -952,18 +1073,13 @@ void VfxOutput(VfxParticle p, uint index, inout float4 color, inout float size) 
 "#;
     s += &output;
     s += r#"}
-VfxOut VSVfx(uint vid : SV_VertexID) {
+VfxOut VSVfx(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     VfxOut o;
-    uint index = VfxSlot(vid / 6u);
+    uint index = vfxSortRO[iid].y;
     VfxParticle p = vfxParticlesRO[index];
     static const float2 corners[6] = { float2(-1, -1), float2(1, -1), float2(1, 1), float2(-1, -1), float2(1, 1), float2(-1, 1) };
     float2 c = corners[vid % 6u];
     o.uv = float2(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
-    if (p.misc.w < 0.5) {
-        o.pos = float4(2.0, 2.0, 2.0, 1.0);   // outside the view
-        o.col = 0.0;
-        return o;
-    }
     float4 color = p.color;
     float size = p.misc.x;
     VfxOutput(p, index, color, size);
@@ -977,14 +1093,9 @@ struct VfxMeshIn { float3 pos : POSITION; float3 normal : NORMAL; float2 uv : TE
 // A mesh per particle: scaled by its size at its position, lit by a fixed light from above the camera.
 VfxOut VSVfxMesh(VfxMeshIn v, uint iid : SV_InstanceID) {
     VfxOut o;
-    uint index = VfxSlot(iid);
+    uint index = vfxSortRO[iid].y;
     VfxParticle p = vfxParticlesRO[index];
     o.uv = v.uv;
-    if (p.misc.w < 0.5) {
-        o.pos = float4(2.0, 2.0, 2.0, 1.0);
-        o.col = 0.0;
-        return o;
-    }
     float4 color = p.color;
     float size = p.misc.x;
     VfxOutput(p, index, color, size);

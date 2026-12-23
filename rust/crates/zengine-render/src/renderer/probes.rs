@@ -38,10 +38,20 @@ struct ProbeState {
 
 /// A probe a view sees: its component, settings, capture position and world box.
 pub(super) struct FoundProbe {
-    cid: ObjectId,
+    pub(super) cid: ObjectId,
     pub(super) probe: ReflectionProbe,
     pub(super) pos: Vec3,
     bounds: Aabb,
+}
+
+/// How a probe slot should be updated on this frame (backlog G-15.5).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeRedraw {
+    None,
+    /// Full 6-face capture + prefilter right now (first frame, changed settings/position, ViaScripting, re-bake).
+    Immediate,
+    /// Already captured once and configured as `EveryFrame`: eligible for 1-face-per-frame time-slicing.
+    TimeSlice,
 }
 
 /// The slots of the probes' cubemaps in the array and when each is drawn again.
@@ -111,9 +121,8 @@ impl ProbeSlots {
         self.states.clear();
     }
 
-    /// The slot of each of `found` and whether its cubemap is drawn again (not drawn yet, changed, every frame,
-    /// RenderProbe, re-baked).
-    pub(super) fn assign(&mut self, found: &[FoundProbe]) -> Vec<(usize, bool)> {
+    /// The slot of each of `found` and how its cubemap should be updated (immediate vs time-sliced, backlog G-15.5).
+    pub(super) fn assign(&mut self, found: &[FoundProbe]) -> Vec<(usize, ProbeRedraw)> {
         self.frames += 1;
         let now = self.frames;
         found
@@ -123,15 +132,19 @@ impl ProbeSlots {
                 let key = probe_key(p, f.pos);
                 let state = self.states.get_mut(&f.cid).expect("slot taken");
                 let refresh = p.refresh;
-                let redraw = state.drawn != Some(key)
-                    || refresh == ProbeRefresh::EveryFrame as i32
+                let immediate = state.drawn != Some(key)
                     || (refresh == ProbeRefresh::ViaScripting as i32 && state.requests != p.render_requests)
                     || (refresh == ProbeRefresh::Baked as i32 && state.bake != self.bake);
-                if redraw {
+                let redraw = if immediate {
                     state.drawn = Some(key);
                     state.requests = p.render_requests;
                     state.bake = self.bake;
-                }
+                    ProbeRedraw::Immediate
+                } else if refresh == ProbeRefresh::EveryFrame as i32 {
+                    ProbeRedraw::TimeSlice
+                } else {
+                    ProbeRedraw::None
+                };
                 (slot, redraw)
             })
             .collect()
@@ -158,7 +171,7 @@ impl ProbeSlots {
     }
 
     /// The frame constants of `found` in `slots` of an array with `mips` levels.
-    pub(super) fn fill(found: &[FoundProbe], slots: &[(usize, bool)], mips: u32, f: &mut FrameCb) {
+    pub(super) fn fill(found: &[FoundProbe], slots: &[(usize, ProbeRedraw)], mips: u32, f: &mut FrameCb) {
         for (k, (p, &(slot, _))) in found.iter().zip(slots).enumerate() {
             let (b, pos) = (&p.bounds, p.pos);
             f.probe_min[k] = [b.min.x, b.min.y, b.min.z, 0.0];

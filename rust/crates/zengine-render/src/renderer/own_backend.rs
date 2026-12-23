@@ -136,6 +136,7 @@ pub(crate) trait OwnCommandList<B: OwnBackend + ?Sized>: 'static {
     fn copy_texture(&mut self, src: &B::View, dst: &B::View);
     fn copy_texture_rect(&mut self, src: &B::View, from: [u32; 2], dst: &B::View, to: [u32; 2], size: [u32; 2]);
     fn dispatch(&mut self, x: u32, y: u32, z: u32);
+    fn dispatch_indirect(&mut self, args: &B::Buffer, offset: u64);
     fn draw(&mut self, vertices: u32, instances: u32);
     fn draw_from(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32);
     fn draw_indexed(&mut self, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32);
@@ -479,6 +480,10 @@ macro_rules! impl_own_backend {
             #[inline(always)]
             fn dispatch(&mut self, x: u32, y: u32, z: u32) {
                 Self::dispatch(self, x, y, z);
+            }
+            #[inline(always)]
+            fn dispatch_indirect(&mut self, args: &crate::$m::Buffer, offset: u64) {
+                Self::dispatch_indirect(self, args, offset);
             }
             #[inline(always)]
             fn draw(&mut self, vertices: u32, instances: u32) {

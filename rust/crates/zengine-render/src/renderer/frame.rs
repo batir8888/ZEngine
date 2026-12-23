@@ -90,30 +90,33 @@ pub(super) fn billboard_cb(vp: &ViewParams<'_>) -> cb::BillboardCb {
     }
 }
 
-/// Appends one instance per particle of `sys`, whose object is at `world`.
+/// Appends one instance per visible particle of `sys`, whose object is at `world` (frustum-culled, backlog G-15.1).
 pub(super) fn append_particles(
     particles: &[zengine_scene::components::Particle],
     size_end: f32,
     world_space: bool,
     world: &Mat4,
+    frustum: &Frustum,
     out: &mut Vec<cb::ParticleInstance>,
 ) {
-    out.extend(particles.iter().map(|p| {
+    out.reserve(particles.len());
+    for p in particles {
         let t = clamp(p.age / p.lifetime, 0.0, 1.0);
-        let c = Color::rgba(
-            lerp(p.color0.r, p.color1.r, t),
-            lerp(p.color0.g, p.color1.g, t),
-            lerp(p.color0.b, p.color1.b, t),
-            lerp(p.color0.a, p.color1.a, t),
-        );
         let half = 0.5 * p.size * lerp(1.0, size_end, t);
         let centre = if world_space { p.position } else { world.transform_point(p.position) };
-        cb::ParticleInstance {
-            centre: [centre.x, centre.y, centre.z, half],
-            color: [cb::gamma_to_linear(c.r), cb::gamma_to_linear(c.g), cb::gamma_to_linear(c.b), c.a],
-            angle: p.rotation * DEG2RAD,
+        if !frustum.intersects_sphere(centre, half.abs() * 1.42) {
+            continue;
         }
-    }));
+        let r = lerp(p.color0.r, p.color1.r, t);
+        let g = lerp(p.color0.g, p.color1.g, t);
+        let b = lerp(p.color0.b, p.color1.b, t);
+        let a = lerp(p.color0.a, p.color1.a, t);
+        out.push(cb::ParticleInstance {
+            centre: [centre.x, centre.y, centre.z, half],
+            color: [cb::gamma_to_linear(r), cb::gamma_to_linear(g), cb::gamma_to_linear(b), a],
+            angle: p.rotation * DEG2RAD,
+        });
+    }
 }
 
 /// The camera and scene colours of the frame constants.

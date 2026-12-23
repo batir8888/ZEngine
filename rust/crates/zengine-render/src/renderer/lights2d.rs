@@ -4,6 +4,7 @@
 //! the CPU from the casters' polygons.
 
 use std::f32::consts::{PI, TAU};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
@@ -17,12 +18,24 @@ use super::sprite_quads::SpriteQuads;
 use super::world::{RenderWorld, WorldLight2d};
 use crate::cb::{
     self, LIGHT2D_COOKIE_SLOTS, LIGHT2D_POLY_TEX_WIDTH, LIGHT2D_TEXELS_PER_LIGHT, Light2dCb, SpriteLitVertex,
-    SpriteVertex,
 };
-use crate::sprites::sorting_layer_index;
 
-/// A shadow caster: its id and world polygon.
-type Caster2d = (f32, Vec<Vec2>);
+/// World-space shadow caster with precomputed AABB `[min_x, min_y, max_x, max_y]` for O(1) light-circle culling.
+struct Caster2dBounded {
+    id: f32,
+    aabb: [f32; 4],
+    poly: Vec<Vec2>,
+}
+
+type ShadowRowKey = (u32, u32, u32);
+type ShadowRowMiss = (usize, ShadowRowKey, Vec2, f32);
+
+/// Persistent static-frame cache for 2D polar shadow rows (backlog G-15.3).
+#[derive(Default)]
+pub(crate) struct Lights2dCache {
+    casters_hash: u64,
+    rows: FastMap<ShadowRowKey, Vec<[f32; 2]>>,
+}
 
 /// Angle bins of a shadow map row.
 pub(super) const SHADOW_BINS: u32 = 512;
@@ -43,8 +56,9 @@ pub(super) struct Lights2dFrame<V> {
     pub poly_rows: u32,
     pub poly_view: Option<V>,
     pub cookies: [Option<V>; COOKIE_SLOTS],
-    /// The rows of the shadow map, [`SHADOW_BINS`] texels each; the backend writes them and sets `shadow`.
-    pub rows: Vec<Vec<[f32; 2]>>,
+    /// Flattened shadow map rows (`row_count * SHADOW_BINS` texels, uploaded directly without `concat()`, G-15.3).
+    pub rows: Vec<[f32; 2]>,
+    pub row_count: u32,
     pub shadow: Option<V>,
     /// The caster id of each object whose ShadowCaster2D does not shadow itself.
     pub no_self_shadow: FastMap<ObjectId, f32>,
@@ -100,12 +114,13 @@ fn ray_segment_dir(dir: Vec2, a: Vec2, b: Vec2) -> Option<f32> {
     (t >= 0.0 && (-1e-4..=1.0 + 1e-4).contains(&s)).then_some(t)
 }
 
-/// Distance from the origin to segment a-b.
-fn segment_distance(a: Vec2, b: Vec2) -> f32 {
+/// Squared distance from the origin to segment a-b (avoids per-edge `sqrt`, backlog G-15.3).
+#[inline]
+fn segment_distance_sq(a: Vec2, b: Vec2) -> f32 {
     let e = b - a;
     let t = (-(a.x * e.x + a.y * e.y) / (e.x * e.x + e.y * e.y).max(1e-12)).clamp(0.0, 1.0);
     let p = a + e * t;
-    (p.x * p.x + p.y * p.y).sqrt()
+    p.x * p.x + p.y * p.y
 }
 
 fn point_in_polygon(p: Vec2, poly: &[Vec2]) -> bool {
@@ -121,18 +136,52 @@ fn point_in_polygon(p: Vec2, poly: &[Vec2]) -> bool {
     inside
 }
 
-/// A shadow map row of the light at `light` with `outer` radius: per angle bin the nearest caster edge (distance /
-/// outer, 2 when none within reach) and the caster's id. Casters the light is inside of do not block it.
-pub fn shadow_row(light: Vec2, outer: f32, casters: &[Caster2d]) -> Vec<[f32; 2]> {
-    let n = SHADOW_BINS as usize;
-    let mut row = vec![[2.0f32, 0.0]; n];
-    for (id, poly) in casters {
-        if poly.len() < 2 || (poly.len() > 2 && point_in_polygon(light, poly)) {
+fn poly_aabb(poly: &[Vec2]) -> [f32; 4] {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+        (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for p in poly {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+fn fill_shadow_row_bounded(light: Vec2, outer: f32, casters: &[Caster2dBounded], row: &mut [[f32; 2]]) {
+    let n = row.len();
+    row.fill([2.0f32, 0.0]);
+    let inv_outer = 1.0 / outer.max(1e-4);
+    let outer_sq = outer * outer;
+    let (lmin_x, lmin_y, lmax_x, lmax_y) = (light.x - outer, light.y - outer, light.x + outer, light.y + outer);
+    let dirs = shadow_bin_dirs();
+    let n_f = n as f32;
+    let n_i = n as i64;
+    for caster in casters {
+        let [cmin_x, cmin_y, cmax_x, cmax_y] = caster.aabb;
+        if cmax_x < lmin_x || cmin_x > lmax_x || cmax_y < lmin_y || cmin_y > lmax_y {
             continue;
         }
+        let poly = &caster.poly;
+        if poly.len() < 2
+            || (poly.len() > 2
+                && light.x >= cmin_x
+                && light.x <= cmax_x
+                && light.y >= cmin_y
+                && light.y <= cmax_y
+                && point_in_polygon(light, poly))
+        {
+            continue;
+        }
+        let id = caster.id;
         for i in 0..poly.len() {
-            let (a, b) = (poly[i] - light, poly[(i + 1) % poly.len()] - light);
-            if segment_distance(a, b) > outer {
+            let (pa, pb) = (poly[i], poly[(i + 1) % poly.len()]);
+            if pa.x.max(pb.x) < lmin_x || pa.x.min(pb.x) > lmax_x || pa.y.max(pb.y) < lmin_y || pa.y.min(pb.y) > lmax_y
+            {
+                continue;
+            }
+            let (a, b) = (pa - light, pb - light);
+            if segment_distance_sq(a, b) > outer_sq {
                 continue;
             }
             let (ta, tb) = (a.y.atan2(a.x), b.y.atan2(b.x));
@@ -144,22 +193,20 @@ pub fn shadow_row(light: Vec2, outer: f32, casters: &[Caster2d]) -> Vec<[f32; 2]
             }
             // Bins over the edge's angular span (from either end, across the -pi / pi seam).
             let start = if delta >= 0.0 { ta } else { tb };
-            let u0 = (start / TAU + 0.5) * n as f32;
-            let u1 = u0 + delta.abs() / TAU * n as f32;
-            let dirs = shadow_bin_dirs();
+            let u0 = (start / TAU + 0.5) * n_f;
+            let u1 = u0 + delta.abs() / TAU * n_f;
             for k in u0.floor() as i64..=u1.ceil() as i64 {
-                let bin = k.rem_euclid(n as i64) as usize;
+                let bin = k.rem_euclid(n_i) as usize;
                 let [cx, sy] = dirs[bin];
                 if let Some(t) = ray_segment_dir(Vec2::new(cx, sy), a, b) {
-                    let d = t / outer.max(1e-4);
+                    let d = t * inv_outer;
                     if d < row[bin][0] {
-                        row[bin] = [d, *id];
+                        row[bin] = [d, id];
                     }
                 }
             }
         }
     }
-    row
 }
 
 /// The 2D lights of a view (unlimited count via data textures: global lights first, then nearest to the camera
@@ -226,12 +273,14 @@ pub(super) fn gather_lights2d<V>(
     let mut cookies: [Option<V>; COOKIE_SLOTS] = [const { None }; COOKIE_SLOTS];
     let mut cookie_ptrs: [usize; COOKIE_SLOTS] = [0; COOKIE_SLOTS];
     let mut slots = 0usize;
-    let (casters, no_self_shadow) = shadow_casters_2d(db, world, sprites);
-    let mut rows: Vec<Vec<[f32; 2]>> = Vec::new();
+    let (casters, casters_hash, no_self_shadow) = shadow_casters_2d(db, world, sprites);
+    let mut shadow_requests: Vec<(Vec2, f32)> = Vec::new();
     let mut light_data: Vec<[f32; 4]> = Vec::with_capacity(lights.len() * LIGHT2D_TEXELS_PER_LIGHT as usize);
     let mut poly_points: Vec<[f32; 2]> = Vec::new();
     let mut volumetric_verts: Vec<SpriteLitVertex> = Vec::new();
     let mut light_count = 0u32;
+    let layer_map: FastMap<&str, i32> =
+        vp.sorting_layers.iter().enumerate().map(|(i, s)| (s.as_str(), i as i32 + 1)).collect();
 
     for (_, entry, pre_pts, pre_reach) in lights {
         let (world_mat, l) = (entry.world, &entry.light);
@@ -258,7 +307,8 @@ pub(super) fn gather_lights2d<V>(
             mask = [255.0; 4];
         } else {
             for name in l.target_sorting_layers.split(',') {
-                set_bit(&mut mask, sorting_layer_index(&vp.sorting_layers, name.trim()) as usize);
+                let idx = layer_map.get(name.trim()).copied().unwrap_or(0) as usize;
+                set_bit(&mut mask, idx);
             }
         }
         let want_shadows = (l.shadows_enabled && l.shadow_intensity > 0.0)
@@ -285,8 +335,8 @@ pub(super) fn gather_lights2d<V>(
                     [dir.x, dir.y, falloff, if l.shadows_enabled { l.shadow_intensity.clamp(0.0, 1.0) } else { 0.0 }];
                 bound_radius = outer;
                 if want_shadows && !casters.is_empty() {
-                    color4[3] = rows.len() as f32;
-                    rows.push(shadow_row(Vec2::new(origin.x, origin.y), outer, &casters));
+                    color4[3] = shadow_requests.len() as f32;
+                    shadow_requests.push((Vec2::new(origin.x, origin.y), outer));
                 }
                 if l.volumetric_enabled && l.volume_intensity > 0.0 {
                     vol_bounds = Some([origin.x - outer, origin.y - outer, origin.x + outer, origin.y + outer]);
@@ -315,8 +365,8 @@ pub(super) fn gather_lights2d<V>(
                 dir4 = [outer, 0.0, falloff, if l.shadows_enabled { l.shadow_intensity.clamp(0.0, 1.0) } else { 0.0 }];
                 bound_radius = outer;
                 if want_shadows && !casters.is_empty() {
-                    color4[3] = rows.len() as f32;
-                    rows.push(shadow_row(o, outer, &casters));
+                    color4[3] = shadow_requests.len() as f32;
+                    shadow_requests.push((o, outer));
                 }
                 if l.volumetric_enabled && l.volume_intensity > 0.0 {
                     vol_bounds =
@@ -396,14 +446,59 @@ pub(super) fn gather_lights2d<V>(
         return None;
     }
 
+    // Compute/retrieve polar shadow map rows into one flat buffer (cached for static scenes, parallelized on misses).
+    let bins = SHADOW_BINS as usize;
+    let row_count = shadow_requests.len() as u32;
+    let mut rows: Vec<[f32; 2]> = Vec::new();
+    if !shadow_requests.is_empty() {
+        let cache = &mut sprites.lights2d_cache;
+        if cache.casters_hash != casters_hash || cache.rows.len() > 2048 {
+            cache.casters_hash = casters_hash;
+            cache.rows.clear();
+        }
+        rows.resize(shadow_requests.len() * bins, [2.0f32, 0.0]);
+        let mut misses: Vec<ShadowRowMiss> = Vec::new();
+        for (idx, &(pos, outer)) in shadow_requests.iter().enumerate() {
+            let key = (pos.x.to_bits(), pos.y.to_bits(), outer.to_bits());
+            if let Some(cached) = cache.rows.get(&key) {
+                rows[idx * bins..(idx + 1) * bins].copy_from_slice(cached);
+            } else {
+                misses.push((idx, key, pos, outer));
+            }
+        }
+        if misses.len() >= 4 {
+            let mut computed: Vec<Vec<[f32; 2]>> = (0..misses.len()).map(|_| vec![[2.0f32, 0.0]; bins]).collect();
+            let ptr = computed.as_mut_ptr() as usize;
+            let casters_ref = &casters;
+            let misses_ref = &misses;
+            zengine_platform::JobSystem::get().parallel_for(misses_ref.len(), move |m| {
+                let (_, _, pos, outer) = misses_ref[m];
+                // SAFETY: each worker writes strictly to its own disjoint element `m` in `computed`.
+                let slot = unsafe { &mut *(ptr as *mut Vec<[f32; 2]>).add(m) };
+                fill_shadow_row_bounded(pos, outer, casters_ref, slot);
+            });
+            for ((idx, key, _, _), built) in misses.into_iter().zip(computed) {
+                rows[idx * bins..(idx + 1) * bins].copy_from_slice(&built);
+                cache.rows.insert(key, built);
+            }
+        } else {
+            for (idx, key, pos, outer) in misses {
+                let dst = &mut rows[idx * bins..(idx + 1) * bins];
+                fill_shadow_row_bounded(pos, outer, &casters, dst);
+                cache.rows.insert(key, dst.to_vec());
+            }
+        }
+    }
+
     // Pad polygon point data to full rows of LIGHT2D_POLY_TEX_WIDTH (at least 1 row so texture is always valid).
     let poly_rows = (poly_points.len() as u32).div_ceil(LIGHT2D_POLY_TEX_WIDTH).max(1);
     poly_points.resize((poly_rows * LIGHT2D_POLY_TEX_WIDTH) as usize, [0.0, 0.0]);
 
-    f.count = [light_count as f32, SHADOW_BINS as f32, rows.len() as f32, slots as f32];
+    f.count = [light_count as f32, SHADOW_BINS as f32, row_count as f32, slots as f32];
     let mut occluder_segments = Vec::new();
     if vp.config.rc2d_enabled {
-        for (_, poly) in &casters {
+        for c in &casters {
+            let poly = &c.poly;
             if poly.len() < 2 {
                 continue;
             }
@@ -425,6 +520,7 @@ pub(super) fn gather_lights2d<V>(
         poly_view: None,
         cookies,
         rows,
+        row_count,
         shadow: None,
         no_self_shadow,
         volumetric_verts,
@@ -433,14 +529,15 @@ pub(super) fn gather_lights2d<V>(
     })
 }
 
-/// The world polygons of the enabled ShadowCaster2D components (id = 1 + index), and the ids of those that do
-/// not shadow themselves by object.
+/// The world polygons of the enabled ShadowCaster2D components (id = 1 + index) with AABBs and content hash, and the
+/// ids of those that do not shadow themselves by object.
 fn shadow_casters_2d(
     db: &mut AssetDatabase,
     world: &RenderWorld,
     sprites: &mut SpriteQuads,
-) -> (Vec<Caster2d>, FastMap<ObjectId, f32>) {
+) -> (Vec<Caster2dBounded>, u64, FastMap<ObjectId, f32>) {
     let (mut out, mut own) = (Vec::new(), FastMap::default());
+    let mut h = rustc_hash::FxHasher::default();
     let mut next_id = 1.0f32;
     for entry in &world.shadow_casters_2d {
         let sc = &entry.caster;
@@ -472,20 +569,23 @@ fn shadow_casters_2d(
                     Vec2::new(w.x, w.y)
                 })
                 .collect();
-            out.push((id, poly));
+            let aabb = poly_aabb(&poly);
+            id.to_bits().hash(&mut h);
+            poly.len().hash(&mut h);
+            for v in &poly {
+                v.x.to_bits().hash(&mut h);
+                v.y.to_bits().hash(&mut h);
+            }
+            out.push(Caster2dBounded { id, aabb, poly });
         }
     }
-    (out, own)
+    (out, h.finish(), own)
 }
 
 /// The world x axis of a sprite (xy) and its flips (-1 flipped), for its lit vertices.
 pub(super) fn world_axis(world: &Mat4, flip_x: f32, flip_y: f32) -> [f32; 4] {
     let a = world.transform_point(Vec3::RIGHT) - world.transform_point(Vec3::ZERO);
     [a.x, a.y, flip_x, flip_y]
-}
-
-pub(super) fn lit_vertex(v: &SpriteVertex, axis: [f32; 4]) -> SpriteLitVertex {
-    SpriteLitVertex { pos: v.pos, uv: v.uv, color: v.color, axis }
 }
 
 /// A run of lit quads with one texture, filter, sorting layer, shadow caster id, normal map and unlit flag.

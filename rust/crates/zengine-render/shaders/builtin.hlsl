@@ -2196,7 +2196,7 @@ struct PartIn { float3 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR
 struct PartOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };
 PartOut VSParticle(PartIn i) {
     PartOut o;
-    o.pos = mul(float4(i.pos, 1.0), viewProj);
+    o.pos = mul(mul(float4(i.pos, 1.0), world), viewProj);
     o.uv = i.uv;
     o.col = i.col;
     return o;
@@ -2357,11 +2357,12 @@ struct SpriteOut {
 };
 SpriteOut VSSprite(SpriteIn i) {
     SpriteOut o;
-    o.pos = mul(float4(i.pos, 1.0), viewProj);
+    float4 wp = mul(float4(i.pos, 1.0), world);
+    o.pos = mul(wp, viewProj);
     o.uv = i.uv;
     o.col = i.col;
-    o.axis = i.axis;
-    o.wpos = i.pos;
+    o.axis = float4(mul(float4(i.axis.xy, 0.0, 0.0), world).xy, i.axis.zw);
+    o.wpos = wp.xyz;
     return o;
 }
 // Bit `layer` of a mask with 8 bits per component.

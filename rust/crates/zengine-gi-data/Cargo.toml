@@ -10,6 +10,7 @@ license.workspace = true
 serde.workspace = true
 zengine-core.workspace = true
 zengine-math.workspace = true
+zengine-platform.workspace = true
 zengine-scene.workspace = true
 zengine-assets.workspace = true
 zengine-basisu.workspace = true

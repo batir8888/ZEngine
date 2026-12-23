@@ -166,8 +166,11 @@ pub(super) struct ScenePass<B: OwnBackend> {
     drawn_cascades: [DrawnCascade; SHADOW_CASCADES],
     shadow_frame: u64,
     shadow_scratch: shadows::ShadowScratch,
-    /// The sky of automatic lighting.
+    /// The sky of automatic lighting and its reusable GPU texture.
     auto_sky: Option<AutoSky>,
+    sky_tex: Option<resources::SkyGpuTexture<B>>,
+    /// Retained GPU vertex buffers for cached local-space tilemap chunks (backlog G-15.4).
+    tilemap_gpu: overlays::TilemapGpuCache<B>,
     /// The probe grids of the scene's baked lighting.
     baked: Option<GiVolume<ProbeViews<B>>>,
     /// The real-time DDGI 3D light probes of automatic lighting (separated from 2D Radiance Cascades).
@@ -297,6 +300,8 @@ impl<B: OwnBackend> ScenePass<B> {
             shadow_frame: 0,
             shadow_scratch: shadows::ShadowScratch::default(),
             auto_sky: None,
+            sky_tex: None,
+            tilemap_gpu: overlays::TilemapGpuCache::default(),
             baked: None,
             probes: Default::default(),
             lightmaps: LightmapState::default(),
@@ -344,7 +349,10 @@ impl<B: OwnBackend> State<B> {
                 self.virtual_textures.policy.max_tiles_per_view = vp.config.vt_tiles_per_view.clamp(1, 128) as usize;
                 self.virtual_textures.update(&self.device)?;
 
-                let mut list = self.device.command_list()?;
+                let mut list = match self.pending_upload.take() {
+                    Some(l) => l,
+                    None => self.device.command_list()?,
+                };
                 let rc_active = vp.auto_lighting
                     && vp.scene_lighting
                     && !crate::program::no_compute()
@@ -383,9 +391,6 @@ impl<B: OwnBackend> State<B> {
         temporal: bool,
     ) -> crate::renderer::world::RenderWorld {
         let prepare = || -> Result<crate::renderer::world::RenderWorld, String> {
-            if let Some(old) = self.pending_upload.take() {
-                self.device.submit(old)?;
-            }
             if self.scene.is_none() {
                 self.scene = Some(ScenePass::new(&self.device)?);
             }
@@ -396,7 +401,10 @@ impl<B: OwnBackend> State<B> {
             self.virtual_textures.policy.max_tiles_per_view = vp.config.vt_tiles_per_view.clamp(1, 128) as usize;
             self.virtual_textures.update(&self.device)?;
 
-            let mut list = self.device.command_list()?;
+            let mut list = match self.pending_upload.take() {
+                Some(l) => l,
+                None => self.device.command_list()?,
+            };
             let rc_active = vp.auto_lighting
                 && vp.scene_lighting
                 && !crate::program::no_compute()
@@ -923,7 +931,7 @@ impl<B: OwnBackend> State<B> {
         frame::view_constants(&mut f, vp, st);
         // The sky of automatic lighting, which also colours the sun.
         let mut sky_failed = None;
-        let mut upload_sky = |image: &SkyImage| match sky_texture::<B>(device, image) {
+        let mut upload_sky = |image: &SkyImage| match sky_texture::<B>(&mut pass.sky_tex, device, &mut list, image) {
             Ok(v) => v,
             Err(e) => {
                 sky_failed = Some(e);
@@ -1046,6 +1054,7 @@ impl<B: OwnBackend> State<B> {
             meshes,
             mesh_pool,
             sprites,
+            &mut pass.tilemap_gpu,
             effects,
             &mut pass.lights_2d_tex,
             &mut pass.rc2d,
@@ -1888,7 +1897,7 @@ impl<B: OwnBackend> State<B> {
         let fence = device.submit(list)?;
         timers.submitted(fence);
         #[cfg(not(target_os = "emscripten"))]
-        {
+        if !reflection.in_probe {
             scene_fences.push_back(fence);
             if scene_fences.len() > 2
                 && let Some(old) = scene_fences.pop_front()
