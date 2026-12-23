@@ -409,16 +409,7 @@ namespace ZEngineEditor
         // ------------------------------------------------------------------ menus
         internal static IEnumerable<Type> AllTypesInternal() => AllTypes();
 
-        static IEnumerable<Type> AllTypes()
-        {
-            foreach (Assembly asm in ScriptHost.Assemblies)
-            {
-                Type[] types;
-                try { types = asm.GetTypes(); }
-                catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray()!; }
-                foreach (Type t in types) yield return t;
-            }
-        }
+        static IEnumerable<Type> AllTypes() => ScriptHost.CachedUserTypes;
 
         // "Tools/Do It %#d" -> ("Tools/Do It", "%#d").
         internal static (string path, string shortcut) SplitShortcut(string item)

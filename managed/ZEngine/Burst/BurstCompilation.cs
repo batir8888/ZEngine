@@ -35,29 +35,80 @@ namespace ZEngine
             "ZEngine.Entities.IJobEntity<T1, T2>", "ZEngine.Entities.IJobEntity<T1, T2, T3>", "ZEngine.Entities.IJobEntity<T1, T2, T3, T4>",
         };
 
+        // Scans SourceText chunks directly without materializing full-file strings via SyntaxTree.ToString().
+        static bool MayContainBurst(SyntaxTree tree, char[] buf)
+        {
+            SourceText text = tree.GetText();
+            int len = text.Length;
+            if (len < 12) return false;
+            const int Overlap = 16;
+            int chunk = buf.Length - Overlap;
+            int pos = 0;
+            while (pos < len)
+            {
+                int take = Math.Min(buf.Length, len - pos);
+                text.CopyTo(pos, buf, 0, take);
+                ReadOnlySpan<char> span = buf.AsSpan(0, take);
+                if (span.IndexOf("BurstCompile".AsSpan(), StringComparison.Ordinal) >= 0 ||
+                    span.IndexOf("BurstDiscard".AsSpan(), StringComparison.Ordinal) >= 0)
+                    return true;
+                if (pos + take >= len) break;
+                pos += chunk;
+            }
+            return false;
+        }
+
         internal static CSharpCompilation Process(CSharpCompilation compilation, string assembly, List<CompileDiagnostic> diags, out bool errors)
         {
             errors = false;
-            if (!compilation.SyntaxTrees.Any(t => t.ToString() is var s && (s.Contains("BurstCompile", StringComparison.Ordinal) || s.Contains("BurstDiscard", StringComparison.Ordinal))))
+            var candidates = new List<SyntaxTree>();
+            char[] scanBuf = new char[4096];
+            foreach (SyntaxTree t in compilation.SyntaxTrees)
+                if (MayContainBurst(t, scanBuf)) candidates.Add(t);
+            if (candidates.Count == 0)
                 return compilation;
-            var analyzer = new Analyzer(compilation, assembly);
+
+            var analyzer = new Analyzer(compilation, assembly, candidates);
             analyzer.Run();
             diags.AddRange(analyzer.Diagnostics);
             errors = analyzer.Diagnostics.Any(d => d.IsError);
-            foreach ((SyntaxTree tree, List<TextChange> changes) in analyzer.Rewrites)
+            int rewriteCount = 0;
+            foreach (var kv in analyzer.Rewrites)
+                if (kv.Value.Count > 0) rewriteCount++;
+            if (rewriteCount == 0)
+                return compilation;
+            if (rewriteCount == 1)
             {
-                if (changes.Count == 0) continue;
-                SourceText text = tree.GetText();
-                SyntaxTree rewritten = tree.WithChangedText(text.WithChanges(changes.OrderBy(c => c.Span.Start)));
-                compilation = compilation.ReplaceSyntaxTree(tree, rewritten);
+                foreach ((SyntaxTree tree, List<TextChange> changes) in analyzer.Rewrites)
+                {
+                    if (changes.Count == 0) continue;
+                    SourceText text = tree.GetText();
+                    SyntaxTree rewritten = tree.WithChangedText(text.WithChanges(changes.OrderBy(c => c.Span.Start)));
+                    return compilation.ReplaceSyntaxTree(tree, rewritten);
+                }
             }
-            return compilation;
+            // Batch all rewritten trees into one compilation update instead of rebuilding per tree.
+            var updated = new List<SyntaxTree>(compilation.SyntaxTrees.Length);
+            foreach (SyntaxTree tree in compilation.SyntaxTrees)
+            {
+                if (analyzer.Rewrites.TryGetValue(tree, out List<TextChange>? changes) && changes.Count > 0)
+                {
+                    SourceText text = tree.GetText();
+                    updated.Add(tree.WithChangedText(text.WithChanges(changes.OrderBy(c => c.Span.Start))));
+                }
+                else
+                {
+                    updated.Add(tree);
+                }
+            }
+            return compilation.RemoveAllSyntaxTrees().AddSyntaxTrees(updated);
         }
 
         sealed class Analyzer
         {
             readonly CSharpCompilation _compilation;
             readonly string _assembly;
+            readonly List<SyntaxTree> _candidates;
             readonly Dictionary<SyntaxTree, SemanticModel> _models = new();
             readonly HashSet<IMethodSymbol> _visited = new(SymbolEqualityComparer.Default);
             readonly HashSet<(string, int, string)> _reported = new();
@@ -65,10 +116,11 @@ namespace ZEngine
             internal readonly Dictionary<SyntaxTree, List<TextChange>> Rewrites = new();
             readonly HashSet<int> _rewritten = new();   // span starts already edited (per tree, keyed with tree hash)
 
-            internal Analyzer(CSharpCompilation compilation, string assembly)
+            internal Analyzer(CSharpCompilation compilation, string assembly, List<SyntaxTree> candidates)
             {
                 _compilation = compilation;
                 _assembly = assembly;
+                _candidates = candidates;
             }
 
             SemanticModel Model(SyntaxTree t)
@@ -82,7 +134,7 @@ namespace ZEngine
             internal void Run()
             {
                 var entries = new List<(IMethodSymbol Method, string Entry)>();
-                foreach (SyntaxTree tree in _compilation.SyntaxTrees)
+                foreach (SyntaxTree tree in _candidates)
                 {
                     SemanticModel model = Model(tree);
                     SyntaxNode root = tree.GetRoot();

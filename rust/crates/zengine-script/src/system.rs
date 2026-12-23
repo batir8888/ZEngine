@@ -754,30 +754,56 @@ impl ScriptSystem {
         // Serialize and tear down the running instances (OnDisable, no OnDestroy: the objects live on).
         struct Saved {
             comp: ObjectId,
+            handle: isize,
             fields: Json,
             awoken: bool,
             started: bool,
             enabled: bool,
         }
         let mut saved = Vec::new();
+        let mut save_handles = Vec::new();
+        let mut disable_handles = Vec::new();
         for &id in self.ordered_scripts(scene).iter() {
             let Some(s) = snap(scene, id) else { continue };
             if s.handle == 0 {
                 with_sc(scene, id, |sc| sc.failed = false); // retried with the new code below
                 continue;
             }
+            save_handles.push(s.handle as i64);
+            if s.enabled_called {
+                disable_handles.push(s.handle);
+            }
             saved.push(Saved {
                 comp: id,
-                fields: self.live_fields(s.handle),
+                handle: s.handle,
+                fields: Json::Null,
                 awoken: s.awoken,
                 started: s.started,
                 enabled: s.enabled_called,
             });
-            if s.enabled_called {
-                invoke(&api, s.handle, ScriptMessage::OnDisable);
+        }
+        if !save_handles.is_empty()
+            && let Json::Array(arr) = self.call(&json!({"cmd": "hotReloadSave", "handles": save_handles}))
+        {
+            for (entry, val) in saved.iter_mut().zip(arr) {
+                entry.fields = val;
             }
+        }
+        if !disable_handles.is_empty() {
+            if let Some(batch) = api.invoke_batch {
+                // SAFETY: managed entry point; `disable_handles` is valid for its length.
+                unsafe {
+                    batch(disable_handles.as_ptr(), disable_handles.len() as i32, ScriptMessage::OnDisable as i32)
+                };
+            } else {
+                for &h in &disable_handles {
+                    invoke(&api, h, ScriptMessage::OnDisable);
+                }
+            }
+        }
+        for s in &saved {
             destroy_script(&api, s.handle);
-            with_sc(scene, id, |sc| {
+            with_sc(scene, s.comp, |sc| {
                 sc.managed_handle = 0;
                 reset_flags(sc);
             });
@@ -788,6 +814,7 @@ impl ScriptSystem {
         let Some(api) = self.managed_api() else { return Ok(diag) };
 
         // Recreate with the saved state, then re-enable. Awake/Start already ran for these objects.
+        let mut restore_items = Vec::new();
         for s in &saved {
             let Some(snapshot) = snap(scene, s.comp) else { continue };
             let Some(ty) = script_type_of(scene, s.comp) else { continue };
@@ -800,18 +827,22 @@ impl ScriptSystem {
                 log_warn!("Script class '{ty}' no longer exists; its instance on '{name}' was removed");
                 continue;
             }
+            let mask = self.type_mask_for(&api, &ty, h);
             with_sc(scene, s.comp, |sc| {
                 sc.managed_handle = h;
+                sc.message_mask = mask;
                 sc.created = true;
                 sc.awoken = s.awoken;
                 sc.started = s.started;
             });
-            if let Some(f) = api.apply_fields {
-                let fields = cstring(&s.fields.to_string());
-                // SAFETY: managed entry point; NUL-terminated JSON.
-                unsafe { f(h, fields.as_ptr()) };
+            if s.fields.as_object().is_some_and(|o| !o.is_empty()) {
+                restore_items.push(json!({"h": h as i64, "f": s.fields}));
             }
         }
+        if !restore_items.is_empty() {
+            let _ = self.call(&json!({"cmd": "hotReloadRestore", "items": restore_items}));
+        }
+        let mut enable_handles = Vec::new();
         for s in &saved {
             let Some(snapshot) = snap(scene, s.comp) else { continue };
             if !snapshot.created || !s.enabled {
@@ -819,7 +850,17 @@ impl ScriptSystem {
             }
             if snapshot.active {
                 with_sc(scene, s.comp, |sc| sc.enabled_called = true);
-                invoke(&api, snapshot.handle, ScriptMessage::OnEnable);
+                enable_handles.push(snapshot.handle);
+            }
+        }
+        if !enable_handles.is_empty() {
+            if let Some(batch) = api.invoke_batch {
+                // SAFETY: managed entry point; `enable_handles` is valid for its length.
+                unsafe { batch(enable_handles.as_ptr(), enable_handles.len() as i32, ScriptMessage::OnEnable as i32) };
+            } else {
+                for &h in &enable_handles {
+                    invoke(&api, h, ScriptMessage::OnEnable);
+                }
             }
         }
         self.lifecycle("codeInitializing"); // objects are restored
@@ -924,20 +965,13 @@ impl ScriptSystem {
             st.type_masks.clear();
             st.warned_missing.clear();
         }
-        let Some(api) = self.managed_api() else { return };
+        let Some(_) = self.managed_api() else { return };
+        let meta = self.call(&json!({"cmd": "assemblyMeta"}));
         let mut types: Vec<String> = Vec::new();
-        if let Some(f) = api.list_script_types {
-            // SAFETY: the buffer holds `cap` bytes.
-            let json = fill_string(|b, c| unsafe { f(b, c) });
-            if let Json::Array(a) = parse(&json) {
-                types = a.into_iter().filter_map(|e| e.as_str().map(str::to_owned)).collect();
-            }
-        }
-        types.sort();
-        let info = self.call(&json!({"cmd": "typeInfo"}));
         let mut type_info = FastMap::default();
-        if let Json::Array(list) = info {
+        if let Some(Json::Array(list)) = meta.get("typeInfo") {
             for t in list {
+                let name = t.get("name").and_then(|n| n.as_str()).unwrap_or("").to_owned();
                 let strings = t.get("requires").and_then(|r| r.as_array());
                 let ti = TypeInfo {
                     order: t.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
@@ -947,11 +981,15 @@ impl ScriptSystem {
                         .map(|r| r.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect())
                         .unwrap_or_default(),
                 };
-                type_info.insert(t.get("name").and_then(|n| n.as_str()).unwrap_or("").to_owned(), ti);
+                if !name.is_empty() {
+                    types.push(name.clone());
+                }
+                type_info.insert(name, ti);
             }
         }
+        types.sort();
         let mut scriptable = Vec::new();
-        if let Json::Array(list) = self.call(&json!({"cmd": "scriptableTypes"})) {
+        if let Some(Json::Array(list)) = meta.get("scriptable") {
             for t in list {
                 let s = |k: &str| t.get(k).and_then(Json::as_str).unwrap_or("").to_owned();
                 let menu = t.get("menu").filter(|m| m.is_object()).map(|m| {
@@ -1253,6 +1291,16 @@ impl ScriptSystem {
 
     // ------------------------------------------------------------------ instances
 
+    fn type_mask_for(&self, api: &ManagedApi, ty: &str, handle: isize) -> i32 {
+        if let Some(m) = self.st.borrow().type_masks.get(ty).copied() {
+            return m;
+        }
+        // SAFETY: managed entry point; valid handle.
+        let m = api.message_mask.map_or(!0, |f| unsafe { f(handle) });
+        self.st.borrow_mut().type_masks.insert(ty.to_owned(), m);
+        m
+    }
+
     fn create_instance(&self, scene: &RefCell<Scene>, id: ObjectId) {
         let Some(api) = self.managed_api() else { return };
         let (owner, ty, fields) = {
@@ -1280,16 +1328,7 @@ impl ScriptSystem {
             }
             return;
         }
-        let cached_mask = self.st.borrow().type_masks.get(&ty).copied();
-        let mask = match cached_mask {
-            Some(m) => m,
-            None => {
-                // SAFETY: managed entry point; valid handle.
-                let m = api.message_mask.map_or(!0, |f| unsafe { f(h) });
-                self.st.borrow_mut().type_masks.insert(ty, m);
-                m
-            }
-        };
+        let mask = self.type_mask_for(&api, &ty, h);
         with_sc(scene, id, |sc| {
             sc.managed_handle = h;
             sc.created = true;
@@ -1367,10 +1406,9 @@ impl ScriptSystem {
                 sc.managed_handle = 0;
             });
         }
-        // [RuntimeInitializeOnLoadMethod]: everything but AfterSceneLoad runs before the scene's objects wake up.
-        for load_type in [4, 2, 3, 1] {
-            self.run_runtime_init(load_type);
-        }
+        // [RuntimeInitializeOnLoadMethod]: everything but AfterSceneLoad runs before the scene's objects wake up,
+        // batched into one FFI call.
+        let _ = self.call(&json!({"cmd": "runtimeInitBatch", "loadTypes": [4, 2, 3, 1]}));
         self.st.borrow_mut().after_scene_load_pending = true;
         self.prepare(scene);
     }

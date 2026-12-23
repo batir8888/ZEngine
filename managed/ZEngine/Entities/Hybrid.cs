@@ -162,27 +162,25 @@ namespace ZEngine.Entities
         static Dictionary<Type, List<IBaker>> Bakers()
         {
             if (s_bakers != null) return s_bakers;
-            s_bakers = new Dictionary<Type, List<IBaker>>();
-            var assemblies = new List<Assembly> { typeof(World).Assembly };
-            assemblies.AddRange(ScriptHost.Assemblies);
-            foreach (Assembly asm in assemblies)
+            var bakers = new Dictionary<Type, List<IBaker>>();
+            void Scan(Type[] types)
             {
-                Type[] types;
-                try { types = asm.GetTypes(); }
-                catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray()!; }
                 foreach (Type t in types)
                 {
                     if (t.IsAbstract || t.ContainsGenericParameters || !typeof(IBaker).IsAssignableFrom(t)) continue;
                     try
                     {
                         var baker = (IBaker)Activator.CreateInstance(t, nonPublic: true)!;
-                        if (!s_bakers.TryGetValue(baker.AuthoringType, out List<IBaker>? list)) s_bakers[baker.AuthoringType] = list = new List<IBaker>();
+                        if (!bakers.TryGetValue(baker.AuthoringType, out List<IBaker>? list)) bakers[baker.AuthoringType] = list = new List<IBaker>();
                         list.Add(baker);
                     }
                     catch (Exception e) { Debug.LogError($"Failed to create baker {t.Name}: {(e.InnerException ?? e).Message}"); }
                 }
             }
-            return s_bakers;
+            Scan(ScriptHost.CachedEngineTypes);
+            Scan(ScriptHost.CachedUserTypes);
+            s_bakers = bakers;
+            return bakers;
         }
 
         static bool LinksByItself(Type t)

@@ -55,15 +55,6 @@
 
 Статус: **выполнено 2026-12-22** (`G-6.1..G-6.3`, GPU-тест на 128 источниках света, компиляция DXIL + SPIR-V, откат на WebGL 2 без compute).
 
-## Скриптинг C# и мост FFI
-
-### S-4. Компиляция скриптов, загрузка домена и hot reload
-
-Статус: открыто.
-
-- **S-4.1.** Ускорить `ScriptCompiler` и `BurstCompilation` (`Scripting/ScriptCompiler.cs`, стр. 195–305; `Burst/BurstCompilation.cs`, стр. 38–129): не читать каждый `.cs` дважды (`UnitHash` + `ReadAllText`) и `Assemblies.json` дважды, кэшировать `MetadataReference`, распараллелить парсинг и независимые `.asmdef`; в `BurstCompilation.Process` не вызывать `t.ToString()` для всех деревьев и не пересобирать `Compilation` в цикле на каждое дерево.
-- **S-4.2.** Ускорить загрузку домена и hot reload (`Scripting/ScriptHost.cs`, стр. 291–392, 1011–1032, 1371–1387; `Scripting/Lifecycle.cs`, стр. 410–538; `system.rs`, стр. 756–808, 848–969, 1311–1374; `Entities/World.cs`, стр. 293–334): убрать блокирующий `GC.Collect()` в `Unload()`, не держать копии DLL в `s_images` в плеере, объединить 10+ проходов `Assembly.GetTypes()` и 5 отдельных `runtimeInit` в один проход рефлексии при загрузке; батчить сохранение/восстановление полей при hot reload (и обновлять `sc.message_mask`).
-
 ## Симуляция: физика, анимация, ткань, навигация и тайлмапы
 
 ### F-1. Физика 3D и 2D (`zengine-physics`)

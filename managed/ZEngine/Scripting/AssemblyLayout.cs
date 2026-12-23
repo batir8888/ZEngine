@@ -353,6 +353,31 @@ namespace ZEngine
             File.WriteAllBytes(Path.Combine(outDir, ManifestName), ms.ToArray());
         }
 
+        // Reads both hashes and per-assembly diagnostics from Assemblies.json in a single file read and JSON parse.
+        internal static void ReadPrevious(string outDir, out Dictionary<string, string> hashes, out Dictionary<string, List<CompileDiagnostic>> diagnostics)
+        {
+            hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+            diagnostics = new Dictionary<string, List<CompileDiagnostic>>(StringComparer.Ordinal);
+            string path = Path.Combine(outDir, ManifestName);
+            if (!File.Exists(path)) return;
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path));
+                if (!doc.RootElement.TryGetProperty("assemblies", out JsonElement arr) || arr.ValueKind != JsonValueKind.Array) return;
+                foreach (JsonElement e in arr.EnumerateArray())
+                {
+                    string name = e.TryGetProperty("name", out JsonElement n) ? n.GetString() ?? "" : "";
+                    if (name.Length == 0) continue;
+                    string hash = e.TryGetProperty("hash", out JsonElement h) ? h.GetString() ?? "" : "";
+                    bool compiled = !e.TryGetProperty("compiled", out JsonElement c) || c.ValueKind != JsonValueKind.False;
+                    if (compiled) hashes[name] = hash;
+                    if (e.TryGetProperty("diagnostics", out JsonElement ds) && ds.ValueKind == JsonValueKind.Array)
+                        diagnostics[name] = ds.EnumerateArray().Select(CompileDiagnostic.Read).ToList();
+                }
+            }
+            catch (Exception) { }
+        }
+
         // Previously compiled assemblies (name -> hash) of a manifest; empty when there is none.
         internal static Dictionary<string, string> ReadHashes(string outDir)
         {

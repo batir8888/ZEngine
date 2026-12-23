@@ -81,22 +81,36 @@ namespace ZEngine
         static ScriptLoadContext? s_alc;
         static readonly List<Assembly> s_assemblies = new();   // loaded script assemblies, dependency order
         internal static IReadOnlyList<Assembly> Assemblies => s_assemblies;
-        // The image each loaded assembly came from (they are loaded from memory: code compiled against them, such as
-        // `scripts eval` snippets, references these bytes).
+        // The image each loaded assembly came from (kept in memory only in the editor; players read lazily on demand).
         static readonly Dictionary<Assembly, byte[]> s_images = new();
-        internal static byte[]? Image(Assembly a) => s_images.TryGetValue(a, out byte[]? b) ? b : null;
-
-        // Every type of the loaded script assemblies.
-        internal static IEnumerable<Type> UserTypes()
+        internal static byte[]? Image(Assembly a)
         {
-            foreach (Assembly asm in s_assemblies)
+            if (s_images.TryGetValue(a, out byte[]? b)) return b;
+            if (s_loadDir != null && a.GetName().Name is { Length: > 0 } name)
             {
-                Type[] types;
-                try { types = asm.GetTypes(); }
-                catch (ReflectionTypeLoadException e) { types = Array.FindAll(e.Types, t => t != null)!; }
-                foreach (Type t in types) yield return t;
+                string file = Path.Combine(s_loadDir, name + ".dll");
+                if (Native.VfsReadBytes(file) is { } bytes) return bytes;
+            }
+            return null;
+        }
+
+        static Type[]? s_engineTypes;
+        internal static Type[] CachedEngineTypes
+        {
+            get
+            {
+                if (s_engineTypes != null) return s_engineTypes;
+                try { s_engineTypes = typeof(ScriptHost).Assembly.GetTypes(); }
+                catch (ReflectionTypeLoadException e) { s_engineTypes = Array.FindAll(e.Types, t => t != null)!; }
+                return s_engineTypes;
             }
         }
+
+        static Type[] s_userTypes = Array.Empty<Type>();
+        internal static Type[] CachedUserTypes => s_userTypes;
+
+        // Every type of the loaded script assemblies (cached once on Load).
+        internal static IEnumerable<Type> UserTypes() => s_userTypes;
         static string? s_loadDir;
         // Why the last Load failed ("" after a successful load): the native side puts it into the compile result.
         internal static string LastLoadError = "";
@@ -419,7 +433,7 @@ namespace ZEngine
                     }
                     else asm = alc.LoadFromStream(ms);
                     alc.Scripts[asm.GetName().Name ?? Path.GetFileNameWithoutExtension(file)] = asm;
-                    s_images[asm] = image;
+                    if (Application.isEditor) s_images[asm] = image;
                     loaded.Add(asm);
                 }
                 s_alc = alc;
@@ -428,6 +442,7 @@ namespace ZEngine
                 s_assemblies.AddRange(loaded);
                 s_loadDir = dir;
 
+                var allUserTypes = new List<Type>();
                 foreach (Assembly asm in loaded)
                 {
                     Type[] types;
@@ -438,6 +453,7 @@ namespace ZEngine
                         var reasons = e.LoaderExceptions.Where(x => x != null).Select(x => x!.Message).Distinct().Take(10);
                         Debug.LogWarning($"Some types of '{asm.GetName().Name}' could not be loaded:\n" + string.Join("\n", reasons));
                     }
+                    allUserTypes.AddRange(types);
                     foreach (Type t in types)
                     {
                         if (t.IsGenericTypeDefinition) continue;
@@ -447,6 +463,8 @@ namespace ZEngine
                         s_types[t.FullName ?? t.Name] = new ScriptType { Type = t };
                     }
                 }
+                s_userTypes = allUserTypes.ToArray();
+                Lifecycle.IndexTypes(s_userTypes);
                 return 1;
             }
             catch (Exception e)
@@ -469,6 +487,8 @@ namespace ZEngine
             s_types.Clear();
             s_assetTypes.Clear();
             s_assemblies.Clear();
+            s_userTypes = Array.Empty<Type>();
+            Lifecycle.ClearTypeIndex();
             s_images.Clear();
             s_pendingRefs.Clear();
             s_scheduled.Clear();
@@ -483,7 +503,6 @@ namespace ZEngine
             {
                 if (s_alc.IsCollectible) s_alc.Unload();
                 s_alc = null;
-                GC.Collect();
             }
         }
 
@@ -758,11 +777,12 @@ namespace ZEngine
             if (s_pendingRefs.Count > 0) ResolvePendingRefs();
             bool deep = ZEngine.Profiling.Profiler.DeepEnabled && ZEngine.Profiling.Profiler.enabled;
             string? phase = deep ? (message switch { 3 => "Update", 4 => "LateUpdate", 5 => "FixedUpdate", _ => "Lifecycle" }) : null;
+            bool requireActive = message is 3 or 4 or 5;
             int errors = 0;
             for (int i = 0; i < count; i++)
             {
                 ScriptInstance? inst = Resolve(handles[i]);
-                if (inst == null || inst.Destroyed || !inst.ActiveInPlay) continue;
+                if (inst == null || inst.Destroyed || (requireActive && !inst.ActiveInPlay)) continue;
                 long startTicks = 0;
                 long allocBefore = 0;
                 if (deep)
@@ -1345,18 +1365,64 @@ namespace ZEngine
             try
             {
                 using JsonDocument doc = JsonDocument.Parse(json);
-                if (doc.RootElement.ValueKind != JsonValueKind.Object) return;
-                foreach (FieldDesc f in GetFields(st))
-                {
-                    if (!TryGetFieldProperty(doc.RootElement, f, out JsonElement e)) continue;
-                    // Object and component references may point at objects/scripts that do not exist yet: resolve before the next message.
-                    if (f.HasComponentRef) { s_pendingRefs.Add((inst, f, e.Clone())); continue; }
-                    if (ReadValue(f, e, out object? v)) f.Info!.SetValue(inst.Target, v);
-                }
+                ApplyFieldsObject(inst, st, doc.RootElement);
             }
             catch (Exception ex)
             {
                 Debug.LogWarning($"Could not apply serialized fields to {inst.Target.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        static void ApplyFieldsObject(ScriptInstance inst, ScriptType st, in JsonElement obj)
+        {
+            if (obj.ValueKind != JsonValueKind.Object) return;
+            foreach (FieldDesc f in GetFields(st))
+            {
+                if (!TryGetFieldProperty(obj, f, out JsonElement e)) continue;
+                // Object and component references may point at objects/scripts that do not exist yet: resolve before the next message.
+                if (f.HasComponentRef) { s_pendingRefs.Add((inst, f, e.Clone())); continue; }
+                if (ReadValue(f, e, out object? v)) f.Info!.SetValue(inst.Target, v);
+            }
+        }
+
+        // Batch-serializes live fields of `handles` in one FFI crossing for hot reload.
+        internal static string HotReloadSaveJson(JsonElement handles)
+        {
+            var buf = new ArrayBufferWriter<byte>(512);
+            using (var w = new Utf8JsonWriter(buf))
+            {
+                w.WriteStartArray();
+                if (handles.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement h in handles.EnumerateArray())
+                    {
+                        nint ptr = (nint)h.GetInt64();
+                        ScriptInstance? inst = Resolve(ptr);
+                        if (inst != null && s_types.ContainsKey(inst.Target.GetType().FullName ?? ""))
+                            WriteFields(w, inst.Target, typeof(MonoBehaviour));
+                        else
+                        {
+                            w.WriteStartObject();
+                            w.WriteEndObject();
+                        }
+                    }
+                }
+                w.WriteEndArray();
+            }
+            return Encoding.UTF8.GetString(buf.WrittenSpan);
+        }
+
+        // Batch-restores saved fields onto recreated script instances in one FFI crossing for hot reload.
+        internal static void HotReloadRestore(JsonElement items)
+        {
+            if (items.ValueKind != JsonValueKind.Array) return;
+            foreach (JsonElement item in items.EnumerateArray())
+            {
+                if (!item.TryGetProperty("h", out JsonElement he) || !item.TryGetProperty("f", out JsonElement fe)) continue;
+                ScriptInstance? inst = Resolve((nint)he.GetInt64());
+                if (inst == null || !s_types.TryGetValue(inst.Target.GetType().FullName ?? "", out ScriptType? st)) continue;
+                try { ApplyFieldsObject(inst, st, fe); }
+                catch (Exception ex) { Debug.LogWarning($"Could not apply serialized fields to {inst.Target.GetType().Name}: {ex.Message}"); }
             }
         }
 
@@ -1504,30 +1570,25 @@ namespace ZEngine
         internal static List<(string owner, string field, string summary)> StaticRoots()
         {
             var roots = new List<(string, string, string)>();
-            foreach (var asm in Assemblies)
+            foreach (var t in s_userTypes)
             {
-                Type[] types;
-                try { types = asm.GetTypes(); } catch (Exception) { continue; }
-                foreach (var t in types)
+                if (t.FullName != null && (t.FullName.StartsWith("ZEngine.") || t.FullName.StartsWith("System."))) continue;
+                foreach (var f in t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
                 {
-                    if (t.FullName != null && (t.FullName.StartsWith("ZEngine.") || t.FullName.StartsWith("System."))) continue;
-                    foreach (var f in t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                    if (f.IsLiteral || f.FieldType.IsValueType) continue;
+                    object? v;
+                    try { v = f.GetValue(null); } catch (Exception) { continue; }
+                    if (v == null) continue;
+                    string summary = v switch
                     {
-                        if (f.IsLiteral || f.FieldType.IsValueType) continue;
-                        object? v;
-                        try { v = f.GetValue(null); } catch (Exception) { continue; }
-                        if (v == null) continue;
-                        string summary = v switch
-                        {
-                            Array a => $"{a.GetType().Name}[{a.Length}]",
-                            System.Collections.ICollection c => $"{c.GetType().Name}(count={c.Count})",
-                            Delegate d => $"Delegate({d.GetInvocationList().Length} subs)",
-                            string s => $"string(len={s.Length})",
-                            _ => v.GetType().Name,
-                        };
-                        roots.Add((t.FullName ?? t.Name, f.Name, summary));
-                        if (roots.Count >= 200) return roots;
-                    }
+                        Array a => $"{a.GetType().Name}[{a.Length}]",
+                        System.Collections.ICollection c => $"{c.GetType().Name}(count={c.Count})",
+                        Delegate d => $"Delegate({d.GetInvocationList().Length} subs)",
+                        string s => $"string(len={s.Length})",
+                        _ => v.GetType().Name,
+                    };
+                    roots.Add((t.FullName ?? t.Name, f.Name, summary));
+                    if (roots.Count >= 200) return roots;
                 }
             }
             return roots;

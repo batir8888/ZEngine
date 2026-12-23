@@ -335,17 +335,8 @@ namespace ZEngine.Entities
 
         static IEnumerable<Type> ProjectTypes()
         {
-            Type[] engine;
-            try { engine = typeof(World).Assembly.GetTypes(); }
-            catch (ReflectionTypeLoadException e) { engine = e.Types.Where(t => t != null).ToArray()!; }
-            foreach (Type t in engine) yield return t;
-            foreach (Assembly asm in ScriptHost.Assemblies)
-            {
-                Type[] types;
-                try { types = asm.GetTypes(); }
-                catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray()!; }
-                foreach (Type t in types) yield return t;
-            }
+            foreach (Type t in ScriptHost.CachedEngineTypes) yield return t;
+            foreach (Type t in ScriptHost.CachedUserTypes) yield return t;
         }
 
         static bool IsSystem(Type t) =>

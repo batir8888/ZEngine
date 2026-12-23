@@ -128,6 +128,7 @@ namespace ZEngine
             switch (cmd)
             {
                 case "typeInfo": return TypeInfo();
+                case "assemblyMeta": return AssemblyMeta();
                 case "scriptableTypes": return ScriptHost.ScriptableTypesJson();
                 case "newScriptable":   // file content of a new asset of a ScriptableObject class ("" when unknown)
                     return "{\"json\":" + JsonSerializer.Serialize(ScriptHost.NewScriptableJson(root.GetProperty("type").GetString() ?? "")) + "}";
@@ -144,8 +145,16 @@ namespace ZEngine
                     ScriptableAssets.Reload(root.GetProperty("guid").GetString() ?? "");
                     return "{}";
                 case "runtimeInit":
-                    RunStatic(m => m.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>() is { } a &&
-                                   (int)a.loadType == root.GetProperty("loadType").GetInt32());
+                    RunRuntimeInit(root.GetProperty("loadType").GetInt32());
+                    return "{\"ok\":true}";
+                case "runtimeInitBatch":
+                    if (root.TryGetProperty("loadTypes", out JsonElement lts) && lts.ValueKind == JsonValueKind.Array)
+                        foreach (JsonElement lt in lts.EnumerateArray()) RunRuntimeInit(lt.GetInt32());
+                    return "{\"ok\":true}";
+                case "hotReloadSave":
+                    return root.TryGetProperty("handles", out JsonElement hs) ? ScriptHost.HotReloadSaveJson(hs) : "[]";
+                case "hotReloadRestore":
+                    if (root.TryGetProperty("items", out JsonElement items)) ScriptHost.HotReloadRestore(items);
                     return "{\"ok\":true}";
 #if !ZENGINE_AOT
                 case "aotDirectives":   // NativeAOT build: rd.xml for the generic instantiations of the player's scripts
@@ -416,83 +425,151 @@ namespace ZEngine
 
         static uint ContextOf(JsonElement root) => root.TryGetProperty("context", out JsonElement c) && c.ValueKind == JsonValueKind.Number ? c.GetUInt32() : 0;
 
-        static IEnumerable<Type> AllTypes()
+        static IEnumerable<Type> AllTypes() => ScriptHost.CachedUserTypes;
+
+        // Pre-indexed reflection caches built once per ScriptHost.Load() so runtimeInit, editorInit and code lifecycle
+        // callbacks avoid repeated Assembly.GetTypes() and Type.GetMethods() scans.
+        static readonly List<MethodInfo>[] s_runtimeInit = { new(), new(), new(), new(), new() };
+        static readonly Dictionary<string, List<MethodInfo>> s_lifecycleMethods = new(StringComparer.Ordinal);
+        static readonly List<Type> s_initOnLoadTypes = new();
+        static readonly List<MethodInfo> s_initOnLoadMethods = new();
+        static readonly List<Type> s_monoBehaviourTypes = new();
+
+        internal static void ClearTypeIndex()
         {
-            foreach (Assembly asm in ScriptHost.Assemblies)
+            for (int i = 0; i < s_runtimeInit.Length; i++) s_runtimeInit[i].Clear();
+            s_lifecycleMethods.Clear();
+            s_initOnLoadTypes.Clear();
+            s_initOnLoadMethods.Clear();
+            s_monoBehaviourTypes.Clear();
+        }
+
+#pragma warning disable CS0618   // the obsolete attributes are still honoured
+        internal static void IndexTypes(Type[] types)
+        {
+            ClearTypeIndex();
+            var attrToEvent = new (Type attr, string evt)[]
             {
-                Type[] types;
-                try { types = asm.GetTypes(); }
-                catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray()!; }
-                foreach (Type t in types) yield return t;
+                (typeof(Scripting.LifecycleManagement.OnCodeDeinitializingAttribute), "codeDeinitializing"),
+                (typeof(Scripting.LifecycleManagement.OnCodeUnloadingAttribute), "codeUnloading"),
+                (typeof(Scripting.LifecycleManagement.OnCodeLoadedAttribute), "codeLoaded"),
+                (typeof(Scripting.LifecycleManagement.OnCodeInitializingAttribute), "codeInitializing"),
+                (typeof(Scripting.LifecycleManagement.OnExitingEditModeAttribute), "exitingEditMode"),
+                (typeof(Scripting.LifecycleManagement.OnEnteringEditModeAttribute), "enteringEditMode"),
+                (typeof(OnEnteringPlayModeAttribute), "enteringPlayMode"),
+                (typeof(OnExitingPlayModeAttribute), "exitingPlayMode"),
+            };
+            foreach (Type t in types)
+            {
+                if (!t.IsAbstract && !t.IsGenericTypeDefinition && typeof(MonoBehaviour).IsAssignableFrom(t))
+                    s_monoBehaviourTypes.Add(t);
+                if (t.IsDefined(typeof(InitializeOnLoadAttribute), false))
+                    s_initOnLoadTypes.Add(t);
+                MethodInfo[] methods;
+                try { methods = t.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly); }
+                catch (Exception) { continue; }
+                foreach (MethodInfo m in methods)
+                {
+                    if (m.ContainsGenericParameters || m.GetParameters().Length != 0) continue;
+                    if (m.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>() is { } ri)
+                    {
+                        int idx = (int)ri.loadType;
+                        if ((uint)idx < (uint)s_runtimeInit.Length) s_runtimeInit[idx].Add(m);
+                    }
+                    if (m.IsDefined(typeof(InitializeOnLoadMethodAttribute)))
+                        s_initOnLoadMethods.Add(m);
+                    for (int i = 0; i < attrToEvent.Length; i++)
+                    {
+                        if (m.IsDefined(attrToEvent[i].attr))
+                        {
+                            string key = attrToEvent[i].evt;
+                            if (!s_lifecycleMethods.TryGetValue(key, out List<MethodInfo>? list))
+                                s_lifecycleMethods[key] = list = new List<MethodInfo>();
+                            list.Add(m);
+                        }
+                    }
+                }
             }
+        }
+#pragma warning restore CS0618
+
+        static void InvokeList(List<MethodInfo>? methods)
+        {
+            if (methods == null) return;
+            for (int i = 0; i < methods.Count; i++)
+            {
+                try { methods[i].Invoke(null, null); }
+                catch (Exception e) { Debug.ReportException(e); }
+            }
+        }
+
+        static void RunRuntimeInit(int loadType)
+        {
+            if ((uint)loadType < (uint)s_runtimeInit.Length)
+                InvokeList(s_runtimeInit[loadType]);
+        }
+
+        static void WriteTypeInfoArray(Utf8JsonWriter w)
+        {
+            w.WriteStartArray();
+            foreach (Type t in s_monoBehaviourTypes)
+            {
+                w.WriteStartObject();
+                w.WriteString("name", t.FullName ?? t.Name);
+                w.WriteNumber("order", t.GetCustomAttribute<DefaultExecutionOrderAttribute>(true)?.order ?? 0);
+                w.WriteBoolean("executeAlways", t.IsDefined(typeof(ExecuteAlwaysAttribute), true) || t.IsDefined(typeof(ExecuteInEditModeAttribute), true));
+                w.WriteBoolean("disallowMultiple", t.IsDefined(typeof(DisallowMultipleComponentAttribute), true));
+                w.WriteStartArray("requires");
+                foreach (RequireComponentAttribute rc in t.GetCustomAttributes<RequireComponentAttribute>(true))
+                    foreach (Type req in rc.types)
+                        w.WriteStringValue(Component.NativeTypeName(req) ?? req.FullName ?? req.Name);
+                w.WriteEndArray();
+                w.WriteEndObject();
+            }
+            w.WriteEndArray();
         }
 
         static string TypeInfo()
         {
             using var ms = new MemoryStream();
             using (var w = new Utf8JsonWriter(ms))
+                WriteTypeInfoArray(w);
+            return Encoding.UTF8.GetString(ms.ToArray());
+        }
+
+        // Combined types + typeInfo + scriptableTypes reply so refresh_types takes one FFI crossing instead of three.
+        static string AssemblyMeta()
+        {
+            string scriptableJson = ScriptHost.ScriptableTypesJson();
+            using var ms = new MemoryStream();
+            using (var w = new Utf8JsonWriter(ms))
             {
-                w.WriteStartArray();
-                foreach (Type t in AllTypes())
-                {
-                    if (!typeof(MonoBehaviour).IsAssignableFrom(t) || t.IsAbstract || t.IsGenericTypeDefinition) continue;
-                    w.WriteStartObject();
-                    w.WriteString("name", t.FullName ?? t.Name);
-                    w.WriteNumber("order", t.GetCustomAttribute<DefaultExecutionOrderAttribute>(true)?.order ?? 0);
-                    w.WriteBoolean("executeAlways", t.IsDefined(typeof(ExecuteAlwaysAttribute), true) || t.IsDefined(typeof(ExecuteInEditModeAttribute), true));
-                    w.WriteBoolean("disallowMultiple", t.IsDefined(typeof(DisallowMultipleComponentAttribute), true));
-                    w.WriteStartArray("requires");
-                    foreach (RequireComponentAttribute rc in t.GetCustomAttributes<RequireComponentAttribute>(true))
-                        foreach (Type req in rc.types)
-                            w.WriteStringValue(Component.NativeTypeName(req) ?? req.FullName ?? req.Name);
-                    w.WriteEndArray();
-                    w.WriteEndObject();
-                }
-                w.WriteEndArray();
+                w.WriteStartObject();
+                w.WritePropertyName("typeInfo");
+                WriteTypeInfoArray(w);
+                w.WritePropertyName("scriptable");
+                w.WriteRawValue(scriptableJson, skipInputValidation: true);
+                w.WriteEndObject();
             }
             return Encoding.UTF8.GetString(ms.ToArray());
         }
 
-        static void RunStatic(Func<MethodInfo, bool> match)
-        {
-            foreach (Type t in AllTypes())
-            {
-                MethodInfo[] methods;
-                try { methods = t.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly); }
-                catch (Exception) { continue; }
-                foreach (MethodInfo m in methods)
-                {
-                    if (m.GetParameters().Length != 0 || m.ContainsGenericParameters || !match(m)) continue;
-                    try { m.Invoke(null, null); }
-                    catch (Exception e) { Debug.ReportException(e); }
-                }
-            }
-        }
-
         static void Invoke(string evt)
         {
-            Type? attr = evt switch
-            {
-                "codeDeinitializing" => typeof(Scripting.LifecycleManagement.OnCodeDeinitializingAttribute),
-                "codeUnloading" => typeof(Scripting.LifecycleManagement.OnCodeUnloadingAttribute),
-                "codeLoaded" => typeof(Scripting.LifecycleManagement.OnCodeLoadedAttribute),
-                "codeInitializing" => typeof(Scripting.LifecycleManagement.OnCodeInitializingAttribute),
-                "exitingEditMode" => typeof(Scripting.LifecycleManagement.OnExitingEditModeAttribute),
-                "enteringEditMode" => typeof(Scripting.LifecycleManagement.OnEnteringEditModeAttribute),
-                "enteringPlayMode" => typeof(OnEnteringPlayModeAttribute),
-                "exitingPlayMode" => typeof(OnExitingPlayModeAttribute),
-                _ => null
-            };
             switch (evt)
             {
                 case "codeDeinitializing": Entities.EntitiesRuntime.OnCodeDeinitializing(); Jobs.JobsRuntime.OnCodeDeinitializing(); break;
-                case "codeLoaded": Jobs.JobsRuntime.OnCodeLoaded(AllTypes()); Entities.EntitiesRuntime.OnCodeLoaded(AllTypes()); break;
+                case "codeLoaded":
+                    Type[] types = ScriptHost.CachedUserTypes;
+                    Jobs.JobsRuntime.OnCodeLoaded(types);
+                    Entities.EntitiesRuntime.OnCodeLoaded(types);
+                    break;
                 case "enteringPlayMode": Jobs.JobsRuntime.OnPlayStarting(); break;
                 case "exitingPlayMode": Jobs.JobsRuntime.OnExitingPlayMode(); break;
             }
             if (evt == "codeUnloading") ZEngineEditor.EditorHost.OnCodeUnloading();
             if (evt is "codeUnloading" or "exitingEditMode") ScriptHost.ClearEditModeInstances();
-            if (attr != null) RunStatic(m => m.IsDefined(attr));
+            if (s_lifecycleMethods.TryGetValue(evt, out List<MethodInfo>? methods)) InvokeList(methods);
             switch (evt)
             {
                 case "codeUnloading": Entities.EntitiesRuntime.OnCodeUnloading(); Jobs.JobsRuntime.OnCodeUnloading(); break;
@@ -533,18 +610,15 @@ namespace ZEngine
             };
         }
 
-#pragma warning disable CS0618   // the obsolete attributes are still honoured
         static void EditorInit()
         {
-            foreach (Type t in AllTypes())
+            for (int i = 0; i < s_initOnLoadTypes.Count; i++)
             {
-                if (!t.IsDefined(typeof(InitializeOnLoadAttribute), false)) continue;
-                try { RuntimeHelpers.RunClassConstructor(t.TypeHandle); }
+                try { RuntimeHelpers.RunClassConstructor(s_initOnLoadTypes[i].TypeHandle); }
                 catch (Exception e) { Debug.ReportException(e); }
             }
-            RunStatic(m => m.IsDefined(typeof(InitializeOnLoadMethodAttribute)));
+            InvokeList(s_initOnLoadMethods);
         }
-#pragma warning restore CS0618
     }
 }
 
