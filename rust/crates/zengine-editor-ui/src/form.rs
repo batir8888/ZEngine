@@ -651,6 +651,30 @@ impl<C: 'static> Form<C> {
         }));
         d
     }
+    /// Dropdown with static choices set once on creation (zero per-frame `Vec<String>` cloning).
+    pub fn choice_static(
+        &mut self,
+        label: &str,
+        choices: Vec<String>,
+        get: impl Fn(&mut C) -> i32 + 'static,
+        set: impl Fn(&mut C, i32) + 'static,
+    ) -> Handle<DropdownField> {
+        let d = self.add(DropdownField::new(label, choices, -1));
+        self.bind_change(d.el(), |e| e.downcast::<DropdownField>().map(|d| d.index()).unwrap_or(-1), set);
+        self.syncers.push(Box::new(move |c| {
+            if editing(d.el()) {
+                return;
+            }
+            let i = get(c);
+            if i != d.index() {
+                d.set_index(i, false);
+            }
+            if d.index() < 0 && d.text_element().text().is_empty() {
+                d.text_element().set_text("(none)");
+            }
+        }));
+        d
+    }
     pub fn choice_at(
         &mut self,
         label: &str,

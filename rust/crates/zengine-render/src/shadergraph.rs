@@ -13,8 +13,11 @@
 //!
 //! The generated text is byte-identical to the C++ generator (same code, variable names and `%.6g` float format).
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
 
 use serde_json::{Map, Value as Json, json};
 
@@ -28,14 +31,51 @@ pub fn no_subgraphs(_asset_ref: &str) -> Option<String> {
     None
 }
 
+type TextCacheEntry = (PathBuf, u64, HashMap<String, Option<String>>);
+type ParsedSubgraphEntry = (u64, usize, String, Option<Arc<ShaderGraph>>);
+
+thread_local! {
+    /// Per-thread cache of `.shadersubgraph` texts keyed by `(assets_root, db.version())` so graph editors do not
+    /// re-read the same subgraph files from disk multiple times per frame.
+    static SUBGRAPH_TEXT_CACHE: RefCell<TextCacheEntry> = RefCell::new((PathBuf::new(), u64::MAX, HashMap::new()));
+    /// Small LRU-like cache of parsed `.shadersubgraph` documents keyed by content hash + length.
+    static SUBGRAPH_PARSE_CACHE: RefCell<Vec<ParsedSubgraphEntry>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Loads sub graphs of a project like the C++ engine: reference -> project path -> file text.
+/// Results are cached per `(db.assets_root(), db.version())` so repeated calls within a frame avoid disk I/O.
 pub fn database_loader(db: &zengine_assets::AssetDatabase) -> impl Fn(&str) -> Option<String> + '_ {
+    let root = db.assets_root();
+    let version = db.version();
     move |r| {
-        let path = db.path_from_ref(r);
-        if path.is_empty() {
+        if r.is_empty() {
             return None;
         }
-        zengine_core::files::read_text_file(db.absolute_path(&path)).ok()
+        let cached = SUBGRAPH_TEXT_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.0 != root || c.1 != version {
+                c.0 = root.clone();
+                c.1 = version;
+                c.2.clear();
+            }
+            c.2.get(r).cloned()
+        });
+        if let Some(hit) = cached {
+            return hit;
+        }
+        let path = db.path_from_ref(r);
+        let text =
+            if path.is_empty() { None } else { zengine_core::files::read_text_file(db.absolute_path(&path)).ok() };
+        SUBGRAPH_TEXT_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.0 == root && c.1 == version {
+                if c.2.len() >= 128 {
+                    c.2.clear();
+                }
+                c.2.insert(r.to_string(), text.clone());
+            }
+        });
+        text
     }
 }
 
@@ -628,10 +668,28 @@ pub fn shader_graph_node_types() -> &'static [SGNodeType] {
 
 // ================================================================ graph model
 
-fn load_subgraph(loader: SubgraphLoader, asset_ref: &str) -> Option<ShaderGraph> {
+fn load_subgraph(loader: SubgraphLoader, asset_ref: &str) -> Option<Arc<ShaderGraph>> {
     let text = loader(asset_ref)?;
-    let j: Json = serde_json::from_str(&text).ok()?;
-    ShaderGraph::from_json(&j)
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let hash = h.finish();
+    let len = text.len();
+    let cached = SUBGRAPH_PARSE_CACHE.with(|c| {
+        let c = c.borrow();
+        c.iter().find(|(eh, el, et, _)| *eh == hash && *el == len && *et == text).map(|(_, _, _, g)| g.clone())
+    });
+    if let Some(hit) = cached {
+        return hit;
+    }
+    let parsed = serde_json::from_str::<Json>(&text).ok().and_then(|j| ShaderGraph::from_json(&j)).map(Arc::new);
+    SUBGRAPH_PARSE_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 64 {
+            c.remove(0);
+        }
+        c.push((hash, len, text, parsed.clone()));
+    });
+    parsed
 }
 
 impl ShaderGraph {

@@ -7,7 +7,10 @@
 //! `"graph-preview:<node>"`, `"graph-select:<nodes>"`, `"graph-group:<nodes>"`, `"graph-zoom:<z>"`, "graph-frame",
 //! "graph-save" (`"open-graph:<path>"` is in `automation`).
 
-use std::sync::Arc;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::json;
 use zengine_assets::{AssetDatabase, Material};
@@ -63,8 +66,24 @@ fn prop_type_index(t: PropertyType) -> usize {
 pub use zengine_editor_core::panels::shader_graph_window::State;
 
 /// The frame of a group around its nodes (graph units): their bounds, a margin and the title bar.
-fn group_rect(g: &ShaderGraph, group: &SGGroup, infos: &[NodeInfo]) -> Option<(Vec2, Vec2)> {
-    let (a, b) = nodes_bounds(g, infos, Some(&group.nodes))?;
+fn group_rect_indexed(
+    g: &ShaderGraph,
+    group: &SGGroup,
+    infos: &[NodeInfo],
+    node_idx: &HashMap<i32, usize>,
+) -> Option<(Vec2, Vec2)> {
+    let mut out: Option<(Vec2, Vec2)> = None;
+    for &nid in &group.nodes {
+        let Some(&idx) = node_idx.get(&nid) else { continue };
+        let n = &g.nodes[idx];
+        let ni = &infos[idx];
+        let (a, b) = (Vec2::new(n.x, n.y), Vec2::new(n.x + NODE_WIDTH, n.y + ni.height));
+        out = Some(match out {
+            None => (a, b),
+            Some((lo, hi)) => (Vec2::new(lo.x.min(a.x), lo.y.min(a.y)), Vec2::new(hi.x.max(b.x), hi.y.max(b.y))),
+        });
+    }
+    let (a, b) = out?;
     Some((a - Vec2::new(GROUP_PAD, GROUP_PAD + GROUP_TITLE_H), b + Vec2::new(GROUP_PAD, GROUP_PAD)))
 }
 
@@ -109,17 +128,24 @@ impl Minimap {
 }
 
 fn category_color(ty: &str) -> gui::Col32 {
-    match shader_graph_node_types().iter().find(|t| t.node_type == ty) {
-        Some(t) => match t.category.as_str() {
-            "Input" => gui::rgba(60, 120, 70, 255),
-            "Texture" => gui::rgba(110, 70, 140, 255),
-            "Math" => gui::rgba(55, 90, 150, 255),
-            "Channel" => gui::rgba(150, 100, 40, 255),
-            "Procedural" => gui::rgba(40, 120, 120, 255),
-            _ => gui::rgba(90, 90, 100, 255),
-        },
-        None => gui::rgba(150, 60, 60, 255), // outputs
-    }
+    static COLORS: OnceLock<HashMap<&'static str, gui::Col32>> = OnceLock::new();
+    let map = COLORS.get_or_init(|| {
+        shader_graph_node_types()
+            .iter()
+            .map(|t| {
+                let c = match t.category.as_str() {
+                    "Input" => gui::rgba(60, 120, 70, 255),
+                    "Texture" => gui::rgba(110, 70, 140, 255),
+                    "Math" => gui::rgba(55, 90, 150, 255),
+                    "Channel" => gui::rgba(150, 100, 40, 255),
+                    "Procedural" => gui::rgba(40, 120, 120, 255),
+                    _ => gui::rgba(90, 90, 100, 255),
+                };
+                (t.node_type.as_str(), c)
+            })
+            .collect()
+    });
+    map.get(ty).copied().unwrap_or_else(|| gui::rgba(150, 60, 60, 255))
 }
 
 fn port_color(dims: i32) -> gui::Col32 {
@@ -158,7 +184,6 @@ pub fn node_title(g: &ShaderGraph, n: &SGNode, db: &AssetDatabase) -> String {
 
 /// What the canvas knows of a node this frame (ports depend on the graph and sub graph assets).
 struct NodeInfo {
-    id: i32,
     ins: Vec<SGPort>,
     outs: Vec<SGPort>,
     title: String,
@@ -172,7 +197,7 @@ fn node_infos(g: &ShaderGraph, db: &AssetDatabase) -> Vec<NodeInfo> {
         .map(|n| {
             let (ins, outs) = (g.inputs(n, &loader), g.outputs(n, &loader));
             let rows = ins.len().max(outs.len()).max(1);
-            NodeInfo { id: n.id, title: node_title(g, n, db), height: TITLE_H + rows as f32 * ROW_H + 6.0, ins, outs }
+            NodeInfo { title: node_title(g, n, db), height: TITLE_H + rows as f32 * ROW_H + 6.0, ins, outs }
         })
         .collect()
 }
@@ -400,20 +425,30 @@ impl ShaderGraphExt for EditorApp {
 
     /// Renders the graph (or the previewed node's output) on a sphere (`node`: the node preview).
     fn render_graph_preview(&mut self, node: bool, size: u32) {
+        const RECOMPILE_DEBOUNCE_SECS: f64 = 0.12;
         let e = self.engine.clone();
         let Some(r) = self.renderer.as_mut() else { return };
         let s = &mut self.shader_graph_window;
         let (shader_ref, mat_ref) =
             if node { (NODE_SHADER_REF, NODE_MATERIAL_REF) } else { (MAIN_SHADER_REF, MAIN_MATERIAL_REF) };
         let built = if node { s.node_preview_version } else { s.main_preview_version };
+        let mat_built = if node { s.node_material_version } else { s.main_material_version };
         let key = s.preview_node * 16 + s.preview_port;
-        if built != s.version || (node && s.node_preview_key != key) {
+        let need_compile = built != s.version || (node && s.node_preview_key != key);
+        let dragging = gui::is_mouse_down(0);
+        let now = gui::get_time();
+        let allow_compile = !dragging
+            || built == 0
+            || (node && s.node_preview_key != key)
+            || now - s.last_compile_time >= RECOMPILE_DEBOUNCE_SECS;
+        if need_compile && allow_compile {
             if node {
                 s.node_preview_version = s.version;
                 s.node_preview_key = key;
             } else {
                 s.main_preview_version = s.version;
             }
+            s.last_compile_time = now;
             let path = format!("{}{}", s.path, if node { "#node" } else { "#main" });
             let out = {
                 let db = e.db().borrow();
@@ -424,8 +459,8 @@ impl ShaderGraphExt for EditorApp {
             let mut sh = ShaderAsset::parse(&out.shader_text, &path);
             sh.errors.extend(out.errors.iter().cloned());
             if !node {
-                s.code = out.shader_text.clone();
-                s.errors = out.errors.clone();
+                s.code = out.shader_text;
+                s.errors = out.errors;
                 for err in &sh.errors {
                     if !s.errors.contains(err) {
                         s.errors.push(err.clone());
@@ -434,6 +469,19 @@ impl ShaderGraphExt for EditorApp {
             }
             let version = s.version * 2 + node as u64 + ((s.preview_node.max(0) as u64) << 32);
             r.shaders().register_transient(shader_ref, Some(Arc::new(sh)), version);
+            if node {
+                s.node_material_version = 0;
+            } else {
+                s.main_material_version = 0;
+            }
+        }
+        // Property value edits update the transient Material uniforms live without recompiling HLSL.
+        if (need_compile && allow_compile) || mat_built != s.material_version {
+            if node {
+                s.node_material_version = s.material_version;
+            } else {
+                s.main_material_version = s.material_version;
+            }
             let mut m =
                 Material { shader: shader_ref.into(), keywords: s.preview_keywords.clone(), ..Default::default() };
             let mut props = serde_json::Map::new();
@@ -446,6 +494,30 @@ impl ShaderGraphExt for EditorApp {
             m.shader_properties = Json::Object(props);
             e.db().borrow_mut().register_transient_material(mat_ref, Some(Arc::new(m)));
         }
+        let compiled_ver = if node { s.node_preview_version } else { s.main_preview_version };
+        let mat_ver = if node { s.node_material_version } else { s.main_material_version };
+        let db_epoch = e.db().borrow().resolve_epoch();
+        let render_sig = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (
+                size,
+                s.yaw.to_bits(),
+                s.pitch.to_bits(),
+                compiled_ver,
+                mat_ver,
+                if node { key } else { 0 },
+                db_epoch,
+                &s.preview_keywords,
+            )
+                .hash(&mut h);
+            h.finish().max(1)
+        };
+        let rt_slot = if node { &mut s.node_rt } else { &mut s.main_rt };
+        let last_sig = if node { &mut s.node_preview_render_sig } else { &mut s.main_preview_render_sig };
+        if rt_slot.as_ref().is_some_and(|t| t.width == size && t.height == size) && *last_sig == render_sig {
+            return;
+        }
+        *last_sig = render_sig;
         let scene = s.preview_scene.get_or_insert_with(|| {
             let mut sc = Scene::new();
             let light = sc.create("Light", None);
@@ -469,14 +541,13 @@ impl ShaderGraphExt for EditorApp {
             mr.material = mat_ref.into();
             mr.keywords = s.preview_keywords.clone();
         }
-        let rt = if node { &mut s.node_rt } else { &mut s.main_rt };
-        match rt {
+        match rt_slot {
             Some(t) => {
                 if t.width != size || t.height != size {
                     r.resize_render_target(t, size, size);
                 }
             }
-            None => *rt = Some(r.create_render_target(size, size)),
+            None => *rt_slot = Some(r.create_render_target(size, size)),
         }
         let fwd = Quat::euler(Vec3::new(s.pitch, s.yaw, 0.0)).rotate(Vec3::new(0.0, 0.0, 1.0));
         let cam = fwd * -2.4;
@@ -490,7 +561,7 @@ impl ShaderGraphExt for EditorApp {
             ..Default::default()
         };
         let keep = *r.stats();
-        let rt = rt.as_mut().expect("target");
+        let rt = rt_slot.as_mut().expect("target");
         r.render_scene(&mut e.db().borrow_mut(), scene, &vp, rt);
         r.restore_stats(keep);
     }
@@ -630,14 +701,19 @@ impl ShaderGraphExt for EditorApp {
             side.x,
         );
         let s = &mut self.shader_graph_window;
+        let uniform_changed = std::mem::take(&mut s.uniform_edit);
         if std::mem::take(&mut s.value_edit) {
             changed = true;
+        }
+        if uniform_changed {
+            s.dirty = true;
+            s.material_version += 1;
         }
         if changed {
             s.dirty = true;
             s.version += 1;
         }
-        if changed || s.pending_commit {
+        if changed || uniform_changed || s.pending_commit {
             // Value edits become one undo step when the mouse is released.
             s.pending_commit = true;
             if !gui::is_mouse_down(0) && !gui::want_text_input() {
@@ -657,7 +733,9 @@ impl ShaderGraphExt for EditorApp {
         let c1 = c0 + csize;
         let s = &mut self.shader_graph_window;
         let infos = node_infos(&s.graph, &db);
-        let info = |id: i32| infos.iter().find(|i| i.id == id);
+        let node_idx: HashMap<i32, usize> = s.graph.nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+        let connected_inputs: HashSet<(i32, i32)> = s.graph.edges.iter().map(|e| (e.to_node, e.to_port)).collect();
+        let info = |id: i32| node_idx.get(&id).map(|&i| &infos[i]);
         // Pan: middle drag, or right drag that did not start a link.
         if dl.dragging(2, 6.0) || (dl.dragging(1, 6.0) && s.drag_from_node < 0) {
             s.pan = s.pan + dl.mouse_delta;
@@ -692,9 +770,9 @@ impl ShaderGraphExt for EditorApp {
             ))
         };
         // Inline default of an unconnected input: the field's span (None when the row has no room).
-        let field_of = |g: &ShaderGraph, n: &SGNode, ni: &NodeInfo, i: usize, dl: &Canvas| -> Option<Field> {
+        let field_of = |n: &SGNode, ni: &NodeInfo, i: usize, dl: &Canvas| -> Option<Field> {
             let p = &ni.ins[i];
-            if g.input_edge(n.id, i as i32).is_some() || p.dims <= 0 || !p.special.is_empty() {
+            if connected_inputs.contains(&(n.id, i as i32)) || p.dims <= 0 || !p.special.is_empty() {
                 return None;
             }
             let pp = port_pos(n, i as i32, false);
@@ -711,11 +789,14 @@ impl ShaderGraphExt for EditorApp {
             f.y = pp.y;
             (f.x1 - f.x0 >= 24.0 * z).then_some(f)
         };
-        let groups: Vec<(i32, Vec2, Vec2)> = s
+        let group_rects: Vec<(i32, Vec2, Vec2, Vec2, Vec2)> = s
             .graph
             .groups
             .iter()
-            .filter_map(|g| group_rect(&s.graph, g, &infos).map(|(a, b)| (g.id, to_screen(a), to_screen(b))))
+            .filter_map(|g| {
+                group_rect_indexed(&s.graph, g, &infos, &node_idx)
+                    .map(|(ga, gb)| (g.id, ga, gb, to_screen(ga), to_screen(gb)))
+            })
             .collect();
         // The minimap: the nodes and the view, in the lower right corner.
         let mini = s.minimap.then(|| {
@@ -748,7 +829,7 @@ impl ShaderGraphExt for EditorApp {
                         (hit, hit_node, hit_port) = (Hit::In, n.id, i as i32);
                         break;
                     }
-                    if let Some(f) = field_of(&s.graph, n, ni, i, dl)
+                    if let Some(f) = field_of(n, ni, i, dl)
                         && m.x >= f.x0
                         && m.x < f.x1
                         && (m.y - f.y).abs() <= 8.0 * z
@@ -777,10 +858,10 @@ impl ShaderGraphExt for EditorApp {
                 }
             }
             if hit == Hit::None
-                && let Some((id, _, _)) = groups
+                && let Some((id, _, _, _, _)) = group_rects
                     .iter()
                     .rev()
-                    .find(|(_, a, b)| m.x >= a.x && m.x < b.x && m.y >= a.y && m.y < a.y + GROUP_TITLE_H * z)
+                    .find(|(_, _, _, a, b)| m.x >= a.x && m.x < b.x && m.y >= a.y && m.y < a.y + GROUP_TITLE_H * z)
             {
                 (hit, hit_group) = (Hit::Group, *id);
             }
@@ -801,7 +882,7 @@ impl ShaderGraphExt for EditorApp {
             y += step;
         }
         // Groups: a frame around their nodes, the title on top.
-        for (id, a, b) in &groups {
+        for (id, _, _, a, b) in &group_rects {
             let sel = s.selected_group == *id;
             dl.add_rect_filled(*a, *b, gui::rgba(70, 76, 88, 70), 6.0 * z);
             dl.add_rect_filled(*a, Vec2::new(b.x, a.y + GROUP_TITLE_H * z), gui::rgba(70, 76, 88, 130), 6.0 * z);
@@ -815,10 +896,12 @@ impl ShaderGraphExt for EditorApp {
         }
         // Links.
         for ed in &s.graph.edges {
-            let (Some(a), Some(b)) = (s.graph.find(ed.from_node), s.graph.find(ed.to_node)) else { continue };
+            let (Some(&ai), Some(&bi)) = (node_idx.get(&ed.from_node), node_idx.get(&ed.to_node)) else { continue };
+            let (a, b) = (&s.graph.nodes[ai], &s.graph.nodes[bi]);
             let (p0, p1) = (port_pos(a, ed.from_port, true), port_pos(b, ed.to_port, false));
-            let col = info(a.id)
-                .and_then(|i| i.outs.get(ed.from_port.max(0) as usize))
+            let col = infos[ai]
+                .outs
+                .get(ed.from_port.max(0) as usize)
                 .map_or(gui::rgba(200, 200, 200, 255), |p| port_color(p.dims));
             let dx = (40.0 * z).max((p1.x - p0.x).abs() * 0.5);
             dl.add_bezier_cubic(p0, Vec2::new(p0.x + dx, p0.y), Vec2::new(p1.x - dx, p1.y), p1, col, 2.5 * z.max(0.5));
@@ -848,7 +931,7 @@ impl ShaderGraphExt for EditorApp {
             // Inputs (with inline defaults when not connected).
             for (i, p) in ni.ins.iter().enumerate() {
                 let pp = port_pos(n, i as i32, false);
-                let connected = s.graph.input_edge(n.id, i as i32).is_some();
+                let connected = connected_inputs.contains(&(n.id, i as i32));
                 let pc = port_color(p.dims);
                 if connected {
                     dl.add_circle_filled(pp, 5.0 * z, pc);
@@ -859,7 +942,7 @@ impl ShaderGraphExt for EditorApp {
                     dl.add_circle(pp, 7.5 * z, gui::rgba(255, 255, 255, 160), 1.0);
                 }
                 text(dl, Vec2::new(pp.x + 9.0 * z, pp.y - font * 0.55), gui::rgba(210, 210, 215, 255), &p.name);
-                let Some(f) = field_of(&s.graph, n, ni, i, dl) else { continue };
+                let Some(f) = field_of(n, ni, i, dl) else { continue };
                 let cw = (f.x1 - f.x0) / f.dims as f32;
                 for c in 0..f.dims {
                     let fa = Vec2::new(f.x0 + c as f32 * cw, f.y - 8.0 * z);
@@ -923,10 +1006,8 @@ impl ShaderGraphExt for EditorApp {
         if let Some(mm) = &mini {
             dl.add_rect_filled(mm.a, mm.b, gui::rgba(18, 19, 22, 225), 4.0);
             dl.push_clip_rect(mm.a, mm.b);
-            for (gid, _, _) in &groups {
-                if let Some((a, b)) = s.graph.group(*gid).and_then(|g| group_rect(&s.graph, g, &infos)) {
-                    dl.add_rect(mm.at_graph(a), mm.at_graph(b), gui::rgba(110, 118, 135, 200), 2.0, 1.0);
-                }
+            for (_, ga, gb, _, _) in &group_rects {
+                dl.add_rect(mm.at_graph(*ga), mm.at_graph(*gb), gui::rgba(110, 118, 135, 200), 2.0, 1.0);
             }
             for (k, n) in s.graph.nodes.iter().enumerate() {
                 let (a, b) = (Vec2::new(n.x, n.y), Vec2::new(n.x + NODE_WIDTH, n.y + infos[k].height));
@@ -995,7 +1076,7 @@ impl ShaderGraphExt for EditorApp {
                     s.field_start_x = m.x;
                     s.field_start_v = 0.0;
                     if let (Some(n), Some(ni)) = (s.graph.find(hit_node), info(hit_node))
-                        && let Some(f) = field_of(&s.graph, n, ni, hit_port as usize, dl)
+                        && let Some(f) = field_of(n, ni, hit_port as usize, dl)
                     {
                         s.field_start_v = f.v[hit_comp as usize];
                     }
@@ -1094,7 +1175,7 @@ impl ShaderGraphExt for EditorApp {
                     if dl.dragging(0, 2.0)
                         && let Some(ni) = info(n.id)
                         && (s.field_port as usize) < ni.ins.len()
-                        && let Some(mut f) = field_of(&s.graph, &n, ni, s.field_port as usize, dl)
+                        && let Some(mut f) = field_of(&n, ni, s.field_port as usize, dl)
                     {
                         let speed = 0.01 * if dl.shift { 10.0 } else { 1.0 } * if dl.ctrl { 0.1 } else { 1.0 };
                         f.v[s.field_comp as usize] = s.field_start_v + (m.x - s.field_start_x) * speed;
@@ -1425,7 +1506,7 @@ impl ShaderGraphExt for EditorApp {
                 if let Some(p) = prop(a, i) {
                     p.value = v;
                 }
-                edit(a);
+                a.shader_graph_window.uniform_edit = true;
             };
             match p.prop_type {
                 PropertyType::Color => {
@@ -1724,9 +1805,9 @@ impl ShaderGraphExt for EditorApp {
             "Vector 4" => vec(b, "Value", 4, 0.0),
             "Color" => vec(b, "Value", 4, 1.0),
             "Position" | "Normal" => {
-                b.choice(
+                b.choice_static(
                     "Space",
-                    |_| vec!["World".into(), "Object".into()],
+                    vec!["World".into(), "Object".into()],
                     move |a| node(a, id).is_some_and(|n| pstr(n, "space", "World") == "Object") as i32,
                     move |a, s| {
                         if let Some(n) = node(a, id) {
@@ -1782,25 +1863,43 @@ impl ShaderGraphExt for EditorApp {
                 }
             }
             "SubGraph" => {
-                let subs = |a: &EditorApp| -> Vec<(String, String)> {
-                    let own = a.shader_graph_window.path.clone();
-                    a.db()
+                type SubCache = (u64, String, Vec<(String, String)>);
+                let cache: std::rc::Rc<RefCell<SubCache>> =
+                    std::rc::Rc::new(RefCell::new((u64::MAX, String::new(), Vec::new())));
+                let refresh = move |a: &EditorApp, cache: &RefCell<SubCache>| {
+                    let db = a.db();
+                    let ver = db.version();
+                    let own = a.shader_graph_window.path.as_str();
+                    let mut c = cache.borrow_mut();
+                    if c.0 == ver && c.1 == own {
+                        return;
+                    }
+                    c.0 = ver;
+                    c.1.clear();
+                    c.1.push_str(own);
+                    c.2 = db
                         .all()
                         .iter()
                         .filter(|r| r.path.ends_with(".shadersubgraph") && r.path.len() > 15 && r.path != own)
                         .map(|r| (r.path.clone(), r.guid.to_string()))
-                        .collect()
+                        .collect();
                 };
+                let (c1, c2, c3) = (cache.clone(), cache.clone(), cache);
                 b.choice(
                     "Asset",
-                    move |a| subs(a).into_iter().map(|s| s.0).collect(),
                     move |a| {
+                        refresh(a, &c1);
+                        c1.borrow().2.iter().map(|s| s.0.clone()).collect()
+                    },
+                    move |a| {
+                        refresh(a, &c2);
                         let cur = node(a, id).map(|n| pstr(n, "asset", "")).unwrap_or_default();
-                        subs(a).iter().position(|s| s.1 == cur).map_or(-1, |i| i as i32)
+                        c2.borrow().2.iter().position(|s| s.1 == cur).map_or(-1, |i| i as i32)
                     },
                     move |a, i| {
-                        let s = subs(a);
-                        if let Some(v) = s.get(i.max(0) as usize).filter(|_| i >= 0).cloned()
+                        refresh(a, &c3);
+                        let v = c3.borrow().2.get(i.max(0) as usize).filter(|_| i >= 0).cloned();
+                        if let Some(v) = v
                             && let Some(nd) = node(a, id)
                         {
                             nd.params["asset"] = json!(v.1);
@@ -2014,7 +2113,16 @@ impl ShaderGraphExt for EditorApp {
         f.btn("Copy", |a| gui::set_clipboard_text(&a.shader_graph_window.code), "");
         f.end();
         f.begin_scroll("sg-code");
-        f.dyn_text(|a| a.shader_graph_window.code.clone(), "sg-code__text");
+        let lbl = f.text("", "sg-code__text");
+        let last = Cell::new((u64::MAX, 0usize));
+        f.on_sync(move |a| {
+            let s = &a.shader_graph_window;
+            let key = (s.main_preview_version, s.code.len());
+            if last.get() != key {
+                last.set(key);
+                lbl.set_text(&s.code);
+            }
+        });
         f.end();
     }
 

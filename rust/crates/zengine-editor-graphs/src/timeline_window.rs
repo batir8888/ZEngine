@@ -10,8 +10,6 @@
 //! ends. Automation: `"timeline-time:<t>"`, `"timeline-select:<track> <clip>"`, "timeline-stop" ("timeline" opens the
 //! window, in `automation`).
 
-use std::collections::HashMap;
-
 use serde_json::json;
 use zengine_core::{Json, ObjectId, files};
 use zengine_engine::PlayState;
@@ -228,32 +226,73 @@ impl TimelineWindowExt for EditorApp {
         timeline_doc_duration(&self.timeline_window.doc)
     }
 
-    /// Edit-mode preview at `time`: the first evaluation remembers every object's state (restored by
-    /// [`EditorApp::stop_timeline_preview`]); `rebuild` re-creates the playable graph (the asset changed).
+    /// Edit-mode preview at `time`: remembers only the objects bound/targeted by the timeline (and their
+    /// descendants, restored by [`EditorApp::stop_timeline_preview`]) instead of snapshotting every object in the
+    /// scene; `rebuild` re-creates the playable graph (the asset or bindings changed).
     fn timeline_preview_at(&mut self, time: f64, rebuild: bool) {
+        fn collect_json_refs(v: &Json, out: &mut Vec<ObjectId>) {
+            match v {
+                Json::Object(map) => {
+                    if let Some(id) = map.get("$ref").and_then(Json::as_u64)
+                        && id != 0
+                    {
+                        out.push(id as ObjectId);
+                    }
+                    for val in map.values() {
+                        collect_json_refs(val, out);
+                    }
+                }
+                Json::Array(arr) => {
+                    for val in arr {
+                        collect_json_refs(val, out);
+                    }
+                }
+                _ => {}
+            }
+        }
         let e = self.engine.clone();
         let Some(d) = self.timeline_director() else { return };
         if e.state() != PlayState::Edit || !e.scripts().ready() {
             return;
         }
-        if !self.timeline_window.preview {
-            let mut snapshot = HashMap::new();
-            {
-                let mut scene = e.scene().borrow_mut();
-                let objects = scene.objects().to_vec();
-                for go in objects {
-                    let Some(g) = scene.get(go) else { continue };
+        if !self.timeline_window.preview || rebuild {
+            let mut roots = Vec::new();
+            collect_json_refs(&self.timeline_window.doc, &mut roots);
+            let mut scene = e.scene().borrow_mut();
+            if let Some(owner) = scene.component_owner(d) {
+                roots.push(owner);
+            }
+            if let Some(dir) = scene.get_as::<PlayableDirector>(d) {
+                collect_json_refs(&dir.bindings, &mut roots);
+            }
+            let mut seen = zengine_core::FastSet::default();
+            let mut stack = Vec::new();
+            for r in roots {
+                if scene.is_alive(r) && seen.insert(r) {
+                    stack.push(r);
+                }
+            }
+            while let Some(go) = stack.pop() {
+                if !self.timeline_window.snapshot.contains_key(&go)
+                    && let Some(g) = scene.get(go)
+                {
                     let active = g.active_self();
                     let comps = g.components().to_vec();
                     let props = comps.into_iter().map(|c| (c, component_props(&mut scene, c))).collect();
                     let t = scene.transform(go);
                     let transform = (t.local_position, t.local_rotation, t.local_scale);
-                    snapshot.insert(go, Snap { active, props, transform });
+                    self.timeline_window.snapshot.insert(go, Snap { active, props, transform });
+                }
+                for &ch in scene.transform(go).children() {
+                    if scene.is_alive(ch) && seen.insert(ch) {
+                        stack.push(ch);
+                    }
                 }
             }
-            self.timeline_window.snapshot = snapshot;
-            self.timeline_window.preview = true;
-            self.timeline_window.was_dirty = e.scene_dirty();
+            if !self.timeline_window.preview {
+                self.timeline_window.preview = true;
+                self.timeline_window.was_dirty = e.scene_dirty();
+            }
         }
         if rebuild {
             e.scripts().call(&json!({"cmd": "timelinePreviewStop", "director": d}));
@@ -445,156 +484,171 @@ impl TimelineWindowExt for EditorApp {
         let scroll_y = s.scroll_y;
         let track_y = |ti: usize| o.y + RULER_H + ti as f32 * TRACK_H - scroll_y;
 
-        let tracks: Vec<Json> = s.doc.get("tracks").and_then(Json::as_array).cloned().unwrap_or_default();
-        // Hit testing: the marker, clip (body or trim edge) or lane under the mouse.
+        let track_count: usize;
         let (mut hit_track, mut hit_clip, mut hit_marker, mut hit_part) = (-1i32, -1i32, -1i32, 0);
-        if dl.hovered && m.y >= o.y + RULER_H {
+        let mut clicked_clip_start: Option<f64> = None;
+        {
+            let tracks: &[Json] = s.doc.get("tracks").and_then(Json::as_array).map_or(&[], Vec::as_slice);
+            track_count = tracks.len();
+            // Hit testing: the marker, clip (body or trim edge) or lane under the mouse.
+            if dl.hovered && m.y >= o.y + RULER_H {
+                for (ti, tr) in tracks.iter().enumerate() {
+                    let y = track_y(ti);
+                    if m.y < y || m.y >= y + TRACK_H {
+                        continue;
+                    }
+                    hit_track = ti as i32;
+                    for (mi, mk) in tr.get("markers").and_then(Json::as_array).into_iter().flatten().enumerate() {
+                        let (x, cy) = (time_to_x(jf(mk, "time", 0.0)), y + TRACK_H * 0.5);
+                        if (m.x - x).abs() <= 8.0 && (m.y - cy).abs() <= 9.0 {
+                            hit_marker = mi as i32;
+                        }
+                    }
+                    if hit_marker < 0 {
+                        for (ci, c) in tr.get("clips").and_then(Json::as_array).into_iter().flatten().enumerate() {
+                            let (cs, cd) = (jf(c, "start", 0.0), jf(c, "duration", 1.0));
+                            let (x0, x1) = (time_to_x(cs), time_to_x(cs + cd));
+                            if m.x < x0 || m.x > x1 || m.y < y + 3.0 || m.y > y + TRACK_H - 5.0 {
+                                continue;
+                            }
+                            let edge = 6.0f32.min((x1 - x0) * 0.25);
+                            hit_clip = ci as i32;
+                            hit_part = if m.x < x0 + edge {
+                                2
+                            } else if m.x > x1 - edge {
+                                3
+                            } else {
+                                1
+                            };
+                        }
+                    }
+                    break;
+                }
+            }
+
+            // ---- drawing
+            dl.add_rect_filled(o, o1, theme::color("canvas"), 0.0);
+            dl.push_clip_rect(Vec2::new(o.x, o.y + RULER_H), o1);
             for (ti, tr) in tracks.iter().enumerate() {
                 let y = track_y(ti);
-                if m.y < y || m.y >= y + TRACK_H {
+                if y > o1.y {
+                    break;
+                }
+                if y + TRACK_H < o.y + RULER_H {
                     continue;
                 }
-                hit_track = ti as i32;
+                let ty = js(tr, "type", "Animation");
+                let col = track_color(&ty, &s.custom_types);
+                let muted = jb(tr, "muted", false);
+                let bg = if muted { theme::color("canvas") } else { theme::color("canvas-ruler") };
+                dl.add_rect_filled(Vec2::new(o.x, y), Vec2::new(o1.x, y + TRACK_H - 2.0), bg, 0.0);
+                if s.sel_track == ti as i32 && s.sel_clip < 0 && s.sel_marker < 0 {
+                    dl.add_rect(
+                        Vec2::new(o.x, y),
+                        Vec2::new(o1.x, y + TRACK_H - 2.0),
+                        gui::rgba(90, 120, 180, 255),
+                        0.0,
+                        1.0,
+                    );
+                }
+                for (ci, c) in tr.get("clips").and_then(Json::as_array).into_iter().flatten().enumerate() {
+                    let (cs, cd) = (jf(c, "start", 0.0), jf(c, "duration", 1.0));
+                    let (x0, x1) = (time_to_x(cs), time_to_x(cs + cd));
+                    if x1 < o.x || x0 > o1.x {
+                        continue;
+                    }
+                    let sel = s.sel_track == ti as i32 && s.sel_clip == ci as i32;
+                    let hot = hit_track == ti as i32 && hit_clip == ci as i32;
+                    let fill = if sel {
+                        gui::rgba(120, 160, 230, 255)
+                    } else {
+                        (col & 0x00FF_FFFF) | if hot { 0xE000_0000 } else { 0xC000_0000 }
+                    };
+                    dl.add_rect_filled(Vec2::new(x0, y + 3.0), Vec2::new(x1, y + TRACK_H - 5.0), fill, 4.0);
+                    // Ease in / out ramps.
+                    let (ei, eo) = (jf(c, "easeIn", 0.0), jf(c, "easeOut", 0.0));
+                    let shade = gui::rgba(0, 0, 0, 70);
+                    if ei > 0.0 {
+                        let (a, b) = (Vec2::new(x0, y + 3.0), Vec2::new(time_to_x(cs + ei), y + 3.0));
+                        dl.add_triangle_filled(a, b, Vec2::new(x0, y + TRACK_H - 5.0), shade);
+                    }
+                    if eo > 0.0 {
+                        let (a, b) = (Vec2::new(x1, y + 3.0), Vec2::new(time_to_x(cs + cd - eo), y + 3.0));
+                        dl.add_triangle_filled(a, b, Vec2::new(x1, y + TRACK_H - 5.0), shade);
+                    }
+                    dl.push_clip_rect(
+                        Vec2::new(x0.max(o.x), y.max(o.y + RULER_H)),
+                        Vec2::new(x1.min(o1.x), (y + TRACK_H).min(o1.y)),
+                    );
+                    dl.add_text(Vec2::new(x0 + 5.0, y + 9.0), gui::rgba(245, 245, 250, 255), &js(c, "name", "Clip"));
+                    dl.pop_clip_rect();
+                }
                 for (mi, mk) in tr.get("markers").and_then(Json::as_array).into_iter().flatten().enumerate() {
                     let (x, cy) = (time_to_x(jf(mk, "time", 0.0)), y + TRACK_H * 0.5);
-                    if (m.x - x).abs() <= 8.0 && (m.y - cy).abs() <= 9.0 {
-                        hit_marker = mi as i32;
-                    }
+                    let sel = s.sel_track == ti as i32 && s.sel_marker == mi as i32;
+                    let c = if sel { gui::rgba(255, 220, 120, 255) } else { gui::rgba(230, 110, 110, 255) };
+                    dl.add_quad_filled(
+                        Vec2::new(x, cy - 8.0),
+                        Vec2::new(x + 7.0, cy),
+                        Vec2::new(x, cy + 8.0),
+                        Vec2::new(x - 7.0, cy),
+                        c,
+                    );
+                    dl.add_text(Vec2::new(x + 9.0, cy - 7.0), gui::rgba(220, 220, 225, 255), &js(mk, "name", ""));
                 }
-                if hit_marker < 0 {
-                    for (ci, c) in tr.get("clips").and_then(Json::as_array).into_iter().flatten().enumerate() {
-                        let (cs, cd) = (jf(c, "start", 0.0), jf(c, "duration", 1.0));
-                        let (x0, x1) = (time_to_x(cs), time_to_x(cs + cd));
-                        if m.x < x0 || m.x > x1 || m.y < y + 3.0 || m.y > y + TRACK_H - 5.0 {
-                            continue;
-                        }
-                        let edge = 6.0f32.min((x1 - x0) * 0.25);
-                        hit_clip = ci as i32;
-                        hit_part = if m.x < x0 + edge {
-                            2
-                        } else if m.x > x1 - edge {
-                            3
-                        } else {
-                            1
-                        };
-                    }
-                }
-                break;
             }
-        }
-
-        // ---- drawing
-        dl.add_rect_filled(o, o1, theme::color("canvas"), 0.0);
-        dl.push_clip_rect(Vec2::new(o.x, o.y + RULER_H), o1);
-        for (ti, tr) in tracks.iter().enumerate() {
-            let y = track_y(ti);
-            if y > o1.y {
-                break;
-            }
-            if y + TRACK_H < o.y + RULER_H {
-                continue;
-            }
-            let ty = js(tr, "type", "Animation");
-            let col = track_color(&ty, &s.custom_types);
-            let muted = jb(tr, "muted", false);
-            let bg = if muted { theme::color("canvas") } else { theme::color("canvas-ruler") };
-            dl.add_rect_filled(Vec2::new(o.x, y), Vec2::new(o1.x, y + TRACK_H - 2.0), bg, 0.0);
-            if s.sel_track == ti as i32 && s.sel_clip < 0 && s.sel_marker < 0 {
-                dl.add_rect(
-                    Vec2::new(o.x, y),
-                    Vec2::new(o1.x, y + TRACK_H - 2.0),
-                    gui::rgba(90, 120, 180, 255),
-                    0.0,
+            dl.pop_clip_rect();
+            // Ruler.
+            dl.add_rect_filled(o, Vec2::new(o1.x, o.y + RULER_H), theme::color("canvas-ruler"), 0.0);
+            let step = if pps > 200.0 {
+                0.1
+            } else if pps > 80.0 {
+                0.5
+            } else {
+                1.0
+            };
+            let mut tt = (s.scroll_x as f64 / pps as f64 / step).floor() * step;
+            while time_to_x(tt) < o1.x {
+                let x = time_to_x(tt);
+                let major = ((tt + 1e-6) % 1.0).abs() < 1e-3;
+                dl.add_line(
+                    Vec2::new(x, o.y + if major { 6.0 } else { 14.0 }),
+                    Vec2::new(x, o.y + RULER_H),
+                    theme::color("canvas-text"),
                     1.0,
                 );
-            }
-            for (ci, c) in tr.get("clips").and_then(Json::as_array).into_iter().flatten().enumerate() {
-                let (cs, cd) = (jf(c, "start", 0.0), jf(c, "duration", 1.0));
-                let (x0, x1) = (time_to_x(cs), time_to_x(cs + cd));
-                if x1 < o.x || x0 > o1.x {
-                    continue;
+                if major {
+                    dl.add_text(
+                        Vec2::new(x + 3.0, o.y + 2.0),
+                        theme::color("canvas-text"),
+                        &format!("{}s", tt.round()),
+                    );
                 }
-                let sel = s.sel_track == ti as i32 && s.sel_clip == ci as i32;
-                let hot = hit_track == ti as i32 && hit_clip == ci as i32;
-                let fill = if sel {
-                    gui::rgba(120, 160, 230, 255)
-                } else {
-                    (col & 0x00FF_FFFF) | if hot { 0xE000_0000 } else { 0xC000_0000 }
-                };
-                dl.add_rect_filled(Vec2::new(x0, y + 3.0), Vec2::new(x1, y + TRACK_H - 5.0), fill, 4.0);
-                // Ease in / out ramps.
-                let (ei, eo) = (jf(c, "easeIn", 0.0), jf(c, "easeOut", 0.0));
-                let shade = gui::rgba(0, 0, 0, 70);
-                if ei > 0.0 {
-                    let (a, b) = (Vec2::new(x0, y + 3.0), Vec2::new(time_to_x(cs + ei), y + 3.0));
-                    dl.add_triangle_filled(a, b, Vec2::new(x0, y + TRACK_H - 5.0), shade);
-                }
-                if eo > 0.0 {
-                    let (a, b) = (Vec2::new(x1, y + 3.0), Vec2::new(time_to_x(cs + cd - eo), y + 3.0));
-                    dl.add_triangle_filled(a, b, Vec2::new(x1, y + TRACK_H - 5.0), shade);
-                }
-                dl.push_clip_rect(
-                    Vec2::new(x0.max(o.x), y.max(o.y + RULER_H)),
-                    Vec2::new(x1.min(o1.x), (y + TRACK_H).min(o1.y)),
-                );
-                dl.add_text(Vec2::new(x0 + 5.0, y + 9.0), gui::rgba(245, 245, 250, 255), &js(c, "name", "Clip"));
-                dl.pop_clip_rect();
+                tt += step;
             }
-            for (mi, mk) in tr.get("markers").and_then(Json::as_array).into_iter().flatten().enumerate() {
-                let (x, cy) = (time_to_x(jf(mk, "time", 0.0)), y + TRACK_H * 0.5);
-                let sel = s.sel_track == ti as i32 && s.sel_marker == mi as i32;
-                let c = if sel { gui::rgba(255, 220, 120, 255) } else { gui::rgba(230, 110, 110, 255) };
-                dl.add_quad_filled(
-                    Vec2::new(x, cy - 8.0),
-                    Vec2::new(x + 7.0, cy),
-                    Vec2::new(x, cy + 8.0),
-                    Vec2::new(x - 7.0, cy),
-                    c,
-                );
-                dl.add_text(Vec2::new(x + 9.0, cy - 7.0), gui::rgba(220, 220, 225, 255), &js(mk, "name", ""));
-            }
-        }
-        dl.pop_clip_rect();
-        // Ruler.
-        dl.add_rect_filled(o, Vec2::new(o1.x, o.y + RULER_H), theme::color("canvas-ruler"), 0.0);
-        let step = if pps > 200.0 {
-            0.1
-        } else if pps > 80.0 {
-            0.5
-        } else {
-            1.0
-        };
-        let mut tt = (s.scroll_x as f64 / pps as f64 / step).floor() * step;
-        while time_to_x(tt) < o1.x {
-            let x = time_to_x(tt);
-            let major = ((tt + 1e-6) % 1.0).abs() < 1e-3;
-            dl.add_line(
-                Vec2::new(x, o.y + if major { 6.0 } else { 14.0 }),
-                Vec2::new(x, o.y + RULER_H),
-                theme::color("canvas-text"),
-                1.0,
-            );
-            if major {
-                dl.add_text(Vec2::new(x + 3.0, o.y + 2.0), theme::color("canvas-text"), &format!("{}s", tt.round()));
-            }
-            tt += step;
-        }
-        // Timeline end and playhead.
-        let ex = time_to_x(duration);
-        dl.add_line(Vec2::new(ex, o.y + RULER_H), Vec2::new(ex, o1.y), gui::rgba(220, 160, 60, 90), 1.0);
-        let px = time_to_x(s.time);
-        let red = gui::rgba(255, 80, 80, 255);
-        dl.add_line(Vec2::new(px, o.y), Vec2::new(px, o1.y), red, 1.5);
-        dl.add_triangle_filled(Vec2::new(px - 6.0, o.y), Vec2::new(px + 6.0, o.y), Vec2::new(px, o.y + 8.0), red);
+            // Timeline end and playhead.
+            let ex = time_to_x(duration);
+            dl.add_line(Vec2::new(ex, o.y + RULER_H), Vec2::new(ex, o1.y), gui::rgba(220, 160, 60, 90), 1.0);
+            let px = time_to_x(s.time);
+            let red = gui::rgba(255, 80, 80, 255);
+            dl.add_line(Vec2::new(px, o.y), Vec2::new(px, o1.y), red, 1.5);
+            dl.add_triangle_filled(Vec2::new(px - 6.0, o.y), Vec2::new(px + 6.0, o.y), Vec2::new(px, o.y + 8.0), red);
 
-        // ---- interaction
-        if hit_part == 2 || hit_part == 3 || matches!(s.drag_kind, Drag::TrimL | Drag::TrimR) {
-            dl.set_cursor(Cursor::ResizeHorizontal);
-        }
-        if hit_clip >= 0 {
-            let c = &tracks[hit_track as usize]["clips"][hit_clip as usize];
-            let st = jf(c, "start", 0.0);
-            dl.set_tooltip(&format!("{}  ({:.2} s - {:.2} s)", js(c, "name", "Clip"), st, st + jf(c, "duration", 1.0)));
+            // ---- interaction
+            if hit_part == 2 || hit_part == 3 || matches!(s.drag_kind, Drag::TrimL | Drag::TrimR) {
+                dl.set_cursor(Cursor::ResizeHorizontal);
+            }
+            if hit_clip >= 0 {
+                let c = &tracks[hit_track as usize]["clips"][hit_clip as usize];
+                let st = jf(c, "start", 0.0);
+                dl.set_tooltip(&format!(
+                    "{}  ({:.2} s - {:.2} s)",
+                    js(c, "name", "Clip"),
+                    st,
+                    st + jf(c, "duration", 1.0)
+                ));
+                clicked_clip_start = Some(st);
+            }
         }
         if dl.clicked(0) {
             if m.y < o.y + RULER_H {
@@ -609,7 +663,7 @@ impl TimelineWindowExt for EditorApp {
                 if hit_marker >= 0 {
                     s.drag_kind = Drag::Marker;
                 } else if hit_clip >= 0 {
-                    s.drag_start = jf(&tracks[hit_track as usize]["clips"][hit_clip as usize], "start", 0.0);
+                    s.drag_start = clicked_clip_start.unwrap_or(0.0);
                     s.drag_kind = match hit_part {
                         2 => Drag::TrimL,
                         3 => Drag::TrimR,
@@ -628,7 +682,7 @@ impl TimelineWindowExt for EditorApp {
             menu::open_popup("##lanectx");
         }
         if s.drag_kind != Drag::None && s.drag_kind != Drag::Pan {
-            let valid = s.drag_kind == Drag::Scrub || (s.drag_track >= 0 && (s.drag_track as usize) < tracks.len());
+            let valid = s.drag_kind == Drag::Scrub || (s.drag_track >= 0 && (s.drag_track as usize) < track_count);
             if !dl.down(0) || !valid {
                 s.drag_kind = Drag::None;
             } else if s.drag_kind == Drag::Scrub {
@@ -674,7 +728,14 @@ impl TimelineWindowExt for EditorApp {
         if drop.get("type").and_then(Json::as_str) == Some("asset") && hit_track >= 0 {
             let path = js(&drop, "path", "");
             let start = snap_time(x_to_time(m.x), fps, self.timeline_window.snap);
-            let ty = js(&tracks[hit_track as usize], "type", "Animation");
+            let ty = self
+                .timeline_window
+                .doc
+                .get("tracks")
+                .and_then(Json::as_array)
+                .and_then(|t| t.get(hit_track as usize))
+                .map(|tr| js(tr, "type", "Animation"))
+                .unwrap_or_else(|| "Animation".into());
             if let Some(clip) = self.timeline_clip_for_asset(&ty, &path, start) {
                 arr(&mut arr(&mut self.timeline_window.doc, "tracks")[hit_track as usize], "clips").push(clip);
                 changed = true;
@@ -685,7 +746,7 @@ impl TimelineWindowExt for EditorApp {
             && edit_mode
             && dl.key_pressed(Key::Delete)
             && s.sel_track >= 0
-            && (s.sel_track as usize) < tracks.len()
+            && (s.sel_track as usize) < track_count
         {
             let (sc, sm) = (s.sel_clip, s.sel_marker);
             let tr = &mut arr(&mut s.doc, "tracks")[s.sel_track as usize];

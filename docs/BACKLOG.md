@@ -55,15 +55,6 @@
 
 Статус: **выполнено 2026-12-22** (`G-6.1..G-6.3`, GPU-тест на 128 источниках света, компиляция DXIL + SPIR-V, откат на WebGL 2 без compute).
 
-## Ассеты, звук, UI и редактор
-
-### U-4. Редактор (`zengine-editor-ui`, `zengine-editor-core`, `zengine-editor-graphs`, `zengine-editor-scripting`)
-
-Статус: открыто.
-
-- **U-4.5.** Оптимизировать окна графов редактора (`zengine-editor-graphs`: `shader_graph_window.rs`, стр. 66–178, 402–496, 636–939, 1599–2059; `zengine-render/src/shadergraph.rs`, стр. 32–40, 631–743; `animation_editor.rs`, стр. 570–665, 741–995, 1281–1311, 1504–1911; `timeline_window.rs`, стр. 239–292, 448; `timeline_uitk.rs`, стр. 126–532; `vfx_graph_window.rs`, стр. 153–238, 699–713): в ShaderGraph кэшировать `.shadersubgraph` (сейчас чтение с диска и парсинг JSON 2–3× за кадр), убрать O(E×N)/O(N×P×E)/O(G×N×|group|) обходы, не рендерить 3D-превью без изменений, обновлять юниформы/дебаунсить перетаскивание вместо синхронной перекомпиляции HLSL каждый кадр, убрать `db.all()` и клон HLSL; в Animation Editor при включённом Preview (на паузе) не клонировать `AnimationClip` и не пересэмплить сцену каждый кадр, починить `animation_preview_playing()` (блокирует idle), убрать по-кадровые обходы `set_focusable`/`db.all()`/двойную линейку и O(T×S) в графе Animator; в Timeline убрать двойное по-кадровое клонирование `tracks` JSON и снимок всей сцены при превью; в VFX Graph не пересобирать весь UI на правке Spawn Rate, убрать клоны в `binding_field` и ограничить JSON-undo.
-- **U-4.6.** Оптимизировать расширения редактора на C# (`zengine-editor-scripting`: `script_fields.rs`, стр. 541, 704, 1230–1237, 1374–1532; `editor_scripting.rs`, стр. 276–288, 672, 1338–1393, 1582–1628): в `script_fields` не клонировать JSON списков/структур 3× за кадр для свёрнутых узлов и не клонировать списки `ScriptableObject` в `asset_field` для не-Scriptable полей; в `editor.model.session.step` не клонировать `doc.history` на каждый шаг (`mem::take`); кэшировать `[CanEditMultipleObjects]` и снизить JSON FFI в `draw_managed_inspector` и `update_script_gizmos`; убрать O(S² × depth) в `mirror_selection`.
-
 ## Сборка, пакеты, веб-шейдеры, BasisU, Remote и CLI
 
 ### I-2. Пайплайн сборки, `.pak` и веб-шейдеры (`zengine-editor-tools`, `zengine-shader-web`)

@@ -149,12 +149,16 @@ impl VfxGraphExt for EditorApp {
         }
     }
 
-    /// One undo step for the change just made.
+    /// One undo step for the change just made (capped to bound JSON undo history memory).
     fn vfx_commit(&mut self) {
+        const MAX_VFX_UNDO: usize = 64;
         let s = &mut self.vfx_graph_window;
         let now = s.asset.to_json();
         if now == s.last_state {
             return;
+        }
+        if s.undo.len() >= MAX_VFX_UNDO {
+            s.undo.remove(0);
         }
         s.undo.push(std::mem::replace(&mut s.last_state, now));
         s.redo.clear();
@@ -220,7 +224,7 @@ impl VfxGraphExt for EditorApp {
                 VfxValue::Operator(i) => format!("{n}=#{i};"),
                 VfxValue::Literal(_) => String::new(),
             };
-            let mut k = format!("{}|{:?}|{}|", g.bursts.len(), g.rate, g.mesh.is_empty());
+            let mut k = format!("{}|{}|{}|", g.bursts.len(), bound("rate", &g.rate), g.mesh.is_empty());
             k.extend(g.properties.iter().map(|p| format!("{}:{:?};", p.name, p.value_type)));
             for o in &g.operators {
                 k += &format!("|{}:{:?}:", o.op, o.value_type);
@@ -696,18 +700,17 @@ fn binding_field(
     commit: impl Fn(&mut EditorApp) + Clone + 'static,
 ) {
     // `props`: the choices of [`binding_options`] ("(value)", properties, operators).
-    let options = props.to_vec();
-    let opts = options.clone();
+    let opts = props.to_vec();
     let (at1, at2, at3) = (at.clone(), at.clone(), at);
     let (c1, c2) = (commit.clone(), commit);
-    b.choice(
+    b.choice_static(
         label,
-        move |_| options.clone(),
+        props.to_vec(),
         move |a| {
             let props = graph(a).properties.len();
-            match at1(a).cloned() {
-                Some(VfxValue::Property(p)) => opts.iter().position(|o| *o == p).map_or(0, |i| i as i32),
-                Some(VfxValue::Operator(k)) => (1 + props + k) as i32,
+            match at1(a) {
+                Some(VfxValue::Property(p)) => opts.iter().position(|o| o == p).map_or(0, |i| i as i32),
+                Some(VfxValue::Operator(k)) => (1 + props + *k) as i32,
                 _ => 0,
             }
         },

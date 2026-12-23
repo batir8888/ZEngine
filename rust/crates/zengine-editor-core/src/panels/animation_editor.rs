@@ -1,6 +1,7 @@
 //! Animation & Animator editor state and forwarding hooks (implementation in `zengine-editor-graphs`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use zengine_anim::{AnimationClip, AnimationEvent, AnimatorController, Keyframe};
 use zengine_core::Json;
@@ -32,6 +33,10 @@ pub struct Snapshot {
 pub struct State {
     pub clip_ref: String,
     pub clip: Option<AnimationClip>,
+    /// Cached `Arc<AnimationClip>` reused across preview frames until the clip is edited.
+    pub cached_clip: Option<Arc<AnimationClip>>,
+    /// Cached panel `structure_version` for `"Animation Toolbar"` and `"Animation Properties"` focusable sync.
+    pub focusable_ver: [u64; 2],
     pub root_id: ObjectId,
     pub time: f32,
     pub playing: bool,
@@ -73,6 +78,8 @@ impl Default for State {
         Self {
             clip_ref: String::new(),
             clip: None,
+            cached_clip: None,
+            focusable_ver: [u64::MAX; 2],
             root_id: 0,
             time: 0.0,
             playing: false,

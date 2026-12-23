@@ -76,12 +76,26 @@ impl EditorApp {
     /// Primary first; descendants of other selected objects are skipped (they move / delete with them).
     pub fn selected_objects(&self) -> Vec<ObjectId> {
         let scene = self.scene();
-        let mut all = Vec::new();
+        let mut all = Vec::with_capacity(1 + self.extra_selection.len());
         if self.selected != 0 && scene.is_alive(self.selected) {
             all.push(self.selected);
         }
         all.extend(self.extra_selection.iter().copied().filter(|&id| scene.is_alive(id)));
-        all.iter().copied().filter(|&g| !all.iter().any(|&o| o != g && scene.is_descendant_of(g, o))).collect()
+        if all.len() <= 1 {
+            return all;
+        }
+        let selected_set: zengine_core::FastSet<ObjectId> = all.iter().copied().collect();
+        all.retain(|&g| {
+            let mut cur = scene.transform(g).parent();
+            while let Some(p) = cur {
+                if selected_set.contains(&p) {
+                    return false;
+                }
+                cur = scene.transform(p).parent();
+            }
+            true
+        });
+        all
     }
 
     /// Selection is written in many places, so changes are found by comparing it with the last frame's.

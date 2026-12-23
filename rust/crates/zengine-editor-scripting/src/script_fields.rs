@@ -538,7 +538,7 @@ fn draw_member(m: Member, obj: &Json, root: &Json, key: &str, ctx: &ValueCtx, ed
         match m {
             Member::Field(f) => {
                 let label = label_of(&f.name, insp, obj, root, ctx);
-                let current = obj.get(&f.name).cloned().unwrap_or_else(|| f.value.clone());
+                let current = obj.get(&f.name).unwrap_or(&f.value);
                 let mut out = Json::Null;
                 let path = format!("{key}.{}", f.name);
                 let opts = Opts {
@@ -550,7 +550,7 @@ fn draw_member(m: Member, obj: &Json, root: &Json, key: &str, ctx: &ValueCtx, ed
                     enabled,
                     top_level: std::ptr::eq(obj, root),
                 };
-                if draw_property(f, &opts, &current, &mut out, obj, root, &path, ctx) {
+                if draw_property(f, &opts, current, &mut out, obj, root, &path, ctx) {
                     for method in aarr(insp, "onChanged").iter().filter_map(Json::as_str) {
                         ctx.invoke.borrow_mut().push(method.to_string());
                     }
@@ -701,13 +701,13 @@ fn draw_value(
     key: &str,
     ctx: &ValueCtx,
 ) -> bool {
-    *out = current.clone();
     if f.ty == "list" && !f.element.is_empty() {
         return draw_list(f, o, current, out, root, key, ctx);
     }
     if f.ty == "struct" {
         return draw_struct(f, o, current, out, root, key, ctx);
     }
+    *out = current.clone();
     if let Some(l) = o.label {
         field_label(l, o.label_width, &f.tooltip);
     }
@@ -1232,7 +1232,14 @@ fn asset_field(f: &ScriptFieldInfo, current: &Json, out: &mut Json, ctx: &ValueC
     let mut value = if r.is_empty() { Json::Null } else { Json::from(r) };
     let ty = f.asset_type.clone();
     let class = f.asset_class.clone();
-    let (assets, classes) = (ctx.scriptable_assets.clone(), ctx.scriptable_classes.clone());
+    let want_type = zengine_editor_core::panels::settings_uitk::asset_type_for_picker(&ty);
+    let is_so = want_type == AssetType::ScriptableObject;
+    let (assets, classes): (std::rc::Rc<[(String, String)]>, std::rc::Rc<[zengine_script::ScriptableClass]>) = if is_so
+    {
+        (ctx.scriptable_assets.clone(), ctx.scriptable_classes.clone())
+    } else {
+        (std::rc::Rc::from([]), std::rc::Rc::from([]))
+    };
     let (ty2, class2, assets2, classes2) = (ty.clone(), class.clone(), assets.clone(), classes.clone());
     let kind = if class.is_empty() { ty.clone() } else { short_class(&class).to_string() };
     let changed = ui::object_picker(
@@ -1294,9 +1301,15 @@ fn short_class(name: &str) -> &str {
 
 // ------------------------------------------------------------------ structs and lists
 
-fn struct_object(f: &ScriptFieldInfo, current: &Json) -> Json {
-    let obj = if current.is_object() { current.clone() } else { f.value.clone() };
-    if obj.is_object() { obj } else { Json::Object(Default::default()) }
+fn struct_object_ref<'a>(f: &'a ScriptFieldInfo, current: &'a Json) -> &'a Json {
+    static EMPTY_OBJ: std::sync::LazyLock<Json> = std::sync::LazyLock::new(|| Json::Object(Default::default()));
+    if current.is_object() {
+        current
+    } else if f.value.is_object() {
+        &f.value
+    } else {
+        &EMPTY_OBJ
+    }
 }
 
 /// The fields of a nested struct; `[HideLabel]` draws them inline, without a foldout.
@@ -1309,25 +1322,30 @@ fn draw_struct(
     key: &str,
     ctx: &ValueCtx,
 ) -> bool {
-    let mut obj = struct_object(f, current);
-    let members: Vec<Member> = f.fields.iter().map(Member::Field).collect();
-    let mut edits = Vec::new();
-    match o.label {
-        None => draw_members(&members, &obj, root, key, ctx, &mut edits),
+    let open = match o.label {
+        None => true,
         Some(label) => {
             let open = foldout(label, &format!("{}{key}", ctx.scope), false, true);
             if !f.tooltip.is_empty() && ui::is_item_hovered() {
                 ui::set_tooltip(&f.tooltip);
             }
-            if open {
-                draw_members(&members, &obj, root, key, ctx, &mut edits);
-                ui::tree_pop();
-            }
+            open
         }
+    };
+    if !open {
+        return false;
+    }
+    let obj_ref = struct_object_ref(f, current);
+    let members: Vec<Member> = f.fields.iter().map(Member::Field).collect();
+    let mut edits = Vec::new();
+    draw_members(&members, obj_ref, root, key, ctx, &mut edits);
+    if o.label.is_some() {
+        ui::tree_pop();
     }
     if edits.is_empty() {
         return false;
     }
+    let mut obj = obj_ref.clone();
     for (name, v) in edits {
         obj[name.as_str()] = v;
     }
@@ -1371,7 +1389,8 @@ fn draw_list(
     };
     let per_page = anum(settings, "perPage").or_else(|| table.and_then(|t| anum(t, "perPage"))).unwrap_or(0.0) as usize;
     let per_page = if per_page > 0 { per_page } else { 50 };
-    let mut items: Vec<Json> = current.as_array().cloned().unwrap_or_default();
+    let slice: &[Json] = current.as_array().map_or(&[], Vec::as_slice);
+    let mut items_owned: Option<Vec<Json>> = None;
     let mut changed = false;
 
     // Header: fold arrow, label and the size.
@@ -1387,9 +1406,10 @@ fn draw_list(
         ui::same_line();
         ui::set_next_item_width(48.0);
         ui::begin_disabled(read_only);
-        let mut n = items.len() as i32;
+        let mut n = slice.len() as i32;
         if ui::input_int("##size", &mut n) {
             let n = n.clamp(0, 100000) as usize;
+            let items = items_owned.get_or_insert_with(|| slice.to_vec());
             items.truncate(n);
             while items.len() < n {
                 // New entries copy the last one.
@@ -1405,7 +1425,9 @@ fn draw_list(
         }
     }
     if !open {
-        if changed {
+        if let Some(items) = items_owned
+            && changed
+        {
             *out = Json::Array(items);
         }
         return changed;
@@ -1421,12 +1443,20 @@ fn draw_list(
         }
     }
     let einsp = Json::Object(einsp);
-    let Some(_) = ui::begin_container(&format!("{key}#items"), "sf-list", true, false) else { return changed };
-    let pages = items.len().div_ceil(per_page).max(1);
+    let Some(_) = ui::begin_container(&format!("{key}#items"), "sf-list", true, false) else {
+        if let Some(items) = items_owned
+            && changed
+        {
+            *out = Json::Array(items);
+        }
+        return changed;
+    };
+    let cur_len = items_owned.as_ref().map_or(slice.len(), Vec::len);
+    let pages = cur_len.div_ceil(per_page).max(1);
     let pkey = format!("{fkey}#page");
     let page = index(&pkey).min(pages - 1);
     if pages > 1 {
-        ui::text_styled(&format!("Page {} / {}  ({} elements)", page + 1, pages, items.len()), "sf-list__pager");
+        ui::text_styled(&format!("Page {} / {}  ({} elements)", page + 1, pages, cur_len), "sf-list__pager");
         ui::same_line();
         if ui::small_button("<##prev") && page > 0 {
             set_index(&pkey, page - 1);
@@ -1436,16 +1466,16 @@ fn draw_list(
             set_index(&pkey, page + 1);
         }
     }
-    if items.is_empty() {
+    if cur_len == 0 {
         ui::text_styled("List is empty", "sf-list__empty");
     }
-    let range = page * per_page..((page + 1) * per_page).min(items.len());
+    let range = page * per_page..((page + 1) * per_page).min(cur_len);
     let mut action: Option<(usize, usize)> = None;
     let menu: &[&str] = &["Move Up", "Move Down", "Duplicate", "", "Remove"];
     if table.is_some() {
         let cols: Vec<&ScriptFieldInfo> = elem.fields.iter().collect();
         let n_cols = cols.len() as i32 + i32::from(index_labels) + i32::from(!read_only);
-        if !items.is_empty() && ui::begin_table(&format!("{key}#table"), n_cols) {
+        if cur_len > 0 && ui::begin_table(&format!("{key}#table"), n_cols) {
             if index_labels {
                 ui::table_setup_column("");
             }
@@ -1462,11 +1492,12 @@ fn draw_list(
                     ui::table_next_column();
                     ui::text_styled(&i.to_string(), "sf-list__index");
                 }
-                let mut row = struct_object(elem, &items[i]);
-                let mut row_changed = false;
+                let item_ref = items_owned.as_deref().unwrap_or(slice);
+                let row_ref = struct_object_ref(elem, &item_ref[i]);
+                let mut row_edits: Vec<(&str, Json)> = Vec::new();
                 for c in &cols {
                     ui::table_next_column();
-                    let cur = row.get(&c.name).cloned().unwrap_or_else(|| c.value.clone());
+                    let cur = row_ref.get(&c.name).unwrap_or(&c.value);
                     let mut v = Json::Null;
                     let opts = Opts {
                         label: None,
@@ -1482,12 +1513,11 @@ fn draw_list(
                         ui::text_disabled("...");
                         false
                     } else {
-                        draw_value(c, &opts, &cur, &mut v, root, &format!("{key}[{i}].{}", c.name), ctx)
+                        draw_value(c, &opts, cur, &mut v, root, &format!("{key}[{i}].{}", c.name), ctx)
                     };
                     ui::end_disabled();
                     if ch {
-                        row[c.name.as_str()] = v;
-                        row_changed = true;
+                        row_edits.push((c.name.as_str(), v));
                     }
                 }
                 if !read_only {
@@ -1496,7 +1526,12 @@ fn draw_list(
                         action = Some((i, a));
                     }
                 }
-                if row_changed {
+                if !row_edits.is_empty() {
+                    let mut row = row_ref.clone();
+                    for (name, v) in row_edits {
+                        row[name] = v;
+                    }
+                    let items = items_owned.get_or_insert_with(|| slice.to_vec());
                     items[i] = row;
                     changed = true;
                 }
@@ -1512,7 +1547,8 @@ fn draw_list(
                 }
                 ui::same_line();
             }
-            let label = element_label(elem, &items[i], i, label_field);
+            let item_ref = &items_owned.as_deref().unwrap_or(slice)[i];
+            let label = element_label(elem, item_ref, i, label_field);
             let complex = elem.ty == "struct";
             if index_labels && !complex {
                 ui::text_styled(&i.to_string(), "sf-list__index");
@@ -1529,15 +1565,17 @@ fn draw_list(
             };
             let mut v = Json::Null;
             ui::begin_disabled(read_only);
-            let ch = draw_value(elem, &opts, &items[i].clone(), &mut v, root, &format!("{key}[{i}]"), ctx);
+            let ch = draw_value(elem, &opts, item_ref, &mut v, root, &format!("{key}[{i}]"), ctx);
             ui::end_disabled();
             if ch {
+                let items = items_owned.get_or_insert_with(|| slice.to_vec());
                 items[i] = v;
                 changed = true;
             }
         }
     }
     if let Some((i, a)) = action {
+        let items = items_owned.get_or_insert_with(|| slice.to_vec());
         match a {
             0 if i > 0 => items.swap(i, i - 1),
             1 if i + 1 < items.len() => items.swap(i, i + 1),
@@ -1559,6 +1597,7 @@ fn draw_list(
     {
         if !abool(settings, "hideAdd") {
             if ui::small_button("+##add") {
+                let items = items_owned.get_or_insert_with(|| slice.to_vec());
                 let v = items.last().cloned().unwrap_or_else(|| elem.value.clone());
                 items.push(v);
                 set_index(&pkey, items.len().saturating_sub(1) / per_page);
@@ -1569,8 +1608,10 @@ fn draw_list(
             }
         }
         if !abool(settings, "hideRemove") {
-            ui::begin_disabled(items.is_empty());
-            if ui::small_button("-##remove") && !items.is_empty() {
+            let empty_now = items_owned.as_ref().map_or(slice.is_empty(), Vec::is_empty);
+            ui::begin_disabled(empty_now);
+            if ui::small_button("-##remove") && !empty_now {
+                let items = items_owned.get_or_insert_with(|| slice.to_vec());
                 items.pop();
                 changed = true;
             }
@@ -1582,7 +1623,9 @@ fn draw_list(
         ui::end_container();
     }
     ui::end_container();
-    if changed {
+    if let Some(items) = items_owned
+        && changed
+    {
         *out = Json::Array(items);
     }
     changed

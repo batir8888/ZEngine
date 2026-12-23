@@ -272,19 +272,33 @@ fn defer(f: impl FnOnce(&mut EditorApp) + 'static) {
 }
 
 /// The selected objects as `SelectedObjects` lists them (primary first, descendants of other selected objects left
-/// out), from the mirror.
+/// out), from the mirror — O(S * depth) via a hash set instead of O(S^2 * depth).
 fn mirror_selection(e: &Engine) -> Vec<ObjectId> {
     let (sel, extra) = MIRROR.with(|m| {
         let m = m.borrow();
         (m.selected, m.extra.clone())
     });
     let Ok(scene) = e.scene().try_borrow() else { return Vec::new() };
-    let mut all = Vec::new();
+    let mut all = Vec::with_capacity(1 + extra.len());
     if sel != 0 && scene.is_alive(sel) {
         all.push(sel);
     }
     all.extend(extra.into_iter().filter(|&id| scene.is_alive(id)));
-    all.iter().copied().filter(|&g| !all.iter().any(|&o| o != g && scene.is_descendant_of(g, o))).collect()
+    if all.len() <= 1 {
+        return all;
+    }
+    let selected_set: zengine_core::FastSet<ObjectId> = all.iter().copied().collect();
+    all.retain(|&g| {
+        let mut cur = scene.transform(g).parent();
+        while let Some(p) = cur {
+            if selected_set.contains(&p) {
+                return false;
+            }
+            cur = scene.transform(p).parent();
+        }
+        true
+    });
+    all
 }
 
 /// "editor.*" engine calls of managed code (C++ `EditorService`). False: not an editor service.
@@ -669,14 +683,20 @@ fn model_service(e: &Engine, s: &str, a1: &str, a2: &str, r: &mut f32, out: &mut
                     return;
                 };
                 // An edit and its history entry must either both succeed or both be discarded.
-                let mut staging = (!doc.history.is_empty()).then(|| doc.clone());
+                // Temporarily take `doc.history` out before cloning so staging never clones the undo stack.
+                let saved_history = std::mem::take(&mut doc.history);
+                let mut staging = (!saved_history.is_empty()).then(|| doc.clone());
                 let target = staging.as_mut().unwrap_or(doc);
                 match zengine_model::recipe::execute_step(target, 0, &step) {
                     Ok(rep) => {
                         if let Some(recipe) = &mut target.recipe {
                             recipe.steps.push(step.clone());
                         }
+                        target.history = saved_history;
                         if let Err(e) = target.record_edit(&rep.op, std::slice::from_ref(&step)) {
+                            if let Some(mut next) = staging {
+                                doc.history = std::mem::take(&mut next.history);
+                            }
                             *out = err_json(&e.message);
                             return;
                         }
@@ -686,7 +706,10 @@ fn model_service(e: &Engine, s: &str, a1: &str, a2: &str, r: &mut f32, out: &mut
                         *r = 1.0;
                         *out = ok_json(serde_json::to_value(&rep).unwrap_or_default());
                     }
-                    Err(err) => *out = err_json(&err.message),
+                    Err(err) => {
+                        doc.history = saved_history;
+                        *out = err_json(&err.message);
+                    }
                 }
             });
         }
@@ -1353,24 +1376,40 @@ impl EditorScriptingExt for EditorApp {
             let t = self.script_call(&json!({"cmd": "gizmoTypes"}));
             self.editor_scripting.gizmo_types =
                 t.as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+            self.editor_scripting.gizmo_types_set = self.editor_scripting.gizmo_types.iter().cloned().collect();
         }
-        if self.editor_scripting.gizmo_types.is_empty() {
+        if self.editor_scripting.gizmo_types_set.is_empty() {
             return;
         }
         let mut items = Vec::new();
         {
             let scene = self.scene();
+            let comps = scene.view::<ScriptComponent>();
+            if comps.is_empty() {
+                return;
+            }
             let st = &self.editor_scripting;
-            // Script components only (the scene's cached list), in scene order.
-            let comps: Vec<ObjectId> = scene.view::<ScriptComponent>().to_vec();
-            for c in comps {
+            let sel_set: Option<zengine_core::FastSet<ObjectId>> = (!self.extra_selection.is_empty()).then(|| {
+                let mut s = zengine_core::FastSet::default();
+                if self.selected != 0 {
+                    s.insert(self.selected);
+                }
+                s.extend(self.extra_selection.iter().copied());
+                s
+            });
+            let is_sel = |id: ObjectId| match &sel_set {
+                Some(s) => s.contains(&id),
+                None => id != 0 && id == self.selected,
+            };
+            // Script components only (the scene's cached slice), in scene order.
+            for &c in comps.iter() {
                 let (Some(entry), Some(sc)) = (scene.component(c), scene.get_as::<ScriptComponent>(c)) else {
                     continue;
                 };
-                if !entry.enabled || st.gizmo_cats.hidden_scripts.contains(&sc.script_type) {
+                if !entry.enabled || !st.gizmo_types_set.contains(&sc.script_type) {
                     continue;
                 }
-                if !st.gizmo_types.contains(&sc.script_type) {
+                if st.gizmo_cats.hidden_scripts.contains(&sc.script_type) {
                     continue;
                 }
                 let go = entry.owner;
@@ -1379,16 +1418,19 @@ impl EditorScriptingExt for EditorApp {
                 if !scene.active_in_hierarchy(go) || !visible {
                     continue;
                 }
-                let mut in_selection = false;
-                let mut t = Some(go);
-                while let Some(id) = t {
-                    if self.is_selected(id) {
-                        in_selection = true;
-                        break;
+                let selected = is_sel(go);
+                let mut in_selection = selected;
+                if !in_selection && (self.selected != 0 || !self.extra_selection.is_empty()) {
+                    let mut t = scene.transform(go).parent();
+                    while let Some(id) = t {
+                        if is_sel(id) {
+                            in_selection = true;
+                            break;
+                        }
+                        t = scene.transform(id).parent();
                     }
-                    t = scene.transform(id).parent();
                 }
-                items.push(json!({"comp": c, "go": go, "selected": self.is_selected(go),
+                items.push(json!({"comp": c, "go": go, "selected": selected,
                                   "active": go == self.selected, "inSelection": in_selection}));
             }
         }
@@ -1567,6 +1609,7 @@ impl EditorScriptingExt for EditorApp {
         let st = &mut self.editor_scripting;
         if generation != st.managed_inspector_gen {
             st.managed_inspector.clear();
+            st.managed_inspector_multi.clear();
             st.managed_inspector_gen = generation;
         }
         if let Some(&v) = st.managed_inspector.get(script_type) {
@@ -1585,45 +1628,57 @@ impl EditorScriptingExt for EditorApp {
     /// The managed inspector of a ScriptComponent (`script`: the component id), drawn into the open GUI pass or the
     /// element of [`run_toolkit_gui`]: the selected objects carrying the same script are edited together.
     fn draw_managed_inspector(&mut self, script: ObjectId) {
+        let generation = self.engine.scripts().code_generation();
+        if generation != self.editor_scripting.managed_inspector_gen {
+            self.editor_scripting.managed_inspector.clear();
+            self.editor_scripting.managed_inspector_multi.clear();
+            self.editor_scripting.managed_inspector_gen = generation;
+        }
         let target = |scene: &zengine_scene::Scene, c: ObjectId| -> Option<(Json, String)> {
             let sc = scene.get_as::<ScriptComponent>(c)?;
             let go = scene.component_owner(c).unwrap_or(0);
             Some((json!({"comp": c, "go": go, "fields": sc.fields}), sc.script_type.clone()))
         };
-        let selection = self.selected_objects();
-        let (first, others, ty) = {
+        let (first, ty, owner) = {
             let scene = self.scene();
             let Some((first, ty)) = target(&scene, script) else { return };
-            let owner = scene.component_owner(script).unwrap_or(0);
-            let mut others = Vec::new();
-            if owner != 0 && self.is_selected(owner) {
-                for &go in &selection {
-                    if go == owner {
-                        continue;
-                    }
-                    let Some(o) = scene.get(go) else { continue };
-                    if let Some(t) = o.components().iter().find_map(|&c| {
-                        scene
-                            .get_as::<ScriptComponent>(c)
-                            .filter(|s| s.script_type == ty)
-                            .and_then(|_| target(&scene, c))
-                    }) {
-                        others.push(t.0);
-                    }
+            (first, ty, scene.component_owner(script).unwrap_or(0))
+        };
+        let allow_multi = self.editor_scripting.managed_inspector_multi.get(&ty).copied().unwrap_or(true);
+        let mut others = Vec::new();
+        if allow_multi && !self.extra_selection.is_empty() && owner != 0 && self.is_selected(owner) {
+            let selection = self.selected_objects();
+            let scene = self.scene();
+            for &go in &selection {
+                if go == owner {
+                    continue;
+                }
+                let Some(o) = scene.get(go) else { continue };
+                if let Some(t) = o.components().iter().find_map(|&c| {
+                    scene.get_as::<ScriptComponent>(c).filter(|s| s.script_type == ty).and_then(|_| target(&scene, c))
+                }) {
+                    others.push(t.0);
                 }
             }
-            (first, others, ty)
-        };
-        let mut targets = vec![first.clone()];
+        }
+        let multi_sent = !others.is_empty();
+        let fallback_first = multi_sent.then(|| first.clone());
+        let mut targets = Vec::with_capacity(1 + others.len());
+        targets.push(first);
         targets.extend(others);
         let mut cmd = json!({"cmd": "inspectorGUI", "type": ty, "targets": targets});
         self.sync_service_mirror();
         begin_gui_pass();
         let mut r = self.with_scripts_renderer(|a| a.engine.scripts().call(&cmd));
         if r.get("multi").and_then(Json::as_bool) == Some(false) {
-            // An editor without [CanEditMultipleObjects].
-            cmd["targets"] = json!([first]);
-            r = self.with_scripts_renderer(|a| a.engine.scripts().call(&cmd));
+            // An editor without [CanEditMultipleObjects]: cache so subsequent frames skip the failing multi call.
+            self.editor_scripting.managed_inspector_multi.insert(ty, false);
+            if let Some(first_only) = fallback_first {
+                cmd["targets"] = json!([first_only]);
+                r = self.with_scripts_renderer(|a| a.engine.scripts().call(&cmd));
+            }
+        } else if multi_sent {
+            self.editor_scripting.managed_inspector_multi.entry(ty).or_insert(true);
         }
         end_gui_pass();
         if let Some(changes) = r.get("changes") {

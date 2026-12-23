@@ -13,6 +13,8 @@
 //! `"prefab-create:<object>"`, `"prefab-instantiate:<path>"`, `"focus:<window>"`, "sync-solution",
 //! `"set-pos:<object>:x,y,z"`.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -225,8 +227,34 @@ fn ev_int(a: &mut EditorApp) -> &mut i32 {
     if s.event_valid() { &mut s.selected_event().expect("event").int_parameter } else { &mut s.scratch_i }
 }
 
-fn asset_list(a: &EditorApp, t: AssetType) -> Vec<(String, String)> {
-    a.db().all().iter().filter(|r| r.asset_type == t).map(|r| (stem(&r.path), r.path.clone())).collect()
+type AssetListCache = (u64, Vec<(String, String, String)>);
+
+thread_local! {
+    static ANIM_ASSET_CACHE: RefCell<AssetListCache> = const { RefCell::new((u64::MAX, Vec::new())) };
+    static CTL_ASSET_CACHE: RefCell<AssetListCache> = const { RefCell::new((u64::MAX, Vec::new())) };
+}
+
+fn with_asset_list<R>(a: &EditorApp, t: AssetType, f: impl FnOnce(&[(String, String, String)]) -> R) -> R {
+    let cell = match t {
+        AssetType::Animation => &ANIM_ASSET_CACHE,
+        _ => &CTL_ASSET_CACHE,
+    };
+    let db = a.db();
+    let ver = db.version();
+    cell.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.0 != ver {
+            cache.0 = ver;
+            cache.1 = db
+                .all()
+                .iter()
+                .filter(|r| r.asset_type == t)
+                .map(|r| (stem(&r.path), r.path.clone(), r.guid.to_string()))
+                .collect();
+        }
+        drop(db);
+        f(&cache.1)
+    })
 }
 
 // ------------------------------------------------------------------ Animator window on UI Toolkit
@@ -318,6 +346,7 @@ impl AnimationEditorExt for EditorApp {
         a.clip_ref = guid;
         if clip.is_some() {
             a.clip = clip;
+            a.cached_clip = None;
         }
         a.sel_binding = -1;
         a.sel_key = -1;
@@ -567,7 +596,7 @@ impl AnimationEditorExt for EditorApp {
     }
 
     fn animation_preview_playing(&self) -> bool {
-        self.animation_editor.preview
+        self.animation_editor.preview && self.animation_editor.playing
     }
 
     /// Edit mode: the previewed clip poses the scene (and plays while previewing); recording turns changes into keys.
@@ -585,7 +614,6 @@ impl AnimationEditorExt for EditorApp {
         }
         let dt = self.delta_time;
         let e = self.engine.clone();
-        let mut scene = e.scene().borrow_mut();
         let a = &mut self.animation_editor;
         let clip = a.clip.as_mut().expect("clip");
         if a.playing && !a.record {
@@ -598,7 +626,12 @@ impl AnimationEditorExt for EditorApp {
                 a.playing = false;
             }
         }
-        let objects = subtree(&scene, root);
+        // Fast path when paused and not recording: no scene borrow, no clip clone, no resampling.
+        if !a.record && !a.need_pose && a.time == a.applied_time {
+            return;
+        }
+        let mut scene = e.scene().borrow_mut();
+        let objects = if a.record { subtree(&scene, root) } else { Vec::new() };
 
         // 1. Recording: anything changed since the last pose becomes a key at the time that was posed.
         let mut changed_clip = false;
@@ -622,11 +655,12 @@ impl AnimationEditorExt for EditorApp {
             if changed_clip {
                 clip.recalculate_length();
                 a.clip_dirty = true;
+                a.cached_clip = None;
             }
         }
 
-        // 2. Pose.
-        if a.need_pose || changed_clip || a.time != a.applied_time || !a.record {
+        // 2. Pose (only when the clip, time, or explicit pose flag changed; reuses cached `Arc<AnimationClip>`).
+        if a.need_pose || changed_clip || a.time != a.applied_time {
             let paths = clip
                 .bindings
                 .iter()
@@ -645,7 +679,11 @@ impl AnimationEditorExt for EditorApp {
                 let transform = (t.local_position, t.local_rotation, t.local_scale);
                 a.originals.insert(go, Snapshot { active, props, transform });
             }
-            zengine_anim::sample(&mut scene, root, &Arc::new(clip.clone()), a.time);
+            if a.clip_dirty || changed_clip || a.cached_clip.is_none() {
+                a.cached_clip = Some(Arc::new(clip.clone()));
+            }
+            let cached = a.cached_clip.as_ref().expect("cached clip");
+            zengine_anim::sample(&mut scene, root, cached, a.time);
             a.applied_time = a.time;
             a.need_pose = false;
         }
@@ -725,6 +763,7 @@ impl AnimationEditorExt for EditorApp {
                     self.animation_editor.clip_ref = r;
                     if clip.is_some() {
                         self.animation_editor.clip = clip;
+                        self.animation_editor.cached_clip = None;
                     }
                 }
             }
@@ -738,9 +777,13 @@ impl AnimationEditorExt for EditorApp {
 
         // ---- Space plays / pauses the preview (turning the preview on first), like the Play button. The window's
         // buttons and toggles take no keyboard focus, so Space never re-clicks the last one clicked.
-        for n in ["Animation Toolbar", "Animation Properties"] {
-            if let Some(h) = self.toolkit_host(n) {
-                let mut stack = vec![h.root()];
+        for (slot, n) in ["Animation Toolbar", "Animation Properties"].into_iter().enumerate() {
+            let info = self.toolkit_host(n).map(|h| (h.panel().structure_version(), h.root()));
+            if let Some((sv, root_el)) = info
+                && self.animation_editor.focusable_ver[slot] != sv
+            {
+                self.animation_editor.focusable_ver[slot] = sv;
+                let mut stack = vec![root_el];
                 while let Some(e) = stack.pop() {
                     if e.is::<zengine_ui::uitk::Button>() || e.is::<zengine_ui::uitk::Toggle>() {
                         e.set_focusable(false);
@@ -793,6 +836,7 @@ impl AnimationEditorExt for EditorApp {
             clip.recalculate_length();
             let (r, c) = (a.clip_ref.clone(), clip.clone());
             a.clip_dirty = false;
+            a.cached_clip = None;
             zengine_anim::save_clip(&mut self.db(), &r, &c);
         }
     }
@@ -891,23 +935,18 @@ impl AnimationEditorExt for EditorApp {
             .find(|s| s * zoom >= 50.0)
             .unwrap_or(1.0);
         let label_col = theme::color("canvas-text");
+        let grid_col = theme::color("canvas-grid");
         let mut t = (scroll / step).floor() * step;
         while t_to_x(t) < p1.x {
             let x = t_to_x(t);
-            dl.add_line(Vec2::new(x, p0.y + ruler_h), Vec2::new(x, p1.y), theme::color("canvas-grid"), 1.0);
-            dl.add_text(Vec2::new(x + 3.0, p0.y + 5.0), label_col, &fmt_g(t as f64, 2));
+            dl.add_line(Vec2::new(x, p0.y + ruler_h), Vec2::new(x, p1.y), grid_col, 1.0);
             t += step;
         }
         dl.add_rect_filled(p0, Vec2::new(p1.x, p0.y + ruler_h), theme::color("canvas-ruler"), 0.0);
         let mut t = (scroll / step).floor() * step;
         while t_to_x(t) < p1.x {
             let x = t_to_x(t);
-            dl.add_line(
-                Vec2::new(x, p0.y + ruler_h - 8.0),
-                Vec2::new(x, p0.y + ruler_h),
-                theme::color("canvas-text"),
-                1.0,
-            );
+            dl.add_line(Vec2::new(x, p0.y + ruler_h - 8.0), Vec2::new(x, p0.y + ruler_h), label_col, 1.0);
             dl.add_text(Vec2::new(x + 3.0, p0.y + 5.0), label_col, &fmt_g(t as f64, 2));
             t += step;
         }
@@ -1276,11 +1315,13 @@ impl AnimationEditorExt for EditorApp {
             (dx * dx + dy * dy).sqrt()
         };
 
-        // Transitions.
+        // Transitions (O(1) state-name lookup instead of O(T * S)).
+        let state_idx: HashMap<&str, i32> =
+            ctl.states.iter().enumerate().map(|(i, s)| (s.name.as_str(), i as i32)).collect();
         let mut hit_transition = -1i32;
         for (i, t) in ctl.transitions.iter().enumerate() {
-            let from = if t.from.is_empty() { Some(-1) } else { ctl.find_state(&t.from).map(|x| x as i32) };
-            let (Some(from), Some(to)) = (from, ctl.find_state(&t.to).map(|x| x as i32)) else { continue };
+            let from = if t.from.is_empty() { Some(-1) } else { state_idx.get(t.from.as_str()).copied() };
+            let (Some(from), Some(to)) = (from, state_idx.get(t.to.as_str()).copied()) else { continue };
             let (c0, c1) = (node_center(ctl, from), node_center(ctl, to));
             let d = Vec2::new(c1.x - c0.x, c1.y - c0.y);
             let len = (d.x * d.x + d.y * d.y).sqrt().max(1.0);
@@ -1503,18 +1544,16 @@ impl AnimationEditorExt for EditorApp {
         f.begin_row("an-row");
         let clip = f.choice(
             "",
-            |a| asset_list(a, AssetType::Animation).into_iter().map(|c| c.0).collect(),
+            |a| with_asset_list(a, AssetType::Animation, |l| l.iter().map(|c| c.0.clone()).collect()),
             |a| {
-                let cur = a.animation_editor.clip_ref.clone();
-                let list = asset_list(a, AssetType::Animation);
-                let db = a.db();
-                list.iter()
-                    .position(|c| db.find_by_path(&c.1).is_some_and(|r| r.guid.to_string() == cur))
-                    .map_or(-1, |i| i as i32)
+                let cur = a.animation_editor.clip_ref.as_str();
+                with_asset_list(a, AssetType::Animation, |l| l.iter().position(|c| c.2 == cur).map_or(-1, |i| i as i32))
             },
             |a, i| {
-                if let Some(c) = asset_list(a, AssetType::Animation).get(i.max(0) as usize).filter(|_| i >= 0) {
-                    let p = c.1.clone();
+                let p = with_asset_list(a, AssetType::Animation, |l| {
+                    l.get(i.max(0) as usize).filter(|_| i >= 0).map(|c| c.1.clone())
+                });
+                if let Some(p) = p {
                     a.open_clip_in_editor(&p);
                 }
             },
@@ -1877,9 +1916,9 @@ impl AnimationEditorExt for EditorApp {
                 }
             },
         );
-        f.choice(
+        f.choice_static(
             "Mode",
-            |_| KEY_MODES.map(String::from).to_vec(),
+            KEY_MODES.map(String::from).to_vec(),
             |a| a.animation_editor.selected_key().map_or(0, |k| k.mode),
             |a, m| {
                 if let Some(k) = a.animation_editor.selected_key() {
@@ -1900,18 +1939,18 @@ impl AnimationEditorExt for EditorApp {
         f.begin_row("an-row");
         let pick = f.choice(
             "",
-            |a| asset_list(a, AssetType::Controller).into_iter().map(|c| c.0).collect(),
+            |a| with_asset_list(a, AssetType::Controller, |l| l.iter().map(|c| c.0.clone()).collect()),
             |a| {
-                let cur = a.animation_editor.ctl_ref.clone();
-                let list = asset_list(a, AssetType::Controller);
-                let db = a.db();
-                list.iter()
-                    .position(|c| db.find_by_path(&c.1).is_some_and(|r| r.guid.to_string() == cur))
-                    .map_or(-1, |i| i as i32)
+                let cur = a.animation_editor.ctl_ref.as_str();
+                with_asset_list(a, AssetType::Controller, |l| {
+                    l.iter().position(|c| c.2 == cur).map_or(-1, |i| i as i32)
+                })
             },
             |a, i| {
-                if let Some(c) = asset_list(a, AssetType::Controller).get(i.max(0) as usize).filter(|_| i >= 0) {
-                    let p = c.1.clone();
+                let p = with_asset_list(a, AssetType::Controller, |l| {
+                    l.get(i.max(0) as usize).filter(|_| i >= 0).map(|c| c.1.clone())
+                });
+                if let Some(p) = p {
                     a.open_controller_in_editor(&p);
                 }
             },

@@ -479,8 +479,14 @@ impl TimelineUitkExt for EditorApp {
         let add = f.btn_plain("+ Track", "");
         let types: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let t2 = types.clone();
+        let last_custom = std::cell::Cell::new(usize::MAX);
         f.on_sync(move |a| {
-            let custom = a.timeline_window.custom_types.as_array().into_iter().flatten().map(|c| js(c, "name", ""));
+            let custom_slice = a.timeline_window.custom_types.as_array().map_or(&[][..], Vec::as_slice);
+            if last_custom.get() == custom_slice.len() && !t2.borrow().is_empty() {
+                return;
+            }
+            last_custom.set(custom_slice.len());
+            let custom = custom_slice.iter().map(|c| js(c, "name", ""));
             *t2.borrow_mut() = ["Animation", "Audio", "Activation", "Control", "Signal"]
                 .map(String::from)
                 .into_iter()
@@ -529,7 +535,7 @@ impl TimelineUitkExt for EditorApp {
         f.rebuilding(
             |a| {
                 let s = &a.timeline_window;
-                let tracks = s.doc.get("tracks").and_then(Json::as_array).cloned().unwrap_or_default();
+                let tracks: &[Json] = s.doc.get("tracks").and_then(Json::as_array).map_or(&[], Vec::as_slice);
                 let mut k = format!("{}|{}|{}|{}", s.sel_track, s.sel_clip, s.sel_marker, tracks.len());
                 if s.sel_track >= 0
                     && let Some(tr) = tracks.get(s.sel_track as usize)
