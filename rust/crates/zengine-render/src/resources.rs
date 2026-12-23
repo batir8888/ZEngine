@@ -345,6 +345,7 @@ pub fn level_format(tex: &Texture) -> Option<rhi::Format> {
         TextureFormat::EacRg => Some(rhi::Format::EacRg),
         TextureFormat::Astc4x4 => Some(rhi::Format::Astc4x4),
         TextureFormat::Rgba16Float => Some(rhi::Format::Rgba16Float),
+        TextureFormat::R8 => Some(rhi::Format::R8Unorm),
         TextureFormat::Basis | TextureFormat::BasisNormal | TextureFormat::BasisSingle => None,
     }
 }

@@ -1444,6 +1444,7 @@ pub fn draw_data() -> UiDrawData {
             width: c.io.display_size.x as u32,
             height: c.io.display_size.y as u32,
             vertices: Vec::with_capacity(total_verts),
+            indices: Vec::new(),
             batches: Vec::with_capacity(total_batches),
         };
         let normal = c.windows.iter().filter(visible).filter(|w| w.flags & flags::TOPMOST == 0);

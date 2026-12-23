@@ -76,8 +76,9 @@ struct PaintLayout {
     align: i32,
     wrap: bool,
     ellipsis: bool,
-    /// Glyphs in the atlas when laid out (a grown atlas may have moved them).
+    /// Glyphs and repack generation of the atlas when laid out (a repacked atlas moves existing UVs).
     glyphs: usize,
+    repack_version: u64,
     valid: bool,
     layout: TextLayout,
 }
@@ -147,7 +148,11 @@ impl TextData {
         let scale = scale_of(e);
         let ellipsis = s.ellipsis && s.no_wrap;
         let mut c = self.paint.borrow_mut();
-        let atlas_changed = c.layout.atlas.as_ref().is_some_and(|a| a.glyphs.len() != c.glyphs);
+        let atlas_changed = c
+            .layout
+            .atlas
+            .as_ref()
+            .is_some_and(|a| a.glyphs.len() != c.glyphs || a.repack_version() != c.repack_version);
         let (font, faux_bold) = face_of(&s);
         if !c.valid
             || c.text != *text
@@ -164,34 +169,57 @@ impl TextData {
             let mut t =
                 layout_text(&text, &font, s.font_size, scale, cr.w, !s.no_wrap, s.text_align, cr.w, s.letter_spacing);
             if ellipsis && t.width > cr.w + 0.5 && cr.w > 0.0 {
-                // Longest prefix for which "text…" fits (binary search over code point boundaries).
-                let cuts: Vec<usize> = text.char_indices().map(|(i, _)| i).filter(|&i| i > 0).collect();
-                let fit = |len: usize| {
-                    layout_text(
-                        &format!("{}\u{2026}", &text[..len]),
-                        &font,
-                        s.font_size,
-                        scale,
-                        cr.w,
-                        false,
-                        s.text_align,
-                        cr.w,
-                        s.letter_spacing,
-                    )
-                };
-                let (mut lo, mut hi) = (0usize, cuts.len());
-                let mut best = fit(0);
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    let m = fit(cuts[mid]);
-                    if m.width <= cr.w + 0.5 {
-                        best = m;
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
+                // Single linear prefix scan using the loaded atlas, then one final `layout_text` call.
+                let best_len = if let Some(a) = &t.atlas {
+                    let sc = scale.max(0.01);
+                    let k =
+                        if s.font_size * sc >= 0.5 { 1.0 / sc } else { s.font_size.max(0.01) / a.pixel_size as f32 };
+                    let ell_cp = '\u{2026}' as u32;
+                    let ell_adv = a.glyph(ell_cp).map_or(0.0, |g| g.advance * k) + s.letter_spacing;
+                    let mut x = 0.0f32;
+                    let mut prev = 0u32;
+                    let mut best = 0usize;
+                    for (at, ch) in text.char_indices() {
+                        let end = at + ch.len_utf8();
+                        if ch == '\n' {
+                            if x > cr.w + 0.5 {
+                                break;
+                            }
+                            x = 0.0;
+                            prev = 0;
+                            if ell_adv <= cr.w + 0.5 {
+                                best = end;
+                            }
+                            continue;
+                        }
+                        let cp = ch as u32;
+                        if prev != 0 {
+                            x += a.kerning(prev, cp) * k;
+                        }
+                        x += a.glyph(cp).map_or(0.0, |g| g.advance * k) + s.letter_spacing;
+                        let with_ell = x + a.kerning(cp, ell_cp) * k + ell_adv;
+                        if with_ell <= cr.w + 0.5 {
+                            best = end;
+                        } else {
+                            break;
+                        }
+                        prev = cp;
                     }
-                }
-                t = best;
+                    best
+                } else {
+                    0
+                };
+                t = layout_text(
+                    &format!("{}\u{2026}", &text[..best_len]),
+                    &font,
+                    s.font_size,
+                    scale,
+                    cr.w,
+                    false,
+                    s.text_align,
+                    cr.w,
+                    s.letter_spacing,
+                );
             }
             c.text = text.clone();
             c.font = font.into_owned();
@@ -203,6 +231,7 @@ impl TextData {
             c.wrap = !s.no_wrap;
             c.ellipsis = ellipsis;
             c.glyphs = t.atlas.as_ref().map_or(0, |a| a.glyphs.len());
+            c.repack_version = t.atlas.as_ref().map_or(0, |a| a.repack_version());
             c.layout = t;
             c.valid = true;
         }

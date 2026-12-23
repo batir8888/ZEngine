@@ -24,6 +24,7 @@ use zengine_platform::{input, keys, window};
 use zengine_scene::Scene;
 use zengine_scene::components::UIDocument;
 
+use crate::font::FontLibrary;
 use crate::uitk::{
     DrawList, Element, Key, Panel, PanelInner, PickingMode, StyleSheet, VisualTreeAsset, default_theme,
     load_style_sheet, modifiers, set_font_resolver,
@@ -77,12 +78,16 @@ pub fn resolve_asset_fonts(db: &AssetDatabase) -> bool {
         any |= file.is_some();
         FONT_REFS.with(|f| f.borrow_mut().resolved.insert(r, file));
     }
+    if any {
+        FontLibrary::bump_generation();
+    }
     any
 }
 
 /// Forgets resolved font references (assets moved or the project changed).
 pub fn clear_asset_fonts() {
     FONT_REFS.with(|f| *f.borrow_mut() = FontRefs::default());
+    FontLibrary::bump_generation();
 }
 
 fn mark_layout_dirty(e: Element) {
@@ -115,6 +120,9 @@ struct Doc {
     /// Linear UI draw data from the last paint of this document (reused while `!panel.needs_repaint()`).
     cached: UiDrawData,
     painted: bool,
+    /// Last `AssetDatabase::version` and `stamp_epoch` checked for UXML/USS reloads (avoids per-frame OS `stat`).
+    checked_db_version: u64,
+    checked_db_epoch: u64,
 }
 
 impl Doc {
@@ -154,6 +162,8 @@ impl Doc {
             hovered: false,
             cached: UiDrawData::default(),
             painted: false,
+            checked_db_version: u64::MAX,
+            checked_db_epoch: u64::MAX,
         }
     }
 
@@ -203,12 +213,30 @@ fn append_ui_draw_data(src: &UiDrawData, dst: &mut UiDrawData) {
     if src.batches.is_empty() {
         return;
     }
-    let base = dst.vertices.len() as u32;
+    let src_indexed = !src.indices.is_empty();
+    let dst_indexed = !dst.indices.is_empty();
+    if src_indexed && !dst_indexed && !dst.vertices.is_empty() {
+        // Prior non-indexed Canvas UI batches exist in `dst`: backfill identity indices once so both coexist.
+        dst.indices.extend(0..dst.vertices.len() as u32);
+    }
+    let base_v = dst.vertices.len() as u32;
     dst.vertices.extend_from_slice(&src.vertices);
+    let base_idx = if src_indexed {
+        let start = dst.indices.len() as u32;
+        dst.indices.reserve(src.indices.len());
+        dst.indices.extend(src.indices.iter().map(|&i| base_v + i));
+        start
+    } else if dst_indexed {
+        let start = dst.indices.len() as u32;
+        dst.indices.extend(base_v..base_v + src.vertices.len() as u32);
+        start
+    } else {
+        base_v
+    };
     dst.batches.reserve(src.batches.len());
     for b in &src.batches {
         dst.batches.push(zengine_assets::UiBatch {
-            first: base + b.first,
+            first: base_idx + b.first,
             count: b.count,
             texture: b.texture.clone(),
             view: b.view.clone(),
@@ -312,31 +340,34 @@ impl UiDocumentSystem {
             doc.panel.add_theme_sheet(default_theme(if d.theme == 1 { "dark" } else { "runtime" }));
             doc.painted = false;
         }
-        // (Re)load the document when the reference or the file changes.
-        let tree_path = db.path_from_ref(&d.source_asset);
-        let sheet_path = db.path_from_ref(&d.style_sheet);
-        let tree = if tree_path.is_empty() { None } else { VisualTreeAsset::load(db, &tree_path) };
-        let sheet = if sheet_path.is_empty() { None } else { load_style_sheet(db, &sheet_path) };
-        if !same_rc(&tree, &doc.tree)
-            || !same_rc(&sheet, &doc.sheet)
-            || d.source_asset != doc.tree_ref
-            || d.style_sheet != doc.sheet_ref
-        {
-            doc.tree = tree.clone();
-            doc.sheet = sheet.clone();
-            doc.tree_ref = d.source_asset.clone();
-            doc.sheet_ref = d.style_sheet.clone();
-            doc.painted = false;
-            let root = doc.panel.root();
-            root.clear();
-            for s in root.style_sheets() {
-                root.remove_style_sheet(&s);
-            }
-            if let Some(s) = sheet {
-                root.add_style_sheet(s);
-            }
-            if let Some(t) = tree {
-                t.clone_tree(Some(db), root);
+        // (Re)load the document only when its references or the AssetDatabase version/stamp epoch changed
+        // (avoids per-frame OS `stat` calls on UXML/USS files).
+        let refs_changed = d.source_asset != doc.tree_ref || d.style_sheet != doc.sheet_ref;
+        let db_changed = doc.checked_db_version != db.version() || doc.checked_db_epoch != db.stamp_epoch();
+        if refs_changed || db_changed {
+            doc.checked_db_version = db.version();
+            doc.checked_db_epoch = db.stamp_epoch();
+            let tree_path = db.path_from_ref(&d.source_asset);
+            let sheet_path = db.path_from_ref(&d.style_sheet);
+            let tree = if tree_path.is_empty() { None } else { VisualTreeAsset::load(db, &tree_path) };
+            let sheet = if sheet_path.is_empty() { None } else { load_style_sheet(db, &sheet_path) };
+            if !same_rc(&tree, &doc.tree) || !same_rc(&sheet, &doc.sheet) || refs_changed {
+                doc.tree = tree.clone();
+                doc.sheet = sheet.clone();
+                doc.tree_ref = d.source_asset.clone();
+                doc.sheet_ref = d.style_sheet.clone();
+                doc.painted = false;
+                let root = doc.panel.root();
+                root.clear();
+                for s in root.style_sheets() {
+                    root.remove_style_sheet(&s);
+                }
+                if let Some(s) = sheet {
+                    root.add_style_sheet(s);
+                }
+                if let Some(t) = tree {
+                    t.clone_tree(Some(db), root);
+                }
             }
         }
         Some(doc)
@@ -444,7 +475,8 @@ impl UiDocumentSystem {
                 doc.panel.update(0.0);
                 doc.painted = false;
             }
-            let repaint = !doc.painted || doc.panel.needs_repaint() || doc.panel.has_live_content();
+            let live = doc.panel.has_live_content();
+            let repaint = !doc.painted || doc.panel.needs_repaint() || live;
             if repaint {
                 let p = &doc.panel;
                 p.paint(&mut dl);
@@ -459,7 +491,14 @@ impl UiDocumentSystem {
                 if fonts || textures {
                     p.paint(&mut dl);
                 }
+                if live {
+                    // Live-content panels repaint every frame: append directly into `out` without caching a copy.
+                    doc.painted = false;
+                    dl.append_to(out, true);
+                    continue;
+                }
                 doc.cached.vertices.clear();
+                doc.cached.indices.clear();
                 doc.cached.batches.clear();
                 dl.append_to(&mut doc.cached, true);
                 doc.painted = true;

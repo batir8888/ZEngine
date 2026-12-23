@@ -541,6 +541,8 @@ pub enum TextureFormat {
     BasisSingle = 13,
     /// Uncompressed HDR half-float RGBA (`Rgba16Float` mip chain in `mips`, linear).
     Rgba16Float = 14,
+    /// Single-channel linear 8-bit data in `mips[0]` (e.g. font glyph coverage atlases, 4x smaller than RGBA8).
+    R8 = 15,
 }
 
 impl TextureFormat {
@@ -560,6 +562,7 @@ impl TextureFormat {
             12 => TextureFormat::BasisNormal,
             13 => TextureFormat::BasisSingle,
             14 => TextureFormat::Rgba16Float,
+            15 => TextureFormat::R8,
             _ => TextureFormat::Rgba8,
         }
     }

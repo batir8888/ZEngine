@@ -11,7 +11,10 @@ use zengine_assets::Texture;
 use zengine_core::Json;
 use zengine_math::Vec2;
 
-use super::element::{Element, Node, NodeData, VisualElement, geometry_trickle_used, node_of, try_node};
+use super::element::{
+    Element, MatchedCallbacks, Node, NodeData, VisualElement, geometry_trickle_used, node_of, try_node, try_with_node,
+    with_node,
+};
 use super::events::{BindingSource, Event, EventType, Key, PickingMode, modifiers};
 use super::geometry::{Affine, Rect};
 use super::layout::{Placed, calculate_layout};
@@ -36,6 +39,9 @@ struct Binding {
     root: Element,
     source: Rc<dyn BindingSource>,
     last: HashMap<Element, Json>,
+    /// Cached `(element, binding_path)` pairs for `root`, rebuilt only when `structure_version` changes.
+    fields_version: u64,
+    fields: Vec<(Element, String)>,
 }
 
 struct State {
@@ -44,8 +50,10 @@ struct State {
     time: f64,
     style_dirty: bool,
     layout_dirty: bool,
-    /// Only transforms changed (scrolling, translate / rotate / scale): world matrices without a layout pass.
+    /// Full tree transform update requested.
     transform_dirty: bool,
+    /// Subtree roots whose transforms changed (e.g. scroll offset) so `update_transforms` skips untouched subtrees.
+    transform_dirty_roots: Vec<Element>,
     repaint: bool,
     live_content: bool,
     layout_passes: i32,
@@ -138,6 +146,7 @@ impl Panel {
                 style_dirty: true,
                 layout_dirty: true,
                 transform_dirty: false,
+                transform_dirty_roots: Vec::new(),
                 repaint: true,
                 live_content: false,
                 layout_passes: 0,
@@ -412,10 +421,19 @@ impl PanelInner {
     pub(crate) fn note_repaint(&self) {
         self.st.borrow_mut().repaint = true;
     }
-    /// World transforms changed (scroll offsets, transform properties): recomputed on the next update.
+    /// World transforms changed across the panel: recomputed on the next update.
     pub fn request_transforms(&self) {
         let mut st = self.st.borrow_mut();
         st.transform_dirty = true;
+        st.transform_dirty_roots.clear();
+        st.repaint = true;
+    }
+    /// World transform changed on a single subtree (e.g. scroll offset): only that subtree is updated.
+    pub(crate) fn request_transform_subtree(&self, root: Element) {
+        let mut st = self.st.borrow_mut();
+        if !st.transform_dirty && !st.transform_dirty_roots.contains(&root) {
+            st.transform_dirty_roots.push(root);
+        }
         st.repaint = true;
     }
     pub fn request_style(&self) {
@@ -461,11 +479,16 @@ impl PanelInner {
 
     // -------------------------------------------------------------- element notifications
 
-    /// An element (and its subtree) left the panel.
-    pub fn element_detached(&self, e: Element) {
-        let inside = |x: Option<Element>| x.is_some_and(|x| x == e || (x.is_alive() && e.is_ancestor_of(x)));
-        // Collected before borrowing the state: `is_ancestor_of` walks the elements.
-        let (hov, foc, cap, pre, owners, roots, lasts, geo) = {
+    /// Whether `x` is alive and still attached to this panel (O(1) slab check).
+    fn owns_element(&self, x: Element) -> bool {
+        try_with_node(x.handle(), |n| std::ptr::eq(n.d.borrow().panel.as_ptr(), self.me.as_ptr())).unwrap_or(false)
+    }
+
+    /// Shared cleanup for detached subtrees matching `pred`.
+    fn detach_matching(&self, pred: impl Fn(Element) -> bool) {
+        let inside = |x: Option<Element>| x.is_some_and(&pred);
+        // Collected before borrowing the state: `pred` may inspect element parents.
+        let (hov, foc, cap, pre, owners, roots, lasts, geo, tr_roots) = {
             let st = self.st.borrow();
             (
                 st.hovered,
@@ -476,6 +499,7 @@ impl PanelInner {
                 st.bindings.iter().map(|b| b.root).collect::<Vec<_>>(),
                 st.bindings.iter().map(|b| b.last.keys().copied().collect::<Vec<_>>()).collect::<Vec<_>>(),
                 st.geometry_changed.clone(),
+                st.transform_dirty_roots.clone(),
             )
         };
         let (hov, foc, cap, pre) = (inside(hov), inside(foc), inside(cap), inside(pre));
@@ -484,6 +508,7 @@ impl PanelInner {
         let drop_last: Vec<Vec<Element>> =
             lasts.iter().map(|l| l.iter().copied().filter(|x| inside(Some(*x))).collect()).collect();
         let keep_geo: Vec<Element> = geo.into_iter().filter(|x| !inside(Some(*x))).collect();
+        let keep_tr: Vec<Element> = tr_roots.into_iter().filter(|x| !inside(Some(*x))).collect();
         let mut st = self.st.borrow_mut();
         if hov {
             st.hovered = None;
@@ -513,8 +538,19 @@ impl PanelInner {
             !drop_root.get(k - 1).copied().unwrap_or(false)
         });
         st.geometry_changed = keep_geo;
+        st.transform_dirty_roots = keep_tr;
         st.layout_dirty = true;
         st.repaint = true;
+    }
+
+    /// An element (and its subtree) left the panel.
+    pub fn element_detached(&self, e: Element) {
+        self.detach_matching(|x| x == e || (x.is_alive() && e.is_ancestor_of(x)));
+    }
+
+    /// All children of `parent` (and their subtrees) left the panel in a single batch (`Element::clear`).
+    pub(crate) fn children_detached(&self, parent: Element) {
+        self.detach_matching(|x| x != parent && !self.owns_element(x) && x.is_alive() && parent.is_ancestor_of(x));
     }
 
     pub fn queue_geometry_changed(&self, e: Element) {
@@ -666,7 +702,9 @@ impl PanelInner {
             {
                 let mut st = self.st.borrow_mut();
                 st.layout_dirty |= relayout;
-                st.transform_dirty |= moved;
+                if moved && !st.transform_dirty && !st.transform_dirty_roots.contains(&e) {
+                    st.transform_dirty_roots.push(e);
+                }
             }
             old_style = Some(old);
         }
@@ -680,7 +718,7 @@ impl PanelInner {
             let c = node.d.borrow().children.get(i).copied();
             let Some(c) = c else { break };
             i += 1;
-            let uses_parent = node_of(c).d.borrow().style_uses_parent;
+            let uses_parent = with_node(c, |n| n.d.borrow().style_uses_parent);
             let parent_changed =
                 uses_parent && *changed.get_or_insert_with(|| old_style.as_ref().is_some_and(|o| **o != *style));
             repaint |= self.restyle_rec(c, Some(&style), force_children, parent_changed, sheets, ancestors, scratch);
@@ -778,14 +816,13 @@ impl PanelInner {
 
     /// World transforms from the current layout (no layout pass).
     fn update_world(e: Element, parent_world: Affine) {
-        let node = node_of(e);
-        let (world, count) = {
+        let (world, count) = with_node(e, |node| {
             let mut d = node.d.borrow_mut();
             d.world = parent_world * Self::local_transform(&d);
             (d.world, d.children.len())
-        };
+        });
         for i in 0..count {
-            let c = node.d.borrow().children[i];
+            let c = with_node(e, |node| node.d.borrow().children[i]);
             Self::update_world(c, world);
         }
     }
@@ -855,7 +892,6 @@ impl PanelInner {
                 f
             };
             f();
-            self.request_repaint(); // whatever it changed (a caret blink)
         }
         self.poll_bindings();
         let ts = self.text_scale();
@@ -911,7 +947,9 @@ impl PanelInner {
             e.invalidate_ink();
             let mut st = self.st.borrow_mut();
             st.layout_dirty |= layout;
-            st.transform_dirty |= moved;
+            if moved && !st.transform_dirty && !st.transform_dirty_roots.contains(&e) {
+                st.transform_dirty_roots.push(e);
+            }
             st.repaint = true;
         }
         self.st.borrow_mut().animating.extend(still);
@@ -934,9 +972,31 @@ impl PanelInner {
     }
 
     fn update_transforms(&self) {
-        if std::mem::take(&mut self.st.borrow_mut().transform_dirty) {
+        let (full, roots) = {
+            let mut st = self.st.borrow_mut();
+            let full = std::mem::take(&mut st.transform_dirty);
+            let roots = std::mem::take(&mut st.transform_dirty_roots);
+            (full, roots)
+        };
+        if full {
             Self::update_world(self.root, Affine::IDENTITY);
             Self::update_world(self.overlay, Affine::IDENTITY);
+            return;
+        }
+        if roots.is_empty() {
+            return;
+        }
+        let multi = roots.len() > 1;
+        for &e in &roots {
+            if !e.is_alive() {
+                continue;
+            }
+            // Skip descendants whose ancestor is also queued (ancestor's walk updates them first).
+            if multi && roots.iter().any(|&other| other != e && other.is_alive() && other.is_ancestor_of(e)) {
+                continue;
+            }
+            let parent_world = e.parent().map_or(Affine::IDENTITY, |p| p.world_transform());
+            Self::update_world(e, parent_world);
         }
     }
 
@@ -1018,16 +1078,23 @@ impl PanelInner {
             if !el.is_alive() || (input && !el.enabled_in_hierarchy()) {
                 return;
             }
-            ev.current_target = Some(el);
-            ev.local_position = el.world_to_local(ev.position);
-            // Callbacks may unregister themselves.
-            for cb in el.callbacks() {
-                if cb.ty != ev.ty || cb.trickle != trickle {
-                    continue;
+            // Avoid cloning `Vec<Callback>` when no callbacks match (the common case on PointerMove).
+            match el.matching_callbacks(ev.ty, trickle) {
+                MatchedCallbacks::None => {}
+                MatchedCallbacks::One(f) => {
+                    ev.current_target = Some(el);
+                    ev.local_position = el.world_to_local(ev.position);
+                    f(ev);
                 }
-                (cb.f)(ev);
-                if ev.stopped {
-                    break;
+                MatchedCallbacks::Many(cbs) => {
+                    ev.current_target = Some(el);
+                    ev.local_position = el.world_to_local(ev.position);
+                    for f in cbs {
+                        f(ev);
+                        if ev.stopped {
+                            break;
+                        }
+                    }
                 }
             }
         };
@@ -1380,7 +1447,13 @@ impl PanelInner {
     /// Data binding of a subtree to a source (fields with a binding path). Values are polled every `update`.
     pub fn bind(&self, root: Element, source: Rc<dyn BindingSource>) {
         self.unbind(root);
-        self.st.borrow_mut().bindings.push(Binding { root, source: source.clone(), last: HashMap::new() });
+        self.st.borrow_mut().bindings.push(Binding {
+            root,
+            source: source.clone(),
+            last: HashMap::new(),
+            fields_version: 0,
+            fields: Vec::new(),
+        });
         // Field edits write back to the source.
         let me = self.me.clone();
         let id = root.register_callback(EventType::Change, move |e| {
@@ -1424,20 +1497,45 @@ impl PanelInner {
     }
 
     fn poll_bindings(&self) {
-        let list: Vec<(Element, Rc<dyn BindingSource>)> =
-            self.st.borrow().bindings.iter().map(|b| (b.root, b.source.clone())).collect();
+        if self.st.borrow().bindings.is_empty() {
+            return;
+        }
+        let structure_version = self.structure_version();
+        let list: Vec<(Element, Rc<dyn BindingSource>, bool)> = self
+            .st
+            .borrow()
+            .bindings
+            .iter()
+            .map(|b| (b.root, b.source.clone(), b.fields_version == structure_version))
+            .collect();
         let focused = self.focused();
-        for (bi, (root, source)) in list.into_iter().enumerate() {
+        for (bi, (root, source, cache_valid)) in list.into_iter().enumerate() {
             if !root.is_alive() {
                 continue;
             }
-            let mut fields = Vec::new();
-            root.visit(&mut |e| {
-                if !e.binding_path().is_empty() && e.is_bindable() {
-                    fields.push(e);
+            let fields: Vec<(Element, String)> = if cache_valid {
+                let st = self.st.borrow();
+                let Some(b) = st.bindings.get(bi) else { break };
+                b.fields.clone()
+            } else {
+                let mut found = Vec::new();
+                root.visit(&mut |e| {
+                    if e.is_bindable() {
+                        let path = e.binding_path();
+                        if !path.is_empty() {
+                            found.push((e, path));
+                        }
+                    }
+                });
+                let mut st = self.st.borrow_mut();
+                if let Some(b) = st.bindings.get_mut(bi) {
+                    b.fields = found.clone();
+                    b.fields_version = structure_version;
                 }
-            });
-            for e in fields {
+                found
+            };
+            for (e, path) in &fields {
+                let e = *e;
                 if !e.is_alive() {
                     continue;
                 }
@@ -1448,7 +1546,7 @@ impl PanelInner {
                 {
                     continue;
                 }
-                let v = source.get(&e.binding_path());
+                let v = source.get(path);
                 {
                     let mut st = self.st.borrow_mut();
                     let Some(b) = st.bindings.get_mut(bi) else { break };

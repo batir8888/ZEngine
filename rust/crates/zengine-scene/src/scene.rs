@@ -307,6 +307,8 @@ pub struct Scene {
     columns: Vec<Box<dyn Column>>,
     /// Parallel to `columns`: each column's optional `Component::family()` (avoids probing `entry(0)`).
     column_families: Vec<Option<&'static str>>,
+    /// Parallel to `columns`: monotonic version bumped on any structural or mutable access to components in that column.
+    column_versions: Vec<u64>,
     column_of: FastMap<TypeId, u32>,
     /// Component `type_name()` -> column index for O(1) lookup in `component_ids_by_name` (backlog C-2.3).
     column_by_name: FastMap<&'static str, u32>,
@@ -415,6 +417,7 @@ impl Scene {
             components: FastMap::default(),
             columns: Vec::new(),
             column_families: Vec::new(),
+            column_versions: Vec::new(),
             column_of: FastMap::default(),
             column_by_name: FastMap::default(),
             transforms: FastMap::default(),
@@ -603,6 +606,9 @@ impl Scene {
         for v in self.family_versions.values_mut() {
             *v = v.wrapping_add(1).max(1);
         }
+        for v in &mut self.column_versions {
+            *v = v.wrapping_add(1).max(1);
+        }
         self.note_all_changed(TypeId::of::<StructureChange>());
         self.note_all_changed(TypeId::of::<SubtreeChange>());
     }
@@ -627,6 +633,39 @@ impl Scene {
     /// `bump_structure`).
     pub fn family_version(&self, family: &'static str) -> u64 {
         self.family_versions.get(family).copied().unwrap_or(0)
+    }
+
+    /// Monotonic version of component type `T` (bumped on add, remove, mutable access, or `bump_structure`).
+    #[inline]
+    pub fn component_type_version<T: Component>(&self) -> u64 {
+        self.column_of.get(&TypeId::of::<T>()).and_then(|&c| self.column_versions.get(c as usize)).copied().unwrap_or(0)
+    }
+
+    /// Monotonic version of a specific component's type column (or a Transform's version when `id` is a Transform id).
+    #[inline]
+    pub fn component_version(&self, id: ObjectId) -> u64 {
+        if let Some(s) = self.components.get(&id) {
+            return self.column_versions.get(s.col as usize).copied().unwrap_or(0);
+        }
+        if let Some(&go) = self.transforms.get(&id)
+            && let Some(g) = self.objects.get(&go)
+        {
+            return u64::from(self.tf.version[g.slot as usize]);
+        }
+        0
+    }
+
+    /// Monotonic transform version of `go` (bumped when `go` or any ancestor transform changes).
+    #[inline]
+    pub fn transform_version(&self, go: ObjectId) -> u64 {
+        self.objects.get(&go).map_or(0, |g| u64::from(self.tf.version[g.slot as usize]))
+    }
+
+    #[inline]
+    fn bump_column(&mut self, col: u32) {
+        if let Some(v) = self.column_versions.get_mut(col as usize) {
+            *v = v.wrapping_add(1).max(1);
+        }
     }
 
     /// Starts logging changes for [`Scene::changes_since`]: mutable access to components of type `T`, or with
@@ -1361,6 +1400,9 @@ impl Scene {
         self.namespace_next.clear();
         self.settings = SceneSettings::default();
         self.active_scene_handle = 0;
+        for v in &mut self.column_versions {
+            *v = v.wrapping_add(1).max(1);
+        }
         self.bump();
     }
 
@@ -1478,6 +1520,7 @@ impl Scene {
                 let tname = c.type_name();
                 self.columns.push(Box::new(TypedColumn::<T>::new()));
                 self.column_families.push(fam);
+                self.column_versions.push(1);
                 self.column_of.insert(tid, col);
                 self.column_by_name.insert(tname, col);
                 col
@@ -1494,6 +1537,7 @@ impl Scene {
         if let Some(obj) = self.objects.get_mut(&go) {
             obj.components.push(id);
         }
+        self.bump_column(col);
         self.bump_family(fam);
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), go);
@@ -1524,6 +1568,7 @@ impl Scene {
                 let tname = data.type_name();
                 self.columns.push(data.new_column());
                 self.column_families.push(fam);
+                self.column_versions.push(1);
                 self.column_of.insert(tid, c);
                 self.column_by_name.insert(tname, c);
                 c
@@ -1537,6 +1582,7 @@ impl Scene {
         if let Some(obj) = self.objects.get_mut(&go) {
             obj.components.push(id);
         }
+        self.bump_column(col);
         self.bump_family(fam);
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), go);
@@ -1563,6 +1609,7 @@ impl Scene {
         if let Some(obj) = self.objects.get_mut(&owner) {
             obj.components.retain(|&c| c != id);
         }
+        self.bump_column(slot.col);
         self.bump_family(fam);
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), owner);
@@ -1632,6 +1679,7 @@ impl Scene {
             let owner = self.columns[s.col as usize].entry(s.row as usize).owner;
             self.record_before(owner);
         }
+        self.bump_column(s.col);
         if !self.change_logs.is_empty() {
             let ty = self.columns[s.col as usize].entry(s.row as usize).data.type_id_dyn();
             self.note_change(ty, id);
@@ -1664,6 +1712,7 @@ impl Scene {
             let owner = self.columns[s.col as usize].entry(s.row as usize).owner;
             self.record_before(owner);
         }
+        self.bump_column(s.col);
         self.note_change(TypeId::of::<T>(), id);
         let col = self.columns[s.col as usize].as_any_mut().downcast_mut::<TypedColumn<T>>()?;
         Some(&mut col.entries[s.row as usize].data)
@@ -1819,6 +1868,7 @@ impl Scene {
         let Some(&c) = self.column_of.get(&TypeId::of::<T>()) else {
             return &mut [];
         };
+        self.bump_column(c);
         if self.columns[c as usize].sync_order() {
             self.reindex_column(c);
         }

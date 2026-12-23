@@ -57,14 +57,6 @@
 
 ## Ассеты, звук, UI и редактор
 
-### U-3. UI (`zengine-ui`: Canvas UI, шрифты и UITK)
-
-Статус: открыто.
-
-- **U-3.1.** Оптимизировать Canvas UI (`zengine-ui/src/canvas.rs`, стр. 322–352, 465–764, 1361–1426, 2208–2451): добавить dirty-трекинг и кэш геометрии/текста (сейчас каждый кадр полный ре-лэйаут, ре-шейпинг и пересборка всех вершин); мемоизировать `measure_axis` (убрать O(2^D) на вложенных layout-группах); убрать `3× powf(2.2)` на глиф в `add_quad`, линейный скан `db.all()` в `resolve_inline_sprite` и добавить AABB-отсечение перед `Affine::invert()` в `pick_internal`.
-- **U-3.2.** Оптимизировать атласы шрифтов (`zengine-ui/src/font.rs`, стр. 98, 131–151, 247–387; `uitk/paint.rs`, стр. 133–136): перевести атлас с `RGBA8` на `R8`/`A8` (в 4× меньше RAM/VRAM), перейти на ленивую растеризацию глифов по требованию вместо синхронных 640 глифов на главном потоке, добавить LRU-лимит и квантование `pixel_size` для WorldSpace-текста, убрать `format!` под глобальным мьютексом и кэшировать asset-GUID шрифты в UITK.
-- **U-3.3.** Убрать остаточный оверхед UITK (`zengine-ui/src/uidocument.rs`, стр. 316–319, 467; `uitk/uxml.rs`, стр. 99–107, 406–414; `uitk/paint.rs`, стр. 62–92, 818–831; `uitk/panel.rs`, стр. 465–518, 858, 936–941, 1017–1033, 1426–1465; `uitk/element.rs`, стр. 407–413, 566–577, 962–979, 1150–1152; `uitk/controls.rs`, стр. 166–195): убрать сырые OS `stat` на каждый кадр в `UIDocumentSystem::ensure` и лишнее копирование `UiDrawData`; передавать индексированные треугольники из `DrawList::append_to` и упростить тесселяцию `Painter::shadow`; не клонировать `Vec<Callback>` на каждый `PointerMove` в `dispatch`; батчить `Element::clear` (сейчас O(N × (S + B + G)) в `element_detached`); ограничивать `update_transforms` поддеревом скролла, оптимизировать `poll_bindings`/многоточие и убрать TLS `RefCell<FastMap>` + `Rc`-клон в `node_of` на каждый вызов метода элемента.
-
 ### U-4. Редактор (`zengine-editor-ui`, `zengine-editor-core`, `zengine-editor-graphs`, `zengine-editor-scripting`)
 
 Статус: открыто.

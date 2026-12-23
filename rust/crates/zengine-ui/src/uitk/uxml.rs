@@ -87,31 +87,43 @@ fn file_stamp(abs: &Path) -> u64 {
     zengine_core::files::file_stamp(abs)
 }
 
-/// Absolute path -> (file stamp, sheet); None while loading (guards @import cycles).
-type SheetCache = HashMap<String, (u64, Option<Rc<StyleSheet>>)>;
+/// Absolute path -> (db stamp epoch, file stamp, sheet); None while loading (guards @import cycles).
+type SheetCache = HashMap<String, (u64, u64, Option<Rc<StyleSheet>>)>;
+type TreeCache = HashMap<String, (u64, u64, Rc<VisualTreeAsset>)>;
 
 thread_local! {
     static SHEETS: RefCell<SheetCache> = RefCell::new(HashMap::new());
-    static TREES: RefCell<HashMap<String, (u64, Rc<VisualTreeAsset>)>> = RefCell::new(HashMap::new());
+    static TREES: RefCell<TreeCache> = RefCell::new(HashMap::new());
 }
 
-/// Loads a style sheet by project path (cached by file stamp; `@import`s are loaded too).
+/// Loads a style sheet by project path (cached by stamp epoch + file stamp; `@import`s are loaded too).
 pub fn load_style_sheet(db: &AssetDatabase, path: &str) -> Option<Rc<StyleSheet>> {
     let abs = db.absolute_path(path);
     let key = abs.to_string_lossy().into_owned();
-    let stamp = file_stamp(&abs);
-    if let Some((s, sheet)) = SHEETS.with(|c| c.borrow().get(&key).cloned())
-        && s == stamp
+    let epoch = db.stamp_epoch();
+    if let Some((e, _, sheet)) = SHEETS.with(|c| c.borrow().get(&key).cloned())
+        && e == epoch
     {
         return sheet;
     }
+    let stamp = file_stamp(&abs);
+    if let Some((_, s, sheet)) = SHEETS.with(|c| c.borrow().get(&key).cloned())
+        && s == stamp
+    {
+        SHEETS.with(|c| {
+            if let Some(ent) = c.borrow_mut().get_mut(&key) {
+                ent.0 = epoch;
+            }
+        });
+        return sheet;
+    }
     let text = zengine_core::files::read_text_file(&abs).ok()?;
-    SHEETS.with(|c| c.borrow_mut().insert(key.clone(), (stamp, None))); // guards @import cycles
+    SHEETS.with(|c| c.borrow_mut().insert(key.clone(), (epoch, stamp, None))); // guards @import cycles
     let sheet = StyleSheet::parse_in(Some(db), &text, path);
     for e in &sheet.errors {
         log_warn!("{path}: {e}");
     }
-    SHEETS.with(|c| c.borrow_mut().insert(key, (stamp, Some(sheet.clone()))));
+    SHEETS.with(|c| c.borrow_mut().insert(key, (epoch, stamp, Some(sheet.clone()))));
     Some(sheet)
 }
 
@@ -402,14 +414,25 @@ impl VisualTreeAsset {
         Rc::new(a)
     }
 
-    /// Loads a document by project path (cached by file stamp).
+    /// Loads a document by project path (cached by stamp epoch + file stamp).
     pub fn load(db: &AssetDatabase, project_path: &str) -> Option<Rc<VisualTreeAsset>> {
         let abs = db.absolute_path(project_path);
         let key = abs.to_string_lossy().into_owned();
+        let epoch = db.stamp_epoch();
+        if let Some((e, _, a)) = TREES.with(|c| c.borrow().get(&key).cloned())
+            && e == epoch
+        {
+            return Some(a);
+        }
         let stamp = file_stamp(&abs);
-        if let Some((s, a)) = TREES.with(|c| c.borrow().get(&key).cloned())
+        if let Some((_, s, a)) = TREES.with(|c| c.borrow().get(&key).cloned())
             && s == stamp
         {
+            TREES.with(|c| {
+                if let Some(ent) = c.borrow_mut().get_mut(&key) {
+                    ent.0 = epoch;
+                }
+            });
             return Some(a);
         }
         let text = zengine_core::files::read_text_file(&abs).ok()?;
@@ -417,7 +440,7 @@ impl VisualTreeAsset {
         for e in &a.errors {
             log_warn!("{project_path}: {e}");
         }
-        TREES.with(|c| c.borrow_mut().insert(key, (stamp, a.clone())));
+        TREES.with(|c| c.borrow_mut().insert(key, (epoch, stamp, a.clone())));
         Some(a)
     }
 

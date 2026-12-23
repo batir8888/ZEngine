@@ -47,5 +47,8 @@ pub struct UiDrawData {
     pub width: u32,
     pub height: u32,
     pub vertices: Vec<UiVertex>,
+    /// Optional triangle index buffer. When empty, each [`UiBatch`] indexes `vertices[first..first + count]`
+    /// directly; when non-empty, each batch indexes `indices[first..first + count]` into `vertices`.
+    pub indices: Vec<u32>,
     pub batches: Vec<UiBatch>,
 }

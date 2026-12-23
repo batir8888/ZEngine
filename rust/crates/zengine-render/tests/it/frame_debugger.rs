@@ -193,7 +193,7 @@ fn stopping_at_an_event() {
     let v = |x: f32, y: f32| UiVertex { pos: [x, y], uv: [0.0, 0.0], color: [1.0; 4] };
     let vertices = vec![v(0.0, 0.0), v(8.0, 0.0), v(8.0, 8.0)];
     let batches = vec![UiBatch { first: 0, count: 3, texture: None, view: None, clip: None }];
-    let ui = UiDrawData { width: SIZE, height: SIZE, vertices, batches };
+    let ui = UiDrawData { width: SIZE, height: SIZE, vertices, indices: Vec::new(), batches };
     let vp = ViewParams { use_skybox: false, ..vp };
     r.set_frame_capture(true, -1);
     render(&mut r, &mut db, &mut s, &vp, &mut rt);
@@ -250,7 +250,7 @@ fn passes_are_gpu_timed() {
     let v = |x: f32, y: f32| UiVertex { pos: [x, y], uv: [0.0, 0.0], color: [1.0; 4] };
     let vertices = vec![v(0.0, 0.0), v(8.0, 0.0), v(8.0, 8.0)];
     let batches = vec![UiBatch { first: 0, count: 3, texture: None, view: None, clip: None }];
-    let ui = UiDrawData { width: SIZE, height: SIZE, vertices, batches };
+    let ui = UiDrawData { width: SIZE, height: SIZE, vertices, indices: Vec::new(), batches };
     r.draw_ui(&ui, &rt);
     let t = r.collect_gpu_timings(true);
     let tracks: Vec<&str> = t.iter().map(|(n, _)| *n).collect();

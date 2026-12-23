@@ -17,7 +17,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::{Rc, Weak};
 
-use zengine_core::{FastMap, Json};
+use zengine_core::Json;
 use zengine_math::Vec2;
 
 use super::events::{Event, EventType, PickingMode};
@@ -369,19 +369,92 @@ impl Default for NodeData {
 /// Measurements an element keeps.
 const MEASURE_CACHE: usize = 16;
 
+/// Zero-allocation result of matching an element's callbacks for `(ty, trickle)`.
+pub(crate) enum MatchedCallbacks {
+    None,
+    One(EventFn),
+    Many(Vec<EventFn>),
+}
+
 pub(crate) struct Node {
     pub kind: Box<dyn Kind>,
     pub d: RefCell<NodeData>,
 }
 
+/// Packed 32-bit generational handle layout: 20-bit slot index | (12-bit generation << 20).
+/// Generation lives in `1..=4095`, so valid handles are always non-zero (`0` = `NONE`).
+const IDX_BITS: u32 = 20;
+const IDX_MASK: u32 = (1 << IDX_BITS) - 1;
+const MAX_GEN: u32 = (1 << (32 - IDX_BITS)) - 1;
+
+#[inline]
+fn pack_id(idx: usize, generation: u32) -> u32 {
+    debug_assert!(idx <= IDX_MASK as usize && (1..=MAX_GEN).contains(&generation));
+    (generation << IDX_BITS) | (idx as u32)
+}
+
+#[inline]
+fn unpack_id(id: u32) -> (usize, u32) {
+    ((id & IDX_MASK) as usize, id >> IDX_BITS)
+}
+
+struct Slot {
+    generation: u32,
+    node: Option<Rc<Node>>,
+}
+
 struct Registry {
-    nodes: FastMap<u32, Rc<Node>>,
-    next: u32,
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+}
+
+impl Registry {
+    #[inline]
+    fn get_ref(&self, id: u32) -> Option<&Node> {
+        if id == 0 {
+            return None;
+        }
+        let (idx, generation) = unpack_id(id);
+        let slot = self.slots.get(idx)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.node.as_deref()
+    }
+
+    #[inline]
+    fn get_rc(&self, id: u32) -> Option<Rc<Node>> {
+        if id == 0 {
+            return None;
+        }
+        let (idx, generation) = unpack_id(id);
+        let slot = self.slots.get(idx)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.node.clone()
+    }
+
+    #[inline]
+    fn remove(&mut self, id: u32) -> Option<Rc<Node>> {
+        if id == 0 {
+            return None;
+        }
+        let (idx, generation) = unpack_id(id);
+        let slot = self.slots.get_mut(idx)?;
+        if slot.generation != generation {
+            return None;
+        }
+        let removed = slot.node.take()?;
+        slot.generation = if slot.generation >= MAX_GEN { 1 } else { slot.generation + 1 };
+        self.free.push(idx as u32);
+        Some(removed)
+    }
 }
 
 thread_local! {
-    // Elements are owned by the thread that created them (like the C++ handle map, never freed).
-    static REGISTRY: RefCell<Registry> = RefCell::new(Registry { nodes: FastMap::default(), next: 1 });
+    // Dense per-thread generational slab (O(1) array indexing, zero hashing).
+    static REGISTRY: RefCell<Registry> = const { RefCell::new(Registry { slots: Vec::new(), free: Vec::new() }) };
     static NEXT_CALLBACK: Cell<i32> = const { Cell::new(1) };
     /// A trickle-down GeometryChanged callback was registered (ancestors then hear about layout changes below).
     static GEOMETRY_TRICKLE: Cell<bool> = const { Cell::new(false) };
@@ -397,17 +470,47 @@ fn create_node(kind: Box<dyn Kind>) -> u32 {
     let node = Rc::new(Node { kind, d: RefCell::new(NodeData::default()) });
     REGISTRY.with(|r| {
         let mut r = r.borrow_mut();
-        let id = r.next;
-        r.next += 1;
-        r.nodes.insert(id, node);
-        id
+        if let Some(idx) = r.free.pop() {
+            let slot = &mut r.slots[idx as usize];
+            slot.node = Some(node);
+            pack_id(idx as usize, slot.generation)
+        } else {
+            let idx = r.slots.len();
+            assert!(idx <= IDX_MASK as usize, "UI element slab capacity exceeded");
+            r.slots.push(Slot { generation: 1, node: Some(node) });
+            pack_id(idx, 1)
+        }
     })
 }
 
-pub(crate) fn try_node(id: u32) -> Option<Rc<Node>> {
-    REGISTRY.with(|r| r.borrow().nodes.get(&id).cloned())
+/// Runs `f` on a direct `&Node` borrow from the slab (zero hashing, zero `Rc::clone`).
+/// `f` must be non-reentrant and must not create or destroy UI elements.
+#[inline]
+pub(crate) fn try_with_node<R>(id: u32, f: impl FnOnce(&Node) -> R) -> Option<R> {
+    if id == 0 {
+        return None;
+    }
+    REGISTRY.with(|r| {
+        let r = r.borrow();
+        Some(f(r.get_ref(id)?))
+    })
 }
 
+/// Runs `f` on a direct `&Node` borrow from the slab, panicking if destroyed.
+#[inline]
+pub(crate) fn with_node<T: ?Sized, R>(e: Handle<T>, f: impl FnOnce(&Node) -> R) -> R {
+    try_with_node(e.id, f).unwrap_or_else(|| panic!("use of a destroyed UI element ({})", e.id))
+}
+
+#[inline]
+pub(crate) fn try_node(id: u32) -> Option<Rc<Node>> {
+    if id == 0 {
+        return None;
+    }
+    REGISTRY.with(|r| r.borrow().get_rc(id))
+}
+
+#[inline]
 pub(crate) fn node_of<T: ?Sized>(e: Handle<T>) -> Rc<Node> {
     try_node(e.id).unwrap_or_else(|| panic!("use of a destroyed UI element ({})", e.id))
 }
@@ -422,25 +525,32 @@ fn destroy(id: u32) {
     }
     let parent = node.d.borrow_mut().parent.take();
     if let Some(p) = parent.filter(|p| p.is_alive()) {
-        p.node().d.borrow_mut().children.retain(|c| c.id != id);
+        with_node(p, |pn| pn.d.borrow_mut().children.retain(|c| c.id != id));
         p.mark_dirty_layout();
     }
-    destroy_subtree(id, node);
+    let mut dropped = Vec::new();
+    collect_and_remove_subtree(id, &mut dropped);
+    drop(node);
+    // Dropped outside the registry borrow: kinds/callbacks may destroy other elements on drop.
+    drop(dropped);
 }
 
-/// Removes an element nothing refers to anymore, and everything under it.
-fn destroy_subtree(id: u32, node: Rc<Node>) {
-    let children = std::mem::take(&mut node.d.borrow_mut().children);
-    for c in children {
-        if let Some(cn) = try_node(c.id) {
-            cn.d.borrow_mut().parent = None;
-            destroy_subtree(c.id, cn);
+/// Collects and removes `id` and all its descendants from `REGISTRY` in a single batch.
+fn collect_and_remove_subtree(root_id: u32, dropped: &mut Vec<Rc<Node>>) {
+    let mut stack = vec![root_id];
+    REGISTRY.with(|r| {
+        let mut r = r.borrow_mut();
+        while let Some(id) = stack.pop() {
+            let Some(node) = r.remove(id) else { continue };
+            let mut d = node.d.borrow_mut();
+            d.parent = None;
+            for c in d.children.drain(..) {
+                stack.push(c.id);
+            }
+            drop(d);
+            dropped.push(node);
         }
-    }
-    let removed = REGISTRY.with(|r| r.borrow_mut().nodes.remove(&id));
-    // Dropped outside the registry borrow: the kind may own closures that destroy other elements.
-    drop(removed);
-    drop(node);
+    });
 }
 
 // ------------------------------------------------------------------ element API
@@ -461,24 +571,24 @@ impl<T: ?Sized> Handle<T> {
         self.id
     }
     pub fn from_handle(h: u32) -> Option<Element> {
-        try_node(h).map(|_| Element { id: h, _p: PhantomData })
+        try_with_node(h, |_| Element { id: h, _p: PhantomData })
     }
     pub fn is_none(self) -> bool {
         self.id == 0
     }
     /// The element has not been destroyed.
     pub fn is_alive(self) -> bool {
-        self.id != 0 && try_node(self.id).is_some()
+        try_with_node(self.id, |_| ()).is_some()
     }
     fn node(self) -> Rc<Node> {
         node_of(self)
     }
 
     pub fn type_name(self) -> &'static str {
-        self.node().kind.type_name()
+        with_node(self, |n| n.kind.type_name())
     }
     pub fn is<U: Kind>(self) -> bool {
-        try_node(self.id).is_some_and(|n| n.kind.as_ref().as_any().is::<U>())
+        try_with_node(self.id, |n| n.kind.as_ref().as_any().is::<U>()).unwrap_or(false)
     }
     pub fn downcast<U: Kind>(self) -> Option<Handle<U>> {
         self.is::<U>().then(|| self.cast())
@@ -487,10 +597,10 @@ impl<T: ?Sized> Handle<T> {
     // -------------------------------------------------------------- hierarchy
 
     pub fn parent(self) -> Option<Element> {
-        self.node().d.borrow().parent
+        with_node(self, |n| n.d.borrow().parent)
     }
     pub fn panel(self) -> Option<Rc<PanelInner>> {
-        self.node().d.borrow().panel.upgrade()
+        with_node(self, |n| n.d.borrow().panel.upgrade())
     }
     pub fn content_container(self) -> Element {
         self.node().kind.content_container(self.el())
@@ -562,31 +672,75 @@ impl<T: ?Sized> Handle<T> {
     pub fn remove(self) {
         drop(self.remove_from_hierarchy());
     }
-    /// Removes and destroys all children of the content container.
+    /// Removes and destroys all children of the content container in a single batched pass.
     pub fn clear(self) {
         let c = self.content_container();
         if c != self {
             c.clear();
             return;
         }
+        let (children, panel) = with_node(self, |node| {
+            let mut d = node.d.borrow_mut();
+            if d.children.is_empty() {
+                return (Vec::new(), None);
+            }
+            let ch = std::mem::take(&mut d.children);
+            d.measure_cache.clear();
+            (ch, d.panel.upgrade())
+        });
+        if children.is_empty() {
+            return;
+        }
+        if let Some(p) = &panel {
+            for &ch in &children {
+                if ch.is_alive() {
+                    ch.detach_panel_rec();
+                }
+            }
+            // Single O(S + B + G) cleanup pass across all detached subtrees while `parent` links still point here.
+            p.children_detached(self.el());
+            p.bump_structure();
+        }
+        let mut dropped = Vec::with_capacity(children.len());
+        for ch in children {
+            collect_and_remove_subtree(ch.id, &mut dropped);
+        }
+        drop(dropped);
+        self.mark_dirty_layout();
+    }
+
+    /// Recursively notifies `DetachFromPanel` and clears the panel weak pointer without invoking per-node panel cleanup.
+    fn detach_panel_rec(self) {
+        let Some(node) = try_node(self.id) else { return };
+        if node.d.borrow().panel.strong_count() == 0 {
+            return;
+        }
+        self.invoke_direct(&node, EventType::DetachFromPanel);
+        node.d.borrow_mut().panel = Weak::new();
+        let mut i = 0;
         loop {
-            let last = self.node().d.borrow().children.last().copied();
-            let Some(last) = last else { break };
-            drop(last.remove_from_hierarchy());
+            let c = node.d.borrow().children.get(i).copied();
+            let Some(c) = c else { break };
+            c.detach_panel_rec();
+            i += 1;
         }
     }
+
     pub fn child_count(self) -> usize {
-        self.node().d.borrow().children.len()
+        with_node(self, |n| n.d.borrow().children.len())
     }
     pub fn child_at(self, i: usize) -> Element {
-        self.node().d.borrow().children[i]
+        with_node(self, |n| n.d.borrow().children[i])
     }
     pub fn children(self) -> Vec<Element> {
-        self.node().d.borrow().children.clone()
+        with_node(self, |n| n.d.borrow().children.clone())
     }
     pub fn index_in_parent(self) -> Option<usize> {
-        let p = self.parent()?;
-        p.node().d.borrow().children.iter().position(|c| c.id == self.id)
+        REGISTRY.with(|r| {
+            let r = r.borrow();
+            let p = r.get_ref(self.id)?.d.borrow().parent?;
+            r.get_ref(p.id)?.d.borrow().children.iter().position(|c| c.id == self.id)
+        })
     }
     pub fn bring_to_front(self) {
         if let Some(p) = self.parent()
@@ -603,17 +757,20 @@ impl<T: ?Sized> Handle<T> {
         }
     }
     pub fn is_ancestor_of<U: ?Sized>(self, e: Handle<U>) -> bool {
-        if e.id == 0 {
+        if e.id == 0 || self.id == 0 {
             return false;
         }
-        let mut a = e.parent();
-        while let Some(x) = a {
-            if x.id == self.id {
-                return true;
+        REGISTRY.with(|r| {
+            let r = r.borrow();
+            let mut a = r.get_ref(e.id).and_then(|n| n.d.borrow().parent);
+            while let Some(x) = a {
+                if x.id == self.id {
+                    return true;
+                }
+                a = r.get_ref(x.id).and_then(|n| n.d.borrow().parent);
             }
-            a = x.parent();
-        }
-        false
+            false
+        })
     }
     /// `e` is this element or inside it.
     pub fn contains_element<U: ?Sized>(self, e: Handle<U>) -> bool {
@@ -686,10 +843,10 @@ impl<T: ?Sized> Handle<T> {
     // -------------------------------------------------------------- identity and styling
 
     pub fn name(self) -> String {
-        self.node().d.borrow().name.clone()
+        with_node(self, |n| n.d.borrow().name.clone())
     }
     pub fn set_name(self, n: &str) {
-        let old = std::mem::replace(&mut self.node().d.borrow_mut().name, n.to_string());
+        let old = with_node(self, |node| std::mem::replace(&mut node.d.borrow_mut().name, n.to_string()));
         if old == n {
             return;
         }
@@ -700,22 +857,32 @@ impl<T: ?Sized> Handle<T> {
         }
     }
     pub fn tooltip(self) -> String {
-        self.node().d.borrow().tooltip.clone()
+        with_node(self, |n| n.d.borrow().tooltip.clone())
     }
     pub fn set_tooltip(self, t: &str) {
-        self.node().d.borrow_mut().tooltip = t.to_string();
+        with_node(self, |n| n.d.borrow_mut().tooltip = t.to_string());
     }
     pub fn binding_path(self) -> String {
-        self.node().d.borrow().binding_path.clone()
+        with_node(self, |n| n.d.borrow().binding_path.clone())
     }
     pub fn set_binding_path(self, p: &str) {
-        self.node().d.borrow_mut().binding_path = p.to_string();
+        let panel = with_node(self, |n| {
+            let mut d = n.d.borrow_mut();
+            if d.binding_path == p {
+                return None;
+            }
+            d.binding_path = p.to_string();
+            d.panel.upgrade()
+        });
+        if let Some(panel) = panel {
+            panel.bump_structure();
+        }
     }
     pub fn view_data_key(self) -> String {
-        self.node().d.borrow().view_data_key.clone()
+        with_node(self, |n| n.d.borrow().view_data_key.clone())
     }
     pub fn set_view_data_key(self, k: &str) {
-        self.node().d.borrow_mut().view_data_key = k.to_string();
+        with_node(self, |n| n.d.borrow_mut().view_data_key = k.to_string());
     }
 
     pub fn add_class(self, c: &str) {
@@ -762,10 +929,10 @@ impl<T: ?Sized> Handle<T> {
         self.enable_class(c, !self.has_class(c));
     }
     pub fn has_class(self, c: &str) -> bool {
-        self.node().d.borrow().classes.iter().any(|x| x == c)
+        with_node(self, |n| n.d.borrow().classes.iter().any(|x| x == c))
     }
     pub fn classes(self) -> Vec<String> {
-        self.node().d.borrow().classes.clone()
+        with_node(self, |n| n.d.borrow().classes.clone())
     }
     pub fn clear_classes(self) {
         let node = self.node();
@@ -845,20 +1012,23 @@ impl<T: ?Sized> Handle<T> {
     }
     /// The computed style.
     pub fn style(self) -> Rc<ComputedStyle> {
-        self.node().d.borrow().style.clone()
+        with_node(self, |n| n.d.borrow().style.clone())
     }
     pub fn pseudo_states(self) -> u32 {
-        self.node().d.borrow().pseudo
+        with_node(self, |n| n.d.borrow().pseudo)
     }
     pub fn set_pseudo(self, state: u32, on: bool) {
-        let node = self.node();
-        {
+        let changed = with_node(self, |node| {
             let mut d = node.d.borrow_mut();
             let n = if on { d.pseudo | state } else { d.pseudo & !state };
             if n == d.pseudo {
-                return;
+                return false;
             }
             d.pseudo = n;
+            true
+        });
+        if !changed {
+            return;
         }
         if state & ancestor_pseudo_mask() != 0 {
             self.mark_dirty_style();
@@ -868,66 +1038,76 @@ impl<T: ?Sized> Handle<T> {
     }
 
     pub fn enabled_self(self) -> bool {
-        self.node().d.borrow().enabled_self
+        with_node(self, |n| n.d.borrow().enabled_self)
     }
     pub fn set_enabled(self, on: bool) {
-        let node = self.node();
-        if node.d.borrow().enabled_self == on {
+        let changed = with_node(self, |node| {
+            let mut d = node.d.borrow_mut();
+            if d.enabled_self == on {
+                return false;
+            }
+            d.enabled_self = on;
+            true
+        });
+        if !changed {
             return;
         }
-        node.d.borrow_mut().enabled_self = on;
         self.el().visit(&mut |e| e.set_pseudo(pseudo::DISABLED, !e.enabled_in_hierarchy()));
     }
     pub fn enabled_in_hierarchy(self) -> bool {
-        let mut a = Some(self.el());
-        while let Some(x) = a {
-            let n = x.node();
-            let d = n.d.borrow();
-            if !d.enabled_self {
-                return false;
+        REGISTRY.with(|r| {
+            let r = r.borrow();
+            let mut a = Some(self.el());
+            while let Some(x) = a {
+                let n = r.get_ref(x.id).unwrap_or_else(|| panic!("use of a destroyed UI element ({})", x.id));
+                let d = n.d.borrow();
+                if !d.enabled_self {
+                    return false;
+                }
+                a = d.parent;
             }
-            a = d.parent;
-        }
-        true
+            true
+        })
     }
     pub fn picking_mode(self) -> PickingMode {
-        self.node().d.borrow().picking_mode
+        with_node(self, |n| n.d.borrow().picking_mode)
     }
     pub fn set_picking_mode(self, m: PickingMode) {
-        self.node().d.borrow_mut().picking_mode = m;
+        with_node(self, |n| n.d.borrow_mut().picking_mode = m);
     }
     pub fn focusable(self) -> bool {
-        self.node().d.borrow().focusable
+        with_node(self, |n| n.d.borrow().focusable)
     }
     pub fn set_focusable(self, on: bool) {
-        self.node().d.borrow_mut().focusable = on;
+        with_node(self, |n| n.d.borrow_mut().focusable = on);
     }
     pub fn tab_index(self) -> i32 {
-        self.node().d.borrow().tab_index
+        with_node(self, |n| n.d.borrow().tab_index)
     }
     pub fn set_tab_index(self, i: i32) {
-        self.node().d.borrow_mut().tab_index = i;
+        with_node(self, |n| n.d.borrow_mut().tab_index = i);
     }
     /// Focusing it focuses the first focusable child.
     pub fn delegates_focus(self) -> bool {
-        self.node().d.borrow().delegates_focus
+        with_node(self, |n| n.d.borrow().delegates_focus)
     }
     pub fn set_delegates_focus(self, on: bool) {
-        self.node().d.borrow_mut().delegates_focus = on;
+        with_node(self, |n| n.d.borrow_mut().delegates_focus = on);
     }
     /// Free data (C++ `void* userData`).
     pub fn user_data(self) -> Option<Rc<dyn Any>> {
-        self.node().d.borrow().user_data.clone()
+        with_node(self, |n| n.d.borrow().user_data.clone())
     }
     pub fn set_user_data(self, data: Option<Rc<dyn Any>>) {
-        self.node().d.borrow_mut().user_data = data;
+        let old = with_node(self, |n| std::mem::replace(&mut n.d.borrow_mut().user_data, data));
+        drop(old);
     }
     /// Free JSON data (e.g. scripts).
     pub fn user_json(self) -> Json {
-        self.node().d.borrow().user_json.clone()
+        with_node(self, |n| n.d.borrow().user_json.clone())
     }
     pub fn set_user_json(self, j: Json) {
-        self.node().d.borrow_mut().user_json = j;
+        with_node(self, |n| n.d.borrow_mut().user_json = j);
     }
     /// Borrows the user JSON immutably without cloning.
     pub fn read_user_json<R>(self, f: impl FnOnce(&Json) -> R) -> R {
@@ -943,7 +1123,7 @@ impl<T: ?Sized> Handle<T> {
     }
     /// `userJson.value(key, default)`.
     pub fn user_value(self, key: &str) -> Option<Json> {
-        self.node().d.borrow().user_json.get(key).cloned()
+        with_node(self, |n| n.d.borrow().user_json.get(key).cloned())
     }
     /// Sets `userJson[key]`.
     pub fn set_user_value(self, key: &str, v: impl Into<Json>) {
@@ -957,24 +1137,23 @@ impl<T: ?Sized> Handle<T> {
     /// Offset applied after layout (scrolling). Changing it moves the subtree on the next update without a
     /// layout pass.
     pub fn extra_translate(self) -> Vec2 {
-        self.node().d.borrow().extra_translate
+        with_node(self, |n| n.d.borrow().extra_translate)
     }
     pub fn set_extra_translate(self, t: Vec2) {
-        let p = {
-            let node = self.node();
+        let (p, parent) = with_node(self, |node| {
             let mut d = node.d.borrow_mut();
             if d.extra_translate == t {
-                return;
+                return (None, None);
             }
             d.extra_translate = t;
-            d.panel.upgrade()
-        };
+            (d.panel.upgrade(), d.parent)
+        });
         // The subtree keeps its own painted bounds (relative to it); the ancestors' moved.
-        if let Some(parent) = self.parent() {
+        if let Some(parent) = parent {
             parent.invalidate_ink();
         }
         if let Some(p) = p {
-            p.request_transforms();
+            p.request_transform_subtree(self.el());
         }
     }
 
@@ -982,13 +1161,14 @@ impl<T: ?Sized> Handle<T> {
 
     /// Relative to the parent's border box.
     pub fn layout(self) -> Rect {
-        self.node().d.borrow().layout
+        with_node(self, |n| n.d.borrow().layout)
     }
     /// Panel space (bounding box of the transformed rect).
     pub fn world_bound(self) -> Rect {
-        let node = self.node();
-        let d = node.d.borrow();
-        let (w, l) = (d.world, d.layout);
+        let (w, l) = with_node(self, |node| {
+            let d = node.d.borrow();
+            (d.world, d.layout)
+        });
         let p = [
             w.apply(Vec2::new(0.0, 0.0)),
             w.apply(Vec2::new(l.w, 0.0)),
@@ -1006,13 +1186,14 @@ impl<T: ?Sized> Handle<T> {
     }
     /// Local, inside padding and border.
     pub fn content_rect(self) -> Rect {
-        let node = self.node();
-        let d = node.d.borrow();
-        let [l, t, r, b] = d.pb;
-        Rect::new(l, t, (d.layout.w - l - r).max(0.0), (d.layout.h - t - b).max(0.0))
+        with_node(self, |node| {
+            let d = node.d.borrow();
+            let [l, t, r, b] = d.pb;
+            Rect::new(l, t, (d.layout.w - l - r).max(0.0), (d.layout.h - t - b).max(0.0))
+        })
     }
     pub fn world_transform(self) -> Affine {
-        self.node().d.borrow().world
+        with_node(self, |n| n.d.borrow().world)
     }
     pub fn world_to_local(self, p: Vec2) -> Vec2 {
         self.world_transform().inverse().apply(p)
@@ -1057,38 +1238,45 @@ impl<T: ?Sized> Handle<T> {
     /// Drops the kept layout results of the element and its ancestors (their sizes may depend on it), and the
     /// painted bounds.
     pub(crate) fn invalidate_layout(self) {
-        let mut a = Some(self.el());
-        let mut first = true;
-        while let Some(x) = a {
-            let node = x.node();
-            let mut d = node.d.borrow_mut();
-            if !first && d.flex.dirty && d.ink_epoch == 0 {
-                break;
+        REGISTRY.with(|r| {
+            let r = r.borrow();
+            let mut a = Some(self.el());
+            let mut first = true;
+            while let Some(x) = a {
+                let Some(node) = r.get_ref(x.id) else { break };
+                let mut d = node.d.borrow_mut();
+                if !first && d.flex.dirty && d.ink_epoch == 0 {
+                    break;
+                }
+                d.flex.dirty = true;
+                d.ink_epoch = 0;
+                a = d.parent;
+                first = false;
             }
-            d.flex.dirty = true;
-            d.ink_epoch = 0;
-            a = d.parent;
-            first = false;
-        }
+        });
     }
     /// The element's picture changed: the painted bounds of it and its ancestors are measured again on the next
     /// paint (paint culls subtrees by them).
     pub(crate) fn invalidate_ink(self) {
-        let mut a = Some(self.el());
-        while let Some(x) = a {
-            let Some(node) = try_node(x.id) else { break };
-            let mut d = node.d.borrow_mut();
-            d.ink_epoch = 0;
-            a = d.parent;
-        }
+        REGISTRY.with(|r| {
+            let r = r.borrow();
+            let mut a = Some(self.el());
+            while let Some(x) = a {
+                let Some(node) = r.get_ref(x.id) else { break };
+                let mut d = node.d.borrow_mut();
+                d.ink_epoch = 0;
+                a = d.parent;
+            }
+        });
     }
     /// Restyles the element and its subtree (class, name or sheet changes that selectors of descendants see).
     pub fn mark_dirty_style(self) {
         self.el().visit_live(&mut |e| {
-            let node = e.node();
-            let mut d = node.d.borrow_mut();
-            d.style_dirty = true;
-            d.child_style_dirty = true;
+            with_node(e, |node| {
+                let mut d = node.d.borrow_mut();
+                d.style_dirty = true;
+                d.child_style_dirty = true;
+            });
         });
         self.flag_ancestors_style_dirty();
         if let Some(p) = self.panel() {
@@ -1098,28 +1286,30 @@ impl<T: ?Sized> Handle<T> {
     /// Restyles the element only (inline styles, pseudo states and classes no selector uses for descendants);
     /// children follow when inherited properties change.
     pub(crate) fn mark_dirty_style_self(self) {
-        let p = {
-            let node = self.node();
+        let p = with_node(self, |node| {
             let mut d = node.d.borrow_mut();
             d.style_dirty = true;
             d.panel.upgrade()
-        };
+        });
         self.flag_ancestors_style_dirty();
         if let Some(p) = p {
             p.request_style();
         }
     }
     fn flag_ancestors_style_dirty(self) {
-        let mut a = self.parent();
-        while let Some(x) = a {
-            let node = x.node();
-            let mut d = node.d.borrow_mut();
-            if d.child_style_dirty {
-                break;
+        REGISTRY.with(|r| {
+            let r = r.borrow();
+            let mut a = r.get_ref(self.id).and_then(|n| n.d.borrow().parent);
+            while let Some(x) = a {
+                let Some(node) = r.get_ref(x.id) else { break };
+                let mut d = node.d.borrow_mut();
+                if d.child_style_dirty {
+                    break;
+                }
+                d.child_style_dirty = true;
+                a = d.parent;
             }
-            d.child_style_dirty = true;
-            a = d.parent;
-        }
+        });
     }
 
     // -------------------------------------------------------------- events
@@ -1148,10 +1338,31 @@ impl<T: ?Sized> Handle<T> {
         self.node().d.borrow_mut().callbacks.retain(|c| c.id != id);
     }
     pub(crate) fn callbacks(self) -> Vec<Callback> {
-        self.node().d.borrow().callbacks.clone()
+        with_node(self, |n| n.d.borrow().callbacks.clone())
     }
     pub(crate) fn has_callback(self, ty: EventType) -> bool {
-        self.node().d.borrow().callbacks.iter().any(|c| c.ty == ty)
+        with_node(self, |n| n.d.borrow().callbacks.iter().any(|c| c.ty == ty))
+    }
+    /// Collects only callbacks matching `(ty, trickle)` without allocating when 0 or 1 match.
+    pub(crate) fn matching_callbacks(self, ty: EventType, trickle: bool) -> MatchedCallbacks {
+        with_node(self, |n| {
+            let d = n.d.borrow();
+            let mut out = MatchedCallbacks::None;
+            for cb in &d.callbacks {
+                if cb.ty != ty || cb.trickle != trickle {
+                    continue;
+                }
+                out = match out {
+                    MatchedCallbacks::None => MatchedCallbacks::One(Rc::clone(&cb.f)),
+                    MatchedCallbacks::One(first) => MatchedCallbacks::Many(vec![first, Rc::clone(&cb.f)]),
+                    MatchedCallbacks::Many(mut v) => {
+                        v.push(Rc::clone(&cb.f));
+                        MatchedCallbacks::Many(v)
+                    }
+                };
+            }
+            out
+        })
     }
     /// Dispatches with this element as the target.
     pub fn send_event(self, ev: &mut Event) {
@@ -1229,10 +1440,10 @@ impl<T: ?Sized> Handle<T> {
     /// generateVisualContent draws state that changes without `mark_dirty_repaint` (a live graph, a progress
     /// bar): the panel is then repainted every frame instead of only when something marked it dirty.
     pub fn live_content(self) -> bool {
-        self.node().d.borrow().live_content
+        with_node(self, |n| n.d.borrow().live_content)
     }
     pub fn set_live_content(self, on: bool) {
-        self.node().d.borrow_mut().live_content = on;
+        with_node(self, |n| n.d.borrow_mut().live_content = on);
     }
     /// Runs `f` after `delay_ms`, then every `interval_ms` (0 = once). Returns an id for `unschedule` (0 when the
     /// element is not in a panel).
@@ -1331,7 +1542,7 @@ impl<T: ?Sized> Handle<T> {
         true
     }
     pub fn is_bindable(self) -> bool {
-        self.node().kind.is_bindable()
+        with_node(self, |n| n.kind.is_bindable())
     }
     pub fn get_value_json(self) -> Json {
         self.node().kind.get_value_json()
@@ -1380,11 +1591,11 @@ impl<T: ?Sized> Handle<T> {
 
     /// The label of a field (C++ `BaseField::labelElement`).
     pub fn label_element(self) -> Option<Element> {
-        self.node().kind.field_data().map(|f| f.label_element.get())
+        with_node(self, |n| n.kind.field_data().map(|f| f.label_element.get()))
     }
     /// The input part of a field (C++ `BaseField::inputElement`).
     pub fn input_element(self) -> Option<Element> {
-        self.node().kind.field_data().map(|f| f.input_element.get())
+        with_node(self, |n| n.kind.field_data().map(|f| f.input_element.get()))
     }
     /// BaseField::SetLabel.
     pub fn set_label(self, text: &str) {

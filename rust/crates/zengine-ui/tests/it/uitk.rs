@@ -1112,10 +1112,11 @@ fn uxml_and_binding() {
     check!(c, dl.commands.iter().any(|cmd| cmd.texture.is_some()));
     let idx: u32 = dl.commands.iter().map(|cmd| cmd.index_count).sum();
     check!(c, idx as usize == dl.indices.len());
-    // ... and converts to the renderer's UI draw data (one batch per non-empty command).
+    // ... and converts to the renderer's indexed UI draw data (one batch per non-empty command).
     let ui = dl.to_ui_draw_data(400, 400, true);
     check!(c, ui.batches.len() == dl.commands.iter().filter(|cmd| cmd.index_count > 0).count());
-    check!(c, ui.vertices.len() == dl.indices.len());
+    check!(c, ui.indices.len() == dl.indices.len());
+    check!(c, ui.vertices.len() == dl.vertices.len());
 
     panel.unbind(first);
     db.set_project_root(Path::new(""));
@@ -1142,5 +1143,54 @@ fn glyphs_snap_to_physical_pixels_without_mipmaps() {
             }
         }
     }
+    c.finish();
+}
+
+#[test]
+fn batched_clear_subtree_scroll_and_noop_schedule_no_repaint() {
+    let mut c = Checks::new();
+    let panel = Panel::new(false);
+    panel.set_size(300.0, 200.0);
+    let list = panel.root().add(VisualElement::new()).el();
+    let other = panel.root().add(VisualElement::new()).el();
+    let child_other = other.add(VisualElement::new()).el();
+    child_other.set_inline_style("width: 20px; height: 20px");
+
+    let mut handles = Vec::new();
+    for i in 0..32 {
+        let row = list.add(Button::new(&format!("Row {i}"))).el();
+        row.schedule(|| {}, 10, 10);
+        handles.push(row);
+    }
+    panel.update(0.0);
+    // Focus and hover inside `list`, then batch-clear all children.
+    handles[5].focus();
+    let b = handles[5].world_bound();
+    panel.pointer_move(Vec2::new(b.x + 2.0, b.y + 2.0), 0);
+    check!(c, panel.focused() == Some(handles[5]) && panel.hovered() == Some(handles[5]));
+    list.clear();
+    check!(c, list.child_count() == 0);
+    check!(c, panel.focused().is_none() && panel.hovered().is_none());
+    for h in handles {
+        check!(c, !h.is_alive());
+    }
+
+    // Subtree-scoped extra_translate updates only the scrolled subtree.
+    panel.update(0.0);
+    let mut dl = DrawList::default();
+    panel.paint(&mut dl);
+    check!(c, !panel.needs_repaint());
+    let before = child_other.world_bound();
+    other.set_extra_translate(Vec2::new(10.0, 25.0));
+    panel.update(0.0);
+    let after = child_other.world_bound();
+    check!(c, near(after.x, before.x + 10.0, 0.01) && near(after.y, before.y + 25.0, 0.01));
+    panel.paint(&mut dl);
+    check!(c, !panel.needs_repaint());
+
+    // A no-op scheduled callback does not force a full panel repaint.
+    other.schedule(|| {}, 10, 10);
+    panel.update(0.02);
+    check!(c, !panel.needs_repaint());
     c.finish();
 }

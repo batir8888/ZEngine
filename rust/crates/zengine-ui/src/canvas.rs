@@ -7,10 +7,10 @@
 //! ([`UiDocumentSystem`]) are drawn after the canvases and take the pointer first.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use zengine_assets::{AssetDatabase, Texture, UiBatch, UiDrawData, UiVertex};
-use zengine_core::ObjectId;
+use zengine_core::{FastMap, ObjectId};
 use zengine_math::{Color, DEG2RAD, Mat4, Vec2, Vec3, clamp, lerp};
 use zengine_scene::Scene;
 use zengine_scene::components::{
@@ -20,7 +20,7 @@ use zengine_scene::components::{
     VerticalLayoutGroup, camera_view,
 };
 
-use crate::font::{FontLibrary, GlyphInfo, next_codepoint};
+use crate::font::{FontAtlas, FontLibrary, GlyphInfo, next_codepoint, quantize_world_pixel_size};
 use crate::uidocument::UiDocumentSystem;
 
 /// Canvas UI event kind.
@@ -221,6 +221,10 @@ struct Node {
     blocks_raycasts: bool,
     /// Active pixel clip rectangle `[x0, y0, x1, y1]` from ancestor `RectMask2D`/`Mask`/camera viewport.
     clip: Option<[f32; 4]>,
+    /// Precomputed screen-space AABB `[x0, y0, x1, y1]` for fast pointer hit-test rejection before `Affine::invert`.
+    screen_bounds: Option<[f32; 4]>,
+    /// True when the node has no perspective projection or rotation/shear (screen AABB equals exact hit region).
+    axis_aligned: bool,
 }
 
 impl Default for Node {
@@ -239,6 +243,8 @@ impl Default for Node {
             interactable: true,
             blocks_raycasts: true,
             clip: None,
+            screen_bounds: None,
+            axis_aligned: true,
         }
     }
 }
@@ -305,8 +311,32 @@ fn mul(a: Vec2, b: Vec2) -> Vec2 {
     Vec2::new(a.x * b.x, a.y * b.y)
 }
 
+static SRGB_TO_LIN_LUT: LazyLock<[f32; 257]> = LazyLock::new(|| {
+    let mut t = [0.0f32; 257];
+    for (i, slot) in t.iter_mut().enumerate() {
+        *slot = (i as f32 / 255.0).powf(2.2);
+    }
+    t
+});
+
+#[inline]
 fn to_linear(c: f32) -> f32 {
-    c.max(0.0).powf(2.2)
+    if c <= 0.0 {
+        return 0.0;
+    }
+    if c > 1.0 {
+        return c.powf(2.2);
+    }
+    let scaled = c * 255.0;
+    let idx = scaled as usize;
+    let frac = scaled - idx as f32;
+    let lut = &*SRGB_TO_LIN_LUT;
+    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
+}
+
+#[inline]
+fn color_to_linear(c: Color) -> [f32; 4] {
+    [to_linear(c.r), to_linear(c.g), to_linear(c.b), c.a]
 }
 
 fn same_texture(a: &Option<Arc<Texture>>, b: &Option<Arc<Texture>>) -> bool {
@@ -314,6 +344,39 @@ fn same_texture(a: &Option<Arc<Texture>>, b: &Option<Arc<Texture>>) -> bool {
         (None, None) => true,
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
         _ => false,
+    }
+}
+
+/// `p`: top-left, top-right, bottom-right, bottom-left (pixels), with pre-linearised `[r, g, b, a]`.
+#[allow(clippy::too_many_arguments)]
+fn add_quad_linear(
+    out: &mut UiDrawData,
+    tex: Option<Arc<Texture>>,
+    p: &[Vec2; 4],
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    color: [f32; 4],
+    clip: Option<[f32; 4]>,
+) {
+    if let Some([cx0, cy0, cx1, cy1]) = clip
+        && (cx1 <= cx0 || cy1 <= cy0)
+    {
+        return;
+    }
+    let v = |pos: Vec2, u: f32, vv: f32| UiVertex { pos: [pos.x, pos.y], uv: [u, vv], color };
+    let q = [v(p[0], u0, v0), v(p[1], u1, v0), v(p[2], u1, v1), v(p[3], u0, v1)];
+    let first = out.vertices.len() as u32;
+    out.vertices.extend([0, 1, 2, 0, 2, 3].map(|i| q[i]));
+    if let Some(last) = out.batches.last_mut()
+        && same_texture(&last.texture, &tex)
+        && last.view.is_none()
+        && last.clip == clip
+    {
+        last.count += 6;
+    } else {
+        out.batches.push(UiBatch { first, count: 6, texture: tex, view: None, clip });
     }
 }
 
@@ -330,25 +393,7 @@ fn add_quad(
     c: Color,
     clip: Option<[f32; 4]>,
 ) {
-    if let Some([cx0, cy0, cx1, cy1]) = clip
-        && (cx1 <= cx0 || cy1 <= cy0)
-    {
-        return;
-    }
-    let color = [to_linear(c.r), to_linear(c.g), to_linear(c.b), c.a];
-    let v = |pos: Vec2, u: f32, vv: f32| UiVertex { pos: [pos.x, pos.y], uv: [u, vv], color };
-    let q = [v(p[0], u0, v0), v(p[1], u1, v0), v(p[2], u1, v1), v(p[3], u0, v1)];
-    let first = out.vertices.len() as u32;
-    out.vertices.extend([0, 1, 2, 0, 2, 3].map(|i| q[i]));
-    if let Some(last) = out.batches.last_mut()
-        && same_texture(&last.texture, &tex)
-        && last.view.is_none()
-        && last.clip == clip
-    {
-        last.count += 6;
-    } else {
-        out.batches.push(UiBatch { first, count: 6, texture: tex, view: None, clip });
-    }
+    add_quad_linear(out, tex, p, u0, v0, u1, v1, color_to_linear(c), clip);
 }
 
 fn tint(c: Color, t: Color) -> Color {
@@ -548,9 +593,19 @@ fn active_layout_group(scene: &Scene, go: ObjectId) -> Option<(bool, LayoutGroup
     None
 }
 
-fn measure_axis(scene: &Scene, db: &AssetDatabase, go: ObjectId, vertical: bool, depth: u32) -> AxisMetrics {
+fn measure_axis(
+    scene: &Scene,
+    db: &AssetDatabase,
+    go: ObjectId,
+    vertical: bool,
+    depth: u32,
+    memo: &mut FastMap<(ObjectId, bool), AxisMetrics>,
+) -> AxisMetrics {
     if depth > 32 {
         return AxisMetrics::default();
+    }
+    if let Some(&cached) = memo.get(&(go, vertical)) {
+        return cached;
     }
     let mut m = if let Some((is_vert, base)) = active_layout_group(scene, go) {
         let mut kids: Vec<AxisMetrics> = Vec::new();
@@ -561,7 +616,7 @@ fn measure_axis(scene: &Scene, db: &AssetDatabase, go: ObjectId, vertical: bool,
             if scene.get_component::<RectTransform>(child).is_none() || is_layout_ignored(scene, child) {
                 continue;
             }
-            kids.push(measure_axis(scene, db, child, vertical, depth + 1));
+            kids.push(measure_axis(scene, db, child, vertical, depth + 1, memo));
         }
         let pad =
             if vertical { base.padding_top + base.padding_bottom } else { base.padding_left + base.padding_right };
@@ -623,10 +678,12 @@ fn measure_axis(scene: &Scene, db: &AssetDatabase, go: ObjectId, vertical: bool,
         }
     }
     m.preferred = m.preferred.max(m.min);
+    memo.insert((go, vertical), m);
     m
 }
 
 /// Computes `(min, size)` overrides in parent space for all non-ignored children of a layout group.
+#[allow(clippy::too_many_arguments)]
 fn layout_group_rects(
     scene: &Scene,
     db: &AssetDatabase,
@@ -635,6 +692,7 @@ fn layout_group_rects(
     psize: Vec2,
     is_vert: bool,
     base: &LayoutGroupBase,
+    memo: &mut FastMap<(ObjectId, bool), AxisMetrics>,
 ) -> HashMap<ObjectId, (Vec2, Vec2)> {
     let mut children: Vec<ObjectId> = scene
         .transform(parent)
@@ -683,13 +741,13 @@ fn layout_group_rects(
     for &c in &children {
         let Some(rt) = scene.get_component::<RectTransform>(c) else { continue };
         let mm = if ctrl_main {
-            measure_axis(scene, db, c, is_vert, 0)
+            measure_axis(scene, db, c, is_vert, 0, memo)
         } else {
             let s = if is_vert { rt.size_delta.y.max(0.0) } else { rt.size_delta.x.max(0.0) };
             AxisMetrics { min: s, preferred: s, flexible: 0.0 }
         };
         let cm = if ctrl_cross {
-            measure_axis(scene, db, c, !is_vert, 0)
+            measure_axis(scene, db, c, !is_vert, 0, memo)
         } else {
             let s = if is_vert { rt.size_delta.x.max(0.0) } else { rt.size_delta.y.max(0.0) };
             AxisMetrics { min: s, preferred: s, flexible: 0.0 }
@@ -763,6 +821,39 @@ fn layout_group_rects(
     out
 }
 
+/// Stamp identifying all inputs that affect Canvas UI layout and vertex generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CanvasCacheKey {
+    scene_uid: u64,
+    scene_ptr: usize,
+    width: i32,
+    height: i32,
+    structure_version: u64,
+    active_version: u64,
+    db_version: u64,
+    db_resolve_epoch: u64,
+    font_generation: u64,
+    hovered: ObjectId,
+    pressed: ObjectId,
+    selected: ObjectId,
+    component_versions: [u64; 18],
+    world_tf_hash: u64,
+}
+
+fn hash_transform_chain(scene: &Scene, mut go: ObjectId, mut h: u64) -> u64 {
+    let mut depth = 0u32;
+    while depth < 64 {
+        h ^= u64::from(go).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h = h.wrapping_mul(0x1000_0000_01B3);
+        h ^= scene.transform_version(go);
+        h = h.wrapping_mul(0x1000_0000_01B3);
+        let Some(parent) = scene.transform(go).parent() else { break };
+        go = parent;
+        depth += 1;
+    }
+    h
+}
+
 /// Lays out canvases, produces their draw data and handles pointer & keyboard/gamepad interaction.
 #[derive(Default)]
 pub struct UiSystem {
@@ -788,9 +879,20 @@ pub struct UiSystem {
     /// Identity of the scene of the last build.
     scene: usize,
     build_count: u64,
+    canvas_rebuild_count: u64,
     built_w: i32,
     built_h: i32,
     layout_structure_version: u64,
+    /// Memoisation table for `measure_axis` during a single layout pass (avoids O(2^D) on nested groups).
+    measure_memo: FastMap<(ObjectId, bool), AxisMetrics>,
+    /// Cached canvas geometry for steady frames where neither scene UI state nor interaction changed.
+    canvas_cache_key: Option<CanvasCacheKey>,
+    cached_canvas_draw: UiDrawData,
+    cached_canvas_atlases: Vec<(Arc<FontAtlas>, u64)>,
+    cached_has_pending_textures: bool,
+    /// Lazily indexed lowercase file stem -> texture GUID for `<sprite=name>` inline rich-text icons.
+    inline_sprite_db_ver: u64,
+    inline_sprite_index: FastMap<String, String>,
     /// UI Toolkit documents, drawn after the canvases.
     documents: UiDocumentSystem,
 }
@@ -803,6 +905,10 @@ impl UiSystem {
     /// Builds so far.
     pub fn build_count(&self) -> u64 {
         self.build_count
+    }
+    /// Full canvas layout + geometry rebuilds so far (excludes dirty-cache hits).
+    pub fn canvas_rebuild_count(&self) -> u64 {
+        self.canvas_rebuild_count
     }
     /// Whether the last build was of `scene` at this size (the engine skips its own layout pass when a view was
     /// already built at the screen size since the previous tick).
@@ -854,9 +960,10 @@ impl UiSystem {
         parent_interactable: bool,
         parent_blocks_raycasts: bool,
         parent_clip: Option<[f32; 4]>,
+        memo: &mut FastMap<(ObjectId, bool), AxisMetrics>,
     ) {
         let overrides = active_layout_group(scene, parent)
-            .map(|(is_vert, base)| layout_group_rects(scene, db, parent, pmin, psize, is_vert, &base));
+            .map(|(is_vert, base)| layout_group_rects(scene, db, parent, pmin, psize, is_vert, &base, memo));
 
         for &child in scene.transform(parent).children() {
             let Some(rt) = scene.get_component::<RectTransform>(child) else { continue };
@@ -881,11 +988,11 @@ impl UiSystem {
                 let old_pivot_pos = min + mul(rt.pivot, size);
                 if csf.horizontal_fit == FitMode::MinSize as i32 || csf.horizontal_fit == FitMode::PreferredSize as i32
                 {
-                    let mx = measure_axis(scene, db, child, false, 0);
+                    let mx = measure_axis(scene, db, child, false, 0, memo);
                     size.x = if csf.horizontal_fit == FitMode::MinSize as i32 { mx.min } else { mx.preferred };
                 }
                 if csf.vertical_fit == FitMode::MinSize as i32 || csf.vertical_fit == FitMode::PreferredSize as i32 {
-                    let my = measure_axis(scene, db, child, true, 0);
+                    let my = measure_axis(scene, db, child, true, 0, memo);
                     size.y = if csf.vertical_fit == FitMode::MinSize as i32 { my.min } else { my.preferred };
                 }
                 min = old_pivot_pos - mul(rt.pivot, size);
@@ -926,7 +1033,8 @@ impl UiSystem {
                 }
             }
 
-            let node = Node {
+            let axis_aligned = world_proj.is_none() && world.b.abs() < 1e-6 && world.c.abs() < 1e-6;
+            let mut node = Node {
                 min,
                 size,
                 world,
@@ -940,7 +1048,10 @@ impl UiSystem {
                 interactable,
                 blocks_raycasts,
                 clip: parent_clip,
+                screen_bounds: None,
+                axis_aligned,
             };
+            node.screen_bounds = node.screen_aabb(min.x, min.y, min.x + size.x, min.y + size.y);
             self.nodes.insert(child, node);
 
             let Some(go) = scene.get(child) else { continue };
@@ -986,6 +1097,7 @@ impl UiSystem {
                     interactable,
                     blocks_raycasts,
                     child_clip,
+                    memo,
                 );
             }
         }
@@ -1038,7 +1150,15 @@ impl UiSystem {
         }
     }
 
-    fn layout_canvas(&mut self, scene: &Scene, db: &AssetDatabase, cgo: ObjectId, width: i32, height: i32) {
+    fn layout_canvas(
+        &mut self,
+        scene: &Scene,
+        db: &AssetDatabase,
+        cgo: ObjectId,
+        width: i32,
+        height: i32,
+        memo: &mut FastMap<(ObjectId, bool), AxisMetrics>,
+    ) {
         let Some(cv) = scene.get_component::<Canvas>(cgo) else { return };
 
         // CanvasGroup on the Canvas root itself.
@@ -1070,7 +1190,7 @@ impl UiSystem {
             let vp = [vx as f32, vy as f32, vw as f32, vh as f32];
             let wp = WorldProj::from_mvp(mvp, vp, origin);
             let clip = Some([vx as f32, vy as f32, (vx + vw) as f32, (vy + vh) as f32]);
-            let node = Node {
+            let mut node = Node {
                 min: Vec2::new(0.0, 0.0),
                 size: rt_size,
                 world: Affine::default(),
@@ -1084,7 +1204,10 @@ impl UiSystem {
                 interactable: root_interactable,
                 blocks_raycasts: root_blocks,
                 clip,
+                screen_bounds: None,
+                axis_aligned: false,
             };
+            node.screen_bounds = node.screen_aabb(0.0, 0.0, rt_size.x, rt_size.y);
             self.nodes.insert(cgo, node);
             self.layout_children(
                 scene,
@@ -1102,6 +1225,7 @@ impl UiSystem {
                 root_interactable,
                 root_blocks,
                 clip,
+                memo,
             );
             return;
         }
@@ -1123,24 +1247,25 @@ impl UiSystem {
 
         let scale = Self::canvas_scale(cv, vp_w, vp_h);
         let size = Vec2::new(vp_w / scale, vp_h / scale);
-        self.nodes.insert(
-            cgo,
-            Node {
-                min: Vec2::new(0.0, 0.0),
-                size,
-                world: Affine::default(),
-                parent_size: size,
-                scale,
-                canvas: cgo,
-                vp_origin,
-                vp_height: vp_h,
-                world_proj: None,
-                alpha: root_alpha,
-                interactable: root_interactable,
-                blocks_raycasts: root_blocks,
-                clip: root_clip,
-            },
-        );
+        let mut root_node = Node {
+            min: Vec2::new(0.0, 0.0),
+            size,
+            world: Affine::default(),
+            parent_size: size,
+            scale,
+            canvas: cgo,
+            vp_origin,
+            vp_height: vp_h,
+            world_proj: None,
+            alpha: root_alpha,
+            interactable: root_interactable,
+            blocks_raycasts: root_blocks,
+            clip: root_clip,
+            screen_bounds: None,
+            axis_aligned: true,
+        };
+        root_node.screen_bounds = root_node.screen_aabb(0.0, 0.0, size.x, size.y);
+        self.nodes.insert(cgo, root_node);
         self.layout_children(
             scene,
             db,
@@ -1157,13 +1282,14 @@ impl UiSystem {
             root_interactable,
             root_blocks,
             root_clip,
+            memo,
         );
     }
 
     // ------------------------------------------------------------------ drawing
 
-    fn emit_node(&self, scene: &Scene, db: &mut AssetDatabase, go: ObjectId, out: &mut UiDrawData) {
-        let Some(n) = self.nodes.get(&go) else { return };
+    fn emit_node(&mut self, scene: &Scene, db: &mut AssetDatabase, go: ObjectId, out: &mut UiDrawData) {
+        let Some(&n) = self.nodes.get(&go) else { return };
         if n.alpha <= 1e-4 {
             return;
         }
@@ -1214,12 +1340,20 @@ impl UiSystem {
                 if hide_mask_graphic {
                     continue;
                 }
-                let tex = if img.sprite.is_empty() { None } else { db.load_texture(&img.sprite) };
+                let tex = if img.sprite.is_empty() {
+                    None
+                } else {
+                    let loaded = db.load_texture(&img.sprite);
+                    if loaded.is_none() {
+                        self.cached_has_pending_textures = true;
+                    }
+                    loaded
+                };
                 let col = apply_alpha(tint(img.color, tint_color), n.alpha);
                 if matches!(img.image_type, UIImage::SLICED | UIImage::TILED)
                     && let Some(t) = &tex
                 {
-                    emit_bordered(n, out, t, img, [x0, y0, x1, y1], col);
+                    emit_bordered(&n, out, t, img, [x0, y0, x1, y1], col);
                     continue;
                 }
                 let fill = clamp(img.fill_amount, 0.0, 1.0);
@@ -1290,9 +1424,79 @@ impl UiSystem {
                 {
                     add_quad(out, None, &p, 0.0, 0.0, 1.0, 1.0, apply_alpha(hc, n.alpha), n.clip);
                 }
-            } else if let Some(tx) = data.downcast_ref::<UIText>() {
-                emit_text(n, tx, db, out, comp_shadow, comp_outline);
+            } else if let Some(tx) = data.downcast_ref::<UIText>()
+                && let Some((atlas, missing_sprite)) = emit_text(
+                    &n,
+                    tx,
+                    db,
+                    out,
+                    comp_shadow,
+                    comp_outline,
+                    &mut self.inline_sprite_db_ver,
+                    &mut self.inline_sprite_index,
+                )
+            {
+                let rv = atlas.repack_version();
+                if !self.cached_canvas_atlases.iter().any(|(a, _)| Arc::ptr_eq(a, &atlas)) {
+                    self.cached_canvas_atlases.push((atlas, rv));
+                }
+                if missing_sprite {
+                    self.cached_has_pending_textures = true;
+                }
             }
+        }
+    }
+
+    fn canvas_cache_key(&self, scene: &Scene, db: &AssetDatabase, width: i32, height: i32) -> CanvasCacheKey {
+        let mut world_tf_hash = 0xcbf2_9ce4_8422_2325u64;
+        for (go, cid) in scene.first_of_each::<Canvas>() {
+            let Some(cv) = scene.get_as::<Canvas>(cid) else { continue };
+            if !scene.active_in_hierarchy(go) || !scene.component(cid).is_some_and(|e| e.enabled) {
+                continue;
+            }
+            if cv.render_mode == CanvasRenderMode::WorldSpace as i32
+                || cv.render_mode == CanvasRenderMode::ScreenSpaceCamera as i32
+            {
+                world_tf_hash = hash_transform_chain(scene, go, world_tf_hash);
+                if let Some((cam_go, _)) = Self::resolve_camera(scene, cv.world_camera) {
+                    world_tf_hash = hash_transform_chain(scene, cam_go, world_tf_hash);
+                }
+            }
+        }
+        CanvasCacheKey {
+            scene_uid: scene.uid(),
+            scene_ptr: scene as *const Scene as usize,
+            width,
+            height,
+            structure_version: scene.structure_version(),
+            active_version: scene.active_version(),
+            db_version: db.version(),
+            db_resolve_epoch: db.resolve_epoch(),
+            font_generation: FontLibrary::generation(),
+            hovered: self.hovered,
+            pressed: self.pressed,
+            selected: self.selected,
+            component_versions: [
+                scene.component_type_version::<Canvas>(),
+                scene.component_type_version::<RectTransform>(),
+                scene.component_type_version::<CanvasGroup>(),
+                scene.component_type_version::<LayoutElement>(),
+                scene.component_type_version::<VerticalLayoutGroup>(),
+                scene.component_type_version::<HorizontalLayoutGroup>(),
+                scene.component_type_version::<ContentSizeFitter>(),
+                scene.component_type_version::<RectMask2D>(),
+                scene.component_type_version::<Mask>(),
+                scene.component_type_version::<ScrollRect>(),
+                scene.component_type_version::<UIImage>(),
+                scene.component_type_version::<UIText>(),
+                scene.component_type_version::<UIButton>(),
+                scene.component_type_version::<UIToggle>(),
+                scene.component_type_version::<UISlider>(),
+                scene.component_type_version::<UIOutline>(),
+                scene.component_type_version::<UIShadow>(),
+                scene.component_type_version::<Camera>(),
+            ],
+            world_tf_hash,
         }
     }
 
@@ -1342,9 +1546,12 @@ impl UiSystem {
             }
         }
         canvases.sort_by_key(|c| (c.0, c.1)); // stable
+        let mut memo = std::mem::take(&mut self.measure_memo);
+        memo.clear();
         for &(_, _, c) in &canvases {
-            self.layout_canvas(scene, db, c, width, height);
+            self.layout_canvas(scene, db, c, width, height, &mut memo);
         }
+        self.measure_memo = memo;
     }
 
     fn ensure_layout(&mut self, scene: &Scene, db: &AssetDatabase, width: i32, height: i32, go: ObjectId) {
@@ -1352,6 +1559,7 @@ impl UiSystem {
             || self.layout_structure_version != scene.structure_version()
             || !self.nodes.contains_key(&go)
         {
+            self.canvas_cache_key = None;
             self.layout_all_canvases(scene, db, width, height);
         }
     }
@@ -1370,16 +1578,42 @@ impl UiSystem {
         out.width = width.max(0) as u32;
         out.height = height.max(0) as u32;
         out.vertices.clear();
+        out.indices.clear();
         out.batches.clear();
-        self.layout_all_canvases(scene, db, width, height);
         if width <= 0 || height <= 0 {
+            self.canvas_cache_key = None;
+            self.layout_all_canvases(scene, db, width, height);
             return false;
         }
-        for &id in &self.draw_order {
+        let key = self.canvas_cache_key(scene, db, width, height);
+        let atlases_clean = !self.cached_has_pending_textures
+            && self.cached_canvas_atlases.iter().all(|(a, v)| a.repack_version() == *v);
+        if self.canvas_cache_key == Some(key) && atlases_clean {
+            out.vertices.extend_from_slice(&self.cached_canvas_draw.vertices);
+            out.indices.extend_from_slice(&self.cached_canvas_draw.indices);
+            out.batches.extend(self.cached_canvas_draw.batches.iter().cloned());
+            return true;
+        }
+        self.canvas_rebuild_count += 1;
+        self.cached_canvas_atlases.clear();
+        self.cached_has_pending_textures = false;
+        self.layout_all_canvases(scene, db, width, height);
+        let draw_order = std::mem::take(&mut self.draw_order);
+        for &id in &draw_order {
             if scene.is_alive(id) {
                 self.emit_node(scene, db, id, out);
             }
         }
+        self.draw_order = draw_order;
+        self.cached_canvas_draw.width = out.width;
+        self.cached_canvas_draw.height = out.height;
+        self.cached_canvas_draw.vertices.clear();
+        self.cached_canvas_draw.vertices.extend_from_slice(&out.vertices);
+        self.cached_canvas_draw.indices.clear();
+        self.cached_canvas_draw.indices.extend_from_slice(&out.indices);
+        self.cached_canvas_draw.batches.clear();
+        self.cached_canvas_draw.batches.extend(out.batches.iter().cloned());
+        self.canvas_cache_key = Some(key);
         true
     }
 
@@ -1388,6 +1622,15 @@ impl UiSystem {
     fn contains(n: &Node, pixel: Vec2) -> bool {
         if !clip_contains(n.clip, pixel) {
             return false;
+        }
+        let Some([x0, y0, x1, y1]) = n.screen_bounds else {
+            return false;
+        };
+        if pixel.x < x0 || pixel.x > x1 || pixel.y < y0 || pixel.y > y1 {
+            return false;
+        }
+        if n.axis_aligned && n.size.x >= 0.0 && n.size.y >= 0.0 && n.world.a.abs() >= 1e-6 && n.world.d.abs() >= 1e-6 {
+            return true;
         }
         let Some(l) = n.local_point(pixel) else { return false };
         l.x >= n.min.x && l.x <= n.min.x + n.size.x && l.y >= n.min.y && l.y <= n.min.y + n.size.y
@@ -1711,6 +1954,12 @@ impl UiSystem {
         self.documents.reset();
         self.built_w = 0;
         self.built_h = 0;
+        self.canvas_cache_key = None;
+        self.cached_canvas_draw.vertices.clear();
+        self.cached_canvas_draw.indices.clear();
+        self.cached_canvas_draw.batches.clear();
+        self.cached_canvas_atlases.clear();
+        self.cached_has_pending_textures = false;
         self.events.clear();
         self.pointer_events.clear();
         self.hovered = 0;
@@ -2205,24 +2454,29 @@ impl PlacedItem {
     }
 }
 
-fn resolve_inline_sprite(db: &mut AssetDatabase, name: &str) -> (Option<Arc<Texture>>, [f32; 4]) {
-    // Try direct texture/sprite ref first ("guid", "guid#sub", "builtin:..."), then search by file stem / subsprite.
+fn resolve_inline_sprite(
+    db: &mut AssetDatabase,
+    name: &str,
+    index_ver: &mut u64,
+    index: &mut FastMap<String, String>,
+) -> (Option<Arc<Texture>>, [f32; 4]) {
+    // Try direct texture/sprite ref first ("guid", "guid#sub", "builtin:..."), then O(1) stem lookup.
     let mut r = name.to_owned();
     if db.load_texture(&r).is_none() {
-        let lower = name.to_ascii_lowercase();
-        let found = db
-            .all()
-            .iter()
-            .find(|rec| {
-                rec.asset_type == zengine_assets::AssetType::Texture
-                    && std::path::Path::new(&rec.path)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&lower))
-            })
-            .map(|rec| rec.guid);
-        if let Some(g) = found {
-            r = g.to_string();
+        let cur_ver = db.version();
+        if *index_ver != cur_ver || index.is_empty() {
+            index.clear();
+            for rec in db.all() {
+                if rec.asset_type == zengine_assets::AssetType::Texture
+                    && let Some(stem) = std::path::Path::new(&rec.path).file_stem().and_then(|s| s.to_str())
+                {
+                    index.entry(stem.to_ascii_lowercase()).or_insert_with(|| rec.guid.to_string());
+                }
+            }
+            *index_ver = cur_ver;
+        }
+        if let Some(g) = index.get(&name.to_ascii_lowercase()) {
+            r = g.clone();
         }
     }
     let tex = db.load_texture(&r);
@@ -2244,6 +2498,7 @@ fn resolve_inline_sprite(db: &mut AssetDatabase, name: &str) -> (Option<Arc<Text
     (tex, uv)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_text(
     n: &Node,
     tx: &UIText,
@@ -2251,13 +2506,16 @@ fn emit_text(
     out: &mut UiDrawData,
     comp_shadow: Option<(Color, Vec2)>,
     comp_outline: Option<(Color, Vec2)>,
-) {
+    sprite_index_ver: &mut u64,
+    sprite_index: &mut FastMap<String, String>,
+) -> Option<(Arc<FontAtlas>, bool)> {
     if tx.text.is_empty() || tx.font_size <= 0.5 {
-        return;
+        return None;
     }
     let world_scale = (n.world.a * n.world.d - n.world.b * n.world.c).abs().sqrt();
-    let px = (tx.font_size * n.scale * world_scale).round() as i32;
-    let Some(atlas) = FontLibrary::get().atlas(Some(db), &tx.font, px.max(6)) else { return };
+    let raw_px = (tx.font_size * n.scale * world_scale).round() as i32;
+    let px = if n.world_proj.is_some() { quantize_world_pixel_size(raw_px) } else { raw_px.max(6) };
+    let atlas = FontLibrary::get().atlas(Some(db), &tx.font, px)?;
     let k = tx.font_size / atlas.pixel_size as f32; // atlas pixels -> canvas units
     let line_h = atlas.line_height * k;
 
@@ -2267,6 +2525,7 @@ fn emit_text(
     let mut last_space: Option<usize> = None;
     let mut prev = 0u32;
     let max_w = if tx.wrap { n.size.x } else { 1e30 };
+    let mut missing_sprite = false;
 
     let wrap_line = |lines: &mut Vec<Vec<PlacedItem>>, pen: &mut f32, last_space: &mut Option<usize>| {
         let Some(line) = lines.last_mut() else { return };
@@ -2296,7 +2555,7 @@ fn emit_text(
                 prev = 0;
             }
             RichToken::Glyph { cp, color, size_scale, bold, italic } => {
-                let Some(gi) = atlas.glyph(cp).copied() else { continue };
+                let Some(gi) = atlas.glyph(cp) else { continue };
                 let sk = k * size_scale;
                 let adv = gi.advance * sk;
                 if prev != 0 {
@@ -2319,7 +2578,10 @@ fn emit_text(
                 if pen + sz > max_w && lines.last().is_some_and(|l| !l.is_empty()) {
                     wrap_line(&mut lines, &mut pen, &mut last_space);
                 }
-                let (tex, uv) = resolve_inline_sprite(db, &name);
+                let (tex, uv) = resolve_inline_sprite(db, &name, sprite_index_ver, sprite_index);
+                if tex.is_none() {
+                    missing_sprite = true;
+                }
                 if let Some(cur) = lines.last_mut() {
                     cur.push(PlacedItem::Sprite { tex, uv, x: pen, width: sz, height: sz, color });
                 }
@@ -2329,6 +2591,8 @@ fn emit_text(
         }
     }
 
+    // Snapshot atlas texture AFTER all lazy glyphs in this text have been rasterised.
+    let atlas_tex = atlas.current_texture();
     let total = line_h * lines.len() as f32;
     let (vert, horiz) = (tx.alignment / 3, tx.alignment % 3);
     let top = match vert {
@@ -2342,6 +2606,10 @@ fn emit_text(
     // Collect effect passes (shadow, then outline, then main pass).
     let shadow = if tx.shadow_enabled { Some((tx.shadow_color, tx.shadow_distance)) } else { comp_shadow };
     let outline = if tx.outline_enabled { Some((tx.outline_color, tx.outline_distance)) } else { comp_outline };
+    let shadow_lin = shadow.map(|(sc, sd)| (color_to_linear(apply_alpha(sc, n.alpha)), sd));
+    let outline_lin = outline.map(|(oc, od)| (color_to_linear(apply_alpha(oc, n.alpha)), od));
+    let mut last_color = tx.color;
+    let mut last_color_lin = color_to_linear(apply_alpha(tx.color, n.alpha));
 
     let emit_glyph_quad = |out: &mut UiDrawData,
                            cx0: f32,
@@ -2349,7 +2617,7 @@ fn emit_text(
                            cy_t: f32,
                            cy_b: f32,
                            gi: &GlyphInfo,
-                           color: Color,
+                           color_lin: [f32; 4],
                            italic: bool,
                            offset: Vec2| {
         let shear = if italic { (cy_t - cy_b) * 0.2 } else { 0.0 };
@@ -2365,7 +2633,7 @@ fn emit_text(
                 pt.y += oy;
             }
         }
-        add_quad(out, Some(atlas.texture.clone()), &p, gi.u0, gi.v0, gi.u1, gi.v1, apply_alpha(color, n.alpha), n.clip);
+        add_quad_linear(out, Some(atlas_tex.clone()), &p, gi.u0, gi.v0, gi.u1, gi.v1, color_lin, n.clip);
     };
 
     for (li, line) in lines.iter().enumerate() {
@@ -2379,7 +2647,7 @@ fn emit_text(
         let baseline = top + li as f32 * line_h + atlas.ascent * k;
 
         // 1. Shadow pass.
-        if let Some((sc, sd)) = shadow {
+        if let Some((sc, sd)) = shadow_lin {
             for item in line {
                 if let PlacedItem::Glyph { gi, x, cp, size_scale, italic, .. } = item
                     && *cp != ' ' as u32
@@ -2393,7 +2661,7 @@ fn emit_text(
         }
 
         // 2. Outline pass (4 diagonal offsets).
-        if let Some((oc, od)) = outline {
+        if let Some((oc, od)) = outline_lin {
             let offsets =
                 [Vec2::new(od.x, od.y), Vec2::new(-od.x, od.y), Vec2::new(od.x, -od.y), Vec2::new(-od.x, -od.y)];
             for item in line {
@@ -2418,12 +2686,26 @@ fn emit_text(
                     if *cp == ' ' as u32 {
                         continue;
                     }
+                    if *color != last_color {
+                        last_color = *color;
+                        last_color_lin = color_to_linear(apply_alpha(*color, n.alpha));
+                    }
                     let sk = k * *size_scale;
                     let (cx0, cx1) = (n.min.x + left + *x + gi.x0 * sk, n.min.x + left + *x + gi.x1 * sk);
                     let (cy_t, cy_b) = (y1 - (baseline + gi.y0 * sk), y1 - (baseline + gi.y1 * sk));
-                    emit_glyph_quad(out, cx0, cx1, cy_t, cy_b, gi, *color, *italic, Vec2::new(0.0, 0.0));
+                    emit_glyph_quad(out, cx0, cx1, cy_t, cy_b, gi, last_color_lin, *italic, Vec2::new(0.0, 0.0));
                     if *bold {
-                        emit_glyph_quad(out, cx0, cx1, cy_t, cy_b, gi, *color, *italic, Vec2::new(bold_dx, 0.0));
+                        emit_glyph_quad(
+                            out,
+                            cx0,
+                            cx1,
+                            cy_t,
+                            cy_b,
+                            gi,
+                            last_color_lin,
+                            *italic,
+                            Vec2::new(bold_dx, 0.0),
+                        );
                     }
                 }
                 PlacedItem::Sprite { tex, uv, x, width, height, color } => {
@@ -2448,4 +2730,5 @@ fn emit_text(
             }
         }
     }
+    Some((atlas, missing_sprite))
 }

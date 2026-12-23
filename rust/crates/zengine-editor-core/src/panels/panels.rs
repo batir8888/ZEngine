@@ -2228,6 +2228,7 @@ impl EditorApp {
                     TextureFormat::BasisNormal => "Basis Normal",
                     TextureFormat::BasisSingle => "Basis Single",
                     TextureFormat::Rgba16Float => "RGBA16F (HDR)",
+                    TextureFormat::R8 => "R8",
                     TextureFormat::Rgba8 => "RGBA8",
                 };
                 ui::text_disabled(&format!("{f}, {} mip levels", tex.mips.len()));

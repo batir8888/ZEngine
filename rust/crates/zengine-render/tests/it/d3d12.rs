@@ -1124,6 +1124,7 @@ fn the_renderer_presents_to_a_window_on_its_own_d3d12() {
             width: w,
             height: h,
             vertices: ui_column(8, h, [0.8, 0.2, 0.1, 1.0]),
+            indices: Vec::new(),
             batches: vec![UiBatch { first: 0, count: 6, texture: None, view: None, clip: None }],
         };
         r.begin_backbuffer([0.2, 0.3, 0.4, 1.0]);

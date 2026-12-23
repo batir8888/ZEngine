@@ -1305,7 +1305,7 @@ impl AudioSystem {
         let effective_paused = self.listener_paused && !src.ignore_listener_pause;
         let mut params = VoiceParams { volume: gain, pitch: src.pitch, paused: effective_paused, ..Default::default() };
         let mut rolloff_keys = Vec::new();
-        let rolloff_stamp = (scene.uid(), scene.family_version("AudioSource"));
+        let rolloff_stamp = (scene.uid(), scene.component_type_version::<AudioSource>());
         if src.rolloff_mode == 2 {
             parse_custom_rolloff(&src.custom_rolloff, &mut rolloff_keys);
         }
@@ -1452,7 +1452,7 @@ impl AudioSystem {
         let effective_paused = self.listener_paused && !src.ignore_listener_pause;
         let mut params = VoiceParams { volume: gain, pitch: src.pitch, paused: effective_paused, ..Default::default() };
         let mut rolloff_keys = Vec::new();
-        let rolloff_stamp = (scene.uid(), scene.family_version("AudioSource"));
+        let rolloff_stamp = (scene.uid(), scene.component_type_version::<AudioSource>());
         if src.rolloff_mode == 2 {
             parse_custom_rolloff(&src.custom_rolloff, &mut rolloff_keys);
         }
@@ -1806,7 +1806,7 @@ impl AudioSystem {
         // Sources: pre-normalize listener basis once per frame; compute `rel` and `distance` once per voice;
         // reuse scratch buffers and cached `custom_rolloff` keypoints.
         let basis = ListenerBasis::from_listener(&self.listener);
-        let source_stamp = (scene.uid(), scene.family_version("AudioSource"));
+        let source_stamp = (scene.uid(), scene.component_type_version::<AudioSource>());
         let inv_dt = 1.0 / dt;
         let min_ch_gain = self.config.min_channel_gain;
         let sos = self.config.speed_of_sound;

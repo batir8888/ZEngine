@@ -619,3 +619,52 @@ fn rect_and_screen_to_local() {
         ui.screen_to_local_point(&scene, &db, cam_canvas, Vec2::new(500.0, 1000.0), cam_go, 1000, 1000).unwrap();
     assert!(near(p_cam_top.x, 0.0) && near(p_cam_top.y, 250.0), "{p_cam_top:?}");
 }
+
+#[test]
+fn canvas_dirty_cache_and_r8_lazy_font_atlas() {
+    register_builtin_components();
+    let mut scene = Scene::new();
+    let mut db = AssetDatabase::new();
+
+    let canvas = scene.create("Canvas", None);
+    let (_, cv) = add::<Canvas>(&mut scene, canvas, "Canvas");
+    cv.scale_mode = CanvasScaleMode::ConstantPixelSize as i32;
+    add::<RectTransform>(&mut scene, canvas, "RectTransform");
+
+    let label = scene.create("Label", Some(canvas));
+    let (_, rt) = add::<RectTransform>(&mut scene, label, "RectTransform");
+    rt.size_delta = Vec2::new(300.0, 60.0);
+    let (tx_cid, tx) = add::<UIText>(&mut scene, label, "UIText");
+    tx.text = "Hello Привет".into();
+    tx.font_size = 22.0;
+
+    let mut ui = UiSystem::new();
+    let mut draw1 = UiDrawData::default();
+    ui.build_canvases(&scene, &mut db, 800, 600, &mut draw1);
+    assert_eq!(ui.canvas_rebuild_count(), 1);
+    assert!(!draw1.vertices.is_empty());
+    // Font atlas texture must be compact R8 with coverage in mips[0] and empty RGBA buffer.
+    let font_tex = draw1.batches.iter().find_map(|b| b.texture.as_ref()).expect("font batch");
+    assert_eq!(font_tex.format, zengine_assets::TextureFormat::R8);
+    assert!(font_tex.rgba.is_empty());
+    assert_eq!(font_tex.mips.len(), 1);
+    assert_eq!(font_tex.mips[0].len(), (font_tex.width * font_tex.height) as usize);
+
+    // Steady frame with no changes: must hit the cache without rebuilding layout/geometry.
+    let mut draw2 = UiDrawData::default();
+    ui.build_canvases(&scene, &mut db, 800, 600, &mut draw2);
+    assert_eq!(ui.canvas_rebuild_count(), 1);
+    assert_eq!(draw1.vertices.len(), draw2.vertices.len());
+    assert_eq!(draw1.batches.len(), draw2.batches.len());
+
+    // Mutating UIText bumps its column version and invalidates the cache on the next build.
+    scene.get_as_mut::<UIText>(tx_cid).unwrap().text = "Updated".into();
+    let mut draw3 = UiDrawData::default();
+    ui.build_canvases(&scene, &mut db, 800, 600, &mut draw3);
+    assert_eq!(ui.canvas_rebuild_count(), 2);
+    assert_ne!(draw3.vertices.len(), draw1.vertices.len());
+
+    // WorldSpace pixel quantization groups nearby pixel sizes into stable buckets.
+    assert_eq!(zengine_ui::font::quantize_world_pixel_size(31), zengine_ui::font::quantize_world_pixel_size(32));
+    assert_eq!(zengine_ui::font::quantize_world_pixel_size(63), zengine_ui::font::quantize_world_pixel_size(65));
+}

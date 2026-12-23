@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use zengine_assets::Texture;
 use zengine_assets::{UiBatch, UiDrawData, UiVertex};
@@ -49,6 +49,23 @@ pub struct DrawList {
     pub commands: Vec<DrawCommand>,
 }
 
+static SRGB_TO_LIN_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)));
+
+#[inline]
+fn srgb_to_linear_fast(c: f32) -> f32 {
+    if c <= 0.0 {
+        return 0.0;
+    }
+    if c >= 1.0 {
+        return if c == 1.0 { 1.0 } else { c.powf(2.2) };
+    }
+    let lut = &*SRGB_TO_LIN_LUT;
+    let scaled = c * 255.0;
+    let i = (scaled as usize).min(254);
+    let f = scaled - i as f32;
+    lut[i] + (lut[i + 1] - lut[i]) * f
+}
+
 impl DrawList {
     pub fn clear(&mut self) {
         self.vertices.clear();
@@ -56,31 +73,48 @@ impl DrawList {
         self.commands.clear();
     }
 
-    /// Appends the list to the UI renderer's triangle list, one batch per command (C++ UIDocument's
-    /// conversion). `linear`: colours are converted from sRGB to linear (game UI drawn into the HDR frame);
+    /// Appends the list to the UI renderer's indexed draw data, one batch per command.
+    /// `linear`: colours are converted from sRGB to linear (game UI drawn into the HDR frame);
     /// otherwise they stay gamma-space (editor UI, `Renderer::draw_ui_gamma`).
     pub fn append_to(&self, out: &mut UiDrawData, linear: bool) {
-        let lin = |c: f32| c.max(0.0).powf(2.2);
-        // Runs of vertices share a colour (a quad, a whole line of text): converted once per run.
-        let mut last = ([f32::NAN; 3], [0.0; 3]);
-        out.vertices.reserve(self.commands.iter().map(|c| c.index_count as usize).sum());
+        if self.commands.is_empty() || self.vertices.is_empty() {
+            return;
+        }
+        if !out.vertices.is_empty() && out.indices.is_empty() {
+            out.indices.extend(0..out.vertices.len() as u32);
+        }
+        let base_v = out.vertices.len() as u32;
+        out.vertices.reserve(self.vertices.len());
+        if linear {
+            // Runs of vertices share a colour (a quad, a whole line of text): converted once per run via LUT.
+            let mut last = ([f32::NAN; 3], [0.0; 3]);
+            for v in &self.vertices {
+                let rgb = [v.r, v.g, v.b];
+                if rgb != last.0 {
+                    last = (rgb, rgb.map(srgb_to_linear_fast));
+                }
+                out.vertices.push(UiVertex {
+                    pos: [v.x, v.y],
+                    uv: [v.u, v.v],
+                    color: [last.1[0], last.1[1], last.1[2], v.a],
+                });
+            }
+        } else {
+            for v in &self.vertices {
+                out.vertices.push(UiVertex { pos: [v.x, v.y], uv: [v.u, v.v], color: [v.r, v.g, v.b, v.a] });
+            }
+        }
+        let total_idx: usize = self.commands.iter().map(|c| c.index_count as usize).sum();
+        out.indices.reserve(total_idx);
+        out.batches.reserve(self.commands.len());
         for c in &self.commands {
             if c.index_count == 0 {
                 continue;
             }
-            let first = out.vertices.len() as u32;
-            for i in c.first_index..c.first_index + c.index_count {
-                let v = &self.vertices[self.indices[i as usize] as usize];
-                let mut color = [v.r, v.g, v.b, v.a];
-                if linear {
-                    let rgb = [v.r, v.g, v.b];
-                    if rgb != last.0 {
-                        last = (rgb, rgb.map(lin));
-                    }
-                    color = [last.1[0], last.1[1], last.1[2], v.a];
-                }
-                out.vertices.push(UiVertex { pos: [v.x, v.y], uv: [v.u, v.v], color });
-            }
+            let first = out.indices.len() as u32;
+            let start = c.first_index as usize;
+            let end = start + c.index_count as usize;
+            out.indices.extend(self.indices[start..end].iter().map(|&idx| base_v + idx));
             out.batches.push(UiBatch {
                 first,
                 count: c.index_count,
@@ -130,10 +164,6 @@ thread_local! {
 }
 
 fn atlas_for(font: &str, px: i32) -> Option<Arc<FontAtlas>> {
-    if !(font.is_empty() || font.starts_with("builtin:") || font.starts_with("file:")) {
-        // Resolved through the asset database on every use (the asset may move or get imported later).
-        return FontLibrary::get().atlas(None, &resolve_font(font), px);
-    }
     let generation = FontLibrary::generation();
     if let Some(hit) = LAST_ATLAS.with(|c| {
         let c = c.borrow();
@@ -152,7 +182,8 @@ fn atlas_for(font: &str, px: i32) -> Option<Arc<FontAtlas>> {
     let atlas = match hit {
         Some(a) => a,
         None => {
-            let atlas = FontLibrary::get().atlas(None, font, px);
+            let resolved = resolve_font(font);
+            let atlas = FontLibrary::get().atlas(None, &resolved, px);
             ATLASES.with(|a| a.borrow_mut().1.entry(font.to_string()).or_default().insert(px, atlas.clone()));
             atlas
         }
@@ -813,21 +844,102 @@ impl<'a> Painter<'a> {
         self.contour = pts;
     }
 
-    /// A soft drop shadow of the rounded rectangle `r`: `shadow` is offset x, offset y, blur and spread. Drawn as
-    /// rings of growing size and falling alpha (no blur pass), so it reads as soft at UI sizes.
+    /// A soft drop shadow of the rounded rectangle `r`: `shadow` is offset x, offset y, blur and spread.
+    /// Emits a solid core + 2-ring Gaussian-like fade strip (1 draw call, ~20x fewer vertices than 12 stacked AA
+    /// `fill_rect` passes) with matched `4 * (seg + 1)` contours across all rings.
     pub fn shadow(&mut self, r: Rect, radii: &[f32; 4], shadow: [f32; 4], c: Color) {
         let [dx, dy, blur, spread] = shadow;
-        let steps = (blur.max(0.0).ceil() as usize).clamp(1, 12);
+        let blur = blur.max(0.0);
         let base = Rect::new(r.x + dx - spread, r.y + dy - spread, r.w + spread * 2.0, r.h + spread * 2.0);
-        for i in 0..steps {
-            // Outermost ring first; each ring adds its share so the alpha builds up towards the box.
-            let grow = blur * (1.0 - (i as f32 + 0.5) / steps as f32);
-            let rr = Rect::new(base.x - grow, base.y - grow, base.w + grow * 2.0, base.h + grow * 2.0);
-            let rad = radii.map(|x| (x + grow + spread).max(0.0));
-            let mut ci = c;
-            ci.a = c.a / steps as f32;
-            self.fill_rect(rr, ci, Some(&rad));
+        if base.w <= 0.0 || base.h <= 0.0 {
+            return;
         }
+        if blur <= 0.5 {
+            let rad = radii.map(|x| (x + spread).max(0.0));
+            self.fill_rect(base, c, Some(&rad));
+            return;
+        }
+        let mut core_c = c;
+        core_c.a *= self.opacity;
+        if core_c.a <= 0.0 {
+            return;
+        }
+        let outer_rect = Rect::new(base.x - blur, base.y - blur, base.w + blur * 2.0, base.h + blur * 2.0);
+        if self.culled(outer_rect) {
+            return;
+        }
+        let inset = (blur * 0.25).min(base.w * 0.45).min(base.h * 0.45);
+        let mid_pad = blur * 0.45;
+        let inner_rect =
+            Rect::new(base.x + inset, base.y + inset, (base.w - inset * 2.0).max(0.0), (base.h - inset * 2.0).max(0.0));
+        let mid_rect = Rect::new(base.x - mid_pad, base.y - mid_pad, base.w + mid_pad * 2.0, base.h + mid_pad * 2.0);
+
+        let clamp_rad = |rect: Rect, delta: f32| {
+            let lim = rect.w.min(rect.h) * 0.5;
+            radii.map(|x| (x + spread + delta).clamp(0.0, lim))
+        };
+        let inner_rad = clamp_rad(inner_rect, -inset);
+        let mid_rad = clamp_rad(mid_rect, mid_pad);
+        let outer_rad = clamp_rad(outer_rect, blur);
+        let max_r = outer_rad.iter().copied().fold(0.0, f32::max);
+        let seg = segments_for(max_r * self.phys_scale()).clamp(2, 6);
+
+        let sample_ring = |rect: Rect, rad: [f32; 4], out: &mut Vec<Vec2>| {
+            out.clear();
+            let corners = [
+                (rect.x + rad[0], rect.y + rad[0], std::f32::consts::PI, 1.5 * std::f32::consts::PI, rad[0]),
+                (
+                    rect.right() - rad[1],
+                    rect.y + rad[1],
+                    1.5 * std::f32::consts::PI,
+                    2.0 * std::f32::consts::PI,
+                    rad[1],
+                ),
+                (rect.right() - rad[2], rect.bottom() - rad[2], 0.0, 0.5 * std::f32::consts::PI, rad[2]),
+                (rect.x + rad[3], rect.bottom() - rad[3], 0.5 * std::f32::consts::PI, std::f32::consts::PI, rad[3]),
+            ];
+            for (cx, cy, a0, a1, rr) in corners {
+                for s in 0..=seg {
+                    let a = a0 + (a1 - a0) * (s as f32 / seg as f32);
+                    out.push(Vec2::new(cx + a.cos() * rr, cy + a.sin() * rr));
+                }
+            }
+        };
+
+        let mut inner = std::mem::take(&mut self.contour);
+        let mut mid = std::mem::take(&mut self.contour2);
+        let mut outer = Vec::with_capacity((4 * (seg + 1)) as usize);
+        sample_ring(inner_rect, inner_rad, &mut inner);
+        sample_ring(mid_rect, mid_rad, &mut mid);
+        sample_ring(outer_rect, outer_rad, &mut outer);
+        let n = inner.len();
+        if n >= 3 {
+            self.emit(None);
+            let base_v = self.dl.vertices.len() as u32;
+            let c_inner = Color::rgba(core_c.r, core_c.g, core_c.b, core_c.a * 0.85);
+            let c_mid = Color::rgba(core_c.r, core_c.g, core_c.b, core_c.a * 0.30);
+            let c_outer = Color::rgba(core_c.r, core_c.g, core_c.b, 0.0);
+            for i in 0..n {
+                push_vertex(self.dl, self.transform.apply(inner[i]), 0.0, 0.0, c_inner);
+                push_vertex(self.dl, self.transform.apply(mid[i]), 0.0, 0.0, c_mid);
+                push_vertex(self.dl, self.transform.apply(outer[i]), 0.0, 0.0, c_outer);
+            }
+            let n32 = n as u32;
+            // Core polygon fan.
+            for i in 2..n32 {
+                self.dl.indices.extend_from_slice(&[base_v, base_v + (i - 1) * 3, base_v + i * 3]);
+            }
+            // Inner -> mid -> outer fade strips.
+            for i in 0..n32 {
+                let j = (i + 1) % n32;
+                let (i0, i1, i2) = (base_v + i * 3, base_v + i * 3 + 1, base_v + i * 3 + 2);
+                let (j0, j1, j2) = (base_v + j * 3, base_v + j * 3 + 1, base_v + j * 3 + 2);
+                self.dl.indices.extend_from_slice(&[i0, i1, j1, i0, j1, j0, i1, i2, j2, i1, j2, j1]);
+            }
+            self.finish();
+        }
+        self.contour = inner;
+        self.contour2 = mid;
     }
 
     /// Borders with per-side widths (left, top, right, bottom) and colours, following the corner radii.
@@ -1041,7 +1153,7 @@ impl<'a> Painter<'a> {
         }
         let c_ = &self.clip;
         let partial = b.x < c_.x || b.y < c_.y || b.right() > c_.right() || b.bottom() > c_.bottom();
-        let tex = atlas.texture.clone();
+        let tex = atlas.current_texture();
         self.emit(Some(&tex));
         for g in &t.glyphs {
             if partial

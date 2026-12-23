@@ -305,6 +305,8 @@ const UI_TEXTURE_SLOTS: usize = 8;
 const UI_SOLID: u32 = 255;
 /// Flag of a texture slot: the shader encodes what it samples ([`View::decoded`]).
 const UI_ENCODE: u32 = 256;
+/// Flag of a texture slot: single-channel `R8` coverage atlas (`float4(1, 1, 1, t.r)`).
+const UI_ALPHA_ONLY: u32 = 512;
 
 /// A [`UiVertex`] as the UI shader reads it: with the clip rectangle (target pixels: x0, y0, x1, y1) and the
 /// texture slot of its batch, so batches with different textures and clips share a draw.
@@ -336,7 +338,8 @@ pub struct UiDraw<V> {
 /// (empty, outside the vertices or clipped away).
 fn ui_clip(data: &UiDrawData, b: &UiBatch, width: u32, height: u32) -> Option<[u32; 4]> {
     let end = (b.first as usize).saturating_add(b.count as usize);
-    if b.count == 0 || end > data.vertices.len() {
+    let max_len = if data.indices.is_empty() { data.vertices.len() } else { data.indices.len() };
+    if b.count == 0 || end > max_len {
         return None;
     }
     let (sx, sy) = (width as f32 / data.width.max(1) as f32, height as f32 / data.height.max(1) as f32);
@@ -397,6 +400,8 @@ pub fn merge_ui_batches<V>(
         let Some([x0, y0, x1, y1]) = ui_clip(data, b, width, height) else { continue };
         let view = view_of(b);
         let encode = !srgb_target && view.as_ref().is_some_and(|v| v.2);
+        let alpha_only =
+            b.view.is_none() && b.texture.as_ref().is_some_and(|t| t.format == zengine_assets::TextureFormat::R8);
         let point = b.texture.as_ref().is_some_and(|t| t.filter_mode == 0);
         let fits = |d: &UiDraw<V>| {
             view.as_ref().is_none_or(|v| {
@@ -423,17 +428,26 @@ pub fn merge_ui_batches<V>(
                 }
             }
             None => UI_SOLID,
-        } | if encode { UI_ENCODE } else { 0 };
+        } | if encode { UI_ENCODE } else { 0 }
+            | if alpha_only { UI_ALPHA_ONLY } else { 0 };
         d.count += b.count;
         d.batches.end = i + 1;
         let clip = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
-        verts.extend(data.vertices[b.first as usize..][..b.count as usize].iter().map(|v| UiGpuVertex {
-            pos: v.pos,
-            uv: v.uv,
-            color: v.color,
-            clip,
-            slot,
-        }));
+        if data.indices.is_empty() {
+            verts.extend(data.vertices[b.first as usize..][..b.count as usize].iter().map(|v| UiGpuVertex {
+                pos: v.pos,
+                uv: v.uv,
+                color: v.color,
+                clip,
+                slot,
+            }));
+        } else {
+            let src = &data.vertices;
+            verts.extend(data.indices[b.first as usize..][..b.count as usize].iter().map(|&idx| {
+                let v = &src[idx as usize];
+                UiGpuVertex { pos: v.pos, uv: v.uv, color: v.color, clip, slot }
+            }));
+        }
     }
     merged
 }

@@ -4095,6 +4095,7 @@ dependencies = [
  "zengine-assets",
  "zengine-core",
  "zengine-math",
+ "zengine-platform",
  "zengine-scene",
 ]
 

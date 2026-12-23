@@ -2575,6 +2575,8 @@ float4 PSUI(UIOut i) : SV_Target {
         case 7: t = uiTex7.SampleGrad(samUI, i.uv, dx, dy); break;
         default: break;
     }
+    // Single-channel R8 font coverage atlas: white RGB with coverage in R -> alpha.
+    if ((i.slot & 512) != 0) t = float4(1.0, 1.0, 1.0, t.r);
     // A render target that reads decoded (OpenGL), drawn into a target that does not encode.
     if ((i.slot & 256) != 0) t.rgb = EncodeSrgb(t.rgb);
     return t * i.col;
