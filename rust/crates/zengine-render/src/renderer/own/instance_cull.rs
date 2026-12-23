@@ -193,7 +193,8 @@ impl<B: OwnBackend> InstanceCull<B> {
             list.set_pipeline(&self.pipelines.as_ref().expect("made").expand);
             list.set_constants(0, bytemuck::bytes_of(&params))?;
             list.set_resources(&[Bind::Buffer(&c.input, world_range)])?;
-            list.set_storage(&[Bind::Buffer(&c.expanded, exp_range)])?;
+            // Each batch writes its own `c.expanded` buffer; independent batches need no UAV barrier between them (G-12.1).
+            list.set_unordered_storage(&[Bind::Buffer(&c.expanded, exp_range)])?;
             list.dispatch(range.total.div_ceil(WORKGROUP), 1, 1);
             c.expanded_dirty = false;
         }

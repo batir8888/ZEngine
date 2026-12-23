@@ -391,7 +391,8 @@ impl<B: OwnBackend> Morphs<B> {
             let out_range = BufferRange { offset: 0, size: v_bytes, stride: 16 };
             list.set_constants(0, bytemuck::bytes_of(&d.params))?;
             list.set_resources(&[Bind::Buffer(&d.base, base_range), Bind::Buffer(&d.deltas, delta_range)])?;
-            list.set_storage(&[Bind::Buffer(&d.out, out_range)])?;
+            // Each morphed renderer writes to its own distinct output buffer (backlog G-12.1).
+            list.set_unordered_storage(&[Bind::Buffer(&d.out, out_range)])?;
             list.dispatch(d.params.vertex_count.div_ceil(64), 1, 1);
         }
         Ok(())
@@ -695,199 +696,313 @@ pub(in super::super) fn upload_mesh<B: OwnBackend>(
 
 /// Material constants and textures (once per material per view) plus cutout caster albedos.
 pub(super) type CutoutBinds<B> = FastMap<usize, (MaterialCb, Option<View>, <B as OwnBackend>::Sampler)>;
-pub(super) type MaterialMaps<B> = (FastMap<usize, MaterialBinds<B>>, CutoutBinds<B>);
+type MaterialMeta = (Weak<Material>, SmallVec<[Arc<Texture>; 4]>);
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn prepare_materials<B: OwnBackend>(
-    device: &B::Device,
-    db: &mut AssetDatabase,
-    textures: &mut Textures,
-    shaders: &mut ShaderLibrary,
-    shader_of: &mut FastMap<usize, Option<Arc<ShaderAsset>>>,
-    by_texture: &mut TextureSamplers<B>,
-    linear: B::Sampler,
-    cover: &Cover,
-    opaque: &[Item<'_>],
-    transparent: &[Item<'_>],
-    draws: &[Draw<'_, B>],
-    need_cutouts: bool,
-) -> Result<MaterialMaps<B>, String> {
-    // Material constants and textures, once per material per view.
-    let mut materials: FastMap<usize, MaterialBinds<B>> = FastMap::default();
-    for it in opaque.iter().chain(transparent) {
-        let key = Arc::as_ptr(it.mat) as usize;
-        if materials.contains_key(&key) {
-            continue;
+/// Persistent cache of resolved material bindings, cutout caster albedos, and the incremental GPU bindless material
+/// table (`t34`) across views and frames, invalidated when asset epoch, anisotropic settings, active render-texture
+/// target, or uploaded texture views change (backlog G-12.4).
+pub(super) struct MaterialCache<B: OwnBackend> {
+    epoch: (u64, i32, usize, u64),
+    initialized: bool,
+    pub(super) materials: FastMap<usize, MaterialBinds<B>>,
+    material_meta: FastMap<usize, MaterialMeta>,
+    pub(super) cutouts: CutoutBinds<B>,
+    cutout_weak: FastMap<usize, Weak<Material>>,
+    /// Incremental GPU bindless material table (`t34`) mirror and deduplicated view list for `list.use_texture`.
+    bindless_ids: FastMap<usize, u32>,
+    bindless_entries: Vec<crate::cb::BindlessMaterial>,
+    bindless_views: Vec<View>,
+    bindless_seen_views: FastSet<usize>,
+    bindless_uploaded: usize,
+    pending_bindless_mats: Vec<usize>,
+    pending_bindless_cutouts: Vec<usize>,
+}
+
+impl<B: OwnBackend> Default for MaterialCache<B> {
+    fn default() -> Self {
+        Self {
+            epoch: (0, 0, 0, 0),
+            initialized: false,
+            materials: FastMap::default(),
+            material_meta: FastMap::default(),
+            cutouts: FastMap::default(),
+            cutout_weak: FastMap::default(),
+            bindless_ids: FastMap::default(),
+            bindless_entries: Vec::new(),
+            bindless_views: Vec::new(),
+            bindless_seen_views: FastSet::default(),
+            bindless_uploaded: 0,
+            pending_bindless_mats: Vec::new(),
+            pending_bindless_cutouts: Vec::new(),
         }
-        let mat = &it.mat;
-        textures.streaming.hint = cover.hint(mat);
-        let mut cb = frame::material_cb(mat);
-        let mut views = Vec::new();
-        let mut sampler = linear;
-        let mut tex = |r: &str| -> Result<Option<(View, View, Arc<Texture>)>, String> {
-            if r.is_empty() {
-                return Ok(None);
-            }
-            let Some(t) = db.load_texture(r) else { return Ok(None) };
-            Ok(upload::<B>(device, textures, &t)?.map(|(v, linear)| (v, linear, t)))
-        };
-        if let Some((v, _, t)) = tex(&mat.albedo_map)? {
-            views.push((0, v));
-            cb.misc[3] = 1.0;
-            sampler = by_texture.get(device, &t)?;
-        }
-        if let Some((_, v, _)) = tex(&mat.metallic_roughness_map)? {
-            views.push((16, v));
-            cb.misc5[0] = 1.0;
-        }
-        if let Some((_, v, _)) = tex(&mat.occlusion_map)? {
-            views.push((17, v));
-            cb.misc5[1] = 1.0;
-        }
-        if let Some((v, _, _)) = tex(&mat.emission_map)? {
-            views.push((19, v));
-            cb.misc5[2] = 1.0;
-        }
-        if let Some((_, v, _)) = tex(&mat.normal_map)? {
-            views.push((2, v));
-            cb.misc3[..2].copy_from_slice(&[1.0, mat.normal_scale]);
-        }
-        // Detail maps, read raw: the colour's 0.5 grey is neutral.
-        if let Some((_, v, _)) = tex(&mat.detail_albedo_map)? {
-            views.push((8, v));
-            cb.misc5[3] = 1.0;
-        }
-        if let Some((_, v, _)) = tex(&mat.detail_normal_map)? {
-            views.push((9, v));
-            cb.misc3[2..].copy_from_slice(&[1.0, mat.detail_normal_scale]);
-        }
-        if let Some((_, v, _)) = tex(&mat.detail_mask)? {
-            views.push((10, v));
-            cb.misc2[3] = 1.0;
-        }
-        materials.insert(key, MaterialBinds { cb, views, sampler });
     }
-    // Cutout casters drop the pixels their albedo's alpha drops, with the levels the visible objects ask for.
-    textures.streaming.hint = StreamHint::Ignore;
-    let mut cutouts = FastMap::default();
-    if need_cutouts {
-        for d in draws
-            .iter()
-            .filter(|d| d.r.cast_shadows && d.mat.blend_mode == 1 && !d.r.shadow_proxy.as_ref().is_some_and(|p| p.2))
-        {
-            let key = Arc::as_ptr(d.mat) as usize;
-            if cutouts.contains_key(&key) {
+}
+
+impl<B: OwnBackend> MaterialCache<B> {
+    fn clear(&mut self) {
+        self.materials.clear();
+        self.material_meta.clear();
+        self.cutouts.clear();
+        self.cutout_weak.clear();
+        self.bindless_ids.clear();
+        self.bindless_entries.clear();
+        self.bindless_views.clear();
+        self.bindless_seen_views.clear();
+        self.bindless_uploaded = 0;
+        self.pending_bindless_mats.clear();
+        self.pending_bindless_cutouts.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare(
+        &mut self,
+        device: &B::Device,
+        db: &mut AssetDatabase,
+        textures: &mut Textures,
+        shaders: &mut ShaderLibrary,
+        shader_of: &mut FastMap<usize, Option<Arc<ShaderAsset>>>,
+        by_texture: &mut TextureSamplers<B>,
+        linear: B::Sampler,
+        cover: &Cover,
+        opaque: &[Item<'_>],
+        transparent: &[Item<'_>],
+        draws: &[Draw<'_, B>],
+        need_cutouts: bool,
+    ) -> Result<(), String> {
+        let resolve_epoch = db.resolve_epoch();
+        let global_aniso = by_texture.global_aniso;
+        let drawing_into = textures.drawing_into;
+        let key_epoch = (resolve_epoch, global_aniso, drawing_into, textures.views_version);
+        if !self.initialized || self.epoch != key_epoch {
+            self.clear();
+            self.initialized = true;
+        }
+        let streaming_on = textures.streaming.settings.is_some();
+
+        // Resolve any material not yet in the cache; cache hits skip `db.load_texture`, `upload`, and `material_cb`.
+        for it in opaque.iter().chain(transparent) {
+            let key = Arc::as_ptr(it.mat) as usize;
+            if let Some((weak, streamed)) = self.material_meta.get(&key)
+                && weak.strong_count() > 0
+            {
+                if streaming_on && !streamed.is_empty() {
+                    textures.streaming.hint = cover.hint(it.mat);
+                    for t in streamed {
+                        textures.streaming.request(t);
+                    }
+                }
                 continue;
             }
-            // A shader that can be used has its own caster or the built-in one for solid objects.
-            if Material::is_custom_shader(&d.mat.shader)
-                && let Some(s) = shader_of.entry(key).or_insert_with(|| shaders.load(db, &d.mat.shader))
-                && s.errors.is_empty()
-            {
-                continue;
-            }
-            let mut cb = frame::material_cb(d.mat);
-            let (mut albedo, mut sampler) = (None, linear);
-            if !d.mat.albedo_map.is_empty()
-                && let Some(t) = db.load_texture(&d.mat.albedo_map)
-                && let Some((v, _)) = upload::<B>(device, textures, &t)?
-            {
-                albedo = Some(v);
+            let mat = it.mat;
+            textures.streaming.hint = cover.hint(mat);
+            let mut cb = frame::material_cb(mat);
+            let mut views = Vec::new();
+            let mut streamed: SmallVec<[Arc<Texture>; 4]> = SmallVec::new();
+            let mut sampler = linear;
+            let mut tex = |r: &str| -> Result<Option<(View, View, Arc<Texture>)>, String> {
+                if r.is_empty() {
+                    return Ok(None);
+                }
+                let Some(t) = db.load_texture(r) else { return Ok(None) };
+                if t.streaming_mipmaps && !streamed.iter().any(|s| Arc::ptr_eq(s, &t)) {
+                    streamed.push(t.clone());
+                }
+                Ok(upload::<B>(device, textures, &t)?.map(|(v, linear)| (v, linear, t)))
+            };
+            if let Some((v, _, t)) = tex(&mat.albedo_map)? {
+                views.push((0, v));
                 cb.misc[3] = 1.0;
                 sampler = by_texture.get(device, &t)?;
             }
-            cutouts.insert(key, (cb, albedo, sampler));
+            if let Some((_, v, _)) = tex(&mat.metallic_roughness_map)? {
+                views.push((16, v));
+                cb.misc5[0] = 1.0;
+            }
+            if let Some((_, v, _)) = tex(&mat.occlusion_map)? {
+                views.push((17, v));
+                cb.misc5[1] = 1.0;
+            }
+            if let Some((v, _, _)) = tex(&mat.emission_map)? {
+                views.push((19, v));
+                cb.misc5[2] = 1.0;
+            }
+            if let Some((_, v, _)) = tex(&mat.normal_map)? {
+                views.push((2, v));
+                cb.misc3[..2].copy_from_slice(&[1.0, mat.normal_scale]);
+            }
+            // Detail maps, read raw: the colour's 0.5 grey is neutral.
+            if let Some((_, v, _)) = tex(&mat.detail_albedo_map)? {
+                views.push((8, v));
+                cb.misc5[3] = 1.0;
+            }
+            if let Some((_, v, _)) = tex(&mat.detail_normal_map)? {
+                views.push((9, v));
+                cb.misc3[2..].copy_from_slice(&[1.0, mat.detail_normal_scale]);
+            }
+            if let Some((_, v, _)) = tex(&mat.detail_mask)? {
+                views.push((10, v));
+                cb.misc2[3] = 1.0;
+            }
+            self.materials.insert(key, MaterialBinds { cb, views, sampler });
+            self.material_meta.insert(key, (Arc::downgrade(mat), streamed));
+            self.pending_bindless_mats.push(key);
         }
-    }
-    textures.streaming.hint = StreamHint::Full;
-    Ok((materials, cutouts))
-}
 
-/// Map from material pointer key to table index, and byte range of the uploaded material table (`t34`).
-pub(super) type BindlessTable = (FastMap<usize, u32>, BufferRange);
-
-/// Builds and uploads the GPU material table (`t34`) for bindless built-in draws (main pass, lightmapped pass, and
-/// cutout shadow casters), transitioning and retaining all referenced texture and lightmap-atlas views on `list` before
-/// any render pass begins.
-pub(super) fn build_bindless_table<B: OwnBackend>(
-    device: &B::Device,
-    list: &mut B::CommandList,
-    white: &B::View,
-    materials: &FastMap<usize, MaterialBinds<B>>,
-    cutouts: &CutoutBinds<B>,
-    lm_atlases: &[View],
-    table_buf: &mut Option<B::Buffer>,
-) -> Result<Option<BindlessTable>, String> {
-    let Some(white_idx) = device.bindless_index(white) else {
-        return Ok(None);
-    };
-    list.use_texture(white);
-    for atlas in lm_atlases {
-        let own_v = atlas.as_own::<B>().ok_or("a texture of another renderer")?;
-        if device.bindless_index(own_v).is_some() {
-            list.use_texture(own_v);
-        }
-    }
-    let mut entries: Vec<crate::cb::BindlessMaterial> = Vec::with_capacity(materials.len() + cutouts.len());
-    let mut ids: FastMap<usize, u32> = FastMap::default();
-    for (&mat_key, mb) in materials {
-        let mut tex0 = [white_idx; 4];
-        let mut tex1 = [white_idx; 4];
-        let mut ok = true;
-        for (reg, v) in &mb.views {
-            let own_v = v.as_own::<B>().ok_or("a texture of another renderer")?;
-            let Some(idx) = device.bindless_index(own_v) else {
-                ok = false;
-                break;
-            };
-            list.use_texture(own_v);
-            match *reg {
-                0 => tex0[0] = idx,
-                2 => tex0[1] = idx,
-                16 => tex0[2] = idx,
-                17 => tex0[3] = idx,
-                19 => tex1[0] = idx,
-                8 => tex1[1] = idx,
-                9 => tex1[2] = idx,
-                10 => tex1[3] = idx,
-                _ => {}
+        // Cutout casters drop the pixels their albedo's alpha drops, with the levels the visible objects ask for.
+        textures.streaming.hint = StreamHint::Ignore;
+        if need_cutouts {
+            for d in draws.iter().filter(|d| {
+                d.r.cast_shadows && d.mat.blend_mode == 1 && !d.r.shadow_proxy.as_ref().is_some_and(|p| p.2)
+            }) {
+                let key = Arc::as_ptr(d.mat) as usize;
+                // A shader that can be used has its own caster or the built-in one for solid objects.
+                if Material::is_custom_shader(&d.mat.shader)
+                    && let Some(s) = shader_of.entry(key).or_insert_with(|| shaders.load(db, &d.mat.shader))
+                    && s.errors.is_empty()
+                {
+                    self.cutouts.remove(&key);
+                    self.cutout_weak.remove(&key);
+                    continue;
+                }
+                if self.cutout_weak.get(&key).is_some_and(|w| w.strong_count() > 0) {
+                    continue;
+                }
+                let mut cb = frame::material_cb(d.mat);
+                let (mut albedo, mut sampler) = (None, linear);
+                if !d.mat.albedo_map.is_empty()
+                    && let Some(t) = db.load_texture(&d.mat.albedo_map)
+                    && let Some((v, _)) = upload::<B>(device, textures, &t)?
+                {
+                    albedo = Some(v);
+                    cb.misc[3] = 1.0;
+                    sampler = by_texture.get(device, &t)?;
+                }
+                self.cutouts.insert(key, (cb, albedo, sampler));
+                self.cutout_weak.insert(key, Arc::downgrade(d.mat));
+                self.pending_bindless_cutouts.push(key);
             }
         }
-        if !ok {
-            continue;
-        }
-        ids.insert(mat_key, entries.len() as u32);
-        entries.push(crate::cb::BindlessMaterial { cb: mb.cb, tex0, tex1 });
+        textures.streaming.hint = StreamHint::Full;
+        // Record post-upload `views_version` so textures uploaded during this prepare don't invalidate the next view.
+        self.epoch = (resolve_epoch, global_aniso, drawing_into, textures.views_version);
+        Ok(())
     }
-    for (&mat_key, (cb, albedo, _)) in cutouts {
-        if ids.contains_key(&mat_key) {
-            continue;
+
+    pub(super) fn bindless_ids(&self) -> &FastMap<usize, u32> {
+        &self.bindless_ids
+    }
+
+    /// Incrementally updates and uploads the GPU material table (`t34`) for bindless built-in draws, transitioning and
+    /// retaining all referenced texture and lightmap-atlas views on `list` before any render pass begins. On steady-state
+    /// frames this avoids both rebuilding `FastMap`/`Vec` and calling `list.write_buffer` (backlog G-12.4).
+    pub(super) fn sync_bindless_table(
+        &mut self,
+        device: &B::Device,
+        list: &mut B::CommandList,
+        white: &B::View,
+        lm_atlases: &[View],
+        table_buf: &mut Option<B::Buffer>,
+    ) -> Result<Option<BufferRange>, String> {
+        let Some(white_idx) = device.bindless_index(white) else {
+            return Ok(None);
+        };
+        list.use_texture(white);
+        for atlas in lm_atlases {
+            let own_v = atlas.as_own::<B>().ok_or("a texture of another renderer")?;
+            if device.bindless_index(own_v).is_some() {
+                list.use_texture(own_v);
+            }
         }
-        let mut tex0 = [white_idx; 4];
-        if let Some(v) = albedo {
+
+        // Append any newly cached materials / cutouts into the GPU table mirror.
+        if !self.pending_bindless_mats.is_empty() {
+            for mat_key in self.pending_bindless_mats.drain(..) {
+                if self.bindless_ids.contains_key(&mat_key) {
+                    continue;
+                }
+                let Some(mb) = self.materials.get(&mat_key) else { continue };
+                let mut tex0 = [white_idx; 4];
+                let mut tex1 = [white_idx; 4];
+                let mut ok = true;
+                for (reg, v) in &mb.views {
+                    let own_v = v.as_own::<B>().ok_or("a texture of another renderer")?;
+                    let Some(idx) = device.bindless_index(own_v) else {
+                        ok = false;
+                        break;
+                    };
+                    let ptr = Arc::as_ptr(own_v) as usize;
+                    if self.bindless_seen_views.insert(ptr) {
+                        self.bindless_views.push(v.clone());
+                    }
+                    match *reg {
+                        0 => tex0[0] = idx,
+                        2 => tex0[1] = idx,
+                        16 => tex0[2] = idx,
+                        17 => tex0[3] = idx,
+                        19 => tex1[0] = idx,
+                        8 => tex1[1] = idx,
+                        9 => tex1[2] = idx,
+                        10 => tex1[3] = idx,
+                        _ => {}
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                self.bindless_ids.insert(mat_key, self.bindless_entries.len() as u32);
+                self.bindless_entries.push(crate::cb::BindlessMaterial { cb: mb.cb, tex0, tex1 });
+            }
+        }
+        if !self.pending_bindless_cutouts.is_empty() {
+            for mat_key in self.pending_bindless_cutouts.drain(..) {
+                if self.bindless_ids.contains_key(&mat_key) {
+                    continue;
+                }
+                let Some((cb, albedo, _)) = self.cutouts.get(&mat_key) else { continue };
+                let mut tex0 = [white_idx; 4];
+                if let Some(v) = albedo {
+                    let own_v = v.as_own::<B>().ok_or("a texture of another renderer")?;
+                    let Some(idx) = device.bindless_index(own_v) else {
+                        continue;
+                    };
+                    let ptr = Arc::as_ptr(own_v) as usize;
+                    if self.bindless_seen_views.insert(ptr) {
+                        self.bindless_views.push(v.clone());
+                    }
+                    tex0[0] = idx;
+                }
+                self.bindless_ids.insert(mat_key, self.bindless_entries.len() as u32);
+                self.bindless_entries.push(crate::cb::BindlessMaterial { cb: *cb, tex0, tex1: [white_idx; 4] });
+            }
+        }
+        if self.bindless_entries.is_empty() {
+            return Ok(None);
+        }
+
+        // Transition & retain every unique referenced bindless texture view on this command list.
+        for v in &self.bindless_views {
             let own_v = v.as_own::<B>().ok_or("a texture of another renderer")?;
-            let Some(idx) = device.bindless_index(own_v) else {
-                continue;
-            };
             list.use_texture(own_v);
-            tex0[0] = idx;
         }
-        ids.insert(mat_key, entries.len() as u32);
-        entries.push(crate::cb::BindlessMaterial { cb: *cb, tex0, tex1: [white_idx; 4] });
+
+        let stride = size_of::<crate::cb::BindlessMaterial>() as u64;
+        let total_bytes = self.bindless_entries.len() as u64 * stride;
+        let need_alloc = table_buf.as_ref().is_none_or(|b| b.size() < total_bytes);
+        if need_alloc {
+            let size = total_bytes.next_power_of_two().max(4096);
+            *table_buf = Some(device.create_buffer(size, BufferUsage::READ)?);
+            self.bindless_uploaded = 0;
+        }
+        if self.bindless_uploaded < self.bindless_entries.len() {
+            let buf = table_buf.as_ref().expect("made");
+            let offset = self.bindless_uploaded as u64 * stride;
+            let tail: &[u8] = bytemuck::cast_slice(&self.bindless_entries[self.bindless_uploaded..]);
+            list.write_buffer(buf, offset, tail)?;
+            self.bindless_uploaded = self.bindless_entries.len();
+        }
+        let range = BufferRange { offset: 0, size: total_bytes, stride: stride as u32 };
+        Ok(Some(range))
     }
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    let bytes: &[u8] = bytemuck::cast_slice(&entries);
-    if table_buf.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
-        let size = (bytes.len() as u64).next_power_of_two().max(4096);
-        *table_buf = Some(device.create_buffer(size, BufferUsage::READ)?);
-    }
-    let buf = table_buf.as_ref().expect("made");
-    list.write_buffer(buf, 0, bytes)?;
-    let range =
-        BufferRange { offset: 0, size: bytes.len() as u64, stride: size_of::<crate::cb::BindlessMaterial>() as u32 };
-    Ok(Some((ids, range)))
 }
 
 #[cfg(test)]

@@ -270,7 +270,7 @@ pub(super) fn pick_and_sort_items<'a, B: OwnBackend>(
     visible: &[bool],
     vp: &ViewParams<'_>,
     lod_hidden: &FastSet<ObjectId>,
-    left_out: &[ObjectId],
+    left_out: &FastSet<ObjectId>,
     streaming: bool,
     height: u32,
     db: &mut AssetDatabase,
@@ -295,7 +295,7 @@ pub(super) fn pick_and_sort_items<'a, B: OwnBackend>(
                 || hidden.is_some_and(|h| h.contains(&r.go))
                 || (r.static_flags & vp.static_flags) != vp.static_flags
                 || (!lod_hidden.is_empty() && lod_hidden.contains(&r.go))
-                || left_out.contains(&r.go)
+                || (!left_out.is_empty() && left_out.contains(&r.go))
             {
                 continue;
             }

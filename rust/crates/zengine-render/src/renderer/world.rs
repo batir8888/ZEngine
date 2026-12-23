@@ -129,7 +129,7 @@ pub struct RenderWorld {
     pub scene_uid: u64,
     pub settings: SceneSettings,
     /// Unready terrains / skinned renderers skipped during this update.
-    pub left_out: Vec<ObjectId>,
+    pub left_out: FastSet<ObjectId>,
     /// Object names by id, populated only while Frame Debugger capture is active.
     pub names: FastMap<ObjectId, String>,
     /// Entity instance batches (incrementally synced on `move_instances`).

@@ -153,6 +153,8 @@ pub(super) struct ScenePass<B: OwnBackend> {
     cells: Option<B::Buffer>,
     /// Bindless material table (`t34`), grown as needed.
     material_table: Option<B::Buffer>,
+    /// Persistent cache of resolved materials, cutout casters, and bindless `t34` entries (backlog G-12.4).
+    material_cache: resources::MaterialCache<B>,
     cascades: Option<ShadowMap<B>>,
     local: Option<ShadowMap<B>>,
     /// The lights that had local shadow slices, per GI view, and the light each slice held.
@@ -279,6 +281,7 @@ impl<B: OwnBackend> ScenePass<B> {
             grid: LightGrid::default(),
             cells: None,
             material_table: None,
+            material_cache: resources::MaterialCache::default(),
             cascades: None,
             local: None,
             holders: FastMap::default(),
@@ -458,7 +461,7 @@ impl<B: OwnBackend> State<B> {
         list: &mut B::CommandList,
         vp: &ViewParams,
         lighting_data: &str,
-    ) -> Result<Vec<ObjectId>, String> {
+    ) -> Result<FastSet<ObjectId>, String> {
         let items_start = std::time::Instant::now();
         let mut stage = items_start;
         let default_mat = db.load_material("builtin:Default").ok_or("no default material")?;
@@ -526,7 +529,7 @@ impl<B: OwnBackend> State<B> {
                 terrain_info.insert((t.tile_group.clone(), t.tile_x, t.tile_z), lod);
             }
         }
-        let mut left_out = Vec::new();
+        let mut left_out = FastSet::default();
         let mut palette = Vec::new();
         pass.morphs.update += 1;
         for (i, kind) in deformed {
@@ -567,7 +570,7 @@ impl<B: OwnBackend> State<B> {
                 DrawKind::Mesh => true,
             };
             if !drawn {
-                left_out.push(draw_list[i].go);
+                left_out.insert(draw_list[i].go);
             }
         }
         let update = pass.morphs.update;
@@ -941,7 +944,7 @@ impl<B: OwnBackend> State<B> {
 
         // ---- materials, sprites, particles, visual effects
         pass.by_texture.set_global_aniso(vp.config.anisotropic_filtering);
-        let (materials, cutouts) = resources::prepare_materials(
+        pass.material_cache.prepare(
             device,
             db,
             textures,
@@ -987,23 +990,20 @@ impl<B: OwnBackend> State<B> {
         let custom_samplers =
             CustomSamplers { linear: pass.linear, compare: pass.compare, point: pass.point, clamped: pass.clamped };
         let white = pass.white.as_own::<B>().expect("white");
-        let bindless_table = if bindless_on && pass.mesh_inst_bindless.is_some() {
-            resources::build_bindless_table(
+        let material_range = if bindless_on && pass.mesh_inst_bindless.is_some() {
+            pass.material_cache.sync_bindless_table(
                 device,
                 &mut list,
                 white.as_ref(),
-                &materials,
-                &cutouts,
                 pass.lightmaps.atlases(),
                 &mut pass.material_table,
             )?
         } else {
             None
         };
-        let (material_ids, material_range) = match bindless_table {
-            Some((ids, range)) => (Some(ids), Some(range)),
-            None => (None, None),
-        };
+        let material_ids = material_range.map(|_| pass.material_cache.bindless_ids());
+        let materials = &pass.material_cache.materials;
+        let cutouts = &pass.material_cache.cutouts;
         let shadows_cx = ShadowContext::<B> {
             shadow: &pass.shadow,
             shadow_cutout: &pass.shadow_cutout,
@@ -1014,9 +1014,9 @@ impl<B: OwnBackend> State<B> {
             shadow_skinned: &pass.shadow_skinned,
             shadow_cutout_skinned: &pass.shadow_cutout_skinned,
             white: white.as_ref(),
-            cutouts: &cutouts,
+            cutouts,
             material_table: pass.material_table.as_ref().zip(material_range),
-            material_ids: material_ids.as_ref(),
+            material_ids,
             custom_samplers,
             black: custom_black.as_own::<B>().ok_or("a texture of another renderer")?.as_ref(),
             time: vp.time,
@@ -1085,7 +1085,7 @@ impl<B: OwnBackend> State<B> {
             &draws,
             draw_list,
             &pass.orders,
-            &cutouts,
+            cutouts,
             &shadows_cx,
             &cascades,
             &local_vp,
@@ -1343,7 +1343,7 @@ impl<B: OwnBackend> State<B> {
             shadow_cutout_lm: &pass.shadow_cutout_lm,
             shadow_skinned: &pass.shadow_skinned,
             shadow_cutout_skinned: &pass.shadow_cutout_skinned,
-            cutouts: &cutouts,
+            cutouts,
             sky: &pass.sky,
             samplers: custom_samplers,
             white: &pass.white,
@@ -1386,8 +1386,8 @@ impl<B: OwnBackend> State<B> {
             transparent_items,
             &lod.fade,
             &cover,
-            &materials,
-            material_ids.as_ref(),
+            materials,
+            material_ids,
             &scene_views,
             &forward_targets,
             &forward_programs,

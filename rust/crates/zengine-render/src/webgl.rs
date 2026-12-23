@@ -1238,6 +1238,15 @@ impl Device {
         })
     }
 
+    /// Plays `lists` in order (backlog G-12.2).
+    pub fn submit_many(&self, lists: Vec<CommandList>) -> Result<u64, String> {
+        let mut last = self.last_submitted_fence();
+        for list in lists {
+            last = self.submit(list)?;
+        }
+        Ok(last)
+    }
+
     /// Plays `list` and fences it: the value [`Device::reached`] takes. An error the list met comes out here.
     pub fn submit(&self, mut list: CommandList) -> Result<u64, String> {
         if let Some(e) = list.error.take() {

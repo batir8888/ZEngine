@@ -745,6 +745,8 @@ struct Submitted {
     ring_end: u64,
 }
 
+const ZERO_BUFFER_SIZE: u64 = 256 * 1024;
+
 /// The device's state shared with its lists and views.
 struct Inner {
     device: ID3D12Device,
@@ -769,6 +771,8 @@ struct Inner {
     null_srv: CpuDescriptor,
     /// A null storage view.
     null_uav: CpuDescriptor,
+    /// Persistent device-local zeroed buffer for GPU-side `clear_buffer` (`CopyBufferRegion`, backlog G-12.3).
+    zero_buffer: ID3D12Resource,
     /// Below resource binding tier 3 every entry of a table must be valid, not only the ones shaders read.
     full_tables: bool,
     /// Ray tracing tier 1.1: ray queries in compute kernels, acceleration structures.
@@ -1135,12 +1139,21 @@ impl Device {
                 D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
                 size_of::<D3D12_DISPATCH_ARGUMENTS>() as u32,
             )?;
+            // D3D12 guarantees newly committed DEFAULT-heap buffers start zero-initialized; stays read-only.
+            let zero_buffer = buffer_with_flags(
+                &device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                ZERO_BUFFER_SIZE,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_NONE,
+            )?;
             let inner = Inner {
                 rtv_heap: CpuHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
                 dsv_heap: CpuHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV),
                 srv_heap,
                 null_srv,
                 null_uav,
+                zero_buffer,
                 draw_indexed_signature,
                 draw_indexed_pairs_signature,
                 dispatch_signature,
@@ -1701,7 +1714,7 @@ impl Device {
         // SAFETY: the description points into the code and the root signature, alive for the call.
         let state = unsafe { check("compute pipeline", self.inner.device.CreateComputePipelineState(&desc))? };
         let topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-        Ok(Pipeline { state, compute: true, strides: Vec::new(), topology, _device: self.inner.clone() })
+        Ok(Pipeline { state, compute: true, strides: SmallVec::new(), topology, _device: self.inner.clone() })
     }
 
     /// Bytes of the adapter's local memory this process uses, as the OS counts them (0: unknown).
@@ -1828,10 +1841,10 @@ impl Device {
                 pipeline: None,
                 compute: false,
                 topology: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-                strides: Vec::new(),
+                strides: SmallVec::new(),
                 ring_end: 0,
-                last_srvs: [Vec::new(), Vec::new()],
-                last_uavs: [Vec::new(), Vec::new()],
+                last_srvs: [SmallVec::new(), SmallVec::new()],
+                last_uavs: [SmallVec::new(), SmallVec::new()],
                 last_samplers: [(0, [0; SAMPLER_SLOTS as usize]); 2],
                 buffer_states: zengine_core::FastMap::default(),
                 vertex_buffers: Vec::new(),
@@ -1841,7 +1854,8 @@ impl Device {
                 pending_barriers: Vec::new(),
                 pending_barrier_keys: SmallVec::new(),
                 storage: [false; 2],
-                uav_written: false,
+                bound_uavs: [SmallVec::new(), SmallVec::new()],
+                uav_dirty: SmallVec::new(),
             })
         }
     }
@@ -1873,6 +1887,70 @@ impl Device {
             in_flight.len().checked_sub(MAX_IN_FLIGHT + 1).map(|n| in_flight[n].0)
         };
         // Without a window nothing else paces the CPU: it waits here for the GPU to come within reach.
+        if let Some(oldest) = ahead {
+            i.wait(oldest)?;
+        }
+        Ok(value)
+    }
+
+    /// Closes and submits `lists` in order in a single `ExecuteCommandLists` + fence signal (backlog G-12.2).
+    pub fn submit_many(&self, mut lists: Vec<CommandList>) -> Result<u64, String> {
+        if lists.is_empty() {
+            return Ok(self.last_submitted_fence());
+        }
+        if lists.len() == 1 {
+            return self.submit(lists.pop().expect("one list"));
+        }
+        let i = &self.inner;
+        i.retire();
+        let mut raw: SmallVec<[Option<ID3D12CommandList>; 8]> = SmallVec::with_capacity(lists.len());
+        // SAFETY: each list's resources stay alive in `in_flight` until the fence passes the value signalled below.
+        unsafe {
+            let last_idx = lists.len() - 1;
+            for (idx, list) in lists.iter_mut().enumerate() {
+                if idx < last_idx {
+                    // Buffers decay to COMMON only at `ExecuteCommandLists` end, not between lists in one batch.
+                    for (&key, (res, state)) in &mut list.buffer_states {
+                        if *state != D3D12_RESOURCE_STATE_COMMON {
+                            if list.pending_barrier_keys.contains(&key) {
+                                // Flush conflicting pending barriers before decaying this buffer.
+                                if !list.pending_barriers.is_empty() {
+                                    list.list.ResourceBarrier(&list.pending_barriers);
+                                    list.pending_barriers.clear();
+                                    list.pending_barrier_keys.clear();
+                                }
+                            }
+                            list.pending_barriers.push(transition(res, 0, *state, D3D12_RESOURCE_STATE_COMMON));
+                            list.pending_barrier_keys.push(key);
+                            *state = D3D12_RESOURCE_STATE_COMMON;
+                        }
+                    }
+                }
+                list.flush_barriers();
+                check("closing a command list", list.list.Close())?;
+                raw.push(Some(check("command list", list.list.cast::<ID3D12CommandList>())?));
+            }
+            i.queue.ExecuteCommandLists(&raw);
+        }
+        let value = i.signal()?;
+        let ahead = {
+            let mut in_flight = i.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            for list in lists {
+                in_flight.push((
+                    value,
+                    Submitted {
+                        allocator: list.allocator,
+                        list: list.list,
+                        uploads: list.uploads,
+                        _keep: list.keep,
+                        _textures: list.textures,
+                        _bindless: list.bindless_slots,
+                        ring_end: list.ring_end,
+                    },
+                ));
+            }
+            in_flight.len().checked_sub(MAX_IN_FLIGHT + 1).map(|n| in_flight[n].0)
+        };
         if let Some(oldest) = ahead {
             i.wait(oldest)?;
         }
@@ -2167,13 +2245,44 @@ impl Swapchain {
     }
 }
 
+/// UAV resource bound in a slot, for per-resource UAV barrier tracking (backlog G-12.1).
+#[derive(Clone)]
+struct UavBound {
+    key: usize,
+    resource: ID3D12Resource,
+    /// Texture subresource range `(mip_start, mip_end, layer_start, layer_end)`; `None` for buffers.
+    sub: Option<(u32, u32, u32, u32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UavDirty {
+    key: usize,
+    sub: Option<(u32, u32, u32, u32)>,
+}
+
+#[inline]
+fn sub_overlaps(a: Option<(u32, u32, u32, u32)>, b: Option<(u32, u32, u32, u32)>) -> bool {
+    match (a, b) {
+        (Some((am0, am1, al0, al1)), Some((bm0, bm1, bl0, bl1))) => am0 < bm1 && bm0 < am1 && al0 < bl1 && bl0 < al1,
+        _ => true,
+    }
+}
+
+#[inline]
+fn sub_contained_in(inner: Option<(u32, u32, u32, u32)>, outer: (u32, u32, u32, u32)) -> bool {
+    match inner {
+        Some((m0, m1, l0, l1)) => m0 >= outer.0 && m1 <= outer.1 && l0 >= outer.2 && l1 <= outer.3,
+        None => true,
+    }
+}
+
 /// Shaders and fixed-function state for draws or dispatches; see [`Device::create_render_pipeline`] and
 /// [`Device::create_compute_pipeline`].
 pub struct Pipeline {
     state: ID3D12PipelineState,
     compute: bool,
-    /// Of each vertex buffer slot.
-    strides: Vec<u32>,
+    /// Of each vertex buffer slot (inline for <= 8 slots, avoiding heap clones in `set_pipeline`, backlog G-12.5).
+    strides: SmallVec<[u32; 8]>,
     topology: D3D_PRIMITIVE_TOPOLOGY,
     _device: Arc<Inner>,
 }
@@ -2314,17 +2423,17 @@ pub struct CommandList {
     compute: bool,
     topology: D3D_PRIMITIVE_TOPOLOGY,
     /// Vertex buffer strides of the graphics pipeline.
-    strides: Vec<u32>,
+    strides: SmallVec<[u32; 8]>,
     /// See [`Submitted::ring_end`].
     ring_end: u64,
     /// The last texture table of draws and of dispatches, to reuse it.
-    last_srvs: [Vec<[u64; 4]>; 2],
+    last_srvs: [SmallVec<[[u64; 4]; 32]>; 2],
     /// The last storage table of draws and of dispatches, to reuse it.
-    last_uavs: [Vec<[u64; 4]>; 2],
+    last_uavs: [SmallVec<[[u64; 4]; UAV_SLOTS as usize]>; 2],
     /// The last sampler table of draws and of dispatches (count, ids).
     last_samplers: [(usize, [u32; SAMPLER_SLOTS as usize]); 2],
     /// Buffers decay to the common state when a list ends, so each list tracks them from there.
-    buffer_states: zengine_core::FastMap<usize, D3D12_RESOURCE_STATES>,
+    buffer_states: zengine_core::FastMap<usize, (ID3D12Resource, D3D12_RESOURCE_STATES)>,
     /// Address and size of each vertex buffer slot, set before the next draw when `vertex_dirty`.
     vertex_buffers: Vec<Option<(u64, u32)>>,
     vertex_dirty: bool,
@@ -2335,10 +2444,12 @@ pub struct CommandList {
     /// Batched resource barriers flushed together before the next GPU command (backlog G-13.3).
     pending_barriers: Vec<D3D12_RESOURCE_BARRIER>,
     pending_barrier_keys: SmallVec<[usize; 16]>,
-    /// Storage is bound for draws, for dispatches.
+    /// Ordered storage is bound for draws, for dispatches.
     storage: [bool; 2],
-    /// A draw or dispatch with storage ran since the last UAV barrier.
-    uav_written: bool,
+    /// Currently bound UAV resources for draws (`[0]`) and dispatches (`[1]`).
+    bound_uavs: [SmallVec<[UavBound; UAV_SLOTS as usize]>; 2],
+    /// UAV resources written since their last UAV barrier or state transition (backlog G-12.1).
+    uav_dirty: SmallVec<[UavDirty; 16]>,
     /// Last, see [`Inner::teardown`].
     inner: Arc<Inner>,
 }
@@ -2377,6 +2488,7 @@ impl CommandList {
         let mut states = tex.states.lock().unwrap_or_else(|e| e.into_inner());
         let whole = mips.len() as u32 == tex.desc.mips
             && (tex.desc.dimension == Dimension::D3 || layers.len() as u32 == tex.desc.layers);
+        let (m0, m1, l0, l1) = (mips.start, mips.end, layers.start, layers.end);
         let mut pushed = false;
         if whole && states.iter().all(|&s| s == states[0]) {
             if states[0] != to {
@@ -2416,6 +2528,13 @@ impl CommandList {
         drop(states);
         if pushed {
             self.pending_barrier_keys.push(tex_key);
+            if to != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && !self.uav_dirty.is_empty() {
+                if whole {
+                    self.uav_dirty.retain(|d| d.key != tex_key);
+                } else {
+                    self.uav_dirty.retain(|d| !(d.key == tex_key && sub_contained_in(d.sub, (m0, m1, l0, l1))));
+                }
+            }
         }
         self.retain_texture(tex);
     }
@@ -2515,8 +2634,9 @@ impl CommandList {
                 unsafe { self.list.IASetPrimitiveTopology(p.topology) };
                 self.topology = p.topology;
             }
-            if self.strides != p.strides {
-                self.strides = p.strides.clone();
+            if self.strides.as_slice() != p.strides.as_slice() {
+                self.strides.clear();
+                self.strides.extend_from_slice(&p.strides);
                 self.vertex_dirty = true;
             }
         }
@@ -2578,13 +2698,11 @@ impl CommandList {
     /// shader-read state.
     pub fn set_textures(&mut self, views: &[Option<&View>]) -> Result<(), String> {
         assert!(views.len() as u32 <= SRV_SLOTS, "{} textures", views.len());
-        let mut binds = [Bind::None; SRV_SLOTS as usize];
-        for (dst, v) in binds.iter_mut().zip(views) {
-            if let Some(v) = v {
-                *dst = Bind::Texture(v);
-            }
+        let mut binds: SmallVec<[Bind; 64]> = SmallVec::with_capacity(views.len());
+        for v in views {
+            binds.push(v.map_or(Bind::None, Bind::Texture));
         }
-        self.set_resources(&binds[..views.len()])
+        self.set_resources(&binds)
     }
 
     /// Registers `t0..` of the next draws or dispatches: textures and buffers moved to the shader-read state.
@@ -2623,7 +2741,7 @@ impl CommandList {
     /// the storage state. Draws and dispatches with storage wait for the storage writes of the ones before.
     pub fn set_storage(&mut self, binds: &[Bind]) -> Result<(), String> {
         self.set_unordered_storage(binds)?;
-        self.storage[self.compute as usize] = true;
+        self.storage[self.compute as usize] = !binds.is_empty();
         Ok(())
     }
 
@@ -2646,8 +2764,26 @@ impl CommandList {
             });
         }
         let comp = self.compute as usize;
+        self.storage[comp] = false;
         if key.as_slice() == self.last_uavs[comp].as_slice() {
             return Ok(());
+        }
+        self.bound_uavs[comp].clear();
+        for b in binds {
+            match *b {
+                Bind::Texture(v) => {
+                    let t = &v.texture;
+                    self.bound_uavs[comp].push(UavBound {
+                        key: t.resource.as_raw() as usize,
+                        resource: t.resource.clone(),
+                        sub: Some((v.mips.start, v.mips.end, v.layers.start, v.layers.end)),
+                    });
+                }
+                Bind::Buffer(buf, _) => {
+                    self.bound_uavs[comp].push(UavBound { key: buf.key(), resource: buf.resource.clone(), sub: None });
+                }
+                Bind::None | Bind::Accel(_) => {}
+            }
         }
         let table = self.table(binds, UAV_SLOTS, true)?;
         self.root_table(ROOT_UAV, table);
@@ -2750,8 +2886,9 @@ impl CommandList {
             return;
         }
         let key = b.key();
-        match self.buffer_states.insert(key, to) {
+        match self.buffer_states.get_mut(&key) {
             None => {
+                self.buffer_states.insert(key, (b.resource.clone(), to));
                 self.keep.push(Keep::of(b.resource.clone()));
                 if to != D3D12_RESOURCE_STATE_COMMON {
                     if self.pending_barrier_keys.contains(&key) {
@@ -2761,12 +2898,17 @@ impl CommandList {
                     self.pending_barrier_keys.push(key);
                 }
             }
-            Some(from) if from != to => {
+            Some((_, state)) if *state != to => {
+                let from = *state;
+                *state = to;
                 if self.pending_barrier_keys.contains(&key) {
                     self.flush_barriers();
                 }
                 self.pending_barriers.push(transition(&b.resource, 0, from, to));
                 self.pending_barrier_keys.push(key);
+                if from == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && !self.uav_dirty.is_empty() {
+                    self.uav_dirty.retain(|d| d.key != key);
+                }
             }
             Some(_) => {}
         }
@@ -2866,18 +3008,22 @@ impl CommandList {
         Ok(())
     }
 
-    /// Zeroes `size` bytes of `b` from `offset`.
+    /// Zeroes `size` bytes of `b` from `offset` via GPU-side copies from the persistent device-local zero buffer
+    /// (zero CPU fill, zero upload-heap allocation, backlog G-12.3).
     pub fn clear_buffer(&mut self, b: &Buffer, offset: u64, size: u64) -> Result<(), String> {
         if size == 0 {
             return Ok(());
         }
-        let (upload, at, dst) = self.upload_space(size, 4)?;
-        // SAFETY: the upload slice holds `size` bytes; the GPU reads it only after submission.
-        unsafe { std::ptr::write_bytes(dst, 0, size as usize) };
         self.transition_buffer(b, D3D12_RESOURCE_STATE_COPY_DEST);
         self.flush_barriers();
-        // SAFETY: both buffers are kept by the list; ranges lie inside them.
-        unsafe { self.list.CopyBufferRegion(&b.resource, offset, &upload, at, size) };
+        let mut done = 0u64;
+        while done < size {
+            let chunk = (size - done).min(ZERO_BUFFER_SIZE);
+            // SAFETY: `b` is kept by the list and `zero_buffer` lives in `self.inner` until GPU retirement;
+            // `zero_buffer` stays in COMMON and implicitly promotes to COPY_SOURCE for read-only copies.
+            unsafe { self.list.CopyBufferRegion(&b.resource, offset + done, &self.inner.zero_buffer, 0, chunk) };
+            done += chunk;
+        }
         Ok(())
     }
 
@@ -3217,23 +3363,44 @@ impl CommandList {
         }
     }
 
-    /// Storage written by earlier draws or dispatches is complete before the next one with storage.
+    /// Emits per-resource UAV barriers only for bound storage resources previously written in UAV state (backlog G-12.1).
     fn storage_barrier(&mut self) {
-        if !self.storage[self.compute as usize] {
+        let comp = self.compute as usize;
+        if self.bound_uavs[comp].is_empty() {
             return;
         }
-        if self.uav_written {
-            let barrier = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
-                },
-            };
-            self.pending_barriers.push(barrier);
-            self.pending_barrier_keys.push(usize::MAX);
+        if self.storage[comp] && !self.uav_dirty.is_empty() {
+            let mut emitted: SmallVec<[usize; UAV_SLOTS as usize]> = SmallVec::new();
+            for i in 0..self.bound_uavs[comp].len() {
+                let key = self.bound_uavs[comp][i].key;
+                let sub = self.bound_uavs[comp][i].sub;
+                if self.uav_dirty.iter().any(|d| d.key == key && sub_overlaps(d.sub, sub)) {
+                    if !emitted.contains(&key) {
+                        if self.pending_barrier_keys.contains(&key) {
+                            self.flush_barriers();
+                        }
+                        let res = &self.bound_uavs[comp][i].resource;
+                        let barrier = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrowed(res) }),
+                            },
+                        };
+                        self.pending_barriers.push(barrier);
+                        self.pending_barrier_keys.push(key);
+                        emitted.push(key);
+                    }
+                    self.uav_dirty.retain(|d| !(d.key == key && sub_overlaps(d.sub, sub)));
+                }
+            }
         }
-        self.uav_written = true;
+        for i in 0..self.bound_uavs[comp].len() {
+            let entry = UavDirty { key: self.bound_uavs[comp][i].key, sub: self.bound_uavs[comp][i].sub };
+            if !self.uav_dirty.contains(&entry) {
+                self.uav_dirty.push(entry);
+            }
+        }
     }
 
     /// Draws `vertices` vertices (`SV_VertexID` from 0) `instances` times.
@@ -3268,9 +3435,17 @@ impl CommandList {
     pub fn draw_indexed_indirect(&mut self, args: &Buffer, offset: u64) {
         self.transition_buffer(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         self.before_draw();
-        let signature = self.inner.draw_indexed_signature.clone();
-        // SAFETY: the arguments lie in a buffer the list keeps.
-        unsafe { self.list.ExecuteIndirect(&signature, 1, &args.resource, offset, None::<&ID3D12Resource>, 0) };
+        // SAFETY: the arguments lie in a buffer the list keeps; `inner` outlives the command list.
+        unsafe {
+            self.list.ExecuteIndirect(
+                &self.inner.draw_indexed_signature,
+                1,
+                &args.resource,
+                offset,
+                None::<&ID3D12Resource>,
+                0,
+            )
+        };
     }
 
     /// `count` indexed draws with their arguments read from `args` at `offset`, `stride` bytes apart (one of
@@ -3280,12 +3455,12 @@ impl CommandList {
         self.transition_buffer(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         self.before_draw();
         let signature = if stride == crate::rhi::DRAW_INDEXED_STRIDES[0] {
-            self.inner.draw_indexed_signature.clone()
+            &self.inner.draw_indexed_signature
         } else {
-            self.inner.draw_indexed_pairs_signature.clone()
+            &self.inner.draw_indexed_pairs_signature
         };
-        // SAFETY: the arguments lie in a buffer the list keeps.
-        unsafe { self.list.ExecuteIndirect(&signature, count, &args.resource, offset, None::<&ID3D12Resource>, 0) };
+        // SAFETY: the arguments lie in a buffer the list keeps; `signature` borrows `self.inner`.
+        unsafe { self.list.ExecuteIndirect(signature, count, &args.resource, offset, None::<&ID3D12Resource>, 0) };
     }
 
     /// Indexed draws of the bound buffers, each with its own index range, base vertex and instances: one
@@ -3299,10 +3474,16 @@ impl CommandList {
         // SAFETY: the space holds `bytes.len()` bytes; the GPU reads it only after the list is submitted.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
         self.before_draw();
-        let signature = self.inner.draw_indexed_signature.clone();
         // SAFETY: the arguments lie in upload memory the list keeps (always readable as indirect arguments).
         unsafe {
-            self.list.ExecuteIndirect(&signature, draws.len() as u32, &buffer, offset, None::<&ID3D12Resource>, 0)
+            self.list.ExecuteIndirect(
+                &self.inner.draw_indexed_signature,
+                draws.len() as u32,
+                &buffer,
+                offset,
+                None::<&ID3D12Resource>,
+                0,
+            )
         };
         Ok(())
     }
@@ -3322,9 +3503,17 @@ impl CommandList {
         self.transition_buffer(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         self.storage_barrier();
         self.flush_barriers();
-        let signature = self.inner.dispatch_signature.clone();
-        // SAFETY: the arguments lie in a buffer the list keeps.
-        unsafe { self.list.ExecuteIndirect(&signature, 1, &args.resource, offset, None::<&ID3D12Resource>, 0) };
+        // SAFETY: the arguments lie in a buffer the list keeps; `inner` outlives the command list.
+        unsafe {
+            self.list.ExecuteIndirect(
+                &self.inner.dispatch_signature,
+                1,
+                &args.resource,
+                offset,
+                None::<&ID3D12Resource>,
+                0,
+            )
+        };
     }
 
     /// `len` bytes of the list's upload memory at `align`: the buffer, the offset in it and the mapped address.

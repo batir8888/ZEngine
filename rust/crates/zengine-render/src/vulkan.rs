@@ -2287,7 +2287,8 @@ impl Device {
                 pending_buf_keys: SmallVec::new(),
                 wait_semaphores: SmallVec::new(),
                 storage: [false; 2],
-                uav_written: false,
+                uav_dirty_bufs: SmallVec::new(),
+                uav_dirty_imgs: SmallVec::new(),
                 error: None,
             })
         }
@@ -2297,6 +2298,81 @@ impl Device {
     /// the list's draws (a register holding what its pipeline does not take) comes out here.
     pub fn submit(&self, list: CommandList) -> Result<u64, String> {
         self.submit_signalling(list, None)
+    }
+
+    /// Closes and submits `lists` in order in a single `vkQueueSubmit` + timeline signal (backlog G-12.2).
+    pub fn submit_many(&self, mut lists: Vec<CommandList>) -> Result<u64, String> {
+        if lists.is_empty() {
+            return Ok(self.last_submitted_fence());
+        }
+        if lists.len() == 1 {
+            return self.submit(lists.pop().expect("one list"));
+        }
+        let i = &self.inner;
+        i.retire();
+        let mut buffers: SmallVec<[vk::CommandBuffer; 8]> = SmallVec::with_capacity(lists.len());
+        let mut wait_sems: SmallVec<[vk::Semaphore; 4]> = SmallVec::new();
+        let mut wait_stages: SmallVec<[vk::PipelineStageFlags; 4]> = SmallVec::new();
+        let mut wait_values: SmallVec<[u64; 4]> = SmallVec::new();
+        for list in &mut lists {
+            list.flush_barriers();
+            list.end_rendering();
+            if let Some(e) = list.error.take() {
+                return Err(e);
+            }
+            for (sem, stage, _) in &list.wait_semaphores {
+                wait_sems.push(*sem);
+                wait_stages.push(*stage);
+                wait_values.push(0);
+            }
+            buffers.push(list.buffer);
+        }
+        // SAFETY: each list's resources stay alive in `in_flight` until the timeline semaphore reaches `value`.
+        unsafe {
+            for list in &lists {
+                check("closing a command list", i.device.end_command_buffer(list.buffer))?;
+            }
+            let queue = i.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let value = i.signalled.load(Ordering::SeqCst) + 1;
+            let signals = [i.timeline];
+            let signal_values = [value];
+            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                .wait_semaphore_values(&wait_values)
+                .signal_semaphore_values(&signal_values);
+            let mut info = vk::SubmitInfo::default()
+                .command_buffers(&buffers)
+                .signal_semaphores(&signals)
+                .push_next(&mut timeline);
+            if !wait_sems.is_empty() {
+                info = info.wait_semaphores(&wait_sems).wait_dst_stage_mask(&wait_stages);
+            }
+            check("submit", i.device.queue_submit(*queue, &[info], vk::Fence::null()))?;
+            i.signalled.store(value, Ordering::SeqCst);
+            let ahead = {
+                let mut in_flight = i.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                for mut list in lists {
+                    for (_, _, fence_cell) in list.wait_semaphores.drain(..) {
+                        fence_cell.store(value, Ordering::Release);
+                    }
+                    in_flight.push((
+                        value,
+                        Submitted {
+                            pool: std::mem::replace(&mut list.pool, vk::CommandPool::null()),
+                            buffer: list.buffer,
+                            uploads: std::mem::take(&mut list.uploads),
+                            descriptors: std::mem::take(&mut list.descriptors),
+                            _keep: std::mem::take(&mut list.keep),
+                        },
+                    ));
+                }
+                in_flight.len().checked_sub(MAX_IN_FLIGHT + 1).map(|n| in_flight[n].0)
+            };
+            drop(queue);
+            if let Some(oldest) = ahead {
+                i.wait(oldest)?;
+            }
+            Ok(value)
+        }
     }
 
     /// [`Device::submit`], also signalling `ready` (a swap chain's) when the list is done.
@@ -3151,6 +3227,31 @@ enum Bound {
     Accel(vk::AccelerationStructureKHR),
 }
 
+/// Storage resource bound in a UAV slot, for per-resource storage barrier tracking (backlog G-12.1).
+#[derive(Clone, Copy)]
+enum StorageRes {
+    Buffer(vk::Buffer),
+    Image { image: vk::Image, aspect: vk::ImageAspectFlags, mips: (u32, u32), layers: (u32, u32) },
+}
+
+#[derive(Clone, Copy)]
+struct UavDirtyImg {
+    image: vk::Image,
+    mips: (u32, u32),
+    layers: (u32, u32),
+    stages: vk::PipelineStageFlags,
+}
+
+#[inline]
+fn range_overlaps(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+#[inline]
+fn range_contains(outer: (u32, u32), inner: (u32, u32)) -> bool {
+    inner.0 >= outer.0 && inner.1 <= outer.1
+}
+
 /// The textures and storage of draws or of dispatches, and the sets made of them.
 #[derive(Default)]
 struct Binds {
@@ -3160,6 +3261,8 @@ struct Binds {
     storage: Vec<Bound>,
     /// Ids of what `storage` holds: avoids rewriting descriptor sets when unchanged (backlog G-13.3).
     storage_key: Vec<[u64; 4]>,
+    /// Bound storage resources for per-resource barrier matching (backlog G-12.1).
+    storage_res: SmallVec<[StorageRes; UAV_SLOTS as usize]>,
     /// The sets bound, with the layouts they were made for; None: to make before the next draw.
     texture_set: Option<(u64, vk::DescriptorSet)>,
     storage_set: Option<(u64, vk::DescriptorSet)>,
@@ -3230,10 +3333,12 @@ pub struct CommandList {
     pending_buf_keys: SmallVec<[vk::Buffer; 16]>,
     /// Binary acquire semaphores consumed by commands in this list, waited on in `submit_signalling`.
     wait_semaphores: SmallVec<[(vk::Semaphore, vk::PipelineStageFlags, Arc<AtomicU64>); 2]>,
-    /// Storage is bound for draws, for dispatches.
+    /// Ordered storage is bound for draws, for dispatches.
     storage: [bool; 2],
-    /// A draw or dispatch with storage ran since the last barrier on storage.
-    uav_written: bool,
+    /// Storage buffers written since their last barrier or state transition, with writing pipeline stages (backlog G-12.1).
+    uav_dirty_bufs: SmallVec<[(vk::Buffer, vk::PipelineStageFlags); 16]>,
+    /// Storage images written since their last barrier or state transition (backlog G-12.1).
+    uav_dirty_imgs: SmallVec<[UavDirtyImg; 16]>,
     /// The first error of a draw or dispatch (they return nothing), for [`Device::submit`].
     error: Option<String>,
 }
@@ -3382,6 +3487,7 @@ impl CommandList {
                     }),
             );
         };
+        let (m0, m1, l0, l1) = (mips.start, mips.end, layers.start, layers.end);
         let whole = mips.len() as u32 == tex.desc.mips && (d3 || layers.len() as u32 == tex.desc.layers);
         if whole && states.iter().all(|&s| s == states[0]) {
             if states[0] != to {
@@ -3411,6 +3517,17 @@ impl CommandList {
             self.pending_dst_stages |= to.stages(false);
             self.pending_img_barriers.extend(local);
             self.pending_img_keys.push(tex.image);
+            if to != State::Storage && !self.uav_dirty_imgs.is_empty() {
+                if whole {
+                    self.uav_dirty_imgs.retain(|d| d.image != tex.image);
+                } else {
+                    self.uav_dirty_imgs.retain(|d| {
+                        !(d.image == tex.image
+                            && range_contains((m0, m1), d.mips)
+                            && range_contains((l0, l1), d.layers))
+                    });
+                }
+            }
         }
         self.keep(tex);
     }
@@ -3440,8 +3557,9 @@ impl CommandList {
             // SAFETY: the list keeps the buffer.
             unsafe { self.inner.device.cmd_fill_buffer(self.buffer, b.inner.buffer, 0, vk::WHOLE_SIZE, 0) };
             from = BufferState::CopyDest;
-        } else if from == to {
-            // Writes to storage are ordered by `storage_barrier`.
+        } else if from == to && to != BufferState::CopyDest {
+            // Writes to storage are ordered by `storage_barrier`; consecutive CopyDest writes still need a
+            // TRANSFER_WRITE -> TRANSFER_WRITE barrier to avoid WAW hazards (e.g. write_buffer -> clear_buffer).
             return;
         }
         if self.pending_buf_keys.contains(&b.inner.buffer) {
@@ -3459,6 +3577,9 @@ impl CommandList {
         self.pending_dst_stages |= to.stages();
         self.pending_buf_barriers.push(barrier);
         self.pending_buf_keys.push(b.inner.buffer);
+        if from == BufferState::Storage && to != BufferState::Storage && !self.uav_dirty_bufs.is_empty() {
+            self.uav_dirty_bufs.retain(|(buf, _)| *buf != b.inner.buffer);
+        }
     }
 
     /// Fills `v` (a colour target view) with a colour (linear RGBA, as stored).
@@ -3653,13 +3774,11 @@ impl CommandList {
     /// shader-read state.
     pub fn set_textures(&mut self, views: &[Option<&View>]) -> Result<(), String> {
         assert!(views.len() as u32 <= SRV_SLOTS, "{} textures", views.len());
-        let mut binds = [Bind::None; SRV_SLOTS as usize];
-        for (dst, v) in binds.iter_mut().zip(views) {
-            if let Some(v) = v {
-                *dst = Bind::Texture(v);
-            }
+        let mut binds: SmallVec<[Bind; 64]> = SmallVec::with_capacity(views.len());
+        for v in views {
+            binds.push(v.map_or(Bind::None, Bind::Texture));
         }
-        self.set_resources(&binds[..views.len()])
+        self.set_resources(&binds)
     }
 
     /// What a register holds from here on, with the key that tells it from any other.
@@ -3693,20 +3812,19 @@ impl CommandList {
     /// Registers `t0..` of the next draws or dispatches: textures and buffers moved to the shader-read state.
     pub fn set_resources(&mut self, binds: &[Bind]) -> Result<(), String> {
         assert!(binds.len() as u32 <= SRV_SLOTS, "{} resources", binds.len());
-        let mut bound = [Bound::None; SRV_SLOTS as usize];
-        let mut key = [[0u64; 4]; SRV_SLOTS as usize];
-        for (i, b) in binds.iter().enumerate() {
+        let mut bound: SmallVec<[Bound; 64]> = SmallVec::with_capacity(binds.len());
+        let mut key: SmallVec<[[u64; 4]; 64]> = SmallVec::with_capacity(binds.len());
+        for b in binds {
             let (bd, k) = self.bound(b, false)?;
-            bound[i] = bd;
-            key[i] = k;
+            bound.push(bd);
+            key.push(k);
         }
-        let n = binds.len();
         let state = &mut self.binds[self.compute as usize];
-        if &key[..n] != state.textures_key.as_slice() {
+        if key.as_slice() != state.textures_key.as_slice() {
             state.textures.clear();
-            state.textures.extend_from_slice(&bound[..n]);
+            state.textures.extend_from_slice(&bound);
             state.textures_key.clear();
-            state.textures_key.extend_from_slice(&key[..n]);
+            state.textures_key.extend_from_slice(&key);
             state.texture_set = None;
         }
         Ok(())
@@ -3716,7 +3834,7 @@ impl CommandList {
     /// the storage state. Draws and dispatches with storage wait for the storage writes of the ones before.
     pub fn set_storage(&mut self, binds: &[Bind]) -> Result<(), String> {
         self.set_unordered_storage(binds)?;
-        self.storage[self.compute as usize] = true;
+        self.storage[self.compute as usize] = !binds.is_empty();
         Ok(())
     }
 
@@ -3730,12 +3848,31 @@ impl CommandList {
             bound.push(bd);
             key.push(k);
         }
-        let state = &mut self.binds[self.compute as usize];
+        let comp = self.compute as usize;
+        self.storage[comp] = false;
+        let state = &mut self.binds[comp];
         if key.as_slice() != state.storage_key.as_slice() {
             state.storage.clear();
             state.storage.extend_from_slice(&bound);
             state.storage_key.clear();
             state.storage_key.extend_from_slice(&key);
+            state.storage_res.clear();
+            for b in binds {
+                match *b {
+                    Bind::Buffer(buf, _) => state.storage_res.push(StorageRes::Buffer(buf.inner.buffer)),
+                    Bind::Texture(v) => {
+                        let d3 = v.inner.texture.desc.dimension == Dimension::D3;
+                        let layers = if d3 { (0, 1) } else { (v.inner.layers.start, v.inner.layers.end) };
+                        state.storage_res.push(StorageRes::Image {
+                            image: v.inner.texture.image,
+                            aspect: v.inner.texture.aspect,
+                            mips: (v.inner.mips.start, v.inner.mips.end),
+                            layers,
+                        });
+                    }
+                    Bind::None | Bind::Accel(_) => {}
+                }
+            }
             state.storage_set = None;
         }
         Ok(())
@@ -3927,11 +4064,9 @@ impl CommandList {
                     set
                 }
                 _ => {
-                    let mut stack_bound = [Bound::None; SRV_SLOTS as usize];
                     let src = if storage { state.storage.as_slice() } else { state.textures.as_slice() };
-                    let n = src.len();
-                    stack_bound[..n].copy_from_slice(src);
-                    match self.write_set(layout, &stack_bound[..n], storage) {
+                    let stack_bound: SmallVec<[Bound; 64]> = SmallVec::from_slice(src);
+                    match self.write_set(layout, &stack_bound, storage) {
                         Ok(set) => set,
                         Err(e) => {
                             self.error.get_or_insert(e);
@@ -4055,9 +4190,30 @@ impl CommandList {
         Ok(())
     }
 
-    /// Zeroes `size` bytes of `b` from `offset`.
+    /// Zeroes `size` bytes of `b` from `offset` natively via `vkCmdFillBuffer` (zero heap allocation, zero upload
+    /// traffic, backlog G-12.3).
     pub fn clear_buffer(&mut self, b: &Buffer, offset: u64, size: u64) -> Result<(), String> {
-        self.write_buffer(b, offset, &vec![0; size as usize])
+        if size == 0 {
+            return Ok(());
+        }
+        if offset.is_multiple_of(4) && (size.is_multiple_of(4) || offset + size >= b.size) {
+            let full = offset == 0 && size >= b.size;
+            self.use_buffer_inner(b, BufferState::CopyDest, full);
+            self.flush_barriers();
+            self.end_rendering();
+            let fill_size = if offset + size >= b.size { vk::WHOLE_SIZE } else { size };
+            // SAFETY: the list keeps `b`; `offset` and `fill_size` meet Vulkan's 4-byte alignment rules.
+            unsafe { self.inner.device.cmd_fill_buffer(self.buffer, b.inner.buffer, offset, fill_size, 0) };
+            return Ok(());
+        }
+        const ZERO_CHUNK: [u8; 4096] = [0; 4096];
+        let mut done = 0u64;
+        while done < size {
+            let n = (size - done).min(ZERO_CHUNK.len() as u64) as usize;
+            self.write_buffer(b, offset + done, &ZERO_CHUNK[..n])?;
+            done += n as u64;
+        }
+        Ok(())
     }
 
     /// Begins a `VK_EXT_debug_utils` label visible in RenderDoc / Nsight / RGP.
@@ -4419,20 +4575,105 @@ impl CommandList {
         }
     }
 
-    /// Storage written by earlier draws or dispatches is complete before the next one with storage.
+    /// Emits per-resource, stage-narrowed storage barriers only for bound storage resources previously written in
+    /// storage state (backlog G-12.1).
     fn storage_barrier(&mut self, compute: bool) {
-        if !self.storage[compute as usize] {
+        let comp = compute as usize;
+        if self.binds[comp].storage_res.is_empty()
+            || self.pipelines[comp].as_ref().is_some_and(|p| p.storage.bindings.is_empty())
+        {
             return;
         }
-        if self.uav_written {
-            let barrier = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-            self.pending_src_stages |= SHADER_STAGES;
-            self.pending_dst_stages |= SHADER_STAGES;
-            self.pending_mem_barriers.push(barrier);
+        let dst_stage = if compute {
+            vk::PipelineStageFlags::COMPUTE_SHADER
+        } else {
+            vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER
+        };
+        let bound_res: SmallVec<[StorageRes; UAV_SLOTS as usize]> = self.binds[comp].storage_res.clone();
+        if self.storage[comp] {
+            for &res in &bound_res {
+                match res {
+                    StorageRes::Buffer(buf) => {
+                        if let Some(pos) = self.uav_dirty_bufs.iter().position(|(b, _)| *b == buf) {
+                            let (_, src_stage) = self.uav_dirty_bufs.swap_remove(pos);
+                            if self.pending_buf_keys.contains(&buf) {
+                                self.flush_barriers();
+                            }
+                            let barrier = vk::BufferMemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .buffer(buf)
+                                .offset(0)
+                                .size(vk::WHOLE_SIZE);
+                            self.pending_src_stages |= src_stage;
+                            self.pending_dst_stages |= dst_stage;
+                            self.pending_buf_barriers.push(barrier);
+                            self.pending_buf_keys.push(buf);
+                        }
+                    }
+                    StorageRes::Image { image, aspect, mips, layers } => {
+                        let mut src_stage = vk::PipelineStageFlags::empty();
+                        for d in &self.uav_dirty_imgs {
+                            if d.image == image && range_overlaps(d.mips, mips) && range_overlaps(d.layers, layers) {
+                                src_stage |= d.stages;
+                            }
+                        }
+                        if !src_stage.is_empty() {
+                            if self.pending_img_keys.contains(&image) {
+                                self.flush_barriers();
+                            }
+                            let barrier = vk::ImageMemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                                .old_layout(vk::ImageLayout::GENERAL)
+                                .new_layout(vk::ImageLayout::GENERAL)
+                                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .image(image)
+                                .subresource_range(vk::ImageSubresourceRange {
+                                    aspect_mask: aspect,
+                                    base_mip_level: mips.0,
+                                    level_count: mips.1 - mips.0,
+                                    base_array_layer: layers.0,
+                                    layer_count: layers.1 - layers.0,
+                                });
+                            self.pending_src_stages |= src_stage;
+                            self.pending_dst_stages |= dst_stage;
+                            self.pending_img_barriers.push(barrier);
+                            self.pending_img_keys.push(image);
+                            self.uav_dirty_imgs.retain(|d| {
+                                !(d.image == image && range_contains(mips, d.mips) && range_contains(layers, d.layers))
+                            });
+                        }
+                    }
+                }
+            }
         }
-        self.uav_written = true;
+        // Record every currently bound storage resource as written by `dst_stage` so later ordered passes wait for it.
+        for res in bound_res {
+            match res {
+                StorageRes::Buffer(buf) => {
+                    if let Some(entry) = self.uav_dirty_bufs.iter_mut().find(|(b, _)| *b == buf) {
+                        entry.1 |= dst_stage;
+                    } else {
+                        self.uav_dirty_bufs.push((buf, dst_stage));
+                    }
+                }
+                StorageRes::Image { image, mips, layers, .. } => {
+                    if let Some(entry) = self
+                        .uav_dirty_imgs
+                        .iter_mut()
+                        .find(|d| d.image == image && d.mips == mips && d.layers == layers)
+                    {
+                        entry.stages |= dst_stage;
+                    } else {
+                        self.uav_dirty_imgs.push(UavDirtyImg { image, mips, layers, stages: dst_stage });
+                    }
+                }
+            }
+        }
     }
 
     /// What a draw needs first: storage complete, batched barriers flushed, the rendering scope open and sets bound.

@@ -770,6 +770,8 @@ impl<B: OwnBackend> ViewProbes<B> {
             list.set_pipeline(&active_kernels.trace);
             list.set_resources(&scene.binds(use_rq))?;
         }
+        // Per-resource storage barriers synchronize only `far`/`light` (`COMPUTE -> COMPUTE`, backlog G-12.1),
+        // satisfying Vulkan sync validation without stalling unrelated buffers or graphics stages.
         while budget > 0 {
             let (c, first) = self.cursor;
             let dirs = SIDES[c] * SIDES[c];

@@ -1214,6 +1214,8 @@ fn ui_program<B: OwnBackend>(device: &B::Device) -> Result<UiProgram<B>, String>
 struct Textures {
     /// Views in the asset's encoding and linear, and the bytes of an uploaded texture (0: a render texture's target).
     views: FastMap<usize, (Weak<Texture>, View, View, u64)>,
+    /// Monotonic revision bumped whenever `views` inserts, replaces, or evicts an entry (for `MaterialCache`, G-12.4).
+    views_version: u64,
     /// The targets of render textures (out while a camera draws into one).
     targets: FastMap<usize, (Weak<Texture>, Option<RenderTarget>)>,
     /// The render texture a camera is drawing into: it samples black meanwhile.
@@ -1249,7 +1251,9 @@ impl<B: OwnBackend> Store for TextureStore<'_, B> {
     }
 
     fn forget(&mut self, key: usize) {
-        self.textures.views.remove(&key);
+        if self.textures.views.remove(&key).is_some() {
+            self.textures.views_version += 1;
+        }
     }
 }
 
@@ -1270,6 +1274,7 @@ fn render_texture<B: OwnBackend>(
     let rt = render_target::<B>(device, tex.width.max(1) as u32, tex.height.max(1) as u32)?;
     let views = (rt.srgb_view.clone(), rt.unorm_view.clone());
     textures.views.insert(key, (Arc::downgrade(tex), views.0.clone(), views.1.clone(), 0));
+    textures.views_version += 1;
     textures.targets.insert(key, (Arc::downgrade(tex), Some(rt)));
     Ok(views)
 }
@@ -1300,7 +1305,11 @@ fn upload<B: OwnBackend>(
     {
         return Ok(Some((view.clone(), linear.clone())));
     }
+    let before_len = textures.views.len();
     textures.views.retain(|_, (weak, ..)| weak.strong_count() > 0);
+    if textures.views.len() != before_len {
+        textures.views_version += 1;
+    }
     match streamed {
         Some((top, generated)) => upload_levels::<B>(device, textures, tex, &generated, top),
         None => upload_levels::<B>(device, textures, tex, &resources::generate_mips(tex), 0),
@@ -1347,6 +1356,7 @@ fn upload_levels<B: OwnBackend>(
     };
     let bytes = levels.iter().map(|l| l.len() as u64).sum();
     textures.views.insert(Arc::as_ptr(tex) as usize, (Arc::downgrade(tex), view.clone(), linear.clone(), bytes));
+    textures.views_version += 1;
     Ok(Some((view, linear)))
 }
 

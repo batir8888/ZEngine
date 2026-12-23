@@ -55,16 +55,6 @@
 
 Статус: **выполнено 2026-12-22** (`G-6.1..G-6.3`, GPU-тест на 128 источниках света, компиляция DXIL + SPIR-V, откат на WebGL 2 без compute).
 
-### G-12. GPU-бэкенды, барьеры и CPU-накладные расходы кадра
-
-Статус: открыто.
-
-- **G-12.1.** Сузить глобальные барьеры (`d3d12.rs`, `storage_barrier`, стр. 3089–3105: `UAV barrier (pResource: None)`; `vulkan.rs`, `storage_barrier`, стр. 4171–4194: глобальный `SHADER_STAGES → SHADER_STAGES`): перевести независимые вычисления (`CSMorph`, `CSInstanceCull`, независимые пачки `CSTrace`) на `set_unordered_storage` или точечные per-resource барьеры.
-- **G-12.2.** Исследовать async compute (вынос GI-зондов, Hi-Z, отсечения инстансов и сортировки VFX с основной графической очереди) и многопоточную запись командных списков.
-- **G-12.3.** Перевести `clear_buffer` на нативную заливку GPU: `vkCmdFillBuffer` в `vulkan.rs` (стр. 3821–3823; сейчас аллоцируется `vec![0; size]` в куче и гонится через upload-буфер) и аналогичный путь в `d3d12.rs` (стр. 2754–2765) без CPU-заполнения upload-памяти.
-- **G-12.4.** Кэшировать результат `prepare_materials` и таблицу `t34` (`BindlessMaterial`) в `renderer/own/scene/resources.rs` (стр. 701–891) по ревизии материалов/эпохе ассетов вместо пересоздания `FastMap`, повторных `db.load_texture` и полной перезаливки `t34` на каждый вид.
-- **G-12.5.** Убрать мелкие аллокации и копии на горячем пути CPU: `Vec::with_capacity` в `d3d12.rs` `set_targets` (стр. 2394), зануление 1,5 КБ массива `[[0u64; 4]; 48]` в `set_resources` (стр. 2509), `p.strides.clone()` в `set_pipeline` (стр. 2441), клонирование COM-сигнатуры на каждый indirect/multi-draw (стр. 3139, 3170), `vec![false; these.len()]` в `forward.rs` (стр. 689) и линейный `left_out.contains(&r.go)` в `items.rs` (стр. 298).
-
 ### G-14. Извлечение сцены (`RenderWorld`), инстансы, скиннинг, морфы и `motion`
 
 Статус: открыто.

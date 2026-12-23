@@ -1649,6 +1649,15 @@ impl Device {
         })
     }
 
+    /// Closes and submits `lists` in order (backlog G-12.2).
+    pub fn submit_many(&self, lists: Vec<CommandList>) -> Result<u64, String> {
+        let mut last = self.last_submitted_fence();
+        for list in lists {
+            last = self.submit(list)?;
+        }
+        Ok(last)
+    }
+
     /// Closes `list` and queues it; the returned fence value is reached when the GPU is done with it (and the
     /// read-back buffers it copied into are read). An error of the list's draws comes out here.
     pub fn submit(&self, mut list: CommandList) -> Result<u64, String> {

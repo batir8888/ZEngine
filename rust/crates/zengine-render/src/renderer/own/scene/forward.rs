@@ -85,11 +85,20 @@ pub(super) struct BundleCache<B: OwnBackend> {
     last_miss_key: u64,
     /// `(key, bundle, draw_calls, objects, triangles)` — MRU at index 0, capped at 8 entries.
     entries: Vec<(u64, B::RenderBundle, i32, i32, i32)>,
+    /// Reusable per-run Z-prepass flag scratch (avoids `vec![false; runs.len()]` per view, backlog G-12.5).
+    prepassed: Vec<bool>,
 }
 
 impl<B: OwnBackend> Default for BundleCache<B> {
     fn default() -> Self {
-        BundleCache { frame_cb: None, light_rows: None, prev_light_rows: 0, last_miss_key: 0, entries: Vec::new() }
+        BundleCache {
+            frame_cb: None,
+            light_rows: None,
+            prev_light_rows: 0,
+            last_miss_key: 0,
+            entries: Vec::new(),
+            prepassed: Vec::new(),
+        }
     }
 }
 
@@ -751,7 +760,9 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         GBufferOnly,
         FallbackAndAlpha,
     }
-    let mut prepassed = vec![false; runs.len()];
+    let mut prepassed = std::mem::take(&mut bundles.prepassed);
+    prepassed.clear();
+    prepassed.resize(runs.len(), false);
     let mut grabbed: Vec<String> = Vec::new();
     let mut draw_runs = |list: &mut B::CommandList,
                          pipelines: &mut B::PipelineCache,
@@ -2965,6 +2976,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             list.set_constants(0, bytemuck::bytes_of(f))?;
         }
     }
+    bundles.prepassed = prepassed;
     if transparent.is_empty()
         && let Some(snapshot) = targets.opaque_snapshot
     {

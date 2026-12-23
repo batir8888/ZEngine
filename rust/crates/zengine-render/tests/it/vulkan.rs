@@ -1107,3 +1107,69 @@ void cs(uint3 tid : SV_DispatchThreadID) {
     }
     assert!(device.debug_messages().is_empty(), "{:?}", device.debug_messages());
 }
+
+#[test]
+fn clear_buffer_submit_many_and_unordered_storage_on_vulkan() {
+    let Some(device) = device() else { return };
+    // 1. Native vkCmdFillBuffer partial clear + submit_many ordered batch execution.
+    const BIG_LEN: usize = 64 * 1024;
+    let init = vec![0x5Au8; BIG_LEN];
+    let buf = device.create_buffer(BIG_LEN as u64, BufferUsage::STORAGE).unwrap();
+    let readback = device.create_buffer(BIG_LEN as u64, BufferUsage::MAP_READ).unwrap();
+    let mut l1 = device.command_list().unwrap();
+    l1.write_buffer(&buf, 0, &init).unwrap();
+    l1.clear_buffer(&buf, 16, (BIG_LEN - 32) as u64).unwrap();
+    let mut l2 = device.command_list().unwrap();
+    l2.copy_buffer(&buf, 0, &readback, 0, BIG_LEN as u64);
+    let fence = device.submit_many(vec![l1, l2]).unwrap();
+    device.wait(fence).unwrap();
+    let out = device.read_buffer_now(&readback).unwrap();
+    assert!(out[..16].iter().all(|&b| b == 0x5A), "prefix overwritten");
+    assert!(out[16..BIG_LEN - 16].iter().all(|&b| b == 0), "cleared region not zero");
+    assert!(out[BIG_LEN - 16..].iter().all(|&b| b == 0x5A), "suffix overwritten");
+
+    // 2. Independent unordered storage writes followed by ordered consumers on each buffer.
+    let src = r#"
+cbuffer Params : register(b0) { uint offset; uint count; uint addVal; uint _pad; };
+RWStructuredBuffer<uint> data : register(u0);
+[numthreads(64, 1, 1)]
+void cs(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x < count) {
+        data[offset + tid.x] += addVal;
+    }
+}
+"#;
+    let cs = stage(src, "cs", Stage::Compute);
+    let pipe = device.create_compute_pipeline(&cs).unwrap();
+    const N: u32 = 512;
+    let n_bytes = (N * 4) as u64;
+    let b1 = device.create_buffer(n_bytes, BufferUsage::STORAGE).unwrap();
+    let b2 = device.create_buffer(n_bytes, BufferUsage::STORAGE).unwrap();
+    let rb1 = device.create_buffer(n_bytes, BufferUsage::MAP_READ).unwrap();
+    let rb2 = device.create_buffer(n_bytes, BufferUsage::MAP_READ).unwrap();
+    let mut list = device.command_list().unwrap();
+    list.clear_buffer(&b1, 0, n_bytes).unwrap();
+    list.clear_buffer(&b2, 0, n_bytes).unwrap();
+    list.set_pipeline(&pipe);
+    let range = BufferRange { offset: 0, size: n_bytes, stride: 4 };
+    list.set_unordered_storage(&[Bind::Buffer(&b1, range)]).unwrap();
+    list.set_constants(0, bytemuck::bytes_of(&[0u32, N, 10, 0])).unwrap();
+    list.dispatch(N / 64, 1, 1);
+    list.set_unordered_storage(&[Bind::Buffer(&b2, range)]).unwrap();
+    list.set_constants(0, bytemuck::bytes_of(&[0u32, N, 20, 0])).unwrap();
+    list.dispatch(N / 64, 1, 1);
+    list.set_storage(&[Bind::Buffer(&b1, range)]).unwrap();
+    list.set_constants(0, bytemuck::bytes_of(&[0u32, N, 1, 0])).unwrap();
+    list.dispatch(N / 64, 1, 1);
+    list.set_storage(&[Bind::Buffer(&b2, range)]).unwrap();
+    list.set_constants(0, bytemuck::bytes_of(&[0u32, N, 2, 0])).unwrap();
+    list.dispatch(N / 64, 1, 1);
+    list.copy_buffer(&b1, 0, &rb1, 0, n_bytes);
+    list.copy_buffer(&b2, 0, &rb2, 0, n_bytes);
+    device.submit(list).unwrap();
+    let raw1 = device.read_buffer_start(&rb1, n_bytes).unwrap();
+    let raw2 = device.read_buffer_start(&rb2, n_bytes).unwrap();
+    assert!(bytemuck::cast_slice::<u8, u32>(&raw1).iter().all(|&v| v == 11));
+    assert!(bytemuck::cast_slice::<u8, u32>(&raw2).iter().all(|&v| v == 22));
+    assert!(device.debug_messages().is_empty(), "{:?}", device.debug_messages());
+}
