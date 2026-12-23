@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 #[cfg(not(target_os = "emscripten"))]
@@ -22,11 +23,12 @@ use cpal::{FromSample, SampleFormat, SizedSample};
 use zengine_assets::AssetDatabase;
 use zengine_core::{Json, ObjectId, files, log_warn};
 use zengine_math::Vec3;
+use zengine_platform::JobSystem;
 use zengine_scene::Scene;
 use zengine_scene::components::{AudioListener, AudioReverbZone, AudioSource, Camera};
 
 use crate::assets::audio_import_settings;
-use crate::decode::{Origin, Pcm, StreamDecoder, decode_file};
+use crate::decode::{Origin, Pcm16, StreamDecoder, decode_file};
 use crate::graph::{Command, EffectParams, Garbage, Graph, Renderer, Source, Voice, VoiceParams, voice_slots};
 use crate::mixer::{AudioConfig, AudioImportSettings, AudioMixerAsset, LoadType, atoi, db_to_linear};
 use crate::ring::{Consumer, Producer, ring};
@@ -36,6 +38,11 @@ use crate::web::{Stream as OutputStream, open_device, start_stream};
 
 #[cfg(not(target_os = "emscripten"))]
 type OutputStream = cpal::Stream;
+
+/// Default RAM budget for decoded 16-bit PCM cache (128 MiB).
+pub const DEFAULT_PCM_CACHE_BUDGET: usize = 128 * 1024 * 1024;
+/// Default RAM budget for compressed-in-memory file bytes cache (64 MiB).
+pub const DEFAULT_FILE_CACHE_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Output rate of the headless graph (and its channel count is always 2).
 const HEADLESS_RATE: u32 = 48000;
@@ -140,6 +147,9 @@ struct VoiceState {
     last_pos: Option<Vec3>,
     virtualized: bool,
     audibility: f32,
+    /// Parsed `custom_rolloff` keypoints cached per `(scene.uid(), family_version("AudioSource"))`.
+    rolloff_stamp: (u64, u64),
+    rolloff_keys: Vec<(f32, f32)>,
 }
 
 /// Main-thread state of an overlapping one-shot voice (`PlayOneShot` / `PlayClipAtPoint`).
@@ -156,6 +166,35 @@ struct OneShotState {
     rolloff_mode: i32,
     params: VoiceParams,
     sent: Option<VoiceParams>,
+    rolloff_stamp: (u64, u64),
+    rolloff_keys: Vec<(f32, f32)>,
+}
+
+/// Completed background audio decode/open (`load_in_background`).
+enum BgAudioLoad {
+    Pcm {
+        token: u64,
+        key: String,
+        pcm: Option<Arc<Pcm16>>,
+    },
+    Stream {
+        token: u64,
+        file_key: Option<String>,
+        file_bytes: Option<Arc<[u8]>>,
+        opened: Option<(Source, Option<StreamFeed>)>,
+    },
+}
+
+/// Play request waiting for a background load (`load_in_background`) to finish.
+struct PendingBgPlay {
+    token: u64,
+    component: Option<ObjectId>,
+    slot: usize,
+    group: usize,
+    looping: bool,
+    playing: Arc<AtomicBool>,
+    position_frames: Arc<AtomicU64>,
+    params: VoiceParams,
 }
 
 #[derive(Clone, Copy)]
@@ -164,6 +203,26 @@ struct Listener {
     forward: Vec3,
     up: Vec3,
     velocity: Vec3,
+}
+
+/// Pre-normalized listener orthonormal basis computed once per frame instead of per voice.
+#[derive(Clone, Copy)]
+struct ListenerBasis {
+    pos: Vec3,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    velocity: Vec3,
+}
+
+impl ListenerBasis {
+    #[inline]
+    fn from_listener(l: &Listener) -> Self {
+        let forward = l.forward.normalize();
+        let up = l.up.normalize();
+        let right = up.cross(forward).normalize();
+        Self { pos: l.pos, right, up, forward, velocity: l.velocity }
+    }
 }
 
 struct Transition {
@@ -186,13 +245,26 @@ pub struct AudioSystem {
     group_volumes: HashMap<String, f32>,
     mixer: AudioMixerAsset,
 
-    /// Decoded PCM shared between voices playing the same clip (`"<file>"` or `"<file>`|mono").
-    pcm_cache: HashMap<String, Arc<Pcm>>,
+    /// Compact 16-bit decoded PCM shared between voices playing the same clip (`"<file>"` or `"<file>|mono..."`).
+    pcm_cache: HashMap<String, Arc<Pcm16>>,
+    pcm_lru: HashMap<String, (u64, usize)>,
+    pcm_cache_bytes: usize,
+    pcm_cache_budget: usize,
     /// Import settings per clip path (read from the .meta once; dropped when the asset database changes).
     import_cache: HashMap<String, AudioImportSettings>,
     import_version: u64,
     /// File bytes of compressed-in-memory clips.
     file_cache: HashMap<String, Arc<[u8]>>,
+    file_lru: HashMap<String, (u64, usize)>,
+    file_cache_bytes: usize,
+    file_cache_budget: usize,
+    lru_clock: u64,
+
+    /// Background clip decode/open queue (`AudioImportSettings::load_in_background`).
+    bg_tx: Sender<BgAudioLoad>,
+    bg_rx: Receiver<BgAudioLoad>,
+    bg_next_token: u64,
+    pending_bg: Vec<PendingBgPlay>,
 
     voices: BTreeMap<ObjectId, VoiceState>,
     one_shots: Vec<OneShotState>,
@@ -200,6 +272,9 @@ pub struct AudioSystem {
     last_listener: Option<Vec3>,
     last_update: Instant,
     transition: Option<Transition>,
+    /// Reusable per-frame scratch buffers (zero allocations in `update`).
+    finished_scratch: Vec<ObjectId>,
+    ranks_scratch: Vec<(ObjectId, i32, f32)>,
 }
 
 /// Runtime profiling counters for the audio engine (`FR-DIA-01`).
@@ -232,8 +307,8 @@ impl AudioSystem {
             }
         }
         let one_shots = self.one_shots.iter().filter(|o| o.playing.load(Ordering::Relaxed)).count() as u32;
-        let pcm_bytes: u64 = self.pcm_cache.values().map(|p| p.samples.len() as u64 * 4).sum();
-        let file_bytes: u64 = self.file_cache.values().map(|b| b.len() as u64).sum();
+        let pcm_bytes: u64 = self.pcm_cache_bytes as u64;
+        let file_bytes: u64 = self.file_cache_bytes as u64;
         zengine_core::mem_track::set_live(
             zengine_core::mem_track::MemTag::Audio,
             pcm_bytes.saturating_add(file_bytes),
@@ -361,47 +436,56 @@ fn attenuation(rolloff_mode: i32, distance: f32, min: f32, max: f32) -> f32 {
     g.clamp(0.0, 1.0)
 }
 
-/// Per-channel gains (attenuation and panning) and the Doppler pitch of a 3D source.
-fn spatialize_cfg(
-    l: &Listener,
-    pos: Vec3,
+/// Per-channel gains (attenuation and panning) and the Doppler pitch of a 3D source using a pre-normalized
+/// listener basis and pre-computed `rel = pos - basis.pos` / `distance = rel.length()`.
+#[inline]
+fn spatialize_basis(
+    basis: &ListenerBasis,
+    rel: Vec3,
+    distance: f32,
     velocity: Vec3,
     src: &AudioSource,
     min_channel_gain: f32,
     speed_of_sound: f32,
 ) -> ([f32; 2], f32) {
-    let rel = pos - l.pos;
-    let distance = rel.length();
     // Custom rolloff: the curve is applied as the voice volume (C++: a linear model that never attenuates).
     let atten = if src.rolloff_mode == 2 {
         1.0
     } else {
         attenuation(src.rolloff_mode, distance, src.min_distance, src.max_distance)
     };
-    // Listener space: x right, y up, z forward. Speakers at +-45 degrees in front.
-    let forward = l.forward.normalize();
-    let up = l.up.normalize();
-    let right = up.cross(forward).normalize();
     let unit = if distance > 0.0 { rel * (1.0 / distance) } else { Vec3::ZERO };
-    let local = Vec3::new(unit.dot(right), unit.dot(up), unit.dot(forward));
+    let local = Vec3::new(unit.dot(basis.right), unit.dot(basis.up), unit.dot(basis.forward));
     let h = std::f32::consts::FRAC_1_SQRT_2;
     let floor = min_channel_gain.clamp(0.0, 1.0);
     // Gain is reduced only on the side opposite the speaker (miniaudio's panning), never below the floor.
-    let pan = [Vec3::new(-h, 0.0, h), Vec3::new(h, 0.0, h)].map(|dir| {
-        let d = local.dot(dir);
-        atten * if d >= 0.0 { 1.0 } else { (1.0 + d).max(floor) }
-    });
-    (pan, doppler_pitch_cfg(rel, velocity, l.velocity, src.doppler_level.max(0.0), speed_of_sound))
+    let dl = (-local.x + local.z) * h;
+    let dr = (local.x + local.z) * h;
+    let pan = [
+        atten * if dl >= 0.0 { 1.0 } else { (1.0 + dl).max(floor) },
+        atten * if dr >= 0.0 { 1.0 } else { (1.0 + dr).max(floor) },
+    ];
+    (pan, doppler_pitch_with_dist(rel, distance, velocity, basis.velocity, src.doppler_level.max(0.0), speed_of_sound))
 }
 
 #[cfg(test)]
 fn spatialize(l: &Listener, pos: Vec3, velocity: Vec3, src: &AudioSource) -> ([f32; 2], f32) {
-    spatialize_cfg(l, pos, velocity, src, MIN_CHANNEL_GAIN, SPEED_OF_SOUND)
+    let basis = ListenerBasis::from_listener(l);
+    let rel = pos - basis.pos;
+    let dist = rel.length();
+    spatialize_basis(&basis, rel, dist, velocity, src, MIN_CHANNEL_GAIN, SPEED_OF_SOUND)
 }
 
-/// `ma_doppler_pitch`: velocities projected on the source-to-listener axis.
-fn doppler_pitch_cfg(rel: Vec3, source_vel: Vec3, listener_vel: Vec3, factor: f32, speed_of_sound: f32) -> f32 {
-    let len = rel.length();
+/// `ma_doppler_pitch`: velocities projected on the source-to-listener axis (takes pre-computed `len = rel.length()`).
+#[inline]
+fn doppler_pitch_with_dist(
+    rel: Vec3,
+    len: f32,
+    source_vel: Vec3,
+    listener_vel: Vec3,
+    factor: f32,
+    speed_of_sound: f32,
+) -> f32 {
     if len <= 0.0 || factor <= 0.0 {
         return 1.0;
     }
@@ -416,33 +500,82 @@ fn doppler_pitch_cfg(rel: Vec3, source_vel: Vec3, listener_vel: Vec3, factor: f3
 
 #[cfg(test)]
 fn doppler_pitch(rel: Vec3, source_vel: Vec3, listener_vel: Vec3, factor: f32) -> f32 {
-    doppler_pitch_cfg(rel, source_vel, listener_vel, factor, SPEED_OF_SOUND)
+    doppler_pitch_with_dist(rel, rel.length(), source_vel, listener_vel, factor, SPEED_OF_SOUND)
 }
 
-/// Custom rolloff: (normalized distance, gain) points, linear in between.
-fn custom_rolloff(curve: &Json, d: f32) -> f32 {
-    let Some(keys) = curve.as_array().filter(|a| !a.is_empty()) else { return 1.0 - d.clamp(0.0, 1.0) };
-    let (mut pd, mut pg) = (0.0f32, 1.0f32);
-    let mut first = true;
+/// Parses a `custom_rolloff` JSON array (`[[d, g], ...]`) into flat `(distance, gain)` pairs once.
+fn parse_custom_rolloff(curve: &Json, out: &mut Vec<(f32, f32)>) {
+    out.clear();
+    let Some(keys) = curve.as_array() else { return };
+    out.reserve(keys.len());
     for k in keys {
         let Some(k) = k.as_array().filter(|k| k.len() >= 2) else { continue };
         let kd = k[0].as_f64().unwrap_or(0.0) as f32;
         let kg = k[1].as_f64().unwrap_or(0.0) as f32;
-        if first && d <= kd {
-            return kg;
-        }
-        if !first && d <= kd {
+        out.push((kd, kg));
+    }
+}
+
+/// Evaluates parsed custom rolloff keypoints at normalized distance `d`.
+#[inline]
+fn eval_custom_rolloff(keys: &[(f32, f32)], d: f32) -> f32 {
+    if keys.is_empty() {
+        return 1.0 - d.clamp(0.0, 1.0);
+    }
+    let (first_d, first_g) = keys[0];
+    if d <= first_d {
+        return first_g;
+    }
+    let (mut pd, mut pg) = (first_d, first_g);
+    for &(kd, kg) in &keys[1..] {
+        if d <= kd {
             return pg + (kg - pg) * ((d - pd) / (kd - pd).max(1e-6));
         }
         pd = kd;
         pg = kg;
-        first = false;
     }
     pg
 }
 
+#[cfg(test)]
+fn custom_rolloff(curve: &Json, d: f32) -> f32 {
+    let mut keys = Vec::new();
+    parse_custom_rolloff(curve, &mut keys);
+    eval_custom_rolloff(&keys, d)
+}
+
+fn full_pcm_key(file: &Path, import: &AudioImportSettings) -> String {
+    let mut key = pcm_key(file, import.force_to_mono);
+    if import.sample_rate_override > 0 {
+        key.push_str(&format!("|sr{}", import.sample_rate_override));
+    }
+    if import.normalize {
+        key.push_str("|norm");
+    }
+    if import.quality < 0.999 {
+        let pct = (import.quality.clamp(0.0, 1.0) * 100.0).round() as u32;
+        key.push_str(&format!("|q{pct}"));
+    }
+    key
+}
+
+fn decode_pcm16(file: &Path, mono: bool, sr: u32, norm: bool, quality: f32) -> Option<Pcm16> {
+    let mut pcm = decode_file(file, mono)?;
+    if sr > 0 {
+        pcm.resample(sr);
+    }
+    if norm {
+        pcm.normalize();
+    }
+    if quality < 0.999 {
+        pcm.quantize(quality);
+    }
+    Some(Pcm16::from_pcm(&pcm))
+}
+
 impl AudioSystem {
     pub fn new() -> Self {
+        let (bg_tx, bg_rx) = mpsc::channel();
         Self {
             output: None,
             failed: false,
@@ -455,16 +588,204 @@ impl AudioSystem {
             group_volumes: HashMap::new(),
             mixer: AudioMixerAsset::default(),
             pcm_cache: HashMap::new(),
+            pcm_lru: HashMap::new(),
+            pcm_cache_bytes: 0,
+            pcm_cache_budget: DEFAULT_PCM_CACHE_BUDGET,
             import_cache: HashMap::new(),
             import_version: u64::MAX,
             file_cache: HashMap::new(),
+            file_lru: HashMap::new(),
+            file_cache_bytes: 0,
+            file_cache_budget: DEFAULT_FILE_CACHE_BUDGET,
+            lru_clock: 0,
+            bg_tx,
+            bg_rx,
+            bg_next_token: 1,
+            pending_bg: Vec::new(),
             voices: BTreeMap::new(),
             one_shots: Vec::new(),
             listener: Listener { pos: Vec3::ZERO, forward: Vec3::FORWARD, up: Vec3::UP, velocity: Vec3::ZERO },
             last_listener: None,
             last_update: Instant::now(),
             transition: None,
+            finished_scratch: Vec::new(),
+            ranks_scratch: Vec::new(),
         }
+    }
+
+    /// Sets the RAM budget in bytes for decoded 16-bit PCM clips (default [`DEFAULT_PCM_CACHE_BUDGET`]).
+    pub fn set_pcm_cache_budget(&mut self, bytes: usize) {
+        self.pcm_cache_budget = bytes;
+        self.evict_pcm_cache("");
+    }
+
+    /// Sets the RAM budget in bytes for compressed-in-memory audio clip bytes (default [`DEFAULT_FILE_CACHE_BUDGET`]).
+    pub fn set_file_cache_budget(&mut self, bytes: usize) {
+        self.file_cache_budget = bytes;
+        self.evict_file_cache("");
+    }
+
+    /// Clears cached PCM and compressed file buffers (currently playing voices retain their `Arc`s).
+    pub fn clear_caches(&mut self) {
+        self.pcm_cache.clear();
+        self.pcm_lru.clear();
+        self.pcm_cache_bytes = 0;
+        self.file_cache.clear();
+        self.file_lru.clear();
+        self.file_cache_bytes = 0;
+    }
+
+    fn insert_pcm_cache(&mut self, key: String, pcm: Arc<Pcm16>) {
+        if let Some((_, old)) = self.pcm_lru.remove(&key) {
+            self.pcm_cache_bytes = self.pcm_cache_bytes.saturating_sub(old);
+        }
+        let bytes = pcm.bytes();
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.pcm_cache.insert(key.clone(), pcm);
+        self.pcm_lru.insert(key.clone(), (self.lru_clock, bytes));
+        self.pcm_cache_bytes = self.pcm_cache_bytes.saturating_add(bytes);
+        if self.pcm_cache_bytes > self.pcm_cache_budget {
+            self.evict_pcm_cache(&key);
+        }
+    }
+
+    fn evict_pcm_cache(&mut self, keep: &str) {
+        if self.pcm_cache_bytes <= self.pcm_cache_budget {
+            return;
+        }
+        let mut cands: Vec<(String, bool, u64, usize)> = self
+            .pcm_lru
+            .iter()
+            .filter(|(k, _)| k.as_str() != keep)
+            .map(|(k, &(tick, bytes))| {
+                let unref = self.pcm_cache.get(k).is_none_or(|arc| Arc::strong_count(arc) == 1);
+                (k.clone(), unref, tick, bytes)
+            })
+            .collect();
+        cands.sort_by_key(|&(_, unref, tick, _)| (!unref, tick));
+        for (k, _, _, bytes) in cands {
+            if self.pcm_cache_bytes <= self.pcm_cache_budget {
+                break;
+            }
+            self.pcm_cache.remove(&k);
+            self.pcm_lru.remove(&k);
+            self.pcm_cache_bytes = self.pcm_cache_bytes.saturating_sub(bytes);
+        }
+    }
+
+    fn insert_file_cache(&mut self, key: String, bytes_arc: Arc<[u8]>) {
+        if let Some((_, old)) = self.file_lru.remove(&key) {
+            self.file_cache_bytes = self.file_cache_bytes.saturating_sub(old);
+        }
+        let bytes = bytes_arc.len();
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.file_cache.insert(key.clone(), bytes_arc);
+        self.file_lru.insert(key.clone(), (self.lru_clock, bytes));
+        self.file_cache_bytes = self.file_cache_bytes.saturating_add(bytes);
+        if self.file_cache_bytes > self.file_cache_budget {
+            self.evict_file_cache(&key);
+        }
+    }
+
+    fn evict_file_cache(&mut self, keep: &str) {
+        if self.file_cache_bytes <= self.file_cache_budget {
+            return;
+        }
+        let mut cands: Vec<(String, bool, u64, usize)> = self
+            .file_lru
+            .iter()
+            .filter(|(k, _)| k.as_str() != keep)
+            .map(|(k, &(tick, bytes))| {
+                let unref = self.file_cache.get(k).is_none_or(|arc| Arc::strong_count(arc) == 1);
+                (k.clone(), unref, tick, bytes)
+            })
+            .collect();
+        cands.sort_by_key(|&(_, unref, tick, _)| (!unref, tick));
+        for (k, _, _, bytes) in cands {
+            if self.file_cache_bytes <= self.file_cache_budget {
+                break;
+            }
+            self.file_cache.remove(&k);
+            self.file_lru.remove(&k);
+            self.file_cache_bytes = self.file_cache_bytes.saturating_sub(bytes);
+        }
+    }
+
+    /// Harvests completed background audio loads (`load_in_background`) and starts any waiting voices.
+    pub fn poll_background_loads(&mut self) -> usize {
+        if self.pending_bg.is_empty() {
+            return 0;
+        }
+        let mut started = 0usize;
+        while let Ok(done) = self.bg_rx.try_recv() {
+            let token = match &done {
+                BgAudioLoad::Pcm { token, .. } | BgAudioLoad::Stream { token, .. } => *token,
+            };
+            let pending = self.pending_bg.iter().position(|p| p.token == token).map(|i| self.pending_bg.swap_remove(i));
+            let opened = match done {
+                BgAudioLoad::Pcm { key, pcm, .. } => {
+                    if let Some(pcm) = pcm {
+                        self.insert_pcm_cache(key, pcm.clone());
+                        Some((Source::Pcm { pcm, pos: 0 }, None))
+                    } else {
+                        None
+                    }
+                }
+                BgAudioLoad::Stream { file_key, file_bytes, opened, .. } => {
+                    if let (Some(k), Some(b)) = (file_key, file_bytes) {
+                        self.insert_file_cache(k, b);
+                    }
+                    opened
+                }
+            };
+            let Some(p) = pending else { continue };
+            let Some((source, feed)) = opened else {
+                p.playing.store(false, Ordering::Relaxed);
+                continue;
+            };
+            // Respect voices that were stopped or replaced while decoding in the background.
+            let still_active = match p.component {
+                Some(cid) => self.voices.get(&cid).is_some_and(|v| v.slot == p.slot),
+                None => self.one_shots.iter().any(|o| o.slot == p.slot),
+            };
+            if !still_active {
+                continue;
+            }
+            let src_rate = source.sample_rate();
+            let live_params = match p.component {
+                Some(cid) => {
+                    if let Some(st) = self.voices.get_mut(&cid) {
+                        st.source_sample_rate = src_rate;
+                        st.sent = Some(st.params);
+                        st.params
+                    } else {
+                        p.params
+                    }
+                }
+                None => self.one_shots.iter().find(|o| o.slot == p.slot).map_or(p.params, |o| o.params),
+            };
+            if let Some(out) = &mut self.output {
+                let mut v = Voice::with_position(
+                    source,
+                    p.group,
+                    out.sample_rate,
+                    p.playing.clone(),
+                    p.position_frames.clone(),
+                );
+                v.params = live_params;
+                v.looping = p.looping;
+                out.send(Command::Play(p.slot, Box::new(v)));
+                if let Some(feed) = feed {
+                    out.streams.add(feed);
+                }
+                started += 1;
+            }
+        }
+        started
+    }
+
+    pub fn has_pending_background_loads(&self) -> bool {
+        !self.pending_bg.is_empty()
     }
 
     /// Without an output device the graph still runs; [`read_frames`](Self::read_frames) pulls interleaved stereo
@@ -549,6 +870,7 @@ impl AudioSystem {
         drop(self.output.take());
         self.voices.clear();
         self.one_shots.clear();
+        self.pending_bg.clear();
         self.transition = None;
     }
 
@@ -621,6 +943,7 @@ impl AudioSystem {
         if !self.headless {
             return 0;
         }
+        self.poll_background_loads();
         let Some(o) = &mut self.output else { return 0 };
         let frames = out.len() / 2;
         for part in out[..frames * 2].chunks_mut(HEADLESS_CHUNK * 2) {
@@ -700,7 +1023,7 @@ impl AudioSystem {
     /// Sets a mixer value by key ("SFX.volume", "SFX.0.cutoff") or exposed name; false for unknown keys.
     pub fn set_mixer_value(&mut self, key_or_exposed: &str, value: f32) -> bool {
         let key = self.resolve_key(key_or_exposed).to_owned();
-        if !self.mixer.values().contains_key(&key) {
+        if self.mixer.get(&key).is_none() {
             return false;
         }
         self.apply_mixer_value(&key, value);
@@ -708,7 +1031,7 @@ impl AudioSystem {
     }
 
     pub fn get_mixer_value(&self, key_or_exposed: &str) -> Option<f32> {
-        self.mixer.values().get(self.resolve_key(key_or_exposed)).copied()
+        self.mixer.get(self.resolve_key(key_or_exposed))
     }
 
     /// Moves the mixer values to a snapshot's over `seconds` (at once for 0); false for unknown snapshots.
@@ -765,6 +1088,7 @@ impl AudioSystem {
         }
         self.voices.clear();
         self.one_shots.clear();
+        self.pending_bg.clear();
         self.listener_paused = false;
         self.last_listener = None;
     }
@@ -787,17 +1111,7 @@ impl AudioSystem {
                 continue;
             }
             let file = db.absolute_path(&rel);
-            let mut key = pcm_key(&file, import.force_to_mono);
-            if import.sample_rate_override > 0 {
-                key.push_str(&format!("|sr{}", import.sample_rate_override));
-            }
-            if import.normalize {
-                key.push_str("|norm");
-            }
-            if import.quality < 0.999 {
-                let pct = (import.quality.clamp(0.0, 1.0) * 100.0).round() as u32;
-                key.push_str(&format!("|q{pct}"));
-            }
+            let key = full_pcm_key(&file, &import);
             if self.pcm_cache.contains_key(&key) || !seen.insert(key.clone()) {
                 continue;
             }
@@ -806,26 +1120,13 @@ impl AudioSystem {
         if jobs.is_empty() {
             return;
         }
-        let decode_with = |file: &Path, mono: bool, sr: u32, norm: bool, quality: f32| {
-            let mut pcm = decode_file(file, mono)?;
-            if sr > 0 {
-                pcm.resample(sr);
-            }
-            if norm {
-                pcm.normalize();
-            }
-            if quality < 0.999 {
-                pcm.quantize(quality);
-            }
-            Some(pcm)
-        };
         let next = AtomicUsize::new(0);
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
         // Web builds have no threads: one clip after the other.
-        let results: Vec<(usize, Option<Pcm>)> = if cfg!(target_os = "emscripten") {
+        let results: Vec<(usize, Option<Pcm16>)> = if cfg!(target_os = "emscripten") {
             jobs.iter()
                 .enumerate()
-                .map(|(i, (file, mono, sr, norm, qual, _))| (i, decode_with(file, *mono, *sr, *norm, *qual)))
+                .map(|(i, (file, mono, sr, norm, qual, _))| (i, decode_pcm16(file, *mono, *sr, *norm, *qual)))
                 .collect()
         } else {
             std::thread::scope(|s| {
@@ -836,7 +1137,7 @@ impl AudioSystem {
                             loop {
                                 let i = next.fetch_add(1, Ordering::Relaxed);
                                 let Some((file, mono, sr, norm, qual, _)) = jobs.get(i) else { break };
-                                out.push((i, decode_with(file, *mono, *sr, *norm, *qual)));
+                                out.push((i, decode_pcm16(file, *mono, *sr, *norm, *qual)));
                             }
                             out
                         })
@@ -847,39 +1148,94 @@ impl AudioSystem {
         };
         for (i, pcm) in results {
             if let Some(pcm) = pcm {
-                self.pcm_cache.insert(jobs[i].5.clone(), Arc::new(pcm));
+                self.insert_pcm_cache(jobs[i].5.clone(), Arc::new(pcm));
             }
         }
     }
 
-    fn decode(&mut self, file: &Path, import: &AudioImportSettings) -> Option<Arc<Pcm>> {
-        let mut key = pcm_key(file, import.force_to_mono);
-        if import.sample_rate_override > 0 {
-            key.push_str(&format!("|sr{}", import.sample_rate_override));
-        }
-        if import.normalize {
-            key.push_str("|norm");
-        }
-        if import.quality < 0.999 {
-            let pct = (import.quality.clamp(0.0, 1.0) * 100.0).round() as u32;
-            key.push_str(&format!("|q{pct}"));
-        }
+    fn decode(&mut self, file: &Path, import: &AudioImportSettings) -> Option<Arc<Pcm16>> {
+        let key = full_pcm_key(file, import);
         if let Some(p) = self.pcm_cache.get(&key) {
-            return Some(p.clone());
+            let out = p.clone();
+            if let Some(entry) = self.pcm_lru.get_mut(&key) {
+                self.lru_clock = self.lru_clock.wrapping_add(1);
+                entry.0 = self.lru_clock;
+            }
+            return Some(out);
         }
-        let mut pcm = decode_file(file, import.force_to_mono)?;
-        if import.sample_rate_override > 0 {
-            pcm.resample(import.sample_rate_override);
-        }
-        if import.normalize {
-            pcm.normalize();
-        }
-        if import.quality < 0.999 {
-            pcm.quantize(import.quality);
-        }
-        let pcm = Arc::new(pcm);
-        self.pcm_cache.insert(key, pcm.clone());
+        let pcm = Arc::new(decode_pcm16(
+            file,
+            import.force_to_mono,
+            import.sample_rate_override,
+            import.normalize,
+            import.quality,
+        )?);
+        self.insert_pcm_cache(key, pcm.clone());
         Some(pcm)
+    }
+
+    /// Spawns background decoding/opening for clips with `load_in_background == true`.
+    fn spawn_bg_open(&mut self, file: PathBuf, import: AudioImportSettings, looping: bool, pending: PendingBgPlay) {
+        let token = pending.token;
+        let tx = self.bg_tx.clone();
+        let ahead = self.config.stream_ahead_seconds;
+        let cached_bytes = if import.load_type == LoadType::CompressedInMemory {
+            let k = file.to_string_lossy().into_owned();
+            if let Some(b) = self.file_cache.get(&k) {
+                if let Some(entry) = self.file_lru.get_mut(&k) {
+                    self.lru_clock = self.lru_clock.wrapping_add(1);
+                    entry.0 = self.lru_clock;
+                }
+                Some((k, b.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.pending_bg.push(pending);
+        JobSystem::get().submit(move || match import.load_type {
+            LoadType::DecompressOnLoad => {
+                let key = full_pcm_key(&file, &import);
+                let pcm = decode_pcm16(
+                    &file,
+                    import.force_to_mono,
+                    import.sample_rate_override,
+                    import.normalize,
+                    import.quality,
+                )
+                .map(Arc::new);
+                let _ = tx.send(BgAudioLoad::Pcm { token, key, pcm });
+            }
+            LoadType::CompressedInMemory => {
+                let (file_key, file_bytes, bytes_arc) = match cached_bytes {
+                    Some((_, b)) => (None, None, Some(b)),
+                    None => match files::read_binary_file(&file).ok() {
+                        Some(raw) => {
+                            let arc: Arc<[u8]> = raw.into();
+                            (Some(file.to_string_lossy().into_owned()), Some(arc.clone()), Some(arc))
+                        }
+                        None => (None, None, None),
+                    },
+                };
+                let opened = bytes_arc.and_then(|bytes| {
+                    let ext = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    let dec = StreamDecoder::open(Origin::Memory(bytes, ext), import.force_to_mono)?;
+                    let (reader, mut feed) = stream::open_with_ahead(dec, looping, ahead);
+                    let more = feed.fill(feed.samples_for(PREFILL_SECONDS));
+                    Some((Source::Stream(Box::new(reader)), more.then_some(feed)))
+                });
+                let _ = tx.send(BgAudioLoad::Stream { token, file_key, file_bytes, opened });
+            }
+            LoadType::Streaming => {
+                let opened = StreamDecoder::open(Origin::File(file), import.force_to_mono).map(|dec| {
+                    let (reader, mut feed) = stream::open_with_ahead(dec, looping, ahead);
+                    let more = feed.fill(feed.samples_for(PREFILL_SECONDS));
+                    (Source::Stream(Box::new(reader)), more.then_some(feed))
+                });
+                let _ = tx.send(BgAudioLoad::Stream { token, file_key: None, file_bytes: None, opened });
+            }
+        });
     }
 
     /// The voice source of a clip, and the feed that decodes ahead for streamed load types.
@@ -895,10 +1251,17 @@ impl AudioSystem {
             LoadType::CompressedInMemory => {
                 let key = file.to_string_lossy().into_owned();
                 let bytes = match self.file_cache.get(&key) {
-                    Some(b) => b.clone(),
+                    Some(b) => {
+                        let out = b.clone();
+                        if let Some(entry) = self.file_lru.get_mut(&key) {
+                            self.lru_clock = self.lru_clock.wrapping_add(1);
+                            entry.0 = self.lru_clock;
+                        }
+                        out
+                    }
                     None => {
                         let b: Arc<[u8]> = files::read_binary_file(file).ok()?.into();
-                        self.file_cache.insert(key, b.clone());
+                        self.insert_file_cache(key, b.clone());
                         b
                     }
                 };
@@ -912,7 +1275,7 @@ impl AudioSystem {
             stream::open_with_ahead(StreamDecoder::open(origin, mono)?, looping, self.config.stream_ahead_seconds);
         // The start is decoded here so the voice sounds at once; the streaming worker keeps ahead from there.
         let more = feed.fill(feed.samples_for(PREFILL_SECONDS));
-        Some((Source::Stream(reader), more.then_some(feed)))
+        Some((Source::Stream(Box::new(reader)), more.then_some(feed)))
     }
 
     /// Plays an AudioSource component (restarting it when it is playing).
@@ -935,29 +1298,91 @@ impl AudioSystem {
             self.import_version = db.version();
         }
         let import = self.import_cache.entry(rel.clone()).or_insert_with(|| audio_import_settings(db, &rel)).clone();
-        let Some((source, feed)) = self.open_source(&file, &import, src.looping) else {
-            log_warn!("AudioSource: failed to open '{rel}'");
-            return false;
-        };
 
         let spatial = src.spatial_blend > 0.01;
         let pos = scene.position(owner);
         let gain = if src.mute { 0.0 } else { src.volume };
         let effective_paused = self.listener_paused && !src.ignore_listener_pause;
         let mut params = VoiceParams { volume: gain, pitch: src.pitch, paused: effective_paused, ..Default::default() };
+        let mut rolloff_keys = Vec::new();
+        let rolloff_stamp = (scene.uid(), scene.family_version("AudioSource"));
+        if src.rolloff_mode == 2 {
+            parse_custom_rolloff(&src.custom_rolloff, &mut rolloff_keys);
+        }
         if spatial {
-            (params.pan, params.doppler) = spatialize_cfg(
-                &self.listener,
-                pos,
+            let basis = ListenerBasis::from_listener(&self.listener);
+            let rel_v = pos - basis.pos;
+            let dist = rel_v.length();
+            (params.pan, params.doppler) = spatialize_basis(
+                &basis,
+                rel_v,
+                dist,
                 Vec3::ZERO,
                 src,
                 self.config.min_channel_gain,
                 self.config.speed_of_sound,
             );
             if src.rolloff_mode == 2 {
-                params.volume *= custom_gain(&self.listener, pos, src);
+                params.volume *=
+                    eval_custom_rolloff(&rolloff_keys, (dist / src.max_distance.max(1e-3)).clamp(0.0, 1.0));
             }
         }
+
+        // Background decode/open path when `load_in_background` is enabled and clip is not already cached as PCM.
+        let need_bg = import.load_in_background
+            && (import.load_type != LoadType::DecompressOnLoad
+                || !self.pcm_cache.contains_key(&full_pcm_key(&file, &import)));
+        if need_bg {
+            let Some(out) = &mut self.output else { return false };
+            let group = out.find_group(if src.group.is_empty() { "Master" } else { &src.group }).unwrap_or(0);
+            let slot = out.alloc_slot();
+            let playing = Arc::new(AtomicBool::new(true));
+            let position_frames = Arc::new(AtomicU64::new(0));
+            let token = self.bg_next_token;
+            self.bg_next_token = self.bg_next_token.wrapping_add(1);
+            self.voices.insert(
+                component,
+                VoiceState {
+                    slot,
+                    playing: playing.clone(),
+                    position_frames: position_frames.clone(),
+                    source_sample_rate: out.sample_rate,
+                    paused: false,
+                    params,
+                    sent: Some(params),
+                    gain: params.volume,
+                    last_pos: spatial.then_some(pos),
+                    virtualized: false,
+                    audibility: 1.0,
+                    rolloff_stamp,
+                    rolloff_keys,
+                },
+            );
+            self.spawn_bg_open(
+                file,
+                import,
+                src.looping,
+                PendingBgPlay {
+                    token,
+                    component: Some(component),
+                    slot,
+                    group,
+                    looping: src.looping,
+                    playing,
+                    position_frames,
+                    params,
+                },
+            );
+            if JobSystem::get().worker_count() == 0 {
+                self.poll_background_loads();
+            }
+            return true;
+        }
+
+        let Some((source, feed)) = self.open_source(&file, &import, src.looping) else {
+            log_warn!("AudioSource: failed to open '{rel}'");
+            return false;
+        };
         let source_sample_rate = source.sample_rate();
         let Some(out) = &mut self.output else { return false };
         let group = out.find_group(if src.group.is_empty() { "Master" } else { &src.group }).unwrap_or(0);
@@ -985,6 +1410,8 @@ impl AudioSystem {
                 last_pos: spatial.then_some(pos),
                 virtualized: false,
                 audibility: 1.0,
+                rolloff_stamp,
+                rolloff_keys,
             },
         );
         true
@@ -1017,7 +1444,6 @@ impl AudioSystem {
             self.import_version = db.version();
         }
         let import = self.import_cache.entry(rel.clone()).or_insert_with(|| audio_import_settings(db, &rel)).clone();
-        let Some((source, feed)) = self.open_source(&file, &import, false) else { return false };
 
         let spatial = src.spatial_blend > 0.01;
         let pos = scene.position(owner);
@@ -1025,19 +1451,77 @@ impl AudioSystem {
         let gain = if src.mute { 0.0 } else { src.volume * scale };
         let effective_paused = self.listener_paused && !src.ignore_listener_pause;
         let mut params = VoiceParams { volume: gain, pitch: src.pitch, paused: effective_paused, ..Default::default() };
+        let mut rolloff_keys = Vec::new();
+        let rolloff_stamp = (scene.uid(), scene.family_version("AudioSource"));
+        if src.rolloff_mode == 2 {
+            parse_custom_rolloff(&src.custom_rolloff, &mut rolloff_keys);
+        }
         if spatial {
-            (params.pan, params.doppler) = spatialize_cfg(
-                &self.listener,
-                pos,
+            let basis = ListenerBasis::from_listener(&self.listener);
+            let rel_v = pos - basis.pos;
+            let dist = rel_v.length();
+            (params.pan, params.doppler) = spatialize_basis(
+                &basis,
+                rel_v,
+                dist,
                 Vec3::ZERO,
                 &src,
                 self.config.min_channel_gain,
                 self.config.speed_of_sound,
             );
             if src.rolloff_mode == 2 {
-                params.volume *= custom_gain(&self.listener, pos, &src);
+                params.volume *=
+                    eval_custom_rolloff(&rolloff_keys, (dist / src.max_distance.max(1e-3)).clamp(0.0, 1.0));
             }
         }
+        let need_bg = import.load_in_background
+            && (import.load_type != LoadType::DecompressOnLoad
+                || !self.pcm_cache.contains_key(&full_pcm_key(&file, &import)));
+        if need_bg {
+            let Some(out) = &mut self.output else { return false };
+            let group = out.find_group(if src.group.is_empty() { "Master" } else { &src.group }).unwrap_or(0);
+            let slot = out.alloc_slot();
+            let playing = Arc::new(AtomicBool::new(true));
+            let token = self.bg_next_token;
+            self.bg_next_token = self.bg_next_token.wrapping_add(1);
+            self.one_shots.push(OneShotState {
+                slot,
+                playing: playing.clone(),
+                owner_comp: Some(component),
+                fixed_pos: None,
+                volume_scale: scale,
+                ignore_listener_pause: src.ignore_listener_pause,
+                spatial_blend: src.spatial_blend,
+                min_distance: src.min_distance,
+                max_distance: src.max_distance,
+                rolloff_mode: src.rolloff_mode,
+                params,
+                sent: Some(params),
+                rolloff_stamp,
+                rolloff_keys,
+            });
+            self.spawn_bg_open(
+                file,
+                import,
+                false,
+                PendingBgPlay {
+                    token,
+                    component: None,
+                    slot,
+                    group,
+                    looping: false,
+                    playing,
+                    position_frames: Arc::new(AtomicU64::new(0)),
+                    params,
+                },
+            );
+            if JobSystem::get().worker_count() == 0 {
+                self.poll_background_loads();
+            }
+            return true;
+        }
+
+        let Some((source, feed)) = self.open_source(&file, &import, false) else { return false };
         let Some(out) = &mut self.output else { return false };
         let group = out.find_group(if src.group.is_empty() { "Master" } else { &src.group }).unwrap_or(0);
         let slot = out.alloc_slot();
@@ -1061,6 +1545,8 @@ impl AudioSystem {
             rolloff_mode: src.rolloff_mode,
             params,
             sent: Some(params),
+            rolloff_stamp,
+            rolloff_keys,
         });
         true
     }
@@ -1083,20 +1569,70 @@ impl AudioSystem {
             self.import_version = db.version();
         }
         let import = self.import_cache.entry(rel.clone()).or_insert_with(|| audio_import_settings(db, &rel)).clone();
-        let Some((source, feed)) = self.open_source(&file, &import, false) else { return false };
 
         let gain = volume.clamp(0.0, 1.0);
         let dummy = AudioSource { spatial_blend: 1.0, volume: gain, ..Default::default() };
         let mut params = VoiceParams { volume: gain, pitch: 1.0, paused: self.listener_paused, ..Default::default() };
-        (params.pan, params.doppler) = spatialize_cfg(
-            &self.listener,
-            position,
+        let basis = ListenerBasis::from_listener(&self.listener);
+        let rel_v = position - basis.pos;
+        let dist = rel_v.length();
+        (params.pan, params.doppler) = spatialize_basis(
+            &basis,
+            rel_v,
+            dist,
             Vec3::ZERO,
             &dummy,
             self.config.min_channel_gain,
             self.config.speed_of_sound,
         );
 
+        let need_bg = import.load_in_background
+            && (import.load_type != LoadType::DecompressOnLoad
+                || !self.pcm_cache.contains_key(&full_pcm_key(&file, &import)));
+        if need_bg {
+            let Some(out) = &mut self.output else { return false };
+            let slot = out.alloc_slot();
+            let playing = Arc::new(AtomicBool::new(true));
+            let token = self.bg_next_token;
+            self.bg_next_token = self.bg_next_token.wrapping_add(1);
+            self.one_shots.push(OneShotState {
+                slot,
+                playing: playing.clone(),
+                owner_comp: None,
+                fixed_pos: Some(position),
+                volume_scale: gain,
+                ignore_listener_pause: false,
+                spatial_blend: 1.0,
+                min_distance: dummy.min_distance,
+                max_distance: dummy.max_distance,
+                rolloff_mode: dummy.rolloff_mode,
+                params,
+                sent: Some(params),
+                rolloff_stamp: (0, 0),
+                rolloff_keys: Vec::new(),
+            });
+            self.spawn_bg_open(
+                file,
+                import,
+                false,
+                PendingBgPlay {
+                    token,
+                    component: None,
+                    slot,
+                    group: 0,
+                    looping: false,
+                    playing,
+                    position_frames: Arc::new(AtomicU64::new(0)),
+                    params,
+                },
+            );
+            if JobSystem::get().worker_count() == 0 {
+                self.poll_background_loads();
+            }
+            return true;
+        }
+
+        let Some((source, feed)) = self.open_source(&file, &import, false) else { return false };
         let Some(out) = &mut self.output else { return false };
         let slot = out.alloc_slot();
         let playing = Arc::new(AtomicBool::new(true));
@@ -1119,6 +1655,8 @@ impl AudioSystem {
             rolloff_mode: dummy.rolloff_mode,
             params,
             sent: Some(params),
+            rolloff_stamp: (0, 0),
+            rolloff_keys: Vec::new(),
         });
         true
     }
@@ -1164,11 +1702,12 @@ impl AudioSystem {
     }
 
     pub fn stop(&mut self, component: ObjectId) {
-        if let Some(state) = self.voices.remove(&component)
-            && let Some(out) = &mut self.output
-        {
-            out.send(Command::Stop(state.slot));
-            out.free_slots.push(state.slot);
+        if let Some(state) = self.voices.remove(&component) {
+            self.pending_bg.retain(|p| p.component != Some(component));
+            if let Some(out) = &mut self.output {
+                out.send(Command::Stop(state.slot));
+                out.free_slots.push(state.slot);
+            }
         }
     }
 
@@ -1185,18 +1724,22 @@ impl AudioSystem {
 
     /// Listener, 3D positions, Doppler, rolloff, voice limit, reverb zones and snapshot transitions.
     pub fn update(&mut self, scene: &Scene) {
-        let Some(out) = &mut self.output else { return };
-        out.flush();
-        if cfg!(target_os = "emscripten") {
-            out.streams.pump();
+        if self.output.is_none() {
+            return;
+        }
+        self.poll_background_loads();
+        if let Some(out) = &mut self.output {
+            out.flush();
+            if cfg!(target_os = "emscripten") {
+                out.streams.pump();
+            }
         }
         let now = Instant::now();
         let dt = (now - self.last_update).as_secs_f32().clamp(1e-4, 0.25);
         self.last_update = now;
 
-        // The listener follows the first active AudioListener, or the main camera.
-        let listener_ids: Vec<ObjectId> = scene.view::<AudioListener>().to_vec();
-        let mut lt = listener_ids.iter().find_map(|&c| {
+        // The listener follows the first active AudioListener, or the main camera (no per-frame Vec copy).
+        let mut lt = scene.view::<AudioListener>().iter().find_map(|&c| {
             let e = scene.component(c)?;
             (e.enabled && scene.active_in_hierarchy(e.owner)).then_some(e.owner)
         });
@@ -1260,13 +1803,18 @@ impl AudioSystem {
             }
         }
 
-        // Sources: positions, Doppler velocity, custom rolloff, audibility for the voice limit.
-        let listener = self.listener;
-        let mut finished = Vec::new();
-        let mut ranks: Vec<(ObjectId, i32, f32)> = Vec::new();
+        // Sources: pre-normalize listener basis once per frame; compute `rel` and `distance` once per voice;
+        // reuse scratch buffers and cached `custom_rolloff` keypoints.
+        let basis = ListenerBasis::from_listener(&self.listener);
+        let source_stamp = (scene.uid(), scene.family_version("AudioSource"));
+        let inv_dt = 1.0 / dt;
+        let min_ch_gain = self.config.min_channel_gain;
+        let sos = self.config.speed_of_sound;
+        self.finished_scratch.clear();
+        self.ranks_scratch.clear();
         for (&id, state) in &mut self.voices {
             let (Some(src), Some(owner)) = (scene.get_as::<AudioSource>(id), scene.component_owner(id)) else {
-                finished.push(id);
+                self.finished_scratch.push(id);
                 continue;
             };
             let v = &mut state.params;
@@ -1274,26 +1822,25 @@ impl AudioSystem {
             let mut audibility = gain;
             if src.spatial_blend > 0.01 {
                 let p = scene.position(owner);
-                let velocity = state.last_pos.map_or(Vec3::ZERO, |last| (p - last) * (1.0 / dt));
+                let velocity = state.last_pos.map_or(Vec3::ZERO, |last| (p - last) * inv_dt);
                 state.last_pos = Some(p);
-                (v.pan, v.doppler) = spatialize_cfg(
-                    &listener,
-                    p,
-                    velocity,
-                    src,
-                    self.config.min_channel_gain,
-                    self.config.speed_of_sound,
-                );
-                let d = (p - lp).length();
+                let rel = p - basis.pos;
+                let dist = rel.length();
+                (v.pan, v.doppler) = spatialize_basis(&basis, rel, dist, velocity, src, min_ch_gain, sos);
                 if src.rolloff_mode == 2 {
-                    let k = custom_gain(&listener, p, src);
+                    if state.rolloff_stamp != source_stamp {
+                        parse_custom_rolloff(&src.custom_rolloff, &mut state.rolloff_keys);
+                        state.rolloff_stamp = source_stamp;
+                    }
+                    let k =
+                        eval_custom_rolloff(&state.rolloff_keys, (dist / src.max_distance.max(1e-3)).clamp(0.0, 1.0));
                     gain *= k;
                     audibility *= k;
                 } else if src.rolloff_mode == 1 {
-                    let norm = (d - src.min_distance) / (src.max_distance - src.min_distance).max(1e-3);
+                    let norm = (dist - src.min_distance) / (src.max_distance - src.min_distance).max(1e-3);
                     audibility *= 1.0 - norm.clamp(0.0, 1.0);
                 } else {
-                    audibility *= src.min_distance / d.max(src.min_distance);
+                    audibility *= src.min_distance / dist.max(src.min_distance);
                 }
             } else {
                 v.pan = [1.0, 1.0];
@@ -1305,19 +1852,21 @@ impl AudioSystem {
             state.audibility = audibility;
             let group_volume =
                 if src.group.is_empty() { 1.0 } else { self.group_volumes.get(&src.group).copied().unwrap_or(1.0) };
-            ranks.push((id, src.priority, audibility * group_volume));
+            self.ranks_scratch.push((id, src.priority, audibility * group_volume));
             if !state.playing.load(Ordering::Relaxed) && !src.looping {
-                finished.push(id);
+                self.finished_scratch.push(id);
             }
         }
-        for id in finished {
+        let finished_len = self.finished_scratch.len();
+        for idx in 0..finished_len {
+            let id = self.finished_scratch[idx];
             self.stop(id);
         }
 
         // Voice limit: lower priority value wins, then the louder voice; the rest keep playing silently.
-        ranks.sort_by(|a, b| a.1.cmp(&b.1).then(b.2.total_cmp(&a.2)));
-        for (i, (id, _, _)) in ranks.iter().enumerate() {
-            if let Some(state) = self.voices.get_mut(id) {
+        self.ranks_scratch.sort_by(|a, b| a.1.cmp(&b.1).then(b.2.total_cmp(&a.2)));
+        for (i, &(id, _, _)) in self.ranks_scratch.iter().enumerate() {
+            if let Some(state) = self.voices.get_mut(&id) {
                 state.virtualized = i >= self.max_real_voices;
             }
         }
@@ -1346,16 +1895,19 @@ impl AudioSystem {
                     let mut gain = if src.mute { 0.0 } else { src.volume * os.volume_scale };
                     if src.spatial_blend > 0.01 {
                         let p = scene.position(owner);
-                        (os.params.pan, os.params.doppler) = spatialize_cfg(
-                            &listener,
-                            p,
-                            Vec3::ZERO,
-                            src,
-                            self.config.min_channel_gain,
-                            self.config.speed_of_sound,
-                        );
+                        let rel = p - basis.pos;
+                        let dist = rel.length();
+                        (os.params.pan, os.params.doppler) =
+                            spatialize_basis(&basis, rel, dist, Vec3::ZERO, src, min_ch_gain, sos);
                         if src.rolloff_mode == 2 {
-                            gain *= custom_gain(&listener, p, src);
+                            if os.rolloff_stamp != source_stamp {
+                                parse_custom_rolloff(&src.custom_rolloff, &mut os.rolloff_keys);
+                                os.rolloff_stamp = source_stamp;
+                            }
+                            gain *= eval_custom_rolloff(
+                                &os.rolloff_keys,
+                                (dist / src.max_distance.max(1e-3)).clamp(0.0, 1.0),
+                            );
                         }
                     } else {
                         os.params.pan = [1.0, 1.0];
@@ -1375,14 +1927,10 @@ impl AudioSystem {
                     rolloff_mode: os.rolloff_mode,
                     ..Default::default()
                 };
-                (os.params.pan, os.params.doppler) = spatialize_cfg(
-                    &listener,
-                    pos,
-                    Vec3::ZERO,
-                    &dummy,
-                    self.config.min_channel_gain,
-                    self.config.speed_of_sound,
-                );
+                let rel = pos - basis.pos;
+                let dist = rel.length();
+                (os.params.pan, os.params.doppler) =
+                    spatialize_basis(&basis, rel, dist, Vec3::ZERO, &dummy, min_ch_gain, sos);
                 os.params.paused = self.listener_paused && !os.ignore_listener_pause;
             }
             if os.sent != Some(os.params) && out.try_send(Command::Voice(os.slot, os.params)) {
@@ -1391,12 +1939,6 @@ impl AudioSystem {
             i += 1;
         }
     }
-}
-
-/// The custom curve's gain at the source's distance (normalized by maxDistance).
-fn custom_gain(l: &Listener, pos: Vec3, src: &AudioSource) -> f32 {
-    let d = (pos - l.pos).length();
-    custom_rolloff(&src.custom_rolloff, (d / src.max_distance.max(1e-3)).clamp(0.0, 1.0))
 }
 
 impl Drop for AudioSystem {

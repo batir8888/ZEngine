@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::decode::Pcm;
+use crate::decode::{INV_I16_SCALE, Pcm16};
 use crate::dsp::{CHANNELS, Delay, Distortion, PassFilter, PeakEq, Reverb};
 use crate::mixer::{AudioEffect, AudioMixerAsset, AudioMixerGroup};
 use crate::ring::{Consumer, Producer};
@@ -113,6 +113,29 @@ impl Effect {
         }
     }
 
+    fn tail_blocks(&self, sample_rate: u32) -> u32 {
+        match self {
+            Effect::Distortion(_) => 0,
+            Effect::Lowpass(_) | Effect::Highpass(_) | Effect::ParamEq(_) => (sample_rate / (BLOCK as u32 * 8)).max(16),
+            Effect::Echo(d) => {
+                let delay_blocks = d.frames().div_ceil(BLOCK) as u32 + 2;
+                if d.decay <= 1e-4 {
+                    delay_blocks
+                } else {
+                    let repeats = (-9.21034 / d.decay.min(0.995).ln()).ceil().clamp(1.0, 48.0) as u32;
+                    delay_blocks.saturating_mul(repeats)
+                }
+            }
+            Effect::Reverb(r) => {
+                if r.wet <= 1e-6 {
+                    0
+                } else {
+                    ((4.0 + r.room_size.clamp(0.0, 1.0) * 4.0) * sample_rate as f32 / BLOCK as f32) as u32
+                }
+            }
+        }
+    }
+
     fn process(&mut self, buf: &mut [f32]) {
         match self {
             Effect::Lowpass(f) | Effect::Highpass(f) => f.process(buf),
@@ -134,16 +157,24 @@ pub struct Group {
     /// The non-bypassed effects of the asset group, in order.
     pub effects: Vec<Effect>,
     buf: Vec<f32>,
+    /// True when any audible voice or child group mixed into `buf` on the current block.
+    active: bool,
+    /// True when `buf` holds non-zero samples from the previous block and must be cleared before mixing.
+    buf_dirty: bool,
+    /// Remaining silent blocks to keep stateful effects (Echo/Reverb/IIR) awake after input stops.
+    tail_blocks: u32,
+    /// Maximum tail duration in blocks across `effects`.
+    max_tail_blocks: u32,
 }
 
 // ---------------------------------------------------------------- voices
 
 /// What a voice plays.
 pub enum Source {
-    /// Decompress on load: shared PCM.
-    Pcm { pcm: Arc<Pcm>, pos: usize },
+    /// Decompress on load: shared compact 16-bit PCM.
+    Pcm { pcm: Arc<Pcm16>, pos: usize },
     /// Compressed in memory or streamed: decoded ahead by a [`crate::stream::StreamFeed`].
-    Stream(StreamReader),
+    Stream(Box<StreamReader>),
 }
 
 impl Source {
@@ -163,13 +194,15 @@ impl Source {
     }
 
     /// The next frame as stereo (mono is copied to both channels).
+    #[inline]
     fn read(&mut self) -> Option<[f32; 2]> {
         match self {
             Source::Pcm { pcm, pos } => {
                 let c = pcm.channels;
                 let f = pcm.samples.get(*pos..*pos + c)?;
                 *pos += c;
-                Some(if f.len() == 1 { [f[0], f[0]] } else { [f[0], f[1]] })
+                let s0 = f[0] as f32 * INV_I16_SCALE;
+                Some(if c == 1 { [s0, s0] } else { [s0, f[1] as f32 * INV_I16_SCALE] })
             }
             Source::Stream(r) => r.read(),
         }
@@ -342,35 +375,317 @@ impl Voice {
         (out, true)
     }
 
-    /// Mixes one block into `out` (stereo, `out.len() / 2` frames).
-    fn mix(&mut self, out: &mut [f32]) {
+    /// Advances a muted/virtualized voice by `frames` output frames without resampling or mixing.
+    fn advance_silent(&mut self, frames: usize, step: f64) {
+        if step <= 0.0 {
+            return;
+        }
+        let advance = self.frac + frames as f64 * step;
+        let whole = advance.floor() as usize;
+        self.frac = advance - whole as f64;
+        if whole == 0 {
+            return;
+        }
+        match &mut self.source {
+            Source::Pcm { pcm, pos } => {
+                let ch = pcm.channels.max(1);
+                let total = pcm.frames();
+                if total == 0 {
+                    self.finish();
+                    return;
+                }
+                let mut cur = *pos / ch;
+                if self.primed {
+                    let back = if self.b_end { 1 } else { 2 };
+                    cur = if self.looping { (cur + total - (back % total)) % total } else { cur.saturating_sub(back) };
+                    self.primed = false;
+                    self.b_end = false;
+                }
+                let next = cur.saturating_add(whole);
+                if next >= total {
+                    if self.looping {
+                        *pos = (next % total) * ch;
+                    } else {
+                        *pos = total * ch;
+                        self.finish();
+                    }
+                } else {
+                    *pos = next * ch;
+                }
+            }
+            Source::Stream(r) => {
+                if !r.ready(whole + 2) {
+                    return;
+                }
+                if self.primed {
+                    if whole == 1 && !self.b_end {
+                        self.a = self.b;
+                        match r.read() {
+                            Some(f) => {
+                                self.b = f;
+                                self.stream_frames = self.stream_frames.wrapping_add(1);
+                            }
+                            None => {
+                                self.b = [0.0; 2];
+                                self.b_end = true;
+                            }
+                        }
+                        return;
+                    }
+                    let back = if self.b_end { 1 } else { 2 };
+                    if whole >= back {
+                        let need = whole - back;
+                        let skipped = r.skip(need);
+                        self.stream_frames = self.stream_frames.wrapping_add(skipped as u64);
+                        self.primed = false;
+                        self.b_end = false;
+                        if skipped < need {
+                            self.finish();
+                        }
+                    } else if self.b_end {
+                        self.finish();
+                    }
+                } else {
+                    let skipped = r.skip(whole);
+                    self.stream_frames = self.stream_frames.wrapping_add(skipped as u64);
+                    if skipped < whole {
+                        self.finish();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Unity-rate (`step == 1.0`, `frac == 0.0`) fast mixing path for PCM and streaming voices.
+    fn mix_unity(&mut self, out: &mut [f32], start: [f32; 2], target: [f32; 2]) -> bool {
+        let frames = out.len() / CHANNELS;
+        if frames == 0 {
+            return false;
+        }
+        let constant_gain = (target[0] - start[0]).abs() <= 1e-6 && (target[1] - start[1]).abs() <= 1e-6;
+        let inv_frames = 1.0 / frames as f32;
+        let dg = [(target[0] - start[0]) * inv_frames, (target[1] - start[1]) * inv_frames];
+        let mut g = start;
+
+        match &mut self.source {
+            Source::Pcm { pcm, pos } => {
+                let ch = pcm.channels.max(1);
+                let total = pcm.frames();
+                if total == 0 {
+                    self.finish();
+                    return false;
+                }
+                if self.primed {
+                    let cur = *pos / ch;
+                    let back = if self.b_end { 1 } else { 2 };
+                    let restored =
+                        if self.looping { (cur + total - (back % total)) % total } else { cur.saturating_sub(back) };
+                    *pos = restored * ch;
+                    self.primed = false;
+                    self.b_end = false;
+                }
+                let samples = &pcm.samples;
+                let out_frames = out.as_chunks_mut::<CHANNELS>().0;
+                let mut written = 0usize;
+                let mut mixed_any = false;
+                while written < frames {
+                    let cur_frame = *pos / ch;
+                    if cur_frame >= total {
+                        if self.looping {
+                            *pos = 0;
+                            continue;
+                        }
+                        self.finish();
+                        break;
+                    }
+                    let take = (frames - written).min(total - cur_frame);
+                    let dst = &mut out_frames[written..written + take];
+                    let src_start = *pos;
+                    if ch == 1 {
+                        let src = &samples[src_start..src_start + take];
+                        if constant_gain {
+                            let s0 = start[0] * INV_I16_SCALE;
+                            let s1 = start[1] * INV_I16_SCALE;
+                            for (o, &v) in dst.iter_mut().zip(src) {
+                                let vf = v as f32;
+                                o[0] += vf * s0;
+                                o[1] += vf * s1;
+                            }
+                        } else {
+                            for (o, &v) in dst.iter_mut().zip(src) {
+                                g[0] += dg[0];
+                                g[1] += dg[1];
+                                let vf = v as f32 * INV_I16_SCALE;
+                                o[0] += vf * g[0];
+                                o[1] += vf * g[1];
+                            }
+                        }
+                    } else {
+                        let src = &samples[src_start..src_start + take * ch];
+                        if ch == 2 && constant_gain {
+                            let s0 = start[0] * INV_I16_SCALE;
+                            let s1 = start[1] * INV_I16_SCALE;
+                            for (o, f) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+                                o[0] += f[0] as f32 * s0;
+                                o[1] += f[1] as f32 * s1;
+                            }
+                        } else if ch == 2 {
+                            for (o, f) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+                                g[0] += dg[0];
+                                g[1] += dg[1];
+                                o[0] += f[0] as f32 * (INV_I16_SCALE * g[0]);
+                                o[1] += f[1] as f32 * (INV_I16_SCALE * g[1]);
+                            }
+                        } else {
+                            for (o, f) in dst.iter_mut().zip(src.chunks_exact(ch)) {
+                                if !constant_gain {
+                                    g[0] += dg[0];
+                                    g[1] += dg[1];
+                                }
+                                o[0] += f[0] as f32 * (INV_I16_SCALE * g[0]);
+                                o[1] += f[1] as f32 * (INV_I16_SCALE * g[1]);
+                            }
+                        }
+                    }
+                    *pos += take * ch;
+                    written += take;
+                    mixed_any = true;
+                }
+                mixed_any
+            }
+            Source::Stream(r) => {
+                if self.primed {
+                    // Drain the 1..2 primed frames first before switching to bulk reads.
+                    let out_frames = out.as_chunks_mut::<CHANNELS>().0;
+                    let mut written = 0usize;
+                    if written < frames {
+                        if !constant_gain {
+                            g[0] += dg[0];
+                            g[1] += dg[1];
+                        }
+                        out_frames[0][0] += self.a[0] * g[0];
+                        out_frames[0][1] += self.a[1] * g[1];
+                        written += 1;
+                    }
+                    if self.b_end {
+                        self.primed = false;
+                        self.b_end = false;
+                        self.finish();
+                        return true;
+                    }
+                    if written < frames {
+                        if !constant_gain {
+                            g[0] += dg[0];
+                            g[1] += dg[1];
+                        }
+                        out_frames[1][0] += self.b[0] * g[0];
+                        out_frames[1][1] += self.b[1] * g[1];
+                        written += 1;
+                    }
+                    self.primed = false;
+                    self.b_end = false;
+                    let mut tmp = [[0.0f32; 2]; BLOCK];
+                    let rem = frames - written;
+                    if rem > 0 {
+                        let got = r.read_block(&mut tmp[..rem]);
+                        self.stream_frames = self.stream_frames.wrapping_add(got as u64);
+                        let dst = &mut out_frames[written..written + got];
+                        if constant_gain {
+                            for (o, s) in dst.iter_mut().zip(&tmp[..got]) {
+                                o[0] += s[0] * start[0];
+                                o[1] += s[1] * start[1];
+                            }
+                        } else {
+                            for (o, s) in dst.iter_mut().zip(&tmp[..got]) {
+                                g[0] += dg[0];
+                                g[1] += dg[1];
+                                o[0] += s[0] * g[0];
+                                o[1] += s[1] * g[1];
+                            }
+                        }
+                        if got < rem {
+                            self.finish();
+                        }
+                    }
+                    return true;
+                }
+                let mut tmp = [[0.0f32; 2]; BLOCK];
+                let got = r.read_block(&mut tmp[..frames]);
+                self.stream_frames = self.stream_frames.wrapping_add(got as u64);
+                let out_frames = out.as_chunks_mut::<CHANNELS>().0;
+                if constant_gain {
+                    for (o, s) in out_frames[..got].iter_mut().zip(&tmp[..got]) {
+                        o[0] += s[0] * start[0];
+                        o[1] += s[1] * start[1];
+                    }
+                } else {
+                    for (o, s) in out_frames[..got].iter_mut().zip(&tmp[..got]) {
+                        g[0] += dg[0];
+                        g[1] += dg[1];
+                        o[0] += s[0] * g[0];
+                        o[1] += s[1] * g[1];
+                    }
+                }
+                if got < frames {
+                    self.finish();
+                }
+                got > 0
+            }
+        }
+    }
+
+    /// Mixes one block into `out` (stereo, `out.len() / 2` frames); returns true if audible audio was mixed.
+    fn mix(&mut self, out: &mut [f32]) -> bool {
         let frames = out.len() / CHANNELS;
         let p = self.params;
         let target = [p.volume * p.pan[0], p.volume * p.pan[1]];
         let step = self.rate_ratio * (p.pitch.max(0.0) * p.doppler.max(0.0)) as f64;
-        // A stream the decoder has not caught up with stays silent for this block (and resumes where it was).
-        if !self.source.ready((frames as f64 * step).ceil() as usize + 2) {
-            self.last_gain = Some(target);
-            return;
-        }
         let start = self.last_gain.unwrap_or(target);
         self.last_gain = Some(target);
-        for (i, frame) in out.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
-            let k = (i + 1) as f32 / frames as f32;
-            let (s, more) = self.next_frame(step);
-            for c in 0..CHANNELS {
-                frame[c] += s[c] * (start[c] + (target[c] - start[c]) * k);
-            }
-            if !more {
-                self.finish();
-                break;
-            }
+
+        // Skip resampling and mixing completely for silent/virtualized voices while keeping playback position exact.
+        if start[0] <= 1e-6 && start[1] <= 1e-6 && target[0] <= 1e-6 && target[1] <= 1e-6 {
+            self.advance_silent(frames, step);
+            let pos = match &self.source {
+                Source::Pcm { .. } => self.source.frame_pos(),
+                Source::Stream(_) => self.stream_frames,
+            };
+            self.position_frames.store(pos, Ordering::Relaxed);
+            return false;
         }
+
+        // A stream the decoder has not caught up with stays silent for this block (and resumes where it was).
+        if !self.source.ready((frames as f64 * step).ceil() as usize + 2) {
+            return false;
+        }
+
+        let mixed = if (step - 1.0).abs() < 1e-6 && self.frac.abs() < 1e-6 && frames <= BLOCK {
+            self.mix_unity(out, start, target)
+        } else {
+            let inv_frames = 1.0 / frames.max(1) as f32;
+            let dg = [(target[0] - start[0]) * inv_frames, (target[1] - start[1]) * inv_frames];
+            let mut g = start;
+            let mut any = false;
+            for frame in out.as_chunks_mut::<CHANNELS>().0.iter_mut() {
+                g[0] += dg[0];
+                g[1] += dg[1];
+                let (s, more) = self.next_frame(step);
+                frame[0] += s[0] * g[0];
+                frame[1] += s[1] * g[1];
+                any = true;
+                if !more {
+                    self.finish();
+                    break;
+                }
+            }
+            any
+        };
         let pos = match &self.source {
             Source::Pcm { .. } => self.source.frame_pos(),
             Source::Stream(_) => self.stream_frames,
         };
         self.position_frames.store(pos, Ordering::Relaxed);
+        mixed
     }
 }
 
@@ -384,6 +699,8 @@ pub struct Graph {
     pub groups: Vec<Group>,
     /// Master -> zone reverb -> output (dry 1, wet set from the reverb zones around the listener).
     pub zone_reverb: Reverb,
+    zone_tail_blocks: u32,
+    zone_max_tail_blocks: u32,
     /// Voice slots (the main thread picks the slot of each voice).
     pub voices: Vec<Option<Box<Voice>>>,
     master: Vec<f32>,
@@ -402,6 +719,8 @@ impl Graph {
             volume: 1.0,
             groups: Vec::new(),
             zone_reverb: Reverb::new(sample_rate),
+            zone_tail_blocks: 0,
+            zone_max_tail_blocks: 0,
             voices: voice_slots(slots),
             master: vec![0.0; BLOCK * CHANNELS],
         };
@@ -448,8 +767,9 @@ impl Graph {
         // Master is the only root and comes first (every other group waits for its parent).
         for (g, parent) in ordered {
             let parent = if parent.is_empty() { None } else { self.find_group(&parent) };
-            let effects =
+            let effects: Vec<Effect> =
                 g.effects.iter().filter(|fx| !fx.bypass).filter_map(|fx| Effect::new(fx, self.sample_rate)).collect();
+            let max_tail_blocks = effects.iter().map(|e| e.tail_blocks(self.sample_rate)).max().unwrap_or(0);
             self.groups.push(Group {
                 name: g.name.clone(),
                 parent,
@@ -457,6 +777,10 @@ impl Graph {
                 gain: 1.0,
                 effects,
                 buf: vec![0.0; BLOCK * CHANNELS],
+                active: false,
+                buf_dirty: false,
+                tail_blocks: 0,
+                max_tail_blocks,
             });
         }
     }
@@ -466,37 +790,75 @@ impl Graph {
         for chunk in out.chunks_mut(BLOCK * CHANNELS) {
             let n = chunk.len();
             for g in &mut self.groups {
-                g.buf[..n].fill(0.0);
+                if g.buf_dirty {
+                    g.buf[..n].fill(0.0);
+                    g.buf_dirty = false;
+                }
+                g.active = false;
             }
             for v in self.voices.iter_mut().flatten() {
                 if v.playing()
                     && !v.params.paused
                     && let Some(g) = self.groups.get_mut(v.group)
+                    && v.mix(&mut g.buf[..n])
                 {
-                    v.mix(&mut g.buf[..n]);
+                    g.active = true;
+                    g.buf_dirty = true;
                 }
             }
-            // Children before parents: volume, effects, then into the parent (or the master bus).
+            // Children before parents: bypass silent groups with no pending effect tail.
+            let mut master_active = false;
             self.master[..n].fill(0.0);
             for i in (0..self.groups.len()).rev() {
                 let (head, tail) = self.groups.split_at_mut(i);
                 let g = &mut tail[0];
+                let has_input = g.active;
+                if has_input {
+                    g.tail_blocks = g.max_tail_blocks;
+                } else if g.tail_blocks > 0 {
+                    g.tail_blocks -= 1;
+                } else {
+                    continue;
+                }
                 let buf = &mut g.buf[..n];
-                if g.gain != 1.0 {
-                    buf.iter_mut().for_each(|x| *x *= g.gain);
+                if has_input && g.gain != 1.0 {
+                    let gain = g.gain;
+                    buf.iter_mut().for_each(|x| *x *= gain);
                 }
-                for e in &mut g.effects {
-                    e.process(buf);
+                if !g.effects.is_empty() {
+                    g.buf_dirty = true;
+                    for e in &mut g.effects {
+                        e.process(buf);
+                    }
                 }
-                let dst = match g.parent {
-                    Some(p) => &mut head[p].buf[..n],
-                    None => &mut self.master[..n],
-                };
-                dst.iter_mut().zip(buf.iter()).for_each(|(d, s)| *d += s);
+                match g.parent {
+                    Some(p) => {
+                        let parent = &mut head[p];
+                        parent.buf[..n].iter_mut().zip(buf.iter()).for_each(|(d, s)| *d += s);
+                        parent.active = true;
+                        parent.buf_dirty = true;
+                    }
+                    None => {
+                        self.master[..n].iter_mut().zip(buf.iter()).for_each(|(d, s)| *d += s);
+                        master_active = true;
+                    }
+                }
             }
-            self.zone_reverb.process(&mut self.master[..n]);
+            if master_active {
+                self.zone_tail_blocks = self.zone_max_tail_blocks;
+            } else if self.zone_tail_blocks > 0 {
+                self.zone_tail_blocks -= 1;
+            }
+            if !master_active && self.zone_tail_blocks == 0 {
+                chunk.fill(0.0);
+                continue;
+            }
+            if self.zone_reverb.wet > 1e-6 {
+                self.zone_reverb.process(&mut self.master[..n]);
+            }
+            let vol = self.volume;
             for (o, m) in chunk.iter_mut().zip(&self.master[..n]) {
-                *o = m * self.volume;
+                *o = m * vol;
             }
         }
     }
@@ -611,15 +973,24 @@ impl Renderer {
             }
             Command::Effect { group, index, params } => {
                 let sr = g.sample_rate;
-                if let Some(e) = g.groups.get_mut(group).and_then(|grp| grp.effects.get_mut(index)) {
+                if let Some(grp) = g.groups.get_mut(group)
+                    && let Some(e) = grp.effects.get_mut(index)
+                {
                     e.configure(&params, sr);
+                    grp.max_tail_blocks = grp.effects.iter().map(|fx| fx.tail_blocks(sr)).max().unwrap_or(0);
                 }
             }
             Command::Zone { wet, room_size, damping } => {
+                let sr = g.sample_rate;
                 let r = &mut g.zone_reverb;
                 r.wet = wet;
                 r.room_size = room_size;
                 r.damping = damping;
+                g.zone_max_tail_blocks = if wet <= 1e-6 {
+                    0
+                } else {
+                    ((4.0 + room_size.clamp(0.0, 1.0) * 4.0) * sr as f32 / BLOCK as f32) as u32
+                };
             }
         }
     }

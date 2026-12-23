@@ -126,6 +126,18 @@ impl AudioMixerAsset {
         v
     }
 
+    /// Direct lookup of `"<Group>.volume"` or `"<Group>.<effect index>.<param>"` without allocating a `BTreeMap`.
+    pub fn get(&self, key: &str) -> Option<f32> {
+        let (group, rest) = key.split_once('.')?;
+        let g = self.groups.iter().find(|g| g.name == group)?;
+        if rest == "volume" {
+            return Some(g.volume_db);
+        }
+        let (idx, param) = rest.split_once('.')?;
+        let e = g.effects.get(atoi(idx))?;
+        e.params.get(param).copied()
+    }
+
     /// Sets `"<Group>.volume"` or `"<Group>.<effect` index>`.<param>"` (a new parameter is added to the effect).
     pub fn set(&mut self, key: &str, value: f32) -> bool {
         let Some((group, rest)) = key.split_once('.') else { return false };
@@ -319,6 +331,9 @@ impl AudioImportSettings {
         let mut o = serde_json::Map::new();
         o.insert("loadType".into(), json!(LoadType::NAMES[self.load_type as usize]));
         o.insert("forceToMono".into(), json!(self.force_to_mono));
+        if self.load_in_background {
+            o.insert("loadInBackground".into(), json!(true));
+        }
         if self.sample_rate_override > 0 {
             o.insert("sampleRateOverride".into(), json!(self.sample_rate_override));
         }
@@ -345,6 +360,7 @@ impl AudioImportSettings {
             _ => LoadType::DecompressOnLoad,
         };
         s.force_to_mono = j.get("forceToMono").and_then(Json::as_bool).unwrap_or(false);
+        s.load_in_background = j.get("loadInBackground").and_then(Json::as_bool).unwrap_or(false);
         s.sample_rate_override = j
             .get("sampleRateOverride")
             .and_then(Json::as_u64)

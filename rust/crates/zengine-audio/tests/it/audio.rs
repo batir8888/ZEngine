@@ -323,3 +323,84 @@ fn device_start_does_not_panic() {
     assert_eq!(audio.read_frames(&mut buf), 0);
     audio.shutdown();
 }
+
+/// Verifies `load_in_background`, i16 PCM footprint + LRU eviction, and zero-alloc `AudioMixerAsset::get`.
+#[test]
+fn background_load_i16_lru_and_mixer_get() {
+    register_builtin_components();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Assets")).unwrap();
+    write_tone(&root.join("Assets/a.wav"), 440.0, 0.5, 1, 0.5);
+    write_tone(&root.join("Assets/b.wav"), 660.0, 0.5, 1, 0.5);
+    let mut db = AssetDatabase::new();
+    db.set_project_root(root);
+    db.refresh();
+
+    let bg_pcm =
+        AudioImportSettings { load_type: LoadType::DecompressOnLoad, load_in_background: true, ..Default::default() };
+    assert!(set_audio_import_settings(&mut db, "Assets/a.wav", &bg_pcm));
+    assert_eq!(audio_import_settings(&db, "Assets/a.wav"), bg_pcm);
+    let bg_stream =
+        AudioImportSettings { load_type: LoadType::Streaming, load_in_background: true, ..Default::default() };
+    assert!(set_audio_import_settings(&mut db, "Assets/b.wav", &bg_stream));
+
+    let mut scene = Scene::new();
+    let listener = scene.create("Listener", None);
+    scene.add(listener, AudioListener).unwrap();
+    let go = scene.create("Src", None);
+    let src = scene
+        .add(go, AudioSource { clip: db.ref_from_path("Assets/a.wav"), looping: true, ..Default::default() })
+        .unwrap();
+
+    let mut audio = AudioSystem::new();
+    audio.set_headless(true);
+    assert!(audio.ensure_started());
+
+    // Play with `load_in_background` (DecompressOnLoad): wait briefly until worker finishes, then verify sound.
+    assert!(audio.play(&scene, &db, src));
+    for _ in 0..100 {
+        if !audio.has_pending_background_loads() {
+            break;
+        }
+        audio.poll_background_loads();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!audio.has_pending_background_loads());
+    assert!(render(&mut audio, &scene, 4800) > 0.1, "background PCM clip produced sound");
+
+    // 0.5 s @ 48 kHz mono in i16 is 48_000 bytes (half of f32's 96_000 bytes).
+    let stats = audio.stats();
+    assert_eq!(stats.pcm_bytes, 48_000, "i16 PCM storage expected 48000 bytes, got {}", stats.pcm_bytes);
+
+    // LRU eviction enforces PCM cache budget.
+    audio.stop(src);
+    audio.read_frames(&mut vec![0.0; 256 * 2]); // flush garbage so Arc strong count drops to 1
+    audio.set_pcm_cache_budget(1024);
+    assert!(audio.stats().pcm_bytes <= 1024, "pcm_bytes={}", audio.stats().pcm_bytes);
+
+    // Streaming with `load_in_background`.
+    src_mut(&mut scene, src).clip = db.ref_from_path("Assets/b.wav");
+    assert!(audio.play(&scene, &db, src));
+    for _ in 0..100 {
+        if !audio.has_pending_background_loads() {
+            break;
+        }
+        audio.poll_background_loads();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!audio.has_pending_background_loads());
+    assert!(render(&mut audio, &scene, 4800) > 0.1, "background streaming clip produced sound");
+
+    // `AudioMixerAsset::get` matches `AudioMixerAsset::values()` without building a BTreeMap.
+    let mut mixer = AudioMixerAsset::default();
+    let mut sfx = AudioMixerGroup::new("SFX", "Master");
+    sfx.volume_db = -3.5;
+    sfx.effects.push(AudioEffect::new("Lowpass", &[("cutoff", 1200.0), ("order", 4.0)]));
+    mixer.groups.push(sfx);
+    for (k, v) in mixer.values() {
+        assert_eq!(mixer.get(&k), Some(v), "key={k}");
+    }
+    assert_eq!(mixer.get("Missing.volume"), None);
+    assert_eq!(mixer.get("SFX.5.cutoff"), None);
+}

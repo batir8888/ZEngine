@@ -171,22 +171,46 @@ impl Delay {
         Self { buffer: vec![0.0; frames.max(1) * CHANNELS], cursor: 0, decay, wet: 1.0, delay_start: decay == 0.0 }
     }
 
+    pub fn frames(&self) -> usize {
+        self.buffer.len() / CHANNELS
+    }
+
     pub fn process(&mut self, buf: &mut [f32]) {
         let frames = self.buffer.len() / CHANNELS;
-        for frame in buf.as_chunks_mut::<CHANNELS>().0 {
-            for (ch, s) in frame.iter_mut().enumerate() {
-                let i = self.cursor * CHANNELS + ch;
-                let x = *s;
-                if self.delay_start {
-                    *s = self.buffer[i] * self.wet;
-                    self.buffer[i] = self.buffer[i] * self.decay + x;
-                } else {
-                    self.buffer[i] = self.buffer[i] * self.decay + x;
-                    *s = self.buffer[i] * self.wet;
+        let decay = self.decay;
+        let wet = self.wet;
+        let delay_start = self.delay_start;
+        let mut cur = self.cursor;
+        let in_frames = buf.as_chunks_mut::<CHANNELS>().0;
+        let mut idx = 0usize;
+        while idx < in_frames.len() {
+            let chunk = (in_frames.len() - idx).min(frames - cur);
+            let dst = &mut in_frames[idx..idx + chunk];
+            let line = &mut self.buffer[cur * CHANNELS..(cur + chunk) * CHANNELS];
+            if delay_start {
+                for (frame, d) in dst.iter_mut().zip(line.as_chunks_mut::<CHANNELS>().0) {
+                    let x0 = frame[0];
+                    let x1 = frame[1];
+                    frame[0] = d[0] * wet;
+                    frame[1] = d[1] * wet;
+                    d[0] = d[0] * decay + x0;
+                    d[1] = d[1] * decay + x1;
+                }
+            } else {
+                for (frame, d) in dst.iter_mut().zip(line.as_chunks_mut::<CHANNELS>().0) {
+                    d[0] = d[0] * decay + frame[0];
+                    d[1] = d[1] * decay + frame[1];
+                    frame[0] = d[0] * wet;
+                    frame[1] = d[1] * wet;
                 }
             }
-            self.cursor = (self.cursor + 1) % frames;
+            idx += chunk;
+            cur += chunk;
+            if cur >= frames {
+                cur = 0;
+            }
         }
+        self.cursor = cur;
     }
 }
 
@@ -289,6 +313,15 @@ impl Reverb {
 
 // ---------------------------------------------------------------- distortion
 
+/// C1-smooth Padé [3/2] approximation of `tanh(x)` clamped to `[-3, 3]` (exact at 0, f(±3)=±1, f'(±3)=0,
+/// purely arithmetic and auto-vectorizable with zero scalar `tanhf` calls).
+#[inline]
+fn fast_tanh(x: f32) -> f32 {
+    let x = x.clamp(-3.0, 3.0);
+    let x2 = x * x;
+    x * (27.0 + x2) / (27.0 + 9.0 * x2)
+}
+
 /// tanh soft clipping normalized to full scale, blended with the dry signal by `mix`.
 pub struct Distortion {
     pub drive: f32,
@@ -297,11 +330,15 @@ pub struct Distortion {
 
 impl Distortion {
     pub fn process(&self, buf: &mut [f32]) {
-        let k = self.drive.max(0.01);
-        let norm = 1.0 / k.tanh();
         let mix = self.mix.clamp(0.0, 1.0);
+        if mix <= 1e-6 {
+            return;
+        }
+        let k = self.drive.max(0.01);
+        let norm = 1.0 / fast_tanh(k);
         for x in buf {
-            *x += ((k * *x).tanh() * norm - *x) * mix;
+            let v = *x;
+            *x = v + (fast_tanh(k * v) * norm - v) * mix;
         }
     }
 }

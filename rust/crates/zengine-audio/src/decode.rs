@@ -114,6 +114,31 @@ impl Pcm {
     }
 }
 
+/// Compact 16-bit signed PCM stored in the runtime clip cache (half the RAM footprint of `Vec<f32>`).
+#[derive(Debug, Default)]
+pub(crate) struct Pcm16 {
+    pub samples: Vec<i16>,
+    pub channels: usize,
+    pub sample_rate: u32,
+}
+
+pub(crate) const INV_I16_SCALE: f32 = 1.0 / 32767.0;
+
+impl Pcm16 {
+    pub fn from_pcm(pcm: &Pcm) -> Self {
+        let samples = pcm.samples.iter().map(|&s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16).collect();
+        Self { samples, channels: pcm.channels, sample_rate: pcm.sample_rate }
+    }
+
+    pub fn frames(&self) -> usize {
+        self.samples.len().checked_div(self.channels).unwrap_or(0)
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.samples.len() * std::mem::size_of::<i16>()
+    }
+}
+
 #[cfg(test)]
 mod pcm_tests {
     use super::*;

@@ -91,6 +91,12 @@ impl<T> Producer<T> {
         Ok(())
     }
 
+    /// Approximate number of elements currently queued in the ring (producer side).
+    pub fn buffered(&mut self) -> usize {
+        self.head = self.shared.head.0.load(Ordering::Acquire);
+        self.tail.wrapping_sub(self.head)
+    }
+
     /// The consumer was dropped: nobody reads what is pushed any more.
     pub fn is_abandoned(&self) -> bool {
         Arc::strong_count(&self.shared) == 1
@@ -98,13 +104,22 @@ impl<T> Producer<T> {
 }
 
 impl<T: Copy> Producer<T> {
-    /// Pushes as many values of `values` as fit; returns how many.
+    /// Pushes as many values of `values` as fit; returns how many (single Release for the whole batch).
     pub fn push_slice(&mut self, values: &[T]) -> usize {
         let n = values.len().min(self.free());
-        let mask = self.shared.mask();
-        for (i, v) in values[..n].iter().enumerate() {
-            // SAFETY: as in `push`, for the `n` free slots after tail.
-            unsafe { (*self.shared.slots[self.tail.wrapping_add(i) & mask].get()).write(*v) };
+        if n == 0 {
+            return 0;
+        }
+        let cap = self.capacity();
+        let start = self.tail & self.shared.mask();
+        let first = n.min(cap - start);
+        for (i, v) in values[..first].iter().enumerate() {
+            // SAFETY: slots in `tail..tail+n` belong exclusively to the producer.
+            unsafe { (*self.shared.slots[start + i].get()).write(*v) };
+        }
+        for (i, v) in values[first..n].iter().enumerate() {
+            // SAFETY: wrapped portion of `tail..tail+n` belongs exclusively to the producer.
+            unsafe { (*self.shared.slots[i].get()).write(*v) };
         }
         self.tail = self.tail.wrapping_add(n);
         self.shared.tail.0.store(self.tail, Ordering::Release);
@@ -117,6 +132,10 @@ impl<T> Consumer<T> {
     pub fn len(&mut self) -> usize {
         self.tail = self.shared.tail.0.load(Ordering::Acquire);
         self.tail.wrapping_sub(self.head)
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.shared.slots.len()
     }
 
     pub fn pop(&mut self) -> Option<T> {
@@ -132,19 +151,39 @@ impl<T> Consumer<T> {
 }
 
 impl<T: Copy> Consumer<T> {
+    /// Pops up to `out.len()` values in one batch with a single Release; returns how many were read.
+    pub fn pop_slice(&mut self, out: &mut [T]) -> usize {
+        let mut avail = self.tail.wrapping_sub(self.head);
+        if avail < out.len() {
+            avail = self.len();
+        }
+        let n = out.len().min(avail);
+        if n == 0 {
+            return 0;
+        }
+        let cap = self.capacity();
+        let start = self.head & self.shared.mask();
+        let first = n.min(cap - start);
+        for (i, o) in out[..first].iter_mut().enumerate() {
+            // SAFETY: slots in `head..head+n` were published by the producer before `tail` Release.
+            *o = unsafe { (*self.shared.slots[start + i].get()).assume_init_read() };
+        }
+        for (i, o) in out[first..n].iter_mut().enumerate() {
+            // SAFETY: wrapped portion of `head..head+n` was published by the producer.
+            *o = unsafe { (*self.shared.slots[i].get()).assume_init_read() };
+        }
+        self.head = self.head.wrapping_add(n);
+        self.shared.head.0.store(self.head, Ordering::Release);
+        n
+    }
+
     /// Pops exactly `out.len()` values, or nothing (false) when fewer are queued.
+    #[cfg(test)]
     pub fn pop_exact(&mut self, out: &mut [T]) -> bool {
         if self.tail.wrapping_sub(self.head) < out.len() && self.len() < out.len() {
             return false;
         }
-        let mask = self.shared.mask();
-        for (i, o) in out.iter_mut().enumerate() {
-            // SAFETY: as in `pop`, for the `out.len()` filled slots after head.
-            *o = unsafe { (*self.shared.slots[self.head.wrapping_add(i) & mask].get()).assume_init_read() };
-        }
-        self.head = self.head.wrapping_add(out.len());
-        self.shared.head.0.store(self.head, Ordering::Release);
-        true
+        self.pop_slice(out) == out.len()
     }
 }
 
