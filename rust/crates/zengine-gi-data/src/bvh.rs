@@ -44,6 +44,10 @@ enum Seen {
 const LEAF: usize = 4;
 const BINS: usize = 12;
 const MOST_UNSPLIT: usize = 16;
+/// Minimum triangles before parallelizing top BVH subtrees across cores (backlog G-18.2).
+const PARALLEL_MIN_TRIS: usize = 2048;
+const PARALLEL_LEAF_SUBTREE: usize = 512;
+const PARALLEL_MAX_DEPTH: usize = 5;
 
 fn centroid(t: &Triangle) -> Vec3 {
     (t.p[0] + t.p[1] + t.p[2]) * (1.0 / 3.0)
@@ -61,16 +65,215 @@ fn area(b: &Aabb) -> f32 {
     d.x * d.y + d.y * d.z + d.z * d.x
 }
 
+/// Evaluates binned SAH for `nodes[node]`, partitions `order` (whose slice starts at global offset `order_base`),
+/// and pushes the two child nodes if a worthwhile split exists.
+fn split_once(
+    nodes: &mut Vec<Node>,
+    order: &mut [u32],
+    node: usize,
+    order_base: usize,
+    centroids: &[Vec3],
+    boxes: &[Aabb],
+) -> Option<(usize, usize)> {
+    let (first, count) = (nodes[node].first as usize, nodes[node].count as usize);
+    let local_first = first - order_base;
+    let range = local_first..local_first + count;
+    let mut bounds = Aabb::default();
+    let mut cb = Aabb::default();
+    for &i in &order[range.clone()] {
+        bounds.encapsulate(&boxes[i as usize]);
+        cb.encapsulate_point(centroids[i as usize]);
+    }
+    nodes[node].bounds = bounds;
+    if count <= LEAF {
+        return None;
+    }
+    // Binned SAH across all 3 axes using O(BINS) prefix/suffix scans.
+    let ext = cb.max - cb.min;
+    let mut best_cost = f32::MAX;
+    let mut best_axis = 0usize;
+    let mut best_split = 0usize;
+    for axis in 0..3 {
+        if ext[axis] <= 1e-9 {
+            continue;
+        }
+        let scale = BINS as f32 / ext[axis];
+        let min_a = cb.min[axis];
+        let mut bin_box = [Aabb::default(); BINS];
+        let mut bin_count = [0usize; BINS];
+        for &i in &order[range.clone()] {
+            let b = (((centroids[i as usize][axis] - min_a) * scale) as usize).min(BINS - 1);
+            bin_box[b].encapsulate(&boxes[i as usize]);
+            bin_count[b] += 1;
+        }
+        let mut left_area = [0.0f32; BINS];
+        let mut left_cnt = [0usize; BINS];
+        let mut lb = Aabb::default();
+        let mut lc = 0usize;
+        for b in 0..BINS - 1 {
+            if bin_count[b] > 0 {
+                lb.encapsulate(&bin_box[b]);
+                lc += bin_count[b];
+            }
+            left_area[b] = area(&lb);
+            left_cnt[b] = lc;
+        }
+        let mut rb = Aabb::default();
+        let mut rc = 0usize;
+        for b in (1..BINS).rev() {
+            if bin_count[b] > 0 {
+                rb.encapsulate(&bin_box[b]);
+                rc += bin_count[b];
+            }
+            let l_cnt = left_cnt[b - 1];
+            if l_cnt > 0 && rc > 0 {
+                let cost = left_area[b - 1] * l_cnt as f32 + area(&rb) * rc as f32;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_axis = axis;
+                    best_split = b;
+                }
+            }
+        }
+    }
+    if best_split == 0 {
+        return None;
+    }
+    // A large triangle among small ones (a floor and what stands on it) makes every split look useless: both sides
+    // are as wide as the node. Rays would then test all its triangles, so only small nodes may stay whole.
+    if count <= MOST_UNSPLIT && best_cost >= area(&bounds) * count as f32 {
+        return None; // splitting does not pay
+    }
+    // Partition the range: bins below the split first.
+    let scale = BINS as f32 / ext[best_axis];
+    let min_a = cb.min[best_axis];
+    let slice = &mut order[range];
+    let mut mid = 0;
+    for k in 0..slice.len() {
+        let b = (((centroids[slice[k] as usize][best_axis] - min_a) * scale) as usize).min(BINS - 1);
+        if b < best_split {
+            slice.swap(k, mid);
+            mid += 1;
+        }
+    }
+    if mid == 0 || mid == count {
+        return None;
+    }
+    let left = nodes.len();
+    nodes.push(Node { bounds: Aabb::default(), first: first as u32, count: mid as u32 });
+    nodes.push(Node { bounds: Aabb::default(), first: (first + mid) as u32, count: (count - mid) as u32 });
+    nodes[node].first = left as u32;
+    nodes[node].count = 0;
+    Some((left, left + 1))
+}
+
+fn split_in(
+    nodes: &mut Vec<Node>,
+    order: &mut [u32],
+    node: usize,
+    order_base: usize,
+    centroids: &[Vec3],
+    boxes: &[Aabb],
+) {
+    if let Some((left, right)) = split_once(nodes, order, node, order_base, centroids, boxes) {
+        split_in(nodes, order, left, order_base, centroids, boxes);
+        split_in(nodes, order, right, order_base, centroids, boxes);
+    }
+}
+
 impl Bvh {
     pub fn new(tris: Vec<Triangle>) -> Bvh {
         let mut bvh = Bvh { nodes: Vec::new(), order: (0..tris.len() as u32).collect(), tris };
         if !bvh.tris.is_empty() {
             let centroids: Vec<Vec3> = bvh.tris.iter().map(centroid).collect();
             let boxes: Vec<Aabb> = bvh.tris.iter().map(bounds_of).collect();
+            bvh.nodes.reserve(bvh.tris.len());
             bvh.nodes.push(Node { bounds: Aabb::default(), first: 0, count: bvh.tris.len() as u32 });
-            bvh.split(0, &centroids, &boxes);
+            if bvh.tris.len() >= PARALLEL_MIN_TRIS {
+                bvh.build_parallel(&centroids, &boxes);
+            } else {
+                split_in(&mut bvh.nodes, &mut bvh.order, 0, 0, &centroids, &boxes);
+            }
         }
         bvh
+    }
+
+    /// Splits top levels sequentially down to independent subtrees, builds each subtree in parallel on disjoint slices
+    /// of `order`, then merges their local node arrays back into `self.nodes` with offset fixup (backlog G-18.2).
+    fn build_parallel(&mut self, centroids: &[Vec3], boxes: &[Aabb]) {
+        let mut frontier: Vec<usize> = Vec::new();
+        self.split_frontier(0, 0, centroids, boxes, &mut frontier);
+        if frontier.len() <= 1 {
+            for node in frontier {
+                split_in(&mut self.nodes, &mut self.order, node, 0, centroids, boxes);
+            }
+            return;
+        }
+        // Sort frontier by starting `first` offset so `split_at_mut` yields disjoint mutable slices with zero unsafe.
+        frontier.sort_by_key(|&ni| self.nodes[ni].first);
+        let mut ranges: Vec<(usize, usize, usize)> =
+            frontier.iter().map(|&ni| (ni, self.nodes[ni].first as usize, self.nodes[ni].count as usize)).collect();
+        let mut sub_nodes: Vec<Vec<Node>> = ranges
+            .iter()
+            .map(|&(_, first, count)| {
+                let mut v = Vec::with_capacity(count);
+                v.push(Node { bounds: Aabb::default(), first: first as u32, count: count as u32 });
+                v
+            })
+            .collect();
+        let mut rest: &mut [u32] = &mut self.order;
+        let mut cursor = 0usize;
+        let mut slices: Vec<&mut [u32]> = Vec::with_capacity(ranges.len());
+        for &(_, first, count) in &ranges {
+            let skip = first - cursor;
+            let (_, after_skip) = rest.split_at_mut(skip);
+            let (mine, tail) = after_skip.split_at_mut(count);
+            slices.push(mine);
+            rest = tail;
+            cursor = first + count;
+        }
+        std::thread::scope(|scope| {
+            for ((&(_, first, _), sub), slice) in ranges.iter().zip(&mut sub_nodes).zip(slices) {
+                scope.spawn(move || {
+                    split_in(sub, slice, 0, first, centroids, boxes);
+                });
+            }
+        });
+        for ((ni, _, _), sub) in ranges.drain(..).zip(sub_nodes) {
+            if sub.len() == 1 {
+                self.nodes[ni] = sub[0];
+                continue;
+            }
+            // `sub[0]` is the root of this subtree; its children live in `sub[1..]` at `base + (child - 1)`.
+            let base = self.nodes.len();
+            let root = sub[0];
+            self.nodes[ni] = Node { bounds: root.bounds, first: (base as u32) + root.first - 1, count: 0 };
+            self.nodes.extend(sub.into_iter().skip(1).map(|mut n| {
+                if n.count == 0 {
+                    n.first = (base as u32) + n.first - 1;
+                }
+                n
+            }));
+        }
+    }
+
+    fn split_frontier(
+        &mut self,
+        node: usize,
+        depth: usize,
+        centroids: &[Vec3],
+        boxes: &[Aabb],
+        frontier: &mut Vec<usize>,
+    ) {
+        let count = self.nodes[node].count as usize;
+        if depth >= PARALLEL_MAX_DEPTH || count < PARALLEL_LEAF_SUBTREE {
+            frontier.push(node);
+            return;
+        }
+        if let Some((left, right)) = split_once(&mut self.nodes, &mut self.order, node, 0, centroids, boxes) {
+            self.split_frontier(left, depth + 1, centroids, boxes, frontier);
+            self.split_frontier(right, depth + 1, centroids, boxes, frontier);
+        }
     }
 
     pub fn triangles(&self) -> &[Triangle] {
@@ -89,99 +292,6 @@ impl Bvh {
     /// Bounds of everything (the empty box without triangles).
     pub fn bounds(&self) -> Aabb {
         self.nodes.first().map_or_else(Aabb::default, |n| n.bounds)
-    }
-
-    fn split(&mut self, node: usize, centroids: &[Vec3], boxes: &[Aabb]) {
-        let (first, count) = (self.nodes[node].first as usize, self.nodes[node].count as usize);
-        let range = first..first + count;
-        let mut bounds = Aabb::default();
-        let mut cb = Aabb::default();
-        for &i in &self.order[range.clone()] {
-            bounds.encapsulate(&boxes[i as usize]);
-            cb.encapsulate_point(centroids[i as usize]);
-        }
-        self.nodes[node].bounds = bounds;
-        if count <= LEAF {
-            return;
-        }
-        // Binned SAH across all 3 axes using O(BINS) prefix/suffix scans.
-        let ext = cb.max - cb.min;
-        let mut best_cost = f32::MAX;
-        let mut best_axis = 0usize;
-        let mut best_split = 0usize;
-        for axis in 0..3 {
-            if ext[axis] <= 1e-9 {
-                continue;
-            }
-            let scale = BINS as f32 / ext[axis];
-            let min_a = cb.min[axis];
-            let mut bin_box = [Aabb::default(); BINS];
-            let mut bin_count = [0usize; BINS];
-            for &i in &self.order[range.clone()] {
-                let b = (((centroids[i as usize][axis] - min_a) * scale) as usize).min(BINS - 1);
-                bin_box[b].encapsulate(&boxes[i as usize]);
-                bin_count[b] += 1;
-            }
-            let mut left_area = [0.0f32; BINS];
-            let mut left_cnt = [0usize; BINS];
-            let mut lb = Aabb::default();
-            let mut lc = 0usize;
-            for b in 0..BINS - 1 {
-                if bin_count[b] > 0 {
-                    lb.encapsulate(&bin_box[b]);
-                    lc += bin_count[b];
-                }
-                left_area[b] = area(&lb);
-                left_cnt[b] = lc;
-            }
-            let mut rb = Aabb::default();
-            let mut rc = 0usize;
-            for b in (1..BINS).rev() {
-                if bin_count[b] > 0 {
-                    rb.encapsulate(&bin_box[b]);
-                    rc += bin_count[b];
-                }
-                let l_cnt = left_cnt[b - 1];
-                if l_cnt > 0 && rc > 0 {
-                    let cost = left_area[b - 1] * l_cnt as f32 + area(&rb) * rc as f32;
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_axis = axis;
-                        best_split = b;
-                    }
-                }
-            }
-        }
-        if best_split == 0 {
-            return;
-        }
-        // A large triangle among small ones (a floor and what stands on it) makes every split look useless: both sides
-        // are as wide as the node. Rays would then test all its triangles, so only small nodes may stay whole.
-        if count <= MOST_UNSPLIT && best_cost >= area(&bounds) * count as f32 {
-            return; // splitting does not pay
-        }
-        // Partition the range: bins below the split first.
-        let scale = BINS as f32 / ext[best_axis];
-        let min_a = cb.min[best_axis];
-        let slice = &mut self.order[range];
-        let mut mid = 0;
-        for k in 0..slice.len() {
-            let b = (((centroids[slice[k] as usize][best_axis] - min_a) * scale) as usize).min(BINS - 1);
-            if b < best_split {
-                slice.swap(k, mid);
-                mid += 1;
-            }
-        }
-        if mid == 0 || mid == count {
-            return;
-        }
-        let left = self.nodes.len();
-        self.nodes.push(Node { bounds: Aabb::default(), first: first as u32, count: mid as u32 });
-        self.nodes.push(Node { bounds: Aabb::default(), first: (first + mid) as u32, count: (count - mid) as u32 });
-        self.nodes[node].first = left as u32;
-        self.nodes[node].count = 0;
-        self.split(left, centroids, boxes);
-        self.split(left + 1, centroids, boxes);
     }
 
     /// The nearest triangle along `dir` from `origin` closer than `max_t`.

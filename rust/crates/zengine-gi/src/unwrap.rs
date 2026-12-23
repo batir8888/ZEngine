@@ -1,9 +1,8 @@
 //! Lightmap UVs (a second UV set): charts of connected triangles facing the same major axis, each projected flat
 //! onto that axis, packed into the unit square with gaps between them.
 
-use std::collections::HashMap;
-
 use zengine_assets::Mesh;
+use zengine_core::FastMap;
 use zengine_math::{Vec2, Vec3};
 
 /// A mesh with lightmap UVs: vertices split where charts meet (`remap`: original vertex of each new one),
@@ -71,7 +70,8 @@ pub fn unwrap(mesh: &Mesh, padding: f32) -> Unwrap {
     let axes: Vec<usize> = tris.iter().map(|t| axis_of((pos(t[1]) - pos(t[0])).cross(pos(t[2]) - pos(t[0])))).collect();
     // Join triangles of the same axis that share an edge.
     let mut parent: Vec<u32> = (0..tris.len() as u32).collect();
-    let mut edges: HashMap<([i64; 3], [i64; 3], usize), u32> = HashMap::new();
+    let mut edges: FastMap<([i64; 3], [i64; 3], usize), u32> =
+        FastMap::with_capacity_and_hasher(tris.len() * 3, Default::default());
     for (ti, t) in tris.iter().enumerate() {
         for e in 0..3 {
             let (a, b) = (key(pos(t[e])), key(pos(t[(e + 1) % 3])));
@@ -87,7 +87,7 @@ pub fn unwrap(mesh: &Mesh, padding: f32) -> Unwrap {
             }
         }
     }
-    let mut by_root: HashMap<u32, usize> = HashMap::new();
+    let mut by_root: FastMap<u32, usize> = FastMap::default();
     let mut charts: Vec<Chart> = Vec::new();
     for ti in 0..tris.len() as u32 {
         let r = find(&mut parent, ti);
@@ -158,7 +158,7 @@ pub fn unwrap(mesh: &Mesh, padding: f32) -> Unwrap {
     let mut tri_uv: Vec<[u32; 3]> = vec![[0; 3]; tris.len()];
     for (c, offset) in placed {
         let chart = &charts[c];
-        let mut vmap: HashMap<u32, u32> = HashMap::new();
+        let mut vmap: FastMap<u32, u32> = FastMap::default();
         for &t in &chart.tris {
             for (k, &v) in tris[t as usize].iter().enumerate() {
                 let n = *vmap.entry(v).or_insert_with(|| {

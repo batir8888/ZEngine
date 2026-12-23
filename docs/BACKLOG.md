@@ -55,13 +55,6 @@
 
 Статус: **выполнено 2026-12-22** (`G-6.1..G-6.3`, GPU-тест на 128 источниках света, компиляция DXIL + SPIR-V, откат на WebGL 2 без compute).
 
-### G-18. Запекание GI (`zengine-gi`, `zengine-gi-data`, `zengine-gi-gpu`)
-
-Статус: открыто.
-
-- **G-18.1.** Оптимизировать GPU-бейкер (`zengine-gi-gpu/src/lib.rs`, `GpuBaker::run`/`dispatch_chunk`, стр. 372–438, 528–556; `shaders/bake.hlsl`, стр. 51–64, 244–291, 330–385, 453–555): заменить синхронный `wait_idle()` на каждый ~50 мс чанк на double-buffered async readback; не пересоздавать и не перезаливать `units`/`output`/`staging` на каждый проход (до 5×); увеличить workgroup с `[numthreads(32,1,1)]` до 64; перевести трассировку с программного BVH со `stack[64]` (VGPR spill) на DXR `RayQuery`, сжать 96-байтный `GpuTri` (октаэдрические нормали без padding) и заменить линейный обход всех ламп на light BVH / MIS.
-- **G-18.2.** Оптимизировать оркестрацию и CPU-подготовку запекания (`zengine-gi/src/bake.rs`, стр. 427–503; `lightmap.rs`, стр. 162–292; `unwrap.rs`, стр. 68–179; `zengine-gi-data/src/bvh.rs`, стр. 65–185; `scene.rs`, стр. 311–324): не клонировать целиком `probes`/`texels` перед каждым проходом и не запускать полную постобработку `finish_lightmaps` (`despike_fireflies`, 5×5 `smooth` с `exp()`, `dilate`) после каждого промежуточного прохода; не аллоцировать битовую маску полного атласа (до 2 МБ) на каждый рендерер в `rasterize`; распараллелить `unwrap`, `rasterize` и `Bvh::new`; заменить `3× powf(2.2)` на пиксель в `average()` на 256-элементный LUT.
-
 ## Ядро, сцена, ECS и математика
 
 ### C-2. `zengine-scene`: квадратичные операции, трансформы и поиски

@@ -307,6 +307,10 @@ pub struct BakeScene {
     pub ambient: Rgb,
 }
 
+/// 256-entry sRGB-u8 to linear LUT (eliminates `3x powf(2.2)` per pixel in `average`, backlog G-18.2).
+static SRGB_U8_TO_LINEAR: std::sync::LazyLock<[f32; 256]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|i| to_linear(i as f32 / 255.0)));
+
 /// The average colour of a texture (linear when it is colour data).
 pub(crate) fn average(t: &Texture) -> Rgb {
     if t.rgba.is_empty() {
@@ -314,11 +318,22 @@ pub(crate) fn average(t: &Texture) -> Rgb {
     }
     let mut s = [0f64; 3];
     let n = t.rgba.len() / 4;
-    for p in t.rgba.as_chunks::<4>().0 {
-        for c in 0..3 {
-            let v = p[c] as f32 / 255.0;
-            s[c] += if t.srgb { to_linear(v) } else { v } as f64;
+    if t.srgb {
+        let lut = &*SRGB_U8_TO_LINEAR;
+        for p in t.rgba.as_chunks::<4>().0 {
+            s[0] += lut[p[0] as usize] as f64;
+            s[1] += lut[p[1] as usize] as f64;
+            s[2] += lut[p[2] as usize] as f64;
         }
+    } else {
+        let mut sum_u = [0u64; 3];
+        for p in t.rgba.as_chunks::<4>().0 {
+            sum_u[0] += p[0] as u64;
+            sum_u[1] += p[1] as u64;
+            sum_u[2] += p[2] as u64;
+        }
+        let inv = 1.0 / (255.0 * n.max(1) as f64);
+        return [(sum_u[0] as f64 * inv) as f32, (sum_u[1] as f64 * inv) as f32, (sum_u[2] as f64 * inv) as f32];
     }
     s.map(|v| (v / n.max(1) as f64) as f32)
 }

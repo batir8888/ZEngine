@@ -2215,6 +2215,12 @@ impl Device {
         self.read_start(b, b.size)
     }
 
+    /// The first `len` bytes of a [`BufferUsage::MAP_READ`] buffer the GPU is done writing (after [`Device::wait`]
+    /// on the submitting list's fence), without waiting for the entire queue to drain.
+    pub fn read_buffer_start_now(&self, b: &Buffer, len: u64) -> Result<Vec<u8>, String> {
+        self.read_start(b, len)
+    }
+
     /// The first `len` bytes of a [`BufferUsage::MAP_READ`] buffer. Waits for the GPU.
     pub fn read_buffer_start(&self, b: &Buffer, len: u64) -> Result<Vec<u8>, String> {
         self.wait_idle()?;

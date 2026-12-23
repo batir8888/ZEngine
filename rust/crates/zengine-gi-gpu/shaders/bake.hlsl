@@ -1,7 +1,8 @@
-// The baker on the GPU (gpu_bake.rs): the light transport of zengine-gi's trace.rs over its BVH. One invocation is one
-// probe or texel, `rayCount` of its rays per dispatch.
+// The baker on the GPU (gpu_bake.rs): the light transport of zengine-gi's trace.rs over hardware RayQuery
+// (`ZENGINE_RAY_QUERY`) or its software BVH fallback, with octahedral normals and a Light BVH (backlog G-18.1).
+// One invocation is one probe or texel, `rayCount` of its rays per dispatch.
 //
-// [[vk::binding]] keeps the bindings of wgpu's layout (gpu_bake.rs); the registers fit the D3D12 root signature.
+// [[vk::binding]] keeps unique bindings for naga's reflection check; the registers fit the D3D12/Vulkan layouts.
 
 [[vk::binding(0)]] cbuffer BakeParams : register(b0) {
     uint cbFirst;
@@ -17,7 +18,13 @@
     uint cbLightCount;
     // TracePass::max_bounced: most light reflected at the first hit, in its brightest channel.
     float cbMaxBounced;
+    uint cbTriCount;
     float3 cbAmbient;
+    uint cbDirLightCount;
+    uint cbLightNodeCount;
+    uint cbLocalLightCount;
+    uint cbPad2;
+    uint cbPad3;
 };
 
 // The parameters as private copies: helpers called more than once that read a cbuffer member directly make DXC leave a
@@ -33,12 +40,15 @@ static uint bounces;
 static uint nodeCount;
 static uint lightCount;
 static float maxBounced;
+static uint triCount;
 static float3 ambient;
+static uint dirLightCount;
+static uint lightNodeCount;
+static uint localLightCount;
 // The bounds of the root node, read once: its bounds read at a constant index in every ray also leave a pointer that
 // DXC shares between blocks, which naga cannot keep either.
 static float3 rootLo;
 static float3 rootHi;
-
 
 struct Node {
     float3 lo;
@@ -47,20 +57,18 @@ struct Node {
     uint count;
 };
 
-// In the order of the leaves; `id` is the triangle's index in the scene.
+// In the order of the leaves; `id` is the triangle's index in the scene; normals are octahedral snorm16-packed (64 B).
 struct Tri {
     float3 p0;
     uint id;
     float3 e1;
     uint surface;
     float3 e2;
+    uint n0;
+    uint n1;
+    uint n2;
     uint pad0;
-    float3 n0;
     uint pad1;
-    float3 n1;
-    uint pad2;
-    float3 n2;
-    uint pad3;
 };
 
 struct Surface {
@@ -91,6 +99,19 @@ struct Light {
     uint pad2;
 };
 
+struct LightNode {
+    float3 lo;
+    uint first;
+    float3 hi;
+    uint countFlags;
+    float powerBounces;
+    float powerBaked;
+    uint pad0;
+    uint pad1;
+};
+
+static LightNode lightRoot;
+
 struct Unit {
     float4 position;
     float4 normal;
@@ -101,6 +122,10 @@ struct Unit {
 [[vk::binding(3)]] StructuredBuffer<Surface> surfaces : register(t2);
 [[vk::binding(4)]] StructuredBuffer<Light> lights : register(t3);
 [[vk::binding(5)]] StructuredBuffer<Unit> units : register(t4);
+[[vk::binding(7)]] StructuredBuffer<LightNode> lightNodes : register(t5);
+#ifdef ZENGINE_RAY_QUERY
+RaytracingAccelerationStructure rtScene : register(t6);
+#endif
 [[vk::binding(6)]] RWStructuredBuffer<float4> output : register(u0);
 
 void LoadParams() {
@@ -115,10 +140,19 @@ void LoadParams() {
     nodeCount = cbNodeCount;
     lightCount = cbLightCount;
     maxBounced = cbMaxBounced;
+    triCount = cbTriCount;
     ambient = cbAmbient;
+    dirLightCount = cbDirLightCount;
+    lightNodeCount = cbLightNodeCount;
+    localLightCount = cbLocalLightCount;
+#ifndef ZENGINE_RAY_QUERY
     if (nodeCount > 0) {
         rootLo = nodes[0].lo;
         rootHi = nodes[0].hi;
+    }
+#endif
+    if (lightNodeCount > 0) {
+        lightRoot = lightNodes[0];
     }
 }
 
@@ -130,6 +164,9 @@ static const uint NONE = 0xffffffff;
 static const uint BAKED = 2;
 // Points or directions of a sized light for the direct light of baked lights.
 static const uint DIRECT_SAMPLES = 64;
+static const uint LIGHT_COUNT_MASK = 0x00ffffffu;
+static const uint LIGHT_HAS_BAKED = 0x40000000u;
+static const uint LIGHT_HAS_BOUNCES = 0x80000000u;
 
 // PCG: repeatable per probe or texel, pass and ray.
 static uint rngState;
@@ -147,6 +184,17 @@ void Seed(uint unit, uint ray) {
 float Rand() {
     rngState = Hash(rngState);
     return float(rngState >> 8u) / 16777216.0;
+}
+
+float3 DecodeOct(uint packed) {
+    int ix = asint(packed << 16u) >> 16;
+    int iy = asint(packed) >> 16;
+    float2 f = clamp(float2(float(ix), float(iy)) * (1.0 / 32767.0), -1.0, 1.0);
+    float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = max(-n.z, 0.0);
+    n.x += n.x >= 0.0 ? -t : t;
+    n.y += n.y >= 0.0 ? -t : t;
+    return normalize(n);
 }
 
 float3 Sphere(float u, float v) {
@@ -176,6 +224,56 @@ float3 Cosine(float3 n, float u, float v) {
     float3 b = cross(n, t);
     return normalize(t * (r * cos(a)) + b * (r * sin(a)) + n * sqrt(max(1.0 - u, 0.0)));
 }
+
+struct Hit {
+    float t;
+    uint tri;
+    float u;
+    float v;
+};
+
+Hit MakeHit(float t, uint tri, float u, float v) {
+    Hit h;
+    h.t = t;
+    h.tri = tri;
+    h.u = u;
+    h.v = v;
+    return h;
+}
+
+#ifdef ZENGINE_RAY_QUERY
+
+Hit Walk(float3 o, float3 d, float maxT, bool firstHit) {
+    Hit h = MakeHit(maxT, NONE, 0.0, 0.0);
+    if (triCount == 0 || maxT <= 1e-5) {
+        return h;
+    }
+    RayDesc ray;
+    ray.Origin = o;
+    ray.Direction = d;
+    ray.TMin = 1e-5;
+    ray.TMax = maxT;
+    if (firstHit) {
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+        q.TraceRayInline(rtScene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, ray);
+        q.Proceed();
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+            float2 b = q.CommittedTriangleBarycentrics();
+            h = MakeHit(q.CommittedRayT(), q.CommittedPrimitiveIndex(), b.x, b.y);
+        }
+    } else {
+        RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+        q.TraceRayInline(rtScene, RAY_FLAG_FORCE_OPAQUE, 0xFFu, ray);
+        q.Proceed();
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+            float2 b = q.CommittedTriangleBarycentrics();
+            h = MakeHit(q.CommittedRayT(), q.CommittedPrimitiveIndex(), b.x, b.y);
+        }
+    }
+    return h;
+}
+
+#else
 
 // Without zero components: 1 / 0 times a box side of 0 would be NaN.
 float3 InverseDir(float3 d) {
@@ -222,22 +320,6 @@ float3 Intersect(uint i, float3 o, float3 d) {
     }
     float t = dot(e2, q) * inv;
     return t > 1e-5 ? float3(t, u, v) : miss;
-}
-
-struct Hit {
-    float t;
-    uint tri;
-    float u;
-    float v;
-};
-
-Hit MakeHit(float t, uint tri, float u, float v) {
-    Hit h;
-    h.t = t;
-    h.tri = tri;
-    h.u = u;
-    h.v = v;
-    return h;
 }
 
 // The nearest triangle closer than `maxT`, or the first one found with `firstHit`; `tri` is NONE without one.
@@ -289,6 +371,8 @@ Hit Walk(float3 o, float3 d, float maxT, bool firstHit) {
     }
     return h;
 }
+
+#endif
 
 // Light `l` from point `origin` (point, spot, area lights) or along `toSun` (directional) at `p`.
 float3 LightFrom(Light l, float3 p, float3 n, float3 origin, float3 toSun) {
@@ -373,12 +457,102 @@ float3 LightAt(Light l, float3 p, float3 n, uint samples) {
     return sum / float(side * side);
 }
 
+bool PointInBox(float3 lo, float3 hi, float3 p) {
+    return all(p >= lo) && all(p <= hi);
+}
+
+float LightNodeImportance(LightNode nd, float3 p) {
+    if ((nd.countFlags & LIGHT_HAS_BOUNCES) == 0 || !PointInBox(nd.lo, nd.hi, p)) {
+        return 0.0;
+    }
+    float3 c = 0.5 * (nd.lo + nd.hi);
+    float3 d = p - c;
+    return nd.powerBounces / max(dot(d, d), 0.25);
+}
+
 // Direct light at a surface point from the baked lights, or from all that light static geometry for bounces.
+// Uses the Light BVH for O(log L) local-light culling, and power-weighted importance sampling when >16 local lights
+// exist during bounce evaluation (backlog G-18.1).
 float3 Direct(float3 p, float3 n, bool bakedOnly, uint samples) {
     float3 sum = 0.0;
-    for (uint i = 0; i < lightCount; i++) {
+    for (uint i = 0; i < dirLightCount; i++) {
         if ((bakedOnly && lights[i].mode == BAKED) || (!bakedOnly && lights[i].bounces != 0)) {
             sum += LightAt(lights[i], p, n, samples);
+        }
+    }
+    if (lightNodeCount == 0) {
+        return sum;
+    }
+    uint needFlag = bakedOnly ? LIGHT_HAS_BAKED : LIGHT_HAS_BOUNCES;
+    if ((lightRoot.countFlags & needFlag) == 0 || !PointInBox(lightRoot.lo, lightRoot.hi, p)) {
+        return sum;
+    }
+    if (!bakedOnly && samples == 1 && localLightCount > 16) {
+        uint idx = 0;
+        float invPdf = 1.0;
+        for (uint depth = 0; depth < 32; depth++) {
+            LightNode nd = lightNodes[idx];
+            uint cnt = nd.countFlags & LIGHT_COUNT_MASK;
+            if (cnt > 0) {
+                float3 leafSum = 0.0;
+                for (uint i = nd.first; i < nd.first + cnt; i++) {
+                    if (lights[i].bounces != 0) {
+                        leafSum += LightAt(lights[i], p, n, 1);
+                    }
+                }
+                sum += leafSum * invPdf;
+                break;
+            }
+            LightNode a = lightNodes[nd.first];
+            LightNode b = lightNodes[nd.first + 1];
+            float wa = LightNodeImportance(a, p);
+            float wb = LightNodeImportance(b, p);
+            float wtot = wa + wb;
+            if (wtot <= 0.0) {
+                break;
+            }
+            if (wb <= 0.0) {
+                idx = nd.first;
+            } else if (wa <= 0.0) {
+                idx = nd.first + 1;
+            } else {
+                float pa = wa / wtot;
+                if (Rand() < pa) {
+                    idx = nd.first;
+                    invPdf /= pa;
+                } else {
+                    idx = nd.first + 1;
+                    invPdf /= (1.0 - pa);
+                }
+            }
+        }
+        return sum;
+    }
+    uint lstack[16];
+    lstack[0] = 0;
+    uint lsp = 1;
+    while (lsp > 0) {
+        lsp -= 1;
+        LightNode nd = lightNodes[lstack[lsp]];
+        uint cnt = nd.countFlags & LIGHT_COUNT_MASK;
+        if (cnt > 0) {
+            for (uint i = nd.first; i < nd.first + cnt; i++) {
+                if ((bakedOnly && lights[i].mode == BAKED) || (!bakedOnly && lights[i].bounces != 0)) {
+                    sum += LightAt(lights[i], p, n, samples);
+                }
+            }
+        } else if (lsp + 2 <= 16) {
+            uint left = nd.first;
+            LightNode a = lightNodes[left];
+            LightNode b = lightNodes[left + 1];
+            if ((a.countFlags & needFlag) != 0 && PointInBox(a.lo, a.hi, p)) {
+                lstack[lsp] = left;
+                lsp += 1;
+            }
+            if ((b.countFlags & needFlag) != 0 && PointInBox(b.lo, b.hi, p)) {
+                lstack[lsp] = left + 1;
+                lsp += 1;
+            }
         }
     }
     return sum;
@@ -425,7 +599,10 @@ float4 Radiance(float3 origin, float3 dir) {
         if (all(s.albedo <= 0.0)) {
             break;
         }
-        float3 n = normalize(tri.n0 * (1.0 - h.u - h.v) + tri.n1 * h.u + tri.n2 * h.v);
+        float3 n0 = DecodeOct(tri.n0);
+        float3 n1 = DecodeOct(tri.n1);
+        float3 n2 = DecodeOct(tri.n2);
+        float3 n = normalize(n0 * (1.0 - h.u - h.v) + n1 * h.u + n2 * h.v);
         if (dot(n, d) > 0.0) {
             n = -n;
         }
@@ -450,7 +627,7 @@ float4 Radiance(float3 origin, float3 dir) {
     return float4(emitted + light, 0.0);
 }
 
-[numthreads(32, 1, 1)]
+[numthreads(64, 1, 1)]
 void probes(uint3 id : SV_DispatchThreadID) {
     LoadParams();
     if (id.x >= count) {
@@ -484,7 +661,7 @@ void probes(uint3 id : SV_DispatchThreadID) {
     output[id.x * 4 + 3] = float4(float(back), 0.0, 0.0, 0.0);
 }
 
-[numthreads(32, 1, 1)]
+[numthreads(64, 1, 1)]
 void texels(uint3 id : SV_DispatchThreadID) {
     LoadParams();
     if (id.x >= count) {
@@ -509,7 +686,7 @@ void texels(uint3 id : SV_DispatchThreadID) {
 }
 
 // The direct light of baked lights at a probe, as baked_direct in bake.rs.
-[numthreads(32, 1, 1)]
+[numthreads(64, 1, 1)]
 void probe_direct(uint3 id : SV_DispatchThreadID) {
     LoadParams();
     if (id.x >= count) {
@@ -521,17 +698,50 @@ void probe_direct(uint3 id : SV_DispatchThreadID) {
     float4 r = 0.0;
     float4 g = 0.0;
     float4 b = 0.0;
-    for (uint k = 0; k < lightCount; k++) {
+    for (uint k = 0; k < dirLightCount; k++) {
         if (lights[k].mode == BAKED) {
             float3 to = -lights[k].direction;
-            if (lights[k].kind != 0) {
-                to = normalize(lights[k].position - pos);
-            }
             float3 e = LightAt(lights[k], pos, to, DIRECT_SAMPLES);
             float4 c = float4(1.0 / 3.0, to * (2.0 / 3.0));
             r += c * e.x;
             g += c * e.y;
             b += c * e.z;
+        }
+    }
+    if (lightNodeCount > 0) {
+        if ((lightRoot.countFlags & LIGHT_HAS_BAKED) != 0 && PointInBox(lightRoot.lo, lightRoot.hi, pos)) {
+            uint lstack[16];
+            lstack[0] = 0;
+            uint lsp = 1;
+            while (lsp > 0) {
+                lsp -= 1;
+                LightNode nd = lightNodes[lstack[lsp]];
+                uint cnt = nd.countFlags & LIGHT_COUNT_MASK;
+                if (cnt > 0) {
+                    for (uint k = nd.first; k < nd.first + cnt; k++) {
+                        if (lights[k].mode == BAKED) {
+                            float3 to = normalize(lights[k].position - pos);
+                            float3 e = LightAt(lights[k], pos, to, DIRECT_SAMPLES);
+                            float4 c = float4(1.0 / 3.0, to * (2.0 / 3.0));
+                            r += c * e.x;
+                            g += c * e.y;
+                            b += c * e.z;
+                        }
+                    }
+                } else if (lsp + 2 <= 16) {
+                    uint left = nd.first;
+                    LightNode a = lightNodes[left];
+                    LightNode bnode = lightNodes[left + 1];
+                    if ((a.countFlags & LIGHT_HAS_BAKED) != 0 && PointInBox(a.lo, a.hi, pos)) {
+                        lstack[lsp] = left;
+                        lsp += 1;
+                    }
+                    if ((bnode.countFlags & LIGHT_HAS_BAKED) != 0 && PointInBox(bnode.lo, bnode.hi, pos)) {
+                        lstack[lsp] = left + 1;
+                        lsp += 1;
+                    }
+                }
+            }
         }
     }
     output[id.x * 4] = r;
@@ -540,7 +750,7 @@ void probe_direct(uint3 id : SV_DispatchThreadID) {
     output[id.x * 4 + 3] = 0.0;
 }
 
-[numthreads(32, 1, 1)]
+[numthreads(64, 1, 1)]
 void texel_direct(uint3 id : SV_DispatchThreadID) {
     LoadParams();
     if (id.x >= count) {
@@ -552,7 +762,7 @@ void texel_direct(uint3 id : SV_DispatchThreadID) {
 }
 
 // Rays from `position` along `normal`: (t, triangle, u, v), t -1 when they hit nothing (gpu_bake's closest_hits).
-[numthreads(32, 1, 1)]
+[numthreads(64, 1, 1)]
 void hits(uint3 id : SV_DispatchThreadID) {
     LoadParams();
     if (id.x >= count) {

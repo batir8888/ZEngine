@@ -161,11 +161,34 @@ fn surface_area(mesh: &Mesh, world: &Mat4) -> f32 {
 /// Lays out lightmaps for `targets`: `texels_per_unit` texels along a world unit, atlases up to `max_size`.
 pub fn layout(targets: &[LightmapTarget], texels_per_unit: f32, max_size: u32) -> LightmapLayout {
     let max_size = max_size.clamp(64, 4096);
-    let mut unwraps: HashMap<String, Unwrap> = HashMap::new();
+    // Unwrap each unique mesh in parallel (backlog G-18.2).
+    let mut unique_meshes: Vec<(String, &Arc<Mesh>)> = Vec::new();
+    let mut seen_meshes: zengine_core::FastSet<&str> = zengine_core::FastSet::default();
+    for t in targets {
+        if seen_meshes.insert(t.mesh_ref.as_str()) {
+            unique_meshes.push((t.mesh_ref.clone(), &t.mesh));
+        }
+    }
+    let unwrapped: Vec<std::sync::Mutex<Option<Unwrap>>> =
+        (0..unique_meshes.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    if unique_meshes.len() > 1 {
+        zengine_platform::JobSystem::get().parallel_for(unique_meshes.len(), |idx| {
+            let u = unwrap(unique_meshes[idx].1, 0.01);
+            *unwrapped[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(u);
+        });
+    } else if let Some((_, mesh)) = unique_meshes.first() {
+        *unwrapped[0].lock().unwrap_or_else(|e| e.into_inner()) = Some(unwrap(mesh, 0.01));
+    }
+    let mut unwraps: HashMap<String, Unwrap> = HashMap::with_capacity(unique_meshes.len());
+    for ((mesh_ref, _), slot) in unique_meshes.into_iter().zip(unwrapped) {
+        if let Some(u) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            unwraps.insert(mesh_ref, u);
+        }
+    }
     // (target, side in pixels)
-    let mut rects: Vec<(usize, u32)> = Vec::new();
+    let mut rects: Vec<(usize, u32)> = Vec::with_capacity(targets.len());
     for (i, t) in targets.iter().enumerate() {
-        let uw = unwraps.entry(t.mesh_ref.clone()).or_insert_with(|| unwrap(&t.mesh, 0.01));
+        let uw = &unwraps[&t.mesh_ref];
         let area = surface_area(&t.mesh, &t.world);
         // The charts cover `coverage` of the square: the square needs area / coverage texels' worth of space.
         let texels = area / uw.coverage.max(0.05) * (texels_per_unit * t.scale.max(0.0)).powi(2);
@@ -229,19 +252,45 @@ pub fn layout(targets: &[LightmapTarget], texels_per_unit: f32, max_size: u32) -
     }
     let target_by_obj: zengine_core::FastMap<ObjectId, usize> =
         targets.iter().enumerate().map(|(i, t)| (t.object, i)).collect();
-    let mut texels = Vec::new();
-    for e in &entries {
-        let t = &targets[target_by_obj[&e.object]];
-        rasterize(t, &unwraps[&t.mesh_ref], e, sizes[e.atlas as usize], &mut texels);
-    }
+    // Rasterize entries in parallel into per-entry buffers, then concatenate in deterministic `entries` order (G-18.2).
+    let texels = if entries.len() > 1 {
+        let per_entry: Vec<std::sync::Mutex<Vec<Texel>>> =
+            (0..entries.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        zengine_platform::JobSystem::get().parallel_for(entries.len(), |idx| {
+            let e = &entries[idx];
+            let t = &targets[target_by_obj[&e.object]];
+            let mut local = Vec::new();
+            rasterize(t, &unwraps[&t.mesh_ref], e, sizes[e.atlas as usize], &mut local);
+            *per_entry[idx].lock().unwrap_or_else(|e| e.into_inner()) = local;
+        });
+        let total: usize = per_entry.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).len()).sum();
+        let mut flat = Vec::with_capacity(total);
+        for slot in per_entry {
+            flat.extend(slot.into_inner().unwrap_or_else(|e| e.into_inner()));
+        }
+        flat
+    } else {
+        let mut flat = Vec::new();
+        for e in &entries {
+            let t = &targets[target_by_obj[&e.object]];
+            rasterize(t, &unwraps[&t.mesh_ref], e, sizes[e.atlas as usize], &mut flat);
+        }
+        flat
+    };
     LightmapLayout { sizes, entries, unwraps, texels }
 }
 
 /// The texels of renderer `t` in its rectangle: pixel centres inside its triangles (in lightmap UVs).
 fn rasterize(t: &LightmapTarget, uw: &Unwrap, e: &LightmapEntry, size: [u32; 2], out: &mut Vec<Texel>) {
     let normal_m = t.world.inverse().transposed();
-    let (aw, ah) = (size[0] as usize, size[1] as usize);
-    let mut covered = vec![0u64; (aw * ah).div_ceil(64)];
+    // Size the coverage bitmask to this renderer's rectangle (+1px guard band) instead of the entire atlas (G-18.2).
+    let bx = e.rect[0].saturating_sub(1);
+    let by = e.rect[1].saturating_sub(1);
+    let max_x = (e.rect[0] + e.rect[2]).min(size[0].saturating_sub(1));
+    let max_y = (e.rect[1] + e.rect[3]).min(size[1].saturating_sub(1));
+    let bw = (max_x - bx + 1) as usize;
+    let bh = (max_y - by + 1) as usize;
+    let mut covered = vec![0u64; (bw * bh).div_ceil(64)];
     let so = e.scale_offset;
     let to_px = |uv: Vec2| Vec2::new((uv.x * so[0] + so[2]) * size[0] as f32, (uv.y * so[1] + so[3]) * size[1] as f32);
     for tri in uw.indices.as_chunks::<3>().0 {
@@ -259,8 +308,16 @@ fn rasterize(t: &LightmapTarget, uw: &Unwrap, e: &LightmapEntry, size: [u32; 2],
         let (lo_y, hi_y) =
             (px.iter().map(|p| p.y).fold(f32::MAX, f32::min), px.iter().map(|p| p.y).fold(f32::MIN, f32::max));
         let d = (px[1].x - px[0].x) * (px[2].y - px[0].y) - (px[2].x - px[0].x) * (px[1].y - px[0].y);
-        for y in (lo_y.floor().max(0.0) as u32)..=(hi_y.ceil().min(size[1] as f32 - 1.0) as u32) {
-            for x in (lo_x.floor().max(0.0) as u32)..=(hi_x.ceil().min(size[0] as f32 - 1.0) as u32) {
+        let y0 = (lo_y.floor().max(0.0) as u32).max(by);
+        let y1 = (hi_y.ceil().min(size[1] as f32 - 1.0) as u32).min(max_y);
+        let x0 = (lo_x.floor().max(0.0) as u32).max(bx);
+        let x1 = (hi_x.ceil().min(size[0] as f32 - 1.0) as u32).min(max_x);
+        if y0 > y1 || x0 > x1 {
+            continue;
+        }
+        for y in y0..=y1 {
+            let row_bit = (y - by) as usize * bw;
+            for x in x0..=x1 {
                 let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
                 let w1 = ((c.x - px[0].x) * (px[2].y - px[0].y) - (px[2].x - px[0].x) * (c.y - px[0].y)) / d;
                 let w2 = ((px[1].x - px[0].x) * (c.y - px[0].y) - (c.x - px[0].x) * (px[1].y - px[0].y)) / d;
@@ -268,7 +325,7 @@ fn rasterize(t: &LightmapTarget, uw: &Unwrap, e: &LightmapEntry, size: [u32; 2],
                 if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                     continue;
                 }
-                let bit = y as usize * aw + x as usize;
+                let bit = row_bit + (x - bx) as usize;
                 let mask = 1u64 << (bit & 63);
                 if covered[bit >> 6] & mask != 0 {
                     continue;
@@ -297,10 +354,43 @@ fn rasterize(t: &LightmapTarget, uw: &Unwrap, e: &LightmapEntry, size: [u32; 2],
 fn despike_fireflies(size: [u32; 2], light: &mut [[f32; 3]], valid: &[bool], points: &[Option<(Vec3, Vec3, f32)>]) {
     let (w, h) = (size[0] as i32, size[1] as i32);
     let src = light.to_vec();
+    let (wu, hu) = (w as usize, h as usize);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(hu / 32).max(1);
+    if threads <= 1 {
+        despike_rows(0, hu, w, h, &src, valid, points, light);
+    } else {
+        let rows_per = hu.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (ti, chunk) in light.chunks_mut(rows_per * wu).enumerate() {
+                let y0 = ti * rows_per;
+                let y1 = (y0 + chunk.len() / wu).min(hu);
+                let src_ref = &src;
+                scope.spawn(move || {
+                    despike_rows(y0, y1, w, h, src_ref, valid, points, chunk);
+                });
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn despike_rows(
+    y0: usize,
+    y1: usize,
+    w: i32,
+    h: i32,
+    src: &[[f32; 3]],
+    valid: &[bool],
+    points: &[Option<(Vec3, Vec3, f32)>],
+    out: &mut [[f32; 3]],
+) {
+    let wu = w as usize;
     let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     let mut nbrs = [0.0f32; 8];
-    for y in 0..h {
+    for yu in y0..y1 {
+        let y = yu as i32;
         let row = (y * w) as usize;
+        let out_row = &mut out[(yu - y0) * wu..(yu - y0 + 1) * wu];
         for x in 0..w {
             let i = row + x as usize;
             let Some((p, n, s)) = points[i].filter(|_| valid[i]) else { continue };
@@ -340,7 +430,7 @@ fn despike_fireflies(size: [u32; 2], light: &mut [[f32; 3]], valid: &[bool], poi
                 let cap = (med * 4.0).max(med + 0.5);
                 if self_l > cap {
                     let scale = cap / self_l;
-                    light[i] = [src[i][0] * scale, src[i][1] * scale, src[i][2] * scale];
+                    out_row[x as usize] = [src[i][0] * scale, src[i][1] * scale, src[i][2] * scale];
                 }
             }
         }
@@ -437,16 +527,21 @@ fn smooth_rows(
     }
 }
 
-/// Empty texels next to covered ones take their neighbours' average (a few rings): bilinear filtering at chart
+/// Empty texels next to covered ones take their neighbours' average (3 rings): bilinear filtering at chart
 /// edges never reads black.
 pub fn dilate(size: [u32; 2], light: &mut [[f32; 3]], valid: &mut [bool]) {
+    dilate_rings(size, light, valid, 3);
+}
+
+/// Runs `rings` passes of 8-neighbor dilation.
+pub fn dilate_rings(size: [u32; 2], light: &mut [[f32; 3]], valid: &mut [bool], rings: usize) {
     let (w, h) = (size[0] as i32, size[1] as i32);
     let wu = w as usize;
     let hu = h as usize;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(hu / 32).max(1);
     let mut scratch_light = light.to_vec();
     let mut scratch_valid = valid.to_vec();
-    for _ in 0..3 {
+    for _ in 0..rings {
         scratch_light.copy_from_slice(light);
         scratch_valid.copy_from_slice(valid);
         let cur: &[[f32; 3]] = &scratch_light;
