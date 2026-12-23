@@ -44,6 +44,9 @@ impl Component for Rigidbody {
     fn type_name(&self) -> &'static str {
         "Rigidbody"
     }
+    fn clone_serialized(&self) -> Option<Box<dyn Component>> {
+        Some(Box::new(self.clone()))
+    }
     fn describe(&mut self, ar: &mut dyn Archive) {
         ar.float(&p("mass"), &mut self.mass);
         ar.float(&p_range("drag", 0.0, 10.0), &mut self.drag);
@@ -103,6 +106,9 @@ impl Component for BoxCollider {
     fn type_name(&self) -> &'static str {
         "BoxCollider"
     }
+    fn clone_serialized(&self) -> Option<Box<dyn Component>> {
+        Some(Box::new(self.clone()))
+    }
     fn family(&self) -> Option<&'static str> {
         Some(COLLIDER_FAMILY)
     }
@@ -127,6 +133,9 @@ impl Default for SphereCollider {
 impl Component for SphereCollider {
     fn type_name(&self) -> &'static str {
         "SphereCollider"
+    }
+    fn clone_serialized(&self) -> Option<Box<dyn Component>> {
+        Some(Box::new(self.clone()))
     }
     fn family(&self) -> Option<&'static str> {
         Some(COLLIDER_FAMILY)

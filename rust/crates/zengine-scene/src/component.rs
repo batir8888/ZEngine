@@ -1,7 +1,9 @@
 use std::any::Any;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock};
 
-use zengine_core::ObjectId;
+use zengine_core::{FastMap, ObjectId};
 
 use crate::Archive;
 use crate::storage::ComponentStorage;
@@ -15,6 +17,11 @@ pub trait Component: Any + Send + ComponentStorage {
     fn type_name(&self) -> &'static str;
     /// Describe serialized properties (used for save/load, Inspector, cloning).
     fn describe(&mut self, _ar: &mut dyn Archive) {}
+    /// Optional direct in-memory clone of serialized state (leaving runtime-only fields at defaults), used by
+    /// `SceneSerializer::clone_subtree` to bypass `CopyArchive` + `ComponentRegistry` (backlog C-2.1).
+    fn clone_serialized(&self) -> Option<Box<dyn Component>> {
+        None
+    }
     fn can_disable(&self) -> bool {
         true
     }
@@ -46,7 +53,20 @@ struct RegEntry {
     addable: bool,
 }
 
-static REGISTRY: LazyLock<RwLock<Vec<RegEntry>>> = LazyLock::new(|| RwLock::new(Vec::new()));
+struct RegState {
+    entries: Vec<RegEntry>,
+    by_name: FastMap<String, usize>,
+}
+
+static REGISTRY: LazyLock<RwLock<RegState>> =
+    LazyLock::new(|| RwLock::new(RegState { entries: Vec::new(), by_name: FastMap::default() }));
+static REG_VERSION: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Lock-free thread-local snapshot of `ComponentRegistry` factories (backlog C-2.1).
+    static LOCAL_FACTORIES: RefCell<(u64, FastMap<String, ComponentFactory>)> =
+        RefCell::new((0, FastMap::default()));
+}
 
 /// Component types by name (scene files, the Add Component menu, scripts).
 pub struct ComponentRegistry;
@@ -55,30 +75,49 @@ impl ComponentRegistry {
     /// Registers (or replaces) a factory; registration order is kept for [`ComponentRegistry::addable_names`].
     pub fn register(name: &str, factory: ComponentFactory, addable: bool) {
         let mut r = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
-        match r.iter_mut().find(|e| e.name == name) {
-            Some(e) => {
-                e.factory = factory;
-                e.addable = addable;
-            }
-            None => r.push(RegEntry { name: name.to_owned(), factory, addable }),
+        if let Some(&idx) = r.by_name.get(name) {
+            r.entries[idx].factory = factory;
+            r.entries[idx].addable = addable;
+        } else {
+            let idx = r.entries.len();
+            r.entries.push(RegEntry { name: name.to_owned(), factory, addable });
+            r.by_name.insert(name.to_owned(), idx);
         }
+        REG_VERSION.fetch_add(1, Ordering::Release);
     }
 
     pub fn register_type<T: Component + Default>(name: &str, addable: bool) {
         Self::register(name, || Box::new(T::default()), addable);
     }
 
+    #[inline]
+    fn lookup_factory(name: &str) -> Option<ComponentFactory> {
+        let ver = REG_VERSION.load(Ordering::Acquire);
+        LOCAL_FACTORIES.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.0 != ver {
+                let r = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+                cache.1.clear();
+                cache.1.reserve(r.entries.len());
+                for e in &r.entries {
+                    cache.1.insert(e.name.clone(), e.factory);
+                }
+                cache.0 = ver;
+            }
+            cache.1.get(name).copied()
+        })
+    }
+
     pub fn create(name: &str) -> Option<Box<dyn Component>> {
-        let r = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
-        r.iter().find(|e| e.name == name).map(|e| (e.factory)())
+        Self::lookup_factory(name).map(|f| f())
     }
 
     pub fn has(name: &str) -> bool {
-        REGISTRY.read().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.name == name)
+        Self::lookup_factory(name).is_some()
     }
 
     pub fn addable_names() -> Vec<String> {
         let r = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
-        r.iter().filter(|e| e.addable).map(|e| e.name.clone()).collect()
+        r.entries.iter().filter(|e| e.addable).map(|e| e.name.clone()).collect()
     }
 }

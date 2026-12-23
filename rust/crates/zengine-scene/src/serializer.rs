@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use serde_json::Map;
-use zengine_core::{Json, NULL_ID, ObjectId, log_warn};
+use zengine_core::{FastMap, Json, NULL_ID, ObjectId, log_warn};
 use zengine_math::{Color, Quat, Vec3};
 
 use crate::components::ScriptComponent;
@@ -189,12 +189,13 @@ impl SceneSerializer {
         }
         collect(scene, root, NULL_ID, &mut order);
 
-        let mut created: HashMap<ObjectId, ObjectId> = HashMap::with_capacity(order.len());
+        let mut created: FastMap<ObjectId, ObjectId> =
+            FastMap::with_capacity_and_hasher(order.len(), Default::default());
         let mut scripts = Vec::new();
         let mut all_components = Vec::new();
         let mut copy_buf = CopyArchive::default();
 
-        // Pass 1: create objects and copy transforms + components in-memory.
+        // Pass 1: create objects (unattached to avoid O(N^2) roots.retain, backlog C-2.1) and copy components.
         for &(src, _) in &order {
             let (name, active, tag, layer, static_flags, prefab_meta, comp_ids, tf_copy) = {
                 let Some(g) = scene.get(src) else { continue };
@@ -221,7 +222,7 @@ impl SceneSerializer {
                     (tr.local_position, tr.local_rotation, tr.local_scale),
                 )
             };
-            let dst = scene.create_with_id(&name, NULL_ID);
+            let dst = scene.create_unattached(&name, NULL_ID, NULL_ID);
             if !active {
                 scene.set_active(dst, false);
             }
@@ -246,6 +247,23 @@ impl SceneSerializer {
             created.insert(src, dst);
 
             for src_cid in comp_ids {
+                // Direct serialized clone fast-path (skips CopyArchive + ComponentRegistry for hot types, C-2.1).
+                let direct = scene.component(src_cid).and_then(|e| {
+                    let is_script = e.data.is::<ScriptComponent>();
+                    let en = e.enabled;
+                    e.data.clone_serialized().map(|cloned| (cloned, en, is_script))
+                });
+                if let Some((cloned, enabled, is_script)) = direct {
+                    let Some(dst_cid) = scene.add_component_boxed(dst, cloned) else { continue };
+                    if !enabled && let Some(e) = scene.component_mut(dst_cid) {
+                        e.enabled = false;
+                    }
+                    if is_script {
+                        scripts.push(dst_cid);
+                    }
+                    all_components.push(dst_cid);
+                    continue;
+                }
                 copy_buf.reset_write();
                 let Some((ty, enabled)) = scene.inspect_component_untracked(src_cid, |e| {
                     let ty = e.data.type_name();
@@ -267,21 +285,21 @@ impl SceneSerializer {
             }
         }
 
-        // Pass 2: parent links.
+        // Pass 2: attach directly to parents/roots in O(1) per object (no `roots.retain`).
         for &(src, src_parent) in &order {
             let dst = created[&src];
             if src_parent != NULL_ID {
                 let dst_parent = created[&src_parent];
-                scene.set_parent(dst, Some(dst_parent), false, None);
-            } else if parent.is_some() {
-                scene.set_parent(dst, parent, false, None);
+                scene.attach_initial_parent(dst, Some(dst_parent));
+            } else {
+                scene.attach_initial_parent(dst, parent);
             }
         }
 
         // Pass 3: remap internal object references.
         for cid in scripts {
             if let Some(sc) = scene.get_as_mut::<ScriptComponent>(cid) {
-                Self::remap_refs(&mut sc.fields, &created, false);
+                Self::remap_refs_fast(&mut sc.fields, &created, false);
             }
         }
         let translate = |old: ObjectId| -> ObjectId {
@@ -410,7 +428,8 @@ impl SceneSerializer {
     ) -> Vec<ObjectId> {
         let mut roots = Vec::new();
         let Some(objs) = doc.get("objects").and_then(Json::as_array) else { return roots };
-        let mut created: HashMap<ObjectId, ObjectId> = HashMap::new();
+        let mut created: FastMap<ObjectId, ObjectId> =
+            FastMap::with_capacity_and_hasher(objs.len(), Default::default());
         let mut scripts = Vec::new();
         let mut all_components = Vec::new();
 
@@ -420,11 +439,14 @@ impl SceneSerializer {
             scene.reserve_ids(max_id);
         }
 
-        // Pass 1: create objects and components (deferring parent links until all exist).
+        // Pass 1: create objects unattached (eliminates O(N^2) `roots.retain`, backlog C-2.1) and components.
         for o in objs.iter().filter_map(Json::as_object) {
             let file_id = get_u32(o, "id").unwrap_or(0);
-            let go =
-                scene.create_with_id(&get_str(o, "name", "GameObject"), if preserve_ids { file_id } else { NULL_ID });
+            let go = scene.create_unattached(
+                &get_str(o, "name", "GameObject"),
+                if preserve_ids { file_id } else { NULL_ID },
+                NULL_ID,
+            );
             scene.set_active(go, get_bool(o, "active", true));
             if let Some(g) = scene.get_mut(go) {
                 g.tag = get_str(o, "tag", "Untagged");
@@ -468,18 +490,16 @@ impl SceneSerializer {
             }
         }
 
-        // Pass 2: parent links.
+        // Pass 2: attach directly to parents/roots in O(1) per object (no `roots.retain`).
         for o in objs.iter().filter_map(Json::as_object) {
             let file_id = get_u32(o, "id").unwrap_or(0);
             let parent_file = get_u32(o, "parent").unwrap_or(0);
             let Some(&go) = created.get(&file_id) else { continue };
             match created.get(&parent_file) {
-                Some(&p) if parent_file != 0 => scene.set_parent(go, Some(p), false, None),
+                Some(&p) if parent_file != 0 => scene.attach_initial_parent(go, Some(p)),
                 _ => {
                     roots.push(go);
-                    if parent.is_some() {
-                        scene.set_parent(go, parent, false, None);
-                    }
+                    scene.attach_initial_parent(go, parent);
                 }
             }
         }
@@ -487,7 +507,7 @@ impl SceneSerializer {
         // Pass 3: remap object references.
         for cid in scripts {
             if let Some(sc) = scene.get_as_mut::<ScriptComponent>(cid) {
-                Self::remap_refs(&mut sc.fields, &created, drop_external_refs);
+                Self::remap_refs_fast(&mut sc.fields, &created, drop_external_refs);
             }
         }
         let translate = |old: ObjectId| -> ObjectId {
@@ -506,9 +526,39 @@ impl SceneSerializer {
             }
         }
         if let Some(m) = map_out {
-            *m = created;
+            m.clear();
+            m.reserve(created.len());
+            for (k, v) in created {
+                m.insert(k, v);
+            }
         }
         roots
+    }
+
+    fn remap_refs_fast(j: &mut Json, map: &FastMap<ObjectId, ObjectId>, drop_external: bool) {
+        match j {
+            Json::Object(o) => {
+                if let Some(r) = o.get_mut("$ref")
+                    && let Some(old) = r.as_u64()
+                {
+                    match map.get(&(old as ObjectId)) {
+                        Some(&n) => *r = n.into(),
+                        None if drop_external => *r = 0.into(),
+                        None => {}
+                    }
+                    return;
+                }
+                for v in o.values_mut() {
+                    Self::remap_refs_fast(v, map, drop_external);
+                }
+            }
+            Json::Array(a) => {
+                for v in a {
+                    Self::remap_refs_fast(v, map, drop_external);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Rewrites `{"$ref": id}` objects inside free-form JSON (script fields).

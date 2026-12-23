@@ -305,7 +305,11 @@ pub struct Scene {
     /// One dense array per component type, each in object order (owner creation order, then position in the
     /// owner).
     columns: Vec<Box<dyn Column>>,
+    /// Parallel to `columns`: each column's optional `Component::family()` (avoids probing `entry(0)`).
+    column_families: Vec<Option<&'static str>>,
     column_of: FastMap<TypeId, u32>,
+    /// Component `type_name()` -> column index for O(1) lookup in `component_ids_by_name` (backlog C-2.3).
+    column_by_name: FastMap<&'static str, u32>,
     /// Transform component id -> owner.
     transforms: FastMap<ObjectId, ObjectId>,
     /// Every object's Transform, one array per field.
@@ -313,8 +317,16 @@ pub struct Scene {
     order: Vec<ObjectId>,
     roots: Vec<ObjectId>,
     pending_destroy: Vec<ObjectId>,
-    /// Family name -> (structure version, merged list).
+    /// Per-family version bumped only when a component of that family changes (backlog C-2.3).
+    family_versions: FastMap<&'static str, u64>,
+    /// Family name -> (family version, merged list in `OrderKey` order).
     families: RefCell<FastMap<&'static str, (u64, Vec<ObjectId>)>>,
+    /// Monotonic version bumped whenever objects are created/destroyed or mutated via `get_mut` (for lazy name/tag indices).
+    meta_version: u64,
+    /// Lazy name -> object ids in creation order (built when `order.len() > 32`, backlog C-2.3).
+    name_index: RefCell<(u64, FastMap<String, Vec<ObjectId>>)>,
+    /// Lazy tag -> object ids in creation order (built when `order.len() > 32`, backlog C-2.3).
+    tag_index: RefCell<(u64, FastMap<String, Vec<ObjectId>>)>,
     structure_version: u64,
     active_version: u64,
     /// Monotonic revision incremented on structural edits and explicit [`Scene::bump_revision`] calls
@@ -349,12 +361,14 @@ impl Default for Scene {
     }
 }
 
-/// Mutable access to a Transform's local values; writes them back and marks the subtree dirty when dropped.
+/// Mutable access to a Transform's local values; writes them back and marks the subtree dirty only if mutated
+/// when dropped (backlog C-2.3).
 pub struct TransformMut<'a> {
     scene: &'a mut Scene,
     go: ObjectId,
     slot: u32,
     values: Transform,
+    orig: Transform,
 }
 
 impl Deref for TransformMut<'_> {
@@ -370,6 +384,21 @@ impl DerefMut for TransformMut<'_> {
 }
 impl Drop for TransformMut<'_> {
     fn drop(&mut self) {
+        let same_v3 = |a: Vec3, b: Vec3| {
+            a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+        };
+        let same_q = |a: Quat, b: Quat| {
+            a.x.to_bits() == b.x.to_bits()
+                && a.y.to_bits() == b.y.to_bits()
+                && a.z.to_bits() == b.z.to_bits()
+                && a.w.to_bits() == b.w.to_bits()
+        };
+        if same_v3(self.values.local_position, self.orig.local_position)
+            && same_q(self.values.local_rotation, self.orig.local_rotation)
+            && same_v3(self.values.local_scale, self.orig.local_scale)
+        {
+            return;
+        }
         self.scene.tf.set_values(self.slot, &self.values);
         self.scene.mark_dirty(self.go);
     }
@@ -385,13 +414,19 @@ impl Scene {
             objects: FastMap::default(),
             components: FastMap::default(),
             columns: Vec::new(),
+            column_families: Vec::new(),
             column_of: FastMap::default(),
+            column_by_name: FastMap::default(),
             transforms: FastMap::default(),
             tf: Transforms::default(),
             order: Vec::new(),
             roots: Vec::new(),
             pending_destroy: Vec::new(),
+            family_versions: FastMap::default(),
             families: RefCell::new(FastMap::default()),
+            meta_version: 1,
+            name_index: RefCell::new((0, FastMap::default())),
+            tag_index: RefCell::new((0, FastMap::default())),
             structure_version: 0,
             active_version: 0,
             revision: 0,
@@ -560,6 +595,10 @@ impl Scene {
     /// [`StructureChange`] and [`SubtreeChange`] logs restart).
     pub fn bump_structure(&mut self) {
         self.bump();
+        self.meta_version = self.meta_version.wrapping_add(1).max(1);
+        for v in self.family_versions.values_mut() {
+            *v = v.wrapping_add(1).max(1);
+        }
         self.note_all_changed(TypeId::of::<StructureChange>());
         self.note_all_changed(TypeId::of::<SubtreeChange>());
     }
@@ -567,6 +606,13 @@ impl Scene {
         self.structure_version += 1;
         self.active_version += 1;
         self.revision += 1;
+    }
+    #[inline]
+    fn bump_family(&mut self, family: Option<&'static str>) {
+        if let Some(f) = family {
+            let entry = self.family_versions.entry(f).or_insert(0);
+            *entry = entry.wrapping_add(1).max(1);
+        }
     }
     /// Unique among the scenes of this process (keys caches derived from a scene).
     pub fn uid(&self) -> u64 {
@@ -893,14 +939,17 @@ impl Scene {
             },
             None => &mut self.roots,
         };
+        // O(M) reordering using hash sets instead of O(M^2) Vec::contains (backlog C-2.2).
+        let present: FastSet<ObjectId> = list.iter().copied().collect();
+        let mut added: FastSet<ObjectId> = FastSet::with_capacity_and_hasher(list.len(), Default::default());
         let mut ordered = Vec::with_capacity(list.len());
         for &id in desired {
-            if list.contains(&id) && !ordered.contains(&id) {
+            if present.contains(&id) && added.insert(id) {
                 ordered.push(id);
             }
         }
         for &id in list.iter() {
-            if !ordered.contains(&id) {
+            if added.insert(id) {
                 ordered.push(id);
             }
         }
@@ -939,6 +988,15 @@ impl Scene {
 
     /// Creates an object with specific object and transform ids (delta restore).
     pub(crate) fn create_with_ids(&mut self, name: &str, wanted: ObjectId, wanted_tid: ObjectId) -> ObjectId {
+        let id = self.create_unattached(name, wanted, wanted_tid);
+        self.roots.push(id);
+        id
+    }
+
+    /// Creates an object without inserting it into `self.roots` yet; caller MUST call
+    /// [`Self::attach_initial_parent`] on it before finishing bulk construction (eliminates O(N^2) `roots.retain`
+    /// during scene loading and cloning, backlog C-2.1).
+    pub(crate) fn create_unattached(&mut self, name: &str, wanted: ObjectId, wanted_tid: ObjectId) -> ObjectId {
         self.record_roots_before();
         let id = resolve_wanted_id(self, wanted);
         let seq = self.next_seq;
@@ -955,11 +1013,36 @@ impl Scene {
         self.transforms.insert(tid, id);
         self.objects.insert(id, go);
         self.order.push(id);
-        self.roots.push(id);
+        self.meta_version = self.meta_version.wrapping_add(1).max(1);
         self.record_created(id);
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), id);
         id
+    }
+
+    /// Attaches a freshly created unattached object (`create_unattached`) to `new_parent` (or `self.roots`) in O(1),
+    /// bypassing `self.roots.retain` (backlog C-2.1).
+    pub(crate) fn attach_initial_parent(&mut self, go: ObjectId, new_parent: Option<ObjectId>) {
+        let valid_parent =
+            new_parent.filter(|&np| np != go && self.objects.contains_key(&np) && !self.is_descendant_of(np, go));
+        match valid_parent {
+            Some(p) => {
+                self.record_before(p);
+                let slot = self.slot(go) as usize;
+                let p_slot = self.slot(p);
+                self.tf.parent[slot] = p_slot;
+                if let Some(parent) = self.objects.get_mut(&p) {
+                    parent.children.push(go);
+                }
+                self.tf.dirty[slot].set(false);
+                self.mark_dirty(go);
+                self.bump();
+                self.note_change(TypeId::of::<SubtreeChange>(), go);
+            }
+            None => {
+                self.roots.push(go);
+            }
+        }
     }
 
     pub(crate) fn is_id_used(&self, id: ObjectId) -> bool {
@@ -971,15 +1054,37 @@ impl Scene {
     }
     pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut GameObject> {
         self.record_before(id);
+        self.meta_version = self.meta_version.wrapping_add(1).max(1);
         self.note_change(TypeId::of::<GameObject>(), id);
         self.objects.get_mut(&id)
     }
     pub fn is_alive(&self, id: ObjectId) -> bool {
         self.objects.contains_key(&id)
     }
-    /// The first active object with this name, in creation order.
+    /// The first active object with this name, in creation order (lazily indexed for >32 objects, backlog C-2.3).
     pub fn find_by_name(&self, name: &str) -> Option<ObjectId> {
-        self.order.iter().copied().find(|&id| self.objects[&id].name == name && self.active_in_hierarchy(id))
+        if self.order.len() <= 32 {
+            return self
+                .order
+                .iter()
+                .copied()
+                .find(|&id| self.objects[&id].name == name && self.active_in_hierarchy(id));
+        }
+        {
+            let mut idx = self.name_index.borrow_mut();
+            if idx.0 != self.meta_version {
+                idx.1.clear();
+                for &id in &self.order {
+                    if let Some(g) = self.objects.get(&id) {
+                        idx.1.entry(g.name.clone()).or_default().push(id);
+                    }
+                }
+                idx.0 = self.meta_version;
+            }
+        }
+        let idx = self.name_index.borrow();
+        let list = idx.1.get(name)?;
+        list.iter().copied().find(|&id| self.active_in_hierarchy(id))
     }
     pub fn roots(&self) -> &[ObjectId] {
         &self.roots
@@ -1036,18 +1141,57 @@ impl Scene {
         }
     }
 
+    /// Destroys a batch of objects immediately with a single `roots`/`children`/`order`/column compaction pass
+    /// (eliminates O(K * N) loops of `destroy_immediate`, backlog C-2.2).
+    pub fn destroy_immediate_batch(&mut self, ids: &[ObjectId]) {
+        if ids.is_empty() {
+            return;
+        }
+        if ids.len() == 1 {
+            self.destroy_immediate(ids[0]);
+            return;
+        }
+        self.destroy_batch_inner(ids);
+    }
+
     pub fn flush_destroyed(&mut self) {
         let ids = std::mem::take(&mut self.pending_destroy);
-        for &id in &ids {
+        if ids.is_empty() {
+            return;
+        }
+        self.destroy_batch_inner(&ids);
+    }
+
+    fn destroy_batch_inner(&mut self, ids: &[ObjectId]) {
+        for &id in ids {
             if self.objects.contains_key(&id) {
                 self.record_subtree_before(id);
             }
         }
         let mut removed = Vec::with_capacity(ids.len());
         let mut seen = FastSet::default();
-        for id in ids {
+        let mut detach_roots = false;
+        let mut dirty_parents: FastSet<ObjectId> = FastSet::default();
+        for &id in ids {
             if self.objects.contains_key(&id) && !seen.contains(&id) {
-                self.unlink(id, &mut removed, &mut seen, false, true);
+                let parent = self.tf.parent_owner(self.objects[&id].slot);
+                match parent {
+                    Some(p) => {
+                        dirty_parents.insert(p);
+                    }
+                    None => detach_roots = true,
+                }
+                self.unlink(id, &mut removed, &mut seen, true, false);
+            }
+        }
+        if detach_roots {
+            self.roots.retain(|r| !seen.contains(r));
+        }
+        for p in dirty_parents {
+            if !seen.contains(&p)
+                && let Some(pg) = self.objects.get_mut(&p)
+            {
+                pg.children.retain(|c| !seen.contains(c));
             }
         }
         self.free_unlinked(&removed);
@@ -1062,13 +1206,13 @@ impl Scene {
         clearing: bool,
         detach_parent: bool,
     ) {
-        let kids = self.objects[&id].children.clone();
-        for k in kids {
-            if self.objects.contains_key(&k) && !seen.contains(&k) {
-                self.unlink(k, out, seen, clearing, false);
-            }
-        }
         if self.listener.is_some() {
+            let kids = self.objects[&id].children.clone();
+            for k in kids {
+                if self.objects.contains_key(&k) && !seen.contains(&k) {
+                    self.unlink(k, out, seen, clearing, false);
+                }
+            }
             let comps = self.objects[&id].components.clone();
             let tid = self.tf.id[self.objects[&id].slot as usize];
             self.notify(|l, s| {
@@ -1078,6 +1222,40 @@ impl Scene {
                 }
                 l.on_object_destroying(s, id);
             });
+        } else {
+            // Fast path without listener: avoid cloning `children`/`components` per node (backlog C-2.2).
+            let mut stack: Vec<(ObjectId, bool)> = vec![(id, false)];
+            while let Some((cur, visited)) = stack.pop() {
+                if visited {
+                    if seen.insert(cur) {
+                        out.push(cur);
+                    }
+                    continue;
+                }
+                if seen.contains(&cur) || !self.objects.contains_key(&cur) {
+                    continue;
+                }
+                stack.push((cur, true));
+                let kids = &self.objects[&cur].children;
+                for &k in kids.iter().rev() {
+                    if !seen.contains(&k) {
+                        stack.push((k, false));
+                    }
+                }
+            }
+            if detach_parent && let Some(g) = self.objects.get(&id) {
+                let parent = self.tf.parent_owner(g.slot);
+                match parent {
+                    Some(p) => {
+                        if let Some(pg) = self.objects.get_mut(&p) {
+                            pg.children.retain(|&c| c != id);
+                        }
+                    }
+                    None if !clearing => self.roots.retain(|&r| r != id),
+                    None => {}
+                }
+            }
+            return;
         }
         if detach_parent {
             let parent = self.tf.parent_owner(self.objects[&id].slot);
@@ -1101,18 +1279,25 @@ impl Scene {
         }
         let gone: FastSet<ObjectId> = removed.iter().copied().collect();
         self.order.retain(|id| !gone.contains(id));
-        self.pending_destroy.retain(|id| !gone.contains(id));
+        if !self.pending_destroy.is_empty() {
+            self.pending_destroy.retain(|id| !gone.contains(id));
+        }
+        let mut dirty_families: FastSet<&'static str> = FastSet::default();
         if removed.len() <= 32 {
             for id in removed {
                 let Some(go) = self.objects.remove(id) else { continue };
                 self.transforms.remove(&self.tf.id[go.slot as usize]);
                 self.tf.release(go.slot);
                 for c in go.components {
-                    if let Some(s) = self.components.remove(&c)
-                        && let Some(moved) = self.columns[s.col as usize].swap_remove(s.row as usize)
-                        && let Some(ms) = self.components.get_mut(&moved)
-                    {
-                        ms.row = s.row;
+                    if let Some(s) = self.components.remove(&c) {
+                        if let Some(fam) = self.column_families[s.col as usize] {
+                            dirty_families.insert(fam);
+                        }
+                        if let Some(moved) = self.columns[s.col as usize].swap_remove(s.row as usize)
+                            && let Some(ms) = self.components.get_mut(&moved)
+                        {
+                            ms.row = s.row;
+                        }
                     }
                 }
             }
@@ -1128,6 +1313,9 @@ impl Scene {
                         dead.insert(c);
                         if !cols.contains(&s.col) {
                             cols.push(s.col);
+                            if let Some(fam) = self.column_families[s.col as usize] {
+                                dirty_families.insert(fam);
+                            }
                         }
                     }
                 }
@@ -1138,6 +1326,10 @@ impl Scene {
                 self.reindex_column(col);
             }
         }
+        for fam in dirty_families {
+            self.bump_family(Some(fam));
+        }
+        self.meta_version = self.meta_version.wrapping_add(1).max(1);
         for &id in removed {
             self.note_change(TypeId::of::<StructureChange>(), id);
         }
@@ -1262,8 +1454,41 @@ impl Scene {
         self.add_component_boxed(go, c)
     }
 
+    /// Adds a typed component directly into its dense column without heap boxing (backlog C-2.3).
     pub fn add<T: Component>(&mut self, go: ObjectId, c: T) -> Option<ObjectId> {
-        self.add_component_boxed(go, Box::new(c))
+        let seq = self.objects.get(&go)?.seq;
+        self.record_before(go);
+        let id = resolve_wanted_id(self, NULL_ID);
+        let tid = TypeId::of::<T>();
+        let fam = c.family();
+        let col = match self.column_of.get(&tid) {
+            Some(&col) => col,
+            None => {
+                let col = self.columns.len() as u32;
+                let tname = c.type_name();
+                self.columns.push(Box::new(TypedColumn::<T>::new()));
+                self.column_families.push(fam);
+                self.column_of.insert(tid, col);
+                self.column_by_name.insert(tname, col);
+                col
+            }
+        };
+        let comp_order = self.next_comp_order;
+        self.next_comp_order += 1;
+        let row = self.columns[col as usize]
+            .as_any_mut()
+            .downcast_mut::<TypedColumn<T>>()
+            .expect("column type matches TypeId")
+            .push_value(id, go, (seq, comp_order), c);
+        self.components.insert(id, Slot { col, row });
+        if let Some(obj) = self.objects.get_mut(&go) {
+            obj.components.push(id);
+        }
+        self.bump_family(fam);
+        self.bump();
+        self.note_change(TypeId::of::<StructureChange>(), go);
+        self.notify(|l, s| l.on_component_added(s, id));
+        Some(id)
     }
 
     pub fn add_component_boxed(&mut self, go: ObjectId, data: Box<dyn Component>) -> Option<ObjectId> {
@@ -1281,12 +1506,16 @@ impl Scene {
         self.record_before(go);
         let id = resolve_wanted_id(self, wanted);
         let tid = data.as_ref().type_id_dyn();
+        let fam = data.family();
         let col = match self.column_of.get(&tid) {
             Some(&c) => c,
             None => {
                 let c = self.columns.len() as u32;
+                let tname = data.type_name();
                 self.columns.push(data.new_column());
+                self.column_families.push(fam);
                 self.column_of.insert(tid, c);
+                self.column_by_name.insert(tname, c);
                 c
             }
         };
@@ -1298,6 +1527,7 @@ impl Scene {
         if let Some(obj) = self.objects.get_mut(&go) {
             obj.components.push(id);
         }
+        self.bump_family(fam);
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), go);
         self.notify(|l, s| l.on_component_added(s, id));
@@ -1313,6 +1543,7 @@ impl Scene {
         self.record_before(owner);
         self.notify(|l, s| l.on_component_removing(s, id));
         let Some(slot) = self.components.remove(&id) else { return };
+        let fam = self.column_families[slot.col as usize];
         let owner = self.columns[slot.col as usize].entry(slot.row as usize).owner;
         if let Some(moved) = self.columns[slot.col as usize].swap_remove(slot.row as usize)
             && let Some(ms) = self.components.get_mut(&moved)
@@ -1322,6 +1553,7 @@ impl Scene {
         if let Some(obj) = self.objects.get_mut(&owner) {
             obj.components.retain(|&c| c != id);
         }
+        self.bump_family(fam);
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), owner);
     }
@@ -1370,6 +1602,10 @@ impl Scene {
             let k = self.next_comp_order;
             self.next_comp_order += 1;
             self.columns[col as usize].set_key(row, (owner_seq, k));
+        }
+        self.bump_family(self.column_families[slot.col as usize]);
+        if let Some(oc) = other_col {
+            self.bump_family(self.column_families[oc as usize]);
         }
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), owner);
@@ -1436,7 +1672,7 @@ impl Scene {
     }
 
     /// Component ids of exact built-in type `type_name` (or `"Transform"`) in object order, optionally filtering to
-    /// active-in-hierarchy owners. Scans only that type's dense column instead of every scene object.
+    /// active-in-hierarchy owners. O(1) column lookup via `column_by_name` (backlog C-2.3).
     pub fn component_ids_by_name(&self, type_name: &str, include_inactive: bool) -> Vec<ObjectId> {
         if type_name == Transform::TYPE_NAME {
             return self
@@ -1451,26 +1687,27 @@ impl Scene {
                 })
                 .collect();
         }
-        for col in &self.columns {
-            if col.is_empty() || col.entry(0).data.type_name() != type_name {
-                continue;
-            }
-            let ids = col.ordered_ids();
-            if include_inactive {
-                return ids.to_vec();
-            }
-            let mut out = Vec::with_capacity(ids.len());
-            for &cid in ids.iter() {
-                if let Some(slot) = self.components.get(&cid) {
-                    let owner = col.entry(slot.row as usize).owner;
-                    if self.active_in_hierarchy(owner) {
-                        out.push(cid);
-                    }
+        let Some(&col_idx) = self.column_by_name.get(type_name) else {
+            return Vec::new();
+        };
+        let col = &self.columns[col_idx as usize];
+        if col.is_empty() {
+            return Vec::new();
+        }
+        let ids = col.ordered_ids();
+        if include_inactive {
+            return ids.to_vec();
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for &cid in ids.iter() {
+            if let Some(slot) = self.components.get(&cid) {
+                let owner = col.entry(slot.row as usize).owner;
+                if self.active_in_hierarchy(owner) {
+                    out.push(cid);
                 }
             }
-            return out;
         }
-        Vec::new()
+        out
     }
 
     /// First component id of exact built-in type `type_name` (or `"Transform"`) in object order.
@@ -1484,39 +1721,57 @@ impl Scene {
             }
             return None;
         }
-        for col in &self.columns {
-            if col.is_empty() || col.entry(0).data.type_name() != type_name {
-                continue;
-            }
-            let ids = col.ordered_ids();
-            if include_inactive {
-                return ids.first().copied();
-            }
-            for &cid in ids.iter() {
-                if let Some(slot) = self.components.get(&cid) {
-                    let owner = col.entry(slot.row as usize).owner;
-                    if self.active_in_hierarchy(owner) {
-                        return Some(cid);
-                    }
+        let &col_idx = self.column_by_name.get(type_name)?;
+        let col = &self.columns[col_idx as usize];
+        if col.is_empty() {
+            return None;
+        }
+        let ids = col.ordered_ids();
+        if include_inactive {
+            return ids.first().copied();
+        }
+        for &cid in ids.iter() {
+            if let Some(slot) = self.components.get(&cid) {
+                let owner = col.entry(slot.row as usize).owner;
+                if self.active_in_hierarchy(owner) {
+                    return Some(cid);
                 }
             }
-            return None;
         }
         None
     }
 
-    /// Active-in-hierarchy object ids matching `tag`, in scene order.
+    /// Active-in-hierarchy object ids matching `tag`, in scene order (lazily indexed for >32 objects, backlog C-2.3).
     pub fn object_ids_by_tag(&self, tag: &str) -> Vec<ObjectId> {
-        let mut out = Vec::new();
-        for &go in &self.order {
-            if let Some(g) = self.objects.get(&go)
-                && g.tag == tag
-                && self.active_in_hierarchy_of(g)
-            {
-                out.push(go);
+        if self.order.len() <= 32 {
+            let mut out = Vec::new();
+            for &go in &self.order {
+                if let Some(g) = self.objects.get(&go)
+                    && g.tag == tag
+                    && self.active_in_hierarchy_of(g)
+                {
+                    out.push(go);
+                }
+            }
+            return out;
+        }
+        {
+            let mut idx = self.tag_index.borrow_mut();
+            if idx.0 != self.meta_version {
+                idx.1.clear();
+                for &id in &self.order {
+                    if let Some(g) = self.objects.get(&id) {
+                        idx.1.entry(g.tag.clone()).or_default().push(id);
+                    }
+                }
+                idx.0 = self.meta_version;
             }
         }
-        out
+        let idx = self.tag_index.borrow();
+        let Some(list) = idx.1.get(tag) else {
+            return Vec::new();
+        };
+        list.iter().copied().filter(|&id| self.active_in_hierarchy(id)).collect()
     }
     pub fn get_component<T: Component>(&self, go: ObjectId) -> Option<&T> {
         self.get_as(self.find_component::<T>(go)?)
@@ -1587,29 +1842,26 @@ impl Scene {
     }
 
     /// Ids of every component whose [`Component::family`] is `family` ("Collider", "Joint", ...), in object order.
+    /// Invalidated only when a component of `family` changes, and sorted directly by pre-stored `OrderKey` without
+    /// hash lookups or linear scans (backlog C-2.3).
     pub fn view_family(&self, family: &'static str) -> Ref<'_, [ObjectId]> {
+        let fam_ver = self.family_versions.get(family).copied().unwrap_or(0);
         {
             let mut fams = self.families.borrow_mut();
-            let fresh = fams.get(family).is_some_and(|(ver, _)| *ver == self.structure_version);
+            let fresh = fams.get(family).is_some_and(|(ver, _)| *ver == fam_ver);
             if !fresh {
-                let mut items: Vec<ObjectId> = Vec::new();
-                for c in &self.columns {
-                    if !c.is_empty() && c.entry(0).data.family() == Some(family) {
-                        c.for_each_id(&mut |id| items.push(id));
+                let mut keyed: Vec<(crate::storage::OrderKey, ObjectId)> = Vec::new();
+                for (c, &cfam) in self.columns.iter().zip(&self.column_families) {
+                    if cfam == Some(family) && !c.is_empty() {
+                        c.for_each_key_id(&mut |key, id| keyed.push((key, id)));
                     }
                 }
-                items.sort_by_key(|c| self.component_order_key(*c));
-                fams.insert(family, (self.structure_version, items));
+                keyed.sort_unstable_by_key(|&(k, _)| k);
+                let items: Vec<ObjectId> = keyed.into_iter().map(|(_, id)| id).collect();
+                fams.insert(family, (fam_ver, items));
             }
         }
         Ref::map(self.families.borrow(), |f| f[family].1.as_slice())
-    }
-
-    /// Object order: the owner's creation order, then the component's position in its owner.
-    fn component_order_key(&self, c: ObjectId) -> (u64, usize) {
-        let Some(entry) = self.component(c) else { return (u64::MAX, 0) };
-        let Some(owner) = self.objects.get(&entry.owner) else { return (u64::MAX, 0) };
-        (owner.seq, owner.components.iter().position(|&x| x == c).unwrap_or(0))
     }
 
     // ------------------------------------------------------------------ transforms
@@ -1624,12 +1876,12 @@ impl Scene {
         }
     }
 
-    /// Mutable local values; written back and the subtree marked dirty when the guard drops.
+    /// Mutable local values; written back and the subtree marked dirty only if modified when the guard drops.
     pub fn transform_mut(&mut self, go: ObjectId) -> TransformMut<'_> {
         self.record_before(go);
         let slot = self.objects.get(&go).expect("transform_mut on a dead object").slot;
         let values = self.tf.values(slot);
-        TransformMut { scene: self, go, slot, values }
+        TransformMut { scene: self, go, slot, values, orig: values }
     }
 
     fn slot(&self, go: ObjectId) -> u32 {
@@ -1642,6 +1894,7 @@ impl Scene {
     pub fn mark_dirty(&mut self, go: ObjectId) {
         let Some(g) = self.objects.get(&go) else { return };
         let s = g.slot as usize;
+        self.tf.any_dirty.set(true);
         self.tf.version[s] = self.tf.version[s].wrapping_add(1);
         // A dirty transform's descendants are dirty already (cleaned only after their parent), and logged
         // since they were last read.

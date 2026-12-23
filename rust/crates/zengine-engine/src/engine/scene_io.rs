@@ -49,11 +49,7 @@ fn strip_editor_only_roots(s: &mut Scene, roots: &[ObjectId], strip: bool) {
             }
         }
     }
-    for id in editor_only {
-        if s.is_alive(id) {
-            s.destroy_immediate(id);
-        }
-    }
+    s.destroy_immediate_batch(&editor_only);
 }
 
 impl Engine {

@@ -55,16 +55,6 @@
 
 Статус: **выполнено 2026-12-22** (`G-6.1..G-6.3`, GPU-тест на 128 источниках света, компиляция DXIL + SPIR-V, откат на WebGL 2 без compute).
 
-## Ядро, сцена, ECS и математика
-
-### C-2. `zengine-scene`: квадратичные операции, трансформы и поиски
-
-Статус: открыто.
-
-- **C-2.1.** Устранить O(N²) `roots.retain` при загрузке сцены и клонировании (`zengine-scene/src/serializer.rs`, `clone_subtree`/`build`, стр. 192–279, 413–485; `scene.rs`, `create_with_ids`/`set_parent`, стр. 951, 1812–1818): все дочерние объекты сначала попадают в `roots`, затем в прямом порядке удаляются через `roots.retain`; `clone_subtree`/`build` используют SipHash `HashMap`, `add_component` (глобальный `RwLock` + линейный скан ~85 типов в `component.rs`, стр. 49–78) и `CopyArchive`.
-- **C-2.2.** Устранить O(D × R) и O(K × N) при удалении и упорядочивании (`scene.rs`, `destroy_immediate`/`flush_destroyed`/`unlink`/`free_unlinked`/`set_children_order`, стр. 881–902, 1022–1138): `flush_destroyed` вызывает `roots.retain` на каждый корень и клонирует `children`/`components`; `free_unlinked` всегда прогоняет `self.order.retain` по всей сцене (O(K × N) в циклах `destroy_immediate` в `scene_io.rs:52-56` и `delta.rs:339-343`); `set_children_order` работает за O(M²) через `contains`.
-- **C-2.3.** Ускорить трансформы, `view_family`, хранение и неиндексированный поиск (`transform.rs`, `update_all`/`world_of`, стр. 176–204; `scene.rs`, стр. 371–376, 1258–1290, 1433–1513, 1583–1606; `storage.rs`, стр. 194–358): добавить флаг `any_dirty` (или список dirty) и многопоточность в `Transforms::update_all`, не нормализовать кватернион в `world_of` при чистом сдвиге, не помечать dirty в `TransformMut::drop` без мутации; в `view_family` не сбрасываться от чужих компонентов и сортировать по `OrderKey` без хеш-поисков/линейного скана в компараторе; убрать лишний боксинг в `Scene::add<T>` и нетерпеливый `BTreeMap` в `TypedColumn`; рассмотреть индексы для `find_by_name`, `object_ids_by_tag` и `component_ids_by_name`.
-
 ## Скриптинг C# и мост FFI
 
 ### S-1. Мост FFI, кэш объектов и маршалинг

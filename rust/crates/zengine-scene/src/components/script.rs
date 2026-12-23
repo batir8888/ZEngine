@@ -45,6 +45,13 @@ impl Component for ScriptComponent {
     fn type_name(&self) -> &'static str {
         "Script"
     }
+    fn clone_serialized(&self) -> Option<Box<dyn Component>> {
+        Some(Box::new(ScriptComponent {
+            script_type: self.script_type.clone(),
+            fields: if self.fields.is_object() { self.fields.clone() } else { Json::Object(Default::default()) },
+            ..Default::default()
+        }))
+    }
     fn describe(&mut self, ar: &mut dyn Archive) {
         ar.text(&p("scriptType").hidden(), &mut self.script_type);
         ar.raw(&p("fields").hidden(), &mut self.fields);

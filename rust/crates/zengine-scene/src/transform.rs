@@ -106,6 +106,8 @@ pub(crate) struct Transforms {
     pub normal: Vec<Cell<Mat4>>,
     pub normal_version: Vec<Cell<u32>>,
     pub dirty: Vec<Cell<bool>>,
+    /// Fast summary flag: false when every slot's world matrix is clean (O(1) skip in `update_all`, backlog C-2.3).
+    pub any_dirty: Cell<bool>,
     pub version: Vec<u32>,
     free: Vec<u32>,
 }
@@ -113,6 +115,7 @@ pub(crate) struct Transforms {
 impl Transforms {
     pub fn alloc(&mut self, owner: ObjectId, id: ObjectId) -> u32 {
         let t = Transform::default();
+        self.any_dirty.set(true);
         if let Some(s) = self.free.pop() {
             let i = s as usize;
             self.owner[i] = owner;
@@ -176,17 +179,27 @@ impl Transforms {
     pub fn world_of(&self, slot: u32) -> Mat4 {
         let i = slot as usize;
         if self.dirty[i].get() {
-            let local = Mat4::trs(self.local_position[i], self.local_rotation[i], self.local_scale[i]);
+            let pos = self.local_position[i];
+            let rot = self.local_rotation[i];
+            let scale = self.local_scale[i];
+            let is_identity_rot = rot == Quat::IDENTITY;
+            let local = if is_identity_rot && scale == Vec3::ONE {
+                Mat4::from_translation(pos)
+            } else {
+                Mat4::trs(pos, rot, scale)
+            };
             match self.parent[i] {
                 NO_SLOT => {
                     self.world[i].set(local);
-                    self.world_rotation[i].set(self.local_rotation[i]);
+                    self.world_rotation[i].set(rot);
                 }
                 p => {
                     let pw = self.world_of(p);
                     self.world[i].set(local * pw);
                     let pr = self.world_rotation[p as usize].get();
-                    self.world_rotation[i].set((pr * self.local_rotation[i]).normalized());
+                    // Pure translation/scale preserves parent rotation without quaternion mul/sqrt (backlog C-2.3).
+                    let wr = if is_identity_rot { pr } else { (pr * rot).normalized() };
+                    self.world_rotation[i].set(wr);
                 }
             }
             self.dirty[i].set(false);
@@ -194,12 +207,74 @@ impl Transforms {
         self.world[i].get()
     }
 
-    /// Brings every stale world matrix up to date in one pass over the arrays.
+    /// Brings every stale world matrix up to date in one pass over the arrays: O(1) when clean, and parallelizes
+    /// root `Mat4::trs` computation for large batches of dirty roots (backlog C-2.3).
     pub fn update_all(&self) {
-        for (s, d) in self.dirty.iter().enumerate() {
-            if d.get() && self.owner[s] != NULL_ID {
-                self.world_of(s as u32);
+        if !self.any_dirty.get() {
+            return;
+        }
+        let n = self.dirty.len();
+        if n >= 512 {
+            let mut dirty_roots: Vec<u32> = Vec::new();
+            let mut dirty_children: Vec<u32> = Vec::new();
+            for s in 0..n {
+                if self.dirty[s].get() && self.owner[s] != NULL_ID {
+                    if self.parent[s] == NO_SLOT {
+                        dirty_roots.push(s as u32);
+                    } else {
+                        dirty_children.push(s as u32);
+                    }
+                }
+            }
+            if dirty_roots.len() >= 256 {
+                let mut mats = vec![Mat4::IDENTITY; dirty_roots.len()];
+                let pos = &self.local_position;
+                let rot = &self.local_rotation;
+                let scale = &self.local_scale;
+                let roots = &dirty_roots;
+                let chunks = 64usize;
+                let num_chunks = roots.len().div_ceil(chunks);
+                // SAFETY: each worker writes exclusively to its disjoint chunk of `mats`.
+                let mats_ptr = mats.as_mut_ptr() as usize;
+                let mats_len = mats.len();
+                zengine_platform::JobSystem::get().parallel_for(num_chunks, move |ci| {
+                    let start = ci * chunks;
+                    let end = (start + chunks).min(mats_len);
+                    let out = mats_ptr as *mut Mat4;
+                    for (offset, &slot) in roots[start..end].iter().enumerate() {
+                        let i = slot as usize;
+                        let r = rot[i];
+                        let s = scale[i];
+                        let m = if r == Quat::IDENTITY && s == Vec3::ONE {
+                            Mat4::from_translation(pos[i])
+                        } else {
+                            Mat4::trs(pos[i], r, s)
+                        };
+                        // SAFETY: `start + offset` is unique across all parallel tasks and `< mats_len`.
+                        unsafe { out.add(start + offset).write(m) };
+                    }
+                });
+                for (&slot, m) in dirty_roots.iter().zip(mats) {
+                    let i = slot as usize;
+                    self.world[i].set(m);
+                    self.world_rotation[i].set(self.local_rotation[i]);
+                    self.dirty[i].set(false);
+                }
+            } else {
+                for slot in dirty_roots {
+                    self.world_of(slot);
+                }
+            }
+            for slot in dirty_children {
+                self.world_of(slot);
+            }
+        } else {
+            for (s, d) in self.dirty.iter().enumerate() {
+                if d.get() && self.owner[s] != NULL_ID {
+                    self.world_of(s as u32);
+                }
             }
         }
+        self.any_dirty.set(false);
     }
 }

@@ -341,12 +341,10 @@ pub(crate) fn apply_records<'a>(
         }
     }
 
-    // Step 2: destroy removed objects.
-    for (id, _, target) in entries.clone() {
-        if target.is_none() && scene.is_alive(id) {
-            scene.destroy_immediate(id);
-        }
-    }
+    // Step 2: destroy removed objects in one batch (O(N + K) instead of O(K * N), backlog C-2.2).
+    let to_destroy: Vec<ObjectId> =
+        entries.clone().filter_map(|(id, _, target)| (target.is_none() && scene.is_alive(id)).then_some(id)).collect();
+    scene.destroy_immediate_batch(&to_destroy);
 
     // Step 3: create missing objects with their original ids.
     for (id, _, target) in entries.clone() {

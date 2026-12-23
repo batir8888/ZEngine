@@ -203,6 +203,9 @@ impl Component for Camera {
     fn type_name(&self) -> &'static str {
         "Camera"
     }
+    fn clone_serialized(&self) -> Option<Box<dyn Component>> {
+        Some(Box::new(self.clone()))
+    }
     fn describe(&mut self, ar: &mut dyn Archive) {
         ar.float(&p_range("fieldOfView", 1.0, 179.0), &mut self.field_of_view);
         ar.float(&p("nearClip"), &mut self.near_clip);
@@ -315,6 +318,9 @@ impl Component for Light {
     fn type_name(&self) -> &'static str {
         "Light"
     }
+    fn clone_serialized(&self) -> Option<Box<dyn Component>> {
+        Some(Box::new(self.clone()))
+    }
     fn describe(&mut self, ar: &mut dyn Archive) {
         const TYPES: &[&str] = &["Directional", "Point", "Spot", "Rectangle", "Disc"];
         ar.choice(&p("type"), &mut self.light_type, TYPES);
@@ -391,6 +397,18 @@ impl MeshRenderer {
 impl Component for MeshRenderer {
     fn type_name(&self) -> &'static str {
         "MeshRenderer"
+    }
+    fn clone_serialized(&self) -> Option<Box<dyn Component>> {
+        Some(Box::new(MeshRenderer {
+            mesh: self.mesh.clone(),
+            material: self.material.clone(),
+            tint: self.tint,
+            cast_shadows: self.cast_shadows,
+            receive_shadows: self.receive_shadows,
+            lightmap_scale: self.lightmap_scale,
+            blend_shape_weights: self.blend_shape_weights.clone(),
+            ..Default::default()
+        }))
     }
     fn describe(&mut self, ar: &mut dyn Archive) {
         ar.asset_ref(&p_asset("mesh", "Mesh"), &mut self.mesh);
