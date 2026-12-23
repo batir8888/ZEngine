@@ -578,6 +578,10 @@ impl Scene {
     pub fn structure_version(&self) -> u64 {
         self.structure_version
     }
+    /// Incremented when object metadata (names, tags, layers) or structure changes.
+    pub fn meta_version(&self) -> u64 {
+        self.meta_version
+    }
     /// Incremented when an object is activated or deactivated, and on structural changes.
     pub fn active_version(&self) -> u64 {
         self.active_version

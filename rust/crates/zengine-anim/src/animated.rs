@@ -3,7 +3,10 @@
 
 use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, Quat, Vec3};
-use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer};
+use zengine_scene::components::{
+    AudioSource, Camera, CanvasGroup, Light, MeshRenderer, RectTransform, SkinnedMeshRenderer, SpriteRenderer, UIImage,
+    UIText,
+};
 use zengine_scene::{Archive, PropInfo, Scene, Transform};
 
 fn blend_shape_index(property: &str) -> Option<usize> {
@@ -350,24 +353,416 @@ fn legacy_skin_parts(scene: &Scene, go: ObjectId) -> impl Iterator<Item = Object
     })
 }
 
-/// Reads one animated property of `go`; `None` when it does not exist.
-pub fn read_animated(scene: &mut Scene, go: ObjectId, component: &str, property: &str) -> Option<f32> {
-    if component == "GameObject" {
-        let active = scene.get(go)?.active_self();
-        return (property == "active").then_some(if active { 1.0 } else { 0.0 });
+/// Pre-resolved fast accessor for common animated non-Transform properties, bypassing `Component::describe`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectProp {
+    GameObjectActive,
+    SkinnedBlendShape(usize),
+    MeshBlendShape(usize),
+    LightIntensity,
+    LightRange,
+    LightSpotAngle,
+    LightColor(u8),
+    LightShadowStrength,
+    LightShadowBias,
+    LightShadows,
+    CameraFov,
+    CameraOrthoSize,
+    CameraNear,
+    CameraFar,
+    CameraBackground(u8),
+    CameraDepth,
+    MeshTint(u8),
+    SkinnedTint(u8),
+    SpriteColor(u8),
+    SpriteFrame,
+    SpriteFlipX,
+    SpriteFlipY,
+    SpriteSortingOrder,
+    AudioVolume,
+    AudioPitch,
+    AudioSpatialBlend,
+    AudioMute,
+    UiImageColor(u8),
+    UiImageFillAmount,
+    UiTextColor(u8),
+    UiTextFontSize,
+    CanvasGroupAlpha,
+    RectAnchoredPos(u8),
+    RectSizeDelta(u8),
+    RectRotation,
+    RectScale(u8),
+    Fallback,
+}
+
+pub(crate) fn resolve_direct_prop(component: &str, property: &str) -> DirectProp {
+    if component == "GameObject" && property == "active" {
+        return DirectProp::GameObjectActive;
     }
     if component == "SkinnedMeshRenderer"
         && let Some(idx) = blend_shape_index(property)
     {
-        return scene
-            .get_component::<SkinnedMeshRenderer>(go)
-            .or_else(|| scene.get_component::<SkinnedMeshRenderer>(legacy_skin_parts(scene, go).next()?))
-            .map(|s| s.blend_shape_weights.get(idx).copied().unwrap_or(0.0));
+        return DirectProp::SkinnedBlendShape(idx);
     }
     if component == "MeshRenderer"
         && let Some(idx) = blend_shape_index(property)
     {
-        return scene.get_component::<MeshRenderer>(go).map(|m| m.blend_shape_weights.get(idx).copied().unwrap_or(0.0));
+        return DirectProp::MeshBlendShape(idx);
+    }
+    let (base, sub) = split_property(property);
+    match component {
+        "Light" => match (base, sub) {
+            ("intensity", None) => DirectProp::LightIntensity,
+            ("range", None) => DirectProp::LightRange,
+            ("spotAngle", None) => DirectProp::LightSpotAngle,
+            ("color", Some(s)) => DirectProp::LightColor(s as u8),
+            ("shadowStrength", None) => DirectProp::LightShadowStrength,
+            ("shadowBias", None) => DirectProp::LightShadowBias,
+            ("shadows", None) => DirectProp::LightShadows,
+            _ => DirectProp::Fallback,
+        },
+        "Camera" => match (base, sub) {
+            ("fieldOfView", None) => DirectProp::CameraFov,
+            ("orthoSize", None) => DirectProp::CameraOrthoSize,
+            ("nearClip", None) => DirectProp::CameraNear,
+            ("farClip", None) => DirectProp::CameraFar,
+            ("background", Some(s)) => DirectProp::CameraBackground(s as u8),
+            ("depth", None) => DirectProp::CameraDepth,
+            _ => DirectProp::Fallback,
+        },
+        "MeshRenderer" => match (base, sub) {
+            ("tint", Some(s)) => DirectProp::MeshTint(s as u8),
+            _ => DirectProp::Fallback,
+        },
+        "SkinnedMeshRenderer" => match (base, sub) {
+            ("tint", Some(s)) => DirectProp::SkinnedTint(s as u8),
+            _ => DirectProp::Fallback,
+        },
+        "SpriteRenderer" => match (base, sub) {
+            ("color", Some(s)) => DirectProp::SpriteColor(s as u8),
+            ("frame", None) => DirectProp::SpriteFrame,
+            ("flipX", None) => DirectProp::SpriteFlipX,
+            ("flipY", None) => DirectProp::SpriteFlipY,
+            ("sortingOrder", None) => DirectProp::SpriteSortingOrder,
+            _ => DirectProp::Fallback,
+        },
+        "AudioSource" => match (base, sub) {
+            ("volume", None) => DirectProp::AudioVolume,
+            ("pitch", None) => DirectProp::AudioPitch,
+            ("spatialBlend", None) => DirectProp::AudioSpatialBlend,
+            ("mute", None) => DirectProp::AudioMute,
+            _ => DirectProp::Fallback,
+        },
+        "UIImage" => match (base, sub) {
+            ("color", Some(s)) => DirectProp::UiImageColor(s as u8),
+            ("fillAmount", None) => DirectProp::UiImageFillAmount,
+            _ => DirectProp::Fallback,
+        },
+        "UIText" => match (base, sub) {
+            ("color", Some(s)) => DirectProp::UiTextColor(s as u8),
+            ("fontSize", None) => DirectProp::UiTextFontSize,
+            _ => DirectProp::Fallback,
+        },
+        "CanvasGroup" => match (base, sub) {
+            ("alpha", None) => DirectProp::CanvasGroupAlpha,
+            _ => DirectProp::Fallback,
+        },
+        "RectTransform" => match (base, sub) {
+            ("anchoredPosition", Some(s)) if s < 2 => DirectProp::RectAnchoredPos(s as u8),
+            ("sizeDelta", Some(s)) if s < 2 => DirectProp::RectSizeDelta(s as u8),
+            ("rotation", None) => DirectProp::RectRotation,
+            ("scale", Some(s)) if s < 2 => DirectProp::RectScale(s as u8),
+            _ => DirectProp::Fallback,
+        },
+        _ => DirectProp::Fallback,
+    }
+}
+
+#[inline]
+fn color_get(c: &Color, i: u8) -> f32 {
+    match i {
+        0 => c.r,
+        1 => c.g,
+        2 => c.b,
+        _ => c.a,
+    }
+}
+
+#[inline]
+fn color_set(c: &mut Color, i: u8, v: f32) {
+    match i {
+        0 => c.r = v,
+        1 => c.g = v,
+        2 => c.b = v,
+        _ => c.a = v,
+    }
+}
+
+pub(crate) fn read_blend_shape_index(scene: &Scene, go: ObjectId, skinned: bool, idx: usize) -> Option<f32> {
+    if skinned {
+        scene
+            .get_component::<SkinnedMeshRenderer>(go)
+            .or_else(|| scene.get_component::<SkinnedMeshRenderer>(legacy_skin_parts(scene, go).next()?))
+            .map(|s| s.blend_shape_weights.get(idx).copied().unwrap_or(0.0))
+    } else {
+        scene.get_component::<MeshRenderer>(go).map(|m| m.blend_shape_weights.get(idx).copied().unwrap_or(0.0))
+    }
+}
+
+pub(crate) fn write_blend_shape_index(scene: &mut Scene, go: ObjectId, skinned: bool, idx: usize, value: f32) -> bool {
+    if skinned {
+        let set = |smr: &mut SkinnedMeshRenderer| {
+            if idx >= smr.blend_shape_weights.len() {
+                smr.blend_shape_weights.resize(idx + 1, 0.0);
+            }
+            smr.blend_shape_weights[idx] = value;
+        };
+        if let Some(smr) = scene.get_component_mut::<SkinnedMeshRenderer>(go) {
+            set(smr);
+            return true;
+        }
+        let parts: Vec<_> = legacy_skin_parts(scene, go).collect();
+        for &child in &parts {
+            if let Some(smr) = scene.get_component_mut::<SkinnedMeshRenderer>(child) {
+                set(smr);
+            }
+        }
+        return !parts.is_empty();
+    }
+    if let Some(mr) = scene.get_component_mut::<MeshRenderer>(go) {
+        if idx >= mr.blend_shape_weights.len() {
+            mr.blend_shape_weights.resize(idx + 1, 0.0);
+        }
+        mr.blend_shape_weights[idx] = value;
+        return true;
+    }
+    false
+}
+
+pub(crate) fn read_direct_prop(
+    scene: &mut Scene,
+    go: ObjectId,
+    direct: DirectProp,
+    component: &str,
+    property: &str,
+) -> Option<f32> {
+    match direct {
+        DirectProp::GameObjectActive => Some(if scene.get(go)?.active_self() { 1.0 } else { 0.0 }),
+        DirectProp::SkinnedBlendShape(idx) => read_blend_shape_index(scene, go, true, idx),
+        DirectProp::MeshBlendShape(idx) => read_blend_shape_index(scene, go, false, idx),
+        DirectProp::LightIntensity => scene.get_component::<Light>(go).map(|c| c.intensity),
+        DirectProp::LightRange => scene.get_component::<Light>(go).map(|c| c.range),
+        DirectProp::LightSpotAngle => scene.get_component::<Light>(go).map(|c| c.spot_angle),
+        DirectProp::LightColor(s) => scene.get_component::<Light>(go).map(|c| color_get(&c.color, s)),
+        DirectProp::LightShadowStrength => scene.get_component::<Light>(go).map(|c| c.shadow_strength),
+        DirectProp::LightShadowBias => scene.get_component::<Light>(go).map(|c| c.shadow_bias),
+        DirectProp::LightShadows => scene.get_component::<Light>(go).map(|c| if c.shadows { 1.0 } else { 0.0 }),
+        DirectProp::CameraFov => scene.get_component::<Camera>(go).map(|c| c.field_of_view),
+        DirectProp::CameraOrthoSize => scene.get_component::<Camera>(go).map(|c| c.ortho_size),
+        DirectProp::CameraNear => scene.get_component::<Camera>(go).map(|c| c.near_clip),
+        DirectProp::CameraFar => scene.get_component::<Camera>(go).map(|c| c.far_clip),
+        DirectProp::CameraBackground(s) => scene.get_component::<Camera>(go).map(|c| color_get(&c.background, s)),
+        DirectProp::CameraDepth => scene.get_component::<Camera>(go).map(|c| c.depth as f32),
+        DirectProp::MeshTint(s) => scene.get_component::<MeshRenderer>(go).map(|c| color_get(&c.tint, s)),
+        DirectProp::SkinnedTint(s) => scene.get_component::<SkinnedMeshRenderer>(go).map(|c| color_get(&c.tint, s)),
+        DirectProp::SpriteColor(s) => scene.get_component::<SpriteRenderer>(go).map(|c| color_get(&c.color, s)),
+        DirectProp::SpriteFrame => scene.get_component::<SpriteRenderer>(go).map(|c| c.frame as f32),
+        DirectProp::SpriteFlipX => scene.get_component::<SpriteRenderer>(go).map(|c| if c.flip_x { 1.0 } else { 0.0 }),
+        DirectProp::SpriteFlipY => scene.get_component::<SpriteRenderer>(go).map(|c| if c.flip_y { 1.0 } else { 0.0 }),
+        DirectProp::SpriteSortingOrder => scene.get_component::<SpriteRenderer>(go).map(|c| c.sorting_order as f32),
+        DirectProp::AudioVolume => scene.get_component::<AudioSource>(go).map(|c| c.volume),
+        DirectProp::AudioPitch => scene.get_component::<AudioSource>(go).map(|c| c.pitch),
+        DirectProp::AudioSpatialBlend => scene.get_component::<AudioSource>(go).map(|c| c.spatial_blend),
+        DirectProp::AudioMute => scene.get_component::<AudioSource>(go).map(|c| if c.mute { 1.0 } else { 0.0 }),
+        DirectProp::UiImageColor(s) => scene.get_component::<UIImage>(go).map(|c| color_get(&c.color, s)),
+        DirectProp::UiImageFillAmount => scene.get_component::<UIImage>(go).map(|c| c.fill_amount),
+        DirectProp::UiTextColor(s) => scene.get_component::<UIText>(go).map(|c| color_get(&c.color, s)),
+        DirectProp::UiTextFontSize => scene.get_component::<UIText>(go).map(|c| c.font_size),
+        DirectProp::CanvasGroupAlpha => scene.get_component::<CanvasGroup>(go).map(|c| c.alpha),
+        DirectProp::RectAnchoredPos(s) => scene
+            .get_component::<RectTransform>(go)
+            .map(|c| if s == 0 { c.anchored_position.x } else { c.anchored_position.y }),
+        DirectProp::RectSizeDelta(s) => {
+            scene.get_component::<RectTransform>(go).map(|c| if s == 0 { c.size_delta.x } else { c.size_delta.y })
+        }
+        DirectProp::RectRotation => scene.get_component::<RectTransform>(go).map(|c| c.rotation),
+        DirectProp::RectScale(s) => {
+            scene.get_component::<RectTransform>(go).map(|c| if s == 0 { c.scale.x } else { c.scale.y })
+        }
+        DirectProp::Fallback => read_animated_fallback(scene, go, component, property),
+    }
+}
+
+pub(crate) fn write_direct_prop(
+    scene: &mut Scene,
+    go: ObjectId,
+    direct: DirectProp,
+    component: &str,
+    property: &str,
+    value: f32,
+) -> bool {
+    match direct {
+        DirectProp::GameObjectActive => {
+            if scene.get(go).is_none() {
+                return false;
+            }
+            scene.set_active(go, value > 0.5);
+            true
+        }
+        DirectProp::SkinnedBlendShape(idx) => write_blend_shape_index(scene, go, true, idx, value),
+        DirectProp::MeshBlendShape(idx) => write_blend_shape_index(scene, go, false, idx, value),
+        DirectProp::LightIntensity => scene.get_component_mut::<Light>(go).is_some_and(|c| {
+            c.intensity = value;
+            true
+        }),
+        DirectProp::LightRange => scene.get_component_mut::<Light>(go).is_some_and(|c| {
+            c.range = value;
+            true
+        }),
+        DirectProp::LightSpotAngle => scene.get_component_mut::<Light>(go).is_some_and(|c| {
+            c.spot_angle = value;
+            true
+        }),
+        DirectProp::LightColor(s) => scene.get_component_mut::<Light>(go).is_some_and(|c| {
+            color_set(&mut c.color, s, value);
+            true
+        }),
+        DirectProp::LightShadowStrength => scene.get_component_mut::<Light>(go).is_some_and(|c| {
+            c.shadow_strength = value;
+            true
+        }),
+        DirectProp::LightShadowBias => scene.get_component_mut::<Light>(go).is_some_and(|c| {
+            c.shadow_bias = value;
+            true
+        }),
+        DirectProp::LightShadows => scene.get_component_mut::<Light>(go).is_some_and(|c| {
+            c.shadows = value != 0.0;
+            true
+        }),
+        DirectProp::CameraFov => scene.get_component_mut::<Camera>(go).is_some_and(|c| {
+            c.field_of_view = value;
+            true
+        }),
+        DirectProp::CameraOrthoSize => scene.get_component_mut::<Camera>(go).is_some_and(|c| {
+            c.ortho_size = value;
+            true
+        }),
+        DirectProp::CameraNear => scene.get_component_mut::<Camera>(go).is_some_and(|c| {
+            c.near_clip = value;
+            true
+        }),
+        DirectProp::CameraFar => scene.get_component_mut::<Camera>(go).is_some_and(|c| {
+            c.far_clip = value;
+            true
+        }),
+        DirectProp::CameraBackground(s) => scene.get_component_mut::<Camera>(go).is_some_and(|c| {
+            color_set(&mut c.background, s, value);
+            true
+        }),
+        DirectProp::CameraDepth => scene.get_component_mut::<Camera>(go).is_some_and(|c| {
+            c.depth = value.round() as i32;
+            true
+        }),
+        DirectProp::MeshTint(s) => scene.get_component_mut::<MeshRenderer>(go).is_some_and(|c| {
+            color_set(&mut c.tint, s, value);
+            true
+        }),
+        DirectProp::SkinnedTint(s) => scene.get_component_mut::<SkinnedMeshRenderer>(go).is_some_and(|c| {
+            color_set(&mut c.tint, s, value);
+            true
+        }),
+        DirectProp::SpriteColor(s) => scene.get_component_mut::<SpriteRenderer>(go).is_some_and(|c| {
+            color_set(&mut c.color, s, value);
+            true
+        }),
+        DirectProp::SpriteFrame => scene.get_component_mut::<SpriteRenderer>(go).is_some_and(|c| {
+            c.frame = value.round() as i32;
+            true
+        }),
+        DirectProp::SpriteFlipX => scene.get_component_mut::<SpriteRenderer>(go).is_some_and(|c| {
+            c.flip_x = value != 0.0;
+            true
+        }),
+        DirectProp::SpriteFlipY => scene.get_component_mut::<SpriteRenderer>(go).is_some_and(|c| {
+            c.flip_y = value != 0.0;
+            true
+        }),
+        DirectProp::SpriteSortingOrder => scene.get_component_mut::<SpriteRenderer>(go).is_some_and(|c| {
+            c.sorting_order = value.round() as i32;
+            true
+        }),
+        DirectProp::AudioVolume => scene.get_component_mut::<AudioSource>(go).is_some_and(|c| {
+            c.volume = value;
+            true
+        }),
+        DirectProp::AudioPitch => scene.get_component_mut::<AudioSource>(go).is_some_and(|c| {
+            c.pitch = value;
+            true
+        }),
+        DirectProp::AudioSpatialBlend => scene.get_component_mut::<AudioSource>(go).is_some_and(|c| {
+            c.spatial_blend = value;
+            true
+        }),
+        DirectProp::AudioMute => scene.get_component_mut::<AudioSource>(go).is_some_and(|c| {
+            c.mute = value != 0.0;
+            true
+        }),
+        DirectProp::UiImageColor(s) => scene.get_component_mut::<UIImage>(go).is_some_and(|c| {
+            color_set(&mut c.color, s, value);
+            true
+        }),
+        DirectProp::UiImageFillAmount => scene.get_component_mut::<UIImage>(go).is_some_and(|c| {
+            c.fill_amount = value;
+            true
+        }),
+        DirectProp::UiTextColor(s) => scene.get_component_mut::<UIText>(go).is_some_and(|c| {
+            color_set(&mut c.color, s, value);
+            true
+        }),
+        DirectProp::UiTextFontSize => scene.get_component_mut::<UIText>(go).is_some_and(|c| {
+            c.font_size = value;
+            true
+        }),
+        DirectProp::CanvasGroupAlpha => scene.get_component_mut::<CanvasGroup>(go).is_some_and(|c| {
+            c.alpha = value;
+            true
+        }),
+        DirectProp::RectAnchoredPos(s) => scene.get_component_mut::<RectTransform>(go).is_some_and(|c| {
+            if s == 0 {
+                c.anchored_position.x = value;
+            } else {
+                c.anchored_position.y = value;
+            }
+            true
+        }),
+        DirectProp::RectSizeDelta(s) => scene.get_component_mut::<RectTransform>(go).is_some_and(|c| {
+            if s == 0 {
+                c.size_delta.x = value;
+            } else {
+                c.size_delta.y = value;
+            }
+            true
+        }),
+        DirectProp::RectRotation => scene.get_component_mut::<RectTransform>(go).is_some_and(|c| {
+            c.rotation = value;
+            true
+        }),
+        DirectProp::RectScale(s) => scene.get_component_mut::<RectTransform>(go).is_some_and(|c| {
+            if s == 0 {
+                c.scale.x = value;
+            } else {
+                c.scale.y = value;
+            }
+            true
+        }),
+        DirectProp::Fallback => write_animated_fallback(scene, go, component, property, value),
+    }
+}
+
+fn read_animated_fallback(scene: &mut Scene, go: ObjectId, component: &str, property: &str) -> Option<f32> {
+    if component == "GameObject" {
+        let active = scene.get(go)?.active_self();
+        return (property == "active").then_some(if active { 1.0 } else { 0.0 });
     }
     let (base, sub) = split_property(property);
     if component == Transform::TYPE_NAME {
@@ -388,47 +783,13 @@ pub fn read_animated(scene: &mut Scene, go: ObjectId, component: &str, property:
     a.found.then_some(a.value)
 }
 
-/// Writes one animated property of `go`; false when it does not exist.
-pub fn write_animated(scene: &mut Scene, go: ObjectId, component: &str, property: &str, value: f32) -> bool {
+fn write_animated_fallback(scene: &mut Scene, go: ObjectId, component: &str, property: &str, value: f32) -> bool {
     if component == "GameObject" {
         if property != "active" || scene.get(go).is_none() {
             return false;
         }
         scene.set_active(go, value > 0.5);
         return true;
-    }
-    if component == "SkinnedMeshRenderer"
-        && let Some(idx) = blend_shape_index(property)
-    {
-        let set = |smr: &mut SkinnedMeshRenderer| {
-            if idx >= smr.blend_shape_weights.len() {
-                smr.blend_shape_weights.resize(idx + 1, 0.0);
-            }
-            smr.blend_shape_weights[idx] = value;
-        };
-        if let Some(smr) = scene.get_component_mut::<SkinnedMeshRenderer>(go) {
-            set(smr);
-            return true;
-        }
-        let parts: Vec<_> = legacy_skin_parts(scene, go).collect();
-        for &child in &parts {
-            if let Some(smr) = scene.get_component_mut::<SkinnedMeshRenderer>(child) {
-                set(smr);
-            }
-        }
-        return !parts.is_empty();
-    }
-    if component == "MeshRenderer"
-        && let Some(idx) = blend_shape_index(property)
-    {
-        if let Some(mr) = scene.get_component_mut::<MeshRenderer>(go) {
-            if idx >= mr.blend_shape_weights.len() {
-                mr.blend_shape_weights.resize(idx + 1, 0.0);
-            }
-            mr.blend_shape_weights[idx] = value;
-            return true;
-        }
-        return false;
     }
     let (base, sub) = split_property(property);
     if component == Transform::TYPE_NAME {
@@ -460,6 +821,16 @@ pub fn write_animated(scene: &mut Scene, go: ObjectId, component: &str, property
         e.data.describe(&mut a);
     }
     a.found
+}
+
+/// Reads one animated property of `go`; `None` when it does not exist.
+pub fn read_animated(scene: &mut Scene, go: ObjectId, component: &str, property: &str) -> Option<f32> {
+    read_direct_prop(scene, go, resolve_direct_prop(component, property), component, property)
+}
+
+/// Writes one animated property of `go`; false when it does not exist.
+pub fn write_animated(scene: &mut Scene, go: ObjectId, component: &str, property: &str, value: f32) -> bool {
+    write_direct_prop(scene, go, resolve_direct_prop(component, property), component, property, value)
 }
 
 /// Every asset-reference property of `go` that can be animated (e.g. `SpriteRenderer.sprite`).

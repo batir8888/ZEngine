@@ -354,52 +354,67 @@ fn transitions_from_json(j: Option<&Json>) -> Vec<AnimTransition> {
     out
 }
 
-/// Child weights (summing to 1) for parameter values x (and y for 2D).
-pub fn blend_weights(tree: &BlendTree, x: f32, y: f32) -> Vec<f32> {
+/// Precomputed child order (sorted by ascending threshold) for 1D blend trees.
+pub(crate) fn sort_1d_order(tree: &BlendTree) -> Vec<usize> {
+    if tree.ty != BlendType::Simple1D as i32 || tree.children.len() < 2 {
+        return Vec::new();
+    }
+    let ch = &tree.children;
+    let mut order: Vec<usize> = (0..ch.len()).collect();
+    order.sort_by(|&a, &b| ch[a].threshold.total_cmp(&ch[b].threshold));
+    order
+}
+
+/// Computes child weights into `out` (reusing allocation), using pre-sorted `order_1d` when provided.
+pub(crate) fn blend_weights_into(tree: &BlendTree, x: f32, y: f32, order_1d: Option<&[usize]>, out: &mut Vec<f32>) {
     let n = tree.children.len();
-    let mut w = vec![0.0; n];
+    out.clear();
+    out.resize(n, 0.0);
     if n == 0 {
-        return w;
+        return;
     }
     if n == 1 {
-        w[0] = 1.0;
-        return w;
+        out[0] = 1.0;
+        return;
     }
     let ch = &tree.children;
     if tree.ty == BlendType::Simple1D as i32 {
-        // Linear between the two neighbouring thresholds (children are taken in threshold order).
-        // Avoid heap allocation for the common <= 16 child case.
         let mut stack_order = [0usize; 16];
         let mut heap_order = Vec::new();
-        let order: &mut [usize] = if n <= stack_order.len() {
-            for (i, slot) in stack_order[..n].iter_mut().enumerate() {
-                *slot = i;
-            }
-            &mut stack_order[..n]
+        let order: &[usize] = if let Some(pre) = order_1d.filter(|o| o.len() == n) {
+            pre
         } else {
-            heap_order.extend(0..n);
-            &mut heap_order[..]
+            let slice: &mut [usize] = if n <= stack_order.len() {
+                for (i, slot) in stack_order[..n].iter_mut().enumerate() {
+                    *slot = i;
+                }
+                &mut stack_order[..n]
+            } else {
+                heap_order.extend(0..n);
+                &mut heap_order[..]
+            };
+            slice.sort_by(|&a, &b| ch[a].threshold.total_cmp(&ch[b].threshold));
+            slice
         };
-        order.sort_by(|&a, &b| ch[a].threshold.total_cmp(&ch[b].threshold));
         let (first, last) = (order[0], order[n - 1]);
         if x <= ch[first].threshold {
-            w[first] = 1.0;
-            return w;
+            out[first] = 1.0;
+            return;
         }
         if x >= ch[last].threshold {
-            w[last] = 1.0;
-            return w;
+            out[last] = 1.0;
+            return;
         }
         for k in 0..n - 1 {
             let (a, b) = (ch[order[k]].threshold, ch[order[k + 1]].threshold);
             if x >= a && x <= b {
                 let t = if b - a > 1e-6 { (x - a) / (b - a) } else { 0.0 };
-                w[order[k]] = 1.0 - t;
-                w[order[k + 1]] = t;
-                return w;
+                out[order[k]] = 1.0 - t;
+                out[order[k + 1]] = t;
+                return;
             }
         }
-        return w;
+        return;
     }
     // 2D freeform cartesian: gradient band interpolation.
     let mut total = 0.0;
@@ -418,20 +433,26 @@ pub fn blend_weights(tree: &BlendTree, x: f32, y: f32) -> Vec<f32> {
             let d = ((x - pi.x) * px + (y - pi.y) * py) / len2;
             h = h.min(1.0 - d);
         }
-        w[i] = h.max(0.0);
-        total += w[i];
+        out[i] = h.max(0.0);
+        total += out[i];
     }
     if total <= 1e-6 {
-        // Outside every band: the nearest child.
         let dist = |c: &BlendChild| (c.position.x - x).powi(2) + (c.position.y - y).powi(2);
         let best = (0..n).min_by(|&a, &b| dist(&ch[a]).total_cmp(&dist(&ch[b]))).unwrap_or(0);
-        w.fill(0.0);
-        w[best] = 1.0;
-        return w;
+        out.fill(0.0);
+        out[best] = 1.0;
+        return;
     }
-    for v in &mut w {
-        *v /= total;
+    let inv_total = 1.0 / total;
+    for v in out.iter_mut() {
+        *v *= inv_total;
     }
+}
+
+/// Child weights (summing to 1) for parameter values x (and y for 2D).
+pub fn blend_weights(tree: &BlendTree, x: f32, y: f32) -> Vec<f32> {
+    let mut w = Vec::with_capacity(tree.children.len());
+    blend_weights_into(tree, x, y, None, &mut w);
     w
 }
 

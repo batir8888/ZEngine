@@ -65,6 +65,81 @@ impl AnimationCurve {
         self.keys.last().map_or(0.0, |k| k.time)
     }
 
+    /// Precomputes smooth Hermite tangents for every key so evaluation avoids recomputing `auto_tangent`.
+    pub(crate) fn precompute_tangents(&self) -> Vec<f32> {
+        let keys = &self.keys;
+        if keys.len() < 2 {
+            return vec![0.0; keys.len()];
+        }
+        (0..keys.len())
+            .map(|i| if keys[i].mode == KeyMode::Smooth as i32 { auto_tangent(keys, i) } else { 0.0 })
+            .collect()
+    }
+
+    /// Evaluates using precomputed tangents and a caller-owned segment cursor hint (O(1) for sequential playback).
+    pub(crate) fn evaluate_with_tangents(&self, tangents: &[f32], t: f32, cursor: &mut usize) -> f32 {
+        let keys = &self.keys;
+        let (Some(first), Some(last)) = (keys.first(), keys.last()) else { return 0.0 };
+        if t <= first.time || keys.len() == 1 {
+            *cursor = 0;
+            return first.value;
+        }
+        if t >= last.time {
+            *cursor = keys.len().saturating_sub(2);
+            return last.value;
+        }
+        let last_seg = keys.len() - 2;
+        let mut lo = (*cursor).min(last_seg);
+        if !(keys[lo].time <= t && t <= keys[lo + 1].time) {
+            if lo < last_seg && keys[lo + 1].time <= t && t <= keys[lo + 2].time {
+                lo += 1;
+            } else if lo > 0 && keys[lo - 1].time <= t && t <= keys[lo].time {
+                lo -= 1;
+            } else {
+                let (mut l, mut r) = (0, keys.len() - 1);
+                while r - l > 1 {
+                    let mid = (l + r) >> 1;
+                    if keys[mid].time <= t {
+                        l = mid;
+                    } else {
+                        r = mid;
+                    }
+                }
+                lo = l;
+            }
+        }
+        *cursor = lo;
+        let hi = lo + 1;
+        let (a, b) = (keys[lo], keys[hi]);
+        let h = b.time - a.time;
+        if h <= 1e-8 {
+            return b.value;
+        }
+        let u = (t - a.time) / h;
+        if a.mode == KeyMode::Constant as i32 {
+            return a.value;
+        }
+        if a.mode == KeyMode::Linear as i32 {
+            return a.value + (b.value - a.value) * u;
+        }
+        let seg = (b.value - a.value) / h;
+        let m0 = if a.mode == KeyMode::Smooth as i32 {
+            tangents.get(lo).copied().unwrap_or_else(|| auto_tangent(keys, lo))
+        } else {
+            seg
+        };
+        let m1 = if b.mode == KeyMode::Smooth as i32 {
+            tangents.get(hi).copied().unwrap_or_else(|| auto_tangent(keys, hi))
+        } else {
+            seg
+        };
+        let (u2, u3) = (u * u, u * u * u);
+        (2.0 * u3 - 3.0 * u2 + 1.0) * a.value
+            + (u3 - 2.0 * u2 + u) * h * m0
+            + (-2.0 * u3 + 3.0 * u2) * b.value
+            + (u3 - u2) * h * m1
+    }
+
     pub fn evaluate(&self, t: f32) -> f32 {
         let keys = &self.keys;
         let (Some(first), Some(last)) = (keys.first(), keys.last()) else { return 0.0 };
@@ -208,12 +283,33 @@ impl ObjectCurve {
 
     /// Constant/stepped lookup: the last keyframe at or before `time` (or the first if `time` precedes all keys).
     pub fn evaluate(&self, time: f32) -> Option<&str> {
-        let first = self.keys.first()?;
-        if time < first.time {
+        let mut cursor = 0;
+        self.evaluate_with_cursor(time, &mut cursor)
+    }
+
+    /// Stepped lookup using a cursor hint for O(1) sequential playback.
+    pub(crate) fn evaluate_with_cursor(&self, time: f32, cursor: &mut usize) -> Option<&str> {
+        let keys = &self.keys;
+        let first = keys.first()?;
+        let t = time + 1e-6;
+        if time < first.time || keys.len() == 1 {
+            *cursor = 0;
             return Some(&first.value);
         }
-        let idx = self.keys.partition_point(|k| k.time <= time + 1e-6);
-        Some(&self.keys[idx.saturating_sub(1)].value)
+        let last = keys.len() - 1;
+        let mut idx = (*cursor).min(last);
+        let matches = |i: usize| keys[i].time <= t && (i == last || keys[i + 1].time > t);
+        if !matches(idx) {
+            if idx < last && matches(idx + 1) {
+                idx += 1;
+            } else if idx > 0 && matches(idx - 1) {
+                idx -= 1;
+            } else {
+                idx = keys.partition_point(|k| k.time <= t).saturating_sub(1);
+            }
+        }
+        *cursor = idx;
+        Some(&keys[idx].value)
     }
 }
 
