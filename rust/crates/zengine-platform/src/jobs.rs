@@ -8,16 +8,31 @@
 //! Jobs must not touch engine state that the main thread uses at the same time (scene, asset caches, GPU device).
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
-use std::thread;
+use std::thread::{self, Thread};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
+enum WorkItem {
+    Job(Job),
+    Parallel(*const ParallelTask),
+}
+
+// SAFETY: `ParallelTask` is `Sync` and remains alive on the calling thread's stack until its completion barrier
+// reaches zero (even when a task panics).
+unsafe impl Send for WorkItem {}
+
+struct QueueState {
+    items: VecDeque<WorkItem>,
+    idle: usize,
+}
+
 struct Queue {
-    jobs: Mutex<VecDeque<Job>>,
+    state: Mutex<QueueState>,
     wake: Condvar,
 }
 
@@ -28,9 +43,19 @@ pub struct JobSystem {
 
 static INSTANCE: LazyLock<JobSystem> = LazyLock::new(JobSystem::new);
 
+thread_local! {
+    static IS_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// Bit 0: caller stored its thread handle in `waiter` and is waiting for the last worker to unpark it.
+const CALLER_WAITING: usize = 1;
+/// Bits `1..`: number of worker slots still executing this `ParallelTask`.
+const REMAINING_SHIFT: u32 = 1;
+const REMAINING_ONE: usize = 1 << REMAINING_SHIFT;
 
 impl JobSystem {
     pub fn get() -> &'static JobSystem {
@@ -48,7 +73,10 @@ impl JobSystem {
         } else {
             (hw - 1).min(15) // the main thread works too
         };
-        let queue = Arc::new(Queue { jobs: Mutex::new(VecDeque::new()), wake: Condvar::new() });
+        let queue = Arc::new(Queue {
+            state: Mutex::new(QueueState { items: VecDeque::with_capacity(64), idle: 0 }),
+            wake: Condvar::new(),
+        });
         let mut workers = 0;
         for i in 0..n {
             let q = queue.clone();
@@ -68,8 +96,14 @@ impl JobSystem {
             job();
             return;
         }
-        lock(&self.queue.jobs).push_back(Box::new(job));
-        self.queue.wake.notify_one();
+        let wake = {
+            let mut st = lock(&self.queue.state);
+            st.items.push_back(WorkItem::Job(Box::new(job)));
+            st.idle > 0
+        };
+        if wake {
+            self.queue.wake.notify_one();
+        }
     }
 
     /// Runs `f(i)` for every `i` in `0..count` on the workers and the calling thread; returns when every call
@@ -86,53 +120,102 @@ impl JobSystem {
         let helpers = self.workers.min(count - 1);
         let participants = helpers + 1;
         let chunk = (count / (participants * 4)).max(1);
-        let shared = Arc::new(Shared {
-            next: CacheAligned(AtomicUsize::new(0)),
-            running: Mutex::new(helpers),
-            done: Condvar::new(),
-            panicked: Mutex::new(None),
-        });
         let f_dyn: &(dyn Fn(usize) + Sync) = &f;
-        // SAFETY: only the lifetime is erased. `f` outlives every helper because this function blocks until
-        // `running` reaches zero before returning, also when a call panics.
+        // SAFETY: only the lifetime is erased. `f` and `task` outlive every helper because this function blocks
+        // until `task.state` reaches zero before returning, also when a call panics.
         let f_ptr = SyncPtr(unsafe {
             std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f_dyn)
         });
-        {
-            let mut jobs = lock(&self.queue.jobs);
+        let task = ParallelTask {
+            f: f_ptr,
+            count,
+            chunk,
+            next: CacheAligned(AtomicUsize::new(0)),
+            state: CacheAligned(AtomicUsize::new(helpers << REMAINING_SHIFT)),
+            panicked: AtomicBool::new(false),
+            panic_payload: Mutex::new(None),
+            waiter: Mutex::new(None),
+        };
+        let task_ptr: *const ParallelTask = &task;
+        let wake_count = {
+            let mut st = lock(&self.queue.state);
             for _ in 0..helpers {
-                let s = shared.clone();
-                jobs.push_back(Box::new(move || {
-                    let fp = f_ptr;
-                    // SAFETY: see above.
-                    let f = unsafe { &*fp.0 };
-                    if let Err(p) = catch_unwind(AssertUnwindSafe(|| work(f, &s.next.0, count, chunk))) {
-                        s.next.0.store(count, Ordering::Relaxed);
-                        *lock(&s.panicked) = Some(p);
-                    }
-                    let mut r = lock(&s.running);
-                    *r -= 1;
-                    if *r == 0 {
-                        s.done.notify_all();
-                    }
-                }));
+                st.items.push_back(WorkItem::Parallel(task_ptr));
             }
+            st.idle.min(helpers)
+        };
+        if wake_count == 1 {
+            self.queue.wake.notify_one();
+        } else if wake_count > 1 {
+            self.queue.wake.notify_all();
         }
-        self.queue.wake.notify_all();
-        let mine = catch_unwind(AssertUnwindSafe(|| work(&f, &shared.next.0, count, chunk)));
+
+        let mine = catch_unwind(AssertUnwindSafe(|| work(&f, &task.next.0, count, chunk)));
         if mine.is_err() {
-            shared.next.0.store(count, Ordering::Relaxed);
+            task.next.0.store(count, Ordering::Relaxed);
         }
-        let mut r = lock(&shared.running);
-        while *r > 0 {
-            r = shared.done.wait(r).unwrap_or_else(|e| e.into_inner());
+
+        // Fast-path atomic wait: zero allocations and zero syscalls when workers finish promptly.
+        if task.state.0.load(Ordering::Acquire) != 0 {
+            self.wait_parallel(&task);
         }
-        drop(r);
+
         if let Err(p) = mine {
             resume_unwind(p);
         }
-        if let Some(p) = lock(&shared.panicked).take() {
+        if task.panicked.load(Ordering::Acquire)
+            && let Some(p) = lock(&task.panic_payload).take()
+        {
             resume_unwind(p);
+        }
+    }
+
+    fn wait_parallel(&self, task: &ParallelTask) {
+        // Short spin handles microsecond-scale frame passes without hitting the OS scheduler.
+        for _ in 0..128 {
+            if task.state.0.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+
+        // If called from a worker thread (nested `parallel_for` or `submit` calling `parallel_for`), drain any queued
+        // parallel work items rather than parking so workers can never deadlock waiting on each other.
+        if IS_WORKER.get() {
+            while task.state.0.load(Ordering::Acquire) != 0 {
+                let stolen = {
+                    let mut st = lock(&self.queue.state);
+                    let pos = st.items.iter().position(|it| matches!(it, WorkItem::Parallel(_)));
+                    pos.and_then(|i| st.items.remove(i))
+                };
+                if let Some(WorkItem::Parallel(ptr)) = stolen {
+                    // SAFETY: the owning `parallel_for` stays blocked until its `state` reaches 0.
+                    run_parallel(unsafe { &*ptr });
+                } else {
+                    thread::yield_now();
+                }
+            }
+            return;
+        }
+
+        // Park cleanly for long-running tasks. Store our handle before setting `CALLER_WAITING` so the last worker
+        // observes it via the AcqRel CAS/fetch_sub synchronization on `task.state`.
+        *lock(&task.waiter) = Some(thread::current());
+        let mut cur = task.state.0.load(Ordering::Acquire);
+        loop {
+            if (cur >> REMAINING_SHIFT) == 0 {
+                while task.state.0.load(Ordering::Acquire) != 0 {
+                    std::hint::spin_loop();
+                }
+                return;
+            }
+            match task.state.0.compare_exchange_weak(cur, cur | CALLER_WAITING, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        while task.state.0.load(Ordering::Acquire) != 0 {
+            thread::park();
         }
     }
 }
@@ -140,17 +223,23 @@ impl JobSystem {
 #[repr(align(64))]
 struct CacheAligned<T>(T);
 
-struct Shared {
+struct ParallelTask {
+    f: SyncPtr,
+    count: usize,
+    chunk: usize,
     next: CacheAligned<AtomicUsize>,
-    running: Mutex<usize>,
-    done: Condvar,
-    panicked: Mutex<Option<Box<dyn Any + Send>>>,
+    state: CacheAligned<AtomicUsize>,
+    panicked: AtomicBool,
+    panic_payload: Mutex<Option<Box<dyn Any + Send>>>,
+    waiter: Mutex<Option<Thread>>,
 }
 
 #[derive(Clone, Copy)]
 struct SyncPtr(*const (dyn Fn(usize) + Sync + 'static));
 // SAFETY: the pointee is `Sync`, so using it from several threads is sound.
 unsafe impl Send for SyncPtr {}
+// SAFETY: the pointee is `Sync`, so sharing the wrapper across threads is sound.
+unsafe impl Sync for SyncPtr {}
 
 fn work(f: &(dyn Fn(usize) + Sync), next: &AtomicUsize, count: usize, chunk: usize) {
     loop {
@@ -165,19 +254,48 @@ fn work(f: &(dyn Fn(usize) + Sync), next: &AtomicUsize, count: usize, chunk: usi
     }
 }
 
+fn run_parallel(task: &ParallelTask) {
+    // SAFETY: `task.f` is alive while `task.state >> REMAINING_SHIFT > 0`.
+    let f = unsafe { &*task.f.0 };
+    if let Err(p) = catch_unwind(AssertUnwindSafe(|| work(f, &task.next.0, task.count, task.chunk))) {
+        task.next.0.store(task.count, Ordering::Relaxed);
+        if !task.panicked.swap(true, Ordering::AcqRel) {
+            *lock(&task.panic_payload) = Some(p);
+        }
+    }
+    let prev = task.state.0.fetch_sub(REMAINING_ONE, Ordering::AcqRel);
+    if (prev >> REMAINING_SHIFT) == 1 && (prev & CALLER_WAITING) != 0 {
+        let waiter = lock(&task.waiter).take();
+        // Release `task` before unparking so the caller may safely return and drop `task` immediately.
+        task.state.0.store(0, Ordering::Release);
+        if let Some(t) = waiter {
+            t.unpark();
+        }
+    }
+}
+
 fn run(q: &Queue) {
+    IS_WORKER.set(true);
     loop {
-        let job = {
-            let mut jobs = lock(&q.jobs);
+        let item = {
+            let mut st = lock(&q.state);
             loop {
-                if let Some(j) = jobs.pop_front() {
-                    break j;
+                if let Some(it) = st.items.pop_front() {
+                    break it;
                 }
-                jobs = q.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                st.idle += 1;
+                st = q.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                st.idle -= 1;
             }
         };
-        // A panicking fire-and-forget job must not take the worker down with it.
-        let _ = catch_unwind(AssertUnwindSafe(job));
+        match item {
+            // A panicking fire-and-forget job must not take the worker down with it.
+            WorkItem::Job(job) => {
+                let _ = catch_unwind(AssertUnwindSafe(job));
+            }
+            // SAFETY: the owning `parallel_for` stays blocked until its `state` reaches 0.
+            WorkItem::Parallel(ptr) => run_parallel(unsafe { &*ptr }),
+        }
     }
 }
 

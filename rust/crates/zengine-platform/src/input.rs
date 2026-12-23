@@ -553,9 +553,12 @@ fn note_pointer(kind: PointerKind) {
 
 #[cfg(windows)]
 fn digitizer() -> i32 {
-    const SM_DIGITIZER: i32 = 94;
-    // SAFETY: plain system metric query.
-    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(SM_DIGITIZER) }
+    static CACHED: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        const SM_DIGITIZER: i32 = 94;
+        // SAFETY: plain system metric query.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(SM_DIGITIZER) }
+    })
 }
 
 /// The device has a touch screen (Input.touchSupported). Windows asks the system; elsewhere: a touch was seen.
@@ -609,22 +612,35 @@ mod gamepad {
 
     use super::GamepadSnapshot;
 
+    struct PollerState {
+        gilrs: Option<Option<Gilrs>>,
+        last_pad: Option<(gilrs::GamepadId, u16, u16)>,
+    }
+
     thread_local! {
         // Never dropped: on Windows, thread-locals of the main thread are destroyed inside ExitProcess, where
         // dropping Gilrs joins its poller thread that is already gone and aborts the process.
-        static GILRS: RefCell<ManuallyDrop<Option<Option<Gilrs>>>> = const { RefCell::new(ManuallyDrop::new(None)) };
+        static GILRS: RefCell<ManuallyDrop<PollerState>> =
+            const { RefCell::new(ManuallyDrop::new(PollerState { gilrs: None, last_pad: None })) };
     }
 
     /// Snapshot of the first connected controller (`None` when gamepad support is unavailable).
     pub fn poll() -> Option<GamepadSnapshot> {
-        GILRS.with_borrow_mut(|slot| {
-            let g = slot.get_or_insert_with(|| Gilrs::new().ok()).as_mut()?;
+        GILRS.with_borrow_mut(|st| {
+            let PollerState { gilrs, last_pad } = &mut **st;
+            let g = gilrs.get_or_insert_with(|| Gilrs::new().ok()).as_mut()?;
             while g.next_event().is_some() {}
-            let Some((_, pad)) = g.gamepads().find(|(_, p)| p.is_connected()) else {
-                super::update_gamepad_info(0, 0, "");
+            let Some((id, pad)) = g.gamepads().find(|(_, p)| p.is_connected()) else {
+                if last_pad.take().is_some() {
+                    super::update_gamepad_info(0, 0, "");
+                }
                 return Some(GamepadSnapshot::default());
             };
-            super::update_gamepad_info(pad.vendor_id().unwrap_or(0), pad.product_id().unwrap_or(0), pad.name());
+            let key = (id, pad.vendor_id().unwrap_or(0), pad.product_id().unwrap_or(0));
+            if *last_pad != Some(key) {
+                *last_pad = Some(key);
+                super::update_gamepad_info(key.1, key.2, pad.name());
+            }
             const BUTTONS: [Button; 14] = [
                 Button::South,
                 Button::East,

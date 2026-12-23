@@ -3,7 +3,11 @@
 
 use std::collections::HashMap;
 #[cfg(not(target_os = "emscripten"))]
+use std::collections::VecDeque;
+#[cfg(not(target_os = "emscripten"))]
 use std::io::Read;
+#[cfg(not(target_os = "emscripten"))]
+use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 #[cfg(not(target_os = "emscripten"))]
@@ -86,6 +90,87 @@ fn requests() -> MutexGuard<'static, RequestTable> {
     REQUESTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(not(target_os = "emscripten"))]
+const MAX_HTTP_WORKERS: usize = 8;
+
+#[cfg(not(target_os = "emscripten"))]
+struct HttpPoolState {
+    tasks: VecDeque<(HttpRequestSpec, Arc<Request>)>,
+    spawned: usize,
+    idle: usize,
+}
+
+#[cfg(not(target_os = "emscripten"))]
+struct HttpPool {
+    state: Mutex<HttpPoolState>,
+    wake: Condvar,
+}
+
+#[cfg(not(target_os = "emscripten"))]
+static HTTP_POOL: LazyLock<HttpPool> = LazyLock::new(|| HttpPool {
+    state: Mutex::new(HttpPoolState { tasks: VecDeque::new(), spawned: 0, idle: 0 }),
+    wake: Condvar::new(),
+});
+
+#[cfg(not(target_os = "emscripten"))]
+static HTTP_AGENT: LazyLock<ureq::Agent> =
+    LazyLock::new(|| ureq::Agent::config_builder().http_status_as_error(false).max_redirects(10).build().into());
+
+#[cfg(not(target_os = "emscripten"))]
+fn enqueue_http(spec: HttpRequestSpec, r: Arc<Request>) {
+    let pool = &*HTTP_POOL;
+    let (need_spawn, worker_id, should_wake) = {
+        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.tasks.push_back((spec, r));
+        if st.idle > 0 {
+            (false, 0, true)
+        } else if st.spawned < MAX_HTTP_WORKERS {
+            let id = st.spawned;
+            st.spawned += 1;
+            (true, id, false)
+        } else {
+            (false, 0, false)
+        }
+    };
+    if should_wake {
+        pool.wake.notify_one();
+    } else if need_spawn
+        && std::thread::Builder::new()
+            .name(format!("zengine-http-{worker_id}"))
+            .spawn(move || http_worker(pool))
+            .is_err()
+    {
+        let task = {
+            let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.spawned = st.spawned.saturating_sub(1);
+            st.tasks.pop_back()
+        };
+        if let Some((spec, r)) = task {
+            let res = run(spec, &r);
+            *r.response.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(res));
+        }
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn http_worker(pool: &HttpPool) {
+    loop {
+        let (spec, r) = {
+            let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(task) = st.tasks.pop_front() {
+                    break task;
+                }
+                st.idle += 1;
+                st = pool.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                st.idle -= 1;
+            }
+        };
+        let res = run(spec, &r);
+        *r.response.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(res));
+    }
+}
+
 /// Starts a request; returns its id (> 0).
 pub fn begin(spec: HttpRequestSpec) -> i32 {
     let r = Arc::new(Request {
@@ -105,24 +190,12 @@ pub fn begin(spec: HttpRequestSpec) -> i32 {
     // Web builds have no threads (and no HTTP client yet): the request completes right away.
     #[cfg(target_os = "emscripten")]
     {
-        let res = run(&spec, &r);
+        let res = run(spec, &r);
         *r.response.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(res));
     }
     #[cfg(not(target_os = "emscripten"))]
     {
-        let r_fallback = r.clone();
-        let spec_fallback = spec.clone();
-        if std::thread::Builder::new()
-            .name(format!("zengine-http-{id}"))
-            .spawn(move || {
-                let res = run(&spec, &r);
-                *r.response.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(res));
-            })
-            .is_err()
-        {
-            let res = run(&spec_fallback, &r_fallback);
-            *r_fallback.response.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(res));
-        }
+        enqueue_http(spec, r);
     }
     id
 }
@@ -170,23 +243,24 @@ pub fn fetch(spec: HttpRequestSpec) -> HttpResponse {
         up: AtomicU32::new(0),
         received: AtomicU64::new(0),
     };
-    run(&spec, &r)
+    run(spec, &r)
 }
 
 fn fail(kind: HttpResultKind, error: impl Into<String>) -> HttpResponse {
     HttpResponse { kind, error: error.into(), ..Default::default() }
 }
 
-fn run(spec: &HttpRequestSpec, r: &Request) -> HttpResponse {
+fn run(spec: HttpRequestSpec, r: &Request) -> HttpResponse {
     let url = spec.url.trim();
     if url.len() >= 7 && url[..7].eq_ignore_ascii_case("file://") {
-        return run_file(spec, &url[7..]);
+        return run_file(&spec, &url[7..]);
     }
-    let lower = url.to_ascii_lowercase();
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+    if !(url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://"))
+        && !(url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://"))
+    {
         return fail(HttpResultKind::ConnectionError, format!("Unsupported protocol in {url}"));
     }
-    run_http(spec, url, r)
+    run_http(spec, r)
 }
 
 /// `file:///C:/path`, `file://C:/path` or `file:///home/x`; percent-escapes are decoded.
@@ -225,29 +299,32 @@ fn percent_decode(s: &str) -> String {
 }
 
 #[cfg(target_os = "emscripten")]
-fn run_http(_: &HttpRequestSpec, url: &str, _: &Request) -> HttpResponse {
+fn run_http(spec: HttpRequestSpec, _: &Request) -> HttpResponse {
+    let url = spec.url.trim();
     fail(HttpResultKind::ConnectionError, format!("HTTP requests are not supported in web builds yet: {url}"))
 }
 
 #[cfg(not(target_os = "emscripten"))]
-fn run_http(spec: &HttpRequestSpec, url: &str, r: &Request) -> HttpResponse {
-    let mut cfg = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(if spec.follow_redirects {
-        10
-    } else {
-        0
-    });
-    if spec.timeout_seconds > 0 {
-        cfg = cfg.timeout_global(Some(Duration::from_secs(spec.timeout_seconds as u64)));
-    }
-    let agent: ureq::Agent = cfg.build().into();
-    let mut req = ureq::http::Request::builder().method(spec.method.as_str()).uri(url);
+fn run_http(spec: HttpRequestSpec, r: &Request) -> HttpResponse {
+    let agent = &*HTTP_AGENT;
+    let mut req_builder = ureq::http::Request::builder().method(spec.method.as_str()).uri(spec.url.trim());
     for (k, v) in &spec.headers {
-        req = req.header(k.as_str(), v.as_str());
+        req_builder = req_builder.header(k.as_str(), v.as_str());
     }
-    let req = match req.body(spec.body.clone()) {
+    let mut req = match req_builder.body(spec.body) {
         Ok(q) => q,
         Err(e) => return fail(HttpResultKind::ConnectionError, format!("Malformed request: {e}")),
     };
+    if !spec.follow_redirects || spec.timeout_seconds > 0 {
+        let mut cfg = agent.configure_request(req);
+        if !spec.follow_redirects {
+            cfg = cfg.max_redirects(0);
+        }
+        if spec.timeout_seconds > 0 {
+            cfg = cfg.timeout_global(Some(Duration::from_secs(spec.timeout_seconds as u64)));
+        }
+        req = cfg.build();
+    }
     if r.aborted.load(Ordering::Relaxed) {
         return fail(HttpResultKind::ConnectionError, "Request aborted");
     }
@@ -263,7 +340,7 @@ fn run_http(spec: &HttpRequestSpec, url: &str, r: &Request) -> HttpResponse {
         .map(|(k, v)| (k.as_str().to_owned(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
         .collect();
     let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    let mut body = Vec::new();
+    let mut body = Vec::with_capacity(total.map_or(0, |t| t.min(64 * 1024 * 1024) as usize));
     let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
     let mut buf = [0u8; 64 * 1024];
     loop {

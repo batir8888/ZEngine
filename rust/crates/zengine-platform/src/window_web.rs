@@ -55,6 +55,7 @@ pub struct Window {
     native: Arc<NativeWindow>,
     width: u32,
     height: u32,
+    canvas_sized: bool,
     resized: bool,
     lock: CursorLock,
 }
@@ -72,7 +73,14 @@ impl Window {
     /// Takes over the page's canvas (`title` becomes the page title; `width` x `height` is only used while the
     /// canvas has no layout size yet).
     pub fn create(title: &str, width: u32, height: u32, _visible: bool) -> Result<Window, WindowError> {
-        let mut w = Window { native: Arc::new(NativeWindow), width, height, resized: false, lock: CursorLock::Free };
+        let mut w = Window {
+            native: Arc::new(NativeWindow),
+            width,
+            height,
+            canvas_sized: false,
+            resized: false,
+            lock: CursorLock::Free,
+        };
         w.set_title(title);
         w.follow_canvas_size();
         w.resized = false;
@@ -92,12 +100,15 @@ impl Window {
         PIXEL_RATIO.set(ratio);
         let (w, h) = ((css_w * ratio).round() as u32, (css_h * ratio).round() as u32);
         let (w, h) = if w == 0 || h == 0 { (self.width, self.height) } else { (w, h) };
-        if (w, h) != (self.width, self.height) {
-            (self.width, self.height) = (w, h);
-            self.resized = true;
+        if !self.canvas_sized || (w, h) != (self.width, self.height) {
+            if (w, h) != (self.width, self.height) {
+                (self.width, self.height) = (w, h);
+                self.resized = true;
+            }
+            self.canvas_sized = true;
+            // SAFETY: as above.
+            unsafe { emscripten_set_canvas_element_size(CANVAS.as_ptr(), w as c_int, h as c_int) };
         }
-        // SAFETY: as above.
-        unsafe { emscripten_set_canvas_element_size(CANVAS.as_ptr(), w as c_int, h as c_int) };
     }
 
     /// Follows the canvas size; the page never closes the game, so this is always true.

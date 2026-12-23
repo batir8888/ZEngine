@@ -95,6 +95,15 @@ fn parallel_for_visits_every_index_once() {
     });
     assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
 
+    // Nested parallel_for from inside workers must not deadlock.
+    let nested = AtomicUsize::new(0);
+    JobSystem::get().parallel_for(32, |_| {
+        JobSystem::get().parallel_for(16, |_| {
+            nested.fetch_add(1, Ordering::Relaxed);
+        });
+    });
+    assert_eq!(nested.load(Ordering::Relaxed), 32 * 16);
+
     let r = std::panic::catch_unwind(|| JobSystem::get().parallel_for(64, |i| assert!(i != 40, "boom")));
     assert!(r.is_err());
     // The pool still works after a panic.
@@ -150,8 +159,13 @@ fn profiler_nesting_calls_pause_and_csv() {
     assert_eq!(Profiler::get().track("NestOuter").and_then(|t| t.parent), None);
 }
 
+static TRACE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn profiler_frame_correlation_recording_compare_and_exports() {
+    let _guard = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_trace = zengine_platform::profiler::trace_enabled();
+    zengine_platform::profiler::set_trace_enabled(true);
     let mut p = Profiler::default();
     p.add("Frame", 10.0);
     p.next_frame();
@@ -186,6 +200,20 @@ fn profiler_frame_correlation_recording_compare_and_exports() {
     let loaded = zengine_platform::profiler::load_recording(&path).unwrap();
     assert_eq!(loaded.meta.target, "Test");
     assert_eq!(loaded.counters.len(), 1);
+    zengine_platform::profiler::set_trace_enabled(prev_trace);
+}
+
+#[test]
+fn profiler_tracing_disabled_by_default() {
+    let _guard = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Unless enabled explicitly or via `start_recording`, span recording skips per-scope allocations.
+    assert!(!zengine_platform::profiler::trace_enabled());
+    let mut p = Profiler::default();
+    p.add("Frame", 4.0);
+    p.next_frame();
+    p.add_gpu_span_for_frame(0, "GPU.Main", None, 2.0, 0.0, 2000.0, 0);
+    assert!((p.gpu_root_sum_for_slot(p.slot(0)) - 2.0).abs() < 1e-4);
+    assert!(p.frame_spans(0).is_empty());
 }
 
 #[test]

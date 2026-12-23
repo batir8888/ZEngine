@@ -1,6 +1,7 @@
 //! Native window (winit) with the C++ engine's pump-style API: create, then call
 //! [`Window::pump_messages`] once per frame.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -46,6 +47,8 @@ struct State {
     window: Option<Arc<NativeWindow>>,
     width: u32,
     height: u32,
+    scale_factor: f32,
+    cached_resolution: Cell<Option<DisplayResolution>>,
     resized: bool,
     closed: bool,
     minimized: bool,
@@ -81,6 +84,8 @@ impl Window {
                 window: None,
                 width,
                 height,
+                scale_factor: 1.0,
+                cached_resolution: Cell::new(None),
                 resized: false,
                 closed: false,
                 minimized: false,
@@ -225,6 +230,7 @@ impl Window {
                 }
             }
         }
+        self.state.cached_resolution.set(None);
     }
 
     pub fn fullscreen_mode(&self) -> FullScreenMode {
@@ -241,17 +247,26 @@ impl Window {
         self.native().fullscreen().is_some()
     }
 
-    /// Current monitor's native resolution and refresh rate (Hz).
+    /// Current monitor's native resolution and refresh rate (Hz), cached until the window moves, resizes, or
+    /// changes monitor/fullscreen mode.
     pub fn current_resolution(&self) -> DisplayResolution {
+        if let Some(res) = self.state.cached_resolution.get() {
+            return res;
+        }
         let w = self.native();
-        if let Some(m) = w.current_monitor().or_else(|| w.primary_monitor()) {
+        let res = if let Some(m) = w.current_monitor().or_else(|| w.primary_monitor()) {
             let s = m.size();
             let hz = m.refresh_rate_millihertz().map_or(60, |mhz| mhz.saturating_add(500) / 1000).max(1);
             if s.width > 0 && s.height > 0 {
-                return DisplayResolution { width: s.width, height: s.height, refresh_rate: hz };
+                DisplayResolution { width: s.width, height: s.height, refresh_rate: hz }
+            } else {
+                DisplayResolution { width: self.state.width.max(1), height: self.state.height.max(1), refresh_rate: 60 }
             }
-        }
-        DisplayResolution { width: self.state.width.max(1), height: self.state.height.max(1), refresh_rate: 60 }
+        } else {
+            DisplayResolution { width: self.state.width.max(1), height: self.state.height.max(1), refresh_rate: 60 }
+        };
+        self.state.cached_resolution.set(Some(res));
+        res
     }
 
     /// Supported monitor video modes, deduplicated by `(width, height)` keeping the highest refresh rate,
@@ -284,7 +299,7 @@ impl Window {
 
     /// Device pixels per point of the monitor the window is on (the system display scale: 1.5 at 150 %).
     pub fn scale_factor(&self) -> f32 {
-        self.native().scale_factor() as f32
+        self.state.scale_factor
     }
     pub fn set_client_size(&self, width: u32, height: u32) {
         if width > 0 && height > 0 && !self.is_fullscreen() {
@@ -390,6 +405,8 @@ impl ApplicationHandler for State {
                 Ok(w) => {
                     let size = w.inner_size();
                     (self.width, self.height) = (size.width, size.height);
+                    self.scale_factor = w.scale_factor() as f32;
+                    self.cached_resolution.set(None);
                     w.set_ime_allowed(true);
                     self.window = Some(Arc::new(w));
                 }
@@ -410,20 +427,38 @@ impl ApplicationHandler for State {
 
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         use WindowEvent as E;
-        if matches!(
+        if let E::ScaleFactorChanged { scale_factor, .. } = event {
+            self.scale_factor = scale_factor as f32;
+            self.cached_resolution.set(None);
+        } else if matches!(event, E::Moved(_)) {
+            self.cached_resolution.set(None);
+        }
+        let synthetic_center = matches!(
             event,
-            E::KeyboardInput { .. }
-                | E::MouseInput { .. }
-                | E::CursorMoved { .. }
-                | E::CursorLeft { .. }
-                | E::MouseWheel { .. }
-                | E::Touch(_)
-                | E::Resized(_)
-                | E::Focused(_)
-                | E::DroppedFile(_)
-                | E::ScaleFactorChanged { .. }
-                | E::Ime(_)
-        ) {
+            E::CursorMoved { position: PhysicalPosition { x, y }, .. }
+                if self.lock == CursorLock::Locked
+                    && self.focused
+                    && self.width > 1
+                    && self.height > 1
+                    && (x as f32 - (self.width / 2) as f32).abs() <= 1.0
+                    && (y as f32 - (self.height / 2) as f32).abs() <= 1.0
+        );
+        if !synthetic_center
+            && matches!(
+                event,
+                E::KeyboardInput { .. }
+                    | E::MouseInput { .. }
+                    | E::CursorMoved { .. }
+                    | E::CursorLeft { .. }
+                    | E::MouseWheel { .. }
+                    | E::Touch(_)
+                    | E::Resized(_)
+                    | E::Focused(_)
+                    | E::DroppedFile(_)
+                    | E::ScaleFactorChanged { .. }
+                    | E::Ime(_)
+            )
+        {
             self.input_count += 1;
         }
         self.translate_input(&event);
@@ -434,6 +469,7 @@ impl ApplicationHandler for State {
         }
         match event {
             E::Resized(size) => {
+                self.cached_resolution.set(None);
                 if size.width == 0 || size.height == 0 {
                     self.minimized = true;
                 } else {
@@ -543,8 +579,12 @@ impl State {
             WindowEvent::CursorMoved { position: PhysicalPosition { x, y }, .. } => {
                 self.cursor_pos = Vec2::new(*x as f32, *y as f32);
                 if self.lock == CursorLock::Locked {
-                    if self.focused {
-                        self.center_cursor();
+                    if self.focused && self.width > 1 && self.height > 1 {
+                        let cx = (self.width / 2) as f32;
+                        let cy = (self.height / 2) as f32;
+                        if (self.cursor_pos.x - cx).abs() > 1.0 || (self.cursor_pos.y - cy).abs() > 1.0 {
+                            self.center_cursor();
+                        }
                     }
                 } else {
                     feed(InputEvent::MouseMove(self.cursor_pos));

@@ -349,6 +349,7 @@ fn execute_frame(state: &mut RenderThreadState, job: RenderFrameJob) -> RenderFr
     if let Some(vsync) = job.present_vsync {
         renderer.present(vsync);
     }
+    zengine_platform::profiler::flush_current_thread();
 
     RenderFrameResult {
         lod_feedback,

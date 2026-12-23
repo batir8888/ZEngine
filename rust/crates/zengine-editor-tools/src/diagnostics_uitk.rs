@@ -704,6 +704,11 @@ impl DiagnosticsExt for EditorApp {
         tl_box.set_style("flex-grow", "1");
         f.show_if(tl_box, |a| a.profiler_window.tab == ProfilerTab::Timeline);
         f.begin_row("");
+        f.bool(
+            "Trace",
+            |_| zengine_platform::profiler::trace_enabled(),
+            |_, on| zengine_platform::profiler::set_trace_enabled(on),
+        );
         f.range(
             "Zoom",
             1.0,
@@ -746,9 +751,9 @@ impl DiagnosticsExt for EditorApp {
             let max_ts = spans.iter().map(|s| s.start_us + s.dur_us).fold(min_ts + 1.0, f64::max);
             let total_us = ((max_ts - min_ts).max(100.0)) / v.timeline_zoom.max(1.0) as f64;
             // Group spans by thread lane.
-            let mut lanes: BTreeMap<String, Vec<&zengine_platform::profiler::TraceSpan>> = BTreeMap::new();
+            let mut lanes: BTreeMap<&str, Vec<&zengine_platform::profiler::TraceSpan>> = BTreeMap::new();
             for sp in spans {
-                lanes.entry(sp.thread_name.clone()).or_default().push(sp);
+                lanes.entry(sp.thread_name.as_ref()).or_default().push(sp);
             }
             let left_pad = 96.0;
             let plot_w = (r.w - left_pad - 8.0).max(10.0);
@@ -760,7 +765,7 @@ impl DiagnosticsExt for EditorApp {
                 let lane_h = (max_depth + 1.0) * row_h + 6.0;
                 p.fill_rect(Rect::new(0.0, y, r.w, lane_h), Color::rgba(0.14, 0.14, 0.16, 0.65), None);
                 let lbl = layout_text(
-                    &lane,
+                    lane,
                     &st.font,
                     st.font_size * 0.85,
                     scale,

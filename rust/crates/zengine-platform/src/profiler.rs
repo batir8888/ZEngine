@@ -6,6 +6,7 @@
 //! let _p = zengine_platform::profile!("Physics");
 //! ```
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
@@ -29,7 +30,8 @@ const MAX_INTERNED_SCOPES: usize = 4096;
 /// Epoch used for monotonic microsecond timestamps in timeline spans and Chrome Trace exports.
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
-static TRACE_ENABLED: AtomicBool = AtomicBool::new(true);
+static CURRENT_FRAME: AtomicU64 = AtomicU64::new(0);
+static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
 static DEEP_PROFILING: AtomicBool = AtomicBool::new(false);
 static GPU_TIMING_ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -79,6 +81,9 @@ pub fn trace_enabled() -> bool {
 }
 
 pub fn set_trace_enabled(on: bool) {
+    if on {
+        let _ = *EPOCH;
+    }
     TRACE_ENABLED.store(on, Ordering::Relaxed);
 }
 
@@ -124,16 +129,16 @@ pub fn intern_scope(name: &str) -> &'static str {
 /// A single timed span for the per-thread timeline / flamegraph and Chrome Trace export.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TraceSpan {
-    pub name: String,
-    pub parent: Option<String>,
+    pub name: Cow<'static, str>,
+    pub parent: Option<Cow<'static, str>>,
     pub thread_id: u64,
-    pub thread_name: String,
+    pub thread_name: Cow<'static, str>,
     pub frame: u64,
     pub start_us: f64,
     pub dur_us: f64,
     pub depth: u16,
     pub is_gpu: bool,
-    pub category: String,
+    pub category: Cow<'static, str>,
 }
 
 /// Per-frame snapshot of renderer, GC/memory, and subsystem metrics.
@@ -303,11 +308,14 @@ pub struct RecordingDiff {
     pub tracks: Vec<TrackDiff>,
 }
 
-/// Thread-local span recording state (avoids locking the global profiler on span open/push).
+type PendingSample = (&'static str, Option<&'static str>, f64);
+
+/// Thread-local span and sample buffering state (avoids locking the global profiler on scope open/drop).
 struct ThreadState {
     id: u64,
     name: &'static str,
     stack: Vec<&'static str>,
+    pending_samples: Vec<PendingSample>,
     pending_spans: Vec<TraceSpan>,
 }
 
@@ -322,14 +330,41 @@ impl ThreadState {
         } else {
             intern_scope(&raw_name)
         };
-        Self { id, name, stack: Vec::with_capacity(16), pending_spans: Vec::with_capacity(128) }
+        Self {
+            id,
+            name,
+            stack: Vec::with_capacity(16),
+            pending_samples: Vec::with_capacity(128),
+            pending_spans: Vec::with_capacity(128),
+        }
+    }
+}
+
+impl Drop for ThreadState {
+    fn drop(&mut self) {
+        if !self.pending_samples.is_empty() {
+            let mut q = SAMPLE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() < 65_536 {
+                q.append(&mut self.pending_samples);
+            } else {
+                self.pending_samples.clear();
+            }
+        }
+        if !self.pending_spans.is_empty() {
+            let mut q = SPAN_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() < 65_536 {
+                q.append(&mut self.pending_spans);
+            } else {
+                self.pending_spans.clear();
+            }
+        }
     }
 }
 
 thread_local! {
     static THREAD_STATE: RefCell<ThreadState> = RefCell::new(ThreadState::new());
     /// Dynamic begin/end stack for C# `Profiler.BeginSample` / `EndSample`.
-    static DYNAMIC_STACK: RefCell<Vec<(&'static str, f64, Instant, u16)>> = const { RefCell::new(Vec::new()) };
+    static DYNAMIC_STACK: RefCell<Vec<(&'static str, Instant, u16, bool)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Sets the friendly display name for the current thread in timeline and Chrome Trace exports.
@@ -396,6 +431,8 @@ pub struct Profiler {
     custom_counters: BTreeMap<String, f64>,
     /// Active explicit capture session (`start_recording`).
     recording: bool,
+    trace_was_enabled: bool,
+    is_global: bool,
     recorded_tracks: BTreeMap<String, RecordedTrackBuf>,
     recorded_counters: Vec<FrameCounters>,
     recorded_spans: Vec<TraceSpan>,
@@ -417,12 +454,14 @@ impl Default for Profiler {
             counters_history: vec![FrameCounters::default(); HISTORY],
             current_counters: FrameCounters::default(),
             frame_spans: VecDeque::with_capacity(TRACE_HISTORY),
-            current_spans: Vec::with_capacity(128),
-            incoming_spans: Vec::with_capacity(128),
+            current_spans: Vec::new(),
+            incoming_spans: Vec::new(),
             current_scripts: FastMap::default(),
             script_history: VecDeque::with_capacity(TRACE_HISTORY),
             custom_counters: BTreeMap::new(),
             recording: false,
+            trace_was_enabled: false,
+            is_global: false,
             recorded_tracks: BTreeMap::new(),
             recorded_counters: Vec::new(),
             recorded_spans: Vec::new(),
@@ -434,13 +473,52 @@ impl Default for Profiler {
     }
 }
 
-static INSTANCE: LazyLock<Mutex<Profiler>> = LazyLock::new(Default::default);
-/// Separate queue so worker threads flushing span batches never block on `INSTANCE` on every scope.
+static INSTANCE: LazyLock<Mutex<Profiler>> =
+    LazyLock::new(|| Mutex::new(Profiler { is_global: true, ..Default::default() }));
+/// Separate queues so threads flushing sample/span batches never block on `INSTANCE` on every scope.
+static SAMPLE_QUEUE: LazyLock<Mutex<Vec<PendingSample>>> = LazyLock::new(Default::default);
 static SPAN_QUEUE: LazyLock<Mutex<Vec<TraceSpan>>> = LazyLock::new(Default::default);
 
-/// Flushes this thread's buffered timeline spans into the shared queue.
+/// Flushes this thread's buffered samples and timeline spans into the shared queues.
 pub fn flush_current_thread() {
-    THREAD_STATE.with(|s| {
+    let _ = THREAD_STATE.try_with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.pending_samples.is_empty() {
+            let mut q = SAMPLE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() < 65_536 {
+                q.append(&mut st.pending_samples);
+            } else {
+                st.pending_samples.clear();
+            }
+        }
+        if !st.pending_spans.is_empty() {
+            let mut q = SPAN_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() < 65_536 {
+                q.append(&mut st.pending_spans);
+            } else {
+                st.pending_spans.clear();
+            }
+        }
+    });
+}
+
+fn flush_samples_only() {
+    let _ = THREAD_STATE.try_with(|s| {
+        let mut st = s.borrow_mut();
+        if st.pending_samples.is_empty() {
+            return;
+        }
+        let mut q = SAMPLE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 65_536 {
+            q.append(&mut st.pending_samples);
+        } else {
+            st.pending_samples.clear();
+        }
+    });
+}
+
+fn flush_spans_only() {
+    let _ = THREAD_STATE.try_with(|s| {
         let mut st = s.borrow_mut();
         if st.pending_spans.is_empty() {
             return;
@@ -454,25 +532,39 @@ pub fn flush_current_thread() {
     });
 }
 
-fn push_span_local(span: TraceSpan) {
-    if !trace_enabled() {
-        return;
-    }
-    let flush = THREAD_STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        if st.pending_spans.len() < 4096 {
-            st.pending_spans.push(span);
-        }
-        st.pending_spans.len() >= 256
-    });
-    if flush {
-        flush_current_thread();
-    }
-}
-
 impl Profiler {
     pub fn get() -> MutexGuard<'static, Profiler> {
-        INSTANCE.lock().unwrap_or_else(|e| e.into_inner())
+        let mut guard = INSTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain_sample_queue();
+        guard
+    }
+
+    fn drain_sample_queue(&mut self) {
+        if !self.is_global {
+            return;
+        }
+        let _ = THREAD_STATE.try_with(|s| {
+            let mut st = s.borrow_mut();
+            for (name, parent, ms) in st.pending_samples.drain(..) {
+                self.add_in(name, parent, ms);
+            }
+        });
+        let mut q = SAMPLE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, parent, ms) in q.drain(..) {
+            self.add_in(name, parent, ms);
+        }
+    }
+
+    fn frame_spans_mut(&mut self, frame: u64) -> Option<&mut Vec<TraceSpan>> {
+        let front = self.frame_spans.front()?;
+        if frame >= front.0 {
+            let idx = (frame - front.0) as usize;
+            if self.frame_spans.get(idx).is_some_and(|(f, _)| *f == frame) {
+                return Some(&mut self.frame_spans[idx].1);
+            }
+        }
+        let idx = self.frame_spans.binary_search_by_key(&frame, |(f, _)| *f).ok()?;
+        Some(&mut self.frame_spans[idx].1)
     }
 
     /// Monotonic index of the currently open frame.
@@ -592,22 +684,22 @@ impl Profiler {
         depth: u16,
     ) {
         self.add_in_frame(frame, name, parent, ms);
-        if !trace_enabled() {
+        if !self.recording && !trace_enabled() {
             return;
         }
         let span = TraceSpan {
-            name: name.to_owned(),
-            parent: parent.map(str::to_owned),
+            name: Cow::Borrowed(name),
+            parent: parent.map(Cow::Borrowed),
             thread_id: u64::MAX, // Dedicated GPU timeline lane
-            thread_name: "GPU".to_owned(),
+            thread_name: Cow::Borrowed("GPU"),
             frame,
             start_us,
             dur_us: dur_us.max(ms * 1000.0),
             depth,
             is_gpu: true,
-            category: "gpu".to_owned(),
+            category: Cow::Borrowed("gpu"),
         };
-        if let Some((_, spans)) = self.frame_spans.iter_mut().find(|(f, _)| *f == frame) {
+        if let Some(spans) = self.frame_spans_mut(frame) {
             if spans.len() < 4096 {
                 spans.push(span);
             }
@@ -673,6 +765,10 @@ impl Profiler {
     /// Starts an explicit long capture session (up to [`MAX_RECORD_FRAMES`]).
     pub fn start_recording(&mut self) {
         self.recording = true;
+        if self.is_global {
+            self.trace_was_enabled = trace_enabled();
+            set_trace_enabled(true);
+        }
         self.recorded_tracks.clear();
         self.recorded_counters.clear();
         self.recorded_spans.clear();
@@ -684,6 +780,9 @@ impl Profiler {
     pub fn stop_recording(&mut self, meta: RecordingMeta) -> ProfilerRecording {
         self.recording = false;
         self.drain_span_queue();
+        if self.is_global && !self.trace_was_enabled {
+            set_trace_enabled(false);
+        }
         let mut tracks = Vec::with_capacity(self.recorded_tracks.len());
         for (name, (parent, is_gpu, history, calls)) in std::mem::take(&mut self.recorded_tracks) {
             let n = history.len().max(1) as f32;
@@ -712,7 +811,10 @@ impl Profiler {
     }
 
     fn drain_span_queue(&mut self) {
-        flush_current_thread();
+        if !self.is_global {
+            return;
+        }
+        flush_spans_only();
         let mut q = SPAN_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if !q.is_empty() {
             self.incoming_spans.append(&mut *q);
@@ -721,7 +823,10 @@ impl Profiler {
 
     /// Call once per frame (editor main loop / player loop); closes the current frame.
     pub fn next_frame(&mut self) {
-        self.drain_span_queue();
+        self.drain_sample_queue();
+        if trace_enabled() || self.recording || !self.incoming_spans.is_empty() {
+            self.drain_span_queue();
+        }
         let slot = self.write_index;
         let frame_id = self.frames;
         for t in &mut self.tracks {
@@ -761,20 +866,23 @@ impl Profiler {
         if c.gpu_ms > 0.0 {
             self.last_gpu_root_ms = c.gpu_ms;
         }
-        self.counters_history[slot] = c.clone();
 
         // Collect spans belonging to this frame (and late spans whose frame is still in `frame_spans`).
         let mut frame_batch = std::mem::take(&mut self.current_spans);
-        for sp in self.incoming_spans.drain(..) {
-            if sp.frame == frame_id {
-                frame_batch.push(sp);
-            } else if let Some((_, existing)) = self.frame_spans.iter_mut().find(|(f, _)| *f == sp.frame) {
-                if existing.len() < 4096 {
-                    existing.push(sp);
+        if !self.incoming_spans.is_empty() {
+            let mut incoming = std::mem::take(&mut self.incoming_spans);
+            for sp in incoming.drain(..) {
+                if sp.frame == frame_id {
+                    frame_batch.push(sp);
+                } else if let Some(existing) = self.frame_spans_mut(sp.frame) {
+                    if existing.len() < 4096 {
+                        existing.push(sp);
+                    }
+                } else if sp.frame < frame_id {
+                    frame_batch.push(sp);
                 }
-            } else if sp.frame < frame_id {
-                frame_batch.push(sp);
             }
+            self.incoming_spans = incoming;
         }
         if self.recording && self.recorded_counters.len() < MAX_RECORD_FRAMES {
             let len_before = self.recorded_counters.len();
@@ -786,15 +894,20 @@ impl Profiler {
                 entry.2.push(t.history[slot]);
                 entry.3.push(t.calls[slot]);
             }
-            // Keep tracks added earlier aligned if they were not updated? Already looped all tracks above.
-            self.recorded_counters.push(c);
+            self.recorded_counters.push(c.clone());
             if self.recorded_spans.len() + frame_batch.len() <= 200_000 {
                 self.recorded_spans.extend(frame_batch.iter().cloned());
             }
         }
+        self.counters_history[slot] = c;
 
-        if self.frame_spans.len() >= TRACE_HISTORY {
-            self.frame_spans.pop_front();
+        if self.frame_spans.len() >= TRACE_HISTORY
+            && let Some((_, mut recycled)) = self.frame_spans.pop_front()
+            && self.current_spans.capacity() == 0
+            && recycled.capacity() > 0
+        {
+            recycled.clear();
+            self.current_spans = recycled;
         }
         self.frame_spans.push_back((frame_id, frame_batch));
 
@@ -810,13 +923,19 @@ impl Profiler {
 
         self.write_index = (self.write_index + 1) % HISTORY;
         self.frames += 1;
+        if self.is_global {
+            CURRENT_FRAME.store(self.frames, Ordering::Relaxed);
+        }
     }
 
     /// Drops what was measured in the current frame without recording it (a paused profiler calls this instead of
     /// `next_frame`, so resuming does not record the whole pause as one frame).
     pub fn discard_frame(&mut self) {
-        flush_current_thread();
-        SPAN_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.is_global {
+            flush_current_thread();
+            SAMPLE_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            SPAN_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         for t in &mut self.tracks {
             t.accum = 0.0;
             t.accum_calls = 0;
@@ -915,8 +1034,12 @@ impl Profiler {
     }
 
     pub fn reset(&mut self) {
-        flush_current_thread();
-        SPAN_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.is_global {
+            flush_current_thread();
+            SAMPLE_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            SPAN_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            CURRENT_FRAME.store(0, Ordering::Relaxed);
+        }
         for t in &mut self.tracks {
             t.history.fill(0.0);
             t.calls.fill(0);
@@ -1009,13 +1132,13 @@ impl Profiler {
     pub fn to_chrome_trace_json(&mut self) -> String {
         self.drain_span_queue();
         let mut events: Vec<serde_json::Value> = Vec::new();
-        let mut seen_threads: FastMap<u64, String> = FastMap::default();
+        let mut seen_threads: FastMap<u64, Cow<'static, str>> = FastMap::default();
         for (_, spans) in &self.frame_spans {
             for sp in spans {
                 seen_threads.entry(sp.thread_id).or_insert_with(|| sp.thread_name.clone());
                 events.push(serde_json::json!({
-                    "name": sp.name,
-                    "cat": sp.category,
+                    "name": sp.name.as_ref(),
+                    "cat": sp.category.as_ref(),
                     "ph": "X",
                     "ts": sp.start_us,
                     "dur": sp.dur_us.max(0.1),
@@ -1023,7 +1146,7 @@ impl Profiler {
                     "tid": sp.thread_id,
                     "args": {
                         "frame": sp.frame,
-                        "parent": sp.parent,
+                        "parent": sp.parent.as_deref(),
                         "gpu": sp.is_gpu,
                     }
                 }));
@@ -1035,7 +1158,7 @@ impl Profiler {
                 "ph": "M",
                 "pid": 1,
                 "tid": tid,
-                "args": { "name": tname }
+                "args": { "name": tname.as_ref() }
             }));
         }
         // Emit counter tracks & GC instant events aligned to frame start timestamps.
@@ -1094,11 +1217,11 @@ impl Profiler {
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
         for (_, spans) in &self.frame_spans {
             for sp in spans {
-                let mut chain = vec![sp.name.as_str()];
+                let mut chain = vec![sp.name.as_ref()];
                 let mut cur_parent = sp.parent.as_deref();
                 let mut guard = 0;
                 while let Some(p) = cur_parent {
-                    if guard > 32 || p == sp.name {
+                    if guard > 32 || p == sp.name.as_ref() {
                         break;
                     }
                     chain.push(p);
@@ -1231,59 +1354,76 @@ pub fn compare_recordings(base: &ProfilerRecording, new: &ProfilerRecording) -> 
 /// Begins a dynamic scoped sample on this thread (for C# `Profiler.BeginSample` / `ProfilerMarker`).
 pub fn begin_sample(name: &str) {
     let interned = intern_scope(name);
-    let start_us = now_us();
+    let tracing = trace_enabled();
     let depth = THREAD_STATE.with(|s| {
         let mut st = s.borrow_mut();
         let d = st.stack.len() as u16;
         st.stack.push(interned);
         d
     });
-    DYNAMIC_STACK.with(|d| d.borrow_mut().push((interned, start_us, Instant::now(), depth)));
+    DYNAMIC_STACK.with(|d| d.borrow_mut().push((interned, Instant::now(), depth, tracing)));
 }
 
 /// Ends the innermost dynamic sample on this thread.
 pub fn end_sample() {
     let popped = DYNAMIC_STACK.with(|d| d.borrow_mut().pop());
-    let Some((name, start_us, start, depth)) = popped else { return };
-    let ms = start.elapsed().as_secs_f64() * 1000.0;
-    let (parent, thread_id, thread_name) = THREAD_STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        if let Some(i) = st.stack.iter().rposition(|n| *n == name) {
-            st.stack.remove(i);
-        }
-        (st.stack.last().copied(), st.id, st.name)
-    });
-    let frame = {
-        let mut p = Profiler::get();
-        p.add_in(name, parent, ms);
-        p.current_frame()
-    };
-    push_span_local(TraceSpan {
-        name: name.to_owned(),
-        parent: parent.map(str::to_owned),
-        thread_id,
-        thread_name: thread_name.to_owned(),
-        frame,
-        start_us,
-        dur_us: ms * 1000.0,
-        depth,
-        is_gpu: false,
-        category: scope_category(name).to_owned(),
-    });
+    let Some((name, start, depth, tracing)) = popped else { return };
+    let end = Instant::now();
+    let dur_us = end.saturating_duration_since(start).as_secs_f64() * 1_000_000.0;
+    let ms = dur_us * 0.001;
+    let record_span = tracing && trace_enabled();
+    let (flush_samples, flush_spans) = THREAD_STATE
+        .try_with(|s| {
+            let mut st = s.borrow_mut();
+            if let Some(i) = st.stack.iter().rposition(|n| *n == name) {
+                st.stack.remove(i);
+            }
+            let parent = st.stack.last().copied();
+            if st.pending_samples.len() < 4096 {
+                st.pending_samples.push((name, parent, ms));
+            }
+            if record_span && st.pending_spans.len() < 4096 {
+                let start_us = start.saturating_duration_since(*EPOCH).as_secs_f64() * 1_000_000.0;
+                let thread_id = st.id;
+                let thread_name = st.name;
+                st.pending_spans.push(TraceSpan {
+                    name: Cow::Borrowed(name),
+                    parent: parent.map(Cow::Borrowed),
+                    thread_id,
+                    thread_name: Cow::Borrowed(thread_name),
+                    frame: CURRENT_FRAME.load(Ordering::Relaxed),
+                    start_us,
+                    dur_us,
+                    depth,
+                    is_gpu: false,
+                    category: Cow::Borrowed(scope_category(name)),
+                });
+            }
+            (st.pending_samples.len() >= 128, st.pending_spans.len() >= 256)
+        })
+        .unwrap_or((false, false));
+    if flush_samples {
+        flush_samples_only();
+    }
+    if flush_spans {
+        flush_spans_only();
+    }
 }
 
-/// Adds the time until drop to the named track, nested in the scope open on this thread, and pushes a timeline span.
+/// Adds the time until drop to the named track, nested in the scope open on this thread, and pushes a timeline span
+/// when tracing is enabled.
 pub struct Scope {
     name: &'static str,
     parent: Option<&'static str>,
     start: Instant,
-    start_us: f64,
     depth: u16,
+    tracing: bool,
 }
 
 impl Scope {
+    #[inline]
     pub fn new(name: &'static str) -> Self {
-        let start_us = if trace_enabled() { now_us() } else { 0.0 };
+        let tracing = trace_enabled();
         let (parent, depth) = THREAD_STATE.with(|s| {
             let mut st = s.borrow_mut();
             let p = st.stack.last().copied();
@@ -1291,39 +1431,52 @@ impl Scope {
             st.stack.push(name);
             (p, d)
         });
-        Self { name, parent, start: Instant::now(), start_us, depth }
+        Self { name, parent, start: Instant::now(), depth, tracing }
     }
 }
 
 impl Drop for Scope {
+    #[inline]
     fn drop(&mut self) {
-        let ms = self.start.elapsed().as_secs_f64() * 1000.0;
-        let (thread_id, thread_name) = THREAD_STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            // Scopes drop in reverse order; tolerate one dropped out of order.
-            if let Some(i) = st.stack.iter().rposition(|n| *n == self.name) {
-                st.stack.remove(i);
-            }
-            (st.id, st.name)
-        });
-        let frame = {
-            let mut p = Profiler::get();
-            p.add_in(self.name, self.parent, ms);
-            p.current_frame()
-        };
-        if trace_enabled() {
-            push_span_local(TraceSpan {
-                name: self.name.to_owned(),
-                parent: self.parent.map(str::to_owned),
-                thread_id,
-                thread_name: thread_name.to_owned(),
-                frame,
-                start_us: self.start_us,
-                dur_us: ms * 1000.0,
-                depth: self.depth,
-                is_gpu: self.name.starts_with("GPU."),
-                category: scope_category(self.name).to_owned(),
-            });
+        let end = Instant::now();
+        let dur_us = end.saturating_duration_since(self.start).as_secs_f64() * 1_000_000.0;
+        let ms = dur_us * 0.001;
+        let record_span = self.tracing && trace_enabled();
+        let (flush_samples, flush_spans) = THREAD_STATE
+            .try_with(|s| {
+                let mut st = s.borrow_mut();
+                // Scopes drop in reverse order; tolerate one dropped out of order.
+                if let Some(i) = st.stack.iter().rposition(|n| *n == self.name) {
+                    st.stack.remove(i);
+                }
+                if st.pending_samples.len() < 4096 {
+                    st.pending_samples.push((self.name, self.parent, ms));
+                }
+                if record_span && st.pending_spans.len() < 4096 {
+                    let start_us = self.start.saturating_duration_since(*EPOCH).as_secs_f64() * 1_000_000.0;
+                    let thread_id = st.id;
+                    let thread_name = st.name;
+                    st.pending_spans.push(TraceSpan {
+                        name: Cow::Borrowed(self.name),
+                        parent: self.parent.map(Cow::Borrowed),
+                        thread_id,
+                        thread_name: Cow::Borrowed(thread_name),
+                        frame: CURRENT_FRAME.load(Ordering::Relaxed),
+                        start_us,
+                        dur_us,
+                        depth: self.depth,
+                        is_gpu: self.name.starts_with("GPU."),
+                        category: Cow::Borrowed(scope_category(self.name)),
+                    });
+                }
+                (st.pending_samples.len() >= 128, st.pending_spans.len() >= 256)
+            })
+            .unwrap_or((false, false));
+        if flush_samples {
+            flush_samples_only();
+        }
+        if flush_spans {
+            flush_spans_only();
         }
     }
 }
