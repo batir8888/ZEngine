@@ -236,10 +236,15 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
             if sprite_hidden(entry.go, entry.layer) {
                 continue;
             }
-            let sys = &entry.system;
             let first = particle_instances.len() as u32;
-            frame::append_particles(sys, &entry.world, particle_instances);
-            let texture = if sys.texture.is_empty() { "builtin:Soft" } else { sys.texture.as_str() };
+            frame::append_particles(
+                &entry.particles,
+                entry.size_end,
+                entry.world_space,
+                &entry.world,
+                particle_instances,
+            );
+            let texture = if entry.texture.is_empty() { "builtin:Soft" } else { entry.texture.as_str() };
             let view = match db.load_texture(texture) {
                 Some(t) => upload::<B>(device, textures, &t)?.map(|(view, _)| view),
                 None => None,
@@ -247,10 +252,10 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
             let count = particle_instances.len() as u32 - first;
             let event = capturing.then(|| {
                 let name = world.name_of(entry.go);
-                let shown = if sys.texture.is_empty() { "Soft (builtin)" } else { sys.texture.as_str() };
-                crate::capture::particles_event(name, shown, sys.blend == 1, count as i32 * 6)
+                let shown = if entry.texture.is_empty() { "Soft (builtin)" } else { entry.texture.as_str() };
+                crate::capture::particles_event(name, shown, entry.blend == 1, count as i32 * 6)
             });
-            particle_runs.push((view, sys.blend == 1, first, count, event));
+            particle_runs.push((view, entry.blend == 1, first, count, event));
         }
     }
     // Visual effects (simulated by `update_effects`): what each draws with.

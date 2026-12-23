@@ -275,6 +275,7 @@ pub(super) fn pick_and_sort_items<'a, B: OwnBackend>(
     height: u32,
     db: &mut AssetDatabase,
     shaders: &mut ShaderLibrary,
+    sort_scratch: &mut frame::SortScratch,
     stats: &mut RendererStats,
     stage: &mut std::time::Instant,
 ) -> ViewItems<'a, B> {
@@ -395,7 +396,7 @@ pub(super) fn pick_and_sort_items<'a, B: OwnBackend>(
         assert_eq!(recs(&mut a.map(|i| i.rec)), recs(&mut b.map(|i| i.rec)), "items of the runs");
     }
     lap("CPU.Items.Merge", stage);
-    frame::sort_items(&mut opaque, &mut transparent);
+    frame::sort_items_with_scratch(&mut opaque, &mut transparent, sort_scratch);
     lap("CPU.Items.Sort", stage);
     ViewItems { draws, opaque, transparent, scene_bounds, cover, shader_of }
 }

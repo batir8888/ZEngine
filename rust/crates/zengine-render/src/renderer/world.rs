@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use zengine_assets::AssetDatabase;
 use zengine_core::{FastMap, FastSet, Json, ObjectId};
-use zengine_math::{Aabb, Color, DEG2RAD, Mat4, Vec2, Vec3, clamp};
+use zengine_math::{Aabb, Color, DEG2RAD, Mat4, Vec3, clamp};
 use zengine_scene::components::{
-    Grid, Light, Light2D, LodGroup, ParticleSystem, ProbeVolume, ReflectionProbe, ShadowCaster2D, SortingGroup,
-    SpriteRenderer, TileCell, Tilemap, TilemapCollider2D, TilemapRenderer, VisualEffect, grid_of,
+    Grid, Light, Light2D, LodGroup, Particle, ParticleSystem, ProbeVolume, ReflectionProbe, ShadowCaster2D,
+    SortingGroup, SpriteRenderer, Tilemap, TilemapCollider2D, TilemapRenderer, VisualEffect, grid_of,
 };
 use zengine_scene::{INSTANCE_CHUNK, Scene, SceneSettings};
 use zengine_tilemap::{Resolved, cached_cells, library};
@@ -93,25 +93,36 @@ pub(crate) struct WorldLight2d {
     pub light: Light2D,
 }
 
-/// Snapshot of a tilemap's cells used as a fallback shadow-caster shape when `TilemapCollider2D` is not yet built.
-pub(crate) type TilemapShadowSnapshot = (Grid, Vec<String>, Vec<(i64, TileCell)>);
+type ShadowPolygons = Arc<Vec<Vec<[f32; 2]>>>;
 
-/// Extracted enabled 2D shadow caster (with optional fallback sprite or tilemap when the caster has no explicit polygon).
+/// Extracted enabled 2D shadow caster (with optional fallback sprite or cached tilemap polygons when the caster has
+/// no explicit polygon).
 pub(crate) struct WorldShadowCaster2d {
     pub go: ObjectId,
     pub world: Mat4,
     pub caster: ShadowCaster2D,
     pub fallback_sprite: Option<(ObjectId, SpriteRenderer)>,
-    pub fallback_tilemap_polygons: Vec<Vec<Vec2>>,
-    pub fallback_tilemap: Option<TilemapShadowSnapshot>,
+    pub fallback_tilemap_polygons: ShadowPolygons,
 }
 
-/// Extracted enabled, non-empty particle system.
+/// Extracted enabled, non-empty particle system (compact render fields + recycled `Vec<Particle>` buffer, G-14.4).
 pub(crate) struct WorldParticleSystem {
     pub go: ObjectId,
     pub layer: i32,
     pub world: Mat4,
-    pub system: ParticleSystem,
+    pub texture: String,
+    pub size_end: f32,
+    pub world_space: bool,
+    pub blend: i32,
+    pub particles: Vec<Particle>,
+}
+
+/// Cached parsed LOD group data keyed by config fingerprint and transform versions (`G-14.4`).
+struct CachedLodGroup {
+    config_hash: u64,
+    root_tf_ver: u32,
+    bound_objs: Vec<(ObjectId, u32)>,
+    data: WorldLodGroup,
 }
 
 /// Extracted enabled visual effect.
@@ -158,6 +169,14 @@ pub struct RenderWorld {
     pub(crate) effects: Vec<WorldVisualEffect>,
     /// Cache of tilemap cells/resolved entries keyed by TilemapRenderer id: (map_id, revision, tile_gen, data).
     tilemap_cache: FastMap<ObjectId, (ObjectId, u64, u64, Arc<WorldTilemapCells>)>,
+    /// Cache of parsed `LodGroup` levels/bounds keyed by component id (`G-14.4`).
+    lod_cache: FastMap<ObjectId, CachedLodGroup>,
+    lod_structure_ver: u64,
+    lod_assets_epoch: u64,
+    /// Cache of fallback 2D shadow tilemap polygons keyed by `go` -> `(key_hash, polygons)` (`G-14.4`).
+    shadow_tilemap_cache: FastMap<ObjectId, (u64, ShadowPolygons)>,
+    /// Recycled `Vec<Particle>` buffers reused across `extract` calls (`G-14.4`).
+    particle_pool: Vec<Vec<Particle>>,
 }
 
 // Compile-time guarantee: RenderWorld can move to and be shared across worker / render threads (A-1 / A-7).
@@ -190,6 +209,8 @@ impl RenderWorld {
             self.instances_version = u64::MAX;
             self.instances_moved = u64::MAX;
             self.tilemap_cache.clear();
+            self.lod_cache.clear();
+            self.shadow_tilemap_cache.clear();
         }
         // Keep tilemap caches resolved before snapshotting cells.
         crate::tilemaps::resolve_tilemaps(db, scene);
@@ -247,10 +268,13 @@ impl RenderWorld {
         self.extract_lod_groups(db, scene);
 
         // 7. 2D sprites, tilemaps, 2D lights, 2D shadow casters.
-        self.extract_2d(scene);
+        self.extract_2d(db, scene);
 
-        // 8. Particle systems.
-        self.particles.clear();
+        // 8. Particle systems (recycle particle Vecs and copy only render fields, G-14.4).
+        for mut old in self.particles.drain(..) {
+            old.particles.clear();
+            self.particle_pool.push(old.particles);
+        }
         for &cid in scene.view::<ParticleSystem>().iter() {
             let Some(go) = scene.component_owner(cid) else { continue };
             if !scene.component(cid).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
@@ -261,11 +285,17 @@ impl RenderWorld {
                 continue;
             }
             let layer = scene.get(go).map_or(0, |g| g.layer);
+            let mut particles = self.particle_pool.pop().unwrap_or_default();
+            particles.extend_from_slice(&sys.particles);
             self.particles.push(WorldParticleSystem {
                 go,
                 layer,
                 world: scene.local_to_world(go),
-                system: sys.clone(),
+                texture: sys.texture.clone(),
+                size_end: sys.size_end,
+                world_space: sys.world_space,
+                blend: sys.blend,
+                particles,
             });
         }
 
@@ -310,19 +340,24 @@ impl RenderWorld {
         } else if self.instances_moved != moved {
             for (k, (src, dst)) in scene.instances().iter().zip(&mut self.instances).enumerate() {
                 let stamps = scene.instance_stamps(k);
+                let any_moved = stamps.iter().any(|&s| s > self.instances_moved);
                 if dst.matrices.len() == src.matrices.len() {
-                    let mats = Arc::make_mut(&mut dst.matrices);
-                    for (c, &s) in stamps.iter().enumerate() {
-                        if s > self.instances_moved {
-                            let range = c * INSTANCE_CHUNK..((c + 1) * INSTANCE_CHUNK).min(mats.len());
-                            mats[range.clone()].copy_from_slice(&src.matrices[range]);
+                    if any_moved {
+                        let mats = Arc::make_mut(&mut dst.matrices);
+                        for (c, &s) in stamps.iter().enumerate() {
+                            if s > self.instances_moved {
+                                let range = c * INSTANCE_CHUNK..((c + 1) * INSTANCE_CHUNK).min(mats.len());
+                                mats[range.clone()].copy_from_slice(&src.matrices[range]);
+                            }
                         }
                     }
                 } else {
                     dst.matrices = Arc::new(src.matrices.clone());
                 }
-                dst.stamps.clear();
-                dst.stamps.extend_from_slice(stamps);
+                if any_moved || dst.stamps.len() != stamps.len() {
+                    dst.stamps.clear();
+                    dst.stamps.extend_from_slice(stamps);
+                }
             }
             self.instances_moved = moved;
         }
@@ -367,32 +402,87 @@ impl RenderWorld {
     }
 
     fn extract_lod_groups(&mut self, db: &mut AssetDatabase, scene: &mut Scene) {
+        use std::hash::{Hash, Hasher};
         self.lod_groups.clear();
         let groups: Vec<ObjectId> = scene.view::<LodGroup>().to_vec();
+        if groups.is_empty() {
+            self.lod_cache.clear();
+            return;
+        }
+        let structure_ver = scene.structure_version();
+        let assets_epoch = db.resolve_epoch();
+        if self.lod_structure_ver != structure_ver || self.lod_assets_epoch != assets_epoch {
+            self.lod_cache.clear();
+            self.lod_structure_ver = structure_ver;
+            self.lod_assets_epoch = assets_epoch;
+        }
+        let mut live_ids: FastSet<ObjectId> = FastSet::default();
         for id in groups {
             let go = scene.component_owner(id).expect("live");
             if !scene.component(id).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
                 continue;
             }
-            let lg = scene.get_as::<LodGroup>(id).expect("found");
-            let Some(lods) = lg.lods.as_array().filter(|a| !a.is_empty()).cloned() else { continue };
-            let (size_setting, cross_fade, fade_width) = (lg.size, lg.cross_fade, lg.fade_width);
-            let mut levels: Vec<Vec<ObjectId>> = Vec::new();
-            let mut heights = Vec::new();
-            for l in &lods {
-                let mut objs = Vec::new();
-                for r in l.get("renderers").and_then(Json::as_array).into_iter().flatten() {
-                    let rid = r.get("$ref").and_then(Json::as_u64).unwrap_or(0) as ObjectId;
-                    if rid != 0 && scene.is_alive(rid) {
-                        subtree(scene, rid, &mut objs);
+            live_ids.insert(id);
+            let root_tf_ver = scene.transform(go).version();
+            // Hash LodGroup config by reference (zero JSON clone, zero subtree walk on cache hit, G-14.4).
+            let config_hash = {
+                let lg = scene.get_as::<LodGroup>(id).expect("found");
+                let Some(arr) = lg.lods.as_array().filter(|a| !a.is_empty()) else { continue };
+                let mut h = rustc_hash::FxHasher::default();
+                lg.size.to_bits().hash(&mut h);
+                lg.cross_fade.hash(&mut h);
+                lg.fade_width.to_bits().hash(&mut h);
+                arr.len().hash(&mut h);
+                for l in arr {
+                    let height = clamp(l.get("height").and_then(Json::as_f64).unwrap_or(0.0) as f32, 0.0, 1.0);
+                    height.to_bits().hash(&mut h);
+                    let rs = l.get("renderers").and_then(Json::as_array);
+                    rs.map_or(0, Vec::len).hash(&mut h);
+                    for r in rs.into_iter().flatten() {
+                        r.get("$ref").and_then(Json::as_u64).unwrap_or(0).hash(&mut h);
                     }
                 }
-                levels.push(objs);
-                heights.push(clamp(l.get("height").and_then(Json::as_f64).unwrap_or(0.0) as f32, 0.0, 1.0));
+                h.finish()
+            };
+            if let Some(cached) = self.lod_cache.get(&id)
+                && cached.config_hash == config_hash
+                && cached.root_tf_ver == root_tf_ver
+                && cached.bound_objs.iter().all(|&(o, v)| scene.is_alive(o) && scene.transform(o).version() == v)
+            {
+                self.lod_groups.push(WorldLodGroup {
+                    cid: cached.data.cid,
+                    center: cached.data.center,
+                    size: cached.data.size,
+                    cross_fade: cached.data.cross_fade,
+                    fade_width: cached.data.fade_width,
+                    levels: cached.data.levels.clone(),
+                    heights: cached.data.heights.clone(),
+                });
+                continue;
             }
+            let (size_setting, cross_fade, fade_width, levels, heights) = {
+                let lg = scene.get_as::<LodGroup>(id).expect("found");
+                let Some(arr) = lg.lods.as_array().filter(|a| !a.is_empty()) else { continue };
+                let mut levels: Vec<Vec<ObjectId>> = Vec::with_capacity(arr.len());
+                let mut heights = Vec::with_capacity(arr.len());
+                for l in arr {
+                    let mut objs = Vec::new();
+                    for r in l.get("renderers").and_then(Json::as_array).into_iter().flatten() {
+                        let rid = r.get("$ref").and_then(Json::as_u64).unwrap_or(0) as ObjectId;
+                        if rid != 0 && scene.is_alive(rid) {
+                            subtree(scene, rid, &mut objs);
+                        }
+                    }
+                    levels.push(objs);
+                    heights.push(clamp(l.get("height").and_then(Json::as_f64).unwrap_or(0.0) as f32, 0.0, 1.0));
+                }
+                (lg.size, lg.cross_fade, lg.fade_width, levels, heights)
+            };
             let mut bounds = Aabb::default();
+            let mut bound_objs = Vec::new();
             for lv in &levels {
                 for &o in lv {
+                    bound_objs.push((o, scene.transform(o).version()));
                     if let Some(b) = zengine_assets::object_bounds(db, scene, o) {
                         bounds.encapsulate(&b);
                     }
@@ -410,11 +500,24 @@ impl RenderWorld {
             } else {
                 1.0
             };
+            let data = WorldLodGroup {
+                cid: id,
+                center,
+                size,
+                cross_fade,
+                fade_width,
+                levels: levels.clone(),
+                heights: heights.clone(),
+            };
+            self.lod_cache.insert(id, CachedLodGroup { config_hash, root_tf_ver, bound_objs, data });
             self.lod_groups.push(WorldLodGroup { cid: id, center, size, cross_fade, fade_width, levels, heights });
+        }
+        if self.lod_cache.len() > live_ids.len() {
+            self.lod_cache.retain(|k, _| live_ids.contains(k));
         }
     }
 
-    fn extract_2d(&mut self, scene: &Scene) {
+    fn extract_2d(&mut self, db: &mut AssetDatabase, scene: &Scene) {
         self.items_2d.clear();
         self.lights_2d.clear();
         self.shadow_casters_2d.clear();
@@ -549,6 +652,10 @@ impl RenderWorld {
             });
         }
         if !self.lights_2d.is_empty() {
+            use std::hash::{Hash, Hasher};
+            let empty_polys: Arc<Vec<Vec<[f32; 2]>>> = Arc::new(Vec::new());
+            let mut live_shadow_tm: FastSet<ObjectId> = FastSet::default();
+            let assets_epoch = db.resolve_epoch();
             for &cid in scene.view::<ShadowCaster2D>().iter() {
                 let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
                 let Some(sc) = e.data.downcast_ref::<ShadowCaster2D>() else { continue };
@@ -556,20 +663,74 @@ impl RenderWorld {
                     continue;
                 }
                 let mut fallback_sprite = None;
-                let mut fallback_tilemap_polygons = Vec::new();
-                let mut fallback_tilemap = None;
+                let mut fallback_tilemap_polygons = Arc::clone(&empty_polys);
                 if sc.points().len() < 2 {
                     if let Some(tc) = scene.get_component::<TilemapCollider2D>(go)
                         && !tc.polygons.is_empty()
                     {
-                        fallback_tilemap_polygons = tc.polygons.clone();
+                        live_shadow_tm.insert(go);
+                        let mut h = rustc_hash::FxHasher::default();
+                        1u8.hash(&mut h);
+                        tc.polygons.len().hash(&mut h);
+                        for p in &tc.polygons {
+                            p.len().hash(&mut h);
+                            if let Some(first) = p.first() {
+                                first.x.to_bits().hash(&mut h);
+                                first.y.to_bits().hash(&mut h);
+                            }
+                            if let Some(last) = p.last() {
+                                last.x.to_bits().hash(&mut h);
+                                last.y.to_bits().hash(&mut h);
+                            }
+                        }
+                        let key = h.finish();
+                        if let Some((k, cached)) = self.shadow_tilemap_cache.get(&go)
+                            && *k == key
+                        {
+                            fallback_tilemap_polygons = Arc::clone(cached);
+                        } else {
+                            let built = Arc::new(
+                                tc.polygons
+                                    .iter()
+                                    .filter(|p| p.len() >= 2)
+                                    .map(|p| p.iter().map(|v| [v.x, v.y]).collect())
+                                    .collect(),
+                            );
+                            self.shadow_tilemap_cache.insert(go, (key, Arc::clone(&built)));
+                            fallback_tilemap_polygons = built;
+                        }
                     } else if let (Some(tm), Some(g)) = (
                         scene.get_component::<Tilemap>(go),
                         grid_of(scene, go).and_then(|gid| scene.get_as::<Grid>(gid)),
                     ) {
-                        let refs = tm.tile_refs().to_vec();
-                        let cells: Vec<(i64, TileCell)> = tm.cells().iter().map(|(&k, &c)| (k, c)).collect();
-                        fallback_tilemap = Some((g.clone(), refs, cells));
+                        live_shadow_tm.insert(go);
+                        let mut h = rustc_hash::FxHasher::default();
+                        2u8.hash(&mut h);
+                        tm.revision().hash(&mut h);
+                        assets_epoch.hash(&mut h);
+                        g.cell_layout.hash(&mut h);
+                        g.cell_size.x.to_bits().hash(&mut h);
+                        g.cell_size.y.to_bits().hash(&mut h);
+                        g.cell_gap.x.to_bits().hash(&mut h);
+                        g.cell_gap.y.to_bits().hash(&mut h);
+                        let key = h.finish();
+                        if let Some((k, cached)) = self.shadow_tilemap_cache.get(&go)
+                            && *k == key
+                        {
+                            fallback_tilemap_polygons = Arc::clone(cached);
+                        } else {
+                            let refs = tm.tile_refs();
+                            let cells: Vec<(i64, _)> = tm.cells().iter().map(|(&k, &c)| (k, c)).collect();
+                            let built = Arc::new(
+                                zengine_tilemap::build_polygons_from_cells(db, g, refs, &cells)
+                                    .into_iter()
+                                    .filter(|p| p.len() >= 2)
+                                    .map(|p| p.into_iter().map(|v| [v.x, v.y]).collect())
+                                    .collect(),
+                            );
+                            self.shadow_tilemap_cache.insert(go, (key, Arc::clone(&built)));
+                            fallback_tilemap_polygons = built;
+                        }
                     } else {
                         fallback_sprite = scene
                             .find_component::<SpriteRenderer>(go)
@@ -582,9 +743,13 @@ impl RenderWorld {
                     caster: sc.clone(),
                     fallback_sprite,
                     fallback_tilemap_polygons,
-                    fallback_tilemap,
                 });
             }
+            if self.shadow_tilemap_cache.len() > live_shadow_tm.len() {
+                self.shadow_tilemap_cache.retain(|k, _| live_shadow_tm.contains(k));
+            }
+        } else {
+            self.shadow_tilemap_cache.clear();
         }
     }
 
@@ -645,32 +810,43 @@ impl RenderWorld {
                 raw_level
             };
             feedback.push((lg.cid, rel, level));
-            for lv in &lg.levels {
-                st.hidden.extend(lv.iter().copied());
-            }
             if level < 0 {
+                for lv in &lg.levels {
+                    st.hidden.extend(lv.iter().copied());
+                }
                 continue;
             }
             let level = level as usize;
+            let mut crossfade_next: Option<usize> = None;
+            if lg.cross_fade && lg.fade_width > 0.0 {
+                let upper = if level == 0 { 1.0 } else { lg.heights[level - 1] };
+                let zone = lg.fade_width * (upper - lg.heights[level]);
+                if zone > 1e-5 && rel < lg.heights[level] + zone {
+                    let t = clamp((rel - lg.heights[level]) / zone, 0.0, 1.0);
+                    for &o in &lg.levels[level] {
+                        st.fade.insert(o, (0.5 + 0.5 * t, false));
+                    }
+                    if let Some(next) = lg.levels.get(level + 1) {
+                        crossfade_next = Some(level + 1);
+                        for &o in next {
+                            st.fade.insert(o, (0.5 - 0.5 * t, true));
+                        }
+                    }
+                }
+            }
+            // Insert only inactive levels into `st.hidden` (avoids insert + remove of visible level, G-14.4).
+            for (idx, lv) in lg.levels.iter().enumerate() {
+                if idx != level && crossfade_next != Some(idx) {
+                    st.hidden.extend(lv.iter().copied());
+                }
+            }
+            // If an object is shared between the active level and an inactive level, keep it visible.
             for o in &lg.levels[level] {
                 st.hidden.remove(o);
             }
-            if !lg.cross_fade || lg.fade_width <= 0.0 {
-                continue;
-            }
-            let upper = if level == 0 { 1.0 } else { lg.heights[level - 1] };
-            let zone = lg.fade_width * (upper - lg.heights[level]);
-            if zone <= 1e-5 || rel >= lg.heights[level] + zone {
-                continue;
-            }
-            let t = clamp((rel - lg.heights[level]) / zone, 0.0, 1.0);
-            for &o in &lg.levels[level] {
-                st.fade.insert(o, (0.5 + 0.5 * t, false));
-            }
-            if let Some(next) = lg.levels.get(level + 1) {
-                for &o in next {
-                    st.hidden.remove(&o);
-                    st.fade.insert(o, (0.5 - 0.5 * t, true));
+            if let Some(next) = crossfade_next {
+                for o in &lg.levels[next] {
+                    st.hidden.remove(o);
                 }
             }
         }

@@ -12,7 +12,7 @@ use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
 use zengine_core::{FastMap, FastSet, Json, ObjectId, log_error, log_info, log_warn};
 use zengine_math::{Aabb, AabbSoa, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, lerp};
 use zengine_scene::Scene;
-use zengine_scene::components::{MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, Terrain};
+use zengine_scene::components::{MeshRenderer, PostSettings, SkinnedMeshRenderer, Terrain};
 
 use crate::capture::{Capture, FrameEvent, cpu_track};
 use crate::cb::{self, FrameCb, InstanceData, MaterialCb, ObjectCb};
@@ -590,10 +590,10 @@ pub const BUILTIN_NATIVE_STAGES: [(&str, Stage); 5] = [
     ("PSMeshGIEq", Stage::Fragment),
 ];
 
-/// The compute kernels of GPU culling and morphing ([`occlusion`], [`instance_cull`], `CSMorph`): HLSL sources and
-/// their entry points, compiled without defines when first used (and precompiled by builds).
+/// The compute kernels of GPU culling and morphing ([`occlusion`], [`instance_cull`], `CSMorph`, `CSDeform`): HLSL
+/// sources and their entry points, compiled without defines when first used (and precompiled by builds).
 #[cfg(not(target_os = "emscripten"))]
-pub fn culling_kernels() -> [(String, &'static str); 10] {
+pub fn culling_kernels() -> [(String, &'static str); 11] {
     let test = include_str!("../shaders/occlusion_test.hlsl");
     let hi_z = include_str!("../shaders/hi_z.hlsl");
     let cull = include_str!("../shaders/instance_cull.hlsl");
@@ -611,6 +611,7 @@ pub fn culling_kernels() -> [(String, &'static str); 10] {
         (instances.clone(), "CSOcclusionBatchEarly"),
         (instances, "CSOcclusionBatchLate"),
         (morph.to_owned(), "CSMorph"),
+        (morph.to_owned(), "CSDeform"),
     ]
 }
 

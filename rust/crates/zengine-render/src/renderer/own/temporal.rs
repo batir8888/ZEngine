@@ -120,7 +120,7 @@ pub(super) struct History<B: OwnBackend> {
     pub(super) batch_version: u64,
     /// The latest move of the batches' instances `batches` hold ([`Scene::instances_moved`]).
     pub(super) batch_moved: u64,
-    pub(super) batches: Vec<Vec<Mat4>>,
+    pub(super) batches: Vec<Arc<Vec<Mat4>>>,
     pub(super) motion: Image<B>,
     pub(super) opaque: Image<B>,
     reconstructed: B::Buffer,

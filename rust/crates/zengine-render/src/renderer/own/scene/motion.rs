@@ -43,6 +43,10 @@ struct SpriteMotionVertex {
     uv: [f32; 2],
 }
 
+type MotionInstance = [[f32; 4]; 6];
+type RigidMotionBatches = FastMap<(u64, u32, u32, bool), (usize, Vec<MotionInstance>)>;
+type SpriteMotionGroups<B> = FastMap<(usize, bool), (View, <B as OwnBackend>::Sampler, Vec<SpriteMotionVertex>)>;
+
 /// Depth supplies camera motion. Replay meshes whose vertices moved against the final opaque depth,
 /// including GPU-culled instance chunks, skinned/morphed/deformed meshes, custom `LightMode = MotionVectors`
 /// shaders (for procedural vertex displacement), and moving 2D sprites.
@@ -75,6 +79,8 @@ pub(super) fn motion<B: OwnBackend>(
     list.set_constants(0, bytemuck::bytes_of(frame))?;
     let mut current = FastMap::with_capacity_and_hasher(h.objects.len(), Default::default());
     let mut data: Vec<[[f32; 4]; 6]> = Vec::new();
+    // Batch rigid moving meshes by `(mesh_id, first_index, index_count, double_sided)` into one instanced draw each (G-14.4).
+    let mut rigid_batches: RigidMotionBatches = FastMap::default();
     let now_time = frame.time_params[1];
     let prev_time = if h.frame == 0 { now_time } else { h.prev_time };
     let dt = (now_time - prev_time).max(0.0);
@@ -219,6 +225,15 @@ pub(super) fn motion<B: OwnBackend>(
                             None => (&*mesh.vb, mesh.vb_offset()),
                         });
                     } else if *previous != r.world {
+                        if r.deformed_vertices.is_none() {
+                            let batch_key = (mesh.id, r.first_index, r.index_count, draw.mat.double_sided);
+                            rigid_batches
+                                .entry(batch_key)
+                                .or_insert_with(|| (item.rec, Vec::new()))
+                                .1
+                                .push(instance(&r.world, previous));
+                            continue;
+                        }
                         data.push(instance(&r.world, previous));
                     }
                 }
@@ -263,10 +278,39 @@ pub(super) fn motion<B: OwnBackend>(
         list.draw_indexed(r.index_count, count, r.first_index, 0, 0);
     }
 
-    // Moving 2D sprites: depth-tested against opaque 3D geometry and alpha-tested against the sprite texture so
-    // moving sprites do not ghost under FSR 3.1 / TAA without clobbering background motion on transparent borders.
+    // Flush batched rigid moving meshes: one instanced draw per `(mesh, submesh, cull)` group (backlog G-14.4).
+    if !rigid_batches.is_empty() {
+        if custom_cb_bound {
+            list.set_constants(3, bytemuck::bytes_of(&cb))?;
+            custom_cb_bound = false;
+        }
+        let mut last_ds: Option<bool> = None;
+        for ((_, first_index, index_count, double_sided), (sample_rec, insts)) in rigid_batches {
+            if last_ds != Some(double_sided) {
+                let mut key = PipelineKey::with_id(
+                    shaders.rigid.id,
+                    VertexKind::MotionInstanced,
+                    Some(Format::Rg16Float),
+                    Some(DEPTH_FORMAT),
+                );
+                key.depth_mode = DepthMode::Compare(Compare::Equal, false);
+                if double_sided {
+                    key.cull = rhi::Cull::None;
+                }
+                list.set_pipeline(pipelines.get(device, &shaders.rigid, &key)?);
+                last_ds = Some(double_sided);
+            }
+            let mesh = &draws[sample_rec].r.gpu;
+            list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+            list.set_vertex_data(1, bytemuck::cast_slice(&insts))?;
+            list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+            list.draw_indexed(index_count, insts.len() as u32, first_index, 0, 0);
+        }
+    }
+
+    // Moving 2D sprites: batch all quads into one vertex upload, grouped by `(texture, sampler)` (backlog G-14.4).
     let mut curr_sprites = FastMap::with_capacity_and_hasher(h.sprites.len(), Default::default());
-    let mut sprite_pipe_bound = false;
+    let mut sprite_groups: SpriteMotionGroups<B> = FastMap::default();
     for item in &world.items_2d {
         let World2dKind::Sprite(sp) = &item.kind else { continue };
         if ((extras.culling_mask >> (item.layer & 31)) & 1) == 0 {
@@ -311,48 +355,63 @@ pub(super) fn motion<B: OwnBackend>(
             Some(t) => upload::<B>(device, extras.textures, t)?.map(|(v, _)| v),
             None => None,
         };
-        let tex_view = view.as_ref().unwrap_or(extras.white).as_own::<B>().ok_or("a texture of another renderer")?;
+        let owned_view = view.unwrap_or_else(|| extras.white.clone());
+        let ptr = owned_view.as_own::<B>().ok_or("a texture of another renderer")? as *const _ as usize;
+        let is_point = sp.point_filter || tex.as_ref().is_some_and(|t| t.filter_mode == 0);
+        let samp = if is_point { extras.point } else { extras.clamped };
+        sprite_groups
+            .entry((ptr, is_point))
+            .or_insert_with(|| (owned_view, samp, Vec::new()))
+            .2
+            .extend_from_slice(&quad);
+    }
+    if !sprite_groups.is_empty() {
         if custom_cb_bound {
             list.set_constants(3, bytemuck::bytes_of(&cb))?;
-            custom_cb_bound = false;
         }
-        if !sprite_pipe_bound {
-            let mut key = PipelineKey::with_id(
-                shaders.sprite.id,
-                VertexKind::SpriteMotion,
-                Some(Format::Rg16Float),
-                Some(DEPTH_FORMAT),
-            );
-            key.depth_mode = DepthMode::Test;
-            key.cull = rhi::Cull::None;
-            list.set_pipeline(pipelines.get(device, &shaders.sprite, &key)?);
-            sprite_pipe_bound = true;
+        let mut key = PipelineKey::with_id(
+            shaders.sprite.id,
+            VertexKind::SpriteMotion,
+            Some(Format::Rg16Float),
+            Some(DEPTH_FORMAT),
+        );
+        key.depth_mode = DepthMode::Test;
+        key.cull = rhi::Cull::None;
+        list.set_pipeline(pipelines.get(device, &shaders.sprite, &key)?);
+        let mut all_verts: Vec<SpriteMotionVertex> =
+            Vec::with_capacity(sprite_groups.values().map(|(_, _, v)| v.len()).sum());
+        let mut runs: Vec<(View, B::Sampler, u32, u32)> = Vec::with_capacity(sprite_groups.len());
+        for (_, (v, samp, verts)) in sprite_groups {
+            let first = all_verts.len() as u32;
+            let count = verts.len() as u32;
+            all_verts.extend_from_slice(&verts);
+            runs.push((v, samp, first, count));
         }
-        let samp = if sp.point_filter || tex.as_ref().is_some_and(|t| t.filter_mode == 0) {
-            extras.point
-        } else {
-            extras.clamped
-        };
-        list.set_samplers(&[samp, samp, samp])?;
-        list.set_resources(&[Bind::Texture(tex_view)])?;
-        list.set_vertex_data(0, bytemuck::cast_slice(&quad))?;
-        list.draw(6, 1);
+        list.set_vertex_data(0, bytemuck::cast_slice(&all_verts))?;
+        for (v, samp, first, count) in runs {
+            let tex_view = v.as_own::<B>().ok_or("a texture of another renderer")?;
+            list.set_samplers(&[samp, samp, samp])?;
+            list.set_resources(&[Bind::Texture(tex_view)])?;
+            list.draw_from(count, 1, first, 0);
+        }
     }
 
     h.objects = current;
     h.sprites = curr_sprites;
     h.prev_time = now_time;
     if h.batch_version != world.instances_version {
-        h.batches = world.instances.iter().map(|b| (*b.matrices).clone()).collect();
+        h.batches.clear();
+        h.batches.extend(world.instances.iter().map(|b| Arc::clone(&b.matrices)));
         h.batch_version = world.instances_version;
     } else if h.batch_moved != world.instances_moved {
-        // Only the moved chunks.
-        const CHUNK: usize = zengine_scene::INSTANCE_CHUNK;
-        for (b, last) in world.instances.iter().zip(&mut h.batches) {
-            if last.len() == b.matrices.len() {
-                for (c, _) in b.stamps.iter().enumerate().filter(|(_, s)| **s > h.batch_moved) {
-                    let range = c * CHUNK..((c + 1) * CHUNK).min(last.len());
-                    last[range.clone()].copy_from_slice(&b.matrices[range]);
+        // Share CoW-updated `Arc<Vec<Mat4>>` snapshots directly without deep-cloning static batches (`G-14.4`).
+        if h.batches.len() != world.instances.len() {
+            h.batches.clear();
+            h.batches.extend(world.instances.iter().map(|b| Arc::clone(&b.matrices)));
+        } else {
+            for (b, last) in world.instances.iter().zip(&mut h.batches) {
+                if !Arc::ptr_eq(last, &b.matrices) {
+                    *last = Arc::clone(&b.matrices);
                 }
             }
         }

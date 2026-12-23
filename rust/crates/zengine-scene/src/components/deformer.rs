@@ -188,6 +188,31 @@ impl VertexDeformer {
         !self.normals.is_empty()
     }
 
+    /// Stable pointer key of the immutable vertex-to-node binding (for GPU CSR buffer caching, backlog G-14.2).
+    pub fn binding_key(&self) -> usize {
+        Arc::as_ptr(&self.binding) as usize
+    }
+
+    /// CSR vertex start offsets (`len == vertex_count + 1`).
+    pub fn binding_starts(&self) -> &[u32] {
+        &self.binding.starts
+    }
+
+    /// CSR `(node_index, weight)` influences indexed by [`Self::binding_starts`].
+    pub fn binding_influences(&self) -> &[(u32, f32)] {
+        &self.binding.influences
+    }
+
+    /// Per-node mesh-space position offsets.
+    pub fn node_positions(&self) -> &[Vec3] {
+        &self.positions
+    }
+
+    /// Per-node mesh-space normal offsets (empty when [`Self::moves_normals`] is false).
+    pub fn node_normals(&self) -> &[Vec3] {
+        &self.normals
+    }
+
     /// The position and normal offsets of vertex `v` alone, as [`VertexDeformer::offsets`] gives them (zero for one
     /// that follows no node).
     pub fn offset_of(&self, v: usize) -> (Vec3, Vec3) {

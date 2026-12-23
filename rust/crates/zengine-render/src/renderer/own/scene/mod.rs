@@ -186,6 +186,12 @@ pub(super) struct ScenePass<B: OwnBackend> {
     orders: ListOrders,
     /// Vertices of skinned renderers with blend shapes or a deformer.
     morphs: Morphs<B>,
+    /// Cached bone palettes of skinned renderers keyed by bone transform versions (backlog G-14.2).
+    pose_cache: resources::PoseCache<B>,
+    /// Reusable scratch for `draw_list.deformed_into` (avoids per-frame `Vec` alloc, backlog G-14.4).
+    deformed_scratch: Vec<(usize, DrawKind)>,
+    /// Reusable scratch for `frame::sort_items_with_scratch` (backlog G-14.4).
+    sort_scratch: frame::SortScratch,
     /// Persistent constant buffers and WebGPU render bundle cache for the main opaque pass.
     bundles: forward::BundleCache<B>,
     /// Lazy snapshots of opaque color (`t36`) & depth (`t35`) exposed to transparent custom shaders.
@@ -300,6 +306,9 @@ impl<B: OwnBackend> ScenePass<B> {
             spare_worlds: Vec::new(),
             orders: ListOrders::default(),
             morphs: Morphs::default(),
+            pose_cache: resources::PoseCache::default(),
+            deformed_scratch: Vec::new(),
+            sort_scratch: frame::SortScratch::default(),
             bundles: forward::BundleCache::default(),
             opaque_color_copy: None,
             opaque_depth_copy: None,
@@ -506,8 +515,9 @@ impl<B: OwnBackend> State<B> {
         lap("CPU.Items.Update", &mut stage);
 
         // Terrains: their meshes follow height edits and distance-based geomipmap LODs with neighbor stitching.
-        // Skinned meshes: this frame's bone palettes, and bounds around their bones.
-        let deformed = draw_list.deformed();
+        // Skinned meshes: cached bone palettes (recomputed only when bone transforms move, G-14.2).
+        let mut deformed = std::mem::take(&mut pass.deformed_scratch);
+        draw_list.deformed_into(&mut deformed);
         let mut terrain_info: FastMap<(String, i32, i32), u32> = FastMap::default();
         let mut terrain_lods: FastMap<ObjectId, u32> = FastMap::default();
         for &(i, kind) in &deformed {
@@ -531,8 +541,10 @@ impl<B: OwnBackend> State<B> {
         }
         let mut left_out = FastSet::default();
         let mut palette = Vec::new();
+        let scene_uid = scene.uid();
         pass.morphs.update += 1;
-        for (i, kind) in deformed {
+        let pose_update = pass.morphs.update;
+        for &(i, kind) in &deformed {
             let drawn = match kind {
                 DrawKind::Terrain(tid) => {
                     let (lod, nb_lods) = match scene.get_as::<zengine_scene::components::Terrain>(tid) {
@@ -551,14 +563,72 @@ impl<B: OwnBackend> State<B> {
                     };
                     draw_list.update_terrain_lod(db, scene, i, tid, (lod, nb_lods), &mut gpu_mesh)
                 }
-                DrawKind::Skinned(sid) => match draw_list.pose(scene, i, sid, &mut palette) {
-                    Some(bounds) => {
-                        let vertices = pass.morphs.of(device, scene, sid, &draw_list[i].mesh);
-                        draw_list.posed(i, Arc::new(OwnPose { palette: Arc::new(palette.clone()), vertices }), bounds);
+                DrawKind::Skinned(sid) => {
+                    let mesh = &draw_list[i].mesh;
+                    let has_bones = !draw_list[i].bones.is_empty();
+                    let Some(renderer) = has_bones.then(|| scene.get_as::<SkinnedMeshRenderer>(sid)).flatten() else {
+                        left_out.insert(draw_list[i].go);
+                        continue;
+                    };
+                    let reach: f32 = renderer.deformers_of(mesh.vertices.len()).map(|d| d.reach()).sum();
+                    let joints = mesh.bind_poses.len().min(256);
+                    let bone_vers = &mut pass.pose_cache.versions_scratch;
+                    bone_vers.clear();
+                    bone_vers.extend(
+                        draw_list[i].bones.iter().take(joints).map(|&b| {
+                            if b != 0 && scene.is_alive(b) { scene.transform(b).version() } else { u32::MAX }
+                        }),
+                    );
+                    let vertices = pass.morphs.of(device, scene, sid, mesh);
+                    let morph_ver = vertices.as_ref().map_or(0, |v| v.1);
+                    let mesh_ptr = Arc::as_ptr(mesh) as usize;
+                    let cache_key = (scene_uid, sid);
+                    let hit = pass.pose_cache.entries.get_mut(&cache_key).and_then(|c| {
+                        if c.mesh == mesh_ptr && c.bone_versions.as_slice() == bone_vers.as_slice() && c.reach == reach
+                        {
+                            c.used = pose_update;
+                            Some((c.morph_ver == morph_ver, c.bounds, Arc::clone(&c.palette), Arc::clone(&c.pose)))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((same_morph, bounds, cached_pal, cached_pose)) = hit {
+                        if same_morph && draw_list[i].skin.is_some() {
+                            // Stationary skeleton and unchanged morphs: zero matrix multiplies or Arc clones.
+                        } else if same_morph {
+                            draw_list.posed(i, cached_pose, bounds);
+                        } else {
+                            // Only morphs/deformers changed: reuse the cached bone palette without recomputing bones.
+                            let pose = Arc::new(OwnPose { palette: cached_pal, vertices });
+                            if let Some(c) = pass.pose_cache.entries.get_mut(&cache_key) {
+                                c.morph_ver = morph_ver;
+                                c.pose = Arc::clone(&pose);
+                            }
+                            draw_list.posed(i, pose, bounds);
+                        }
                         true
+                    } else if let Some(bounds) = draw_list.pose(scene, i, sid, &mut palette) {
+                        let pal = Arc::new(palette.clone());
+                        let pose = Arc::new(OwnPose { palette: Arc::clone(&pal), vertices });
+                        pass.pose_cache.entries.insert(
+                            cache_key,
+                            resources::CachedPose {
+                                mesh: mesh_ptr,
+                                bone_versions: bone_vers.clone(),
+                                reach,
+                                morph_ver,
+                                bounds,
+                                palette: pal,
+                                pose: Arc::clone(&pose),
+                                used: pose_update,
+                            },
+                        );
+                        draw_list.posed(i, pose, bounds);
+                        true
+                    } else {
+                        false
                     }
-                    None => false,
-                },
+                }
                 DrawKind::DeformedMesh(mid) => {
                     let (vertices, reach) = match pass.morphs.of_mesh(device, scene, mid, &draw_list[i].mesh) {
                         Some((v, reach)) => (Some(v), reach),
@@ -573,8 +643,10 @@ impl<B: OwnBackend> State<B> {
                 left_out.insert(draw_list[i].go);
             }
         }
+        pass.deformed_scratch = deformed;
         let update = pass.morphs.update;
         pass.morphs.of.retain(|_, m| m.used == update);
+        pass.pose_cache.entries.retain(|_, p| p.used == update);
         lap("CPU.Items.Deformed", &mut stage);
 
         // Entities: batches of built-in opaque materials in chunks of instances, their instance data in a buffer per
@@ -637,6 +709,7 @@ impl<B: OwnBackend> State<B> {
         }
         for (buffer, mut worlds) in written_worlds {
             list.write_buffer(&buffer, 0, bytemuck::cast_slice(&worlds))?;
+            pass.cull.mark_buffer_dirty(&buffer);
             worlds.clear();
             pass.spare_worlds.push(worlds);
         }
@@ -793,6 +866,7 @@ impl<B: OwnBackend> State<B> {
             height,
             db,
             shaders,
+            &mut pass.sort_scratch,
             stats,
             &mut stage,
         );

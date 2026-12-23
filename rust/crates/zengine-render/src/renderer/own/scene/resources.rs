@@ -203,11 +203,15 @@ pub(super) struct Morph<B: OwnBackend> {
     buffers: [Option<Arc<B::Buffer>>; 3],
     slot: usize,
     version: u64,
+    /// Cached mesh-space displacement reach for `MeshRenderer` bounds padding (`G-14.1`).
+    reach: f32,
     /// What the current slot holds: the mesh (its address and vertex count), the weights and the versions of the
     /// deformers that move anything (0 past the last).
     mesh: (usize, usize),
     weights: Vec<f32>,
     deformers: [u64; 2],
+    /// Binding keys of active GPU deformers for liveness retention when `same == true` (`G-14.1`/`G-14.2`).
+    deformer_bindings: [usize; 2],
     /// The update that last drew it (unused ones are dropped).
     pub(super) used: u64,
 }
@@ -218,9 +222,11 @@ impl<B: OwnBackend> Default for Morph<B> {
             buffers: [None, None, None],
             slot: 0,
             version: 0,
+            reach: 0.0,
             mesh: (0, 0),
             weights: Vec::new(),
             deformers: [0; 2],
+            deformer_bindings: [0; 2],
             used: 0,
         }
     }
@@ -243,12 +249,33 @@ struct MorphParams {
     weights: [f32; MAX_GPU_MORPH_SHAPES],
 }
 
-/// Static base vertices and dense blend-shape deltas uploaded once per morphed mesh for `CSMorph`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct DeformParams {
+    /// `[vertex_count, moves_normals (0/1), in_place (0/1), 0]`.
+    params: [u32; 4],
+}
+
+/// Static base vertices and (optionally) dense blend-shape deltas uploaded once per morphed/deformed mesh.
 struct GpuMorphMesh<B: OwnBackend> {
     base: Arc<B::Buffer>,
-    deltas: Arc<B::Buffer>,
+    deltas: Option<Arc<B::Buffer>>,
     vertex_count: u32,
     shape_count: u32,
+    used: u64,
+}
+
+/// Static CSR vertex-to-node binding of a `VertexDeformer` uploaded once per immutable `Arc<Binding>` (`G-14.2`).
+struct GpuDeformerBinding<B: OwnBackend> {
+    starts: Arc<B::Buffer>,
+    influences: Arc<B::Buffer>,
+    used: u64,
+}
+
+/// Per-deformer reusable GPU buffer holding packed per-node `(dpos.xyz, 0, dnrm.xyz, 0)` offsets (`G-14.2`).
+struct GpuDeformerNodes<B: OwnBackend> {
+    buffer: Arc<B::Buffer>,
+    version: u64,
     used: u64,
 }
 
@@ -260,17 +287,62 @@ struct GpuMorphDispatch<B: OwnBackend> {
     params: MorphParams,
 }
 
+type SharedBuf<B> = Arc<<B as OwnBackend>::Buffer>;
+type ResolvedDeformer<B> = (SharedBuf<B>, SharedBuf<B>, SharedBuf<B>, bool);
+
+/// One pending `CSDeform` compute dispatch for the current scene sync (`G-14.2`).
+struct GpuDeformDispatch<B: OwnBackend> {
+    base: Arc<B::Buffer>,
+    starts: Arc<B::Buffer>,
+    influences: Arc<B::Buffer>,
+    nodes: Arc<B::Buffer>,
+    out: Arc<B::Buffer>,
+    params: DeformParams,
+}
+
+/// Cached per-skinned-renderer bone palette and world bounds keyed by bone transform versions (`G-14.2`).
+pub(super) struct CachedPose<B: OwnBackend> {
+    pub(super) mesh: usize,
+    pub(super) bone_versions: SmallVec<[u32; 64]>,
+    pub(super) reach: f32,
+    pub(super) morph_ver: u64,
+    pub(super) bounds: Aabb,
+    pub(super) palette: Arc<Vec<[f32; 16]>>,
+    pub(super) pose: Arc<OwnPose<B>>,
+    pub(super) used: u64,
+}
+
+/// Persistent cache of skinned renderer bone palettes so stationary skeletons skip matrix multiplies and `Arc` clones
+/// (`G-14.2`).
+pub(super) struct PoseCache<B: OwnBackend> {
+    pub(super) entries: FastMap<(u64, ObjectId), CachedPose<B>>,
+    pub(super) versions_scratch: SmallVec<[u32; 64]>,
+}
+
+impl<B: OwnBackend> Default for PoseCache<B> {
+    fn default() -> Self {
+        Self { entries: FastMap::default(), versions_scratch: SmallVec::new() }
+    }
+}
+
 /// The vertices of the skinned and morphed renderers that draw their own, by scene and object, the count of updates,
-/// CPU vertex uploads, and GPU `CSMorph` dispatches queued for this update.
+/// CPU vertex uploads, and GPU `CSMorph`/`CSDeform` dispatches queued for this update.
 pub(super) struct Morphs<B: OwnBackend> {
     pub(super) of: FastMap<(u64, ObjectId), Morph<B>>,
     pub(super) update: u64,
     next_version: u64,
     vertices: Vec<zengine_assets::Vertex>,
+    node_scratch: Vec<[f32; 4]>,
     pub(super) writes: Vec<(Arc<B::Buffer>, Vec<u8>)>,
     pipeline: Option<B::Pipeline>,
+    deform_pipeline: Option<B::Pipeline>,
     gpu_meshes: FastMap<(usize, usize), GpuMorphMesh<B>>,
+    /// Cached per-shape max vertex position displacement (`sqrt(max_d2)`) per `(mesh_ptr, vcount)` (`G-14.1`).
+    shape_max_disp: FastMap<(usize, usize), (Vec<f32>, u64)>,
+    gpu_deformer_bindings: FastMap<usize, GpuDeformerBinding<B>>,
+    gpu_deformer_nodes: FastMap<(u64, ObjectId, usize), GpuDeformerNodes<B>>,
     dispatches: Vec<GpuMorphDispatch<B>>,
+    deform_dispatches: Vec<GpuDeformDispatch<B>>,
 }
 
 impl<B: OwnBackend> Default for Morphs<B> {
@@ -280,36 +352,117 @@ impl<B: OwnBackend> Default for Morphs<B> {
             update: 0,
             next_version: 0,
             vertices: Vec::new(),
+            node_scratch: Vec::new(),
             writes: Vec::new(),
             pipeline: None,
+            deform_pipeline: None,
             gpu_meshes: FastMap::default(),
+            shape_max_disp: FastMap::default(),
+            gpu_deformer_bindings: FastMap::default(),
+            gpu_deformer_nodes: FastMap::default(),
             dispatches: Vec::new(),
+            deform_dispatches: Vec::new(),
         }
     }
 }
 
 impl<B: OwnBackend> Morphs<B> {
-    fn can_gpu_morph(mesh: &zengine_assets::Mesh, weights: &[f32], has_deformer: bool) -> bool {
-        !has_deformer
-            && !crate::program::no_compute()
+    fn can_gpu_morph(mesh: &zengine_assets::Mesh, weights: &[f32]) -> bool {
+        !crate::program::no_compute()
             && !weights.is_empty()
             && !mesh.vertices.is_empty()
             && mesh.blend_shapes.len() <= MAX_GPU_MORPH_SHAPES
             && mesh.vertices.len().saturating_mul(mesh.blend_shapes.len()) <= MAX_GPU_MORPH_ENTRIES
     }
 
-    fn ensure_gpu_mesh(&mut self, device: &B::Device, mesh: &Arc<zengine_assets::Mesh>) -> Option<&GpuMorphMesh<B>> {
+    fn can_gpu_deform(mesh: &zengine_assets::Mesh, deformers: &[&zengine_scene::components::VertexDeformer]) -> bool {
+        if crate::program::no_compute() || mesh.vertices.is_empty() || deformers.is_empty() {
+            return false;
+        }
+        // Position-only deformers on indexed meshes need CPU triangle-area normal recomputation (`auto_normals`);
+        // cloth (`cloth_deformer`) and normal-moving script deformers run 100% on the GPU (`CSDeform`).
+        let needs_auto_normals = !mesh.indices.is_empty() && deformers.iter().any(|d| !d.moves_normals());
+        !needs_auto_normals
+    }
+
+    fn touch_gpu_caches(&mut self, scene_uid: u64, oid: ObjectId, key: (usize, usize), bindings: [usize; 2]) {
+        let update = self.update;
+        if let Some(g) = self.gpu_meshes.get_mut(&key) {
+            g.used = update;
+        }
+        if let Some(d) = self.shape_max_disp.get_mut(&key) {
+            d.1 = update;
+        }
+        for (slot, bkey) in bindings.into_iter().enumerate() {
+            if bkey != 0 {
+                if let Some(b) = self.gpu_deformer_bindings.get_mut(&bkey) {
+                    b.used = update;
+                }
+                if let Some(n) = self.gpu_deformer_nodes.get_mut(&(scene_uid, oid, slot)) {
+                    n.used = update;
+                }
+            }
+        }
+    }
+
+    fn blend_shape_reach(&mut self, mesh: &Arc<zengine_assets::Mesh>, weights: &[f32]) -> f32 {
         let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
+        let update = self.update;
+        let max_disps = self.shape_max_disp.entry(key).or_insert_with(|| {
+            let disps = mesh
+                .blend_shapes
+                .iter()
+                .map(|shape| {
+                    let mut max_d2 = 0.0f32;
+                    for &d in &shape.positions {
+                        max_d2 = max_d2.max(d.dot(d));
+                    }
+                    max_d2.sqrt()
+                })
+                .collect();
+            (disps, update)
+        });
+        max_disps.1 = update;
+        max_disps.0.iter().zip(weights).map(|(&d, &w)| if w == 0.0 { 0.0 } else { d * w.abs() }).sum()
+    }
+
+    fn ensure_gpu_mesh(
+        &mut self,
+        device: &B::Device,
+        mesh: &Arc<zengine_assets::Mesh>,
+        need_deltas: bool,
+    ) -> Option<&GpuMorphMesh<B>> {
+        let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
+        let vcount = mesh.vertices.len();
+        let scount = mesh.blend_shapes.len();
         if self.gpu_meshes.contains_key(&key) {
+            let need_upload_deltas = need_deltas && scount > 0 && self.gpu_meshes[&key].deltas.is_none();
+            if need_upload_deltas {
+                let deltas = self.build_delta_buffer(device, mesh, vcount, scount)?;
+                let entry = self.gpu_meshes.get_mut(&key)?;
+                entry.deltas = Some(deltas);
+            }
             let entry = self.gpu_meshes.get_mut(&key)?;
             entry.used = self.update;
             return Some(entry);
         }
-        let vcount = mesh.vertices.len();
-        let scount = mesh.blend_shapes.len();
         let base_bytes = resources::mesh_vertex_bytes(mesh);
-        let base = Arc::new(device.create_buffer(base_bytes.len() as u64, BufferUsage::READ).ok()?);
+        let base = Arc::new(device.create_buffer(base_bytes.len().max(48) as u64, BufferUsage::READ).ok()?);
         self.writes.push((base.clone(), base_bytes));
+        let deltas =
+            if need_deltas && scount > 0 { Some(self.build_delta_buffer(device, mesh, vcount, scount)?) } else { None };
+        let entry =
+            GpuMorphMesh { base, deltas, vertex_count: vcount as u32, shape_count: scount as u32, used: self.update };
+        Some(self.gpu_meshes.entry(key).or_insert(entry))
+    }
+
+    fn build_delta_buffer(
+        &mut self,
+        device: &B::Device,
+        mesh: &zengine_assets::Mesh,
+        vcount: usize,
+        scount: usize,
+    ) -> Option<Arc<B::Buffer>> {
         // Dense pairs of float4s: (dpos.xyz, 0), (dnrm.xyz, 0) per (shape, vertex).
         let mut delta_f4 = vec![[0.0f32; 4]; scount * vcount * 2];
         for (si, shape) in mesh.blend_shapes.iter().enumerate() {
@@ -331,75 +484,235 @@ impl<B: OwnBackend> Morphs<B> {
         let delta_bytes: Vec<u8> = bytemuck::cast_slice(&delta_f4).to_vec();
         let deltas = Arc::new(device.create_buffer(delta_bytes.len().max(32) as u64, BufferUsage::READ).ok()?);
         self.writes.push((deltas.clone(), delta_bytes));
-        let entry =
-            GpuMorphMesh { base, deltas, vertex_count: vcount as u32, shape_count: scount as u32, used: self.update };
-        Some(self.gpu_meshes.entry(key).or_insert(entry))
+        Some(deltas)
     }
 
-    fn queue_gpu_morph(
+    fn ensure_deformer_binding(
         &mut self,
         device: &B::Device,
+        deformer: &zengine_scene::components::VertexDeformer,
+    ) -> Option<(SharedBuf<B>, SharedBuf<B>)> {
+        let bkey = deformer.binding_key();
+        if let Some(entry) = self.gpu_deformer_bindings.get_mut(&bkey) {
+            entry.used = self.update;
+            return Some((entry.starts.clone(), entry.influences.clone()));
+        }
+        let starts_bytes = bytemuck::cast_slice(deformer.binding_starts()).to_vec();
+        let starts = Arc::new(device.create_buffer(starts_bytes.len().max(16) as u64, BufferUsage::READ).ok()?);
+        self.writes.push((starts.clone(), starts_bytes));
+        let inf = deformer.binding_influences();
+        let mut packed_inf: Vec<[u32; 2]> = Vec::with_capacity(inf.len().max(1));
+        for &(node, w) in inf {
+            packed_inf.push([node, w.to_bits()]);
+        }
+        if packed_inf.is_empty() {
+            packed_inf.push([0, 0]);
+        }
+        let inf_bytes = bytemuck::cast_slice(&packed_inf).to_vec();
+        let influences = Arc::new(device.create_buffer(inf_bytes.len().max(16) as u64, BufferUsage::READ).ok()?);
+        self.writes.push((influences.clone(), inf_bytes));
+        let entry = GpuDeformerBinding { starts: starts.clone(), influences: influences.clone(), used: self.update };
+        self.gpu_deformer_bindings.insert(bkey, entry);
+        Some((starts, influences))
+    }
+
+    fn ensure_deformer_nodes(
+        &mut self,
+        device: &B::Device,
+        scene_uid: u64,
+        oid: ObjectId,
+        slot: usize,
+        deformer: &zengine_scene::components::VertexDeformer,
+    ) -> Option<Arc<B::Buffer>> {
+        let key = (scene_uid, oid, slot);
+        let ver = deformer.version();
+        let pos = deformer.node_positions();
+        let nrm = deformer.node_normals();
+        let need_bytes = (pos.len().max(1) * 32) as u64;
+        if let Some(entry) = self.gpu_deformer_nodes.get_mut(&key) {
+            entry.used = self.update;
+            if entry.version == ver && entry.buffer.size() >= need_bytes {
+                return Some(entry.buffer.clone());
+            }
+        }
+        self.node_scratch.clear();
+        self.node_scratch.reserve(pos.len().max(1) * 2);
+        for (i, p) in pos.iter().enumerate() {
+            self.node_scratch.push([p.x, p.y, p.z, 0.0]);
+            if let Some(n) = nrm.get(i) {
+                self.node_scratch.push([n.x, n.y, n.z, 0.0]);
+            } else {
+                self.node_scratch.push([0.0; 4]);
+            }
+        }
+        if self.node_scratch.is_empty() {
+            self.node_scratch.push([0.0; 4]);
+            self.node_scratch.push([0.0; 4]);
+        }
+        let bytes = bytemuck::cast_slice(&self.node_scratch).to_vec();
+        let reuse =
+            self.gpu_deformer_nodes.get(&key).filter(|e| e.buffer.size() >= need_bytes).map(|e| e.buffer.clone());
+        let buffer = match reuse {
+            Some(b) => b,
+            None => Arc::new(device.create_buffer(need_bytes.next_power_of_two().max(256), BufferUsage::READ).ok()?),
+        };
+        self.writes.push((buffer.clone(), bytes));
+        self.gpu_deformer_nodes
+            .insert(key, GpuDeformerNodes { buffer: buffer.clone(), version: ver, used: self.update });
+        Some(buffer)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_gpu_morph_and_deform(
+        &mut self,
+        device: &B::Device,
+        scene_uid: u64,
+        oid: ObjectId,
         mesh: &Arc<zengine_assets::Mesh>,
         weights: &[f32],
+        deformers: &[&zengine_scene::components::VertexDeformer],
         out: Arc<B::Buffer>,
     ) -> bool {
-        let Some(gpu) = self.ensure_gpu_mesh(device, mesh) else {
+        let has_weights = weights.iter().any(|&w| w != 0.0);
+        let has_deformers = !deformers.is_empty();
+        if has_weights && !Self::can_gpu_morph(mesh, weights) {
+            return false;
+        }
+        if has_deformers && !Self::can_gpu_deform(mesh, deformers) {
+            return false;
+        }
+        let Some(gpu) = self.ensure_gpu_mesh(device, mesh, has_weights) else {
             return false;
         };
         let (base, deltas, vertex_count, shape_count) =
             (gpu.base.clone(), gpu.deltas.clone(), gpu.vertex_count, gpu.shape_count);
-        let mut params = MorphParams {
-            vertex_count,
-            shape_count: (weights.len() as u32).min(shape_count),
-            _pad: [0; 2],
-            weights: [0.0; MAX_GPU_MORPH_SHAPES],
-        };
-        for (dst, &w) in params.weights.iter_mut().zip(weights) {
-            *dst = w;
+
+        // Pre-resolve all deformer buffers before mutating dispatch queues so partial failure falls back cleanly.
+        let mut resolved_deformers: SmallVec<[ResolvedDeformer<B>; 2]> = SmallVec::new();
+        for (slot, &d) in deformers.iter().enumerate() {
+            let Some((starts, influences)) = self.ensure_deformer_binding(device, d) else {
+                return false;
+            };
+            let Some(nodes) = self.ensure_deformer_nodes(device, scene_uid, oid, slot, d) else {
+                return false;
+            };
+            resolved_deformers.push((starts, influences, nodes, d.moves_normals()));
         }
-        self.dispatches.push(GpuMorphDispatch { base, deltas, out, params });
+
+        let mut in_place = false;
+        if has_weights {
+            let Some(deltas) = deltas else { return false };
+            let mut params = MorphParams {
+                vertex_count,
+                shape_count: (weights.len() as u32).min(shape_count),
+                _pad: [0; 2],
+                weights: [0.0; MAX_GPU_MORPH_SHAPES],
+            };
+            for (dst, &w) in params.weights.iter_mut().zip(weights) {
+                *dst = w;
+            }
+            self.dispatches.push(GpuMorphDispatch { base: base.clone(), deltas, out: out.clone(), params });
+            in_place = true;
+        }
+        for (starts, influences, nodes, moves_normals) in resolved_deformers {
+            self.deform_dispatches.push(GpuDeformDispatch {
+                base: base.clone(),
+                starts,
+                influences,
+                nodes,
+                out: out.clone(),
+                params: DeformParams { params: [vertex_count, u32::from(moves_normals), u32::from(in_place), 0] },
+            });
+            in_place = true;
+        }
         true
     }
 
-    /// Uploads any queued CPU vertex/delta buffers and dispatches queued GPU `CSMorph` kernels on `list`.
+    /// Uploads any queued CPU vertex/delta/CSR buffers and dispatches queued GPU `CSMorph` & `CSDeform` kernels.
     pub(super) fn flush(&mut self, device: &B::Device, list: &mut B::CommandList) -> Result<(), String> {
         let update = self.update;
         self.gpu_meshes.retain(|_, m| m.used == update);
+        self.shape_max_disp.retain(|_, (_, u)| *u == update);
+        self.gpu_deformer_bindings.retain(|_, b| b.used == update);
+        self.gpu_deformer_nodes.retain(|_, n| n.used == update);
         for (buffer, bytes) in self.writes.drain(..) {
             list.write_buffer(&buffer, 0, &bytes)?;
         }
-        if self.dispatches.is_empty() {
-            return Ok(());
+        if !self.dispatches.is_empty() {
+            if self.pipeline.is_none() {
+                #[cfg(target_os = "emscripten")]
+                let (code, _) =
+                    B::compile_stage_hashed(crate::program::shader_hashes::MORPH_HASH, "CSMorph", Stage::Compute, &[])?;
+                #[cfg(not(target_os = "emscripten"))]
+                let (code, _) = {
+                    let (source, entry) =
+                        culling_kernels().into_iter().find(|k| k.1 == "CSMorph").expect("CSMorph kernel");
+                    B::compile_stage(&source, entry, Stage::Compute, &[])?
+                };
+                self.pipeline = Some(device.create_compute_pipeline(&code)?);
+            }
+            let pipe = self.pipeline.as_ref().expect("made");
+            list.set_pipeline(pipe);
+            for d in self.dispatches.drain(..) {
+                let v_bytes = d.params.vertex_count as u64 * mesh_pool::VERTEX_BYTES;
+                let base_range = BufferRange { offset: 0, size: v_bytes, stride: 16 };
+                let delta_range = BufferRange { offset: 0, size: d.deltas.size(), stride: 16 };
+                let out_range = BufferRange { offset: 0, size: v_bytes, stride: 16 };
+                list.set_constants(0, bytemuck::bytes_of(&d.params))?;
+                list.set_resources(&[Bind::Buffer(&d.base, base_range), Bind::Buffer(&d.deltas, delta_range)])?;
+                // Each morphed renderer writes to its own distinct output buffer (backlog G-12.1).
+                list.set_unordered_storage(&[Bind::Buffer(&d.out, out_range)])?;
+                list.dispatch(d.params.vertex_count.div_ceil(64), 1, 1);
+            }
         }
-        if self.pipeline.is_none() {
-            #[cfg(target_os = "emscripten")]
-            let (code, _) =
-                B::compile_stage_hashed(crate::program::shader_hashes::MORPH_HASH, "CSMorph", Stage::Compute, &[])?;
-            #[cfg(not(target_os = "emscripten"))]
-            let (code, _) = {
-                let (source, entry) = culling_kernels().into_iter().find(|k| k.1 == "CSMorph").expect("CSMorph kernel");
-                B::compile_stage(&source, entry, Stage::Compute, &[])?
-            };
-            self.pipeline = Some(device.create_compute_pipeline(&code)?);
-        }
-        let pipe = self.pipeline.as_ref().expect("made");
-        list.set_pipeline(pipe);
-        for d in self.dispatches.drain(..) {
-            let v_bytes = d.params.vertex_count as u64 * mesh_pool::VERTEX_BYTES;
-            let base_range = BufferRange { offset: 0, size: v_bytes, stride: 16 };
-            let delta_range = BufferRange { offset: 0, size: d.deltas.size(), stride: 16 };
-            let out_range = BufferRange { offset: 0, size: v_bytes, stride: 16 };
-            list.set_constants(0, bytemuck::bytes_of(&d.params))?;
-            list.set_resources(&[Bind::Buffer(&d.base, base_range), Bind::Buffer(&d.deltas, delta_range)])?;
-            // Each morphed renderer writes to its own distinct output buffer (backlog G-12.1).
-            list.set_unordered_storage(&[Bind::Buffer(&d.out, out_range)])?;
-            list.dispatch(d.params.vertex_count.div_ceil(64), 1, 1);
+        if !self.deform_dispatches.is_empty() {
+            if self.deform_pipeline.is_none() {
+                #[cfg(target_os = "emscripten")]
+                let (code, _) = B::compile_stage_hashed(
+                    crate::program::shader_hashes::MORPH_HASH,
+                    "CSDeform",
+                    Stage::Compute,
+                    &[],
+                )?;
+                #[cfg(not(target_os = "emscripten"))]
+                let (code, _) = {
+                    let (source, entry) =
+                        culling_kernels().into_iter().find(|k| k.1 == "CSDeform").expect("CSDeform kernel");
+                    B::compile_stage(&source, entry, Stage::Compute, &[])?
+                };
+                self.deform_pipeline = Some(device.create_compute_pipeline(&code)?);
+            }
+            let pipe = self.deform_pipeline.as_ref().expect("made");
+            list.set_pipeline(pipe);
+            for d in self.deform_dispatches.drain(..) {
+                let v_bytes = d.params.params[0] as u64 * mesh_pool::VERTEX_BYTES;
+                let base_range = BufferRange { offset: 0, size: v_bytes, stride: 16 };
+                let starts_range = BufferRange { offset: 0, size: d.starts.size(), stride: 4 };
+                let inf_range = BufferRange { offset: 0, size: d.influences.size(), stride: 8 };
+                let nodes_range = BufferRange { offset: 0, size: d.nodes.size(), stride: 16 };
+                let out_range = BufferRange { offset: 0, size: v_bytes, stride: 16 };
+                list.set_constants(1, bytemuck::bytes_of(&d.params))?;
+                list.set_resources(&[
+                    Bind::Buffer(&d.base, base_range),
+                    Bind::None,
+                    Bind::Buffer(&d.starts, starts_range),
+                    Bind::Buffer(&d.influences, inf_range),
+                    Bind::Buffer(&d.nodes, nodes_range),
+                ])?;
+                if d.params.params[2] != 0 {
+                    // In-place deform after `CSMorph` or an earlier `CSDeform` waits on `d.out` via per-resource barrier.
+                    list.set_storage(&[Bind::Buffer(&d.out, out_range)])?;
+                } else {
+                    list.set_unordered_storage(&[Bind::Buffer(&d.out, out_range)])?;
+                }
+                list.dispatch(d.params.params[0].div_ceil(64), 1, 1);
+            }
         }
         Ok(())
     }
 
     /// The vertices of skinned renderer `sid` with its blend shape weights and its deformers applied to `mesh` (via
-    /// GPU `CSMorph` for pure blend shapes when compute is available, else on the CPU before GPU skinning).
+    /// GPU `CSMorph`/`CSDeform` when compute is available, else on the CPU before GPU skinning).
     pub(super) fn of(
         &mut self,
         device: &B::Device,
@@ -410,48 +723,58 @@ impl<B: OwnBackend> Morphs<B> {
         let renderer = scene.get_as::<SkinnedMeshRenderer>(sid)?;
         let weights = &renderer.blend_shape_weights;
         let weights = &weights[..weights.len().min(mesh.blend_shapes.len())];
-        let moving = || renderer.deformers_of(mesh.vertices.len()).filter(|d| !d.is_rest());
+        let mut active_defs: SmallVec<[&zengine_scene::components::VertexDeformer; 2]> = SmallVec::new();
         let mut versions = [0u64; 2];
-        for (v, d) in versions.iter_mut().zip(moving()) {
-            *v = d.version();
+        let mut bindings = [0usize; 2];
+        for (idx, d) in renderer.deformers_of(mesh.vertices.len()).filter(|d| !d.is_rest()).take(2).enumerate() {
+            versions[idx] = d.version();
+            bindings[idx] = d.binding_key();
+            active_defs.push(d);
         }
         if versions[0] == 0 && weights.iter().all(|&w| w == 0.0) {
             return None;
         }
-        let m = self.of.entry((scene.uid(), sid)).or_default();
-        m.used = self.update;
+        let scene_uid = scene.uid();
         let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
-        let same = m.mesh == key && m.weights == weights && m.deformers == versions;
-        if let Some(b) = m.buffers[m.slot].as_ref().filter(|_| same) {
-            return Some((b.clone(), m.version));
+        let same_result = {
+            let m = self.of.entry((scene_uid, sid)).or_default();
+            m.used = self.update;
+            let same = m.mesh == key && m.weights == weights && m.deformers == versions;
+            if same { m.buffers[m.slot].as_ref().map(|b| (b.clone(), m.version, m.deformer_bindings)) } else { None }
+        };
+        if let Some((b, ver, bkeys)) = same_result {
+            // Keep cached GPU base/deltas/deformer buffers alive across stationary frames (backlog G-14.1).
+            self.touch_gpu_caches(scene_uid, sid, key, bkeys);
+            return Some((b, ver));
         }
         let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
-        let use_gpu = Self::can_gpu_morph(mesh, weights, versions[0] != 0);
         let usage = if !crate::program::no_compute() {
             BufferUsage::VERTEX | BufferUsage::STORAGE
         } else {
             BufferUsage::VERTEX
         };
-        m.slot = (m.slot + 1) % m.buffers.len();
-        if m.buffers[m.slot].as_ref().is_none_or(|b| b.size() < size || Arc::strong_count(b) > 1) {
-            // Leave any previous buffer still held by temporal history untouched.
-            m.buffers[m.slot] = Some(Arc::new(device.create_buffer(size, usage).ok()?));
-        }
-        let buffer = m.buffers[m.slot].clone().expect("made");
-        self.next_version += 1;
-        m.version = self.next_version;
-        (m.mesh, m.weights, m.deformers) = (key, weights.to_vec(), versions);
-        let ver = m.version;
-        if !(use_gpu && self.queue_gpu_morph(device, mesh, weights, buffer.clone())) {
-            mesh.deformed_vertices(weights, moving(), &mut self.vertices);
+        let (buffer, ver) = {
+            let m = self.of.get_mut(&(scene_uid, sid)).expect("inserted");
+            m.slot = (m.slot + 1) % m.buffers.len();
+            if m.buffers[m.slot].as_ref().is_none_or(|b| b.size() < size || Arc::strong_count(b) > 1) {
+                // Leave any previous buffer still held by temporal history untouched.
+                m.buffers[m.slot] = Some(Arc::new(device.create_buffer(size, usage).ok()?));
+            }
+            let buffer = m.buffers[m.slot].clone().expect("made");
+            self.next_version += 1;
+            m.version = self.next_version;
+            (m.mesh, m.weights, m.deformers, m.deformer_bindings) = (key, weights.to_vec(), versions, bindings);
+            (buffer, m.version)
+        };
+        if !self.queue_gpu_morph_and_deform(device, scene_uid, sid, mesh, weights, &active_defs, buffer.clone()) {
+            mesh.deformed_vertices(weights, active_defs.iter().copied(), &mut self.vertices);
             self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
         }
         Some((buffer, ver))
     }
 
     /// The vertices of non-skinned mesh renderer `mid` with its blend shapes and deformers applied to `mesh`, queued
-    /// in `writes` when they change; None when nothing moves or without memory for them (returns buffer, version, and
-    /// reach).
+    /// in `writes`/GPU dispatches when they change; None when nothing moves (returns buffer, version, and reach).
     pub(super) fn of_mesh(
         &mut self,
         device: &B::Device,
@@ -462,54 +785,59 @@ impl<B: OwnBackend> Morphs<B> {
         let renderer = scene.get_as::<MeshRenderer>(mid)?;
         let weights = &renderer.blend_shape_weights;
         let weights = &weights[..weights.len().min(mesh.blend_shapes.len())];
-        let moving = || renderer.deformers_of(mesh.vertices.len()).filter(|d| !d.is_rest());
+        let mut active_defs: SmallVec<[&zengine_scene::components::VertexDeformer; 2]> = SmallVec::new();
         let mut versions = [0u64; 2];
-        let mut reach = 0.0f32;
-        for (v, d) in versions.iter_mut().zip(moving()) {
-            *v = d.version();
-            reach += d.reach();
+        let mut bindings = [0usize; 2];
+        let mut def_reach = 0.0f32;
+        for (idx, d) in renderer.deformers_of(mesh.vertices.len()).filter(|d| !d.is_rest()).take(2).enumerate() {
+            versions[idx] = d.version();
+            bindings[idx] = d.binding_key();
+            def_reach += d.reach();
+            active_defs.push(d);
         }
         let has_weights = weights.iter().any(|&w| w != 0.0);
         if versions[0] == 0 && !has_weights {
             return None;
         }
-        if has_weights {
-            for (shape, &w) in mesh.blend_shapes.iter().zip(weights) {
-                if w == 0.0 {
-                    continue;
-                }
-                let mut max_d2 = 0.0f32;
-                for &d in &shape.positions {
-                    max_d2 = max_d2.max(d.dot(d));
-                }
-                reach += max_d2.sqrt() * w.abs();
-            }
-        }
-        let m = self.of.entry((scene.uid(), mid)).or_default();
-        m.used = self.update;
+        let scene_uid = scene.uid();
         let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
-        let same = m.mesh == key && m.weights == weights && m.deformers == versions;
-        if let Some(b) = m.buffers[m.slot].as_ref().filter(|_| same) {
-            return Some(((b.clone(), m.version), reach));
+        let same_result = {
+            let m = self.of.entry((scene_uid, mid)).or_default();
+            m.used = self.update;
+            let same = m.mesh == key && m.weights == weights && m.deformers == versions;
+            if same {
+                m.buffers[m.slot].as_ref().map(|b| (b.clone(), m.version, m.reach, m.deformer_bindings))
+            } else {
+                None
+            }
+        };
+        if let Some((b, ver, reach, bkeys)) = same_result {
+            // Early exit before computing blend-shape reach, while refreshing GPU cache liveness (backlog G-14.1).
+            self.touch_gpu_caches(scene_uid, mid, key, bkeys);
+            return Some(((b, ver), reach));
         }
+        let reach = def_reach + if has_weights { self.blend_shape_reach(mesh, weights) } else { 0.0 };
         let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
-        let use_gpu = Self::can_gpu_morph(mesh, weights, versions[0] != 0);
         let usage = if !crate::program::no_compute() {
             BufferUsage::VERTEX | BufferUsage::STORAGE
         } else {
             BufferUsage::VERTEX
         };
-        m.slot = (m.slot + 1) % m.buffers.len();
-        if m.buffers[m.slot].as_ref().is_none_or(|b| b.size() < size || Arc::strong_count(b) > 1) {
-            m.buffers[m.slot] = Some(Arc::new(device.create_buffer(size, usage).ok()?));
-        }
-        let buffer = m.buffers[m.slot].clone().expect("made");
-        self.next_version += 1;
-        m.version = self.next_version;
-        (m.mesh, m.weights, m.deformers) = (key, weights.to_vec(), versions);
-        let ver = m.version;
-        if !(use_gpu && self.queue_gpu_morph(device, mesh, weights, buffer.clone())) {
-            mesh.deformed_vertices(weights, moving(), &mut self.vertices);
+        let (buffer, ver) = {
+            let m = self.of.get_mut(&(scene_uid, mid)).expect("inserted");
+            m.slot = (m.slot + 1) % m.buffers.len();
+            if m.buffers[m.slot].as_ref().is_none_or(|b| b.size() < size || Arc::strong_count(b) > 1) {
+                m.buffers[m.slot] = Some(Arc::new(device.create_buffer(size, usage).ok()?));
+            }
+            let buffer = m.buffers[m.slot].clone().expect("made");
+            self.next_version += 1;
+            m.version = self.next_version;
+            m.reach = reach;
+            (m.mesh, m.weights, m.deformers, m.deformer_bindings) = (key, weights.to_vec(), versions, bindings);
+            (buffer, m.version)
+        };
+        if !self.queue_gpu_morph_and_deform(device, scene_uid, mid, mesh, weights, &active_defs, buffer.clone()) {
+            mesh.deformed_vertices(weights, active_defs.iter().copied(), &mut self.vertices);
             self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
         }
         Some(((buffer, ver), reach))

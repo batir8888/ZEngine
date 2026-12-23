@@ -449,17 +449,7 @@ fn shadow_casters_2d(
         if explicit.len() >= 2 {
             polys.push(explicit);
         } else if !entry.fallback_tilemap_polygons.is_empty() {
-            for poly in &entry.fallback_tilemap_polygons {
-                if poly.len() >= 2 {
-                    polys.push(poly.iter().map(|p| [p.x, p.y]).collect());
-                }
-            }
-        } else if let Some((g, refs, cells)) = &entry.fallback_tilemap {
-            for poly in zengine_tilemap::build_polygons_from_cells(db, g, refs, cells) {
-                if poly.len() >= 2 {
-                    polys.push(poly.iter().map(|p| [p.x, p.y]).collect());
-                }
-            }
+            polys.extend(entry.fallback_tilemap_polygons.iter().cloned());
         } else if let Some((sid, sp)) = &entry.fallback_sprite {
             // The rectangle of the object's sprite (honouring subregion, pivot and Sliced/Tiled size).
             let tex = sprites.sprite_texture(db, *sid, &sp.sprite);

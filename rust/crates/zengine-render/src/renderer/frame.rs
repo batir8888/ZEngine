@@ -91,8 +91,14 @@ pub(super) fn billboard_cb(vp: &ViewParams<'_>) -> cb::BillboardCb {
 }
 
 /// Appends one instance per particle of `sys`, whose object is at `world`.
-pub(super) fn append_particles(sys: &ParticleSystem, world: &Mat4, out: &mut Vec<cb::ParticleInstance>) {
-    out.extend(sys.particles.iter().map(|p| {
+pub(super) fn append_particles(
+    particles: &[zengine_scene::components::Particle],
+    size_end: f32,
+    world_space: bool,
+    world: &Mat4,
+    out: &mut Vec<cb::ParticleInstance>,
+) {
+    out.extend(particles.iter().map(|p| {
         let t = clamp(p.age / p.lifetime, 0.0, 1.0);
         let c = Color::rgba(
             lerp(p.color0.r, p.color1.r, t),
@@ -100,8 +106,8 @@ pub(super) fn append_particles(sys: &ParticleSystem, world: &Mat4, out: &mut Vec
             lerp(p.color0.b, p.color1.b, t),
             lerp(p.color0.a, p.color1.a, t),
         );
-        let half = 0.5 * p.size * lerp(1.0, sys.size_end, t);
-        let centre = if sys.world_space { p.position } else { world.transform_point(p.position) };
+        let half = 0.5 * p.size * lerp(1.0, size_end, t);
+        let centre = if world_space { p.position } else { world.transform_point(p.position) };
         cb::ParticleInstance {
             centre: [centre.x, centre.y, centre.z, half],
             color: [cb::gamma_to_linear(c.r), cb::gamma_to_linear(c.g), cb::gamma_to_linear(c.b), c.a],
@@ -504,84 +510,119 @@ pub(super) fn builtin_queue(mat: &Material) -> u64 {
     }
 }
 
-/// The main pass's order of the draws.
+/// Reusable scratch buffers for [`sort_items_with_scratch`] (avoids ~10 container allocations per view, G-14.4).
+#[derive(Default)]
+pub(super) struct SortScratch {
+    trans_keys: Vec<u128>,
+    of_rank: Vec<u32>,
+    keys: Vec<(u64, usize, usize, u64)>,
+    group_of: FastMap<(u64, usize, usize, u64), u32>,
+    groups: Vec<u32>,
+    sorted: Vec<((u64, usize, usize, u64), u32)>,
+    rank: Vec<u32>,
+    start: Vec<u32>,
+    fill: Vec<u32>,
+    order: Vec<u64>,
+}
+
+/// The main pass's order of the draws (allocating fresh scratch; tests and one-off callers).
+#[cfg(test)]
 pub(super) fn sort_items(opaque: &mut Vec<Item>, transparent: &mut Vec<Item>) {
+    let mut scratch = SortScratch::default();
+    sort_items_with_scratch(opaque, transparent, &mut scratch);
+}
+
+/// The main pass's order of the draws, reusing `scratch` buffers across views and frames (`G-14.4`).
+pub(super) fn sort_items_with_scratch(opaque: &mut Vec<Item>, transparent: &mut Vec<Item>, s: &mut SortScratch) {
     // Render queues first, as in Unity (a shader's Queue; built-in materials: Geometry, AlphaTest for cutout,
     // Transparent). Sorted on packed keys that end with the list position: the order of a stable sort, no Item
     // moves while sorting. Transparent objects back to front within a queue.
     let queue = |i: &Item| match &i.shader {
-        Some(s) => s.queue.clamp(0, 65535) as u64,
+        Some(sh) => sh.queue.clamp(0, 65535) as u64,
         None => builtin_queue(i.mat),
     };
-    let mut keys: Vec<u128> = transparent
-        .iter()
-        .enumerate()
-        .map(|(k, it)| (queue(it) as u128) << 64 | ((!order_bits(it.dist) as u128) << 32) | k as u128)
-        .collect();
-    keys.sort_unstable();
-    permute(transparent, keys.iter().map(|&k| k as u32 as usize));
+    s.trans_keys.clear();
+    s.trans_keys.extend(
+        transparent
+            .iter()
+            .enumerate()
+            .map(|(k, it)| (queue(it) as u128) << 64 | ((!order_bits(it.dist) as u128) << 32) | k as u128),
+    );
+    s.trans_keys.sort_unstable();
+    permute(transparent, s.trans_keys.iter().map(|&k| k as u32 as usize));
+    if opaque.is_empty() {
+        return;
+    }
     // Opaque objects grouped by queue, shader, material and mesh (fewer state changes; shaders and materials by
     // address), near to far within a group. Items of built-in materials bring their group's rank in the draw list
     // (looked up by rank: built-in groups sort first in their queue, in rank order); the others' groups through a map
     // (a few groups, often in runs). Then the groups in order, a counting sort by group, and each group by distance
     // and list position.
-    let sp = |i: &Item| i.shader.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize);
+    let sp = |i: &Item| i.shader.as_ref().map_or(0, |sh| Arc::as_ptr(sh) as usize);
     let ranks = opaque.iter().map(|it| it.group).filter(|&g| g != NO_GROUP).max().map_or(0, |g| g as usize + 1);
-    let mut of_rank = vec![u32::MAX; ranks];
-    let mut keys: Vec<(u64, usize, usize, u64)> = Vec::new();
-    let mut group_of: FastMap<(u64, usize, usize, u64), u32> = FastMap::default();
+    s.of_rank.clear();
+    s.of_rank.resize(ranks, u32::MAX);
+    s.keys.clear();
+    s.group_of.clear();
+    s.groups.clear();
+    s.groups.reserve(opaque.len());
     let mut last = None;
-    let mut groups: Vec<u32> = opaque
-        .iter()
-        .map(|it| {
-            if it.group != NO_GROUP {
-                let g = &mut of_rank[it.group as usize];
-                if *g == u32::MAX {
-                    *g = keys.len() as u32;
-                    keys.push((queue(it), 0, it.group as usize, 0));
-                }
-                return *g;
+    for it in opaque.iter() {
+        let g = if it.group != NO_GROUP {
+            let slot = &mut s.of_rank[it.group as usize];
+            if *slot == u32::MAX {
+                *slot = s.keys.len() as u32;
+                s.keys.push((queue(it), 0, it.group as usize, 0));
             }
+            *slot
+        } else {
             // After the ranked ones of the queue (a custom shader that did not load has no address).
             let key = (queue(it), sp(it).max(1), Arc::as_ptr(it.mat) as usize, it.mesh);
             match last {
                 Some((k, g)) if k == key => g,
                 _ => {
-                    let g = *group_of.entry(key).or_insert_with(|| {
-                        keys.push(key);
-                        keys.len() as u32 - 1
+                    let g = *s.group_of.entry(key).or_insert_with(|| {
+                        s.keys.push(key);
+                        s.keys.len() as u32 - 1
                     });
                     last = Some((key, g));
                     g
                 }
             }
-        })
-        .collect();
-    let mut sorted: Vec<_> = keys.into_iter().zip(0u32..).collect();
-    sorted.sort_unstable();
-    let mut rank = vec![0; sorted.len()];
-    for (r, &(_, g)) in sorted.iter().enumerate() {
-        rank[g as usize] = r as u32;
+        };
+        s.groups.push(g);
     }
-    let mut start = vec![0u32; sorted.len() + 1];
-    for g in &mut groups {
-        *g = rank[*g as usize];
-        start[*g as usize + 1] += 1;
+    s.sorted.clear();
+    s.sorted.extend(s.keys.iter().copied().zip(0u32..));
+    s.sorted.sort_unstable();
+    let n_groups = s.sorted.len();
+    s.rank.clear();
+    s.rank.resize(n_groups, 0);
+    for (r, &(_, g)) in s.sorted.iter().enumerate() {
+        s.rank[g as usize] = r as u32;
     }
-    for r in 0..sorted.len() {
-        start[r + 1] += start[r];
+    s.start.clear();
+    s.start.resize(n_groups + 1, 0);
+    for g in &mut s.groups {
+        *g = s.rank[*g as usize];
+        s.start[*g as usize + 1] += 1;
     }
-    let mut fill = start.clone();
-    let mut order = vec![0u64; opaque.len()];
-    for (k, (&g, it)) in groups.iter().zip(opaque.iter()).enumerate() {
-        let at = &mut fill[g as usize];
-        order[*at as usize] = (order_bits(it.dist) as u64) << 32 | k as u64;
+    for r in 0..n_groups {
+        s.start[r + 1] += s.start[r];
+    }
+    s.fill.clear();
+    s.fill.extend_from_slice(&s.start);
+    s.order.clear();
+    s.order.resize(opaque.len(), 0);
+    for (k, (&g, it)) in s.groups.iter().zip(opaque.iter()).enumerate() {
+        let at = &mut s.fill[g as usize];
+        s.order[*at as usize] = (order_bits(it.dist) as u64) << 32 | k as u64;
         *at += 1;
     }
-    for run in start.windows(2) {
-        order[run[0] as usize..run[1] as usize].sort_unstable();
+    for run in s.start.windows(2) {
+        s.order[run[0] as usize..run[1] as usize].sort_unstable();
     }
-    permute(opaque, order.iter().map(|&k| k as u32 as usize));
+    permute(opaque, s.order.iter().map(|&k| k as u32 as usize));
 }
 
 /// The constants of material `mat` but for those its textures set (which maps it has).

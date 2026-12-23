@@ -625,6 +625,18 @@ pub(crate) fn rt_lights(lights: &[LightInfo]) -> Vec<RtLight> {
 /// A material with its albedo and emission maps.
 type MaterialMaps = (Arc<Material>, Option<Arc<Texture>>, Option<Arc<Texture>>);
 
+/// Descriptor of one instance batch collected in [`Gather::rt_objects`] for O(1) lookup (`G-14.5`).
+struct GatheredBatch {
+    /// True for `tail_rt_batches` (custom shader / foliage), false for `world.instances`.
+    is_custom: bool,
+    source_idx: usize,
+    is_proxy: bool,
+    mesh: Arc<Mesh>,
+    mat: Option<Arc<Material>>,
+    albedo_map: Option<Arc<Texture>>,
+    emission_map: Option<Arc<Texture>>,
+}
+
 /// What the scene gives rays, gathered with what it takes to do that again quickly.
 #[derive(Default)]
 pub(crate) struct Gather {
@@ -635,6 +647,8 @@ pub(crate) struct Gather {
     colours: Option<(Rgb, Arc<SkyImage>)>,
     /// It has been said that some instances are left out.
     told_instances: bool,
+    /// Reusable scratch for instance batch selection (`(score_sq, batch_idx, inst_idx)`, `G-14.5`).
+    inst_candidates: Vec<(f32, u32, u32)>,
 }
 
 impl Gather {
@@ -688,38 +702,52 @@ impl Gather {
                 world: r.world,
             });
         }
-        for (at, b) in draws.tail_rt_batches().iter().enumerate() {
-            let (albedo_map, emission_map) = b.mat.as_ref().map_or((None, None), |m| self.maps_of(db, m));
+        self.add_instances(draws, db, world, &mut out, &mut proxy_ids);
+        (out, proxy_ids)
+    }
+
+    /// Collects chunked custom-shader (`tail_rt_batches`) and entity (`world.instances`) batches under a unified
+    /// `MOST_INSTANCES` budget using squared extents (zero `sqrt`) and O(1) batch indexing (`G-14.5`).
+    fn add_instances<G: DrawGpu>(
+        &mut self,
+        draws: &List<G>,
+        db: &mut AssetDatabase,
+        world: &RenderWorld,
+        out: &mut Vec<RtObject>,
+        proxy_ids: &mut FastSet<u64>,
+    ) {
+        let tail_rt = draws.tail_rt_batches();
+        let mut batches: Vec<GatheredBatch> = Vec::with_capacity(tail_rt.len() + world.instances.len());
+        self.inst_candidates.clear();
+        let max_axis_len_sq = |w: &zengine_math::Mat4| -> f32 {
+            let l0 = w.m[0][0] * w.m[0][0] + w.m[0][1] * w.m[0][1] + w.m[0][2] * w.m[0][2];
+            let l1 = w.m[1][0] * w.m[1][0] + w.m[1][1] * w.m[1][1] + w.m[1][2] * w.m[1][2];
+            let l2 = w.m[2][0] * w.m[2][0] + w.m[2][1] * w.m[2][1] + w.m[2][2] * w.m[2][2];
+            l0.max(l1).max(l2)
+        };
+        for (at, b) in tail_rt.iter().enumerate() {
             let (mesh, is_proxy) = match b.shadow_proxy.as_ref() {
                 Some(p) => (p.clone(), true),
                 None => (b.mesh.clone(), false),
             };
+            let ext = mesh.bounds.max - mesh.bounds.min;
+            let size_sq = ext.dot(ext);
+            let batch_idx = batches.len() as u32;
+            let (albedo_map, emission_map) = b.mat.as_ref().map_or((None, None), |m| self.maps_of(db, m));
+            batches.push(GatheredBatch {
+                is_custom: true,
+                source_idx: at,
+                is_proxy,
+                mesh,
+                mat: b.mat.clone(),
+                albedo_map,
+                emission_map,
+            });
+            self.inst_candidates.reserve(b.matrices.len());
             for (j, w) in b.matrices.iter().enumerate() {
-                let tint = b.tints.get(j).copied().unwrap_or(Color::WHITE);
-                let id = CUSTOM_INSTANCE_ID | (at as u64) << 32 | j as u64;
-                if is_proxy {
-                    proxy_ids.insert(id);
-                }
-                out.push(RtObject {
-                    id,
-                    mesh: mesh.clone(),
-                    material: b.mat.clone(),
-                    albedo_map: albedo_map.clone(),
-                    emission_map: emission_map.clone(),
-                    tint,
-                    world: *w,
-                });
+                self.inst_candidates.push((size_sq * max_axis_len_sq(w), batch_idx, j as u32));
             }
         }
-        self.add_instances(db, world, &mut out);
-        (out, proxy_ids)
-    }
-
-    /// Those of the batches that have no record of their own per instance.
-    fn add_instances(&mut self, db: &mut AssetDatabase, world: &RenderWorld, out: &mut Vec<RtObject>) {
-        let mut batches = Vec::new();
-        // Size, batch and instance.
-        let mut all: Vec<(f32, u32, u32)> = Vec::new();
         for (at, b) in world.instances.iter().enumerate() {
             let Some(mesh) = db.load_mesh(&b.mesh) else { continue };
             let mat = db.load_material(&b.material);
@@ -728,36 +756,60 @@ impl Gather {
             {
                 continue;
             }
-            let size = (mesh.bounds.max - mesh.bounds.min).length();
-            for (i, w) in b.matrices.iter().enumerate() {
-                let scale = (0..3).fold(0.0f32, |s, a| s.max(Vec3::new(w.m[a][0], w.m[a][1], w.m[a][2]).length()));
-                all.push((size * scale, at as u32, i as u32));
-            }
+            let ext = mesh.bounds.max - mesh.bounds.min;
+            let size_sq = ext.dot(ext);
+            let batch_idx = batches.len() as u32;
             let (albedo_map, emission_map) = mat.as_ref().map_or((None, None), |m| self.maps_of(db, m));
-            batches.push((at as u32, mesh, mat, albedo_map, emission_map));
+            batches.push(GatheredBatch {
+                is_custom: false,
+                source_idx: at,
+                is_proxy: false,
+                mesh,
+                mat,
+                albedo_map,
+                emission_map,
+            });
+            self.inst_candidates.reserve(b.matrices.len());
+            for (i, w) in b.matrices.iter().enumerate() {
+                self.inst_candidates.push((size_sq * max_axis_len_sq(w), batch_idx, i as u32));
+            }
         }
-        if all.len() > MOST_INSTANCES {
+        if self.inst_candidates.len() > MOST_INSTANCES {
             if !self.told_instances {
                 self.told_instances = true;
                 log_warn!(
                     "Real-time light probes take the largest {MOST_INSTANCES} of {} instances into their rays",
-                    all.len()
+                    self.inst_candidates.len()
                 );
             }
-            all.select_nth_unstable_by(MOST_INSTANCES, |a, b| b.0.total_cmp(&a.0));
-            all.truncate(MOST_INSTANCES);
+            self.inst_candidates.select_nth_unstable_by(MOST_INSTANCES, |a, b| b.0.total_cmp(&a.0));
+            self.inst_candidates.truncate(MOST_INSTANCES);
         }
-        out.reserve(all.len());
-        for (_, at, i) in all {
-            let Some((_, mesh, mat, albedo, emission)) = batches.iter().find(|b| b.0 == at) else { continue };
+        out.reserve(self.inst_candidates.len());
+        for &(_, batch_idx, i) in &self.inst_candidates {
+            let gb = &batches[batch_idx as usize];
+            let (id, tint, world_mat) = if gb.is_custom {
+                let src = &tail_rt[gb.source_idx];
+                let id = CUSTOM_INSTANCE_ID | (gb.source_idx as u64) << 32 | i as u64;
+                if gb.is_proxy {
+                    proxy_ids.insert(id);
+                }
+                (id, src.tints.get(i as usize).copied().unwrap_or(Color::WHITE), src.matrices[i as usize])
+            } else {
+                (
+                    INSTANCE_ID | (gb.source_idx as u64) << 32 | i as u64,
+                    Color::WHITE,
+                    world.instances[gb.source_idx].matrices[i as usize],
+                )
+            };
             out.push(RtObject {
-                id: INSTANCE_ID | (at as u64) << 32 | i as u64,
-                mesh: mesh.clone(),
-                material: mat.clone(),
-                albedo_map: albedo.clone(),
-                emission_map: emission.clone(),
-                tint: Color::WHITE,
-                world: world.instances[at as usize].matrices[i as usize],
+                id,
+                mesh: gb.mesh.clone(),
+                material: gb.mat.clone(),
+                albedo_map: gb.albedo_map.clone(),
+                emission_map: gb.emission_map.clone(),
+                tint,
+                world: world_mat,
             });
         }
     }
