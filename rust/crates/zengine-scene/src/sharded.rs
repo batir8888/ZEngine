@@ -8,11 +8,13 @@
 //! `<scene>.d/objects/` is automatically discovered even if `manifest.json` was not updated, so two agents
 //! adding different root subtrees never conflict on the manifest.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+use serde::Serialize;
 use serde_json::{Map, json};
-use zengine_core::{Json, NULL_ID, ObjectId, files};
+use zengine_core::{FastMap, Json, NULL_ID, ObjectId, files};
 
 pub const MANIFEST_FORMAT: &str = "zengine.scene.sharded";
 pub const SHARD_FORMAT: &str = "zengine.scene.shard";
@@ -79,8 +81,19 @@ fn obj_name(obj: &Json) -> &str {
     obj.get("name").and_then(Json::as_str).unwrap_or("Object")
 }
 
-fn dump_json(doc: &Json) -> Result<String, String> {
+fn dump_serializable<T: Serialize>(doc: &T) -> Result<String, String> {
     serde_json::to_string_pretty(doc).map(|s| s + "\n").map_err(|e| format!("cannot serialize JSON: {e}"))
+}
+
+#[derive(Serialize)]
+struct BorrowedShard<'a> {
+    format: &'static str,
+    version: i64,
+    #[serde(rename = "rootId")]
+    root_id: ObjectId,
+    #[serde(rename = "rootName")]
+    root_name: &'a str,
+    objects: &'a [&'a Json],
 }
 
 fn write_if_changed(path: &Path, text: &str) -> Result<bool, String> {
@@ -106,13 +119,14 @@ pub fn write_sharded(scene_doc: &Json, dir: &Path, prune: bool) -> Result<ShardW
         return Err("expected a 'zengine.scene' JSON document".into());
     }
     let name = scene_doc.get("name").and_then(Json::as_str).unwrap_or("Untitled");
-    let settings = scene_doc.get("settings").cloned().unwrap_or_else(|| json!({}));
+    let settings = scene_doc.get("settings");
     let objects = scene_doc
         .get("objects")
         .and_then(Json::as_array)
         .ok_or_else(|| "scene document is missing 'objects' array".to_owned())?;
 
-    let mut parent_by_id: HashMap<ObjectId, ObjectId> = HashMap::with_capacity(objects.len());
+    let mut parent_by_id: FastMap<ObjectId, ObjectId> =
+        FastMap::with_capacity_and_hasher(objects.len(), Default::default());
     for obj in objects {
         let Some(id) = obj_id(obj) else {
             return Err("scene object is missing numeric 'id'".into());
@@ -138,8 +152,8 @@ pub fn write_sharded(scene_doc: &Json, dir: &Path, prune: bool) -> Result<ShardW
     };
 
     let mut root_order: Vec<ObjectId> = Vec::new();
-    let mut root_names: HashMap<ObjectId, String> = HashMap::new();
-    let mut groups: HashMap<ObjectId, Vec<Json>> = HashMap::new();
+    let mut root_names: FastMap<ObjectId, &str> = FastMap::default();
+    let mut groups: FastMap<ObjectId, Vec<&Json>> = FastMap::default();
     for obj in objects {
         let Some(id) = obj_id(obj) else { continue };
         let root_id = find_root(id);
@@ -147,9 +161,9 @@ pub fn write_sharded(scene_doc: &Json, dir: &Path, prune: bool) -> Result<ShardW
             root_order.push(root_id);
         }
         if id == root_id {
-            root_names.insert(root_id, obj_name(obj).to_owned());
+            root_names.insert(root_id, obj_name(obj));
         }
-        groups.entry(root_id).or_default().push(obj.clone());
+        groups.entry(root_id).or_default().push(obj);
     }
 
     let objects_dir = dir.join("objects");
@@ -159,26 +173,57 @@ pub fn write_sharded(scene_doc: &Json, dir: &Path, prune: bool) -> Result<ShardW
     let mut keep_files: HashSet<String> = HashSet::with_capacity(root_order.len());
     let mut shards_map = Map::new();
 
+    struct ShardJob<'a> {
+        root_id: ObjectId,
+        root_name: &'a str,
+        path: PathBuf,
+        objects: Vec<&'a Json>,
+    }
+
+    let mut jobs: Vec<ShardJob<'_>> = Vec::with_capacity(root_order.len());
     for &root_id in &root_order {
-        let root_name = root_names.get(&root_id).map_or("Object", String::as_str);
+        let root_name = root_names.get(&root_id).copied().unwrap_or("Object");
         let file_name = shard_filename(root_name, root_id);
         let rel_path = format!("objects/{file_name}");
         keep_files.insert(file_name.clone());
         shards_map.insert(root_id.to_string(), Json::String(rel_path));
-
         let shard_objects = groups.remove(&root_id).unwrap_or_default();
-        let shard_doc = json!({
-            "format": SHARD_FORMAT,
-            "version": VERSION,
-            "rootId": root_id,
-            "rootName": root_name,
-            "objects": shard_objects,
+        jobs.push(ShardJob { root_id, root_name, path: objects_dir.join(&file_name), objects: shard_objects });
+    }
+
+    let write_one = |job: &ShardJob<'_>| -> Result<bool, String> {
+        let shard_doc = BorrowedShard {
+            format: SHARD_FORMAT,
+            version: VERSION,
+            root_id: job.root_id,
+            root_name: job.root_name,
+            objects: &job.objects,
+        };
+        let text = dump_serializable(&shard_doc)?;
+        write_if_changed(&job.path, &text)
+    };
+
+    if jobs.len() >= 4 && !cfg!(target_os = "emscripten") {
+        type WriteSlot = Mutex<Option<Result<bool, String>>>;
+        let results: Vec<WriteSlot> = (0..jobs.len()).map(|_| Mutex::new(None)).collect();
+        zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
+            *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(write_one(&jobs[i]));
         });
-        let text = dump_json(&shard_doc)?;
-        if write_if_changed(&objects_dir.join(&file_name), &text)? {
-            stats.written += 1;
-        } else {
-            stats.unchanged += 1;
+        for slot in results {
+            let res = slot.into_inner().unwrap_or_else(|e| e.into_inner()).expect("shard job ran")?;
+            if res {
+                stats.written += 1;
+            } else {
+                stats.unchanged += 1;
+            }
+        }
+    } else {
+        for job in &jobs {
+            if write_one(job)? {
+                stats.written += 1;
+            } else {
+                stats.unchanged += 1;
+            }
         }
     }
 
@@ -199,10 +244,10 @@ pub fn write_sharded(scene_doc: &Json, dir: &Path, prune: bool) -> Result<ShardW
     manifest.insert("format".into(), MANIFEST_FORMAT.into());
     manifest.insert("version".into(), VERSION.into());
     manifest.insert("name".into(), name.into());
-    manifest.insert("settings".into(), settings);
+    manifest.insert("settings".into(), settings.cloned().unwrap_or_else(|| json!({})));
     manifest.insert("roots".into(), Json::Array(root_order.into_iter().map(Json::from).collect()));
     manifest.insert("shards".into(), Json::Object(shards_map));
-    let manifest_text = dump_json(&Json::Object(manifest))?;
+    let manifest_text = dump_serializable(&Json::Object(manifest))?;
     stats.manifest_written = write_if_changed(&dir.join("manifest.json"), &manifest_text)?;
 
     Ok(stats)
@@ -290,32 +335,50 @@ pub fn merge_sharded(dir: &Path) -> Result<(Json, ShardMergeStats), String> {
         }
     }
 
-    let mut merged_objects: Vec<Json> = Vec::new();
-    let mut seen_ids: HashMap<ObjectId, String> = HashMap::new();
-    let mut discovered_shards = 0usize;
-
-    for (rel_norm, path, discovered) in &ordered_shards {
+    let read_one = |(rel_norm, path, _): &(String, PathBuf, bool)| -> Result<Vec<Json>, String> {
         let text = files::read_text_file(path)
             .map_err(|e| format!("cannot read shard '{rel_norm}' ({}): {e}", path.display()))?;
-        let shard: Json =
+        let mut shard: Json =
             serde_json::from_str(&text).map_err(|e| format!("shard '{rel_norm}' is not valid JSON: {e}"))?;
         if let Some(fmt) = shard.get("format").and_then(Json::as_str)
             && fmt != SHARD_FORMAT
         {
             return Err(format!("shard '{rel_norm}' has unexpected format '{fmt}' (expected '{SHARD_FORMAT}')"));
         }
-        let objs = shard
-            .get("objects")
-            .and_then(Json::as_array)
-            .ok_or_else(|| format!("shard '{rel_norm}' is missing 'objects' array"))?;
+        let Some(Json::Array(objs)) = shard.get_mut("objects").map(std::mem::take) else {
+            return Err(format!("shard '{rel_norm}' is missing 'objects' array"));
+        };
+        Ok(objs)
+    };
+
+    let parsed: Vec<Result<Vec<Json>, String>> = if ordered_shards.len() >= 4 && !cfg!(target_os = "emscripten") {
+        type ReadSlot = Mutex<Option<Result<Vec<Json>, String>>>;
+        let slots: Vec<ReadSlot> = (0..ordered_shards.len()).map(|_| Mutex::new(None)).collect();
+        zengine_platform::JobSystem::get().parallel_for(ordered_shards.len(), |i| {
+            *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(read_one(&ordered_shards[i]));
+        });
+        slots.into_iter().map(|s| s.into_inner().unwrap_or_else(|e| e.into_inner()).expect("shard read ran")).collect()
+    } else {
+        ordered_shards.iter().map(read_one).collect()
+    };
+
+    let mut merged_objects: Vec<Json> = Vec::new();
+    let mut seen_ids: FastMap<ObjectId, usize> = FastMap::default();
+    let mut discovered_shards = 0usize;
+
+    for (shard_idx, res) in parsed.into_iter().enumerate() {
+        let objs = res?;
+        let (rel_norm, _, discovered) = &ordered_shards[shard_idx];
+        merged_objects.reserve(objs.len());
         for obj in objs {
-            let Some(id) = obj_id(obj) else {
+            let Some(id) = obj_id(&obj) else {
                 return Err(format!("shard '{rel_norm}' contains an object without numeric 'id'"));
             };
-            if let Some(prev) = seen_ids.insert(id, rel_norm.clone()) {
+            if let Some(prev_idx) = seen_ids.insert(id, shard_idx) {
+                let prev = &ordered_shards[prev_idx].0;
                 return Err(format!("duplicate object id {id} in shard '{rel_norm}' (already defined in '{prev}')"));
             }
-            merged_objects.push(obj.clone());
+            merged_objects.push(obj);
         }
         if *discovered {
             discovered_shards += 1;
@@ -458,8 +521,11 @@ mod tests {
                 "components": []
             }]
         });
-        files::write_text_file(sdir.join("objects").join(shard_filename("Enemy", new_id)), &dump_json(&extra).unwrap())
-            .unwrap();
+        files::write_text_file(
+            sdir.join("objects").join(shard_filename("Enemy", new_id)),
+            &dump_serializable(&extra).unwrap(),
+        )
+        .unwrap();
 
         let (merged, mstats) = merge_sharded(&sdir).unwrap();
         assert_eq!(mstats.shard_count, 2);
@@ -481,7 +547,7 @@ mod tests {
                 "components": []
             }]
         });
-        files::write_text_file(sdir.join("objects").join("duplicate_conflict.json"), &dump_json(&dup).unwrap())
+        files::write_text_file(sdir.join("objects").join("duplicate_conflict.json"), &dump_serializable(&dup).unwrap())
             .unwrap();
         let err = merge_sharded(&sdir).unwrap_err();
         assert!(err.contains("duplicate object id"), "unexpected error: {err}");

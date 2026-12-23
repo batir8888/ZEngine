@@ -136,13 +136,12 @@ impl Engine {
         let scene = self.scene.borrow();
         let mut db = self.db.borrow_mut();
         let mut refs: Vec<String> = Vec::new();
-        let mut seen: Vec<*const zengine_assets::Material> = Vec::new();
+        let mut seen: zengine_core::FastSet<usize> = zengine_core::FastSet::default();
         let mut add_material = |db: &mut AssetDatabase, r: &str, refs: &mut Vec<String>| {
             let Some(m) = db.load_material(r) else { return };
-            if seen.contains(&std::sync::Arc::as_ptr(&m)) {
+            if !seen.insert(std::sync::Arc::as_ptr(&m) as usize) {
                 return;
             }
-            seen.push(std::sync::Arc::as_ptr(&m));
             let maps = [&m.albedo_map, &m.normal_map, &m.metallic_roughness_map, &m.occlusion_map, &m.emission_map];
             for t in maps.into_iter().chain([&m.detail_albedo_map, &m.detail_normal_map, &m.detail_mask]) {
                 if !t.is_empty() {
@@ -157,15 +156,14 @@ impl Engine {
                 }
             }
         };
-        let mats: Vec<String> = scene
-            .iter::<MeshRenderer>()
-            .map(|(_, m)| m.material.clone())
-            .chain(scene.iter::<SkinnedMeshRenderer>().flat_map(|(_, m)| {
-                std::iter::once(m.material.clone()).chain(m.sub_meshes.iter().skip(1).map(|s| s.material.clone()))
-            }))
-            .collect();
-        for m in &mats {
-            add_material(&mut db, m, &mut refs);
+        for (_, m) in scene.iter::<MeshRenderer>() {
+            add_material(&mut db, &m.material, &mut refs);
+        }
+        for (_, m) in scene.iter::<SkinnedMeshRenderer>() {
+            add_material(&mut db, &m.material, &mut refs);
+            for sub in m.sub_meshes.iter().skip(1) {
+                add_material(&mut db, &sub.material, &mut refs);
+            }
         }
         for (_, sr) in scene.iter::<SpriteRenderer>() {
             if !sr.sprite.is_empty() {
@@ -248,6 +246,9 @@ impl Engine {
     /// additive load/unload operations for chunks crossing their distance thresholds. Returns how many ops were queued.
     pub fn update_world_streaming(&self, anchor: zengine_math::Vec3) -> usize {
         use zengine_scene::components::{ChunkOp, WorldStreamer};
+        if self.scene.borrow().view::<WorldStreamer>().is_empty() {
+            return 0;
+        }
         let norm = |p: &str| p.replace('\\', "/").to_ascii_lowercase();
         let loaded_paths: Vec<String> = self.loaded_scenes.borrow().iter().map(|s| norm(&s.path)).collect();
         let mut to_queue: Vec<SceneOp> = Vec::new();

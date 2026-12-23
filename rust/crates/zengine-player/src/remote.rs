@@ -30,6 +30,8 @@ pub struct Remote {
     server_mode: bool,
     /// Optional session name (`Temp/ZEngineRemote.player.<session>.json`).
     session: Option<String>,
+    /// Cached project root path string (avoid per-frame `Path::display().to_string()` allocation).
+    project_root: String,
 }
 
 impl Remote {
@@ -65,6 +67,7 @@ impl Remote {
                     tap_releases: Vec::new(),
                     server_mode,
                     session,
+                    project_root: root.display().to_string(),
                 })
             }
             Err(e) => {
@@ -90,7 +93,7 @@ impl Remote {
             "pid": std::process::id(),
             "version": env!("CARGO_PKG_VERSION"),
             "build": crate::build_id(),
-            "project": engine.project_root().display().to_string(),
+            "project": self.project_root,
             "ready": frame > 0,
             "server": self.server_mode,
             "headless": headless,

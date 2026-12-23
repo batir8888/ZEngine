@@ -286,7 +286,7 @@ pub fn base_view_params(engine: &Engine) -> ViewParams<'static> {
         shadow_cascades: settings.shadow_cascades,
         shadow_distance: settings.shadow_distance,
         auto_lighting: settings.auto_lighting,
-        sorting_layers: settings.sorting_layers.clone(),
+        sorting_layers: engine.sorting_layers_arc(),
         transparency_sort_mode: settings.transparency_sort_mode,
         transparency_sort_axis: settings.transparency_sort_axis,
         ..Default::default()
@@ -457,17 +457,17 @@ impl FpsMeter {
 
 /// A window with a renderer presenting to it, on the first of the project's graphics APIs that works (the
 /// platform's order when the project sets none).
-fn create_window(args: &Args) -> Result<(Window, Renderer), String> {
+fn create_window(args: &Args, order: &[GraphicsApi]) -> Result<(Window, Renderer), String> {
     let (w, h) = (args.width.max(1) as u32, args.height.max(1) as u32);
     let window = Window::create("ZEngine Player", w, h, true).map_err(|e| format!("Failed to create window: {e}"))?;
-    let renderer = Renderer::for_window(&graphics_order(args), &window)?;
+    let renderer = Renderer::for_window(order, &window)?;
     Ok((window, renderer))
 }
 
 /// The project's graphics APIs this platform has, in order (the platform's order when the project sets none).
-fn graphics_order(args: &Args) -> Vec<GraphicsApi> {
-    let keys = zengine_engine::ProjectSettings::read(&args.project).graphics_apis;
-    let mut order: Vec<GraphicsApi> = keys.iter().filter_map(|k| GraphicsApi::from_key(k.trim())).collect();
+fn graphics_order_from(settings: &zengine_engine::ProjectSettings) -> Vec<GraphicsApi> {
+    let mut order: Vec<GraphicsApi> =
+        settings.graphics_apis.iter().filter_map(|k| GraphicsApi::from_key(k.trim())).collect();
     order.retain(|g| GraphicsApi::supported().contains(g));
     if order.is_empty() {
         order = GraphicsApi::supported();
@@ -546,9 +546,11 @@ impl Game {
         if zengine_core::files::is_dir(&shipped) {
             zengine_render::program::add_shipped_cache(shipped);
         }
-        zengine_render::gpu::request_ray_tracing(zengine_engine::ProjectSettings::read(&args.project).ray_tracing);
+        let startup_settings = zengine_engine::ProjectSettings::read(&args.project);
+        let order = graphics_order_from(&startup_settings);
+        zengine_render::gpu::request_ray_tracing(startup_settings.ray_tracing);
         let (window, mut renderer) = if args.headless {
-            match Renderer::headless_for(&graphics_order(&args)) {
+            match Renderer::headless_for(&order) {
                 Ok(r) => (None, r),
                 Err(e) => {
                     log_error!("Renderer initialization failed: {e}");
@@ -556,7 +558,7 @@ impl Game {
                 }
             }
         } else {
-            match create_window(&args) {
+            match create_window(&args, &order) {
                 Ok((w, r)) => (Some(w), r),
                 Err(e) => {
                     log_error!("{e}");
@@ -953,7 +955,9 @@ impl Game {
             c.shadow_passes = rs.shadow_passes;
             c.gpu_memory_mb = gpu_mb;
             c.vram_budget_mb = vram_budget;
-            c.process_memory_mb = profiler::process_memory_mb();
+            if c.process_memory_mb <= 0.0 {
+                c.process_memory_mb = profiler::process_memory_mb();
+            }
             p.add("Frame", dt as f64 * 1000.0);
             p.next_frame();
         }

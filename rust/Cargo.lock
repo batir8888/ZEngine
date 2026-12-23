@@ -4602,9 +4602,12 @@ dependencies = [
 name = "zengine-scene"
 version = "0.6.0"
 dependencies = [
+ "serde",
  "serde_json",
+ "smallvec",
  "zengine-core",
  "zengine-math",
+ "zengine-platform",
 ]
 
 [[package]]

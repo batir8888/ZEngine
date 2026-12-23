@@ -71,6 +71,10 @@ struct TransformScratch {
     chain: Vec<(Entity, usize, *mut Chunk, usize, usize, usize)>,
 }
 
+// SAFETY: `TransformScratch` only holds transient `*mut Chunk` pointers populated and drained inside `update_transforms`
+// while `EcsWorld` has exclusive access to its chunks.
+unsafe impl Send for TransformScratch {}
+
 /// Native ECS world holding all entity data, queries, events, render batches, and companion links.
 pub struct EcsWorld {
     pub name: String,
@@ -82,6 +86,10 @@ pub struct EcsWorld {
     names: FxHashMap<i32, String>,
     queries: Vec<Option<EntityQuery>>,
     ecbs: Vec<Option<EntityCommandBuffer>>,
+    live_entities: usize,
+    live_chunks: u32,
+    live_queries: u32,
+    live_ecbs: u32,
     /// Global change version (incremented before each system / mutation batch).
     pub global_version: u32,
     /// Monotonically incremented on every structural change (create/destroy/add/remove/shared).
@@ -137,6 +145,10 @@ impl EcsWorld {
             names: FxHashMap::default(),
             queries: Vec::new(),
             ecbs: Vec::new(),
+            live_entities: 0,
+            live_chunks: 0,
+            live_queries: 0,
+            live_ecbs: 0,
             global_version: 1,
             structural_version: 1,
             render_structural_version: 1,
@@ -175,8 +187,14 @@ impl EcsWorld {
         self.global_version
     }
 
+    #[inline]
     pub fn entity_count(&self) -> usize {
-        self.archetypes.iter().map(|a| a.entity_count).sum()
+        self.live_entities
+    }
+
+    #[inline]
+    pub fn has_companions(&self) -> bool {
+        !self.companions.is_empty()
     }
 
     pub fn archetypes(&self) -> &[Archetype] {
@@ -261,8 +279,12 @@ impl EcsWorld {
         let entity = Entity::new(index, version);
         let gv = self.global_version;
         let arch = &mut self.archetypes[archetype_index as usize];
+        let chunks_before = arch.chunks.len();
         let (chunk_index, row) = arch.allocate_row(entity, gv);
+        let chunks_after = arch.chunks.len();
         let is_renderable = arch.is_renderable;
+        self.live_entities += 1;
+        self.live_chunks += (chunks_after - chunks_before) as u32;
         self.locations[index as usize] = EntityLocation { version, archetype_index, chunk_index, row };
         self.structural_version = self.structural_version.wrapping_add(1);
         if is_renderable {
@@ -299,6 +321,7 @@ impl EcsWorld {
         self.names.remove(&e.index);
         let loc = self.locations[e.index as usize];
         let is_renderable = self.archetypes[loc.archetype_index as usize].is_renderable;
+        let chunks_before = self.archetypes[loc.archetype_index as usize].chunks.len();
         let res = self.archetypes[loc.archetype_index as usize].remove_row(
             loc.chunk_index as usize,
             loc.row,
@@ -306,6 +329,9 @@ impl EcsWorld {
             self.global_version,
             true,
         );
+        let chunks_after = self.archetypes[loc.archetype_index as usize].chunks.len();
+        self.live_entities -= 1;
+        self.live_chunks -= (chunks_before - chunks_after) as u32;
         self.apply_row_remove(loc.archetype_index, loc.chunk_index, loc.row, res);
         let dead = &mut self.locations[e.index as usize];
         dead.archetype_index = -1;
@@ -376,7 +402,10 @@ impl EcsWorld {
             return true;
         }
         let gv = self.global_version;
+        let dst_before = self.archetypes[dst_arch as usize].chunks.len();
         let (dst_ci, dst_row) = self.archetypes[dst_arch as usize].allocate_row(e, gv);
+        let dst_after = self.archetypes[dst_arch as usize].chunks.len();
+        self.live_chunks += (dst_after - dst_before) as u32;
         let src_chunk = self.archetypes[src_loc.archetype_index as usize].chunks[src_loc.chunk_index as usize];
         let dst_chunk = self.archetypes[dst_arch as usize].chunks[dst_ci as usize];
 
@@ -409,6 +438,7 @@ impl EcsWorld {
         }
 
         // Remove from source without freeing moved buffers (removed buffers were already freed above).
+        let src_before = self.archetypes[src_loc.archetype_index as usize].chunks.len();
         let res = self.archetypes[src_loc.archetype_index as usize].remove_row(
             src_loc.chunk_index as usize,
             src_loc.row,
@@ -416,6 +446,8 @@ impl EcsWorld {
             gv,
             false,
         );
+        let src_after = self.archetypes[src_loc.archetype_index as usize].chunks.len();
+        self.live_chunks -= (src_before - src_after) as u32;
         self.apply_row_remove(src_loc.archetype_index, src_loc.chunk_index, src_loc.row, res);
         self.locations[e.index as usize] =
             EntityLocation { version: e.version, archetype_index: dst_arch, chunk_index: dst_ci, row: dst_row };
@@ -632,12 +664,15 @@ impl EcsWorld {
     pub fn create_query(&mut self, desc: EntityQueryDesc) -> i32 {
         let id = self.queries.len() as i32;
         self.queries.push(Some(EntityQuery::new(desc)));
+        self.live_queries += 1;
         id
     }
 
     pub fn destroy_query(&mut self, id: i32) {
-        if let Some(slot) = self.queries.get_mut(id as usize) {
-            *slot = None;
+        if let Some(slot) = self.queries.get_mut(id as usize)
+            && slot.take().is_some()
+        {
+            self.live_queries -= 1;
         }
     }
 
@@ -666,6 +701,7 @@ impl EcsWorld {
     pub fn create_ecb(&mut self) -> i32 {
         let id = self.ecbs.len() as i32;
         self.ecbs.push(Some(EntityCommandBuffer::new()));
+        self.live_ecbs += 1;
         id
     }
 
@@ -683,8 +719,10 @@ impl EcsWorld {
     }
 
     pub fn destroy_ecb(&mut self, id: i32) {
-        if let Some(slot) = self.ecbs.get_mut(id as usize) {
-            *slot = None;
+        if let Some(slot) = self.ecbs.get_mut(id as usize)
+            && slot.take().is_some()
+        {
+            self.live_ecbs -= 1;
         }
     }
 
@@ -1332,18 +1370,18 @@ impl EcsWorld {
         LocalTransform { position: tf.local_position, scale: tf.local_scale.x, rotation: tf.local_rotation }
     }
 
-    /// Returns current entity/archetype/chunk counts and memory footprint (also updates `MemTag::Ecs`).
+    /// Returns current entity/archetype/chunk counts and memory footprint in O(1) (also updates `MemTag::Ecs`).
     pub fn stats(&self) -> EcsStats {
-        let chunks: u32 = self.archetypes.iter().map(|a| a.chunks.len() as u32).sum();
+        let chunks = self.live_chunks;
         let chunk_bytes = chunks as u64 * crate::chunk::CHUNK_SIZE as u64;
         zengine_core::mem_track::set_live(zengine_core::mem_track::MemTag::Ecs, chunk_bytes, chunks as u64);
         EcsStats {
-            entities: self.entity_count() as u32,
+            entities: self.live_entities as u32,
             archetypes: self.archetypes.len() as u32,
             chunks,
             chunk_bytes,
-            queries: self.queries.iter().filter(|q| q.is_some()).count() as u32,
-            ecbs: self.ecbs.iter().filter(|e| e.is_some()).count() as u32,
+            queries: self.live_queries,
+            ecbs: self.live_ecbs,
         }
     }
 

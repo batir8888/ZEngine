@@ -331,18 +331,40 @@ impl Engine {
             let _p = profile!("Entities");
             self.scripts.frame_update(3, dt); // ECS SimulationSystemGroup
         }
-        {
-            let mut ecs = self.ecs.borrow_mut();
-            if let Some(w) = ecs.default_world_mut() {
-                w.update_transforms_incremental();
-                w.sync_companions_to_scene(&mut self.scene.borrow_mut());
+        // When ECS has no Scene companions, its transform hierarchy is independent of Playables / Navigation /
+        // Animation / Particles and can run concurrently on a worker thread.
+        let overlap_ecs = {
+            let ecs = self.ecs.borrow();
+            !cfg!(target_os = "emscripten")
+                && ecs.default_world().is_some_and(|w| !w.has_companions() && w.entity_count() > 0)
+        };
+        if overlap_ecs {
+            let mut ecs_guard = self.ecs.borrow_mut();
+            let world_opt = ecs_guard.default_world_mut();
+            std::thread::scope(|s| {
+                if let Some(w) = world_opt {
+                    s.spawn(move || w.update_transforms_incremental());
+                }
+                if ready {
+                    let _p = profile!("Playables");
+                    self.scripts.frame_update(1, dt);
+                }
+                self.update_world_systems(dt, ready);
+            });
+        } else {
+            {
+                let mut ecs = self.ecs.borrow_mut();
+                if let Some(w) = ecs.default_world_mut() {
+                    w.update_transforms_incremental();
+                    w.sync_companions_to_scene(&mut self.scene.borrow_mut());
+                }
             }
+            if ready {
+                let _p = profile!("Playables");
+                self.scripts.frame_update(1, dt);
+            }
+            self.update_world_systems(dt, ready);
         }
-        if ready {
-            let _p = profile!("Playables");
-            self.scripts.frame_update(1, dt);
-        }
-        self.update_world_systems(dt, ready);
         if ready {
             let _p = profile!("Scripts.LateUpdate");
             self.scripts.frame_update(4, dt); // ECS PresentationSystemGroup
@@ -378,14 +400,22 @@ impl Engine {
         self.publish_subsystem_counters();
     }
 
-    /// Publishes per-frame Physics (3D/2D), Audio, ECS, and process memory counters into `Profiler`.
+    /// Publishes per-frame Physics (3D/2D), Audio, ECS, and throttled process memory counters into `Profiler`.
     pub fn publish_subsystem_counters(&self) {
         let p3 = self.physics.borrow().stats();
         let p2 = self.physics_2d.borrow().stats();
         let audio = self.audio.borrow().stats();
         let ecs = self.ecs.borrow().default_world().map(|w| w.stats()).unwrap_or_default();
-        let proc_mb = zengine_platform::profiler::process_memory_mb();
+        let frame = self.frame_count.get();
+        let (last_frame, cached_mb) = self.last_mem_sample.get();
         let mut p = zengine_platform::Profiler::get();
+        let proc_mb = if p.is_recording() || frame.wrapping_sub(last_frame) >= 32 || cached_mb <= 0.0 {
+            let mb = zengine_platform::profiler::process_memory_mb();
+            self.last_mem_sample.set((frame, mb));
+            mb
+        } else {
+            cached_mb
+        };
         let c = p.counters_mut();
         c.process_memory_mb = proc_mb;
         c.audio_voices = audio.active_voices;

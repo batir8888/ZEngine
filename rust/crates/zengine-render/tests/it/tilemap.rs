@@ -236,7 +236,10 @@ fn flips_rotation_isometric_and_order() {
 fn tilemaps_in_2d_order() {
     register_builtin_components();
     let mut s = Scene::new();
-    let vp = ViewParams { sorting_layers: vec!["Background".into(), "Foreground".into()], ..Default::default() };
+    let vp = ViewParams {
+        sorting_layers: std::sync::Arc::from(["Background".into(), "Foreground".into()]),
+        ..Default::default()
+    };
     let (_, map, _) = grid_scene(&mut s, 0, Vec3::new(1.0, 1.0, 0.0));
     let tr = s.find_component::<TilemapRenderer>(map).unwrap();
     s.get_as_mut::<TilemapRenderer>(tr).unwrap().sorting_layer = "Background".into();

@@ -39,8 +39,7 @@ pub fn camera_passes(
     let requested = std::mem::take(&mut *engine.camera_render_requests.borrow_mut());
     let scene = engine.scene().borrow();
     let mut db = engine.db().borrow_mut();
-    let (pipeline_cfg, pipeline_features) = engine.effective_pipeline();
-    let pipeline_asset = engine.active_pipeline_asset();
+    let (pipeline_cfg, pipeline_features, pipeline_asset) = engine.effective_pipeline_with_asset();
     let mut passes: Vec<(bool, i32, CameraPass)> = Vec::new();
     for &cid in scene.view::<Camera>().iter() {
         let Some(go) = scene.component_owner(cid) else { continue };

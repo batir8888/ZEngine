@@ -2984,7 +2984,7 @@ impl EditorApp {
             shadow_cascades: settings.shadow_cascades,
             shadow_distance: settings.shadow_distance,
             auto_lighting: settings.auto_lighting,
-            sorting_layers: settings.sorting_layers.clone(),
+            sorting_layers: self.engine.sorting_layers_arc(),
             transparency_sort_mode: settings.transparency_sort_mode,
             transparency_sort_axis: settings.transparency_sort_axis,
             ..Default::default()

@@ -37,7 +37,7 @@ fn view() -> ViewParams<'static> {
         use_skybox: false,
         clear_color: Color::BLACK,
         draw_debug_lines: false,
-        sorting_layers: vec!["Front".into()],
+        sorting_layers: std::sync::Arc::from(["Front".into()]),
         ..Default::default()
     }
 }

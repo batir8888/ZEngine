@@ -5,6 +5,8 @@
 //! [`ObjectRecord`] (native metadata and transform plus compact per-component JSON). Untouched objects are never
 //! serialized, copied, destroyed, or recreated.
 
+use std::any::TypeId;
+
 use serde_json::Map;
 use zengine_core::{FastMap, FastSet, Json, NULL_ID, ObjectId};
 use zengine_math::{Quat, Vec3};
@@ -189,6 +191,8 @@ pub(crate) struct ChangeRecorder {
     pub(crate) base_roots: Option<Vec<ObjectId>>,
     /// Pre-mutation state of each touched object (`None`: created after the recorder started).
     pub(crate) before: FastMap<ObjectId, Option<ObjectRecord>>,
+    /// Component types whose existing owners have already been snapshotted by `record_all_of_type_before`.
+    pub(crate) recorded_full_types: FastSet<TypeId>,
 }
 
 impl ChangeRecorder {
@@ -198,6 +202,7 @@ impl ChangeRecorder {
             base_settings: scene.settings.clone(),
             base_roots: None,
             before: FastMap::default(),
+            recorded_full_types: FastSet::default(),
         }
     }
 
@@ -206,6 +211,7 @@ impl ChangeRecorder {
         self.base_settings = scene.settings.clone();
         self.base_roots = None;
         self.before.clear();
+        self.recorded_full_types.clear();
     }
 }
 

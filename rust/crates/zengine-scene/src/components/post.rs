@@ -376,20 +376,20 @@ pub fn resolve_camera_post(
         }
         None => {}
     }
-    let mut volumes: Vec<(ObjectId, &Volume)> = Vec::new();
-    for (go, id) in scene.first_of_each::<Volume>() {
-        if !scene.active_in_hierarchy(go) {
+    let mut volumes: smallvec::SmallVec<[(ObjectId, &Volume); 8]> = smallvec::SmallVec::new();
+    let mut last_owner = zengine_core::NULL_ID;
+    for e in scene.entries::<Volume>() {
+        if e.owner == last_owner {
             continue;
         }
-        if let Some(e) = scene.component(id)
-            && let Some(v) = e.data.downcast_ref::<Volume>()
-            && e.enabled
-            && v.weight > 0.0
-        {
-            volumes.push((go, v));
+        last_owner = e.owner;
+        if e.enabled && e.data.weight > 0.0 && scene.active_in_hierarchy(e.owner) {
+            volumes.push((e.owner, &e.data));
         }
     }
-    volumes.sort_by(|a, b| a.1.priority.partial_cmp(&b.1.priority).unwrap_or(std::cmp::Ordering::Equal));
+    if volumes.len() > 1 {
+        volumes.sort_by(|a, b| a.1.priority.partial_cmp(&b.1.priority).unwrap_or(std::cmp::Ordering::Equal));
+    }
     for (go, v) in volumes {
         let mut t = clamp(v.weight, 0.0, 1.0);
         if !v.is_global {

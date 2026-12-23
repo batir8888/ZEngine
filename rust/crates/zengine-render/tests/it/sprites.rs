@@ -28,7 +28,7 @@ fn sprite_sorting() {
     register_builtin_components();
     let mut s = Scene::new();
     let vp = ViewParams {
-        sorting_layers: vec!["Background".into(), "Characters".into(), "Foreground".into()],
+        sorting_layers: std::sync::Arc::from(["Background".into(), "Characters".into(), "Foreground".into()]),
         ..Default::default()
     };
     sprite(&mut s, "fg", "Foreground", -5, Vec3::ZERO, None);

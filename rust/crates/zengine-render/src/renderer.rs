@@ -162,7 +162,7 @@ pub struct ViewParams<'a> {
     pub gi_view: u64,
     /// Project sorting layers after "Default" (sprites), and the transparency sort mode of 2D objects:
     /// 0 default (depth along the view), 1 perspective (distance), 2 orthographic, 3 custom axis.
-    pub sorting_layers: Vec<String>,
+    pub sorting_layers: Arc<[String]>,
     pub transparency_sort_mode: i32,
     pub transparency_sort_axis: Vec3,
     /// Camera clear flags: keep the target's colour (Depth Only, Don't Clear: no sky, post-processing starts from
@@ -210,7 +210,7 @@ impl Default for ViewParams<'_> {
             shadow_split_lambda: 0.0,
             auto_lighting: false,
             gi_view: 0,
-            sorting_layers: Vec::new(),
+            sorting_layers: Arc::from([]),
             transparency_sort_mode: 0,
             transparency_sort_axis: Vec3::UP,
             keep_color: false,

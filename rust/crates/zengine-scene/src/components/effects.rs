@@ -83,25 +83,42 @@ impl WindZone {
         let mut total = Vec3::ZERO;
         for src in zones {
             let z = &src.zone;
-            let pulse = 1.0 + z.pulse_magnitude * (t * z.pulse_frequency * TAU * 60.0).sin() * 0.5;
-            // Cheap smooth turbulence: a few sines over space and time.
-            let turb = Vec3::new(
-                (p.x * 0.37 + t * 1.7).sin() + (p.z * 0.23 + t * 2.3).sin(),
-                (p.y * 0.31 + t * 1.3).sin() * 0.5,
-                (p.z * 0.41 + t * 1.9).sin() + (p.x * 0.29 + t * 2.9).sin(),
-            );
             if z.mode == 0 {
+                let pulse = 1.0 + z.pulse_magnitude * (t * z.pulse_frequency * TAU * 60.0).sin() * 0.5;
                 let dir = src.rotation.rotate(Vec3::new(0.0, 0.0, 1.0));
-                total += dir * (z.main * pulse) + turb * (z.turbulence * 0.5);
+                let mut contrib = dir * (z.main * pulse);
+                if z.turbulence != 0.0 {
+                    let turb = Vec3::new(
+                        (p.x * 0.37 + t * 1.7).sin() + (p.z * 0.23 + t * 2.3).sin(),
+                        (p.y * 0.31 + t * 1.3).sin() * 0.5,
+                        (p.z * 0.41 + t * 1.9).sin() + (p.x * 0.29 + t * 2.9).sin(),
+                    );
+                    contrib += turb * (z.turbulence * 0.5);
+                }
+                total += contrib;
             } else {
-                let d = p - src.position;
-                let dist = d.length();
-                if dist >= z.radius || z.radius <= 0.0 {
+                if z.radius <= 0.0 {
                     continue;
                 }
+                let d = p - src.position;
+                let dist_sq = d.dot(d);
+                if dist_sq >= z.radius * z.radius {
+                    continue;
+                }
+                let dist = dist_sq.sqrt();
+                let pulse = 1.0 + z.pulse_magnitude * (t * z.pulse_frequency * TAU * 60.0).sin() * 0.5;
                 let fall = 1.0 - dist / z.radius;
                 let dir = if dist > 1e-4 { d * (1.0 / dist) } else { Vec3::new(0.0, 1.0, 0.0) };
-                total += (dir * (z.main * pulse) + turb * (z.turbulence * 0.5)) * fall;
+                let mut contrib = dir * (z.main * pulse);
+                if z.turbulence != 0.0 {
+                    let turb = Vec3::new(
+                        (p.x * 0.37 + t * 1.7).sin() + (p.z * 0.23 + t * 2.3).sin(),
+                        (p.y * 0.31 + t * 1.3).sin() * 0.5,
+                        (p.z * 0.41 + t * 1.9).sin() + (p.x * 0.29 + t * 2.9).sin(),
+                    );
+                    contrib += turb * (z.turbulence * 0.5);
+                }
+                total += contrib * fall;
             }
         }
         total
@@ -119,11 +136,22 @@ pub struct EmitterTransform {
 
 impl EmitterTransform {
     pub fn of(scene: &Scene, go: ObjectId) -> Self {
+        let local_to_world = scene.local_to_world(go);
+        let m = &local_to_world.m;
+        let r0 = Vec3::new(m[0][0], m[0][1], m[0][2]);
+        let r1 = Vec3::new(m[1][0], m[1][1], m[1][2]);
+        let r2 = Vec3::new(m[2][0], m[2][1], m[2][2]);
+        let mut sx = r0.length();
+        let sy = r1.length();
+        let sz = r2.length();
+        if r0.cross(r1).dot(r2) < 0.0 {
+            sx = -sx;
+        }
         Self {
-            position: scene.position(go),
+            position: local_to_world.translation(),
             rotation: scene.rotation(go),
-            lossy_scale: scene.lossy_scale(go),
-            local_to_world: scene.local_to_world(go),
+            lossy_scale: Vec3::new(sx, sy, sz),
+            local_to_world,
         }
     }
 }
@@ -434,6 +462,7 @@ impl ParticleSystem {
         }
         let g = world_gravity * self.gravity;
         let wind = wind.filter(|w| !w.is_empty() && self.external_forces != 0.0);
+        let inv_rot = if !self.world_space && wind.is_some() { emitter.map(|tr| tr.rotation.inverse()) } else { None };
         let mut i = 0;
         while i < self.particles.len() {
             let p = &mut self.particles[i];
@@ -449,10 +478,8 @@ impl ParticleSystem {
                     _ => p.position,
                 };
                 let mut w = WindZone::wind_at(zones, world, self.system_time + p.age) * self.external_forces;
-                if !self.world_space
-                    && let Some(tr) = emitter
-                {
-                    w = tr.rotation.inverse().rotate(w);
+                if let Some(ir) = inv_rot {
+                    w = ir.rotate(w);
                 }
                 p.velocity += w * dt;
             }

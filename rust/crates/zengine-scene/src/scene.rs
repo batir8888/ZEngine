@@ -862,10 +862,17 @@ impl Scene {
         if self.recorders.is_empty() {
             return;
         }
+        let tid = TypeId::of::<T>();
+        if self.recorders.iter().all(|r| r.recorded_full_types.contains(&tid)) {
+            return;
+        }
         let owners: Vec<ObjectId> =
             self.column::<T>().map_or_else(Vec::new, |c| c.entries.iter().map(|e| e.owner).collect());
         for owner in owners {
             self.record_before(owner);
+        }
+        for r in &mut self.recorders {
+            r.recorded_full_types.insert(tid);
         }
     }
 

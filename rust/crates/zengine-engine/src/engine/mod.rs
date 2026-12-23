@@ -93,6 +93,12 @@ thread_local! {
 }
 
 pub type CameraCommandBuffers = FastMap<ObjectId, Vec<(CameraEvent, Arc<CommandBuffer>)>>;
+pub type PipelineAssetCacheEntry = (String, String, u64, u64, Option<Arc<zengine_render::RenderPipelineAsset>>);
+pub type EffectivePipeline = (
+    zengine_render::RenderConfig,
+    Vec<(CameraEvent, Arc<CommandBuffer>)>,
+    Option<Arc<zengine_render::RenderPipelineAsset>>,
+);
 
 /// Custom RGBA cursor requested via `Cursor.SetCursor`.
 #[derive(Clone, Debug)]
@@ -174,8 +180,12 @@ pub struct Engine {
     pub camera_command_buffers: RefCell<CameraCommandBuffers>,
     /// Global renderer feature buffers registered from C# (`RenderPipelineManager.AddFeature`).
     pub pipeline_features: RefCell<Vec<(CameraEvent, Arc<CommandBuffer>)>>,
-    /// Cached active `.rpipeline` asset: `(ref_or_path, file_stamp, parsed)`.
-    pub pipeline_asset_cache: RefCell<Option<(String, u64, Arc<zengine_render::RenderPipelineAsset>)>>,
+    /// Cached active `.rpipeline` asset: `(raw_ref, rel_path, db_version, file_stamp, parsed)`.
+    pub pipeline_asset_cache: RefCell<Option<PipelineAssetCacheEntry>>,
+    /// Cached `Arc<[String]>` view of `settings.sorting_layers` to avoid per-frame `Vec<String>` clones in `ViewParams`.
+    sorting_layers_cache: RefCell<Arc<[String]>>,
+    /// Throttled process working set memory sample `(last_sample_frame, mb)`.
+    pub(super) last_mem_sample: Cell<(i32, f64)>,
 
     // --- input / screen (set by the host application) -----------------------------------------------------------
     pub input_enabled: Cell<bool>,
@@ -283,6 +293,8 @@ impl Engine {
             camera_command_buffers: RefCell::new(FastMap::default()),
             pipeline_features: RefCell::new(Vec::new()),
             pipeline_asset_cache: RefCell::new(None),
+            sorting_layers_cache: RefCell::new(Arc::from([])),
+            last_mem_sample: Cell::new((-1000, 0.0)),
             input_enabled: Cell::new(true),
             input_origin: Cell::new(Vec2::new(0.0, 0.0)),
             input_scale: Cell::new(1.0),
@@ -610,35 +622,67 @@ impl Engine {
         self.camera_command_buffers.borrow().get(&camera).cloned().unwrap_or_default()
     }
 
+    /// Shared `Arc<[String]>` copy of `ProjectSettings::sorting_layers` (zero per-frame heap allocation when unchanged).
+    pub fn sorting_layers_arc(&self) -> Arc<[String]> {
+        let settings = self.settings.borrow();
+        let mut cache = self.sorting_layers_cache.borrow_mut();
+        if cache.as_ref() != settings.sorting_layers.as_slice() {
+            *cache = Arc::from(settings.sorting_layers.as_slice());
+        }
+        cache.clone()
+    }
+
     /// Loads and caches the active `.rpipeline` asset configured in `ProjectSettings::render_pipeline`.
+    /// Avoids per-frame disk `stat` syscalls while `AssetDatabase::version()` and the configured ref are unchanged.
     pub fn active_pipeline_asset(&self) -> Option<Arc<zengine_render::RenderPipelineAsset>> {
         let r = self.settings.borrow().render_pipeline.clone();
         if r.is_empty() {
             return None;
         }
-        let rel = self.db.borrow().path_from_ref(&r);
-        let rel = if rel.is_empty() { r.clone() } else { rel };
-        let abs = self.db.borrow().absolute_path(&rel);
+        let db_ver = self.db.borrow().version();
+        if let Some((cached_raw, _, cached_db_ver, _, asset)) = self.pipeline_asset_cache.borrow().as_ref()
+            && *cached_raw == r
+            && *cached_db_ver == db_ver
+        {
+            return asset.clone();
+        }
+        let (rel, abs) = {
+            let db = self.db.borrow();
+            let resolved = db.path_from_ref(&r);
+            let rel = if resolved.is_empty() { r.clone() } else { resolved };
+            let abs = db.absolute_path(&rel);
+            (rel, abs)
+        };
         let stamp = zengine_core::files::file_stamp(&abs);
-        if let Some((cached_ref, cached_stamp, asset)) = self.pipeline_asset_cache.borrow().as_ref()
-            && *cached_ref == rel
+        if let Some((_, cached_rel, _, cached_stamp, asset)) = self.pipeline_asset_cache.borrow().as_ref()
+            && *cached_rel == rel
             && *cached_stamp == stamp
         {
-            return Some(asset.clone());
+            let cloned = asset.clone();
+            *self.pipeline_asset_cache.borrow_mut() = Some((r, rel, db_ver, stamp, cloned.clone()));
+            return cloned;
         }
-        let text = zengine_core::files::read_text_file(&abs).ok()?;
-        let json: zengine_core::Json = serde_json::from_str(&text).ok()?;
-        let parsed = Arc::new(zengine_render::RenderPipelineAsset::from_json(&json)?);
-        *self.pipeline_asset_cache.borrow_mut() = Some((rel, stamp, parsed.clone()));
-        Some(parsed)
+        let parsed = zengine_core::files::read_text_file(&abs)
+            .ok()
+            .and_then(|text| serde_json::from_str::<zengine_core::Json>(&text).ok())
+            .and_then(|json| zengine_render::RenderPipelineAsset::from_json(&json))
+            .map(Arc::new);
+        *self.pipeline_asset_cache.borrow_mut() = Some((r, rel, db_ver, stamp, parsed.clone()));
+        parsed
     }
 
-    /// Effective `RenderConfig` and global renderer feature command buffers for views this frame.
-    pub fn effective_pipeline(&self) -> (zengine_render::RenderConfig, Vec<(CameraEvent, Arc<CommandBuffer>)>) {
+    /// Effective `RenderConfig`, global renderer feature command buffers, and active `.rpipeline` asset in one lookup.
+    pub fn effective_pipeline_with_asset(&self) -> EffectivePipeline {
         let asset = self.active_pipeline_asset();
         let cfg = self.settings.borrow().effective_render_config(asset.as_deref());
         let mut features = asset.as_ref().map_or_else(Vec::new, |a| a.feature_command_buffers());
         features.extend(self.pipeline_features.borrow().iter().cloned());
+        (cfg, features, asset)
+    }
+
+    /// Effective `RenderConfig` and global renderer feature command buffers for views this frame.
+    pub fn effective_pipeline(&self) -> (zengine_render::RenderConfig, Vec<(CameraEvent, Arc<CommandBuffer>)>) {
+        let (cfg, features, _) = self.effective_pipeline_with_asset();
         (cfg, features)
     }
 }
