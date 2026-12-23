@@ -732,7 +732,7 @@ impl Engine {
             }
             if a2 {
                 zengine_tilemap::update_tilemap_colliders(&db, &mut scene);
-                self.physics_2d.borrow_mut().step(&mut scene, fixed, &mut events);
+                self.physics_2d.borrow_mut().step_for_scripts(&mut scene, fixed, &mut events);
             }
         }
         if self.scripts.ready() && !events.is_empty() {

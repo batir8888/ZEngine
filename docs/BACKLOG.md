@@ -57,13 +57,6 @@
 
 ## Симуляция: физика, анимация, ткань, навигация и тайлмапы
 
-### F-1. Физика 3D и 2D (`zengine-physics`)
-
-Статус: открыто.
-
-- **F-1.1.** Переработать синк, события и многопоточность 2D-физики (`zengine-physics/src/world2d.rs`, `Impl::signature`/`sync`/`collect_events`/`sync_joints`/`step`, стр. 100–136, 216–224, 344–350, 541–566, 720–817, 1072–1170, 1305–1324; `Cargo.toml:15-16`): заменить по-шаговое `Debug`-форматирование `write!(h, "{x:?}")` и безусловный `pose_of` на dirty/version-трекинг; заменить `BTreeMap` scratch в `collect_events` на `HashMap` (сейчас `BTreeMap::clear()` переаллоцирует все узлы каждый шаг) и не слать `CollisionStay`/`TriggerStay` через FFI для покоящихся пар без подписчиков; включить `"parallel"` в `rapier2d`, пропускать сброс сил при их отсутствии, убрать аллокации `Vec` внутри `Hooks::modify_solver_contacts` и заменить O(V³) `triangulate`.
-- **F-1.2.** Ускорить 3D-физику (`zengine-physics/src/world3d.rs`, `sync_bodies`/`collider_shape`/`remove_body`/`step`/`cast_all`/`overlap`/`move_character`, стр. 111–125, 305–350, 402–529, 807–908, 1170–1284, 1402–1627): отвязать `sync_bodies` от глобальной `scene.active_version()` (сейчас спавн VFX/UI запускает O(N log N) перепроверку, клонирование `MeshCollider::mesh: String` и сброс `seen_version` у всех тел); добавить кэш `SharedShape` для `TriMesh`/`convex_hull`; пропускать спящие динамические тела в `step()`; убрать единый `Mutex` в параллельном `Collector`; убрать O(K × (P + J)) в `remove_body`, до 1024× повторных `cast_shape` в `cast_all` и аллокации в `move_character`.
-
 ### F-2. Анимация и риг персонажей (`zengine-anim`)
 
 Статус: открыто.

@@ -13,7 +13,7 @@ zengine-scene.workspace = true
 zengine-assets.workspace = true
 serde_json.workspace = true
 rapier3d = { workspace = true, features = ["parallel"] }
-rapier2d.workspace = true
+rapier2d = { workspace = true, features = ["parallel"] }
 
 [dev-dependencies]
 tempfile.workspace = true

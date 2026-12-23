@@ -8,7 +8,8 @@
 //! The scene stays the source of truth: every step pushes moved transforms and changed components into Rapier
 //! (rebuilding a collider when its signature changes) and writes dynamic and kinematic bodies back.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 use rapier2d::dynamics::{
     GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, LockedAxes, MotorModel, RigidBody, RigidBodyActivation,
@@ -26,12 +27,13 @@ use rapier2d::pipeline::{
     ActiveHooks, ContactModificationContext, PairFilterContext, PhysicsHooks, PhysicsWorld as RapierWorld, QueryFilter,
 };
 use rapier2d::prelude::{Ray, SpringCoefficients};
-use zengine_core::ObjectId;
+use rapier2d::rayon::{ThreadPool, ThreadPoolBuilder};
+use zengine_core::{FastMap, Json, ObjectId};
 use zengine_math::{DEG2RAD, Quat, RAD2DEG, Vec2, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{
-    AreaEffector2D, BuoyancyEffector2D, COLLIDER2D_FAMILY, Collider2DRef, JOINT2D_FAMILY, Joint2DRef,
-    PlatformEffector2D, PointEffector2D, Rigidbody2D, SurfaceEffector2D, points2d,
+    AreaEffector2D, BuoyancyEffector2D, COLLIDER2D_FAMILY, Collider2DBase, Collider2DRef, JOINT2D_FAMILY, Joint2DRef,
+    PlatformEffector2D, PointEffector2D, Rigidbody2D, ScriptComponent, SurfaceEffector2D, points2d,
 };
 
 use crate::{CollisionMatrix, ForceMode, PhysicsEvent, PhysicsEventKind, scale_changed};
@@ -97,40 +99,102 @@ fn angle_delta(a: f32, b: f32) -> f32 {
 }
 
 /// Ear clipping for concave polygons (counter-clockwise result triangles).
+/// Maintains a doubly linked vertex ring and tracks reflex vertices explicitly so each clip is O(R) instead of O(V^2),
+/// bringing total work from O(V^3) down to O(V * R) <= O(V^2) with no per-ear heap shifts or fixed step cap.
 fn triangulate(mut pts: Vec<Vec2>) -> Vec<[Vec2; 3]> {
     let mut out = Vec::new();
-    if pts.len() < 3 {
+    let n = pts.len();
+    if n < 3 {
         return out;
     }
-    let area: f32 = (0..pts.len())
+    let area: f32 = (0..n)
         .map(|i| {
-            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
             a.x * b.y - b.x * a.y
         })
         .sum();
     if area < 0.0 {
         pts.reverse();
     }
-    let cross = |a: Vec2, b: Vec2, c: Vec2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-    let mut guard = 0;
-    while pts.len() > 3 && guard < 1000 {
-        guard += 1;
-        let n = pts.len();
-        let ear = (0..n).find(|&i| {
-            let (a, b, c) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
-            if cross(a, b, c) <= 1e-7 {
-                return false; // reflex
-            }
-            !pts.iter().any(|&p| {
-                p != a && p != b && p != c && cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0
-            })
-        });
-        let Some(i) = ear else { break };
-        out.push([pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]]);
-        pts.remove(i);
-    }
-    if pts.len() == 3 {
+    if n == 3 {
         out.push([pts[0], pts[1], pts[2]]);
+        return out;
+    }
+    #[inline]
+    fn cross(a: Vec2, b: Vec2, c: Vec2) -> f32 {
+        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    }
+
+    let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { n - 1 } else { i - 1 }).collect();
+    let mut next: Vec<usize> = (0..n).map(|i| if i + 1 == n { 0 } else { i + 1 }).collect();
+    let mut alive = vec![true; n];
+    let mut is_reflex = vec![false; n];
+    let mut reflex_list: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if cross(pts[prev[i]], pts[i], pts[next[i]]) <= 1e-7 {
+            is_reflex[i] = true;
+            reflex_list.push(i);
+        }
+    }
+
+    let is_ear =
+        |i: usize, prev: &[usize], next: &[usize], alive: &[bool], is_reflex: &[bool], reflex_list: &[usize]| -> bool {
+            if is_reflex[i] {
+                return false;
+            }
+            let (pi, ni) = (prev[i], next[i]);
+            let (a, b, c) = (pts[pi], pts[i], pts[ni]);
+            let min_x = a.x.min(b.x).min(c.x);
+            let max_x = a.x.max(b.x).max(c.x);
+            let min_y = a.y.min(b.y).min(c.y);
+            let max_y = a.y.max(b.y).max(c.y);
+            for &r in reflex_list {
+                if !alive[r] || !is_reflex[r] || r == pi || r == i || r == ni {
+                    continue;
+                }
+                let p = pts[r];
+                if p.x < min_x || p.x > max_x || p.y < min_y || p.y > max_y {
+                    continue;
+                }
+                if p != a && p != b && p != c && cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0
+                {
+                    return false;
+                }
+            }
+            true
+        };
+
+    out.reserve(n - 2);
+    let mut remaining = n;
+    let mut cur = 0usize;
+    let mut skipped = 0usize;
+    while remaining > 3 && skipped < remaining {
+        if is_ear(cur, &prev, &next, &alive, &is_reflex, &reflex_list) {
+            let (pi, ni) = (prev[cur], next[cur]);
+            out.push([pts[pi], pts[cur], pts[ni]]);
+            alive[cur] = false;
+            next[pi] = ni;
+            prev[ni] = pi;
+            remaining -= 1;
+            skipped = 0;
+            for neighbor in [pi, ni] {
+                let now_reflex = cross(pts[prev[neighbor]], pts[neighbor], pts[next[neighbor]]) <= 1e-7;
+                if now_reflex && !is_reflex[neighbor] {
+                    reflex_list.push(neighbor);
+                }
+                is_reflex[neighbor] = now_reflex;
+            }
+            cur = ni;
+        } else {
+            cur = next[cur];
+            skipped += 1;
+        }
+    }
+    if remaining == 3 {
+        let a = cur;
+        let b = next[a];
+        let c = next[b];
+        out.push([pts[a], pts[b], pts[c]]);
     }
     out
 }
@@ -214,15 +278,30 @@ impl PhysicsHooks for Hooks {
     }
 
     fn modify_solver_contacts(&self, ctx: &mut ContactModificationContext) {
+        if self.platforms.is_empty() && self.surfaces.is_empty() {
+            return;
+        }
         let sides = [(ctx.collider1, 1.0f32), (ctx.collider2, -1.0f32)];
-        // The platform's up direction (its collider's local +Y in the world).
-        let up = |h: ColliderHandle| ctx.colliders.get(h).map(|c| c.rotation() * Vector::new(0.0, 1.0));
-        let platform: Vec<(f32, Vector, f32)> =
-            sides.iter().filter_map(|&(h, side)| Some((side, up(h)?, *self.platforms.get(&h)?))).collect();
-        let surface: Vec<(f32, f32)> =
-            sides.iter().filter_map(|&(h, side)| Some((side, *self.surfaces.get(&h)?))).collect();
+        let mut platform: [Option<(f32, Vector, f32)>; 2] = [None; 2];
+        let mut surface: [Option<(f32, f32)>; 2] = [None; 2];
+        let mut any = false;
+        for (idx, &(h, side)) in sides.iter().enumerate() {
+            if let Some(&cos_half) = self.platforms.get(&h)
+                && let Some(c) = ctx.colliders.get(h)
+            {
+                platform[idx] = Some((side, c.rotation() * Vector::new(0.0, 1.0), cos_half));
+                any = true;
+            }
+            if let Some(&speed) = self.surfaces.get(&h) {
+                surface[idx] = Some((side, speed));
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
         let Some(m) = ctx.rigid_mut() else { return };
-        for (side, up, cos_half) in platform {
+        for (side, up, cos_half) in platform.into_iter().flatten() {
             // The manifold normal points from collider 1 to collider 2: flip it to point away from the platform.
             let n = *m.normal * side;
             let ok = n.dot(up) >= cos_half - 1e-3;
@@ -251,7 +330,7 @@ impl PhysicsHooks for Hooks {
                 }
             }
         }
-        for (side, speed) in surface {
+        for (side, speed) in surface.into_iter().flatten() {
             // Box2D's tangent speed: along the right perpendicular of the normal pointing away from the surface.
             let n = *m.normal * side;
             let t = Vector::new(n.y, -n.x);
@@ -279,6 +358,7 @@ struct BodyRec {
     curr_angle: f32,
     written_pos: Vec2,
     written_angle: f32,
+    seen_version: u32,
     mass_dirty: bool,
     seen: bool,
 }
@@ -292,27 +372,86 @@ struct ShapeRec {
     signature: u64,
     /// World scale the shapes were built with (compared with a tolerance: see [`scale_changed`]).
     scale: Vec2,
+    cached_pose: Option<Pose2D>,
+    cached_body_pose: Option<Pose2D>,
+    seen_tf_version: u32,
+    seen_body_tf_version: u32,
     include_layers: u32,
     exclude_layers: u32,
     seen: bool,
 }
 
-/// FNV-1a over formatted text (`write!` into it hashes without allocating).
-struct SigHash(u64);
+const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+const HASH_PRIME: u64 = 0x0100_0000_01b3;
 
-impl Default for SigHash {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
+#[inline]
+fn hash_u(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(HASH_PRIME)
+}
+#[inline]
+fn hash_f(h: u64, v: f32) -> u64 {
+    hash_u(h, if v == 0.0 { 0 } else { v.to_bits() as u64 })
+}
+#[inline]
+fn hash_base2d(mut h: u64, b: &Collider2DBase) -> u64 {
+    h = hash_f(h, b.offset.x);
+    h = hash_f(h, b.offset.y);
+    h = hash_u(h, u64::from(b.is_trigger));
+    h = hash_u(h, u64::from(b.used_by_effector));
+    h = hash_u(h, u64::from(b.used_by_composite));
+    h = hash_f(h, b.friction);
+    h = hash_f(h, b.bounciness);
+    h = hash_u(h, b.include_layers as u32 as u64);
+    hash_u(h, b.exclude_layers as u32 as u64)
+}
+fn hash_json(mut h: u64, j: &Json) -> u64 {
+    match j {
+        Json::Null => hash_u(h, 0),
+        Json::Bool(b) => hash_u(h, 1 + u64::from(*b)),
+        Json::Number(n) => hash_u(h, n.as_f64().map_or(0, f64::to_bits)),
+        Json::String(s) => {
+            h = hash_u(h, 3);
+            for &b in s.as_bytes() {
+                h = hash_u(h, b as u64);
+            }
+            h
+        }
+        Json::Array(a) => {
+            h = hash_u(h, 4 ^ (a.len() as u64));
+            for item in a {
+                h = hash_json(h, item);
+            }
+            h
+        }
+        Json::Object(o) => {
+            h = hash_u(h, 5 ^ (o.len() as u64));
+            for (k, v) in o {
+                for &b in k.as_bytes() {
+                    h = hash_u(h, b as u64);
+                }
+                h = hash_json(h, v);
+            }
+            h
+        }
     }
 }
 
-impl std::fmt::Write for SigHash {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        for &b in s.as_bytes() {
-            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0100_0000_01b3);
-        }
-        Ok(())
-    }
+/// Awake bodies threshold from which a 2D step uses the worker pool (matches 3D).
+const PARALLEL_BODIES_2D: usize = 256;
+
+fn worker_pool_2d() -> Option<Arc<ThreadPool>> {
+    static POOL: OnceLock<Option<Arc<ThreadPool>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = (std::thread::available_parallelism().map_or(1, |n| n.get()) / 2).min(4);
+        let pool = ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("physics2d-{i}"));
+        if n >= 2 { pool.build().ok().map(Arc::new) } else { None }
+    })
+    .clone()
+}
+
+thread_local! {
+    static LOCAL_POOL_2D: Option<Arc<ThreadPool>> =
+        ThreadPoolBuilder::new().num_threads(1).use_current_thread().build().ok().map(Arc::new);
 }
 
 struct JointRec {
@@ -341,13 +480,16 @@ struct Impl {
     shapes: HashMap<ObjectId, ShapeRec>, // by collider component
     joints: HashMap<ObjectId, JointRec>, // by joint component
     /// (collider, collider) -> touching shape pairs, from the last step (keys ordered by component id).
-    contacts: BTreeMap<(ObjectId, ObjectId), Touch>,
+    contacts: FastMap<(ObjectId, ObjectId), Touch>,
     /// (sensor collider, visitor collider) -> overlapping shape pairs, from the last step.
-    sensor_overlaps: BTreeMap<(ObjectId, ObjectId), Touch>,
+    sensor_overlaps: FastMap<(ObjectId, ObjectId), Touch>,
     /// Reusable scratch maps for `step()` / `collect_events()` (avoids per-step allocations).
     before_vel: HashMap<RigidBodyHandle, Vector>,
-    next_contacts: BTreeMap<(ObjectId, ObjectId), Touch>,
-    next_sensors: BTreeMap<(ObjectId, ObjectId), Touch>,
+    next_contacts: FastMap<(ObjectId, ObjectId), Touch>,
+    next_sensors: FastMap<(ObjectId, ObjectId), Touch>,
+    live_joints_scratch: HashSet<ObjectId>,
+    /// Set when a force/torque was applied since the last step (skips per-body reset when false).
+    forces: bool,
     // Active Rigidbody2D, Collider2D and Joint2D components (object order), rebuilt when the scene's structure or
     // an object's active state changes instead of scanning every object on every step.
     lists_version: u64,
@@ -484,6 +626,7 @@ impl Impl {
                     curr_angle: p.angle,
                     written_pos: p.p,
                     written_angle: p.angle,
+                    seen_version: scene.transform(go).version(),
                     mass_dirty: true,
                     seen: false,
                 },
@@ -535,34 +678,75 @@ impl Impl {
         }
     }
 
-    /// Identifies everything a collider's Rapier shapes are built from but the scale (`pc` is the collider's pose);
-    /// a change rebuilds them. A hash of the formatted values (checked for every collider every step: no string is
-    /// built).
-    fn signature(scene: &Scene, c: Collider2DRef, pc: &Pose2D, go: ObjectId, body_go: ObjectId) -> u64 {
-        use std::fmt::Write as _;
+    /// Identifies everything a collider's Rapier shapes are built from except scale (`pc` is the collider's pose,
+    /// `pb` is its body's pose when `body_go != go`); direct binary FNV-1a with zero `fmt::Debug` overhead.
+    fn signature(
+        scene: &Scene,
+        c: Collider2DRef,
+        pc: &Pose2D,
+        pb: Option<&Pose2D>,
+        go: ObjectId,
+        body_go: ObjectId,
+    ) -> u64 {
         let layer = scene.get(go).map_or(0, |g| g.layer);
-        let mut h = SigHash::default();
-        let _ = match c {
-            Collider2DRef::Box(x) => write!(h, "{x:?}"),
-            Collider2DRef::Circle(x) => write!(h, "{x:?}"),
-            Collider2DRef::Capsule(x) => write!(h, "{x:?}"),
-            Collider2DRef::Polygon(x) => write!(h, "{x:?}"),
-            Collider2DRef::Edge(x) => write!(h, "{x:?}"),
-            // The cells are summed up by the shape key (zengine_tilemap::update_tilemap_colliders).
-            Collider2DRef::Tilemap(x) => write!(h, "{:?}|tm{}", x.base, x.shape_key),
-        };
-        let _ = write!(h, "|{body_go}|{layer}");
-        if body_go != go {
-            let pb = pose_of(scene, body_go);
-            let _ = write!(h, "|{:.4},{:.4},{:.4}", pc.p.x - pb.p.x, pc.p.y - pb.p.y, pc.angle - pb.angle);
+        let mut h = hash_base2d(HASH_SEED, c.base());
+        match c {
+            Collider2DRef::Box(x) => {
+                h = hash_u(h, 1);
+                h = hash_f(h, x.size.x);
+                h = hash_f(h, x.size.y);
+                h = hash_f(h, x.edge_radius);
+            }
+            Collider2DRef::Circle(x) => {
+                h = hash_u(h, 2);
+                h = hash_f(h, x.radius);
+            }
+            Collider2DRef::Capsule(x) => {
+                h = hash_u(h, 3);
+                h = hash_f(h, x.size.x);
+                h = hash_f(h, x.size.y);
+                h = hash_u(h, x.direction as u32 as u64);
+            }
+            Collider2DRef::Polygon(x) => {
+                h = hash_u(h, 4);
+                h = hash_json(h, &x.points);
+            }
+            Collider2DRef::Edge(x) => {
+                h = hash_u(h, 5);
+                h = hash_f(h, x.edge_radius);
+                h = hash_json(h, &x.points);
+            }
+            Collider2DRef::Tilemap(x) => {
+                h = hash_u(h, 6);
+                for &b in x.shape_key.as_bytes() {
+                    h = hash_u(h, b as u64);
+                }
+            }
         }
-        if let Some(se) = scene.find_component::<SurfaceEffector2D>(go) {
-            let _ = write!(h, "|{:?}{}", scene.get_as::<SurfaceEffector2D>(se), component_enabled(scene, se));
+        h = hash_u(h, body_go as u64);
+        h = hash_u(h, layer as u32 as u64);
+        if body_go != go
+            && let Some(pb) = pb
+        {
+            let q = |v: f32| (v * 1e4).round() as i64 as u64;
+            h = hash_u(h, q(pc.p.x - pb.p.x));
+            h = hash_u(h, q(pc.p.y - pb.p.y));
+            h = hash_u(h, q(pc.angle - pb.angle));
         }
-        if let Some(pe) = scene.find_component::<PlatformEffector2D>(go) {
-            let _ = write!(h, "|{:?}{}", scene.get_as::<PlatformEffector2D>(pe), component_enabled(scene, pe));
+        if let Some(se) = scene.find_component::<SurfaceEffector2D>(go)
+            && let Some(c) = scene.get_as::<SurfaceEffector2D>(se)
+        {
+            h = hash_u(h, 0x5E00 | u64::from(component_enabled(scene, se)));
+            h = hash_f(h, c.speed);
         }
-        h.0
+        if let Some(pe) = scene.find_component::<PlatformEffector2D>(go)
+            && let Some(c) = scene.get_as::<PlatformEffector2D>(pe)
+        {
+            h = hash_u(h, 0x5F00 | u64::from(component_enabled(scene, pe)));
+            h = hash_u(h, u64::from(c.use_one_way));
+            h = hash_f(h, c.surface_arc);
+        }
+        h
     }
 
     fn build_shapes(&mut self, scene: &Scene, comp: ObjectId, c: Collider2DRef) {
@@ -748,10 +932,34 @@ impl Impl {
             if !self.bodies.get(&owner).is_some_and(|b| b.seen) {
                 self.ensure_body(scene, owner, None);
             }
-            let pc = pose_of(scene, go);
-            let sig = Self::signature(scene, c, &pc, go, owner);
+            let tf_ver = scene.transform(go).version();
+            let body_tf_ver = if owner != go { scene.transform(owner).version() } else { tf_ver };
             let rec = self.shapes.entry(id).or_default();
             rec.seen = true;
+            let pc = match rec.cached_pose {
+                Some(p) if rec.seen_tf_version == tf_ver && rec.go == go => p,
+                _ => {
+                    let p = pose_of(scene, go);
+                    rec.cached_pose = Some(p);
+                    rec.seen_tf_version = tf_ver;
+                    p
+                }
+            };
+            let pb = if owner != go {
+                let p = match rec.cached_body_pose {
+                    Some(p) if rec.seen_body_tf_version == body_tf_ver && rec.body_go == owner => p,
+                    _ => {
+                        let p = pose_of(scene, owner);
+                        rec.cached_body_pose = Some(p);
+                        rec.seen_body_tf_version = body_tf_ver;
+                        p
+                    }
+                };
+                Some(p)
+            } else {
+                None
+            };
+            let sig = Self::signature(scene, c, &pc, pb.as_ref(), go, owner);
             if rec.signature == sig
                 && rec.body_go == owner
                 && !scale_changed(rec.scale.x, pc.scale.x)
@@ -790,11 +998,16 @@ impl Impl {
             self.world.remove_body(br.handle);
         }
         self.update_mass(scene);
-        // Transforms moved by scripts or the editor since the last step.
+        // Transforms moved by scripts or the editor since the last step (skip unchanged transform versions).
         for (&go, br) in self.bodies.iter_mut() {
             if !scene.is_alive(go) || (!self.tuning.auto_sync_transforms && br.body_type == 0) {
                 continue;
             }
+            let ver = scene.transform(go).version();
+            if ver == br.seen_version {
+                continue;
+            }
+            br.seen_version = ver;
             let p = pose_of(scene, go);
             let moved = len(p.p - br.written_pos) > 1e-5 || angle_delta(p.angle, br.written_angle).abs() > 1e-5;
             if !moved {
@@ -843,7 +1056,11 @@ impl Impl {
     }
 
     fn sync_joints(&mut self, scene: &Scene) {
-        let mut live = HashSet::new();
+        if self.active_joints.is_empty() && self.joints.is_empty() {
+            return;
+        }
+        let mut live = std::mem::take(&mut self.live_joints_scratch);
+        live.clear();
         let joints = std::mem::take(&mut self.active_joints);
         for &id in &joints {
             let Some(entry) = scene.component(id) else { continue };
@@ -968,14 +1185,17 @@ impl Impl {
             self.joints.insert(id, JointRec { handle, helper });
         }
         self.active_joints = joints;
-        let dead: Vec<ObjectId> = self.joints.keys().filter(|id| !live.contains(*id)).copied().collect();
-        for id in dead {
-            let Some(rec) = self.joints.remove(&id) else { continue };
-            self.world.impulse_joints.remove(rec.handle, true);
-            if let Some(h) = rec.helper {
-                self.world.remove_body(h);
+        if self.joints.len() > live.len() {
+            let dead: Vec<ObjectId> = self.joints.keys().filter(|id| !live.contains(*id)).copied().collect();
+            for id in dead {
+                let Some(rec) = self.joints.remove(&id) else { continue };
+                self.world.impulse_joints.remove(rec.handle, true);
+                if let Some(h) = rec.helper {
+                    self.world.remove_body(h);
+                }
             }
         }
+        self.live_joints_scratch = live;
     }
 
     fn apply_effectors(&mut self, scene: &Scene) {
@@ -1011,6 +1231,7 @@ impl Impl {
                 if a.linear_drag > 0.0 {
                     body.add_force(-vel * a.linear_drag * mass, true);
                 }
+                self.forces = true;
             }
             if let Some(pe) = enabled_component::<PointEffector2D>(scene, eg) {
                 let d = f(body.center_of_mass()) - ep.p;
@@ -1023,6 +1244,7 @@ impl Impl {
                         _ => 1.0,
                     };
                 body.add_force(v(dir * mag), true);
+                self.forces = true;
             }
             if let Some(bu) = enabled_component::<BuoyancyEffector2D>(scene, eg)
                 && let Some(aabb) = aabb
@@ -1040,6 +1262,7 @@ impl Impl {
                 body.add_force(-gravity * (bu.density * area), true);
                 body.add_force(-vel * (bu.linear_drag * mass * submerged), true);
                 body.add_torque(-body.angvel() * bu.angular_drag * mass * submerged, true);
+                self.forces = true;
             }
         }
     }
@@ -1051,7 +1274,11 @@ impl Impl {
             if br.body_type == 2 || !scene.is_alive(go) {
                 continue;
             }
-            let pose = self.world.bodies[br.handle].position();
+            let body = &self.world.bodies[br.handle];
+            if body.is_sleeping() {
+                continue;
+            }
+            let pose = body.position();
             let (p, a) = (f(pose.translation), pose.rotation.angle());
             br.curr_pos = p;
             br.curr_angle = a;
@@ -1063,13 +1290,41 @@ impl Impl {
             scene.set_world_pose(go, Vec3::new(p.x, p.y, cur.z), Quat::euler(Vec3::new(e.x, e.y, a * RAD2DEG)));
             br.written_pos = p;
             br.written_angle = a;
+            br.seen_version = scene.transform(go).version();
         }
+    }
+
+    /// Returns whether either object of a pair has an active script listening to `phys_bit`.
+    fn pair_listens_stay(scene: &Scene, a: ObjectId, b: ObjectId, phys_bit: i32) -> bool {
+        for go_id in [a, b] {
+            let Some(go) = scene.get(go_id) else { continue };
+            for &c in go.components() {
+                if let Some(entry) = scene.component(c)
+                    && entry.enabled
+                    && let Some(sc) = entry.data.downcast_ref::<ScriptComponent>()
+                    && sc.created
+                    && sc.awoken
+                    && sc.managed_handle != 0
+                    && (sc.message_mask & phys_bit != 0)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Enter / exit events: the touching collider pairs after this step against the ones after the last.
     /// `before`: the bodies' velocities before the step (a new contact reports the approach speed, not what is left
-    /// after the solver resolved it).
-    fn collect_events(&mut self, events: &mut Vec<PhysicsEvent>, before: &HashMap<RigidBodyHandle, Vector>) {
+    /// after the solver resolved it). When `filter_stay_by_scripts` is true, `CollisionStay`/`TriggerStay` events are
+    /// skipped for pairs where neither object has a script listening for that callback.
+    fn collect_events(
+        &mut self,
+        scene: &Scene,
+        events: &mut Vec<PhysicsEvent>,
+        before: &HashMap<RigidBodyHandle, Vector>,
+        filter_stay_by_scripts: bool,
+    ) {
         let comp_of = |c: &Collider| c.user_data as ObjectId;
         let mut contacts = std::mem::take(&mut self.next_contacts);
         contacts.clear();
@@ -1139,10 +1394,15 @@ impl Impl {
         let shapes = &self.shapes;
         // Exits only while both colliders still exist (removed ones end silently, like Box2D's destroyed shapes).
         let alive = |k: &(ObjectId, ObjectId)| shapes.contains_key(&k.0) && shapes.contains_key(&k.1);
+        const COL_STAY_2D_BIT: i32 = 1 << 18;
+        const TRIG_STAY_2D_BIT: i32 = 1 << 19;
+        let has_any_scripts = !filter_stay_by_scripts || !scene.view::<ScriptComponent>().is_empty();
         for (k, t) in &contacts {
             if !self.contacts.contains_key(k) {
                 events.push(ev(PhysicsEventKind::CollisionEnter, k, t));
-            } else {
+            } else if !filter_stay_by_scripts
+                || (has_any_scripts && Self::pair_listens_stay(scene, t.a, t.b, COL_STAY_2D_BIT))
+            {
                 events.push(ev(PhysicsEventKind::CollisionStay, k, t));
             }
         }
@@ -1158,7 +1418,9 @@ impl Impl {
         for (k, t) in &sensors {
             if !self.sensor_overlaps.contains_key(k) {
                 events.push(ev(PhysicsEventKind::TriggerEnter, k, t));
-            } else {
+            } else if !filter_stay_by_scripts
+                || (has_any_scripts && Self::pair_listens_stay(scene, t.a, t.b, TRIG_STAY_2D_BIT))
+            {
                 events.push(ev(PhysicsEventKind::TriggerStay, k, t));
             }
         }
@@ -1213,11 +1475,13 @@ impl Physics2DWorld {
             bodies: HashMap::new(),
             shapes: HashMap::new(),
             joints: HashMap::new(),
-            contacts: BTreeMap::new(),
-            sensor_overlaps: BTreeMap::new(),
+            contacts: FastMap::default(),
+            sensor_overlaps: FastMap::default(),
             before_vel: HashMap::new(),
-            next_contacts: BTreeMap::new(),
-            next_sensors: BTreeMap::new(),
+            next_contacts: FastMap::default(),
+            next_sensors: FastMap::default(),
+            live_joints_scratch: HashSet::new(),
+            forces: false,
             lists_version: u64::MAX,
             active_bodies: Vec::new(),
             active_colliders: Vec::new(),
@@ -1286,14 +1550,26 @@ impl Physics2DWorld {
 
     /// One fixed step: pushes moved transforms, steps, writes dynamic bodies back, appends contact / trigger events.
     pub fn step(&mut self, scene: &mut Scene, dt: f32, events: &mut Vec<PhysicsEvent>) {
+        self.step_inner(scene, dt, events, false);
+    }
+
+    /// Fixed step for Play Mode: omits `CollisionStay`/`TriggerStay` events when neither object has a listening script.
+    pub fn step_for_scripts(&mut self, scene: &mut Scene, dt: f32, events: &mut Vec<PhysicsEvent>) {
+        self.step_inner(scene, dt, events, true);
+    }
+
+    fn step_inner(&mut self, scene: &mut Scene, dt: f32, events: &mut Vec<PhysicsEvent>, filter_stay: bool) {
         let Some(imp) = &mut self.imp else { return };
         let t0 = std::time::Instant::now();
         imp.sync(scene);
         for br in imp.bodies.values_mut() {
             if br.body_type != 2 {
-                let pose = imp.world.bodies[br.handle].position();
-                br.prev_pos = f(pose.translation);
-                br.prev_angle = pose.rotation.angle();
+                let body = &imp.world.bodies[br.handle];
+                if !body.is_sleeping() {
+                    let pose = body.position();
+                    br.prev_pos = f(pose.translation);
+                    br.prev_angle = pose.rotation.angle();
+                }
             }
         }
         imp.apply_effectors(scene);
@@ -1313,19 +1589,24 @@ impl Physics2DWorld {
         }
         let t1 = std::time::Instant::now();
         {
+            let pool = (imp.world.islands.num_active_bodies() >= PARALLEL_BODIES_2D).then(worker_pool_2d).flatten();
+            imp.world.physics_pipeline.set_thread_pool(pool.or_else(|| LOCAL_POOL_2D.with(Clone::clone)));
             let Impl { world, hooks, .. } = &mut **imp;
             world.step_with_events(&*hooks, &());
         }
         let t2 = std::time::Instant::now();
-        // Box2D forces last one step; Rapier keeps them until reset.
-        for (_, b) in imp.world.bodies.iter_mut() {
-            if b.is_dynamic() {
-                b.reset_forces(false);
-                b.reset_torques(false);
+        // Box2D forces last one step; Rapier keeps them until reset (skip scan when no forces were applied).
+        if imp.forces {
+            imp.forces = false;
+            for (_, b) in imp.world.bodies.iter_mut() {
+                if b.is_dynamic() {
+                    b.reset_forces(false);
+                    b.reset_torques(false);
+                }
             }
         }
         imp.write_back(scene);
-        imp.collect_events(events, &before);
+        imp.collect_events(scene, events, &before, filter_stay);
         imp.before_vel = before;
         let t3 = std::time::Instant::now();
         self.stats.sync_in_ms = (t1 - t0).as_secs_f32() * 1000.0;
@@ -1361,6 +1642,7 @@ impl Physics2DWorld {
             scene.set_world_pose(go, Vec3::new(p.x, p.y, cur.z), Quat::euler(Vec3::new(e.x, e.y, a * RAD2DEG)));
             br.written_pos = p;
             br.written_angle = a;
+            br.seen_version = scene.transform(go).version();
         }
     }
 
@@ -1927,32 +2209,53 @@ impl Physics2DWorld {
 
     /// Force (lasts one step) or impulse; VelocityChange / Acceleration scale by the mass.
     pub fn add_force(&mut self, go: ObjectId, force: Vec2, mode: ForceMode) {
-        let Some(b) = self.body_mut(go) else { return };
+        let Some(imp) = self.imp.as_mut() else { return };
+        let Some(h) = imp.body_of(go) else { return };
+        let Some(b) = imp.world.bodies.get_mut(h) else { return };
         let m = b.mass();
         match mode {
-            ForceMode::Force => b.add_force(v(force), true),
+            ForceMode::Force => {
+                b.add_force(v(force), true);
+                imp.forces = true;
+            }
             ForceMode::Impulse => b.apply_impulse(v(force), true),
             ForceMode::VelocityChange => b.apply_impulse(v(force * m), true),
-            ForceMode::Acceleration => b.add_force(v(force * m), true),
+            ForceMode::Acceleration => {
+                b.add_force(v(force * m), true);
+                imp.forces = true;
+            }
         }
     }
 
     pub fn add_force_at_position(&mut self, go: ObjectId, force: Vec2, point: Vec2, mode: ForceMode) {
-        let Some(b) = self.body_mut(go) else { return };
+        let Some(imp) = self.imp.as_mut() else { return };
+        let Some(h) = imp.body_of(go) else { return };
+        let Some(b) = imp.world.bodies.get_mut(h) else { return };
         let m = b.mass();
         match mode {
-            ForceMode::Force => b.add_force_at_point(v(force), v(point), true),
+            ForceMode::Force => {
+                b.add_force_at_point(v(force), v(point), true);
+                imp.forces = true;
+            }
             ForceMode::Impulse => b.apply_impulse_at_point(v(force), v(point), true),
             ForceMode::VelocityChange => b.apply_impulse_at_point(v(force * m), v(point), true),
-            ForceMode::Acceleration => b.add_force_at_point(v(force * m), v(point), true),
+            ForceMode::Acceleration => {
+                b.add_force_at_point(v(force * m), v(point), true);
+                imp.forces = true;
+            }
         }
     }
 
     pub fn add_torque(&mut self, go: ObjectId, torque: f32, mode: ForceMode) {
-        let Some(b) = self.body_mut(go) else { return };
+        let Some(imp) = self.imp.as_mut() else { return };
+        let Some(h) = imp.body_of(go) else { return };
+        let Some(b) = imp.world.bodies.get_mut(h) else { return };
         match mode {
             ForceMode::Impulse | ForceMode::VelocityChange => b.apply_torque_impulse(torque, true),
-            ForceMode::Force | ForceMode::Acceleration => b.add_torque(torque, true),
+            ForceMode::Force | ForceMode::Acceleration => {
+                b.add_torque(torque, true);
+                imp.forces = true;
+            }
         }
     }
 

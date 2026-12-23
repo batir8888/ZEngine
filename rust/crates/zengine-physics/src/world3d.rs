@@ -6,11 +6,12 @@
 //! averaged (Box3D: geometric mean), the character controller is Rapier's (collide and slide, autostep), contact
 //! solving and sleeping follow Rapier's solver.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rapier3d::control::{CharacterAutostep, CharacterCollision, CharacterLength, KinematicCharacterController};
+use rapier3d::parry::bounding_volume::BoundingVolume;
 use rapier3d::parry::query::ShapeCastOptions;
 use rapier3d::pipeline::PhysicsWorld as RapierWorld;
 use rapier3d::prelude::{
@@ -22,13 +23,13 @@ use rapier3d::prelude::{
 };
 use rapier3d::rayon::{ThreadPool, ThreadPoolBuilder};
 use zengine_assets::{AssetDatabase, Mesh};
-use zengine_core::{ObjectId, log_warn};
+use zengine_core::{FastMap, ObjectId, log_warn};
 use zengine_math::{DEG2RAD, Quat, Vec3, cross, dot};
-use zengine_scene::Scene;
 use zengine_scene::components::{
     BoxCollider, COLLIDER_FAMILY, CapsuleCollider, CharacterController, ColliderBase, FixedJoint, HingeJoint,
     JOINT_FAMILY, JointBase, MeshCollider, MeshRenderer, Rigidbody, SphereCollider, SpringJoint, Terrain,
 };
+use zengine_scene::{Scene, StructureChange, SubtreeChange};
 
 use crate::{
     COLLISION_ABOVE, COLLISION_BELOW, COLLISION_SIDES, CollisionMatrix, ForceMode, PhysicsEvent, PhysicsEventKind,
@@ -133,19 +134,31 @@ fn enabled(scene: &Scene, cid: ObjectId) -> bool {
 
 // ---- signatures: anything that requires rebuilding a body ------------------------------------------
 
-/// Everything a body is built from but its world scale (compared with a tolerance: see [`scale_changed`]).
+/// Everything a body is built from except world scale (borrows components directly — no String clones).
 fn body_signature(scene: &Scene, go: ObjectId) -> u64 {
     let Some(obj) = scene.get(go) else { return 0 };
     let mut h = hash_u(HASH_SEED, obj.layer as u32 as u64);
+    let hash_col_base = |mut h: u64, cid: ObjectId, base: &ColliderBase| -> u64 {
+        h = hash_u(h, cid as u64);
+        h = hash_u(h, enabled(scene, cid) as u64);
+        for f in [base.center.x, base.center.y, base.center.z] {
+            h = hash_f(h, f);
+        }
+        h = hash_f(h, if base.is_trigger { 1.0 } else { 0.0 });
+        h = hash_f(h, base.friction);
+        hash_f(h, base.bounciness)
+    };
     for &cid in obj.components() {
-        if let Some(t) = scene.get_as::<Terrain>(cid) {
+        let Some(entry) = scene.component(cid) else { continue };
+        let data = &entry.data;
+        if let Some(t) = data.downcast_ref::<Terrain>() {
             h = hash_u(h, cid as u64);
             h = hash_u(h, t.revision as u64);
-            h = hash_u(h, enabled(scene, cid) as u64);
+            h = hash_u(h, entry.enabled as u64);
             for f in [t.size.x, t.size.y, t.size.z] {
                 h = hash_f(h, f);
             }
-        } else if let Some(rb) = scene.get_as::<Rigidbody>(cid) {
+        } else if let Some(rb) = data.downcast_ref::<Rigidbody>() {
             h = hash_u(h, cid as u64);
             h = hash_f(h, rb.mass);
             for b in [rb.is_kinematic, rb.freeze_rotation, rb.continuous] {
@@ -155,33 +168,24 @@ fn body_signature(scene: &Scene, go: ObjectId) -> u64 {
                 h = hash_f(h, if rb.freeze_position[i] { 1.0 } else { 0.0 });
                 h = hash_f(h, if rb.freeze_rotation_axis[i] { 1.0 } else { 0.0 });
             }
-        } else if let Some((base, shape)) = collider_of(scene, cid) {
-            h = hash_u(h, cid as u64);
-            h = hash_u(h, enabled(scene, cid) as u64);
-            for f in [base.center.x, base.center.y, base.center.z] {
+        } else if let Some(b) = data.downcast_ref::<BoxCollider>() {
+            h = hash_col_base(h, cid, &b.base);
+            for f in [b.size.x, b.size.y, b.size.z] {
                 h = hash_f(h, f);
             }
-            h = hash_f(h, if base.is_trigger { 1.0 } else { 0.0 });
-            h = hash_f(h, base.friction);
-            h = hash_f(h, base.bounciness);
-            match shape {
-                ColShape::Box(s) => {
-                    for f in [s.x, s.y, s.z] {
-                        h = hash_f(h, f);
-                    }
-                }
-                ColShape::Sphere(r) => h = hash_f(h, r),
-                ColShape::Capsule(r, height) => {
-                    h = hash_f(h, r);
-                    h = hash_f(h, height);
-                }
-                ColShape::Mesh(mesh, convex) => {
-                    for b in mesh.bytes() {
-                        h = hash_u(h, b as u64);
-                    }
-                    h = hash_f(h, if convex { 1.0 } else { 0.0 });
-                }
+        } else if let Some(s) = data.downcast_ref::<SphereCollider>() {
+            h = hash_col_base(h, cid, &s.base);
+            h = hash_f(h, s.radius);
+        } else if let Some(c) = data.downcast_ref::<CapsuleCollider>() {
+            h = hash_col_base(h, cid, &c.base);
+            h = hash_f(h, c.radius);
+            h = hash_f(h, c.height);
+        } else if let Some(m) = data.downcast_ref::<MeshCollider>() {
+            h = hash_col_base(h, cid, &m.base);
+            for b in m.mesh.bytes() {
+                h = hash_u(h, b as u64);
             }
+            h = hash_f(h, if m.convex { 1.0 } else { 0.0 });
         }
     }
     h
@@ -271,6 +275,8 @@ struct CharInfo {
     /// Kinematic body with a sensor capsule: overlap events + queries.
     body: RigidBodyHandle,
     collider: ColliderHandle,
+    /// Cached capsule shape reused across `move_character` calls without heap allocation.
+    shape: SharedShape,
     /// Capsule centre.
     pos: Vec3,
     /// Capsule centre relative to the transform origin.
@@ -306,8 +312,27 @@ struct ContactRecord {
     point: Vec3,
 }
 
-#[derive(Default)]
-struct Collector(Mutex<Vec<ContactRecord>>);
+const COLLECTOR_SHARDS: usize = 16;
+static NEXT_THREAD_SLOT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static THREAD_SLOT: usize = NEXT_THREAD_SLOT.fetch_add(1, Ordering::Relaxed) & (COLLECTOR_SHARDS - 1);
+}
+
+/// Sharded collision event collector: each worker thread appends into its own shard, avoiding single-mutex contention
+/// during parallel narrow-phase.
+struct Collector([Mutex<Vec<ContactRecord>>; COLLECTOR_SHARDS]);
+
+impl Default for Collector {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| Mutex::new(Vec::new())))
+    }
+}
+
+impl Collector {
+    fn drain_all(self) -> impl Iterator<Item = ContactRecord> {
+        self.0.into_iter().flat_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 
 impl EventHandler for Collector {
     fn handle_collision_event(
@@ -355,13 +380,16 @@ impl EventHandler for Collector {
                 rec.point = fv(c1.position().transform_point(pt.local_p1));
             }
         }
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(rec);
+        let slot = THREAD_SLOT.with(|&s| s);
+        self.0[slot].lock().unwrap_or_else(|e| e.into_inner()).push(rec);
     }
 
     fn handle_contact_force_event(&self, _: Real, _: &RigidBodySet, _: &ColliderSet, _: &ContactPair, _: Real) {}
 
     fn handle_soft_body_tear_event(&self, _: &SoftBodySet, _: &SoftBodyTearEvent) {}
 }
+
+type MeshShapeKey = (usize, bool, [u32; 3], [u32; 3]);
 
 struct Sim {
     w: RapierWorld,
@@ -372,9 +400,14 @@ struct Sim {
     /// Keyed by joint component id.
     joints: HashMap<ObjectId, JointInfo>,
     structure_version: u64,
+    change_stamp: u64,
     /// Linear/angular velocity of bodies being rebuilt.
     carried: HashMap<ObjectId, (Vec3, Vec3)>,
-    active_pairs: BTreeMap<(ObjectId, ObjectId, bool), i32>,
+    active_pairs: FastMap<(ObjectId, ObjectId, bool), i32>,
+    /// Cache of built TriMesh / convex_hull SharedShapes keyed by live Mesh Arc pointer + quantized scale/offset.
+    mesh_shape_cache: FastMap<MeshShapeKey, (Weak<Mesh>, SharedShape)>,
+    /// Scratch buffer reused across `move_character` calls.
+    char_collisions: Vec<CharacterCollision>,
     /// User forces were added since the last step (Rapier keeps them until reset; Box3D clears them per step).
     forces: bool,
     tuning: crate::PhysicsTuning,
@@ -456,8 +489,11 @@ impl Sim {
             characters: HashMap::new(),
             joints: HashMap::new(),
             structure_version: u64::MAX,
+            change_stamp: 0,
             carried: HashMap::new(),
-            active_pairs: BTreeMap::new(),
+            active_pairs: FastMap::default(),
+            mesh_shape_cache: FastMap::default(),
+            char_collisions: Vec::new(),
             forces: false,
             tuning,
         }
@@ -467,27 +503,102 @@ impl Sim {
         self.active_pairs.retain(|k, _| k.0 != go && k.1 != go);
     }
 
-    fn remove_joints_of(&mut self, go: ObjectId) {
+    fn remove_bodies_batch(&mut self, removed: &HashSet<ObjectId>) {
+        if removed.is_empty() {
+            return;
+        }
+        for &go in removed {
+            if let Some(info) = self.bodies.remove(&go) {
+                self.w.remove_body(info.handle);
+            }
+        }
         let w = &mut self.w;
         self.joints.retain(|_, j| {
-            let keep = j.a != go && j.b != go;
+            let keep = !removed.contains(&j.a) && !removed.contains(&j.b);
             if !keep {
                 w.remove_impulse_joint(j.handle);
             }
             keep
         });
+        self.active_pairs.retain(|k, _| !removed.contains(&k.0) && !removed.contains(&k.1));
     }
 
-    fn remove_body(&mut self, go: ObjectId) {
-        let Some(info) = self.bodies.remove(&go) else { return };
-        self.remove_joints_of(go);
-        self.w.remove_body(info.handle);
-        // No exit events for destroyed objects.
-        self.drop_pairs_of(go);
+    /// True if `go` currently has any 3D physics component or is already tracked by this simulation.
+    fn touches_physics(&self, scene: &Scene, go: ObjectId) -> bool {
+        if self.bodies.contains_key(&go) || self.characters.contains_key(&go) {
+            return true;
+        }
+        let Some(obj) = scene.get(go) else { return false };
+        for &cid in obj.components() {
+            if self.joints.contains_key(&cid) {
+                return true;
+            }
+            if let Some(e) = scene.component(cid) {
+                let d = &e.data;
+                if d.is::<BoxCollider>()
+                    || d.is::<SphereCollider>()
+                    || d.is::<CapsuleCollider>()
+                    || d.is::<MeshCollider>()
+                    || d.is::<Terrain>()
+                    || d.is::<Rigidbody>()
+                    || d.is::<CharacterController>()
+                    || d.is::<FixedJoint>()
+                    || d.is::<HingeJoint>()
+                    || d.is::<SpringJoint>()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// True if `root` or any descendant touches 3D physics (short-circuits immediately on non-physics leaves).
+    fn subtree_touches_physics(&self, scene: &Scene, root: ObjectId) -> bool {
+        if self.touches_physics(scene, root) {
+            return true;
+        }
+        let Some(obj) = scene.get(root) else { return false };
+        if obj.children().is_empty() {
+            return false;
+        }
+        let mut stack: Vec<ObjectId> = obj.children().to_vec();
+        while let Some(cur) = stack.pop() {
+            if self.touches_physics(scene, cur) {
+                return true;
+            }
+            if let Some(g) = scene.get(cur) {
+                stack.extend_from_slice(g.children());
+            }
+        }
+        false
+    }
+
+    /// Returns whether any tracked structural/activation change since `self.change_stamp` affects 3D physics.
+    fn needs_sync(&mut self, scene: &Scene) -> bool {
+        let Some(struct_changes) = scene.changes_since::<StructureChange>(self.change_stamp) else {
+            return true;
+        };
+        let Some(sub_changes) = scene.changes_since::<SubtreeChange>(self.change_stamp) else {
+            return true;
+        };
+        for &(_, go) in struct_changes {
+            if go == 0 || self.touches_physics(scene, go) {
+                return true;
+            }
+        }
+        for &(_, go) in sub_changes {
+            if go == 0 || self.subtree_touches_physics(scene, go) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The shape(s) of one collider. `moving`: mesh colliders become convex hulls.
+    #[allow(clippy::too_many_arguments)]
     fn collider_shape(
+        &mut self,
         db: &mut AssetDatabase,
         scene: &Scene,
         go: ObjectId,
@@ -510,28 +621,47 @@ impl Sim {
                 Some((SharedShape::capsule_y(half, r), off))
             }
             ColShape::Mesh(r, convex) => {
-                let mut r = r.clone();
-                if r.is_empty()
-                    && let Some(mr) = scene.get_component::<MeshRenderer>(go)
+                let mesh_ref = if r.is_empty() {
+                    scene.get_component::<MeshRenderer>(go).map(|mr| mr.mesh.as_str()).unwrap_or("")
+                } else {
+                    r.as_str()
+                };
+                let mesh = db.load_mesh(mesh_ref).filter(|m| !m.vertices.is_empty() && m.indices.len() >= 3)?;
+                let is_convex = *convex || moving;
+                let qf = |v: f32| (v * 1e4).round() as i32 as u32;
+                let s_vec = if is_convex { a } else { Vec3::new(a.x.max(1e-3), a.y.max(1e-3), a.z.max(1e-3)) };
+                let o_vec = if is_convex { off } else { Vec3::ZERO };
+                let key: MeshShapeKey = (
+                    Arc::as_ptr(&mesh) as usize,
+                    is_convex,
+                    [qf(s_vec.x), qf(s_vec.y), qf(s_vec.z)],
+                    [qf(o_vec.x), qf(o_vec.y), qf(o_vec.z)],
+                );
+                if let Some((weak, cached)) = self.mesh_shape_cache.get(&key)
+                    && weak.strong_count() > 0
+                    && Weak::as_ptr(weak) == Arc::as_ptr(&mesh)
                 {
-                    r = mr.mesh.clone();
+                    return Some((cached.clone(), Vec3::ZERO));
                 }
-                let mesh = db.load_mesh(&r).filter(|m| !m.vertices.is_empty() && m.indices.len() >= 3)?;
-                if *convex || moving {
+                let built = if is_convex {
                     let pts: Vec<Vector> = mesh.vertices.iter().map(|v| tv(v.position.mul_elem(a) + off)).collect();
                     let hull = SharedShape::convex_hull(&pts);
                     if hull.is_none() {
                         log_warn!("physics: could not build a convex hull for a mesh collider (degenerate geometry)");
                     }
-                    Some((hull?, Vec3::ZERO))
+                    hull?
                 } else {
-                    let s = Vec3::new(a.x.max(1e-3), a.y.max(1e-3), a.z.max(1e-3));
-                    let shape = trimesh(&mesh, s);
+                    let shape = trimesh(&mesh, s_vec);
                     if shape.is_none() {
                         log_warn!("physics: could not build a triangle mesh collider");
                     }
-                    Some((shape?, Vec3::ZERO))
+                    shape?
+                };
+                if self.mesh_shape_cache.len() >= 512 {
+                    self.mesh_shape_cache.retain(|_, (w, _)| w.strong_count() > 0);
                 }
+                self.mesh_shape_cache.insert(key, (Arc::downgrade(&mesh), built.clone()));
+                Some((built, Vec3::ZERO))
             }
         }
     }
@@ -622,7 +752,7 @@ impl Sim {
         };
         let mut densities = Vec::new();
         for (cid, (base, shape)) in &colliders {
-            let Some((shape, off)) = Self::collider_shape(db, scene, go, shape, base.center, scale, moving) else {
+            let Some((shape, off)) = self.collider_shape(db, scene, go, shape, base.center, scale, moving) else {
                 continue;
             };
             // Mass comes from the shapes; sensors only contribute when the body has nothing else.
@@ -709,8 +839,9 @@ impl Sim {
         let body = self.w.insert_body(RigidBodyBuilder::fixed().translation(tv(pos)).user_data(go as u128));
         // A sensor capsule: it reports overlaps with trigger zones (static ones too: fixed-fixed) and is found by
         // queries, without pushing bodies.
+        let shape = SharedShape::capsule_y(half_cyl, radius);
         let collider = self.w.insert_collider(
-            ColliderBuilder::capsule_y(half_cyl, radius)
+            ColliderBuilder::new(shape.clone())
                 .sensor(true)
                 .density(0.0)
                 .collision_groups(groups(matrix, layer))
@@ -724,6 +855,7 @@ impl Sim {
             CharInfo {
                 body,
                 collider,
+                shape,
                 pos,
                 center,
                 signature: character_signature(scene, go, cid, &cc),
@@ -813,8 +945,8 @@ impl Sim {
     }
 
     fn sync_bodies(&mut self, db: &mut AssetDatabase, scene: &mut Scene, matrix: &CollisionMatrix) {
-        // Remove bodies of destroyed objects or whose collider setup changed.
-        let remove: Vec<ObjectId> = self
+        // Remove bodies of destroyed objects or whose collider setup changed (batched so joints/active_pairs scan once).
+        let remove: HashSet<ObjectId> = self
             .bodies
             .iter()
             .filter(|(go, info)| {
@@ -828,15 +960,15 @@ impl Sim {
             })
             .map(|(go, _)| *go)
             .collect();
-        for go in remove {
+        for &go in &remove {
             // A rebuilt body (mass/collider edited at runtime) keeps its motion.
             let info = &self.bodies[&go];
             if info.dynamic && scene.is_alive(go) && scene.active_in_hierarchy(go) {
                 let b = &self.w.bodies[info.handle];
                 self.carried.insert(go, (fv(b.linvel()), fv(b.angvel())));
             }
-            self.remove_body(go);
         }
+        self.remove_bodies_batch(&remove);
         // Create bodies for new objects: the owners of colliders and terrains, in object order.
         let mut owners: Vec<ObjectId> = scene.view_family(COLLIDER_FAMILY).to_vec();
         owners.extend(scene.view::<Terrain>().iter());
@@ -911,7 +1043,6 @@ impl Sim {
 
         for (go, info) in &mut self.bodies {
             info.rigidbody = if info.dynamic { scene.find_component::<Rigidbody>(*go) } else { None };
-            info.seen_version = u32::MAX;
         }
     }
 
@@ -1116,9 +1247,12 @@ impl PhysicsWorld {
 
     pub fn initialize(&mut self, db: &mut AssetDatabase, scene: &mut Scene) {
         self.shutdown();
+        scene.track_changes::<StructureChange>();
+        scene.track_changes::<SubtreeChange>();
         let mut sim = Box::new(Sim::new(self.gravity, self.tuning));
         sim.sync_bodies(db, scene, &self.matrix);
         sim.structure_version = scene.active_version();
+        sim.change_stamp = scene.change_stamp();
         // Queries see the bodies before the first step (Box3D creates its proxies immediately): the colliders go
         // into the broad phase's tree now; the first step's broad-phase update takes them as changed leaves.
         let w = &mut sim.w;
@@ -1174,10 +1308,14 @@ impl PhysicsWorld {
     /// Syncs transforms into the simulation, advances it, and writes results back.
     pub fn step(&mut self, db: &mut AssetDatabase, scene: &mut Scene, dt: f32, events: &mut Vec<PhysicsEvent>) {
         let Some(sim) = &mut self.sim else { return };
-        // Bodies follow structure changes and (de)activation (a deactivated object's body leaves the simulation).
-        if sim.structure_version != scene.active_version() {
-            sim.sync_bodies(db, scene, &self.matrix);
-            sim.structure_version = scene.active_version();
+        // Bodies follow structure changes and (de)activation, skipping full sync when non-physics objects changed.
+        let active_ver = scene.active_version();
+        if sim.structure_version != active_ver {
+            if sim.needs_sync(scene) {
+                sim.sync_bodies(db, scene, &self.matrix);
+            }
+            sim.structure_version = active_ver;
+            sim.change_stamp = scene.change_stamp();
         }
         self.flush_pending();
         let Some(sim) = self.sim.as_mut() else { return };
@@ -1248,7 +1386,8 @@ impl PhysicsWorld {
         }
 
         for info in sim.bodies.values_mut().filter(|b| b.dynamic) {
-            info.velocity_before = fv(sim.w.bodies[info.handle].linvel());
+            let b = &sim.w.bodies[info.handle];
+            info.velocity_before = if b.is_sleeping() { Vec3::ZERO } else { fv(b.linvel()) };
         }
         let t1 = std::time::Instant::now();
         let collector = Collector::default();
@@ -1265,7 +1404,7 @@ impl PhysicsWorld {
             }
         }
 
-        // Simulation -> scene (bodies at rest are not written back: their transforms keep their version).
+        // Simulation -> scene (sleeping bodies and bodies at rest are skipped without touching scene transforms).
         for (&go, info) in &mut sim.bodies {
             if !scene.is_alive(go) {
                 continue;
@@ -1273,6 +1412,9 @@ impl PhysicsWorld {
             let mut version = scene.transform(go).version();
             if info.dynamic {
                 let b = &sim.w.bodies[info.handle];
+                if b.is_sleeping() && version == info.seen_version {
+                    continue;
+                }
                 let p = fv(b.translation());
                 let q = fq(*b.rotation());
                 if version != info.seen_version
@@ -1303,7 +1445,7 @@ impl PhysicsWorld {
                 _ => fv(sim.w.bodies[h].linvel()),
             })
         };
-        for r in collector.0.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        for r in collector.drain_all() {
             if r.a == r.b {
                 continue;
             }
@@ -1412,29 +1554,36 @@ impl PhysicsWorld {
                 normal: fv(hit.normal),
             }));
         } else {
-            // Rapier reports the first hit of a sweep: repeat it without the colliders already hit.
+            // Single broad-phase swept-AABB query + narrow-phase cast_shapes per candidate (instead of up to 1024x
+            // full BVH cast_shape traversals).
             let (s, at) = query_shape(origin, shape);
-            let seen = RefCell::new(HashSet::new());
-            let pred = |h: ColliderHandle, c: &Collider| !seen.borrow().contains(&h) && layer(h, c);
+            let vel = tv(d * max);
+            let end_pose = Pose::from_parts(at.translation + vel, at.rotation);
+            let swept_aabb = s.compute_aabb(&at).merged(&s.compute_aabb(&end_pose));
+            let dispatcher = sim.w.narrow_phase.query_dispatcher();
             let qp = sim.w.broad_phase.as_query_pipeline(
-                sim.w.narrow_phase.query_dispatcher(),
+                dispatcher,
                 &sim.w.bodies,
                 &sim.w.colliders,
-                QueryFilter::new().predicate(&pred),
+                QueryFilter::new().predicate(&layer),
             );
-            while seen.borrow().len() < 1024 {
-                let Some((h, hit)) = qp.cast_shape(&at, tv(d * max), &*s, cast_options()) else { break };
-                seen.borrow_mut().insert(h);
-                hits.push(Hit {
-                    object: go_of(&sim.w.colliders[h]),
-                    distance: hit.time_of_impact * max,
-                    point: fv(hit.witness1),
-                    normal: fv(hit.normal1),
-                });
+            let opts = cast_options();
+            for (_, c) in qp.intersect_aabb_conservative(swept_aabb) {
+                let pos1 = c.position();
+                let pos12 = pos1.inv_mul(&at);
+                let local_vel12 = pos1.rotation.inverse() * vel;
+                if let Ok(Some(hit)) = dispatcher.cast_shapes(&pos12, local_vel12, c.shape(), &*s, opts) {
+                    hits.push(Hit {
+                        object: go_of(c),
+                        distance: hit.time_of_impact * max,
+                        point: fv(pos1.transform_point(hit.witness1)),
+                        normal: fv(pos1.rotation * hit.normal1),
+                    });
+                }
             }
         }
         // Several shapes of one object: keep the closest hit.
-        let mut nearest: HashMap<ObjectId, Hit> = HashMap::new();
+        let mut nearest: FastMap<ObjectId, Hit> = FastMap::default();
         for h in hits {
             match nearest.get(&h.object) {
                 Some(n) if n.distance <= h.distance => {}
@@ -1459,8 +1608,10 @@ impl PhysicsWorld {
             &sim.w.colliders,
             QueryFilter::new().predicate(&pred),
         );
-        let unique: BTreeSet<ObjectId> = qp.intersect_shape(at, &*s).map(|(_, c)| go_of(c)).collect();
-        unique.into_iter().collect()
+        let mut unique: Vec<ObjectId> = qp.intersect_shape(at, &*s).map(|(_, c)| go_of(c)).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        unique
     }
 
     pub fn raycast(&self, origin: Vec3, dir: Vec3, max_distance: f32, layer_mask: i32, triggers: bool) -> Option<Hit> {
@@ -1621,8 +1772,11 @@ impl PhysicsWorld {
             let g = c.collision_groups();
             (g.memberships.bits() & layer_bits) != 0 && (g.filter.bits() & category) != 0 && !is_trigger_shape(c)
         };
-        let shape = SharedShape::capsule_y(ci.half_cyl, ci.radius);
-        let slope = ci.slope_limit * DEG2RAD;
+        let shape = ci.shape.clone();
+        let half_cyl = ci.half_cyl;
+        let radius = ci.radius;
+        let slope_limit = ci.slope_limit;
+        let slope = slope_limit * DEG2RAD;
         let kcc = KinematicCharacterController {
             up: Vector::Y,
             offset: CharacterLength::Absolute(0.01),
@@ -1637,7 +1791,8 @@ impl PhysicsWorld {
             snap_to_ground: None,
             ..Default::default()
         };
-        let mut collisions: Vec<CharacterCollision> = Vec::new();
+        let mut collisions = std::mem::take(&mut sim.char_collisions);
+        collisions.clear();
         let filter = QueryFilter::new().exclude_rigid_body(own).predicate(&pred);
         let moved = {
             let qp = sim.w.broad_phase.as_query_pipeline(
@@ -1660,9 +1815,9 @@ impl PhysicsWorld {
                 &sim.w.colliders,
                 QueryFilter::new().exclude_rigid_body(own).predicate(&solid),
             );
-            let cos_slope = (ci.slope_limit * DEG2RAD).cos();
-            let length = ci.radius / cos_slope.max(0.2) + 0.06;
-            let origin = pos - Vec3::new(0.0, ci.half_cyl, 0.0);
+            let cos_slope = (slope_limit * DEG2RAD).cos();
+            let length = radius / cos_slope.max(0.2) + 0.06;
+            let origin = pos - Vec3::new(0.0, half_cyl, 0.0);
             qp.cast_ray_and_get_normal(&Ray::new(tv(origin), Vector::NEG_Y), length, false)
                 .is_some_and(|(_, hit)| hit.normal.y >= cos_slope - 1e-3)
         };
@@ -1677,6 +1832,7 @@ impl PhysicsWorld {
             );
             kcc.solve_character_collision_impulses(dt, &mut qp, &*shape, CHARACTER_MASS, &collisions);
         }
+        sim.char_collisions = collisions;
 
         let Some(ci) = sim.characters.get_mut(&go) else { return 0 };
         ci.pos = pos;
