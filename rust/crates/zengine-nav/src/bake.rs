@@ -254,23 +254,23 @@ struct Solid {
     area: u8,
 }
 
-/// Inserts a solid span into a sorted column, merging the ones it overlaps.
+/// Inserts a solid span into a sorted column in place, merging the ones it overlaps without allocating a new `Vec`.
 fn add_solid(col: &mut Vec<Solid>, mut n: Solid, merge_threshold: i32) {
-    let mut out = Vec::with_capacity(col.len() + 1);
-    let mut placed = false;
-    for s in col.iter() {
-        if s.smax < n.smin {
-            out.push(*s);
-            continue;
-        }
-        if s.smin > n.smax {
-            if !placed {
-                out.push(n);
-                placed = true;
-            }
-            out.push(*s);
-            continue;
-        }
+    let mut first = 0usize;
+    while first < col.len() && col[first].smax < n.smin {
+        first += 1;
+    }
+    if first == col.len() {
+        col.push(n);
+        return;
+    }
+    if col[first].smin > n.smax {
+        col.insert(first, n);
+        return;
+    }
+    let mut last = first;
+    while last < col.len() && col[last].smin <= n.smax {
+        let s = col[last];
         // Overlap: merge, keeping the walkable flag of the higher top (both when the tops are close).
         if (s.smax - n.smax).abs() <= merge_threshold {
             n.area = n.area.max(s.area);
@@ -279,11 +279,12 @@ fn add_solid(col: &mut Vec<Solid>, mut n: Solid, merge_threshold: i32) {
         }
         n.smin = n.smin.min(s.smin);
         n.smax = n.smax.max(s.smax);
+        last += 1;
     }
-    if !placed {
-        out.push(n);
+    col[first] = n;
+    if last > first + 1 {
+        col.drain(first + 1..last);
     }
-    *col = out;
 }
 
 /// Bakes the geometry of a NavMeshSurface (`surface` is the component id). Returns `None` when there is nothing
@@ -337,8 +338,14 @@ pub fn bake(
     let walkable_y = (bs.max_slope * DEG2RAD).cos();
     let merge = ((bs.step_height / ch).floor() as i32).max(1);
 
-    let (mut poly, mut row, mut rest, mut cell_poly, mut row_rest) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // Pre-filter triangles and compute Z-band ranges once so rasterization can run in parallel across Z-bands.
+    struct PrepTri {
+        v: [Vec3; 3],
+        area: u8,
+        z0: i32,
+        z1: i32,
+    }
+    let mut prep: Vec<PrepTri> = Vec::with_capacity(tris.len());
     for t in &tris {
         let n = cross(t.v[1] - t.v[0], t.v[2] - t.v[0]);
         let len = n.length();
@@ -351,43 +358,85 @@ pub fn bake(
         let max_z = t.v[0].z.max(t.v[1].z).max(t.v[2].z);
         let z0 = (((min_z - b.min.z) / cs).floor() as i32).clamp(0, d - 1);
         let z1 = (((max_z - b.min.z) / cs).floor() as i32).clamp(0, d - 1);
-        poly.clear();
-        poly.extend_from_slice(&t.v);
-        for z in z0..=z1 {
-            if poly.len() < 3 {
-                break;
-            }
-            divide_poly(&poly, &mut row, &mut rest, b.min.z + (z + 1) as f32 * cs, 2);
-            std::mem::swap(&mut poly, &mut rest);
-            if row.len() < 3 {
+        prep.push(PrepTri { v: t.v, area, z0, z1 });
+    }
+
+    let rasterize_band = |z_begin: i32, z_end: i32, band_cols: &mut [Vec<Solid>]| {
+        let (mut poly, mut row, mut rest, mut cell_poly, mut row_rest) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let z_min_plane = b.min.z + z_begin as f32 * cs;
+        for t in &prep {
+            if t.z1 < z_begin || t.z0 >= z_end {
                 continue;
             }
-            let (mut rmin_x, mut rmax_x) = (f32::MAX, -f32::MAX);
-            for v in &row {
-                rmin_x = rmin_x.min(v.x);
-                rmax_x = rmax_x.max(v.x);
+            poly.clear();
+            poly.extend_from_slice(&t.v);
+            let start_z = t.z0.max(z_begin);
+            let stop_z = t.z1.min(z_end - 1);
+            if t.z0 < z_begin {
+                // Clip off the portion below `z_begin`.
+                divide_poly(&poly, &mut row, &mut rest, z_min_plane, 2);
+                std::mem::swap(&mut poly, &mut rest);
             }
-            let x0 = (((rmin_x - b.min.x) / cs).floor() as i32).clamp(0, w - 1);
-            let x1 = (((rmax_x - b.min.x) / cs).floor() as i32).clamp(0, w - 1);
-            for x in x0..=x1 {
-                if row.len() < 3 {
+            for z in start_z..=stop_z {
+                if poly.len() < 3 {
                     break;
                 }
-                divide_poly(&row, &mut cell_poly, &mut row_rest, b.min.x + (x + 1) as f32 * cs, 0);
-                std::mem::swap(&mut row, &mut row_rest);
-                if cell_poly.len() < 3 {
+                divide_poly(&poly, &mut row, &mut rest, b.min.z + (z + 1) as f32 * cs, 2);
+                std::mem::swap(&mut poly, &mut rest);
+                if row.len() < 3 {
                     continue;
                 }
-                let (mut ymin, mut ymax) = (f32::MAX, -f32::MAX);
-                for v in &cell_poly {
-                    ymin = ymin.min(v.y);
-                    ymax = ymax.max(v.y);
+                let (mut rmin_x, mut rmax_x) = (f32::MAX, -f32::MAX);
+                for v in &row {
+                    rmin_x = rmin_x.min(v.x);
+                    rmax_x = rmax_x.max(v.x);
                 }
-                let smin = (((ymin - b.min.y) / ch).floor() as i32).clamp(0, hmax);
-                let smax = (((ymax - b.min.y) / ch).ceil() as i32).clamp(smin + 1, hmax + 1);
-                add_solid(&mut cols[(z * w + x) as usize], Solid { smin, smax, area }, merge);
+                let x0 = (((rmin_x - b.min.x) / cs).floor() as i32).clamp(0, w - 1);
+                let x1 = (((rmax_x - b.min.x) / cs).floor() as i32).clamp(0, w - 1);
+                let row_offset = ((z - z_begin) * w) as usize;
+                for x in x0..=x1 {
+                    if row.len() < 3 {
+                        break;
+                    }
+                    divide_poly(&row, &mut cell_poly, &mut row_rest, b.min.x + (x + 1) as f32 * cs, 0);
+                    std::mem::swap(&mut row, &mut row_rest);
+                    if cell_poly.len() < 3 {
+                        continue;
+                    }
+                    let (mut ymin, mut ymax) = (f32::MAX, -f32::MAX);
+                    for v in &cell_poly {
+                        ymin = ymin.min(v.y);
+                        ymax = ymax.max(v.y);
+                    }
+                    let smin = (((ymin - b.min.y) / ch).floor() as i32).clamp(0, hmax);
+                    let smax = (((ymax - b.min.y) / ch).ceil() as i32).clamp(smin + 1, hmax + 1);
+                    add_solid(&mut band_cols[row_offset + x as usize], Solid { smin, smax, area: t.area }, merge);
+                }
             }
         }
+    };
+
+    if d >= 16 && prep.len() >= 128 && !cfg!(target_os = "emscripten") {
+        let threads = zengine_platform::JobSystem::get().worker_count().max(1) as i32;
+        let bands = (threads * 2).min(d).max(1);
+        let rows_per_band = (d + bands - 1) / bands;
+        let num_bands = ((d + rows_per_band - 1) / rows_per_band) as usize;
+        let cols_ptr = cols.as_mut_ptr() as usize;
+        zengine_platform::JobSystem::get().parallel_for(num_bands, |bi| {
+            let z_begin = bi as i32 * rows_per_band;
+            let z_end = (z_begin + rows_per_band).min(d);
+            if z_begin >= z_end {
+                return;
+            }
+            let start = (z_begin * w) as usize;
+            let len = ((z_end - z_begin) * w) as usize;
+            // SAFETY: each band owns a disjoint slice of `cols`.
+            let slice = unsafe { std::slice::from_raw_parts_mut((cols_ptr as *mut Vec<Solid>).add(start), len) };
+            rasterize_band(z_begin, z_end, slice);
+        });
+    } else {
+        rasterize_band(0, d, &mut cols);
     }
 
     // Floors with enough head room.
@@ -413,31 +462,64 @@ pub fn bake(
     }
     data.columns[ncols] = data.spans.len() as u32;
 
-    // Modifier volumes paint areas (Not Walkable removes the cells).
+    // Modifier volumes paint areas (Not Walkable removes the cells), culled to each volume's grid AABB.
     let mut keep = vec![true; data.spans.len()];
-    data.build_links();
-    let objects = scene.objects().to_vec();
-    for go in objects {
-        let Some((_, mv)) = enabled_component::<NavMeshModifierVolume>(scene, go) else { continue };
-        if !scene.active_in_hierarchy(go) {
+    for (vid, mv) in scene.iter::<NavMeshModifierVolume>() {
+        let Some(e) = scene.component(vid) else { continue };
+        if !e.enabled || !scene.active_in_hierarchy(e.owner) {
             continue;
         }
-        let inv = scene.local_to_world(go).inverse();
+        let world = scene.local_to_world(e.owner);
+        let inv = world.inverse();
         let h = mv.size * 0.5;
-        for (s, k) in keep.iter_mut().enumerate() {
-            let p = inv.transform_point(data.span_position(s as i32));
-            if (p.x - mv.center.x).abs() > h.x || (p.y - mv.center.y).abs() > h.y || (p.z - mv.center.z).abs() > h.z {
-                continue;
-            }
-            if mv.area == NAV_AREA_NOT_WALKABLE {
-                *k = false;
-            } else {
-                data.spans[s].area = mv.area as u8;
+        let mut vmin = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
+        let mut vmax = Vec3::new(-f32::MAX, -f32::MAX, -f32::MAX);
+        for i in 0..8 {
+            let corner = world.transform_point(box_corner(mv.center, h, i));
+            vmin = vmin.min(corner);
+            vmax = vmax.max(corner);
+        }
+        let x0 = (((vmin.x - data.origin.x) / cs).floor() as i32).clamp(0, w - 1);
+        let x1 = (((vmax.x - data.origin.x) / cs).floor() as i32).clamp(0, w - 1);
+        let z0 = (((vmin.z - data.origin.z) / cs).floor() as i32).clamp(0, d - 1);
+        let z1 = (((vmax.z - data.origin.z) / cs).floor() as i32).clamp(0, d - 1);
+        if vmin.x > data.origin.x + w as f32 * cs
+            || vmax.x < data.origin.x
+            || vmin.z > data.origin.z + d as f32 * cs
+            || vmax.z < data.origin.z
+        {
+            continue;
+        }
+        for z in z0..=z1 {
+            let wz = data.origin.z + (z as f32 + 0.5) * cs;
+            for x in x0..=x1 {
+                let wx = data.origin.x + (x as f32 + 0.5) * cs;
+                let c = data.column(x, z);
+                for s in data.columns[c] as usize..data.columns[c + 1] as usize {
+                    let wy = data.spans[s].y;
+                    if wy < vmin.y || wy > vmax.y {
+                        continue;
+                    }
+                    let p = inv.transform_point(Vec3::new(wx, wy, wz));
+                    if (p.x - mv.center.x).abs() > h.x
+                        || (p.y - mv.center.y).abs() > h.y
+                        || (p.z - mv.center.z).abs() > h.z
+                    {
+                        continue;
+                    }
+                    if mv.area == NAV_AREA_NOT_WALKABLE {
+                        keep[s] = false;
+                    } else {
+                        data.spans[s].area = mv.area as u8;
+                    }
+                }
             }
         }
     }
-    // Erode by the agent radius: cells closer than the radius to an edge are removed.
-    {
+    // Erode by the agent radius: radius-bounded BFS using orthogonal links only (avoids double full `build_links`).
+    let max_erode_steps = ((bs.agent_radius / cs) - 0.5).ceil() as i32;
+    if max_erode_steps > 0 && !data.spans.is_empty() {
+        let ortho = data.build_ortho_links();
         let n = data.spans.len();
         let mut dist = vec![i32::MAX; n];
         let mut q = VecDeque::new();
@@ -445,32 +527,36 @@ pub fn bake(
             if !keep[s] {
                 continue;
             }
-            let boundary = (0..8).step_by(2).any(|dd| {
-                let t = data.links[s * 8 + dd];
-                t < 0 || !keep[t as usize]
-            });
+            let boundary = ortho[s].iter().any(|&t| t < 0 || !keep[t as usize]);
             if boundary {
                 dist[s] = 0;
-                q.push_back(s);
+                if max_erode_steps > 1 {
+                    q.push_back(s);
+                }
             }
         }
         while let Some(s) = q.pop_front() {
-            for dd in (0..8).step_by(2) {
-                let t = data.links[s * 8 + dd];
-                if t < 0 || !keep[t as usize] || dist[t as usize] <= dist[s] + 1 {
+            let next_d = dist[s] + 1;
+            if next_d >= max_erode_steps {
+                continue;
+            }
+            for &t in &ortho[s] {
+                if t < 0 || !keep[t as usize] || dist[t as usize] <= next_d {
                     continue;
                 }
-                dist[t as usize] = dist[s] + 1;
-                q.push_back(t as usize);
+                dist[t as usize] = next_d;
+                if next_d + 1 < max_erode_steps {
+                    q.push_back(t as usize);
+                }
             }
         }
         for s in 0..n {
-            if keep[s] && (dist[s] as f32 + 0.5) * cs < bs.agent_radius {
+            if keep[s] && dist[s] < max_erode_steps {
                 keep[s] = false;
             }
         }
     }
-    // Compact.
+    // Compact and build full 8-direction links once.
     {
         let mut spans = Vec::new();
         let mut columns = vec![0u32; ncols + 1];
@@ -821,39 +907,110 @@ fn bake_2d(
     let def_cell = if surf.default_area == NAV_AREA_NOT_WALKABLE { 0u8 } else { (surf.default_area + 1) as u8 };
     let mut grid = vec![def_cell; ncols];
 
-    // Rasterize 2D collider obstacles (and walkable modifier overrides).
-    for ob in &obstacles {
-        let (lo, hi) = shape_bounds_2d(&ob.shape);
-        let x0 = (((lo.x - min_x) / cs).floor() as i32 - 1).clamp(0, w - 1);
-        let x1 = (((hi.x - min_x) / cs).floor() as i32 + 1).clamp(0, w - 1);
-        let y0 = (((lo.y - min_y) / cs).floor() as i32 - 1).clamp(0, d - 1);
-        let y1 = (((hi.y - min_y) / cs).floor() as i32 + 1).clamp(0, d - 1);
-        let cell_val = if ob.area == NAV_AREA_NOT_WALKABLE { 0u8 } else { (ob.area + 1) as u8 };
-        for gy in y0..=y1 {
-            let cy0 = min_y + gy as f32 * cs;
-            let cy1 = cy0 + cs;
-            for gx in x0..=x1 {
-                let cx0 = min_x + gx as f32 * cs;
-                let cx1 = cx0 + cs;
-                if cell_hits_shape_2d(&ob.shape, Vec2::new(cx0, cy0), Vec2::new(cx1, cy1)) {
-                    grid[(gy * w + gx) as usize] = cell_val;
+    // Rasterize 2D collider obstacles (and walkable modifier overrides), parallelized across Y-bands when large.
+    struct PrepOb2d {
+        x0: i32,
+        x1: i32,
+        y0: i32,
+        y1: i32,
+        cell_val: u8,
+        idx: usize,
+    }
+    let prep_obs: Vec<PrepOb2d> = obstacles
+        .iter()
+        .enumerate()
+        .map(|(idx, ob)| {
+            let (lo, hi) = shape_bounds_2d(&ob.shape);
+            PrepOb2d {
+                x0: (((lo.x - min_x) / cs).floor() as i32 - 1).clamp(0, w - 1),
+                x1: (((hi.x - min_x) / cs).floor() as i32 + 1).clamp(0, w - 1),
+                y0: (((lo.y - min_y) / cs).floor() as i32 - 1).clamp(0, d - 1),
+                y1: (((hi.y - min_y) / cs).floor() as i32 + 1).clamp(0, d - 1),
+                cell_val: if ob.area == NAV_AREA_NOT_WALKABLE { 0u8 } else { (ob.area + 1) as u8 },
+                idx,
+            }
+        })
+        .collect();
+    if d >= 16 && ncols >= 4096 && !prep_obs.is_empty() && !cfg!(target_os = "emscripten") {
+        let threads = zengine_platform::JobSystem::get().worker_count().max(1) as i32;
+        let bands = (threads * 2).min(d).max(1);
+        let rows_per_band = (d + bands - 1) / bands;
+        let num_bands = ((d + rows_per_band - 1) / rows_per_band) as usize;
+        let grid_ptr = grid.as_mut_ptr() as usize;
+        let obs_ref = &obstacles;
+        let prep_ref = &prep_obs;
+        zengine_platform::JobSystem::get().parallel_for(num_bands, |bi| {
+            let y_begin = bi as i32 * rows_per_band;
+            let y_end = (y_begin + rows_per_band).min(d);
+            if y_begin >= y_end {
+                return;
+            }
+            let start = (y_begin * w) as usize;
+            let len = ((y_end - y_begin) * w) as usize;
+            let slice = unsafe { std::slice::from_raw_parts_mut((grid_ptr as *mut u8).add(start), len) };
+            for p in prep_ref {
+                if p.y1 < y_begin || p.y0 >= y_end {
+                    continue;
+                }
+                let shape = &obs_ref[p.idx].shape;
+                for gy in p.y0.max(y_begin)..=p.y1.min(y_end - 1) {
+                    let cy0 = min_y + gy as f32 * cs;
+                    let cy1 = cy0 + cs;
+                    let row_off = ((gy - y_begin) * w) as usize;
+                    for gx in p.x0..=p.x1 {
+                        let cx0 = min_x + gx as f32 * cs;
+                        let cx1 = cx0 + cs;
+                        if cell_hits_shape_2d(shape, Vec2::new(cx0, cy0), Vec2::new(cx1, cy1)) {
+                            slice[row_off + gx as usize] = p.cell_val;
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        for p in &prep_obs {
+            let shape = &obstacles[p.idx].shape;
+            for gy in p.y0..=p.y1 {
+                let cy0 = min_y + gy as f32 * cs;
+                let cy1 = cy0 + cs;
+                for gx in p.x0..=p.x1 {
+                    let cx0 = min_x + gx as f32 * cs;
+                    let cx1 = cx0 + cs;
+                    if cell_hits_shape_2d(shape, Vec2::new(cx0, cy0), Vec2::new(cx1, cy1)) {
+                        grid[(gy * w + gx) as usize] = p.cell_val;
+                    }
                 }
             }
         }
     }
 
-    // Apply NavMeshModifierVolume components in XY.
+    // Apply NavMeshModifierVolume components in XY, culled to each volume's grid AABB.
     for (vid, v) in scene.iter::<NavMeshModifierVolume>() {
         let Some(e) = scene.component(vid) else { continue };
         if !e.enabled || !scene.active_in_hierarchy(e.owner) {
             continue;
         }
-        let inv = scene.local_to_world(e.owner).inverse();
+        let world = scene.local_to_world(e.owner);
+        let inv = world.inverse();
         let half = v.size * 0.5;
+        let mut vmin = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
+        let mut vmax = Vec3::new(-f32::MAX, -f32::MAX, -f32::MAX);
+        for i in 0..8 {
+            let corner = world.transform_point(box_corner(v.center, half, i));
+            vmin = vmin.min(corner);
+            vmax = vmax.max(corner);
+        }
+        if vmin.x > max_x || vmax.x < min_x || vmin.y > max_y || vmax.y < min_y {
+            continue;
+        }
+        let x0 = (((vmin.x - min_x) / cs).floor() as i32).clamp(0, w - 1);
+        let x1 = (((vmax.x - min_x) / cs).floor() as i32).clamp(0, w - 1);
+        let y0 = (((vmin.y - min_y) / cs).floor() as i32).clamp(0, d - 1);
+        let y1 = (((vmax.y - min_y) / cs).floor() as i32).clamp(0, d - 1);
         let cell_val = if v.area == NAV_AREA_NOT_WALKABLE { 0u8 } else { (v.area + 1) as u8 };
-        for gy in 0..d {
+        for gy in y0..=y1 {
             let wy = min_y + (gy as f32 + 0.5) * cs;
-            for gx in 0..w {
+            for gx in x0..=x1 {
                 let wx = min_x + (gx as f32 + 0.5) * cs;
                 let loc = inv.transform_point(Vec3::new(wx, wy, plane_z)) - v.center;
                 if loc.x.abs() <= half.x && loc.y.abs() <= half.y {
@@ -863,46 +1020,56 @@ fn bake_2d(
         }
     }
 
-    // Erode walkable cells within agent_radius of any blocked cell (or grid border) via BFS.
-    let mut dist = vec![i32::MAX; ncols];
-    let mut q = VecDeque::new();
-    for gy in 0..d {
-        for gx in 0..w {
-            let idx = (gy * w + gx) as usize;
-            if grid[idx] == 0 {
-                continue;
-            }
-            let border = gx == 0
-                || gy == 0
-                || gx == w - 1
-                || gy == d - 1
-                || grid[(gy * w + (gx - 1)) as usize] == 0
-                || grid[(gy * w + (gx + 1)) as usize] == 0
-                || grid[((gy - 1) * w + gx) as usize] == 0
-                || grid[((gy + 1) * w + gx) as usize] == 0;
-            if border {
-                dist[idx] = 0;
-                q.push_back((gx, gy));
-            }
-        }
-    }
-    while let Some((gx, gy)) = q.pop_front() {
-        let cur_d = dist[(gy * w + gx) as usize];
-        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let (nx, ny) = (gx + dx, gy + dy);
-            if nx < 0 || ny < 0 || nx >= w || ny >= d {
-                continue;
-            }
-            let nidx = (ny * w + nx) as usize;
-            if grid[nidx] != 0 && dist[nidx] > cur_d + 1 {
-                dist[nidx] = cur_d + 1;
-                q.push_back((nx, ny));
+    // Erode walkable cells within agent_radius of any blocked cell (or grid border) via radius-bounded BFS.
+    let max_erode_steps = ((bs.agent_radius / cs) - 0.5).ceil() as i32;
+    if max_erode_steps > 0 {
+        let mut dist = vec![i32::MAX; ncols];
+        let mut q = VecDeque::new();
+        for gy in 0..d {
+            for gx in 0..w {
+                let idx = (gy * w + gx) as usize;
+                if grid[idx] == 0 {
+                    continue;
+                }
+                let border = gx == 0
+                    || gy == 0
+                    || gx == w - 1
+                    || gy == d - 1
+                    || grid[(gy * w + (gx - 1)) as usize] == 0
+                    || grid[(gy * w + (gx + 1)) as usize] == 0
+                    || grid[((gy - 1) * w + gx) as usize] == 0
+                    || grid[((gy + 1) * w + gx) as usize] == 0;
+                if border {
+                    dist[idx] = 0;
+                    if max_erode_steps > 1 {
+                        q.push_back((gx, gy));
+                    }
+                }
             }
         }
-    }
-    for i in 0..ncols {
-        if grid[i] != 0 && (dist[i] as f32 + 0.5) * cs < bs.agent_radius {
-            grid[i] = 0;
+        while let Some((gx, gy)) = q.pop_front() {
+            let next_d = dist[(gy * w + gx) as usize] + 1;
+            if next_d >= max_erode_steps {
+                continue;
+            }
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let (nx, ny) = (gx + dx, gy + dy);
+                if nx < 0 || ny < 0 || nx >= w || ny >= d {
+                    continue;
+                }
+                let nidx = (ny * w + nx) as usize;
+                if grid[nidx] != 0 && dist[nidx] > next_d {
+                    dist[nidx] = next_d;
+                    if next_d + 1 < max_erode_steps {
+                        q.push_back((nx, ny));
+                    }
+                }
+            }
+        }
+        for i in 0..ncols {
+            if grid[i] != 0 && dist[i] < max_erode_steps {
+                grid[i] = 0;
+            }
         }
     }
 

@@ -50,6 +50,75 @@ impl NavMeshData {
         Self { cell: 0.2, ..Default::default() }
     }
 
+    /// Builds only the 4 orthogonal neighbour links (E, N, W, S) for erosion during bake without allocating
+    /// full 8-direction links and `span_x`/`span_z` twice.
+    pub(crate) fn build_ortho_links(&self) -> Vec<[i32; 4]> {
+        let (step, height) = (self.settings.step_height, self.settings.agent_height);
+        let n = self.spans.len();
+        let mut span_x = vec![0i32; n];
+        let mut span_z = vec![0i32; n];
+        for z in 0..self.depth {
+            for x in 0..self.width {
+                let c = self.column(x, z);
+                for s in self.columns[c]..self.columns[c + 1] {
+                    span_x[s as usize] = x;
+                    span_z[s as usize] = z;
+                }
+            }
+        }
+        let mut ortho = vec![[-1i32; 4]; n];
+        let connect = |s: usize, nx: i32, nz: i32| -> i32 {
+            if !self.in_grid(nx, nz) {
+                return -1;
+            }
+            let nc = self.column(nx, nz);
+            let (mut best, mut best_dy) = (-1, f32::MAX);
+            let b = &self.spans[s];
+            for t in self.columns[nc]..self.columns[nc + 1] {
+                let a = &self.spans[t as usize];
+                let dy = (a.y - b.y).abs();
+                if dy > step {
+                    continue;
+                }
+                let clearance = a.top.min(b.top) - a.y.max(b.y);
+                if clearance < height {
+                    continue;
+                }
+                if dy < best_dy {
+                    best_dy = dy;
+                    best = t as i32;
+                }
+            }
+            best
+        };
+        const ORTHO_DX: [i32; 4] = [1, 0, -1, 0];
+        const ORTHO_DZ: [i32; 4] = [0, 1, 0, -1];
+        if n >= 4096 && !cfg!(target_os = "emscripten") {
+            const CHUNK: usize = 1024;
+            let chunks = n.div_ceil(CHUNK);
+            let out_ptr = ortho.as_mut_ptr() as usize;
+            let sx = &span_x;
+            let sz = &span_z;
+            zengine_platform::JobSystem::get().parallel_for(chunks, |ci| {
+                let begin = ci * CHUNK;
+                let end = (begin + CHUNK).min(n);
+                for s in begin..end {
+                    let row = unsafe { &mut *(out_ptr as *mut [i32; 4]).add(s) };
+                    for d in 0..4 {
+                        row[d] = connect(s, sx[s] + ORTHO_DX[d], sz[s] + ORTHO_DZ[d]);
+                    }
+                }
+            });
+        } else {
+            for s in 0..n {
+                for d in 0..4 {
+                    ortho[s][d] = connect(s, span_x[s] + ORTHO_DX[d], span_z[s] + ORTHO_DZ[d]);
+                }
+            }
+        }
+        ortho
+    }
+
     /// Rebuilds `links` / `span_x` / `span_z` from `columns` + `spans` (after loading or erosion).
     pub fn build_links(&mut self) {
         let (step, height) = (self.settings.step_height, self.settings.agent_height);
@@ -72,8 +141,9 @@ impl NavMeshData {
             }
             let nc = d.column(nx, nz);
             let (mut best, mut best_dy) = (-1, f32::MAX);
+            let b = &d.spans[s];
             for t in d.columns[nc]..d.columns[nc + 1] {
-                let (a, b) = (&d.spans[t as usize], &d.spans[s]);
+                let a = &d.spans[t as usize];
                 let dy = (a.y - b.y).abs();
                 if dy > step {
                     continue;
@@ -89,19 +159,41 @@ impl NavMeshData {
             }
             best
         };
-        for s in 0..n {
-            for d in (0..8).step_by(2) {
-                self.links[s * 8 + d] = connect(self, s, self.span_x[s] + DX[d], self.span_z[s] + DZ[d]);
-            }
-        }
-        // Diagonals only where both orthogonal neighbours exist (no squeezing past corners).
-        for s in 0..n {
-            for d in (1..8).step_by(2) {
-                let (a, b) = (self.links[s * 8 + (d - 1)], self.links[s * 8 + ((d + 1) & 7)]);
-                if a < 0 || b < 0 {
-                    continue;
+        if n >= 4096 && !cfg!(target_os = "emscripten") {
+            const CHUNK: usize = 1024;
+            let chunks = n.div_ceil(CHUNK);
+            let mut links = std::mem::take(&mut self.links);
+            let links_ptr = links.as_mut_ptr() as usize;
+            let data_ref: &NavMeshData = self;
+            zengine_platform::JobSystem::get().parallel_for(chunks, |ci| {
+                let begin = ci * CHUNK;
+                let end = (begin + CHUNK).min(n);
+                for s in begin..end {
+                    let row = unsafe { std::slice::from_raw_parts_mut((links_ptr as *mut i32).add(s * 8), 8) };
+                    for d in (0..8).step_by(2) {
+                        row[d] = connect(data_ref, s, data_ref.span_x[s] + DX[d], data_ref.span_z[s] + DZ[d]);
+                    }
+                    // Diagonals depend only on this span's own orthogonal links, already computed above.
+                    for d in (1..8).step_by(2) {
+                        let (a, b) = (row[d - 1], row[(d + 1) & 7]);
+                        if a >= 0 && b >= 0 {
+                            row[d] = connect(data_ref, s, data_ref.span_x[s] + DX[d], data_ref.span_z[s] + DZ[d]);
+                        }
+                    }
                 }
-                self.links[s * 8 + d] = connect(self, s, self.span_x[s] + DX[d], self.span_z[s] + DZ[d]);
+            });
+            self.links = links;
+        } else {
+            for s in 0..n {
+                for d in (0..8).step_by(2) {
+                    self.links[s * 8 + d] = connect(self, s, self.span_x[s] + DX[d], self.span_z[s] + DZ[d]);
+                }
+                for d in (1..8).step_by(2) {
+                    let (a, b) = (self.links[s * 8 + (d - 1)], self.links[s * 8 + ((d + 1) & 7)]);
+                    if a >= 0 && b >= 0 {
+                        self.links[s * 8 + d] = connect(self, s, self.span_x[s] + DX[d], self.span_z[s] + DZ[d]);
+                    }
+                }
             }
         }
     }

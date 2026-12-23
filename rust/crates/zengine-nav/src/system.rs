@@ -3,13 +3,14 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BinaryHeap;
+use std::f32::consts::SQRT_2;
 use std::sync::Arc;
 
 use zengine_assets::AssetDatabase;
-use zengine_core::{FastMap, ObjectId};
-use zengine_math::{DEG2RAD, Quat, Vec3};
-use zengine_scene::Scene;
+use zengine_core::{FastMap, FastSet, ObjectId};
+use zengine_math::{Aabb, DEG2RAD, Quat, Vec3};
+use zengine_scene::{Scene, StructureChange, SubtreeChange};
 
 use crate::bake::box_corner;
 use crate::data::dir_of;
@@ -17,6 +18,14 @@ use crate::{
     NAV_MAX_AREAS, NavArea, NavMeshAgent, NavMeshData, NavMeshObstacle, NavMeshSurface, NavPathStatus, OffMeshLink,
     load, set_surface_data, surface_data,
 };
+
+/// Upper bound on A* node expansions per query to prevent unbounded stalls on unreachable targets.
+const ASTAR_MAX_EXPANSIONS: usize = 32_768;
+
+/// Maximum number of recent carving delta regions retained for localized agent repathing.
+const CARVE_HISTORY_CAP: usize = 16;
+
+const MAX_AREAS: usize = NAV_MAX_AREAS as usize;
 
 /// IEEE remainder (C++ `std::remainder`): `x - n * y` with `n` the nearest integer to `x / y` (ties to even).
 fn remainder(x: f32, y: f32) -> f32 {
@@ -49,8 +58,8 @@ impl Default for NavHit {
 
 struct MeshState {
     data: Arc<NavMeshData>,
-    /// Carved spans.
-    blocked: Vec<u8>,
+    /// Per-span carve reference count (0 = unblocked, >0 = carved by one or more obstacles).
+    blocked: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -63,13 +72,106 @@ struct Link {
     area: i32,
 }
 
+struct CachedLinkStamp {
+    start_go: ObjectId,
+    end_go: ObjectId,
+    start_ver: u32,
+    end_ver: u32,
+}
+
+struct CarvedObstacle {
+    bounds: Aabb,
+    spans: Vec<(usize, usize)>,
+}
+
+#[derive(Default)]
+struct SpatialGrid2D {
+    inv_cell: f32,
+    agent_cells: FastMap<(i32, i32), Vec<usize>>,
+    agent_used: Vec<(i32, i32)>,
+    obstacle_cells: FastMap<(i32, i32), Vec<usize>>,
+    obstacle_used: Vec<(i32, i32)>,
+    /// Oversized obstacles (radius > 2 * agent cell) kept separate so they do not bloat the crowd cell size.
+    large_obstacles: Vec<usize>,
+    max_agent_r: f32,
+    max_small_obstacle_r: f32,
+}
+
+impl SpatialGrid2D {
+    fn rebuild(&mut self, agents: &[AgentSnap], obstacles: &[ObstacleSnap], is_2d: bool) {
+        for key in self.agent_used.drain(..) {
+            if let Some(v) = self.agent_cells.get_mut(&key) {
+                v.clear();
+            }
+        }
+        for key in self.obstacle_used.drain(..) {
+            if let Some(v) = self.obstacle_cells.get_mut(&key) {
+                v.clear();
+            }
+        }
+        self.large_obstacles.clear();
+
+        let mut max_agent_r = 0.5f32;
+        for a in agents {
+            max_agent_r = max_agent_r.max(a.radius);
+        }
+        // Keep cell size driven by agents only so huge obstacles never collapse the crowd into one cell.
+        let cell = (max_agent_r * 2.0 + 0.5).max(1.0);
+        let large_threshold = cell * 2.0;
+        self.inv_cell = 1.0 / cell;
+        self.max_agent_r = max_agent_r;
+        self.max_small_obstacle_r = 0.0;
+
+        for (i, a) in agents.iter().enumerate() {
+            let (px, py) = if is_2d { (a.pos.x, a.pos.y) } else { (a.pos.x, a.pos.z) };
+            let key = ((px * self.inv_cell).floor() as i32, (py * self.inv_cell).floor() as i32);
+            let list = self.agent_cells.entry(key).or_default();
+            if list.is_empty() {
+                self.agent_used.push(key);
+            }
+            list.push(i);
+        }
+        for (i, o) in obstacles.iter().enumerate() {
+            let ob_r = if is_2d { o.half_radius_2d } else { o.half_radius };
+            if ob_r > large_threshold {
+                self.large_obstacles.push(i);
+                continue;
+            }
+            self.max_small_obstacle_r = self.max_small_obstacle_r.max(ob_r);
+            let (px, py) = if is_2d { (o.pos.x, o.pos.y) } else { (o.pos.x, o.pos.z) };
+            let key = ((px * self.inv_cell).floor() as i32, (py * self.inv_cell).floor() as i32);
+            let list = self.obstacle_cells.entry(key).or_default();
+            if list.is_empty() {
+                self.obstacle_used.push(key);
+            }
+            list.push(i);
+        }
+    }
+}
+
 pub struct NavigationSystem {
     meshes: Vec<MeshState>,
     links: Vec<Link>,
     /// Pre-indexed off-mesh links per mesh: `link_from[mesh_idx][span] = indices into self.links`.
     link_from: Vec<FastMap<i32, Vec<usize>>>,
-    cost_override: BTreeMap<i32, f32>,
+    /// `[f32; MAX_AREAS]` LUT for runtime area cost overrides (`f32::NAN` = no override).
+    cost_override: [f32; MAX_AREAS],
     carve_version: u32,
+    /// Per-obstacle carved span lists and world bounds for localized carving updates.
+    carved_obstacles: FastMap<ObjectId, CarvedObstacle>,
+    /// Ring history of `(carve_version, dirty_aabbs)` so agents only repath when their path/target is affected.
+    carve_history: Vec<(u32, Vec<Aabb>)>,
+    // ---- OffMeshLink cache
+    links_scene_uid: u64,
+    links_active_ver: u64,
+    links_comp_stamp: u64,
+    links_stamps: Vec<CachedLinkStamp>,
+    links_valid: bool,
+    // ---- Reusable frame scratch buffers
+    agent_snaps: Vec<AgentSnap>,
+    obstacle_snaps: Vec<ObstacleSnap>,
+    grid_3d: SpatialGrid2D,
+    grid_2d: SpatialGrid2D,
 }
 
 #[derive(Default)]
@@ -107,42 +209,6 @@ thread_local! {
     static ASTAR_SCRATCH: RefCell<AStarScratch> = RefCell::new(AStarScratch::default());
 }
 
-struct SpatialGrid2D {
-    inv_cell: f32,
-    agent_cells: FastMap<(i32, i32), Vec<usize>>,
-    obstacle_cells: FastMap<(i32, i32), Vec<usize>>,
-    max_agent_r: f32,
-    max_obstacle_r: f32,
-}
-
-impl SpatialGrid2D {
-    fn build(agents: &[AgentSnap], obstacles: &[ObstacleSnap], is_2d: bool) -> Self {
-        let mut max_agent_r = 0.5f32;
-        for a in agents {
-            max_agent_r = max_agent_r.max(a.radius);
-        }
-        let mut max_obstacle_r = 0.5f32;
-        for o in obstacles {
-            max_obstacle_r = max_obstacle_r.max(if is_2d { o.half_radius_2d } else { o.half_radius });
-        }
-        let cell = (max_agent_r.max(max_obstacle_r) * 2.0 + 0.5).max(1.0);
-        let inv_cell = 1.0 / cell;
-        let mut agent_cells: FastMap<(i32, i32), Vec<usize>> = FastMap::default();
-        for (i, a) in agents.iter().enumerate() {
-            let (px, py) = if is_2d { (a.pos.x, a.pos.y) } else { (a.pos.x, a.pos.z) };
-            let key = ((px * inv_cell).floor() as i32, (py * inv_cell).floor() as i32);
-            agent_cells.entry(key).or_default().push(i);
-        }
-        let mut obstacle_cells: FastMap<(i32, i32), Vec<usize>> = FastMap::default();
-        for (i, o) in obstacles.iter().enumerate() {
-            let (px, py) = if is_2d { (o.pos.x, o.pos.y) } else { (o.pos.x, o.pos.z) };
-            let key = ((px * inv_cell).floor() as i32, (py * inv_cell).floor() as i32);
-            obstacle_cells.entry(key).or_default().push(i);
-        }
-        Self { inv_cell, agent_cells, obstacle_cells, max_agent_r, max_obstacle_r }
-    }
-}
-
 impl Default for NavigationSystem {
     fn default() -> Self {
         Self::new()
@@ -150,17 +216,18 @@ impl Default for NavigationSystem {
 }
 
 /// Is span `s` usable: not carved and its area is in the mask.
+#[inline]
 fn walkable(m: &MeshState, s: i32, area_mask: i32) -> bool {
     s >= 0 && m.blocked[s as usize] == 0 && (area_mask as u32) & (1u32 << m.data.spans[s as usize].area) != 0
 }
 
-/// Walks the grid cells crossed by a -> b (supercover). `None` when the way leaves the mesh, is carved, changes
-/// area or the end cell is not the cell under b; otherwise the span reached.
-fn line_of_sight(m: &MeshState, from_span: i32, a: Vec3, b: Vec3, area_mask: i32) -> Option<i32> {
+/// Single-pass supercover DDA from `a` (`from_span`) toward `b`.
+/// Returns `(reached, last_valid_span, last_valid_t)` where `last_valid_t` in `[0, 1]` lies inside `last_valid_span`.
+fn march_dda(m: &MeshState, from_span: i32, a: Vec3, b: Vec3, area_mask: i32) -> (bool, i32, f32) {
     let d = &*m.data;
     let mut s = from_span;
     if !walkable(m, s, area_mask) {
-        return None;
+        return (false, s, 0.0);
     }
     let area = d.spans[s as usize].area;
     let (ax, az) = d.grid_coords(a);
@@ -192,31 +259,76 @@ fn line_of_sight(m: &MeshState, from_span: i32, a: Vec3, b: Vec3, area_mask: i32
     while (x != tx || z != tz) && guard < max_steps {
         guard += 1;
         let (mut mx, mut mz) = (0, 0);
+        let t_cross;
         if (t_max_x - t_max_z).abs() < 1e-6 {
+            t_cross = t_max_x.min(t_max_z);
             mx = step_x;
             mz = step_z;
             t_max_x += t_dx;
             t_max_z += t_dz;
         } else if t_max_x < t_max_z {
+            t_cross = t_max_x;
             mx = step_x;
             t_max_x += t_dx;
         } else {
+            t_cross = t_max_z;
             mz = step_z;
             t_max_z += t_dz;
         }
-        let Some(dir) = dir_of(mx, mz) else { break };
+        let Some(dir) = dir_of(mx, mz) else {
+            return (false, s, (t_cross.clamp(0.0, 1.0) - 1e-4).max(0.0));
+        };
         let n = d.links[s as usize * 8 + dir];
         if !walkable(m, n, area_mask) || d.spans[n as usize].area != area {
-            return None;
+            return (false, s, (t_cross.clamp(0.0, 1.0) - 1e-4).max(0.0));
         }
         s = n;
         x += mx;
         z += mz;
     }
     if x != tx || z != tz {
-        return None;
+        return (false, s, 0.0);
     }
-    Some(s)
+    (true, s, 1.0)
+}
+
+/// Walks the grid cells crossed by a -> b (supercover). `None` when the way leaves the mesh, is carved, changes
+/// area or the end cell is not the cell under b; otherwise the span reached.
+fn line_of_sight(m: &MeshState, from_span: i32, a: Vec3, b: Vec3, area_mask: i32) -> Option<i32> {
+    let (reached, s, _) = march_dda(m, from_span, a, b, area_mask);
+    reached.then_some(s)
+}
+
+#[inline]
+fn aabb_contains(b: &Aabb, p: Vec3) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y && p.z >= b.min.z && p.z <= b.max.z
+}
+
+fn segment_hits_aabb(a: Vec3, b: Vec3, box_: &Aabb) -> bool {
+    let d = b - a;
+    let mut tmin = 0.0f32;
+    let mut tmax = 1.0f32;
+    for (o, dir, lo, hi) in
+        [(a.x, d.x, box_.min.x, box_.max.x), (a.y, d.y, box_.min.y, box_.max.y), (a.z, d.z, box_.min.z, box_.max.z)]
+    {
+        if dir.abs() < 1e-8 {
+            if o < lo || o > hi {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / dir;
+            let (mut t0, mut t1) = ((lo - o) * inv, (hi - o) * inv);
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 impl NavigationSystem {
@@ -225,8 +337,19 @@ impl NavigationSystem {
             meshes: Vec::new(),
             links: Vec::new(),
             link_from: Vec::new(),
-            cost_override: BTreeMap::new(),
+            cost_override: [f32::NAN; MAX_AREAS],
             carve_version: 1,
+            carved_obstacles: FastMap::default(),
+            carve_history: Vec::new(),
+            links_scene_uid: 0,
+            links_active_ver: u64::MAX,
+            links_comp_stamp: 0,
+            links_stamps: Vec::new(),
+            links_valid: false,
+            agent_snaps: Vec::new(),
+            obstacle_snaps: Vec::new(),
+            grid_3d: SpatialGrid2D::default(),
+            grid_2d: SpatialGrid2D::default(),
         }
     }
 
@@ -235,6 +358,9 @@ impl NavigationSystem {
         self.meshes.clear();
         self.links.clear();
         self.link_from.clear();
+        self.carved_obstacles.clear();
+        self.carve_history.clear();
+        self.links_valid = false;
         let surfaces = scene.view::<NavMeshSurface>().to_vec();
         for sid in surfaces {
             let Some(go) = scene.component_owner(sid) else { continue };
@@ -256,7 +382,7 @@ impl NavigationSystem {
                 Arc::make_mut(&mut data).surface = go;
             }
             set_surface_data(surface, Some(data.clone()));
-            let blocked = vec![0; data.spans.len()];
+            let blocked = vec![0u16; data.spans.len()];
             self.meshes.push(MeshState { data, blocked });
         }
         let obstacles = scene.view::<NavMeshObstacle>().to_vec();
@@ -271,7 +397,11 @@ impl NavigationSystem {
     pub fn clear(&mut self) {
         self.meshes.clear();
         self.links.clear();
-        self.cost_override.clear();
+        self.link_from.clear();
+        self.carved_obstacles.clear();
+        self.carve_history.clear();
+        self.links_valid = false;
+        self.cost_override = [f32::NAN; MAX_AREAS];
     }
 
     pub fn meshes(&self) -> Vec<Arc<NavMeshData>> {
@@ -283,23 +413,42 @@ impl NavigationSystem {
     }
 
     /// Area cost: the run-time override, else the project's cost (at least 0.01), else 1.
+    #[inline]
     pub fn area_cost(&self, area: i32, areas: &[NavArea]) -> f32 {
-        if let Some(c) = self.cost_override.get(&area) {
-            return *c;
+        if let Ok(a) = usize::try_from(area) {
+            if let Some(&ov) = self.cost_override.get(a)
+                && !ov.is_nan()
+            {
+                return ov;
+            }
+            if let Some(ar) = areas.get(a) {
+                return ar.cost.max(0.01);
+            }
         }
-        match usize::try_from(area).ok().and_then(|a| areas.get(a)) {
-            Some(a) => a.cost.max(0.01),
-            None => 1.0,
+        1.0
+    }
+
+    #[inline]
+    fn build_area_cost_lut(&self, areas: &[NavArea]) -> [f32; MAX_AREAS] {
+        let mut lut = [1.0f32; MAX_AREAS];
+        for (a, slot) in lut.iter_mut().enumerate() {
+            let ov = self.cost_override[a];
+            *slot = if !ov.is_nan() { ov } else { areas.get(a).map_or(1.0, |ar| ar.cost.max(0.01)) };
         }
+        lut
     }
 
     /// Overrides an area's cost at run time (NavMesh.SetAreaCost).
     pub fn set_area_cost(&mut self, area: i32, cost: f32) {
-        self.cost_override.insert(area, cost);
+        if let Ok(a) = usize::try_from(area)
+            && let Some(slot) = self.cost_override.get_mut(a)
+        {
+            *slot = cost;
+        }
     }
 
     pub fn reset_area_costs(&mut self) {
-        self.cost_override.clear();
+        self.cost_override = [f32::NAN; MAX_AREAS];
     }
 
     /// Whether the navmesh matching `p` (or all attached navmeshes) is 2D XY.
@@ -328,52 +477,73 @@ impl NavigationSystem {
         best
     }
 
-    /// The closest walkable point within `max_distance` (inside the query's own cell its planar coords are kept).
+    /// The closest walkable point within `max_distance` using expanding rings with dynamic radius tightening.
     pub fn sample_position(&self, p: Vec3, max_distance: f32, area_mask: i32) -> Option<NavHit> {
         let mut out = NavHit::default();
         let mut best = max_distance;
         for m in &self.meshes {
             let d = &*m.data;
-            let r = (max_distance / d.cell).ceil() as i32;
+            if d.width <= 0 || d.depth <= 0 {
+                continue;
+            }
             let (fx, fz) = d.grid_coords(p);
             let (cx, cz) = (fx.floor() as i32, fz.floor() as i32);
-            for z in cz - r..=cz + r {
-                for x in cx - r..=cx + r {
-                    if !d.in_grid(x, z) {
+            let visit_cell = |x: i32, z: i32, best: &mut f32, out: &mut NavHit| {
+                if !d.in_grid(x, z) {
+                    return;
+                }
+                let c = d.column(x, z);
+                for s in d.columns[c] as i32..d.columns[c + 1] as i32 {
+                    if !walkable(m, s, area_mask) {
                         continue;
                     }
-                    let c = d.column(x, z);
-                    for s in d.columns[c] as i32..d.columns[c + 1] as i32 {
-                        if !walkable(m, s, area_mask) {
-                            continue;
-                        }
-                        let mut q = d.span_position(s);
-                        if x == cx && z == cz {
-                            q = d.on_plane(p, d.spans[s as usize].y);
-                        }
-                        let dist = (q - p).length();
-                        if dist <= best {
-                            best = dist;
-                            out = NavHit {
-                                hit: true,
-                                position: q,
-                                normal: d.normal(),
-                                distance: dist,
-                                area: d.spans[s as usize].area as i32,
-                            };
-                        }
+                    let q = if x == cx && z == cz { d.on_plane(p, d.spans[s as usize].y) } else { d.span_position(s) };
+                    let dist = (q - p).length();
+                    if dist <= *best {
+                        *best = dist;
+                        *out = NavHit {
+                            hit: true,
+                            position: q,
+                            normal: d.normal(),
+                            distance: dist,
+                            area: d.spans[s as usize].area as i32,
+                        };
                     }
                 }
+            };
+
+            let mut max_r = (best / d.cell).ceil() as i32;
+            visit_cell(cx, cz, &mut best, &mut out);
+            max_r = max_r.min((best / d.cell).ceil() as i32);
+
+            let mut ring = 1i32;
+            while ring <= max_r {
+                // Any cell on ring `ring` is at least `(ring - 1) * cell` away from `p` in planar distance.
+                if (ring - 1) as f32 * d.cell > best {
+                    break;
+                }
+                let (x0, x1) = (cx - ring, cx + ring);
+                let (z0, z1) = (cz - ring, cz + ring);
+                for x in x0..=x1 {
+                    visit_cell(x, z0, &mut best, &mut out);
+                    visit_cell(x, z1, &mut best, &mut out);
+                }
+                for z in (z0 + 1)..z1 {
+                    visit_cell(x0, z, &mut best, &mut out);
+                    visit_cell(x1, z, &mut best, &mut out);
+                }
+                max_r = max_r.min((best / d.cell).ceil() as i32);
+                ring += 1;
             }
         }
         out.hit.then_some(out)
     }
 
-    /// Marches from `from` towards `to` over the mesh; `hit` is true when something blocks the way (`position` is
-    /// then the last reachable point). Without a mesh under `from` the ray is blocked at its start.
+    /// Single-pass DDA march from `from` towards `to` over the mesh; `hit` is true when something blocks the way
+    /// (`position` is then the last reachable point). Without a mesh under `from` the ray is blocked at its start.
     pub fn raycast(&self, from: Vec3, to: Vec3, area_mask: i32) -> NavHit {
         let mut out = NavHit::default();
-        let Some((mi, mut s)) = self.mesh_at(from, 2.0) else {
+        let Some((mi, s)) = self.mesh_at(from, 2.0) else {
             out.hit = true;
             out.position = from;
             return out;
@@ -381,30 +551,33 @@ impl NavigationSystem {
         let m = &self.meshes[mi];
         let d = &*m.data;
         out.normal = d.normal();
-        // March in half-cell steps and stop at the first step that cannot be taken.
         let delta = to - from;
         let len = d.planar_len(delta);
-        let steps = ((len / (d.cell * 0.5)).ceil() as i32).max(1);
-        let mut prev = d.on_plane(from, d.spans[s as usize].y);
-        for i in 1..=steps {
-            let p = from + delta * (i as f32 / steps as f32);
-            let Some(ns) = line_of_sight(m, s, prev, p, area_mask) else {
-                out.hit = true;
-                out.position = prev;
-                out.distance = d.planar_len(prev - from);
-                out.area = d.spans[s as usize].area as i32;
-                return out;
-            };
-            s = ns;
-            prev = d.on_plane(p, d.spans[s as usize].y);
+        if !walkable(m, s, area_mask) {
+            out.hit = true;
+            out.position = d.on_plane(from, d.spans[s as usize].y);
+            out.distance = 0.0;
+            out.area = d.spans[s as usize].area as i32;
+            return out;
         }
-        out.position = prev;
-        out.distance = len;
+        let (reached, last_s, t) = march_dda(m, s, from, to, area_mask);
+        if reached {
+            out.hit = false;
+            out.position = d.on_plane(to, d.spans[last_s as usize].y);
+            out.distance = len;
+        } else {
+            let stop = from + delta * t;
+            out.hit = true;
+            out.position = d.on_plane(stop, d.spans[last_s as usize].y);
+            out.distance = len * t;
+            out.area = d.spans[last_s as usize].area as i32;
+        }
         out
     }
 
-    /// A* from the span under `from` to `to` (or the walkable point nearest to it), straightened by line-of-sight
-    /// checks. `None` when `from` is not on a walkable cell; a `Partial` path ends at the closest reachable cell.
+    /// A* from the span under `from` to `to` (or the walkable point nearest to it), straightened by binary-search
+    /// line-of-sight checks. `None` when `from` is not on a walkable cell; a `Partial` path ends at the closest
+    /// reachable cell.
     pub fn calculate_path(&self, from: Vec3, to: Vec3, area_mask: i32, areas: &[NavArea]) -> Option<NavPath> {
         let (mi, s0) = self.mesh_at(from, 2.0)?;
         let m = &self.meshes[mi];
@@ -421,9 +594,10 @@ impl NavigationSystem {
             return None;
         }
         let n = d.spans.len();
-        let min_cost = (0..NAV_MAX_AREAS)
-            .filter(|a| (area_mask as u32) & (1u32 << a) != 0)
-            .map(|a| self.area_cost(a, areas))
+        let area_costs = self.build_area_cost_lut(areas);
+        let min_cost = (0..MAX_AREAS)
+            .filter(|&a| (area_mask as u32) & (1u32 << a) != 0)
+            .map(|a| area_costs[a])
             .fold(f32::MAX, f32::min);
         if min_cost == f32::MAX {
             return None;
@@ -432,6 +606,8 @@ impl NavigationSystem {
         let h = |s: i32| (d.span_position(s) - goal).length() * min_cost;
         let empty_links: FastMap<i32, Vec<usize>> = FastMap::default();
         let link_from = self.link_from.get(mi).unwrap_or(&empty_links);
+        let ortho_step_sq = d.cell * d.cell;
+        let diag_step_sq = (d.cell * SQRT_2) * (d.cell * SQRT_2);
         let (end, seq, seq_link) = ASTAR_SCRATCH.with(|cell| {
             let mut sc = cell.borrow_mut();
             let epoch = sc.begin(n);
@@ -443,6 +619,7 @@ impl NavigationSystem {
             sc.open.push(Reverse((h(s0).to_bits(), s0)));
             let mut best = s0;
             let mut best_h = h(s0);
+            let mut expanded = 0usize;
             while let Some(Reverse((_, s))) = sc.open.pop() {
                 let su = s as usize;
                 if sc.closed_stamp[su] == epoch {
@@ -457,16 +634,24 @@ impl NavigationSystem {
                 if s == s1 {
                     break;
                 }
-                let ps = d.span_position(s);
+                expanded += 1;
+                if expanded >= ASTAR_MAX_EXPANSIONS {
+                    break;
+                }
+                let sy = d.spans[su].y;
                 let g_su = sc.g[su];
+                let link_base = su * 8;
                 for dir in 0..8 {
-                    let t = d.links[su * 8 + dir];
+                    let t = d.links[link_base + dir];
                     if t < 0 || sc.closed_stamp[t as usize] == epoch || !walkable(m, t, area_mask) {
                         continue;
                     }
                     let tu = t as usize;
-                    let cost =
-                        g_su + (d.span_position(t) - ps).length() * self.area_cost(d.spans[tu].area as i32, areas);
+                    let dy = d.spans[tu].y - sy;
+                    let planar_sq = if (dir & 1) == 0 { ortho_step_sq } else { diag_step_sq };
+                    let step_len = (planar_sq + dy * dy).sqrt();
+                    let area_idx = (d.spans[tu].area as usize).min(MAX_AREAS - 1);
+                    let cost = g_su + step_len * area_costs[area_idx];
                     if sc.stamp[tu] != epoch || cost < sc.g[tu] {
                         sc.stamp[tu] = epoch;
                         sc.g[tu] = cost;
@@ -488,7 +673,8 @@ impl NavigationSystem {
                     let lc = if l.cost_override >= 0.0 {
                         l.cost_override
                     } else {
-                        (l.end - l.start).length() * self.area_cost(l.area, areas)
+                        let a_idx = usize::try_from(l.area).ok().filter(|&a| a < MAX_AREAS);
+                        (l.end - l.start).length() * a_idx.map_or(1.0, |a| area_costs[a])
                     };
                     let cost = g_su + lc;
                     if sc.stamp[tu] != epoch || cost < sc.g[tu] {
@@ -518,27 +704,45 @@ impl NavigationSystem {
         };
         let start = d.on_plane(from, d.spans[s0 as usize].y);
         let finish = if out.status == NavPathStatus::Complete { goal } else { d.span_position(end) };
-        // Straighten each run between off-mesh links with line-of-sight checks.
+        // Straighten each run between off-mesh links using exponential + binary search line-of-sight checks.
         out.corners.push(start);
         out.link_at.push(-1);
         let mut i = 0;
         let mut cur = start;
         let mut cur_span = s0;
+        let target_pos = |j: usize| if j + 1 == seq.len() { finish } else { d.span_position(seq[j]) };
         while i + 1 < seq.len() {
-            // Furthest reachable span of this run.
-            let (mut j, mut last_good) = (i + 1, i);
-            while j < seq.len() && seq_link[j] < 0 {
-                let target = if j + 1 == seq.len() { finish } else { d.span_position(seq[j]) };
-                if line_of_sight(m, cur_span, cur, target, area_mask).is_some() {
-                    last_good = j;
-                } else if last_good > i {
-                    break;
+            let last_good = if seq_link[i + 1] >= 0 {
+                i + 1
+            } else {
+                let run_end = (i + 1..seq.len()).find(|&k| seq_link[k] >= 0).unwrap_or(seq.len());
+                let max_j = run_end - 1;
+                if max_j == i + 1 {
+                    i + 1
+                } else if line_of_sight(m, cur_span, cur, target_pos(max_j), area_mask).is_some() {
+                    max_j
+                } else {
+                    // Exponential gallop to bracket the first obstructed index, then binary search.
+                    let mut lo = i + 1;
+                    let mut step = 1usize;
+                    let mut hi = (lo + step).min(max_j);
+                    while hi < max_j && line_of_sight(m, cur_span, cur, target_pos(hi), area_mask).is_some() {
+                        lo = hi;
+                        step <<= 1;
+                        hi = (lo + step).min(max_j);
+                    }
+                    // Binary search in (lo, hi) for the furthest reachable node.
+                    while lo + 1 < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if line_of_sight(m, cur_span, cur, target_pos(mid), area_mask).is_some() {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    lo
                 }
-                j += 1;
-            }
-            if last_good == i {
-                last_good = i + 1; // neighbours are always reachable
-            }
+            };
             if seq_link[last_good] >= 0 {
                 // Take the link: corner at its start, then at its end.
                 let l = &self.links[seq_link[last_good] as usize];
@@ -555,7 +759,7 @@ impl NavigationSystem {
                 out.link_at.push(-1);
                 cur = b;
             } else {
-                let p = if last_good + 1 == seq.len() { finish } else { d.span_position(seq[last_good]) };
+                let p = target_pos(last_good);
                 out.corners.push(p);
                 out.link_at.push(-1);
                 cur = p;
@@ -624,6 +828,40 @@ impl NavigationSystem {
         scene.set_position(go, world);
     }
 
+    /// True if any carving delta since `path_version` overlaps the agent's remaining path or destination
+    /// (or if carving history wrapped past `path_version`).
+    fn path_affected_by_carving(&self, a: &NavMeshAgent, cur_pos: Vec3) -> bool {
+        if self.carve_history.is_empty() {
+            return true;
+        }
+        // Check that every version between `a.path_version` and `self.carve_version` is still in history.
+        let oldest = self.carve_history[0].0;
+        let delta_since = self.carve_version.wrapping_sub(a.path_version);
+        let history_span = self.carve_version.wrapping_sub(oldest) + 1;
+        if delta_since > history_span {
+            return true;
+        }
+        let start_corner = (a.corner.max(1) as usize).min(a.corners.len());
+        for (ver, boxes) in &self.carve_history {
+            if ver.wrapping_sub(a.path_version) == 0 || ver.wrapping_sub(a.path_version) > delta_since {
+                continue;
+            }
+            for box_ in boxes {
+                if aabb_contains(box_, a.destination) || aabb_contains(box_, cur_pos) {
+                    return true;
+                }
+                let mut prev = cur_pos;
+                for &c in &a.corners[start_corner..] {
+                    if segment_hits_aabb(prev, c, box_) {
+                        return true;
+                    }
+                    prev = c;
+                }
+            }
+        }
+        false
+    }
+
     /// Per frame while playing: carving, off-mesh links, agents.
     pub fn update(&mut self, scene: &mut Scene, dt: f32, areas: &[NavArea]) {
         if self.meshes.is_empty() {
@@ -632,10 +870,13 @@ impl NavigationSystem {
         self.update_carving(scene);
         self.update_links(scene);
         scene.update_world_matrices();
-        let agents = scene.view::<NavMeshAgent>().to_vec();
-        let obstacles = scene.view::<NavMeshObstacle>().to_vec();
-        let mut agent_snaps = Vec::new();
-        for aid in agents {
+
+        let mut agent_snaps = std::mem::take(&mut self.agent_snaps);
+        let mut obstacle_snaps = std::mem::take(&mut self.obstacle_snaps);
+        agent_snaps.clear();
+        obstacle_snaps.clear();
+
+        for &aid in scene.view::<NavMeshAgent>().iter() {
             let Some(e) = scene.component(aid) else { continue };
             if !e.enabled || !scene.active_in_hierarchy(e.owner) {
                 continue;
@@ -655,8 +896,7 @@ impl NavigationSystem {
                 roll_z_deg: (-up.x).atan2(up.y) / DEG2RAD,
             });
         }
-        let mut obstacle_snaps = Vec::new();
-        for oid in obstacles {
+        for &oid in scene.view::<NavMeshObstacle>().iter() {
             let Some(e) = scene.component(oid) else { continue };
             let Some(o) = scene.get_as::<NavMeshObstacle>(oid) else { continue };
             if !e.enabled || o.carve || !scene.active_in_hierarchy(e.owner) {
@@ -669,35 +909,38 @@ impl NavigationSystem {
             });
         }
         let use_grid = agent_snaps.len() + obstacle_snaps.len() > 24;
-        let grid_3d = use_grid.then(|| SpatialGrid2D::build(&agent_snaps, &obstacle_snaps, false));
-        let grid_2d = (use_grid && self.meshes.iter().any(|m| m.data.is_2d()))
-            .then(|| SpatialGrid2D::build(&agent_snaps, &obstacle_snaps, true));
+        let has_2d = self.meshes.iter().any(|m| m.data.is_2d());
+        let mut grid_3d = std::mem::take(&mut self.grid_3d);
+        let mut grid_2d = std::mem::take(&mut self.grid_2d);
+        if use_grid {
+            grid_3d.rebuild(&agent_snaps, &obstacle_snaps, false);
+            if has_2d {
+                grid_2d.rebuild(&agent_snaps, &obstacle_snaps, true);
+            }
+        }
+        let g3 = use_grid.then_some(&grid_3d);
+        let g2 = (use_grid && has_2d).then_some(&grid_2d);
+
         if agent_snaps.len() >= 4 && !cfg!(target_os = "emscripten") {
-            type NavJob = std::sync::Mutex<(NavMeshAgent, Option<Vec3>, Option<Quat>)>;
-            let jobs: Vec<NavJob> = agent_snaps
+            let mut jobs: Vec<(NavMeshAgent, Option<Vec3>, Option<Quat>)> = agent_snaps
                 .iter()
                 .map(|s| {
                     let agent = scene.get_as_mut::<NavMeshAgent>(s.id).map(std::mem::take).unwrap_or_default();
-                    std::sync::Mutex::new((agent, None, None))
+                    (agent, None, None)
                 })
                 .collect();
+            // SAFETY: each worker accesses a distinct index `i` in `jobs`.
+            let jobs_ptr = jobs.as_mut_ptr() as usize;
+            let nav_ref: &NavigationSystem = self;
+            let snaps_ref = &agent_snaps;
+            let obs_ref = &obstacle_snaps;
             zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
-                let mut g = jobs[i].lock().unwrap_or_else(|e| e.into_inner());
-                let (np, nr) = self.move_agent_pure(
-                    i,
-                    &mut g.0,
-                    dt,
-                    &agent_snaps,
-                    &obstacle_snaps,
-                    grid_3d.as_ref(),
-                    grid_2d.as_ref(),
-                    areas,
-                );
-                g.1 = np;
-                g.2 = nr;
+                let slot = unsafe { &mut *(jobs_ptr as *mut (NavMeshAgent, Option<Vec3>, Option<Quat>)).add(i) };
+                let (np, nr) = nav_ref.move_agent_pure(i, &mut slot.0, dt, snaps_ref, obs_ref, g3, g2, areas);
+                slot.1 = np;
+                slot.2 = nr;
             });
-            for (s, job) in agent_snaps.iter().zip(jobs) {
-                let (agent, new_pos, new_rot) = job.into_inner().unwrap_or_else(|e| e.into_inner());
+            for (s, (agent, new_pos, new_rot)) in agent_snaps.iter().zip(jobs) {
                 if let Some(slot) = scene.get_as_mut::<NavMeshAgent>(s.id) {
                     *slot = agent;
                 }
@@ -712,16 +955,8 @@ impl NavigationSystem {
             for (i, s) in agent_snaps.iter().enumerate() {
                 let Some(slot) = scene.get_as_mut::<NavMeshAgent>(s.id) else { continue };
                 let mut a = std::mem::take(slot);
-                let (new_pos, new_rot) = self.move_agent_pure(
-                    i,
-                    &mut a,
-                    dt,
-                    &agent_snaps,
-                    &obstacle_snaps,
-                    grid_3d.as_ref(),
-                    grid_2d.as_ref(),
-                    areas,
-                );
+                let (new_pos, new_rot) =
+                    self.move_agent_pure(i, &mut a, dt, &agent_snaps, &obstacle_snaps, g3, g2, areas);
                 if let Some(slot) = scene.get_as_mut::<NavMeshAgent>(s.id) {
                     *slot = a;
                 }
@@ -733,12 +968,52 @@ impl NavigationSystem {
                 }
             }
         }
+        self.grid_3d = grid_3d;
+        self.grid_2d = grid_2d;
+        self.agent_snaps = agent_snaps;
+        self.obstacle_snaps = obstacle_snaps;
     }
 
-    fn update_links(&mut self, scene: &Scene) {
+    fn update_links(&mut self, scene: &mut Scene) {
+        let uid = scene.uid();
+        if self.links_scene_uid != uid {
+            scene.track_changes::<OffMeshLink>();
+            scene.track_changes::<StructureChange>();
+            scene.track_changes::<SubtreeChange>();
+            self.links_scene_uid = uid;
+            self.links_valid = false;
+        }
+        let link_ids = scene.view::<OffMeshLink>();
+        if link_ids.is_empty() {
+            if !self.links.is_empty() || self.link_from.len() != self.meshes.len() {
+                self.links.clear();
+                self.link_from.clear();
+                self.link_from.resize_with(self.meshes.len(), FastMap::default);
+                self.links_stamps.clear();
+            }
+            self.links_valid = true;
+            self.links_active_ver = scene.active_version();
+            self.links_comp_stamp = scene.change_stamp();
+            return;
+        }
+        if self.links_valid && self.links_active_ver == scene.active_version() {
+            let comp_clean = scene.changes_since::<OffMeshLink>(self.links_comp_stamp).is_some_and(|c| c.is_empty());
+            if comp_clean {
+                let transforms_clean = self.links_stamps.iter().all(|st| {
+                    scene.is_alive(st.start_go)
+                        && scene.is_alive(st.end_go)
+                        && scene.transform(st.start_go).version() == st.start_ver
+                        && scene.transform(st.end_go).version() == st.end_ver
+                });
+                if transforms_clean {
+                    return;
+                }
+            }
+        }
         self.links.clear();
         self.link_from.clear();
         self.link_from.resize_with(self.meshes.len(), FastMap::default);
+        self.links_stamps.clear();
         for (lid, l) in scene.iter::<OffMeshLink>() {
             let Some(e) = scene.component(lid) else { continue };
             if !e.enabled || !l.activated || !scene.active_in_hierarchy(e.owner) {
@@ -749,6 +1024,12 @@ impl NavigationSystem {
             let (Some(a), Some(b)) = (a.filter(|&a| scene.is_alive(a)), b.filter(|&b| scene.is_alive(b))) else {
                 continue;
             };
+            self.links_stamps.push(CachedLinkStamp {
+                start_go: a,
+                end_go: b,
+                start_ver: scene.transform(a).version(),
+                end_ver: scene.transform(b).version(),
+            });
             let (pa, pb) = (scene.position(a), scene.position(b));
             let (Some((ma, sa)), Some((mb, sb))) = (self.mesh_at(pa, 1.5), self.mesh_at(pb, 1.5)) else { continue };
             if ma != mb {
@@ -769,6 +1050,22 @@ impl NavigationSystem {
                 self.link_from[ma].entry(sb).or_default().push(li);
             }
         }
+        self.links_valid = true;
+        self.links_active_ver = scene.active_version();
+        self.links_comp_stamp = scene.change_stamp();
+    }
+
+    fn uncarve_obstacle(&mut self, oid: ObjectId, dirty_boxes: &mut Vec<Aabb>) {
+        if let Some(prev) = self.carved_obstacles.remove(&oid) {
+            dirty_boxes.push(prev.bounds);
+            for (mi, s) in prev.spans {
+                if let Some(m) = self.meshes.get_mut(mi)
+                    && let Some(slot) = m.blocked.get_mut(s)
+                {
+                    *slot = slot.saturating_sub(1);
+                }
+            }
+        }
     }
 
     fn update_carving(&mut self, scene: &mut Scene) {
@@ -779,47 +1076,65 @@ impl NavigationSystem {
             let active = e.enabled && o.carve && scene.active_in_hierarchy(e.owner);
             Some((e.owner, active, scene.position(e.owner), scene.rotation(e.owner)))
         };
-        let mut dirty = false;
+
+        let mut dirty_boxes: Vec<Aabb> = Vec::new();
+        // Remove any previously carved obstacles that were destroyed.
+        if !self.carved_obstacles.is_empty() {
+            let live: FastSet<ObjectId> = obstacles.iter().copied().collect();
+            let gone: Vec<ObjectId> = self.carved_obstacles.keys().copied().filter(|id| !live.contains(id)).collect();
+            for oid in gone {
+                self.uncarve_obstacle(oid, &mut dirty_boxes);
+            }
+        }
+
+        let mut changed: Vec<(ObjectId, ObjectId, bool, Vec3, Quat)> = Vec::new();
         for &oid in &obstacles {
-            let (Some((_, active, p, r)), Some(o)) = (state(scene, oid), scene.get_as::<NavMeshObstacle>(oid)) else {
+            let (Some((go, active, p, r)), Some(o)) = (state(scene, oid), scene.get_as::<NavMeshObstacle>(oid)) else {
                 continue;
             };
             let c = o.carved_rot;
+            let tracked = self.carved_obstacles.contains_key(&oid);
             if active != o.carved
+                || active != tracked
                 || (active
                     && ((p - o.carved_at).length() > o.move_threshold
                         || (r.x * c.x + r.y * c.y + r.z * c.z + r.w * c.w).abs() < 0.9995))
             {
-                dirty = true;
+                changed.push((oid, go, active, p, r));
             }
         }
-        if !dirty {
+        if changed.is_empty() && dirty_boxes.is_empty() {
             return;
         }
-        for m in &mut self.meshes {
-            m.blocked.fill(0);
-        }
-        for &oid in &obstacles {
-            let Some((go, active, p, r)) = state(scene, oid) else { continue };
+
+        for (oid, go, active, p, r) in changed {
+            self.uncarve_obstacle(oid, &mut dirty_boxes);
             let mw = scene.local_to_world(go);
-            let Some(o) = scene.get_as_mut::<NavMeshObstacle>(oid) else { continue };
-            o.carved = active;
-            o.carved_at = p;
-            o.carved_rot = r;
-            if !o.carved {
-                continue;
-            }
-            let h = if o.shape == 1 { o.size * 0.5 } else { Vec3::new(o.size.x * 0.5, o.size.y * 0.5, o.size.x * 0.5) };
+            let (center, h) = {
+                let Some(o) = scene.get_as_mut::<NavMeshObstacle>(oid) else { continue };
+                o.carved = active;
+                o.carved_at = p;
+                o.carved_rot = r;
+                if !o.carved {
+                    continue;
+                }
+                let h =
+                    if o.shape == 1 { o.size * 0.5 } else { Vec3::new(o.size.x * 0.5, o.size.y * 0.5, o.size.x * 0.5) };
+                (o.center, h)
+            };
             let mut bmin = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
             let mut bmax = Vec3::new(-f32::MAX, -f32::MAX, -f32::MAX);
             for i in 0..8 {
-                let q = mw.transform_point(box_corner(o.center, h, i));
+                let q = mw.transform_point(box_corner(center, h, i));
                 bmin = bmin.min(q);
                 bmax = bmax.max(q);
             }
-            for m in &mut self.meshes {
+            let mut pad = 0.0f32;
+            let mut spans = Vec::new();
+            for (mi, m) in self.meshes.iter_mut().enumerate() {
                 let d = &*m.data;
                 let r = d.settings.agent_radius;
+                pad = pad.max(r + d.cell);
                 let x0 = ((bmin.x - r - d.origin.x) / d.cell).floor() as i32;
                 let x1 = ((bmax.x + r - d.origin.x) / d.cell).floor() as i32;
                 let (z0, z1) = if d.is_2d() {
@@ -838,19 +1153,29 @@ impl NavigationSystem {
                         let c = d.column(x, z);
                         for s in d.columns[c] as usize..d.columns[c + 1] as usize {
                             let y = d.spans[s].y;
-                            if d.is_2d() {
-                                if y >= bmin.z - 0.5 && y <= bmax.z + 0.5 {
-                                    m.blocked[s] = 1;
-                                }
-                            } else if y <= bmax.y && y + d.settings.agent_height >= bmin.y {
-                                m.blocked[s] = 1;
+                            let hit = if d.is_2d() {
+                                y >= bmin.z - 0.5 && y <= bmax.z + 0.5
+                            } else {
+                                y <= bmax.y && y + d.settings.agent_height >= bmin.y
+                            };
+                            if hit {
+                                m.blocked[s] = m.blocked[s].saturating_add(1);
+                                spans.push((mi, s));
                             }
                         }
                     }
                 }
             }
+            let expanded =
+                Aabb { min: bmin - Vec3::new(pad, pad.max(2.0), pad), max: bmax + Vec3::new(pad, pad.max(2.0), pad) };
+            dirty_boxes.push(expanded);
+            self.carved_obstacles.insert(oid, CarvedObstacle { bounds: expanded, spans });
         }
         self.carve_version = self.carve_version.wrapping_add(1);
+        if self.carve_history.len() >= CARVE_HISTORY_CAP {
+            self.carve_history.remove(0);
+        }
+        self.carve_history.push((self.carve_version, dirty_boxes));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -911,10 +1236,14 @@ impl NavigationSystem {
         let m = &self.meshes[mi];
         let d = &*m.data;
         let is_2d = d.is_2d();
-        // Repath when carving changed the mesh.
+        // Repath only when carving overlapped this agent's remaining path or destination.
         if a.has_destination && a.auto_repath && a.path_version != self.carve_version && !a.corners.is_empty() {
-            let dest = a.destination;
-            self.set_destination_from(a, snap.pos, dest, areas);
+            if self.path_affected_by_carving(a, pos) {
+                let dest = a.destination;
+                self.set_destination_from(a, snap.pos, dest, areas);
+            } else {
+                a.path_version = self.carve_version;
+            }
         }
 
         let mut desired = Vec3::ZERO;
@@ -1015,8 +1344,8 @@ impl NavigationSystem {
                         }
                     }
                 }
-                if !grid.obstacle_cells.is_empty() {
-                    let or = a.radius + grid.max_obstacle_r + 0.2;
+                if !grid.obstacle_used.is_empty() {
+                    let or = a.radius + grid.max_small_obstacle_r + 0.2;
                     let (ox0, ox1) =
                         (((px - or) * grid.inv_cell).floor() as i32, ((px + or) * grid.inv_cell).floor() as i32);
                     let (oy0, oy1) =
@@ -1030,6 +1359,9 @@ impl NavigationSystem {
                             }
                         }
                     }
+                }
+                for &oi in &grid.large_obstacles {
+                    check_obstacle(&obstacles[oi], &mut push);
                 }
             } else {
                 for oi in 0..agents.len() {
