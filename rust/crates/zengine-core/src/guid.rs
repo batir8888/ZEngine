@@ -1,6 +1,6 @@
+use std::cell::RefCell;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Mutex;
 
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -30,17 +30,20 @@ impl Guid {
         }
     }
 
-    /// A random, non-null GUID.
+    /// A random, non-null GUID (thread-local CSPRNG, zero global lock contention, backlog C-4.2).
     pub fn generate() -> Guid {
-        static RNG: Mutex<Option<StdRng>> = Mutex::new(None);
-        let mut lock = RNG.lock().unwrap_or_else(|e| e.into_inner());
-        let rng = lock.get_or_insert_with(StdRng::from_entropy);
-        loop {
-            let g = Guid { hi: rng.next_u64(), lo: rng.next_u64() };
-            if !g.is_null() {
-                return g;
-            }
+        thread_local! {
+            static RNG: RefCell<StdRng> = RefCell::new(StdRng::from_entropy());
         }
+        RNG.with(|cell| {
+            let mut rng = cell.borrow_mut();
+            loop {
+                let g = Guid { hi: rng.next_u64(), lo: rng.next_u64() };
+                if !g.is_null() {
+                    return g;
+                }
+            }
+        })
     }
 }
 

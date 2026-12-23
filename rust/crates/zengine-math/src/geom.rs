@@ -68,6 +68,8 @@ impl Aabb {
 pub struct Frustum {
     /// Left, right, bottom, top, near, far.
     pub planes: [Vec4; 6],
+    /// Pre-normalized planes for O(1) branchless sphere culling (zero per-sphere `sqrt`/div, backlog C-4.1).
+    norm_planes: [Vec4; 6],
     // Two groups of four planes (the last two always pass): x, y, z and w of each.
     soa: [[[f32; 4]; 4]; 2],
 }
@@ -80,7 +82,16 @@ impl Frustum {
             let q = &p[g * 4..g * 4 + 4];
             [lanes(q, |v| v.x), lanes(q, |v| v.y), lanes(q, |v| v.z), lanes(q, |v| v.w)]
         });
-        Frustum { planes, soa }
+        let norm_planes = planes.map(|pl| {
+            let len = (pl.x * pl.x + pl.y * pl.y + pl.z * pl.z).sqrt();
+            if len > 1e-8 {
+                let inv = 1.0 / len;
+                Vec4::new(pl.x * inv, pl.y * inv, pl.z * inv, pl.w * inv)
+            } else {
+                Vec4::new(0.0, 0.0, 0.0, f32::INFINITY)
+            }
+        });
+        Frustum { planes, norm_planes, soa }
     }
 
     /// Frustum of a row-vector view-projection (clip = p * viewProj, depth 0..1).
@@ -105,12 +116,11 @@ impl Frustum {
         })
     }
 
-    /// Whether the sphere is at least partly inside (planes need not be normalized).
+    /// Whether the sphere is at least partly inside (uses pre-normalized planes, backlog C-4.1).
+    #[inline]
     pub fn intersects_sphere(&self, c: Vec3, r: f32) -> bool {
-        self.planes.iter().all(|p| {
-            let len = (p.x * p.x + p.y * p.y + p.z * p.z).sqrt();
-            !(len > 1e-8 && (p.x * c.x + p.y * c.y + p.z * c.z + p.w) / len < -r)
-        })
+        let neg_r = -r;
+        self.norm_planes.iter().all(|p| p.x * c.x + p.y * c.y + p.z * c.z + p.w >= neg_r)
     }
 }
 
@@ -172,36 +182,147 @@ impl AabbSoa {
 }
 
 impl Frustum {
-    /// [`Frustum::intersects_aabb`] for every box, four boxes per step: `visible[i]` is set for box `i`.
+    /// [`Frustum::intersects_aabb`] for every box, 8-wide on AVX2 or 4-wide elsewhere with hoisted plane splats
+    /// (backlog C-4.1): `visible[i]` is set for box `i`.
     pub fn cull(&self, boxes: &AabbSoa, visible: &mut Vec<bool>) {
         let n = boxes.len();
         visible.clear();
-        visible.reserve(n);
-        let lane4 = |v: &[f32], i: usize| -> F4 {
-            if let Some(chunk) = v.get(i..i + 4).and_then(|s| <[f32; 4]>::try_from(s).ok()) {
-                F4::load(&chunk)
-            } else {
-                F4::load(&std::array::from_fn(|k| v.get(i + k).copied().unwrap_or(0.0)))
-            }
-        };
-        for i in (0..n).step_by(4) {
-            let (lx, ly, lz) = (lane4(&boxes.min_x, i), lane4(&boxes.min_y, i), lane4(&boxes.min_z, i));
-            let (hx, hy, hz) = (lane4(&boxes.max_x, i), lane4(&boxes.max_y, i), lane4(&boxes.max_z, i));
-            let mut mask = 0xF;
-            for p in &self.planes {
-                // The corner furthest along the plane normal, for four boxes at once.
-                let vx = if p.x >= 0.0 { hx } else { lx };
-                let vy = if p.y >= 0.0 { hy } else { ly };
-                let vz = if p.z >= 0.0 { hz } else { lz };
-                let d =
-                    F4::splat(p.x).mul(vx).add(F4::splat(p.y).mul(vy)).add(F4::splat(p.z).mul(vz)).add(F4::splat(p.w));
+        visible.resize(n, false);
+        if n == 0 {
+            return;
+        }
+        let mut offset = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was checked just above.
+            offset = unsafe { self.cull_avx2(boxes, visible) };
+        }
+        // Pre-splat all 6 planes once outside the box loop.
+        let splat_planes: [(F4, F4, F4, F4, bool, bool, bool); 6] = self.planes.map(|p| {
+            (F4::splat(p.x), F4::splat(p.y), F4::splat(p.z), F4::splat(p.w), p.x >= 0.0, p.y >= 0.0, p.z >= 0.0)
+        });
+
+        let min_x = &boxes.min_x[offset..n];
+        let min_y = &boxes.min_y[offset..n];
+        let min_z = &boxes.min_z[offset..n];
+        let max_x = &boxes.max_x[offset..n];
+        let max_y = &boxes.max_y[offset..n];
+        let max_z = &boxes.max_z[offset..n];
+        let vis = &mut visible[offset..n];
+
+        let (lx_c, lx_r) = min_x.as_chunks::<4>();
+        let (ly_c, ly_r) = min_y.as_chunks::<4>();
+        let (lz_c, lz_r) = min_z.as_chunks::<4>();
+        let (hx_c, hx_r) = max_x.as_chunks::<4>();
+        let (hy_c, hy_r) = max_y.as_chunks::<4>();
+        let (hz_c, hz_r) = max_z.as_chunks::<4>();
+        let (vis_c, vis_r) = vis.as_chunks_mut::<4>();
+
+        for idx in 0..lx_c.len() {
+            let (lx, ly, lz) = (F4::load(&lx_c[idx]), F4::load(&ly_c[idx]), F4::load(&lz_c[idx]));
+            let (hx, hy, hz) = (F4::load(&hx_c[idx]), F4::load(&hy_c[idx]), F4::load(&hz_c[idx]));
+            let mut mask = 0xFu32;
+            for &(px, py, pz, pw, sx, sy, sz) in &splat_planes {
+                let vx = if sx { hx } else { lx };
+                let vy = if sy { hy } else { ly };
+                let vz = if sz { hz } else { lz };
+                let d = px.mul(vx).add(py.mul(vy)).add(pz.mul(vz)).add(pw);
                 mask &= d.ge_zero_mask();
                 if mask == 0 {
                     break;
                 }
             }
-            visible.extend((0..(n - i).min(4)).map(|k| mask & (1 << k) != 0));
+            if mask != 0 {
+                let out = &mut vis_c[idx];
+                out[0] = (mask & 1) != 0;
+                out[1] = (mask & 2) != 0;
+                out[2] = (mask & 4) != 0;
+                out[3] = (mask & 8) != 0;
+            }
         }
+        let rem = lx_r.len();
+        if rem > 0 {
+            let pad = |s: &[f32]| -> F4 {
+                let mut tmp = [0.0f32; 4];
+                tmp[..rem].copy_from_slice(s);
+                F4::load(&tmp)
+            };
+            let (lx, ly, lz) = (pad(lx_r), pad(ly_r), pad(lz_r));
+            let (hx, hy, hz) = (pad(hx_r), pad(hy_r), pad(hz_r));
+            let mut mask = (1u32 << rem) - 1;
+            for &(px, py, pz, pw, sx, sy, sz) in &splat_planes {
+                let vx = if sx { hx } else { lx };
+                let vy = if sy { hy } else { ly };
+                let vz = if sz { hz } else { lz };
+                let d = px.mul(vx).add(py.mul(vy)).add(pz.mul(vz)).add(pw);
+                mask &= d.ge_zero_mask();
+                if mask == 0 {
+                    break;
+                }
+            }
+            for (k, slot) in vis_r.iter_mut().enumerate() {
+                *slot = (mask & (1 << k)) != 0;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn cull_avx2(&self, boxes: &AabbSoa, visible: &mut [bool]) -> usize {
+        use std::arch::x86_64::*;
+        let n = boxes.len();
+        let n8 = n & !7;
+        let zero = _mm256_setzero_ps();
+        let planes: [(__m256, __m256, __m256, __m256, bool, bool, bool); 6] = self.planes.map(|p| {
+            (
+                _mm256_set1_ps(p.x),
+                _mm256_set1_ps(p.y),
+                _mm256_set1_ps(p.z),
+                _mm256_set1_ps(p.w),
+                p.x >= 0.0,
+                p.y >= 0.0,
+                p.z >= 0.0,
+            )
+        });
+        let (min_x, min_y, min_z) = (boxes.min_x.as_ptr(), boxes.min_y.as_ptr(), boxes.min_z.as_ptr());
+        let (max_x, max_y, max_z) = (boxes.max_x.as_ptr(), boxes.max_y.as_ptr(), boxes.max_z.as_ptr());
+        let mut i = 0usize;
+        while i < n8 {
+            // SAFETY: `i + 8 <= n8 <= n`, all six SoA slices have length `n`.
+            let (lx, ly, lz) = unsafe {
+                (_mm256_loadu_ps(min_x.add(i)), _mm256_loadu_ps(min_y.add(i)), _mm256_loadu_ps(min_z.add(i)))
+            };
+            let (hx, hy, hz) = unsafe {
+                (_mm256_loadu_ps(max_x.add(i)), _mm256_loadu_ps(max_y.add(i)), _mm256_loadu_ps(max_z.add(i)))
+            };
+            let mut mask = 0xFFu32;
+            for &(px, py, pz, pw, sx, sy, sz) in &planes {
+                let vx = if sx { hx } else { lx };
+                let vy = if sy { hy } else { ly };
+                let vz = if sz { hz } else { lz };
+                let d = _mm256_add_ps(
+                    _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(px, vx), _mm256_mul_ps(py, vy)), _mm256_mul_ps(pz, vz)),
+                    pw,
+                );
+                mask &= _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(d, zero)) as u32;
+                if mask == 0 {
+                    break;
+                }
+            }
+            if mask != 0 {
+                let out = &mut visible[i..i + 8];
+                out[0] = (mask & 1) != 0;
+                out[1] = (mask & 2) != 0;
+                out[2] = (mask & 4) != 0;
+                out[3] = (mask & 8) != 0;
+                out[4] = (mask & 16) != 0;
+                out[5] = (mask & 32) != 0;
+                out[6] = (mask & 64) != 0;
+                out[7] = (mask & 128) != 0;
+            }
+            i += 8;
+        }
+        n8
     }
 }
 

@@ -3,7 +3,7 @@ use std::ops::Mul;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::simd::{F4, combine3};
+use crate::simd::{F4, combine3, shuf};
 use crate::{Quat, Vec3};
 
 /// Row-major 4x4 matrix used with row vectors (`v * M`).
@@ -103,37 +103,37 @@ impl Mat4 {
 
     #[inline]
     pub fn from_rotation(qin: Quat) -> Mat4 {
-        let q = qin.normalized();
-        let (xx, yy, zz) = (q.x * q.x, q.y * q.y, q.z * q.z);
-        let (xy, xz, yz) = (q.x * q.y, q.x * q.z, q.y * q.z);
-        let (wx, wy, wz) = (q.w * q.x, q.w * q.y, q.w * q.z);
-        // Column-vector rotation matrix Rc.
-        let rc = [
-            [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
-            [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
-            [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
-        ];
-        let mut r = Mat4::IDENTITY;
-        for (i, row) in r.m.iter_mut().take(3).enumerate() {
-            for (j, v) in row.iter_mut().take(3).enumerate() {
-                *v = rc[j][i]; // transpose for row vectors
-            }
+        let q = qin.unit_or_normalized();
+        let (x2, y2, z2) = (q.x + q.x, q.y + q.y, q.z + q.z);
+        let (xx, yy, zz) = (q.x * x2, q.y * y2, q.z * z2);
+        let (xy, xz, yz) = (q.x * y2, q.x * z2, q.y * z2);
+        let (wx, wy, wz) = (q.w * x2, q.w * y2, q.w * z2);
+        // Transposed column-vector rotation matrix directly in row-vector convention.
+        Mat4 {
+            m: [
+                [1.0 - (yy + zz), xy + wz, xz - wy, 0.0],
+                [xy - wz, 1.0 - (xx + zz), yz + wx, 0.0],
+                [xz + wy, yz - wx, 1.0 - (xx + yy), 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
         }
-        r
     }
 
     #[inline]
     pub fn trs(t: Vec3, q: Quat, s: Vec3) -> Mat4 {
-        let mut r = Mat4::from_rotation(q);
-        for j in 0..3 {
-            r.m[0][j] *= s.x;
-            r.m[1][j] *= s.y;
-            r.m[2][j] *= s.z;
+        let q = q.unit_or_normalized();
+        let (x2, y2, z2) = (q.x + q.x, q.y + q.y, q.z + q.z);
+        let (xx, yy, zz) = (q.x * x2, q.y * y2, q.z * z2);
+        let (xy, xz, yz) = (q.x * y2, q.x * z2, q.y * z2);
+        let (wx, wy, wz) = (q.w * x2, q.w * y2, q.w * z2);
+        Mat4 {
+            m: [
+                [(1.0 - (yy + zz)) * s.x, (xy + wz) * s.x, (xz - wy) * s.x, 0.0],
+                [(xy - wz) * s.y, (1.0 - (xx + zz)) * s.y, (yz + wx) * s.y, 0.0],
+                [(xz + wy) * s.z, (yz - wx) * s.z, (1.0 - (xx + yy)) * s.z, 0.0],
+                [t.x, t.y, t.z, 1.0],
+            ],
         }
-        r.m[3][0] = t.x;
-        r.m[3][1] = t.y;
-        r.m[3][2] = t.z;
-        r
     }
 
     pub fn look_at_lh(eye: Vec3, at: Vec3, up: Vec3) -> Mat4 {
@@ -247,8 +247,8 @@ impl Mat4 {
         if r0.cross(r1).dot(r2) < 0.0 {
             s.x = -s.x;
         }
-        let nz = |v: f32| if v != 0.0 { v } else { 1.0 };
-        let (n0, n1, n2) = (r0 / nz(s.x), r1 / nz(s.y), r2 / nz(s.z));
+        let inv = |v: f32| if v != 0.0 { 1.0 / v } else { 1.0 };
+        let (n0, n1, n2) = (r0 * inv(s.x), r1 * inv(s.y), r2 * inv(s.z));
         // Rows of the row-vector matrix are the transformed basis vectors == columns of Rc.
         (t, Quat::from_basis(n0, n1, n2), s)
     }
@@ -290,31 +290,67 @@ impl Mat4 {
         Mat4 { m: [r0.store(), r1.store(), r2.store(), [-t[0], -t[1], -t[2], 1.0]] }
     }
 
-    #[rustfmt::skip]
+    /// SIMD 2x2 block-cofactor 4x4 matrix inversion (backlog C-4.1).
     fn inverse_general(&self) -> Mat4 {
-        let a: [f32; 16] = std::array::from_fn(|i| self.m[i / 4][i % 4]);
-        let mut inv = [0.0f32; 16];
-        inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
-        inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
-        inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
-        inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
-        inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
-        inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
-        inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
-        inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
-        inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
-        inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
-        inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
-        inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
-        inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
-        inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
-        inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
-        inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
-        let det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
-        if det.abs() < 1e-20 {
-            return Mat4::IDENTITY; // singular -> identity
+        #[inline(always)]
+        fn mat2_mul(a: F4, b: F4) -> F4 {
+            a.mul(b.swizzle::<{ shuf(0, 3, 0, 3) }>())
+                .add(a.swizzle::<{ shuf(1, 0, 3, 2) }>().mul(b.swizzle::<{ shuf(2, 1, 2, 1) }>()))
         }
-        let id = 1.0 / det;
-        Mat4 { m: std::array::from_fn(|i| std::array::from_fn(|j| inv[i * 4 + j] * id)) }
+        #[inline(always)]
+        fn mat2_adj_mul(a: F4, b: F4) -> F4 {
+            a.swizzle::<{ shuf(3, 3, 0, 0) }>()
+                .mul(b)
+                .sub(a.swizzle::<{ shuf(1, 1, 2, 2) }>().mul(b.swizzle::<{ shuf(2, 3, 0, 1) }>()))
+        }
+        #[inline(always)]
+        fn mat2_mul_adj(a: F4, b: F4) -> F4 {
+            a.mul(b.swizzle::<{ shuf(3, 0, 3, 0) }>())
+                .sub(a.swizzle::<{ shuf(1, 0, 3, 2) }>().mul(b.swizzle::<{ shuf(2, 1, 2, 1) }>()))
+        }
+
+        let (r0, r1, r2, r3) = (self.row(0), self.row(1), self.row(2), self.row(3));
+        let a = r0.movelh(r1);
+        let b = r1.movehl(r0);
+        let c = r2.movelh(r3);
+        let d = r3.movehl(r2);
+
+        let det_sub = r0
+            .shuffle::<{ shuf(0, 2, 0, 2) }>(r2)
+            .mul(r1.shuffle::<{ shuf(1, 3, 1, 3) }>(r3))
+            .sub(r0.shuffle::<{ shuf(1, 3, 1, 3) }>(r2).mul(r1.shuffle::<{ shuf(0, 2, 0, 2) }>(r3)));
+        let det_a = det_sub.swizzle::<{ shuf(0, 0, 0, 0) }>();
+        let det_b = det_sub.swizzle::<{ shuf(1, 1, 1, 1) }>();
+        let det_c = det_sub.swizzle::<{ shuf(2, 2, 2, 2) }>();
+        let det_d = det_sub.swizzle::<{ shuf(3, 3, 3, 3) }>();
+
+        let dc = mat2_adj_mul(d, c);
+        let ab = mat2_adj_mul(a, b);
+        let x_ = det_d.mul(a).sub(mat2_mul(b, dc));
+        let w_ = det_a.mul(d).sub(mat2_mul(c, ab));
+        let y_ = det_b.mul(c).sub(mat2_mul_adj(d, ab));
+        let z_ = det_c.mul(b).sub(mat2_mul_adj(a, dc));
+
+        let [da, db, dc_s, dd] = det_sub.store();
+        let tr = ab.mul(dc.swizzle::<{ shuf(0, 2, 1, 3) }>()).hsum();
+        let det = da * dd + db * dc_s - tr;
+        if det.abs() < 1e-20 {
+            return Mat4::IDENTITY;
+        }
+        let inv_det = 1.0 / det;
+        let adj_mask = F4::new(inv_det, -inv_det, -inv_det, inv_det);
+        let rx = x_.mul(adj_mask);
+        let ry = y_.mul(adj_mask);
+        let rz = z_.mul(adj_mask);
+        let rw = w_.mul(adj_mask);
+
+        Mat4 {
+            m: [
+                rx.shuffle::<{ shuf(3, 1, 3, 1) }>(ry).store(),
+                rx.shuffle::<{ shuf(2, 0, 2, 0) }>(ry).store(),
+                rz.shuffle::<{ shuf(3, 1, 3, 1) }>(rw).store(),
+                rz.shuffle::<{ shuf(2, 0, 2, 0) }>(rw).store(),
+            ],
+        }
     }
 }

@@ -53,28 +53,57 @@ impl Quat {
     #[inline]
     pub fn inverse(self) -> Quat {
         let n = self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w;
-        if n > 0.0 { Quat::new(-self.x / n, -self.y / n, -self.z / n, self.w / n) } else { Quat::IDENTITY }
+        if n > 0.0 {
+            let inv = 1.0 / n;
+            Quat::new(-self.x * inv, -self.y * inv, -self.z * inv, self.w * inv)
+        } else {
+            Quat::IDENTITY
+        }
     }
 
     #[inline]
     pub fn normalized(self) -> Quat {
-        let n = (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt();
-        if n > 1e-8 { Quat::new(self.x / n, self.y / n, self.z / n, self.w / n) } else { Quat::IDENTITY }
+        let len2 = self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w;
+        if len2 > 1e-16 {
+            let inv = 1.0 / len2.sqrt();
+            Quat::new(self.x * inv, self.y * inv, self.z * inv, self.w * inv)
+        } else {
+            Quat::IDENTITY
+        }
+    }
+
+    /// Fast path for already-unit quaternions (skips `sqrt` and division when `|len^2 - 1| <= 1e-4`, backlog C-4.1).
+    #[inline]
+    pub(crate) fn unit_or_normalized(self) -> Quat {
+        let len2 = self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w;
+        if (len2 - 1.0).abs() <= 1e-4 {
+            self
+        } else if len2 > 1e-16 {
+            let inv = 1.0 / len2.sqrt();
+            Quat::new(self.x * inv, self.y * inv, self.z * inv, self.w * inv)
+        } else {
+            Quat::IDENTITY
+        }
     }
 
     pub fn angle_axis(degrees: f32, axis: Vec3) -> Quat {
         let a = axis.normalize();
-        let h = degrees * DEG2RAD * 0.5;
-        let s = h.sin();
-        Quat::new(a.x * s, a.y * s, a.z * s, h.cos())
+        let (s, c) = (degrees * (DEG2RAD * 0.5)).sin_cos();
+        Quat::new(a.x * s, a.y * s, a.z * s, c)
     }
 
-    /// Euler angles in degrees; rotation order Z, X, Y.
+    /// Euler angles in degrees; rotation order Z, X, Y (`qy * qx * qz`, direct sin_cos without 3x normalize, C-4.1).
+    #[inline]
     pub fn euler(deg: Vec3) -> Quat {
-        let qx = Quat::angle_axis(deg.x, Vec3::new(1.0, 0.0, 0.0));
-        let qy = Quat::angle_axis(deg.y, Vec3::new(0.0, 1.0, 0.0));
-        let qz = Quat::angle_axis(deg.z, Vec3::new(0.0, 0.0, 1.0));
-        qy * qx * qz
+        let half = DEG2RAD * 0.5;
+        let (sx, cx) = (deg.x * half).sin_cos();
+        let (sy, cy) = (deg.y * half).sin_cos();
+        let (sz, cz) = (deg.z * half).sin_cos();
+        let cy_sx = cy * sx;
+        let sy_cx = sy * cx;
+        let cy_cx = cy * cx;
+        let sy_sx = sy * sx;
+        Quat::new(cy_sx * cz + sy_cx * sz, sy_cx * cz - cy_sx * sz, cy_cx * sz - sy_sx * cz, cy_cx * cz + sy_sx * sz)
     }
 
     /// Quaternion from the columns of a rotation matrix.
@@ -86,16 +115,20 @@ impl Quat {
         let tr = m00 + m11 + m22;
         let q = if tr > 0.0 {
             let s = (tr + 1.0).sqrt() * 2.0;
-            Quat::new((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+            let inv_s = 1.0 / s;
+            Quat::new((m21 - m12) * inv_s, (m02 - m20) * inv_s, (m10 - m01) * inv_s, 0.25 * s)
         } else if m00 > m11 && m00 > m22 {
             let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
-            Quat::new(0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+            let inv_s = 1.0 / s;
+            Quat::new(0.25 * s, (m01 + m10) * inv_s, (m02 + m20) * inv_s, (m21 - m12) * inv_s)
         } else if m11 > m22 {
             let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
-            Quat::new((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+            let inv_s = 1.0 / s;
+            Quat::new((m01 + m10) * inv_s, 0.25 * s, (m12 + m21) * inv_s, (m02 - m20) * inv_s)
         } else {
             let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
-            Quat::new((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+            let inv_s = 1.0 / s;
+            Quat::new((m02 + m20) * inv_s, (m12 + m21) * inv_s, 0.25 * s, (m10 - m01) * inv_s)
         };
         q.normalized()
     }

@@ -73,8 +73,8 @@ impl Vec3 {
     /// Unit vector, or zero for (near-)zero input.
     #[inline]
     pub fn normalize(self) -> Vec3 {
-        let l = self.length();
-        if l > 1e-8 { self / l } else { Vec3::ZERO }
+        let len2 = self.dot(self);
+        if len2 > 1e-16 { self * (1.0 / len2.sqrt()) } else { Vec3::ZERO }
     }
     #[inline]
     pub fn lerp(self, b: Vec3, t: f32) -> Vec3 {

@@ -67,6 +67,8 @@ impl MemTag {
     }
 }
 
+/// Cache-line-aligned atomic counter slot to prevent false sharing between memory tags (backlog C-4.2).
+#[repr(align(64))]
 struct TagSlot {
     live_bytes: AtomicI64,
     live_count: AtomicI64,

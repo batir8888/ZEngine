@@ -65,13 +65,6 @@
 - **C-2.2.** Устранить O(D × R) и O(K × N) при удалении и упорядочивании (`scene.rs`, `destroy_immediate`/`flush_destroyed`/`unlink`/`free_unlinked`/`set_children_order`, стр. 881–902, 1022–1138): `flush_destroyed` вызывает `roots.retain` на каждый корень и клонирует `children`/`components`; `free_unlinked` всегда прогоняет `self.order.retain` по всей сцене (O(K × N) в циклах `destroy_immediate` в `scene_io.rs:52-56` и `delta.rs:339-343`); `set_children_order` работает за O(M²) через `contains`.
 - **C-2.3.** Ускорить трансформы, `view_family`, хранение и неиндексированный поиск (`transform.rs`, `update_all`/`world_of`, стр. 176–204; `scene.rs`, стр. 371–376, 1258–1290, 1433–1513, 1583–1606; `storage.rs`, стр. 194–358): добавить флаг `any_dirty` (или список dirty) и многопоточность в `Transforms::update_all`, не нормализовать кватернион в `world_of` при чистом сдвиге, не помечать dirty в `TransformMut::drop` без мутации; в `view_family` не сбрасываться от чужих компонентов и сортировать по `OrderKey` без хеш-поисков/линейного скана в компараторе; убрать лишний боксинг в `Scene::add<T>` и нетерпеливый `BTreeMap` в `TypedColumn`; рассмотреть индексы для `find_by_name`, `object_ids_by_tag` и `component_ids_by_name`.
 
-### C-4. Математика и базовые примитивы (`zengine-math`, `zengine-core`)
-
-Статус: открыто.
-
-- **C-4.1.** Оптимизировать `Frustum` и базовую математику (`zengine-math/src/geom.rs`, стр. 109–114, 176–205; `mat4.rs`, стр. 105–137, 251, 294–319; `quat.rs`, стр. 56–98; `vec.rs`, стр. 75–78): вынести `F4::splat` плоскостей за цикл и использовать `chunks_exact(4)` + AVX2 (8-wide) в `Frustum::cull`; нормализовать плоскости или кэшировать обратные длины для `intersects_sphere` (сейчас 6 `sqrt` + делений на сферу); не пере-нормализовать единичные кватернионы в `Mat4::trs`/`from_rotation`, ускорить `Quat::euler`, SIMD-изировать `Mat4::inverse_general` и заменить 3–4 деления на умножение на `1/len`.
-- **C-4.2.** Убрать мелкую конкуренцию в `zengine-core` (`mem_track.rs`, стр. 70–88; `guid.rs`, стр. 34–44; `pak.rs`, стр. 323–348): выровнять 32-байтные `TagSlot` по 64 байтам против false sharing; перевести `Guid::generate` с глобального `Mutex` на `thread_local!`; добавить индекс для `PakArchive::has_dir`/`dir_children` вместо линейного O(D) скана на Windows.
-
 ## Скриптинг C# и мост FFI
 
 ### S-1. Мост FFI, кэш объектов и маршалинг

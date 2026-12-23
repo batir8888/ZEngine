@@ -68,6 +68,27 @@ mod imp {
             unsafe { _mm_movemask_ps(_mm_cmpge_ps(self.0, _mm_setzero_ps())) as u32 }
         }
         #[inline(always)]
+        pub fn shuffle<const MASK: i32>(self, rhs: F4) -> F4 {
+            F4(unsafe { _mm_shuffle_ps::<MASK>(self.0, rhs.0) })
+        }
+        #[inline(always)]
+        pub fn swizzle<const MASK: i32>(self) -> F4 {
+            F4(unsafe { _mm_shuffle_ps::<MASK>(self.0, self.0) })
+        }
+        #[inline(always)]
+        pub fn movelh(self, rhs: F4) -> F4 {
+            F4(unsafe { _mm_movelh_ps(self.0, rhs.0) })
+        }
+        #[inline(always)]
+        pub fn movehl(self, rhs: F4) -> F4 {
+            F4(unsafe { _mm_movehl_ps(self.0, rhs.0) })
+        }
+        #[inline(always)]
+        pub fn hsum(self) -> f32 {
+            let s = self.store();
+            (s[0] + s[1]) + (s[2] + s[3])
+        }
+        #[inline(always)]
         pub fn transpose(r: [F4; 4]) -> [F4; 4] {
             unsafe {
                 let t0 = _mm_unpacklo_ps(r[0].0, r[1].0); // a0 b0 a1 b1
@@ -144,6 +165,40 @@ mod imp {
             i32x4_bitmask(f32x4_ge(self.0, f32x4_splat(0.0))) as u32
         }
         #[inline(always)]
+        pub fn shuffle<const MASK: i32>(self, rhs: F4) -> F4 {
+            let a = self.store();
+            let b = rhs.store();
+            F4::new(
+                a[(MASK & 3) as usize],
+                a[((MASK >> 2) & 3) as usize],
+                b[((MASK >> 4) & 3) as usize],
+                b[((MASK >> 6) & 3) as usize],
+            )
+        }
+        #[inline(always)]
+        pub fn swizzle<const MASK: i32>(self) -> F4 {
+            let a = self.store();
+            F4::new(
+                a[(MASK & 3) as usize],
+                a[((MASK >> 2) & 3) as usize],
+                a[((MASK >> 4) & 3) as usize],
+                a[((MASK >> 6) & 3) as usize],
+            )
+        }
+        #[inline(always)]
+        pub fn movelh(self, rhs: F4) -> F4 {
+            F4(u32x4_shuffle::<0, 1, 4, 5>(self.0, rhs.0))
+        }
+        #[inline(always)]
+        pub fn movehl(self, rhs: F4) -> F4 {
+            F4(u32x4_shuffle::<6, 7, 2, 3>(self.0, rhs.0))
+        }
+        #[inline(always)]
+        pub fn hsum(self) -> f32 {
+            let s = self.store();
+            (s[0] + s[1]) + (s[2] + s[3])
+        }
+        #[inline(always)]
         pub fn transpose(r: [F4; 4]) -> [F4; 4] {
             let t0 = u32x4_shuffle::<0, 4, 1, 5>(r[0].0, r[1].0);
             let t1 = u32x4_shuffle::<0, 4, 1, 5>(r[2].0, r[3].0);
@@ -211,6 +266,36 @@ mod imp {
             self.0.iter().enumerate().fold(0, |m, (i, &v)| m | (((v >= 0.0) as u32) << i))
         }
         #[inline(always)]
+        pub fn shuffle<const MASK: i32>(self, rhs: F4) -> F4 {
+            F4([
+                self.0[(MASK & 3) as usize],
+                self.0[((MASK >> 2) & 3) as usize],
+                rhs.0[((MASK >> 4) & 3) as usize],
+                rhs.0[((MASK >> 6) & 3) as usize],
+            ])
+        }
+        #[inline(always)]
+        pub fn swizzle<const MASK: i32>(self) -> F4 {
+            F4([
+                self.0[(MASK & 3) as usize],
+                self.0[((MASK >> 2) & 3) as usize],
+                self.0[((MASK >> 4) & 3) as usize],
+                self.0[((MASK >> 6) & 3) as usize],
+            ])
+        }
+        #[inline(always)]
+        pub fn movelh(self, rhs: F4) -> F4 {
+            F4([self.0[0], self.0[1], rhs.0[0], rhs.0[1]])
+        }
+        #[inline(always)]
+        pub fn movehl(self, rhs: F4) -> F4 {
+            F4([rhs.0[2], rhs.0[3], self.0[2], self.0[3]])
+        }
+        #[inline(always)]
+        pub fn hsum(self) -> f32 {
+            (self.0[0] + self.0[1]) + (self.0[2] + self.0[3])
+        }
+        #[inline(always)]
         pub fn transpose(r: [F4; 4]) -> [F4; 4] {
             std::array::from_fn(|i| F4(std::array::from_fn(|j| r[j].0[i])))
         }
@@ -218,6 +303,12 @@ mod imp {
 }
 
 pub(crate) use imp::F4;
+
+/// Packs four 2-bit lane indices into an SSE `_mm_shuffle_ps` mask.
+#[inline(always)]
+pub(crate) const fn shuf(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    (d << 6) | (c << 4) | (b << 2) | a
+}
 
 /// `x * r0 + y * r1 + z * r2 + w`, summed left to right like the scalar code.
 #[inline(always)]

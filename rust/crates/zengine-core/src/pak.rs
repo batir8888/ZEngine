@@ -211,6 +211,9 @@ pub struct PakArchive {
     #[cfg(windows)]
     lower_paths: FastMap<String, String>,
     dirs: FastMap<String, Vec<PakChild>>,
+    /// Case-insensitive directory index on Windows (O(1) lookup in `has_dir`/`dir_children`, backlog C-4.2).
+    #[cfg(windows)]
+    lower_dirs: FastMap<String, String>,
 }
 
 impl PakArchive {
@@ -294,7 +297,10 @@ impl PakArchive {
             offset += stored;
         }
 
-        let dirs = dir_children.into_iter().map(|(k, v)| (k, v.into_values().collect())).collect();
+        let dirs: FastMap<String, Vec<PakChild>> =
+            dir_children.into_iter().map(|(k, v)| (k, v.into_values().collect())).collect();
+        #[cfg(windows)]
+        let lower_dirs: FastMap<String, String> = dirs.keys().map(|k| (k.to_ascii_lowercase(), k.clone())).collect();
         Ok(Self {
             file: BackingFile::new(file),
             mtime_nanos,
@@ -302,6 +308,8 @@ impl PakArchive {
             #[cfg(windows)]
             lower_paths,
             dirs,
+            #[cfg(windows)]
+            lower_dirs,
         })
     }
 
@@ -327,8 +335,7 @@ impl PakArchive {
         }
         #[cfg(windows)]
         {
-            let lower = rel.to_ascii_lowercase();
-            self.dirs.keys().any(|k| k.eq_ignore_ascii_case(&lower))
+            self.lower_dirs.contains_key(&rel.to_ascii_lowercase())
         }
         #[cfg(not(windows))]
         false
@@ -340,10 +347,9 @@ impl PakArchive {
             return Some(children.as_slice());
         }
         #[cfg(windows)]
-        {
-            self.dirs.iter().find(|(k, _)| k.eq_ignore_ascii_case(rel)).map(|(_, v)| v.as_slice())
+        if let Some(exact) = self.lower_dirs.get(&rel.to_ascii_lowercase()) {
+            return self.dirs.get(exact).map(Vec::as_slice);
         }
-        #[cfg(not(windows))]
         None
     }
 
