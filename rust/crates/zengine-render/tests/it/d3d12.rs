@@ -118,7 +118,7 @@ fn draws_with_constants_of_their_own() {
 }
 
 /// The DXIL of a stage comes from the disk cache the second time: one DXC run per new source, entry, stage or
-/// defines, two for a stage whose `$Globals` needs the retry, none for a hit; a broken file compiles again.
+/// defines (including stages with `$Globals`, backlog G-17.3), none for a hit; a broken file compiles again.
 #[test]
 fn dxil_stages_come_from_the_disk_cache() {
     if !alone("d3d12::dxil_stages_come_from_the_disk_cache") {
@@ -134,7 +134,7 @@ fn dxil_stages_come_from_the_disk_cache() {
         (&rect, "ps", Stage::Fragment, vec!["EXTRA=1".into()], 1),
         (&rect, "vs", Stage::Vertex, vec![], 1),
         (&globals, "vs", Stage::Vertex, vec![], 1),
-        (&globals, "ps", Stage::Fragment, vec![], 2),
+        (&globals, "ps", Stage::Fragment, vec![], 1),
         (&empty, "main", Stage::Vertex, vec![], 1),
         (&empty, "main", Stage::Fragment, vec![], 1),
     ];

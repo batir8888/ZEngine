@@ -13,7 +13,7 @@ use crate::rhi::Compare;
 /// Resources for custom `LightMode = MotionVectors` passes and 2D sprite motion vectors.
 pub(super) struct MotionExtras<'a, B: OwnBackend> {
     pub(super) db: &'a mut AssetDatabase,
-    pub(super) textures: &'a mut Textures,
+    pub(super) textures: &'a mut Textures<B>,
     pub(super) shaders: &'a mut ShaderLibrary,
     pub(super) shader_errors: &'a mut HashMap<String, String>,
     pub(super) customs: &'a mut Customs<B>,

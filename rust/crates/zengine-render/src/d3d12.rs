@@ -12,11 +12,14 @@
 //! they were recorded and take descriptors from the ring in that order (one thread records at a time).
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, Range};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rustc_hash::{FxHashSet, FxHasher};
 use smallvec::SmallVec;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
@@ -747,6 +750,131 @@ struct Submitted {
 
 const ZERO_BUFFER_SIZE: u64 = 256 * 1024;
 
+/// Magic header for the D3D12 disk PSO cache (`ID3D12PipelineLibrary` + known-hash index, backlog G-17.3).
+const PSO_CACHE_MAGIC: &[u8; 8] = b"ZED12PSO";
+
+/// Persistent D3D12 driver PSO cache backed by `ID3D12PipelineLibrary`.
+/// Field order matters: `library` is dropped before `_backing_blob` because D3D12 requires the initial serialized
+/// blob passed to `CreatePipelineLibrary` to stay alive for the lifetime of the library.
+struct D3d12PipelineCache {
+    library: ID3D12PipelineLibrary,
+    known: FxHashSet<u64>,
+    dirty: bool,
+    path: PathBuf,
+    _backing_blob: Vec<u8>,
+}
+
+/// Formats a fixed-width null-terminated UTF-16 PSO name (`"G_<16 hex>"` or `"C_<16 hex>"`) on the stack.
+fn pso_wide_name(prefix: u8, hash: u64) -> [u16; 19] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u16; 19];
+    out[0] = prefix as u16;
+    out[1] = b'_' as u16;
+    for i in 0..16 {
+        let nibble = ((hash >> ((15 - i) * 4)) & 0xf) as usize;
+        out[2 + i] = HEX[nibble] as u16;
+    }
+    out[18] = 0;
+    out
+}
+
+fn open_pipeline_cache(device: &ID3D12Device, path: PathBuf) -> Option<D3d12PipelineCache> {
+    let dev1: ID3D12Device1 = device.cast().ok()?;
+    let mut known = FxHashSet::default();
+    let mut blob = Vec::new();
+    if let Ok(raw) = std::fs::read(&path)
+        && raw.len() >= 12
+        && &raw[..8] == PSO_CACHE_MAGIC
+    {
+        let count = u32::from_le_bytes(raw[8..12].try_into().ok()?) as usize;
+        let header_end = 12usize.saturating_add(count.saturating_mul(8));
+        if header_end <= raw.len() {
+            for &chunk in raw[12..header_end].as_chunks::<8>().0 {
+                known.insert(u64::from_le_bytes(chunk));
+            }
+            blob = raw[header_end..].to_vec();
+        }
+    }
+    // SAFETY: `blob` stays owned inside `D3d12PipelineCache._backing_blob` and outlives `library`.
+    let loaded = unsafe {
+        if !blob.is_empty() { dev1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&blob).ok() } else { None }
+    };
+    let (library, backing_blob) = match loaded {
+        Some(lib) => (lib, blob),
+        None => {
+            known.clear();
+            // SAFETY: empty slice creates an empty pipeline library.
+            let fresh = unsafe { dev1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[]).ok()? };
+            (fresh, Vec::new())
+        }
+    };
+    Some(D3d12PipelineCache { library, known, dirty: false, path, _backing_blob: backing_blob })
+}
+
+fn save_d3d12_pipeline_cache(cache: &D3d12PipelineCache, path: &std::path::Path) -> Result<usize, String> {
+    // SAFETY: `library` is live and locked by `pipeline_lib`.
+    let lib_size = unsafe { cache.library.GetSerializedSize() };
+    if lib_size == 0 || cache.known.is_empty() {
+        return Ok(0);
+    }
+    let header_bytes = 12 + cache.known.len() * 8;
+    let mut out = vec![0u8; header_bytes + lib_size];
+    out[..8].copy_from_slice(PSO_CACHE_MAGIC);
+    out[8..12].copy_from_slice(&(cache.known.len() as u32).to_le_bytes());
+    for (idx, &h) in cache.known.iter().enumerate() {
+        let at = 12 + idx * 8;
+        out[at..at + 8].copy_from_slice(&h.to_le_bytes());
+    }
+    // SAFETY: `out[header_bytes..]` has exact length `lib_size`.
+    unsafe { check("serialize pipeline library", cache.library.Serialize(&mut out[header_bytes..]))? };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, &out).map_err(|e| format!("D3D12: pipeline cache write: {e}"))?;
+    let _ = std::fs::rename(&tmp, path).or_else(|_| {
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp, path)
+    });
+    Ok(out.len())
+}
+
+fn hash_graphics_pso(d: &PipelineDesc) -> u64 {
+    let mut h = FxHasher::default();
+    1u8.hash(&mut h);
+    d.vs.hash(&mut h);
+    d.ps.hash(&mut h);
+    d.vertex.hash(&mut h);
+    d.semantics.hash(&mut h);
+    for t in d.targets {
+        t.format.hash(&mut h);
+        t.blend.hash(&mut h);
+        t.write_mask.hash(&mut h);
+    }
+    d.depth.is_some().hash(&mut h);
+    if let Some(z) = d.depth {
+        z.format.hash(&mut h);
+        z.write.hash(&mut h);
+        z.compare.hash(&mut h);
+        z.bias.hash(&mut h);
+        z.bias_clamp.to_bits().hash(&mut h);
+        z.slope_bias.to_bits().hash(&mut h);
+        z.stencil.hash(&mut h);
+    }
+    d.topology.hash(&mut h);
+    d.cull.hash(&mut h);
+    d.wireframe.hash(&mut h);
+    d.alpha_to_coverage.hash(&mut h);
+    h.finish()
+}
+
+fn hash_compute_pso(cs: &[u8]) -> u64 {
+    let mut h = FxHasher::default();
+    2u8.hash(&mut h);
+    cs.hash(&mut h);
+    h.finish()
+}
+
 /// The device's state shared with its lists and views.
 struct Inner {
     device: ID3D12Device,
@@ -777,6 +905,8 @@ struct Inner {
     full_tables: bool,
     /// Ray tracing tier 1.1: ray queries in compute kernels, acceleration structures.
     ray_queries: bool,
+    /// Persistent driver PSO cache (`ID3D12PipelineLibrary`), saved on drop when dirty (backlog G-17.3).
+    pipeline_lib: Mutex<Option<D3d12PipelineCache>>,
     /// Argument layouts of indirect indexed draws and dispatches.
     draw_indexed_signature: ID3D12CommandSignature,
     /// The same every second record ([`crate::rhi::DRAW_INDEXED_STRIDES`]).
@@ -905,6 +1035,12 @@ impl Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         let _ = self.wait(self.signalled.load(Ordering::SeqCst));
+        if let Ok(mut guard) = self.pipeline_lib.lock()
+            && let Some(cache) = guard.take()
+            && cache.dirty
+        {
+            let _ = save_d3d12_pipeline_cache(&cache, &cache.path);
+        }
         self.teardown.begin();
         // SAFETY: the event was created by `Device::new` and nothing waits on it any more.
         unsafe {
@@ -987,11 +1123,16 @@ impl Device {
                     && let Some(device) = device
                 {
                     let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-                    found = Some((device, String::from_utf16_lossy(&desc.Description[..len])));
+                    found = Some((
+                        device,
+                        String::from_utf16_lossy(&desc.Description[..len]),
+                        desc.VendorId,
+                        desc.DeviceId,
+                    ));
                     break;
                 }
             }
-            let (device, name) = found.ok_or("D3D12: no hardware adapter makes a device")?;
+            let (device, name, vendor_id, device_id) = found.ok_or("D3D12: no hardware adapter makes a device")?;
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
             check(
                 "feature query",
@@ -1147,6 +1288,13 @@ impl Device {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_FLAG_NONE,
             )?;
+            let pso_cache_path = crate::program::cache_dir().join(format!(
+                "d3d12_pipelines_{:04x}_{:04x}_b{}.bin",
+                vendor_id,
+                device_id,
+                u8::from(bindless_on)
+            ));
+            let pipeline_lib = Mutex::new(open_pipeline_cache(&device, pso_cache_path));
             let inner = Inner {
                 rtv_heap: CpuHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
                 dsv_heap: CpuHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV),
@@ -1154,6 +1302,7 @@ impl Device {
                 null_srv,
                 null_uav,
                 zero_buffer,
+                pipeline_lib,
                 draw_indexed_signature,
                 draw_indexed_pairs_signature,
                 dispatch_signature,
@@ -1692,9 +1841,40 @@ impl Device {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
-        // SAFETY: the description points into the shader code, the elements and their names, and the root
-        // signature, all alive for the call.
-        let state = unsafe { check("graphics pipeline", self.inner.device.CreateGraphicsPipelineState(&desc))? };
+        let pso_hash = hash_graphics_pso(d);
+        let pso_name = pso_wide_name(b'G', pso_hash);
+        // Try persistent ID3D12PipelineLibrary before compiling a fresh PSO (backlog G-17.3).
+        let cached_state = {
+            let guard = self.inner.pipeline_lib.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|cache| {
+                cache.known.contains(&pso_hash).then(|| {
+                    // SAFETY: `desc` and `pso_name` are alive for the call.
+                    unsafe {
+                        cache
+                            .library
+                            .LoadGraphicsPipeline::<_, ID3D12PipelineState>(PCWSTR(pso_name.as_ptr()), &desc)
+                            .ok()
+                    }
+                })?
+            })
+        };
+        let state = match cached_state {
+            Some(s) => s,
+            None => {
+                // SAFETY: the description points into the shader code, the elements and their names, and the root
+                // signature, all alive for the call.
+                let s = unsafe { check("graphics pipeline", self.inner.device.CreateGraphicsPipelineState(&desc))? };
+                if let Ok(mut guard) = self.inner.pipeline_lib.lock()
+                    && let Some(cache) = guard.as_mut()
+                    && !cache.known.contains(&pso_hash)
+                    && unsafe { cache.library.StorePipeline(PCWSTR(pso_name.as_ptr()), &s) }.is_ok()
+                {
+                    cache.known.insert(pso_hash);
+                    cache.dirty = true;
+                }
+                s
+            }
+        };
         Ok(Pipeline {
             state,
             compute: false,
@@ -1711,8 +1891,38 @@ impl Device {
             CS: bytecode(cs),
             ..Default::default()
         };
-        // SAFETY: the description points into the code and the root signature, alive for the call.
-        let state = unsafe { check("compute pipeline", self.inner.device.CreateComputePipelineState(&desc))? };
+        let pso_hash = hash_compute_pso(cs);
+        let pso_name = pso_wide_name(b'C', pso_hash);
+        let cached_state = {
+            let guard = self.inner.pipeline_lib.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|cache| {
+                cache.known.contains(&pso_hash).then(|| {
+                    // SAFETY: `desc` and `pso_name` are alive for the call.
+                    unsafe {
+                        cache
+                            .library
+                            .LoadComputePipeline::<_, ID3D12PipelineState>(PCWSTR(pso_name.as_ptr()), &desc)
+                            .ok()
+                    }
+                })?
+            })
+        };
+        let state = match cached_state {
+            Some(s) => s,
+            None => {
+                // SAFETY: the description points into the code and the root signature, alive for the call.
+                let s = unsafe { check("compute pipeline", self.inner.device.CreateComputePipelineState(&desc))? };
+                if let Ok(mut guard) = self.inner.pipeline_lib.lock()
+                    && let Some(cache) = guard.as_mut()
+                    && !cache.known.contains(&pso_hash)
+                    && unsafe { cache.library.StorePipeline(PCWSTR(pso_name.as_ptr()), &s) }.is_ok()
+                {
+                    cache.known.insert(pso_hash);
+                    cache.dirty = true;
+                }
+                s
+            }
+        };
         let topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         Ok(Pipeline { state, compute: true, strides: SmallVec::new(), topology, _device: self.inner.clone() })
     }

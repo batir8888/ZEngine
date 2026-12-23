@@ -349,6 +349,42 @@ pub fn level_format(tex: &Texture) -> Option<rhi::Format> {
     }
 }
 
+/// Number of mip levels an RGBA8 texture has (`1` when mipmaps are disabled or invalid dimensions).
+pub fn rgba8_mip_count(tex: &Texture) -> u32 {
+    let (w, h) = (tex.width.max(0) as u32, tex.height.max(0) as u32);
+    if is_compressed(tex) || !tex.mipmaps || w == 0 || h == 0 || tex.rgba.len() < (w * h * 4) as usize {
+        return 1;
+    }
+    w.max(h).ilog2() + 1
+}
+
+/// Byte sizes of each mip level `0..mips` for an uncompressed RGBA8 texture of `w x h`.
+pub fn rgba8_level_bytes(w: u32, h: u32, mips: u32) -> Vec<u64> {
+    (0..mips).map(|l| ((w >> l).max(1) as u64) * ((h >> l).max(1) as u64) * 4).collect()
+}
+
+/// Generates only the single RGBA8 mip level `target_level` on the CPU (used when a streamed RGBA8 texture first
+/// loads at a coarse level `top > 0` without a resident GPU copy; remaining coarser mips are generated on the GPU).
+pub fn generate_mip_level(tex: &Texture, target_level: u32) -> Option<Vec<u8>> {
+    let (w, h) = (tex.width.max(0) as usize, tex.height.max(0) as usize);
+    if is_compressed(tex) || target_level == 0 || tex.rgba.len() < w * h * 4 {
+        return None;
+    }
+    let (mut lw, mut lh) = (w, h);
+    let mut cur: Vec<u8> = Vec::new();
+    for lvl in 1..=target_level {
+        let src = if lvl == 1 { tex.rgba.as_slice() } else { cur.as_slice() };
+        let (next, nw, nh) = zengine_assets::import::next_mip(src, lw, lh, tex.srgb);
+        cur = next;
+        lw = nw;
+        lh = nh;
+        if lw == 1 && lh == 1 {
+            break;
+        }
+    }
+    Some(cur)
+}
+
 /// The mipmaps made for an RGBA8 texture, levels 1.. (none for compressed textures, which carry theirs, or without
 /// mipmaps).
 pub fn generate_mips(tex: &Texture) -> Vec<Vec<u8>> {

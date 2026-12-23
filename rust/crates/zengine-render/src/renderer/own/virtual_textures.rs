@@ -122,8 +122,9 @@ impl<B: OwnBackend> VtGpu for Gpu<'_, B> {
             self.list.copy_buffer(&feedback, 0, &buffer, 0, bytes);
             self.resources.readback = Some((buffer, Reading::Copied));
         }
-        let written = self.list.write_buffer(&feedback, 0, &vec![0; words as usize * 4]);
-        self.checked(written);
+        // Native GPU clear instead of heap-allocating and uploading a zero Vec<u8> every frame (backlog G-17.2).
+        let cleared = self.list.clear_buffer(&feedback, 0, words as u64 * 4);
+        self.checked(cleared);
     }
 }
 
@@ -140,22 +141,22 @@ impl<B: OwnBackend> Default for VirtualTextures<B> {
 }
 
 impl<B: OwnBackend> VirtualTextures<B> {
-    /// Once per view, before the view's list is made.
-    pub fn update(&mut self, device: &B::Device) -> Result<(), String> {
+    /// Records VT feedback readback / tile uploads / page-table updates directly onto the frame's `list` (no extra
+    /// per-frame `device.submit`, backlog G-17.2). Call [`Self::submitted`] with the frame's fence value after submit.
+    pub fn update(&mut self, device: &B::Device, list: &mut B::CommandList) -> Result<(), String> {
         if !self.policy.active() {
             return Ok(());
         }
-        let mut list = device.command_list()?;
-        let mut gpu = Gpu { device, list: &mut list, resources: &mut self.resources, failed: None };
+        let mut gpu = Gpu { device, list, resources: &mut self.resources, failed: None };
         self.policy.update(&mut gpu);
-        if let Some(e) = gpu.failed {
-            return Err(e);
-        }
-        let value = device.submit(list)?;
+        gpu.failed.map_or(Ok(()), Err)
+    }
+
+    /// Marks any feedback readback copy recorded during [`Self::update`] as submitted at `fence`.
+    pub fn submitted(&mut self, fence: u64) {
         if let Some((_, reading @ Reading::Copied)) = &mut self.resources.readback {
-            *reading = Reading::Submitted(value);
+            *reading = Reading::Submitted(fence);
         }
-        Ok(())
     }
 
     /// The page table and the constants of the property showing `tex` (white when it cannot be virtual).

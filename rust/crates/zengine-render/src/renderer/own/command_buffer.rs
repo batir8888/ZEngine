@@ -120,7 +120,7 @@ pub(super) struct CmdContext<'a, B: OwnBackend> {
     pub(super) pipelines: &'a mut B::PipelineCache,
     pub(super) list: &'a mut B::CommandList,
     pub(super) db: &'a mut AssetDatabase,
-    pub(super) textures: &'a mut Textures,
+    pub(super) textures: &'a mut Textures<B>,
     pub(super) meshes: &'a mut Cache<Mesh, OwnMesh<B>>,
     pub(super) mesh_pool: &'a mut MeshPool<B>,
     pub(super) shaders: &'a mut ShaderLibrary,
@@ -459,28 +459,33 @@ pub(super) fn execute_buffer<B: OwnBackend>(
                 let mut g = shader::shader_globals();
                 g.values.insert(name.clone(), zengine_math::Vec4::new(*value, 0.0, 0.0, 0.0));
                 g.version += 1;
+                cx.custom.invalidate_globals();
             }
             RenderCommand::SetGlobalVector { name, value } => {
                 let mut g = shader::shader_globals();
                 g.values.insert(name.clone(), zengine_math::Vec4::new(value[0], value[1], value[2], value[3]));
                 g.version += 1;
+                cx.custom.invalidate_globals();
             }
             RenderCommand::SetGlobalColor { name, value } => {
                 let mut g = shader::shader_globals();
                 g.values.insert(name.clone(), zengine_math::Vec4::new(value.r, value.g, value.b, value.a));
                 g.version += 1;
+                cx.custom.invalidate_globals();
             }
             RenderCommand::EnableShaderKeyword { keyword } => {
                 let mut g = shader::shader_globals();
                 if g.keywords.insert(keyword.clone()) {
                     g.version += 1;
                 }
+                cx.custom.invalidate_globals();
             }
             RenderCommand::DisableShaderKeyword { keyword } => {
                 let mut g = shader::shader_globals();
                 if g.keywords.remove(keyword) {
                     g.version += 1;
                 }
+                cx.custom.invalidate_globals();
             }
             RenderCommand::GetTemporaryRT { name_id, width, height } => {
                 let (dw, dh) = cx.camera_target.as_ref().map_or((256, 256), |t| (t.width, t.height));

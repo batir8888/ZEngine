@@ -761,7 +761,7 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
     world: &RenderWorld,
     shaders: &mut ShaderLibrary,
     shader_errors: &mut HashMap<String, String>,
-    textures: &mut Textures,
+    textures: &mut Textures<B>,
     customs_state: &mut custom::Customs<B>,
     virtual_textures: &mut super::super::virtual_textures::VirtualTextures<B>,
     by_texture: &mut TextureSamplers<B>,

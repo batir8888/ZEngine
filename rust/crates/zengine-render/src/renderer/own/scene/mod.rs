@@ -347,12 +347,12 @@ impl<B: OwnBackend> State<B> {
                 self.lm_mesh_pool.seal(&self.device)?;
                 self.update_streaming()?;
                 self.virtual_textures.policy.max_tiles_per_view = vp.config.vt_tiles_per_view.clamp(1, 128) as usize;
-                self.virtual_textures.update(&self.device)?;
 
                 let mut list = match self.pending_upload.take() {
                     Some(l) => l,
                     None => self.device.command_list()?,
                 };
+                self.virtual_textures.update(&self.device, &mut list)?;
                 let rc_active = vp.auto_lighting
                     && vp.scene_lighting
                     && !crate::program::no_compute()
@@ -399,12 +399,12 @@ impl<B: OwnBackend> State<B> {
             self.lm_mesh_pool.seal(&self.device)?;
             self.update_streaming()?;
             self.virtual_textures.policy.max_tiles_per_view = vp.config.vt_tiles_per_view.clamp(1, 128) as usize;
-            self.virtual_textures.update(&self.device)?;
 
             let mut list = match self.pending_upload.take() {
                 Some(l) => l,
                 None => self.device.command_list()?,
             };
+            self.virtual_textures.update(&self.device, &mut list)?;
             let rc_active = vp.auto_lighting
                 && vp.scene_lighting
                 && !crate::program::no_compute()
@@ -1068,7 +1068,12 @@ impl<B: OwnBackend> State<B> {
 
         // ---- record shadows
         super::effects::sort_runs(&mut list, &prepared_overlays.effect_runs)?;
-        customs_state.begin_view();
+        customs_state.sync_epoch(
+            db.resolve_epoch(),
+            textures.views_version,
+            textures.drawing_into,
+            crate::shader::shader_globals().fingerprint(),
+        );
         let custom_black = customs_state.black(device)?;
         let custom_samplers =
             CustomSamplers { linear: pass.linear, compare: pass.compare, point: pass.point, clamped: pass.clamped };
@@ -1894,7 +1899,11 @@ impl<B: OwnBackend> State<B> {
         }
         let submit_start = std::time::Instant::now();
         timers.resolve(&mut list);
-        let fence = device.submit(list)?;
+        let fence = match textures.take_pending() {
+            Some(tex_list) => device.submit_many(vec![tex_list, list])?,
+            None => device.submit(list)?,
+        };
+        virtual_textures.submitted(fence);
         timers.submitted(fence);
         #[cfg(not(target_os = "emscripten"))]
         if !reflection.in_probe {
@@ -1998,7 +2007,14 @@ impl<B: OwnBackend> State<B> {
         };
         command_buffer::execute_buffer(&mut cx, "Immediate", cb)?;
         cmd_scratch.reclaim_temps(&mut temps);
-        device.submit(list)?;
+        match textures.take_pending() {
+            Some(tex_list) => {
+                device.submit_many(vec![tex_list, list])?;
+            }
+            None => {
+                device.submit(list)?;
+            }
+        }
         Ok(())
     }
 }

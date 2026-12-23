@@ -63,6 +63,10 @@ pub(super) struct LightmapState<M> {
     resident_version: u64,
     /// Lightmapped objects: entry index into the data's renderers.
     by_object: FastMap<ObjectId, usize>,
+    /// Pre-indexed `uv_index` into `data.mesh_uvs` per renderer entry (O(1) lookup, backlog G-17.2).
+    renderer_uv: Vec<Option<usize>>,
+    /// Cached `mesh_ref -> Arc::as_ptr(mesh)` per asset resolve epoch (avoids `db.load_mesh` per draw, G-17.2).
+    resolved_meshes: (u64, FastMap<String, Option<usize>>),
     /// Lightmap meshes by (source mesh address, uv set index).
     meshes: FastMap<(usize, usize), Arc<M>>,
     data: Option<Arc<LightingData>>,
@@ -79,6 +83,8 @@ impl<M> Default for LightmapState<M> {
             bounds_version: 0,
             resident_version: 0,
             by_object: FastMap::default(),
+            renderer_uv: Vec::new(),
+            resolved_meshes: (0, FastMap::default()),
             meshes: FastMap::default(),
             data: None,
         }
@@ -105,8 +111,12 @@ impl<M> LightmapState<M> {
                 let n_atlases = d.lightmaps.len();
                 state.atlases = vec![None; n_atlases];
                 state.atlas_bounds = vec![None; n_atlases];
+                let uv_by_mesh: FastMap<&str, usize> =
+                    d.mesh_uvs.iter().enumerate().map(|(idx, u)| (u.mesh.as_str(), idx)).collect();
+                state.renderer_uv = Vec::with_capacity(d.renderers.len());
                 for (i, e) in d.renderers.iter().enumerate() {
                     state.by_object.insert(e.object, i);
+                    state.renderer_uv.push(uv_by_mesh.get(e.mesh_ref.as_str()).copied());
                 }
                 if d.lightmaps.iter().all(|l| !l.texels.is_empty()) {
                     for (i, lm) in d.lightmaps.iter().enumerate() {
@@ -223,11 +233,24 @@ impl<M> LightmapState<M> {
         let data = self.data.clone()?;
         let &i = self.by_object.get(&go)?;
         let e = &data.renderers[i];
-        if !db.load_mesh(&e.mesh_ref).is_some_and(|m| Arc::ptr_eq(&m, mesh)) {
+        let epoch = db.resolve_epoch();
+        if self.resolved_meshes.0 != epoch {
+            self.resolved_meshes.0 = epoch;
+            self.resolved_meshes.1.clear();
+        }
+        let expected_ptr = match self.resolved_meshes.1.get(&e.mesh_ref) {
+            Some(&ptr) => ptr,
+            None => {
+                let ptr = db.load_mesh(&e.mesh_ref).map(|m| Arc::as_ptr(&m) as usize);
+                self.resolved_meshes.1.insert(e.mesh_ref.clone(), ptr);
+                ptr
+            }
+        };
+        if expected_ptr != Some(Arc::as_ptr(mesh) as usize) {
             return None;
         }
         let atlas = self.atlases.get(e.atlas as usize)?.as_ref()?.clone();
-        let uv_index = data.mesh_uvs.iter().position(|u| u.mesh == e.mesh_ref)?;
+        let uv_index = self.renderer_uv.get(i).copied().flatten()?;
         let key = (Arc::as_ptr(mesh) as usize, uv_index);
         let lm_mesh = match self.meshes.get(&key) {
             Some(m) => m.clone(),

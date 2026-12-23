@@ -1106,7 +1106,7 @@ impl<B: OwnBackend> MaterialCache<B> {
         &mut self,
         device: &B::Device,
         db: &mut AssetDatabase,
-        textures: &mut Textures,
+        textures: &mut Textures<B>,
         shaders: &mut ShaderLibrary,
         shader_of: &mut FastMap<usize, Option<Arc<ShaderAsset>>>,
         by_texture: &mut TextureSamplers<B>,

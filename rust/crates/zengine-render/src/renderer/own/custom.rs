@@ -98,17 +98,30 @@ pub(super) struct MainTargets {
     pub grab: GrabSize,
 }
 
+/// Copyable key for [`MainTargets`] so [`Customs::view`] persists across views with matching targets (G-17.2).
+type TargetsKey = (Format, Option<Format>, bool, GrabSize);
+
 /// What a view keeps a material by: material, shader, kind (0 main, 1 shadow, 2 gbuffer), instanced, lightmapped,
-/// skinned.
-type ViewKey = (usize, usize, u8, bool, bool, bool);
+/// skinned, and target formats/grab size.
+type ViewKey = (usize, usize, u8, bool, bool, bool, Option<TargetsKey>);
 
-/// A material's state for one renderer keyword list (None: the shader cannot be used).
-type Variant<B> = (Vec<String>, Option<Arc<CustomMaterial<B>>>);
+/// Persistent cached custom material variant (avoids per-view JSON/property/texture rebuild, backlog G-17.2).
+struct CachedCustom<B: OwnBackend> {
+    keywords: Vec<String>,
+    mat_weak: Weak<Material>,
+    shader_weak: Weak<ShaderAsset>,
+    shader_stamp: u64,
+    streamed_textures: SmallVec<[Arc<Texture>; 4]>,
+    material: Option<Arc<CustomMaterial<B>>>,
+}
 
-/// The programs, default textures and this view's materials.
+/// The programs, default textures and persistent resolved custom materials.
 pub(super) struct Customs<B: OwnBackend> {
     programs: FastMap<String, Option<Arc<CustomProgram>>>,
-    view: FastMap<ViewKey, Vec<Variant<B>>>,
+    view: FastMap<ViewKey, Vec<CachedCustom<B>>>,
+    /// `(db.resolve_epoch(), textures.views_version, textures.drawing_into, shader_globals.fingerprint())` at which
+    /// `view` entries were resolved.
+    cache_epoch: (u64, u64, usize, u64),
     /// GrabPass textures by name, with the format and size they were made for.
     grabs: FastMap<String, (Arc<B::Texture>, GrabSize)>,
     black: Option<View>,
@@ -122,6 +135,7 @@ impl<B: OwnBackend> Default for Customs<B> {
         Self {
             programs: FastMap::default(),
             view: FastMap::default(),
+            cache_epoch: (0, 0, 0, 0),
             grabs: FastMap::default(),
             black: None,
             gray: None,
@@ -132,8 +146,39 @@ impl<B: OwnBackend> Default for Customs<B> {
 }
 
 impl<B: OwnBackend> Customs<B> {
-    pub fn begin_view(&mut self) {
+    /// Invalidates cached custom materials only when asset epoch, GPU texture views, active render target, or global
+    /// shader keywords/values/textures change (instead of clearing `self.view` every view, backlog G-17.2).
+    pub fn sync_epoch(&mut self, resolve_epoch: u64, views_version: u64, drawing_into: usize, globals_fp: u64) {
+        let cur = (resolve_epoch, views_version, drawing_into, globals_fp);
+        if self.cache_epoch != cur {
+            self.view.clear();
+            self.cache_epoch = cur;
+        } else if self.view.len() > 256 {
+            self.view.retain(|_, list| {
+                list.retain(|e| e.mat_weak.strong_count() > 0 && e.shader_weak.strong_count() > 0);
+                !list.is_empty()
+            });
+        }
+    }
+
+    /// Cheap per-draw check for texture/asset epoch changes without locking `shader_globals()` (globals are synced
+    /// once per view and invalidated by `CommandBuffer` mutations).
+    fn sync_texture_epoch(&mut self, resolve_epoch: u64, views_version: u64, drawing_into: usize) {
+        if self.cache_epoch.0 != resolve_epoch
+            || self.cache_epoch.1 != views_version
+            || self.cache_epoch.2 != drawing_into
+        {
+            self.view.clear();
+            self.cache_epoch.0 = resolve_epoch;
+            self.cache_epoch.1 = views_version;
+            self.cache_epoch.2 = drawing_into;
+        }
+    }
+
+    /// Clears cached custom materials after mid-frame global shader mutations (`CommandBuffer`).
+    pub fn invalidate_globals(&mut self) {
         self.view.clear();
+        self.cache_epoch.3 = u64::MAX;
     }
 
     /// What a texture register no property fills reads.
@@ -155,7 +200,7 @@ pub(super) struct Context<'a, B: OwnBackend> {
     pub db: &'a mut AssetDatabase,
     pub shaders: &'a mut ShaderLibrary,
     pub errors: &'a mut HashMap<String, String>,
-    pub textures: &'a mut Textures,
+    pub textures: &'a mut Textures<B>,
     pub customs: &'a mut Customs<B>,
     pub samplers: &'a mut TextureSamplers<B>,
     pub linear: B::Sampler,
@@ -205,54 +250,86 @@ impl<B: OwnBackend> Context<'_, B> {
         }
         let instanced = instanced && !skinned;
         let lightmapped = lightmap.is_some() && custom::own_code_has_lightmap(s, pass_desc);
-        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, 2u8, instanced, lightmapped, skinned);
-        let material =
-            if let Some(found) = self.customs.view.get(&key).and_then(|v| v.iter().find(|(k, _)| k == &r.keywords)) {
-                found.1.clone()
-            } else {
-                let mut active = custom::active_keywords(s, pass_idx, mat, &r.keywords);
-                if instanced {
-                    active.push(custom::INSTANCING.to_owned());
+        let stamp = self.shaders.stamp(self.db, &mat.shader);
+        self.customs.sync_texture_epoch(
+            self.db.resolve_epoch(),
+            self.textures.views_version,
+            self.textures.drawing_into,
+        );
+        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, 2u8, instanced, lightmapped, skinned, None);
+        let material = if let Some(found) = self.customs.view.get(&key).and_then(|v| {
+            v.iter().find(|e| {
+                e.keywords == r.keywords
+                    && e.shader_stamp == stamp
+                    && e.mat_weak.strong_count() > 0
+                    && e.shader_weak.strong_count() > 0
+            })
+        }) {
+            if self.textures.streaming.settings.is_some() {
+                for t in &found.streamed_textures {
+                    self.textures.streaming.request(t);
                 }
-                if skinned {
-                    active.push(custom::SKINNED.to_owned());
+            }
+            if found.material.as_ref().is_some_and(|m| m.feedback.is_some()) {
+                self.virtual_textures.policy.mark_used();
+            }
+            found.material.clone()
+        } else {
+            let mut active = custom::active_keywords(s, pass_idx, mat, &r.keywords);
+            if instanced {
+                active.push(custom::INSTANCING.to_owned());
+            }
+            if skinned {
+                active.push(custom::SKINNED.to_owned());
+            }
+            if lightmapped {
+                active.push(custom::LIGHTMAP.to_owned());
+            }
+            let prog_key = custom::variant_key(&mat.shader, stamp, pass_idx, &active);
+            let (programs, errors, db) = (&mut self.customs.programs, &mut *self.errors, &*self.db);
+            let cp = custom_material::cached_program(programs, errors, prog_key, s, &active, || {
+                build::<B>(db, s, pass_idx, &active)
+            });
+            let mut streamed = SmallVec::new();
+            let mat_res = match cp {
+                Some(cp) => {
+                    let (instance, skin) = (cp.instance.filter(|_| instanced), cp.skin.filter(|_| skinned));
+                    let vertex = custom_material::vertex_kind(cp.inputs, instance, cp.lightmap, skin);
+                    let mut pkey = PipelineKey::with_id(cp.program.id, vertex, None, Some(DEPTH_FORMAT));
+                    pkey.deferred_gbuffer = true;
+                    pkey.reversed_z = true;
+                    let stencil = custom_material::set_pass_states(&mut pkey, s, mat, pass_idx, true);
+                    pkey.blend = Blend::Opaque;
+                    let (mut props, names) = custom::property_values(s, mat, None);
+                    let textures = self.property_textures_tracked(s, &names, &mut props, Some(&mut streamed))?;
+                    let has_lm = cp.lightmap.is_some();
+                    Some(Arc::new(CustomMaterial {
+                        passes: vec![PassDraw { program: cp, key: pkey, stencil }],
+                        props,
+                        textures,
+                        lightmap: has_lm,
+                        grab_views: Vec::new(),
+                        grabs: Vec::new(),
+                        feedback: None,
+                    }))
                 }
-                if lightmapped {
-                    active.push(custom::LIGHTMAP.to_owned());
-                }
-                let stamp = self.shaders.stamp(self.db, &mat.shader);
-                let prog_key = custom::variant_key(&mat.shader, stamp, pass_idx, &active);
-                let (programs, errors, db) = (&mut self.customs.programs, &mut *self.errors, &*self.db);
-                let cp = custom_material::cached_program(programs, errors, prog_key, s, &active, || {
-                    build::<B>(db, s, pass_idx, &active)
-                });
-                let mat_res = match cp {
-                    Some(cp) => {
-                        let (instance, skin) = (cp.instance.filter(|_| instanced), cp.skin.filter(|_| skinned));
-                        let vertex = custom_material::vertex_kind(cp.inputs, instance, cp.lightmap, skin);
-                        let mut pkey = PipelineKey::with_id(cp.program.id, vertex, None, Some(DEPTH_FORMAT));
-                        pkey.deferred_gbuffer = true;
-                        pkey.reversed_z = true;
-                        let stencil = custom_material::set_pass_states(&mut pkey, s, mat, pass_idx, true);
-                        pkey.blend = Blend::Opaque;
-                        let (mut props, names) = custom::property_values(s, mat, None);
-                        let textures = self.property_textures(s, &names, &mut props)?;
-                        let has_lm = cp.lightmap.is_some();
-                        Some(Arc::new(CustomMaterial {
-                            passes: vec![PassDraw { program: cp, key: pkey, stencil }],
-                            props,
-                            textures,
-                            lightmap: has_lm,
-                            grab_views: Vec::new(),
-                            grabs: Vec::new(),
-                            feedback: None,
-                        }))
-                    }
-                    None => None,
-                };
-                self.customs.view.entry(key).or_default().push((r.keywords.clone(), mat_res.clone()));
-                mat_res
+                None => None,
             };
+            self.customs.cache_epoch.0 = self.db.resolve_epoch();
+            self.customs.cache_epoch.1 = self.textures.views_version;
+            self.customs.cache_epoch.2 = self.textures.drawing_into;
+            let list = self.customs.view.entry(key).or_default();
+            list.retain(|e| e.keywords != r.keywords);
+            list.push(CachedCustom {
+                keywords: r.keywords.clone(),
+                mat_weak: Arc::downgrade(mat),
+                shader_weak: Arc::downgrade(s),
+                shader_stamp: stamp,
+                streamed_textures: streamed,
+                material: mat_res.clone(),
+            });
+            mat_res
+        };
         let Some(material) = material else { return Ok(None) };
         let lightmap = lightmap.filter(|_| material.lightmap);
         self.drawn_with(s, mat, r, instanced, material, lightmap).map(Some)
@@ -300,7 +377,8 @@ impl<B: OwnBackend> Context<'_, B> {
         Ok(CustomRun { shader: s.clone(), material, object, props, textures, lightmap: lightmap.is_some() })
     }
 
-    /// [`Self::material`], once per material, shader, renderer keywords and kind of pass per view.
+    /// [`Self::material`], cached across views and frames per material, shader, renderer keywords, pass kind and
+    /// target formats (backlog G-17.2).
     #[allow(clippy::too_many_arguments)]
     fn frame_material(
         &mut self,
@@ -313,12 +391,48 @@ impl<B: OwnBackend> Context<'_, B> {
         lightmapped: bool,
         skinned: bool,
     ) -> Result<Option<Arc<CustomMaterial<B>>>, String> {
-        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, kind, instanced, lightmapped, skinned);
-        if let Some(found) = self.customs.view.get(&key).and_then(|v| v.iter().find(|(k, _)| k == keywords)) {
-            return Ok(found.1.clone());
+        let stamp = self.shaders.stamp(self.db, &mat.shader);
+        self.customs.sync_texture_epoch(
+            self.db.resolve_epoch(),
+            self.textures.views_version,
+            self.textures.drawing_into,
+        );
+        let tkey = targets.map(|t| (t.color, t.gbuffer, t.gi, t.grab));
+        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, kind, instanced, lightmapped, skinned, tkey);
+        if let Some(found) = self.customs.view.get(&key).and_then(|v| {
+            v.iter().find(|e| {
+                e.keywords == keywords
+                    && e.shader_stamp == stamp
+                    && e.mat_weak.strong_count() > 0
+                    && e.shader_weak.strong_count() > 0
+            })
+        }) {
+            if self.textures.streaming.settings.is_some() {
+                for t in &found.streamed_textures {
+                    self.textures.streaming.request(t);
+                }
+            }
+            if found.material.as_ref().is_some_and(|m| m.feedback.is_some()) {
+                self.virtual_textures.policy.mark_used();
+            }
+            return Ok(found.material.clone());
         }
-        let material = self.material(s, mat, keywords, targets, instanced, lightmapped, skinned)?;
-        self.customs.view.entry(key).or_default().push((keywords.to_vec(), material.clone()));
+        let mut streamed = SmallVec::new();
+        let material =
+            self.material_tracked(s, mat, keywords, targets, instanced, lightmapped, skinned, Some(&mut streamed))?;
+        self.customs.cache_epoch.0 = self.db.resolve_epoch();
+        self.customs.cache_epoch.1 = self.textures.views_version;
+        self.customs.cache_epoch.2 = self.textures.drawing_into;
+        let list = self.customs.view.entry(key).or_default();
+        list.retain(|e| e.keywords != keywords);
+        list.push(CachedCustom {
+            keywords: keywords.to_vec(),
+            mat_weak: Arc::downgrade(mat),
+            shader_weak: Arc::downgrade(s),
+            shader_stamp: stamp,
+            streamed_textures: streamed,
+            material: material.clone(),
+        });
         Ok(material)
     }
 
@@ -379,6 +493,21 @@ impl<B: OwnBackend> Context<'_, B> {
         lightmapped: bool,
         skinned: bool,
     ) -> Result<Option<Arc<CustomMaterial<B>>>, String> {
+        self.material_tracked(s, mat, keywords, targets, instanced, lightmapped, skinned, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn material_tracked(
+        &mut self,
+        s: &ShaderAsset,
+        mat: &Material,
+        keywords: &[String],
+        targets: Option<&MainTargets>,
+        instanced: bool,
+        lightmapped: bool,
+        skinned: bool,
+        streamed: Option<&mut SmallVec<[Arc<Texture>; 4]>>,
+    ) -> Result<Option<Arc<CustomMaterial<B>>>, String> {
         let main = targets.is_some();
         let indices = custom_material::pass_indices(s, main);
         let grab_points = custom_material::grabs_of(s, &indices, main);
@@ -414,7 +543,7 @@ impl<B: OwnBackend> Context<'_, B> {
             passes.push(PassDraw { program: cp, key, stencil });
         }
         let (mut props, names) = custom::property_values(s, mat, None);
-        let textures = self.property_textures(s, &names, &mut props)?;
+        let textures = self.property_textures_tracked(s, &names, &mut props, streamed)?;
         let lightmap = passes.iter().any(|p| p.program.lightmap.is_some());
         let (mut grab_views, mut grabs) = (Vec::new(), Vec::new());
         if let Some(t) = targets {
@@ -438,6 +567,16 @@ impl<B: OwnBackend> Context<'_, B> {
         s: &ShaderAsset,
         names: &[String],
         values: &mut [f32],
+    ) -> Result<CustomTextures<B>, String> {
+        self.property_textures_tracked(s, names, values, None)
+    }
+
+    fn property_textures_tracked(
+        &mut self,
+        s: &ShaderAsset,
+        names: &[String],
+        values: &mut [f32],
+        mut streamed: Option<&mut SmallVec<[Arc<Texture>; 4]>>,
     ) -> Result<CustomTextures<B>, String> {
         let mut out = Vec::with_capacity(names.len() + 2);
         let (virtual_props, vt_base) = vt::virtual_properties(s);
@@ -473,7 +612,14 @@ impl<B: OwnBackend> Context<'_, B> {
                 None => {
                     let texture = self.db.load_texture(name);
                     let uploaded = match &texture {
-                        Some(t) => upload::<B>(device, self.textures, t)?,
+                        Some(t) => {
+                            if t.streaming_mipmaps
+                                && let Some(out_streamed) = streamed.as_deref_mut()
+                            {
+                                out_streamed.push(t.clone());
+                            }
+                            upload::<B>(device, self.textures, t)?
+                        }
                         None => None,
                     };
                     match (uploaded, texture) {

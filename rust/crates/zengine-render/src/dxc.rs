@@ -174,13 +174,157 @@ fn cbuffers(listing: &str) -> impl Iterator<Item = (&str, u32)> {
     })
 }
 
+/// Fast single-pass scan checking whether `source` declares any non-static, non-resource top-level variable outside
+/// `cbuffer`/`struct` blocks (which DXC places into `$Globals`). Lets `dxil_stage` reserve `b0..b14` upfront so
+/// shaders with `$Globals` compile in ONE DXC invocation instead of two (backlog G-17.3).
+fn source_may_have_globals(source: &str) -> bool {
+    let mut depth: i32 = 0;
+    let mut in_block_comment = false;
+    for raw_line in source.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        // Strip inline comments and track brace depth.
+        let mut cleaned = String::with_capacity(line.len());
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let start_depth = depth;
+        while i < bytes.len() {
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            let b = bytes[i];
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth = (depth - 1).max(0);
+            } else if depth == 0 {
+                cleaned.push(b as char);
+            }
+            i += 1;
+        }
+        if start_depth != 0 || depth != 0 {
+            continue;
+        }
+        line = cleaned.trim();
+        if !line.ends_with(';') || line.contains('(') || line.contains(':') {
+            continue;
+        }
+        let first = line.split_whitespace().next().unwrap_or("");
+        // Top-level scalar/vector/matrix declaration outside `cbuffer`/`struct`/`static`/`groupshared`/`typedef`.
+        if matches!(
+            first,
+            "float"
+                | "float2"
+                | "float3"
+                | "float4"
+                | "float2x2"
+                | "float3x3"
+                | "float4x4"
+                | "float3x4"
+                | "float4x3"
+                | "half"
+                | "half2"
+                | "half3"
+                | "half4"
+                | "int"
+                | "int2"
+                | "int3"
+                | "int4"
+                | "uint"
+                | "uint2"
+                | "uint3"
+                | "uint4"
+                | "bool"
+                | "bool2"
+                | "bool3"
+                | "bool4"
+                | "min16float"
+                | "min16float2"
+                | "min16float3"
+                | "min16float4"
+                | "row_major"
+                | "column_major"
+                | "uniform"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true if `source` explicitly binds `cbuffer <name>` to `register(b<reg>)`.
+fn source_binds_cbuffer_at(source: &str, name: &str, reg: u32) -> bool {
+    let reg_pat = format!("b{reg}");
+    for line in source.lines() {
+        if let Some(after_cb) = line.find("cbuffer") {
+            let rest = &line[after_cb + "cbuffer".len()..];
+            let ident = rest.trim_start().split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
+            if ident == name && rest.contains("register") && rest.contains(&reg_pat) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates and checks `$Globals` register assignment on `listing` after compiling with `b0..last-1` reserved.
+fn validate_reserved_listing(entry: &str, source: &str, listing: &str, last: u32) -> Result<(), String> {
+    if globals_register(listing).is_none() {
+        return Ok(());
+    }
+    if let Some((name, _)) = cbuffers(listing).find(|&(name, reg)| name != "$Globals" && reg == last) {
+        if source_binds_cbuffer_at(source, name, last) {
+            return Err(format!(
+                "{entry}: cbuffer {name} uses register(b{last}), which is reserved for variables outside a cbuffer ($Globals)"
+            ));
+        }
+        return Err(format!("{entry}: cbuffer {name} needs register(b<n>) next to variables outside a cbuffer"));
+    }
+    if let Some((name, _)) = cbuffers(listing).find(|&(name, reg)| name != "$Globals" && reg > last) {
+        return Err(format!("{entry}: cbuffer {name} needs register(b<n>) next to variables outside a cbuffer"));
+    }
+    Ok(())
+}
+
+/// Appends unused `ZEngineReserved` declarations for `CB_BASE..last` so `-flegacy-resource-reservation` places
+/// `$Globals` directly onto `b<last>` in a single DXC invocation.
+fn with_reserved_slots(source: &str, last: u32) -> String {
+    let mut reserved = format!("{source}\n");
+    for b in CB_BASE..last {
+        reserved += &format!("cbuffer ZEngineReserved{b} : register(b{b}) {{ float4 zengineReserved{b}; }};\n");
+    }
+    reserved
+}
+
 /// DXIL gives `$Globals` the first free `b` register (`cb2` next to `b0` and `b1`), which another stage of the same
-/// program may use: then the stage compiles again with every slot below the last one declared, and DXC's legacy
-/// reservation keeps declared slots taken even where the code does not use them (a second cbuffer on a used slot is
-/// allowed while it is unused). A cbuffer without `register()` then has no slot left in the root signature.
+/// program may use. When `source` declares top-level uniforms outside a cbuffer, we reserve `b0..b14` on the first
+/// compile so `$Globals` lands directly on `b15` in ONE DXC invocation (falling back to a retry only if a macro
+/// expanded a hidden global variable, backlog G-17.3).
 fn dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<(Vec<u8>, String), String> {
     let last = CB_BASE + MAX_CB_SLOTS - 1;
     let profile = if is_bindless(defines) { stage.profile_6_6() } else { stage.profile() };
+    if source_may_have_globals(source) {
+        let reserved = with_reserved_slots(source, last);
+        let (code, listing) = dxil(&reserved, entry, profile, defines, &["-flegacy-resource-reservation"])?;
+        validate_reserved_listing(entry, source, &listing, last)?;
+        return Ok((code, listing));
+    }
     let (code, listing) = dxil(source, entry, profile, defines, &[])?;
     let Some(g_reg) = globals_register(&listing) else {
         return Ok((code, listing));
@@ -193,14 +337,9 @@ fn dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Re
             "{entry}: cbuffer {name} uses register(b{last}), which is reserved for variables outside a cbuffer ($Globals)"
         ));
     }
-    let mut reserved = format!("{source}\n");
-    for b in CB_BASE..last {
-        reserved += &format!("cbuffer ZEngineReserved{b} : register(b{b}) {{ float4 zengineReserved{b}; }};\n");
-    }
+    let reserved = with_reserved_slots(source, last);
     let (code, listing) = dxil(&reserved, entry, profile, defines, &["-flegacy-resource-reservation"])?;
-    if let Some((name, _)) = cbuffers(&listing).find(|&(_, register)| register > last) {
-        return Err(format!("{entry}: cbuffer {name} needs register(b<n>) next to variables outside a cbuffer"));
-    }
+    validate_reserved_listing(entry, source, &listing, last)?;
     Ok((code, listing))
 }
 
@@ -328,18 +467,38 @@ fn compile_args(
     }
 }
 
+/// Waits for `cmd` without `thread::sleep(2ms)` polling (backlog G-17.3): on Windows uses OS `WaitForSingleObject`
+/// on the child handle with a temp stderr file for instant 0ms wakeup and deadlock-free diagnostics; elsewhere waits
+/// directly via `wait_with_output`.
+#[cfg(windows)]
 fn run_with_timeout(mut cmd: std::process::Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    use std::os::windows::io::AsRawHandle;
     use std::process::Stdio;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let start = std::time::Instant::now();
-    loop {
-        if child.try_wait()?.is_some() {
-            return child.wait_with_output();
-        }
-        if start.elapsed() > limit {
-            let _ = child.kill();
-            return child.wait_with_output();
-        }
-        std::thread::sleep(Duration::from_millis(2));
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    static ERR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let err_path = std::env::temp_dir().join("zengine-dxc").join(format!(
+        "{}-err-{}.txt",
+        std::process::id(),
+        ERR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let err_file = std::fs::File::create(&err_path)?;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(err_file)).spawn()?;
+    let timeout_ms = limit.as_millis().min(u32::MAX as u128 - 1) as u32;
+    // SAFETY: `child` owns a valid Win32 process handle for the duration of this wait.
+    let wait_res = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), timeout_ms) };
+    if wait_res != WAIT_OBJECT_0 {
+        let _ = child.kill();
     }
+    let status = child.wait()?;
+    let stderr = std::fs::read(&err_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&err_path);
+    Ok(std::process::Output { status, stdout: Vec::new(), stderr })
+}
+
+#[cfg(not(windows))]
+fn run_with_timeout(mut cmd: std::process::Command, _limit: Duration) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output()
 }

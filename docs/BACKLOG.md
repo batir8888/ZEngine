@@ -55,14 +55,6 @@
 
 Статус: **выполнено 2026-12-22** (`G-6.1..G-6.3`, GPU-тест на 128 источниках света, компиляция DXIL + SPIR-V, откат на WebGL 2 без compute).
 
-### G-17. Загрузка/стриминг текстур, кастомные шейдеры, лайтмапы, VT и кэш PSO
-
-Статус: открыто.
-
-- **G-17.1.** Батчинг загрузок текстур, GPU-мипы и стриминг (`renderer/own/mod.rs`, `upload_levels`/`upload`, стр. 1161–1232; `resources.rs`, `generate_mips`, стр. 354–368; `renderer/streaming.rs`, `Streaming::update`, стр. 244–261): батчить загрузки текстур в один командный список вместо `device.submit` на каждую текстуру; убрать O(N²) `textures.views.retain` при загрузке; перенести генерацию мипов с однопоточного CPU на GPU; при стриминге копировать резидентные нижние мипы на GPU вместо полной перезаливки; исправить O(M × N²) цикл вытеснения бюджета в `Streaming::update`.
-- **G-17.2.** Кэш кастомных материалов, индекс лайтмап и VT (`renderer/own/custom.rs`, `Customs::begin_view`/`prepare`, стр. 135–137, 306–433; `shaders.rs`, `ShaderLibrary::stamp`, стр. 368–392; `renderer/lightmaps.rs`, `lightmap_of`, стр. 216–231; `virtual_textures.rs`, стр. 125, 144–159; `vt.rs`, стр. 194–218, 270–310): не сбрасывать `Customs.view` на каждый вид и убрать повторный парсинг JSON и `stat`-вызовы шейдеров через `db.new_stamp_epoch`; индексировать `data.mesh_uvs` вместо `db.load_mesh` + линейного скана в `lightmap_of` на каждый draw; оптимизировать VT (отдельный submit на кадр, попиксельная заливка тайлов с `rem_euclid`, полная перезапись всех мипов page-table).
-- **G-17.3.** Ускорить компиляцию шейдеров и добавить дисковый кэш PSO в D3D12 (`dxc.rs`, `run`/`compile_dxil`, стр. 181–256, 331–345; `d3d12.rs`, стр. 1560–1698; `vulkan.rs`, стр. 2040, 2077): убрать опрос внешнего `dxc.exe` через `thread::sleep(2ms)` и двойную компиляцию при `$Globals`; добавить `ID3D12PipelineLibrary` / `CachedPSO` для сохранения PSO D3D12 на диск между запусками.
-
 ### G-18. Запекание GI (`zengine-gi`, `zengine-gi-data`, `zengine-gi-gpu`)
 
 Статус: открыто.

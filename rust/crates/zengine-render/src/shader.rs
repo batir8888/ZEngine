@@ -1839,6 +1839,33 @@ pub struct ShaderGlobals {
     pub version: u64,
 }
 
+impl ShaderGlobals {
+    /// Content hash over version, keywords, values, and textures (catches direct field mutations too).
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut h = zengine_core::FastMap::<(), ()>::default().hasher().build_hasher();
+        self.version.hash(&mut h);
+        self.keywords.len().hash(&mut h);
+        for k in &self.keywords {
+            k.hash(&mut h);
+        }
+        self.values.len().hash(&mut h);
+        for (k, v) in &self.values {
+            k.hash(&mut h);
+            v.x.to_bits().hash(&mut h);
+            v.y.to_bits().hash(&mut h);
+            v.z.to_bits().hash(&mut h);
+            v.w.to_bits().hash(&mut h);
+        }
+        self.textures.len().hash(&mut h);
+        for (k, v) in &self.textures {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        h.finish()
+    }
+}
+
 static GLOBALS: LazyLock<Mutex<ShaderGlobals>> = LazyLock::new(|| {
     Mutex::new(ShaderGlobals {
         keywords: BTreeSet::new(),

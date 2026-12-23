@@ -178,7 +178,7 @@ impl<B: OwnBackend> Effects<B> {
         world: &crate::renderer::world::RenderWorld,
         vp: &ViewParams<'_>,
         capturing: bool,
-        textures: &mut Textures,
+        textures: &mut Textures<B>,
         mut gpu_mesh: impl FnMut(&mut B::CommandList, &Arc<Mesh>) -> Result<Option<Arc<OwnMesh<B>>>, String>,
         hidden: impl Fn(ObjectId, i32) -> bool,
     ) -> Result<Vec<EffectRun<B>>, String> {

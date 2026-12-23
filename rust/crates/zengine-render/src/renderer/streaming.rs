@@ -5,6 +5,8 @@
 //! levels), and uploads a few textures again with their new levels (finer levels first, a few megabytes per view).
 //! The CPU copies stay whole: this saves GPU memory, not RAM.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::collections::hash_map::Entry as Slot;
 use std::sync::{Arc, Weak};
 
@@ -174,18 +176,25 @@ impl Streaming {
         let e = match self.entries.entry(key) {
             Slot::Occupied(o) => o.into_mut(),
             Slot::Vacant(v) => {
-                let generated = resources::generate_mips(tex);
-                let levels = resources::texture_levels(tex, &generated);
-                if levels.len() < 2 {
-                    return None;
-                }
-                let compressed = tex.format != zengine_assets::TextureFormat::Rgba8;
+                let compressed = tex.format != zengine_assets::TextureFormat::Rgba8 && !tex.mips.is_empty();
                 let (w, h) = (tex.width.max(1) as u32, tex.height.max(1) as u32);
-                let max_top = (0..levels.len() as u32)
+                let (level_bytes, generated) = if compressed {
+                    if tex.mips.len() < 2 {
+                        return None;
+                    }
+                    (tex.mips.iter().map(|l| l.len() as u64).collect::<Vec<_>>(), Vec::new())
+                } else {
+                    let mips = resources::rgba8_mip_count(tex);
+                    if mips < 2 {
+                        return None;
+                    }
+                    // GPU generates RGBA8 mips on demand (backlog G-17.1); no eager CPU mip generation here.
+                    (resources::rgba8_level_bytes(w, h, mips), Vec::new())
+                };
+                let max_top = (0..level_bytes.len() as u32)
                     .take_while(|&l| !compressed || ((w >> l) % 4 == 0 && (h >> l) % 4 == 0))
                     .last()
                     .unwrap_or(0);
-                let level_bytes = levels.iter().map(|l| l.len() as u64).collect();
                 let start = reduction.min(max_top);
                 v.insert(Entry {
                     asset: Arc::downgrade(tex),
@@ -238,26 +247,31 @@ impl Streaming {
             total += e.bytes(d);
         }
         let desired_bytes = total;
-        // Over the budget: one level less of the least important texture (then the largest) at a time.
+        // Over the budget: one level less of the least important texture (then the largest) at a time in O((N + M) log N)
+        // via a max-heap instead of an O(M * N^2) linear scan (backlog G-17.1).
         let budget = (settings.budget_mb.max(0.0) as f64 * 1048576.0) as u64;
         let mut order: Vec<usize> = desired.iter().map(|d| d.0).collect();
-        while total > budget {
-            let pick = order
-                .iter()
-                .copied()
-                .filter(|k| {
-                    let e = &s.entries[k];
-                    let cap = desired.iter().find(|d| d.0 == *k).map_or(0, |d| d.1).max(settings.max_level_reduction);
-                    e.target < cap.min(e.max_top)
-                })
-                .min_by_key(|k| {
-                    let e = &s.entries[k];
-                    (e.priority, std::cmp::Reverse(e.bytes(e.target)))
-                });
-            let Some(k) = pick else { break };
-            let e = s.entries.get_mut(&k).expect("entry");
-            total -= e.bytes(e.target) - e.bytes(e.target + 1);
-            e.target += 1;
+        if total > budget {
+            // Max-heap ordered by lowest priority first (`Reverse(priority)`), then largest byte footprint.
+            let mut heap: BinaryHeap<(Reverse<i32>, u64, usize, u32)> = BinaryHeap::with_capacity(desired.len());
+            for &(k, want) in &desired {
+                let e = &s.entries[&k];
+                let cap = want.max(settings.max_level_reduction).min(e.max_top);
+                if e.target < cap {
+                    heap.push((Reverse(e.priority), e.bytes(e.target), k, cap));
+                }
+            }
+            while total > budget {
+                let Some((prio, _, k, cap)) = heap.pop() else { break };
+                let e = s.entries.get_mut(&k).expect("entry");
+                let cur_bytes = e.bytes(e.target);
+                let next_bytes = e.bytes(e.target + 1);
+                total -= cur_bytes - next_bytes;
+                e.target += 1;
+                if e.target < cap {
+                    heap.push((prio, next_bytes, k, cap));
+                }
+            }
         }
         // Uploads: coarser levels right away (they free memory), finer ones by priority within the per-view bytes.
         order.sort_by_key(|k| {

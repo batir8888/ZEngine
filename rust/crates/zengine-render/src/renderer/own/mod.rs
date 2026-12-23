@@ -66,7 +66,8 @@ pub(crate) struct State<B: OwnBackend> {
     pipelines: B::PipelineCache,
     ui: Option<UiProgram<B>>,
     virtual_textures: virtual_textures::VirtualTextures<B>,
-    textures: Textures,
+    /// Cached textures by asset address, with batched GPU uploads and GPU mipgen (backlog G-17.1).
+    textures: Textures<B>,
     meshes: Cache<Mesh, scene::OwnMesh<B>>,
     /// The shared vertex and index buffers of `meshes`.
     mesh_pool: mesh_pool::MeshPool<B>,
@@ -138,6 +139,9 @@ pub(crate) struct State<B: OwnBackend> {
     cmd_scratch: command_buffer::CmdScratch<B>,
     /// Last compiled per-view `RenderGraph` for inspection/testing (backlog A-5).
     last_graph: Option<crate::renderer::CompiledGraph>,
+    /// Throttled shader stamp-epoch state: `(db_ptr, db_version)` and last check instant (backlog G-17.2).
+    last_stamp_db: (usize, u64),
+    last_stamp_time: Option<std::time::Instant>,
     /// Fence values of recent scene submissions, pacing CPU to at most 2 scene frames ahead of the GPU
     /// (prevents 2-frame beat oscillation between heavy scene submits and lightweight UI submits).
     #[cfg_attr(target_os = "emscripten", allow(dead_code))]
@@ -202,6 +206,8 @@ impl<B: OwnBackend> State<B> {
             warned: Mutex::new(FastSet::default()),
             cmd_scratch: Default::default(),
             last_graph: None,
+            last_stamp_db: (0, u64::MAX),
+            last_stamp_time: None,
             scene_fences: std::collections::VecDeque::with_capacity(4),
         })
     }
@@ -520,7 +526,11 @@ impl<B: OwnBackend> State<B> {
 
     pub fn texture_view(&mut self, tex: &Arc<Texture>) -> Option<View> {
         let result = upload::<B>(&self.device, &mut self.textures, tex);
-        result.map_err(|e| self.failed("texture upload", &e)).ok().flatten().map(|(view, _)| view)
+        let view = result.map_err(|e| self.failed("texture upload", &e)).ok().flatten().map(|(view, _)| view);
+        if let Err(e) = self.textures.flush(&self.device) {
+            self.failed("texture upload", &e);
+        }
+        view
     }
 
     pub fn set_frame_capture(&mut self, on: bool, limit: i32) {
@@ -619,7 +629,15 @@ impl<B: OwnBackend> State<B> {
             }
         }
         let _p = zengine_platform::profile!("Render.Scene");
-        db.new_stamp_epoch(); // shader files are checked for changes once per rendered view
+        // Only check shader file timestamps on disk when the asset DB changed or every 250 ms (backlog G-17.2).
+        let db_key = (db as *const AssetDatabase as usize, db.version());
+        let need_stamp = self.last_stamp_db != db_key
+            || self.last_stamp_time.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250));
+        if need_stamp {
+            db.new_stamp_epoch();
+            self.last_stamp_db = db_key;
+            self.last_stamp_time = Some(std::time::Instant::now());
+        }
         // FSR 3.1: the project's upscaling, else temporal anti-aliasing at the target's size.
         let taa = match vp.antialiasing {
             Antialiasing::Taa { sharpness } if !crate::program::no_compute() => Some((1.0, sharpness)),
@@ -845,10 +863,14 @@ impl<B: OwnBackend> State<B> {
         self.submit_timed(list).map(drop)
     }
 
-    /// Submits `list` with the timers' spans in it.
+    /// Submits `list` (preceded by any batched pending texture uploads in one `submit_many`, backlog G-17.1) with the
+    /// timers' spans in it.
     fn submit_timed(&mut self, mut list: B::CommandList) -> Result<u64, String> {
         self.timers.resolve(&mut list);
-        let fence = self.device.submit(list)?;
+        let fence = match self.textures.take_pending() {
+            Some(tex_list) => self.device.submit_many(vec![tex_list, list])?,
+            None => self.device.submit(list)?,
+        };
         self.timers.submitted(fence);
         Ok(fence)
     }
@@ -962,7 +984,7 @@ impl<B: OwnBackend> State<B> {
     /// Detailed breakdown of live GPU memory owned by the renderer plus driver-reported usage and budget.
     pub fn gpu_memory_breakdown(&self) -> GpuMemoryBreakdown {
         let textures_bytes: u64 =
-            self.textures.views.values().filter_map(|(w, _, _, bytes)| w.strong_count().gt(&0).then_some(*bytes)).sum();
+            self.textures.views.values().filter_map(|c| c.weak.strong_count().gt(&0).then_some(c.bytes)).sum();
         let mut render_targets_bytes: u64 = 0;
         let est_rt = |w: u32, h: u32| -> u64 {
             // Color SRGB (4) + HDR (8) + Depth (4) + optional G-buffer/GI (~16) ~ 24 B/px conservative estimate
@@ -1074,7 +1096,11 @@ impl<B: OwnBackend> State<B> {
     /// Once per view: forgets the textures whose assets are gone and moves streamed ones to the levels they need.
     fn update_streaming(&mut self) -> Result<(), String> {
         let textures = &mut self.textures;
-        textures.views.retain(|_, (weak, ..)| weak.strong_count() > 0);
+        let before = textures.views.len();
+        textures.views.retain(|_, c| c.weak.strong_count() > 0);
+        if textures.views.len() != before {
+            textures.views_version += 1;
+        }
         let mut streaming = std::mem::take(&mut textures.streaming);
         let mut store = TextureStore::<B> { device: &self.device, textures, failed: None };
         streaming.update(&mut store);
@@ -1209,13 +1235,99 @@ fn ui_program<B: OwnBackend>(device: &B::Device) -> Result<UiProgram<B>, String>
     Ok(UiProgram { program, sampler, point_sampler, white: white_texture::<B>(device)? })
 }
 
+/// Cached GPU entry for an uploaded texture or render texture (stores `B::Texture` + `loaded_top` so streaming
+/// resizes can copy resident lower mips GPU-to-GPU without re-uploading, backlog G-17.1).
+struct CachedTexture<B: OwnBackend> {
+    weak: Weak<Texture>,
+    texture: Option<B::Texture>,
+    loaded_top: u32,
+    view: View,
+    linear: View,
+    bytes: u64,
+}
+
+/// Self-contained GPU mipmap generator (`VSFull` + `PSMipDown` with bilinear clamp sampler for `Rgba8Unorm` and
+/// `Rgba8UnormSrgb`, backlog G-17.1).
+struct Mipgen<B: OwnBackend> {
+    sampler: B::Sampler,
+    /// `[0] = Rgba8Unorm`, `[1] = Rgba8UnormSrgb`.
+    pipelines: [B::Pipeline; 2],
+}
+
+impl<B: OwnBackend> Mipgen<B> {
+    fn new(device: &B::Device) -> Result<Self, String> {
+        let program = builtin_program::<B>("VSFull", Some("PSMipDown"))?;
+        let sampler = device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?;
+        let make = |format: Format| -> Result<B::Pipeline, String> {
+            let target = crate::rhi::ColorTarget { format, blend: None, write_mask: 15 };
+            device.create_render_pipeline(&crate::rhi::PipelineDesc {
+                vs: &program.vs,
+                ps: program.ps.as_deref(),
+                vertex: &[],
+                semantics: &program.semantics,
+                targets: &[target],
+                depth: None,
+                topology: crate::rhi::Topology::TriangleList,
+                cull: crate::rhi::Cull::None,
+                wireframe: false,
+                alpha_to_coverage: false,
+            })
+        };
+        Ok(Self { sampler, pipelines: [make(Format::Rgba8Unorm)?, make(Format::Rgba8UnormSrgb)?] })
+    }
+
+    fn generate(
+        &self,
+        device: &B::Device,
+        list: &mut B::CommandList,
+        texture: &B::Texture,
+        format: Format,
+        from_mip: u32,
+        to_mip: u32,
+    ) -> Result<(), String> {
+        if from_mip >= to_mip {
+            return Ok(());
+        }
+        let pipe = &self.pipelines[usize::from(format.is_srgb())];
+        let post_cb = crate::cb::PostCb::zeroed();
+        for mip in from_mip..to_mip {
+            let src_desc = ViewDesc {
+                dimension: crate::rhi::ViewDimension::D2,
+                format: Some(format),
+                mips: (mip - 1)..mip,
+                layers: 0..1,
+            };
+            let dst_desc = ViewDesc {
+                dimension: crate::rhi::ViewDimension::D2,
+                format: Some(format),
+                mips: mip..mip + 1,
+                layers: 0..1,
+            };
+            let src = device.create_view(texture, &src_desc)?;
+            let dst = device.create_view(texture, &dst_desc)?;
+            list.set_target(&dst);
+            list.set_pipeline(pipe);
+            list.set_constants(3, bytemuck::bytes_of(&post_cb))?;
+            list.set_textures(&[Some(&src)])?;
+            list.set_samplers(&[self.sampler; 3])?;
+            list.draw(3, 1);
+        }
+        Ok(())
+    }
+}
+
 /// Textures on the GPU by the address of their asset (the weak pointers tell when one was dropped).
-#[derive(Default)]
-struct Textures {
-    /// Views in the asset's encoding and linear, and the bytes of an uploaded texture (0: a render texture's target).
-    views: FastMap<usize, (Weak<Texture>, View, View, u64)>,
+struct Textures<B: OwnBackend> {
+    /// Views in the asset's encoding and linear, backing GPU texture, and bytes (0: a render texture's target).
+    views: FastMap<usize, CachedTexture<B>>,
     /// Monotonic revision bumped whenever `views` inserts, replaces, or evicts an entry (for `MaterialCache`, G-12.4).
     views_version: u64,
+    /// Batched upload command list submitted together with the next rendering list via `submit_many` (backlog G-17.1).
+    pending: Option<B::CommandList>,
+    /// Lazy GPU mipmap generator for uncompressed RGBA8 textures (backlog G-17.1).
+    mipgen: Option<Mipgen<B>>,
+    /// Amortizes dead-weak pruning to O(1) per upload instead of O(N^2) during scene loading (backlog G-17.1).
+    uploads_since_prune: u32,
     /// The targets of render textures (out while a camera draws into one).
     targets: FastMap<usize, (Weak<Texture>, Option<RenderTarget>)>,
     /// The render texture a camera is drawing into: it samples black meanwhile.
@@ -1224,10 +1336,39 @@ struct Textures {
     streaming: Streaming,
 }
 
+impl<B: OwnBackend> Default for Textures<B> {
+    fn default() -> Self {
+        Self {
+            views: FastMap::default(),
+            views_version: 0,
+            pending: None,
+            mipgen: None,
+            uploads_since_prune: 0,
+            targets: FastMap::default(),
+            drawing_into: 0,
+            black: None,
+            streaming: Streaming::default(),
+        }
+    }
+}
+
+impl<B: OwnBackend> Textures<B> {
+    fn take_pending(&mut self) -> Option<B::CommandList> {
+        self.pending.take()
+    }
+
+    fn flush(&mut self, device: &B::Device) -> Result<(), String> {
+        if let Some(list) = self.pending.take() {
+            device.submit(list)?;
+        }
+        Ok(())
+    }
+}
+
 /// The textures streaming uploads into.
 struct TextureStore<'a, B: OwnBackend> {
     device: &'a B::Device,
-    textures: &'a mut Textures,
+    textures: &'a mut Textures<B>,
     failed: Option<String>,
 }
 
@@ -1237,7 +1378,7 @@ impl<B: OwnBackend> Store for TextureStore<'_, B> {
     }
 
     fn other_bytes(&self, streamed: &dyn Fn(usize) -> bool) -> u64 {
-        self.textures.views.iter().filter(|(k, _)| !streamed(**k)).map(|(_, v)| v.3).sum()
+        self.textures.views.iter().filter(|(k, _)| !streamed(**k)).map(|(_, c)| c.bytes).sum()
     }
 
     fn upload(&mut self, tex: &Arc<Texture>, generated: &[Vec<u8>], top: u32) -> bool {
@@ -1260,31 +1401,41 @@ impl<B: OwnBackend> Store for TextureStore<'_, B> {
 /// Makes the target of render texture `tex` on first use (at the texture's size), its views those of the texture.
 fn render_texture<B: OwnBackend>(
     device: &B::Device,
-    textures: &mut Textures,
+    textures: &mut Textures<B>,
     tex: &Arc<Texture>,
 ) -> Result<(View, View), String> {
     let key = Arc::as_ptr(tex) as usize;
-    if let Some((weak, view, linear, _)) = textures.views.get(&key)
-        && weak.strong_count() > 0
+    if let Some(c) = textures.views.get(&key)
+        && c.weak.strong_count() > 0
         && textures.targets.contains_key(&key)
     {
-        return Ok((view.clone(), linear.clone()));
+        return Ok((c.view.clone(), c.linear.clone()));
     }
     textures.targets.retain(|_, (weak, _)| weak.strong_count() > 0);
     let rt = render_target::<B>(device, tex.width.max(1) as u32, tex.height.max(1) as u32)?;
     let views = (rt.srgb_view.clone(), rt.unorm_view.clone());
-    textures.views.insert(key, (Arc::downgrade(tex), views.0.clone(), views.1.clone(), 0));
+    textures.views.insert(
+        key,
+        CachedTexture {
+            weak: Arc::downgrade(tex),
+            texture: None,
+            loaded_top: 0,
+            view: views.0.clone(),
+            linear: views.1.clone(),
+            bytes: 0,
+        },
+    );
     textures.views_version += 1;
     textures.targets.insert(key, (Arc::downgrade(tex), Some(rt)));
     Ok(views)
 }
 
-/// The views of `tex` on the GPU, in its own encoding and linear, uploaded on first use with its mip chain
-/// (generated for RGBA8, imported for BC1/BC3; of a streamed texture, the levels its objects need); a render texture's
-/// target (black while a camera draws into it). None for a texture without pixels.
+/// The views of `tex` on the GPU, in its own encoding and linear, uploaded into the batched upload list on first use
+/// (GPU mipgen for uncompressed RGBA8, imported mips for BC/ETC/ASTC, GPU-to-GPU copy of resident lower mips when
+/// resizing streamed textures, backlog G-17.1). None for a texture without pixels.
 fn upload<B: OwnBackend>(
     device: &B::Device,
-    textures: &mut Textures,
+    textures: &mut Textures<B>,
     tex: &Arc<Texture>,
 ) -> Result<Option<(View, View)>, String> {
     let key = Arc::as_ptr(tex) as usize;
@@ -1300,27 +1451,31 @@ fn upload<B: OwnBackend>(
     }
     // Before the lookup: every use of a streamed texture counts for the level it needs.
     let streamed = if tex.streaming_mipmaps { textures.streaming.request(tex) } else { None };
-    if let Some((weak, view, linear, _)) = textures.views.get(&key)
-        && weak.strong_count() > 0
+    if let Some(c) = textures.views.get(&key)
+        && c.weak.strong_count() > 0
     {
-        return Ok(Some((view.clone(), linear.clone())));
+        return Ok(Some((c.view.clone(), c.linear.clone())));
     }
-    let before_len = textures.views.len();
-    textures.views.retain(|_, (weak, ..)| weak.strong_count() > 0);
-    if textures.views.len() != before_len {
-        textures.views_version += 1;
+    // Amortize dead-entry cleanup to every 64 uploads instead of O(N^2) scanning on every texture load.
+    textures.uploads_since_prune = textures.uploads_since_prune.wrapping_add(1);
+    if textures.uploads_since_prune.is_multiple_of(64) {
+        let before_len = textures.views.len();
+        textures.views.retain(|_, c| c.weak.strong_count() > 0);
+        if textures.views.len() != before_len {
+            textures.views_version += 1;
+        }
     }
     match streamed {
         Some((top, generated)) => upload_levels::<B>(device, textures, tex, &generated, top),
-        None => upload_levels::<B>(device, textures, tex, &resources::generate_mips(tex), 0),
+        None => upload_levels::<B>(device, textures, tex, &[], 0),
     }
 }
 
-/// Uploads the levels `top..` of `tex` (`generated`: its generated mipmaps), a texture the size of level `top`, in place
-/// of the copy on the GPU; None for a texture without pixels.
+/// Uploads the levels `top..` of `tex` into `textures.pending` (batched, no immediate `device.submit`), copying any
+/// already-resident lower mips GPU-to-GPU and generating RGBA8 mipmaps on the GPU on native/WebGPU (backlog G-17.1).
 fn upload_levels<B: OwnBackend>(
     device: &B::Device,
-    textures: &mut Textures,
+    textures: &mut Textures<B>,
     tex: &Arc<Texture>,
     generated: &[Vec<u8>],
     top: u32,
@@ -1328,25 +1483,173 @@ fn upload_levels<B: OwnBackend>(
     if tex.width <= 0 || tex.height <= 0 {
         return Ok(None);
     }
-    let levels = resources::texture_levels(tex, generated);
-    let Some(levels) = levels.get(top as usize..).filter(|l| !l.is_empty()) else { return Ok(None) };
-    let (w, h) = (((tex.width as u32) >> top).max(1), ((tex.height as u32) >> top).max(1));
     let Some(linear_format) = resources::level_format(tex) else { return Ok(None) };
     let compressed = linear_format != Format::Rgba8Unorm;
     let format = if tex.srgb { linear_format.srgb() } else { linear_format };
-    if !compressed && levels.first().is_none_or(|l| l.len() < (w * h * 4) as usize) {
+    let key = Arc::as_ptr(tex) as usize;
+    let (w0, h0) = (tex.width as u32, tex.height as u32);
+    let (w, h) = ((w0 >> top).max(1), (h0 >> top).max(1));
+    let use_gpu_mipgen = !compressed && B::NAME != "WebGL 2";
+
+    let total_mips: u32 = if compressed {
+        tex.mips.len() as u32
+    } else if use_gpu_mipgen {
+        resources::rgba8_mip_count(tex)
+    } else if !generated.is_empty() {
+        1 + generated.len() as u32
+    } else {
+        resources::rgba8_mip_count(tex)
+    };
+    if top >= total_mips {
         return Ok(None);
     }
-    let mut desc = TextureDesc::d2(w, h, format, Usage::SAMPLED);
-    desc.mips = levels.len() as u32;
+    let mip_count = total_mips - top;
+    if !compressed && tex.rgba.len() < (w0 * h0 * 4) as usize {
+        return Ok(None);
+    }
+
+    // Grab any previous GPU texture for this asset so resident lower mips can be copied GPU-to-GPU.
+    let prev = textures.views.get(&key).and_then(|c| {
+        (c.weak.strong_count() > 0).then_some(())?;
+        let prev_tex = c.texture.as_ref()?;
+        (prev_tex.desc().format == format).then_some((prev_tex, c.loaded_top))
+    });
+    let prev_info: Option<(u32, u32)> = prev.map(|(t, old_top)| (old_top, t.desc().mips));
+
+    let gpu_mip_rt = use_gpu_mipgen && mip_count > 1;
+    let usage = if gpu_mip_rt { Usage::SAMPLED | Usage::RENDER_TARGET } else { Usage::SAMPLED };
+    let mut desc = TextureDesc::d2(w, h, format, usage);
+    desc.mips = mip_count;
     desc.other_format = tex.srgb;
     let texture = device.create_texture(&desc)?;
-    let mut list = device.command_list()?;
-    for (level, data) in levels.iter().enumerate() {
-        list.write_texture(&texture, level as u32, 0, data)?;
+
+    if gpu_mip_rt && textures.mipgen.is_none() {
+        textures.mipgen = Some(Mipgen::<B>::new(device)?);
     }
-    device.submit(list)?;
-    let view = View::own(Arc::new(device.create_view(&texture, &whole(&desc))?));
+    if textures.pending.is_none() {
+        let mut l = device.command_list()?;
+        l.bind_for_draws();
+        textures.pending = Some(l);
+    }
+    let mut list = textures.pending.take().expect("created above");
+    let record_result: Result<u64, String> = (|| {
+        // Helper to copy a contiguous range of already-resident mips from `old_tex` on the GPU.
+        let copy_resident =
+            |list: &mut B::CommandList, old_tex: &B::Texture, old_top: u32, start_m: u32| -> Result<(), String> {
+                for m in start_m..total_mips {
+                    let src_mip = m - old_top;
+                    let dst_mip = m - top;
+                    let src_desc = ViewDesc {
+                        dimension: crate::rhi::ViewDimension::D2,
+                        format: Some(format),
+                        mips: src_mip..src_mip + 1,
+                        layers: 0..1,
+                    };
+                    let dst_desc = ViewDesc {
+                        dimension: crate::rhi::ViewDimension::D2,
+                        format: Some(format),
+                        mips: dst_mip..dst_mip + 1,
+                        layers: 0..1,
+                    };
+                    let src_v = device.create_view(old_tex, &src_desc)?;
+                    let dst_v = device.create_view(&texture, &dst_desc)?;
+                    list.copy_texture(&src_v, &dst_v);
+                }
+                Ok(())
+            };
+
+        let bytes: u64 = if compressed {
+            let levels = resources::texture_levels(tex, generated);
+            let Some(slice) = levels.get(top as usize..) else { return Ok(0) };
+            let resident_start = prev_info
+                .filter(|&(old_top, old_mips)| old_top + old_mips == total_mips)
+                .map(|(old_top, _)| old_top.max(top));
+            if let Some(res_start) = resident_start {
+                for m in top..res_start {
+                    list.write_texture(&texture, m - top, 0, levels[m as usize])?;
+                }
+                let old_tex = textures.views.get(&key).and_then(|c| c.texture.as_ref()).expect("checked");
+                let old_top = prev_info.expect("checked").0;
+                copy_resident(&mut list, old_tex, old_top, res_start)?;
+            } else {
+                for (dst_mip, data) in slice.iter().enumerate() {
+                    list.write_texture(&texture, dst_mip as u32, 0, data)?;
+                }
+            }
+            slice.iter().map(|l| l.len() as u64).sum()
+        } else if use_gpu_mipgen {
+            let resident_start = prev_info
+                .filter(|&(old_top, old_mips)| old_top + old_mips == total_mips)
+                .map(|(old_top, _)| old_top.max(top));
+            if let Some(res_start) = resident_start
+                && res_start == top
+            {
+                // Coarsening a streamed RGBA8 texture: 100% GPU-to-GPU copy of resident mips (0 bytes uploaded!).
+                let old_tex = textures.views.get(&key).and_then(|c| c.texture.as_ref()).expect("checked");
+                let old_top = prev_info.expect("checked").0;
+                copy_resident(&mut list, old_tex, old_top, top)?;
+            } else {
+                // Upload only the single finest requested mip (`top`), generate intermediate mips on the GPU, and copy
+                // any resident coarser mips from `old_tex`.
+                if top == 0 {
+                    list.write_texture(&texture, 0, 0, &tex.rgba[..(w * h * 4) as usize])?;
+                } else if let Some(lvl_data) = generated.get(top as usize - 1) {
+                    list.write_texture(&texture, 0, 0, lvl_data)?;
+                } else if let Some(lvl_data) = resources::generate_mip_level(tex, top) {
+                    list.write_texture(&texture, 0, 0, &lvl_data)?;
+                } else {
+                    return Ok(0);
+                }
+                let gen_end = resident_start.map_or(mip_count, |rs| rs - top);
+                if gen_end > 1
+                    && let Some(mipgen) = &textures.mipgen
+                {
+                    mipgen.generate(device, &mut list, &texture, format, 1, gen_end)?;
+                }
+                if let Some(res_start) = resident_start {
+                    let old_tex = textures.views.get(&key).and_then(|c| c.texture.as_ref()).expect("checked");
+                    let old_top = prev_info.expect("checked").0;
+                    copy_resident(&mut list, old_tex, old_top, res_start)?;
+                }
+            }
+            resources::rgba8_level_bytes(w, h, mip_count).into_iter().sum()
+        } else {
+            // WebGL 2 fallback: CPU-generated mip chain.
+            let owned_mips;
+            let gen_slice = if generated.is_empty() && tex.mipmaps && (w0 > 1 || h0 > 1) {
+                owned_mips = resources::generate_mips(tex);
+                owned_mips.as_slice()
+            } else {
+                generated
+            };
+            let levels = resources::texture_levels(tex, gen_slice);
+            let Some(slice) = levels.get(top as usize..) else { return Ok(0) };
+            for (dst_mip, data) in slice.iter().enumerate() {
+                list.write_texture(&texture, dst_mip as u32, 0, data)?;
+            }
+            slice.iter().map(|l| l.len() as u64).sum()
+        };
+        Ok(bytes)
+    })();
+    let bytes = match record_result {
+        Ok(0) => {
+            textures.pending = Some(list);
+            return Ok(None);
+        }
+        Ok(b) => b,
+        Err(e) => {
+            textures.pending = Some(list);
+            return Err(e);
+        }
+    };
+
+    let own_view = Arc::new(device.create_view(&texture, &whole(&desc))?);
+    // Transition all mips of the new texture cleanly to SHADER_READ inside the batched upload list so subsequent
+    // draw command lists see `all_shader_read == true` with zero cross-list barrier races (backlog G-17.1).
+    list.use_texture(&own_view);
+    textures.pending = Some(list);
+
+    let view = View::own(own_view);
     let linear = match (format != linear_format).then_some(linear_format) {
         Some(format) => {
             let desc = ViewDesc { format: Some(format), ..whole(&desc) };
@@ -1354,8 +1657,17 @@ fn upload_levels<B: OwnBackend>(
         }
         None => view.clone(),
     };
-    let bytes = levels.iter().map(|l| l.len() as u64).sum();
-    textures.views.insert(Arc::as_ptr(tex) as usize, (Arc::downgrade(tex), view.clone(), linear.clone(), bytes));
+    textures.views.insert(
+        key,
+        CachedTexture {
+            weak: Arc::downgrade(tex),
+            texture: Some(texture),
+            loaded_top: top,
+            view: view.clone(),
+            linear: linear.clone(),
+            bytes,
+        },
+    );
     textures.views_version += 1;
     Ok(Some((view, linear)))
 }

@@ -76,6 +76,8 @@ struct Vt<T> {
     view: View,
     /// Cache slot of each resident page (key: [`page_key`]).
     resident: FastMap<u32, u32>,
+    /// Cached page-table contents per mip level so unchanged mip levels are not re-uploaded (backlog G-17.2).
+    cached_tables: Vec<Vec<u32>>,
     /// First word of this texture's pages in the feedback buffer, and their count.
     offset: u32,
     pages: u32,
@@ -120,6 +122,8 @@ pub(super) struct VirtualTexturing<T> {
     used: bool,
     /// Maximum tiles uploaded per view (defaults to [`TILES_PER_VIEW`]).
     pub(super) max_tiles_per_view: usize,
+    /// Reusable scratch buffer for assembling tile + border pixels (avoids 74 KiB alloc per tile, G-17.2).
+    tile_px: Vec<u8>,
     tick: u64,
     stats: VirtualTextureStats,
 }
@@ -134,6 +138,7 @@ impl<T> Default for VirtualTexturing<T> {
             reading: None,
             used: false,
             max_tiles_per_view: TILES_PER_VIEW,
+            tile_px: Vec::new(),
             tick: 0,
             stats: VirtualTextureStats::default(),
         }
@@ -210,6 +215,7 @@ impl<T> VirtualTexturing<T> {
             table,
             view,
             resident: FastMap::default(),
+            cached_tables: vec![Vec::new(); levels as usize],
             offset: self.next_offset,
             pages,
             dirty: true,
@@ -264,20 +270,41 @@ impl<T> VirtualTexturing<T> {
         let (level, y, x) = (page >> 26, (page >> 13) & 0x1fff, page & 0x1fff);
         let [lw, lh] = vt.level_size(level);
         let data = vt.level_data(&tex, level);
-        // The tile and its border, wrapped or clamped at the edges of the level.
+        // The tile and its border, wrapped or clamped at the edges of the level (row memcpy for interior tiles,
+        // precomputed X LUT for edge tiles, reusable scratch buffer, backlog G-17.2).
         let clamp = tex.wrap_mode == 1;
         let at = |c: i64, n: u32| if clamp { c.clamp(0, n as i64 - 1) as u32 } else { c.rem_euclid(n as i64) as u32 };
-        let mut px = vec![0u8; (SLOT * SLOT * 4) as usize];
-        for ty in 0..SLOT {
-            let sy = at((y * TILE + ty) as i64 - BORDER as i64, lh);
-            for tx in 0..SLOT {
-                let sx = at((x * TILE + tx) as i64 - BORDER as i64, lw);
-                let s = ((sy * lw + sx) * 4) as usize;
-                let d = ((ty * SLOT + tx) * 4) as usize;
-                px[d..d + 4].copy_from_slice(&data[s..s + 4]);
+        let row_bytes = (SLOT * 4) as usize;
+        let total_bytes = (SLOT * SLOT * 4) as usize;
+        if self.tile_px.len() != total_bytes {
+            self.tile_px.resize(total_bytes, 0);
+        }
+        let x_start = (x * TILE) as i64 - BORDER as i64;
+        let interior_x = x_start >= 0 && (x_start + SLOT as i64) <= lw as i64;
+        let mut sx_lut = [0usize; SLOT as usize];
+        if !interior_x {
+            for (tx, slot_x) in sx_lut.iter_mut().enumerate() {
+                *slot_x = at(x_start + tx as i64, lw) as usize * 4;
             }
         }
-        gpu.write_tile((slot as u32 % SLOTS) * SLOT, (slot as u32 / SLOTS) * SLOT, SLOT, &px);
+        let lw_bytes = (lw * 4) as usize;
+        let x_byte_off = x_start.max(0) as usize * 4;
+        for ty in 0..SLOT {
+            let sy = at((y * TILE + ty) as i64 - BORDER as i64, lh) as usize;
+            let src_row = sy * lw_bytes;
+            let dst_row = ty as usize * row_bytes;
+            if interior_x {
+                let s0 = src_row + x_byte_off;
+                self.tile_px[dst_row..dst_row + row_bytes].copy_from_slice(&data[s0..s0 + row_bytes]);
+            } else {
+                for (tx, &sx_off) in sx_lut.iter().enumerate() {
+                    let s = src_row + sx_off;
+                    let d = dst_row + tx * 4;
+                    self.tile_px[d..d + 4].copy_from_slice(&data[s..s + 4]);
+                }
+            }
+        }
+        gpu.write_tile((slot as u32 % SLOTS) * SLOT, (slot as u32 / SLOTS) * SLOT, SLOT, &self.tile_px);
         self.slots[slot] = SlotUse { owner: Some((key, page)), used: tick, pinned: false };
         let vt = self.vts.get_mut(&key)?;
         vt.resident.insert(page, slot as u32);
@@ -286,7 +313,7 @@ impl<T> VirtualTexturing<T> {
         Some(slot as u32)
     }
 
-    /// Writes the page table of virtual texture `key`: each page the finest resident tile covering it.
+    /// Writes only the changed mip levels of virtual texture `key`'s page table (backlog G-17.2).
     fn write_page_table(&mut self, key: usize, gpu: &mut impl VtGpu<Table = T>) {
         let Some(vt) = self.vts.get_mut(&key) else { return };
         vt.dirty = false;
@@ -303,7 +330,11 @@ impl<T> VirtualTexturing<T> {
                     };
                 }
             }
-            gpu.write_table(&vt.table, level, [dw, dh], &cur);
+            let cached = &mut vt.cached_tables[level as usize];
+            if *cached != cur {
+                gpu.write_table(&vt.table, level, [dw, dh], &cur);
+                *cached = cur.clone();
+            }
             above = cur;
             above_w = dw;
         }
@@ -312,6 +343,11 @@ impl<T> VirtualTexturing<T> {
     /// Whether a view has anything to do: a virtual texture, or feedback on its way back.
     pub fn active(&self) -> bool {
         !self.vts.is_empty() || self.reading.is_some()
+    }
+
+    /// Marks virtual texturing as used by a cached custom material on this view so feedback keeps reading back.
+    pub fn mark_used(&mut self) {
+        self.used = true;
     }
 
     /// Once per view: reads back the feedback of an earlier view, loads the tiles it asks for, rewrites changed

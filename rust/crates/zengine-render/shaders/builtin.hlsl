@@ -998,6 +998,8 @@ float4 PSHalfDepth(FsOut i) : SV_Target {
 }
 // The target's image so far into the HDR buffer (a camera that keeps the colour of the cameras before it).
 float4 PSCopy(FsOut i) : SV_Target { return float4(hdrTex.Sample(samPostLin, i.uv).rgb, 1.0); }
+// Alpha-preserving bilinear mip downsample (GPU mipmap generation, backlog G-17.1).
+float4 PSMipDown(FsOut i) : SV_Target { return hdrTex.SampleLevel(samPostLin, i.uv, 0); }
 float Hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
 // A decoded image to a target that does not encode (the sRGB back buffer of OpenGL to the window): the sRGB curve the
 // hardware decoded it with, so the pixels come out as they are stored.

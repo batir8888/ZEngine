@@ -124,7 +124,7 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
     frustum: &Frustum,
     hidden: Option<&FastSet<ObjectId>>,
     lod_hidden: &FastSet<ObjectId>,
-    textures: &mut Textures,
+    textures: &mut Textures<B>,
     meshes: &mut Cache<Mesh, OwnMesh<B>>,
     mesh_pool: &mesh_pool::MeshPool<B>,
     sprites: &mut crate::renderer::sprite_quads::SpriteQuads,
