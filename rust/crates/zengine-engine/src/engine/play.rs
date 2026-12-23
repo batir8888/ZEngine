@@ -310,6 +310,7 @@ impl Engine {
 
     /// Advances the simulation (no-op unless playing). `real_dt` in seconds.
     pub fn tick(&self, real_dt: f32) {
+        self.db.borrow_mut().poll_background_loads();
         let capture = self.capture_delta_time.get();
         let mut real_dt = if capture > 0.0 { capture } else { real_dt };
         self.last_real_delta.set(real_dt);

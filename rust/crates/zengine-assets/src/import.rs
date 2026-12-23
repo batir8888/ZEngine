@@ -6,10 +6,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use zengine_core::files;
 use zengine_math::{Vec2, Vec3};
+use zengine_platform::JobSystem;
 
 use crate::types::{Mesh, Texture, TextureFormat, TextureImportSettings, Vertex};
 
@@ -183,6 +184,16 @@ pub fn compress_mesh_cache(bytes: &[u8]) -> Option<Vec<u8>> {
 /// The cached mesh made from the source whose [`source_stamp`] is `stamp`. A `stamp` of 0 (no source file: a
 /// player build ships the cache in its place) takes the cache whatever it was made from.
 pub fn read_mesh_cache(file: &Path, stamp: u64, name: &str) -> Option<Mesh> {
+    // Validate the 56-byte header first so stale/corrupt caches are rejected without reading megabytes of geometry.
+    let head = read_head(file, MESH_HEADER)?;
+    if head.len() < MESH_HEADER || (&head[0..4] != b"PMSH" && &head[0..4] != b"PMSZ") {
+        return None;
+    }
+    let version = u32::from_le_bytes(rd(&head, 4));
+    let st = u64::from_le_bytes(rd(&head, 8));
+    if version != MESH_CACHE_VERSION || (stamp != 0 && st != stamp) {
+        return None;
+    }
     let d = files::read_binary_file(file).ok()?;
     if d.len() < MESH_HEADER || (&d[0..4] != b"PMSH" && &d[0..4] != b"PMSZ") {
         return None;
@@ -300,29 +311,59 @@ pub fn halve_image_with(px: &mut Vec<u8>, w: &mut i32, h: &mut i32, srgb: bool, 
 
 static TO_LINEAR: LazyLock<[f32; 256]> = LazyLock::new(|| std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)));
 
+/// Linear `[0, 1]` -> sRGB byte LUT indexed by `sqrt(linear) * 4095`: `x^(1/2.2) = sqrt(x)^(10/11)` has nearly
+/// constant derivative across the whole range, giving <= 1 LSB accuracy including dark values with zero `powf`.
+const FROM_LINEAR_LEN: usize = 4096;
+static FROM_LINEAR_SQRT: LazyLock<[u8; FROM_LINEAR_LEN]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let u = i as f32 / (FROM_LINEAR_LEN - 1) as f32;
+        ((u.powf(2.0 / 2.2) * 255.0).round() as i32).clamp(0, 255) as u8
+    })
+});
+
+#[inline]
+fn linear_to_srgb_u8(v: f32, lut: &[u8; FROM_LINEAR_LEN]) -> u8 {
+    let idx = ((v.clamp(0.0, 1.0).sqrt() * (FROM_LINEAR_LEN - 1) as f32) + 0.5) as usize;
+    lut[idx.min(FROM_LINEAR_LEN - 1)]
+}
+
 /// Next mip level (2x2 box filter; colour averaged in linear space for sRGB images, as the GPU does).
 pub fn next_mip(src: &[u8], w: usize, h: usize, srgb: bool) -> (Vec<u8>, usize, usize) {
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
     let mut dst = vec![0u8; nw * nh * 4];
     let lin = &*TO_LINEAR;
+    let from_lin = &*FROM_LINEAR_SQRT;
     for y in 0..nh {
+        let y0 = (y * 2).min(h - 1);
+        let y1 = (y * 2 + 1).min(h - 1);
+        let row0 = y0 * w;
+        let row1 = y1 * w;
+        let dst_row = y * nw;
         for x in 0..nw {
-            let (x0, x1, y0, y1) =
-                ((x * 2).min(w - 1), (x * 2 + 1).min(w - 1), (y * 2).min(h - 1), (y * 2 + 1).min(h - 1));
-            let p = [(y0 * w + x0) * 4, (y0 * w + x1) * 4, (y1 * w + x0) * 4, (y1 * w + x1) * 4];
-            let o = (y * nw + x) * 4;
-            for c in 0..4 {
-                dst[o + c] = if srgb && c < 3 {
-                    let v = (lin[src[p[0] + c] as usize]
-                        + lin[src[p[1] + c] as usize]
-                        + lin[src[p[2] + c] as usize]
-                        + lin[src[p[3] + c] as usize])
+            let x0 = (x * 2).min(w - 1);
+            let x1 = (x * 2 + 1).min(w - 1);
+            let p0 = (row0 + x0) * 4;
+            let p1 = (row0 + x1) * 4;
+            let p2 = (row1 + x0) * 4;
+            let p3 = (row1 + x1) * 4;
+            let o = (dst_row + x) * 4;
+            if srgb {
+                for c in 0..3 {
+                    let v = (lin[src[p0 + c] as usize]
+                        + lin[src[p1 + c] as usize]
+                        + lin[src[p2 + c] as usize]
+                        + lin[src[p3 + c] as usize])
                         * 0.25;
-                    ((v.powf(1.0 / 2.2) * 255.0).round() as i32).clamp(0, 255) as u8
-                } else {
-                    ((src[p[0] + c] as u32 + src[p[1] + c] as u32 + src[p[2] + c] as u32 + src[p[3] + c] as u32 + 2)
-                        / 4) as u8
-                };
+                    dst[o + c] = linear_to_srgb_u8(v, from_lin);
+                }
+                dst[o + 3] = ((src[p0 + 3] as u32 + src[p1 + 3] as u32 + src[p2 + 3] as u32 + src[p3 + 3] as u32 + 2)
+                    >> 2) as u8;
+            } else {
+                for c in 0..4 {
+                    dst[o + c] =
+                        ((src[p0 + c] as u32 + src[p1 + c] as u32 + src[p2 + c] as u32 + src[p3 + c] as u32 + 2) >> 2)
+                            as u8;
+                }
             }
         }
     }
@@ -430,26 +471,48 @@ fn encode_bc4_block(vals: [u8; 16]) -> [u8; 8] {
 fn compress_rgtc_fallback(rgba: &[u8], w: usize, h: usize, two_channels: bool) -> Vec<u8> {
     let (bx, by) = (w.div_ceil(4), h.div_ceil(4));
     let stride = if two_channels { 16 } else { 8 };
-    let mut out = vec![0u8; bx * by * stride];
-    for y in 0..by {
-        for x in 0..bx {
-            let mut r = [0u8; 16];
-            let mut g = [0u8; 16];
-            for j in 0..4 {
-                for i in 0..4 {
-                    let (sx, sy) = ((x * 4 + i).min(w - 1), (y * 4 + j).min(h - 1));
-                    let s = (sy * w + sx) * 4;
-                    r[j * 4 + i] = rgba[s];
-                    g[j * 4 + i] = rgba[s + 1];
+    let encode_rows = |y_start: usize, y_end: usize, dst: &mut [u8]| {
+        for y in y_start..y_end {
+            for x in 0..bx {
+                let mut r = [0u8; 16];
+                let mut g = [0u8; 16];
+                for j in 0..4 {
+                    for i in 0..4 {
+                        let (sx, sy) = ((x * 4 + i).min(w - 1), (y * 4 + j).min(h - 1));
+                        let s = (sy * w + sx) * 4;
+                        r[j * 4 + i] = rgba[s];
+                        g[j * 4 + i] = rgba[s + 1];
+                    }
+                }
+                let o = ((y - y_start) * bx + x) * stride;
+                dst[o..o + 8].copy_from_slice(&encode_bc4_block(r));
+                if two_channels {
+                    dst[o + 8..o + 16].copy_from_slice(&encode_bc4_block(g));
                 }
             }
-            let o = (y * bx + x) * stride;
-            out[o..o + 8].copy_from_slice(&encode_bc4_block(r));
-            if two_channels {
-                out[o + 8..o + 16].copy_from_slice(&encode_bc4_block(g));
-            }
         }
+    };
+    if bx * by >= 256 && by >= 8 {
+        let bands = (by / 4).clamp(2, 16);
+        let rows_per = by.div_ceil(bands);
+        let parts: Vec<Mutex<Vec<u8>>> = (0..bands).map(|_| Mutex::new(Vec::new())).collect();
+        JobSystem::get().parallel_for(bands, |b| {
+            let y0 = b * rows_per;
+            let y1 = (y0 + rows_per).min(by);
+            if y0 < y1 {
+                let mut buf = vec![0u8; (y1 - y0) * bx * stride];
+                encode_rows(y0, y1, &mut buf);
+                *parts[b].lock().unwrap_or_else(|e| e.into_inner()) = buf;
+            }
+        });
+        let mut out = Vec::with_capacity(bx * by * stride);
+        for p in parts {
+            out.extend_from_slice(&p.into_inner().unwrap_or_else(|e| e.into_inner()));
+        }
+        return out;
     }
+    let mut out = vec![0u8; bx * by * stride];
+    encode_rows(0, by, &mut out);
     out
 }
 
@@ -482,21 +545,43 @@ pub fn compress_level_format(
             let bytes = fmt.block_size();
             let params =
                 texpresso::Params { algorithm: texpresso::Algorithm::IterativeClusterFit, ..Default::default() };
-            let mut out = vec![0u8; bx * by * bytes];
-            for y in 0..by {
-                for x in 0..bx {
-                    let mut block = [[0u8; 4]; 16];
-                    for j in 0..4 {
-                        for i in 0..4 {
-                            let (sx, sy) = ((x * 4 + i).min(w - 1), (y * 4 + j).min(h - 1));
-                            let s = (sy * w + sx) * 4;
-                            block[j * 4 + i].copy_from_slice(&rgba[s..s + 4]);
+            let encode_rows = |y_start: usize, y_end: usize, dst: &mut [u8]| {
+                for y in y_start..y_end {
+                    for x in 0..bx {
+                        let mut block = [[0u8; 4]; 16];
+                        for j in 0..4 {
+                            for i in 0..4 {
+                                let (sx, sy) = ((x * 4 + i).min(w - 1), (y * 4 + j).min(h - 1));
+                                let s = (sy * w + sx) * 4;
+                                block[j * 4 + i].copy_from_slice(&rgba[s..s + 4]);
+                            }
                         }
+                        let o = ((y - y_start) * bx + x) * bytes;
+                        fmt.compress_block_masked(block, 0xFFFF, params, &mut dst[o..o + bytes]);
                     }
-                    let o = (y * bx + x) * bytes;
-                    fmt.compress_block_masked(block, 0xFFFF, params, &mut out[o..o + bytes]);
                 }
+            };
+            if bx * by >= 256 && by >= 8 {
+                let bands = (by / 4).clamp(2, 16);
+                let rows_per = by.div_ceil(bands);
+                let parts: Vec<Mutex<Vec<u8>>> = (0..bands).map(|_| Mutex::new(Vec::new())).collect();
+                JobSystem::get().parallel_for(bands, |b| {
+                    let y0 = b * rows_per;
+                    let y1 = (y0 + rows_per).min(by);
+                    if y0 < y1 {
+                        let mut buf = vec![0u8; (y1 - y0) * bx * bytes];
+                        encode_rows(y0, y1, &mut buf);
+                        *parts[b].lock().unwrap_or_else(|e| e.into_inner()) = buf;
+                    }
+                });
+                let mut out = Vec::with_capacity(bx * by * bytes);
+                for p in parts {
+                    out.extend_from_slice(&p.into_inner().unwrap_or_else(|e| e.into_inner()));
+                }
+                return out;
             }
+            let mut out = vec![0u8; bx * by * bytes];
+            encode_rows(0, by, &mut out);
             out
         }
     }
@@ -526,61 +611,152 @@ pub fn apply_normal_strength(rgba: &mut [u8], strength: f32) {
 }
 
 /// Dilates RGB from opaque pixels into adjacent zero-alpha pixels to prevent dark fringes under mipmapping.
+/// Uses an 8-wave frontier BFS starting from transparent pixels bordering opaque pixels, touching only the
+/// boundary band instead of scanning the entire image 8 times.
 pub fn bleed_transparent_rgb(rgba: &mut [u8], w: usize, h: usize) {
     if w == 0 || h == 0 || rgba.len() < w * h * 4 {
         return;
     }
     let count = w * h;
-    let mut filled: Vec<bool> = (0..count).map(|i| rgba[i * 4 + 3] > 0).collect();
-    if filled.iter().all(|&f| f) || filled.iter().all(|&f| !f) {
+    // 0 = unvisited transparent, 1 = queued in frontier, 2 = filled (opaque or dilated)
+    let mut state = vec![0u8; count];
+    let mut opaque = 0usize;
+    for (i, st) in state.iter_mut().enumerate() {
+        if rgba[i * 4 + 3] > 0 {
+            *st = 2;
+            opaque += 1;
+        }
+    }
+    if opaque == 0 || opaque == count {
         return;
     }
-    let mut next_rgb = vec![[0u8; 3]; count];
-    let mut next_filled = filled.clone();
-    for _ in 0..8 {
-        let mut changed = false;
+
+    let mut frontier: Vec<u32> = Vec::new();
+    let wi = w as isize;
+    let hi = h as isize;
+    if opaque <= count - opaque {
+        // Fewer opaque pixels: seed transparent neighbors around each opaque pixel.
         for y in 0..h {
+            let row = y * w;
             for x in 0..w {
-                let idx = y * w + x;
-                if filled[idx] {
+                if state[row + x] != 2 {
                     continue;
                 }
-                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
-                for dy in -1isize..=1 {
-                    for dx in -1isize..=1 {
+                let (xi, yi) = (x as isize, y as isize);
+                for dy in -1..=1 {
+                    let ny = yi + dy;
+                    if ny < 0 || ny >= hi {
+                        continue;
+                    }
+                    let nrow = ny as usize * w;
+                    for dx in -1..=1 {
                         if dx == 0 && dy == 0 {
                             continue;
                         }
-                        let (nx, ny) = (x as isize + dx, y as isize + dy);
-                        if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                            let ni = ny as usize * w + nx as usize;
-                            if filled[ni] {
-                                r += rgba[ni * 4] as u32;
-                                g += rgba[ni * 4 + 1] as u32;
-                                b += rgba[ni * 4 + 2] as u32;
-                                n += 1;
+                        let nx = xi + dx;
+                        if nx >= 0 && nx < wi {
+                            let ni = nrow + nx as usize;
+                            if state[ni] == 0 {
+                                state[ni] = 1;
+                                frontier.push(ni as u32);
                             }
                         }
                     }
                 }
-                if let (Some(rn), Some(gn), Some(bn)) = (r.checked_div(n), g.checked_div(n), b.checked_div(n)) {
-                    next_rgb[idx] = [rn as u8, gn as u8, bn as u8];
-                    next_filled[idx] = true;
-                    changed = true;
+            }
+        }
+    } else {
+        // Fewer transparent pixels: seed transparent pixels bordering any opaque pixel.
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let idx = row + x;
+                if state[idx] != 0 {
+                    continue;
+                }
+                let (xi, yi) = (x as isize, y as isize);
+                let mut touches = false;
+                'search: for dy in -1..=1 {
+                    let ny = yi + dy;
+                    if ny < 0 || ny >= hi {
+                        continue;
+                    }
+                    let nrow = ny as usize * w;
+                    for dx in -1..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = xi + dx;
+                        if nx >= 0 && nx < wi && state[nrow + nx as usize] == 2 {
+                            touches = true;
+                            break 'search;
+                        }
+                    }
+                }
+                if touches {
+                    state[idx] = 1;
+                    frontier.push(idx as u32);
                 }
             }
         }
-        if !changed {
+    }
+
+    let mut next_frontier: Vec<u32> = Vec::new();
+    let mut wave_rgb: Vec<(u32, [u8; 3])> = Vec::new();
+    for wave in 0..8 {
+        if frontier.is_empty() {
             break;
         }
-        for idx in 0..count {
-            if next_filled[idx] && !filled[idx] {
-                rgba[idx * 4] = next_rgb[idx][0];
-                rgba[idx * 4 + 1] = next_rgb[idx][1];
-                rgba[idx * 4 + 2] = next_rgb[idx][2];
-                filled[idx] = true;
+        wave_rgb.clear();
+        next_frontier.clear();
+        let expand = wave + 1 < 8;
+        for &idx_u32 in &frontier {
+            let idx = idx_u32 as usize;
+            let x = (idx % w) as isize;
+            let y = (idx / w) as isize;
+            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for dy in -1..=1 {
+                let ny = y + dy;
+                if ny < 0 || ny >= hi {
+                    continue;
+                }
+                let nrow = ny as usize * w;
+                for dx in -1..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = x + dx;
+                    if nx < 0 || nx >= wi {
+                        continue;
+                    }
+                    let ni = nrow + nx as usize;
+                    match state[ni] {
+                        2 => {
+                            r += rgba[ni * 4] as u32;
+                            g += rgba[ni * 4 + 1] as u32;
+                            b += rgba[ni * 4 + 2] as u32;
+                            n += 1;
+                        }
+                        0 if expand => {
+                            state[ni] = 1;
+                            next_frontier.push(ni as u32);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let (Some(rn), Some(gn), Some(bn)) = (r.checked_div(n), g.checked_div(n), b.checked_div(n)) {
+                wave_rgb.push((idx_u32, [rn as u8, gn as u8, bn as u8]));
             }
         }
+        for &(idx_u32, rgb) in &wave_rgb {
+            let idx = idx_u32 as usize;
+            rgba[idx * 4] = rgb[0];
+            rgba[idx * 4 + 1] = rgb[1];
+            rgba[idx * 4 + 2] = rgb[2];
+            state[idx] = 2;
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
     }
 }
 
@@ -1006,6 +1182,16 @@ pub fn compress_texture_cache(bytes: &[u8]) -> Option<Vec<u8>> {
 /// samples ([`set_gpu_compression`]), and a BC texture is decoded where the GPU has no BC.
 pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bool {
     if job.cache.as_os_str().is_empty() {
+        return false;
+    }
+    // Validate the 72-byte header before reading the full payload so stale/corrupt caches skip multi-MB disk reads.
+    let Some(head) = read_head(&job.cache, TEXTURE_HEADER) else { return false };
+    if head.len() < TEXTURE_HEADER || (&head[0..4] != b"PTEX" && &head[0..4] != b"PTXZ") {
+        return false;
+    }
+    if u32::from_le_bytes(rd(&head, 4)) != TEXTURE_CACHE_VERSION
+        || (stamp != 0 && (u64::from_le_bytes(rd(&head, 8)) != stamp || u64::from_le_bytes(rd(&head, 16)) != settings))
+    {
         return false;
     }
     let Ok(d) = files::read_binary_file(&job.cache) else { return false };

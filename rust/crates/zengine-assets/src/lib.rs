@@ -18,8 +18,8 @@ pub use style::{ArtStyle, Shading};
 pub mod ui;
 
 pub use database::{
-    AssetDatabase, BUILTIN_MATERIALS, BUILTIN_TEXTURES, CACHE_ONLY_ASSETS, ChangedFn, ImportFn, ImportHooks,
-    SubAssetProvider, split_sub_ref,
+    AssetDatabase, BUILTIN_MATERIALS, BUILTIN_TEXTURES, CACHE_ONLY_ASSETS, ChangedFn, DEFAULT_MESH_CACHE_BUDGET,
+    DEFAULT_TEXTURE_CACHE_BUDGET, ImportFn, ImportHooks, SubAssetProvider, split_sub_ref,
 };
 pub use import::save_png;
 pub use picking::{RaycastHit, hierarchy_bounds, object_bounds, raycast, screen_ray};

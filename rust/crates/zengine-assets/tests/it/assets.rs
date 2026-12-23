@@ -545,3 +545,135 @@ fn sync_render_mirror_copies_assets_and_respects_invalidation() {
     assert_eq!(mirror.load_material("rt:mat").unwrap().shader, "Standard");
     assert_eq!(mirror.resolve_epoch(), db.resolve_epoch());
 }
+
+#[test]
+fn targeted_refresh_lru_eviction_async_loads_and_sub_ref_cache() {
+    let (dir, mut db) = project();
+    let root = dir.path();
+    let px_a = vec![100u8; 32 * 32 * 4];
+    let px_b = vec![200u8; 32 * 32 * 4];
+    assert!(save_png(&root.join("Assets/A.png"), 32, 32, &px_a));
+    assert!(save_png(&root.join("Assets/B.png"), 32, 32, &px_b));
+    write(root, "Assets/Tri.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    db.refresh();
+
+    let ref_a = db.ref_from_path("Assets/A.png");
+    let ref_b = db.ref_from_path("Assets/B.png");
+    let ref_obj = db.ref_from_path("Assets/Tri.obj");
+
+    // Adding an unrelated file keeps A.png's Arc warm (targeted refresh invalidation).
+    let tex_a1 = db.load_texture(&ref_a).unwrap();
+    write(root, "Assets/Unrelated.txt", "hello");
+    assert!(db.refresh());
+    let tex_a2 = db.load_texture(&ref_a).unwrap();
+    assert!(Arc::ptr_eq(&tex_a1, &tex_a2), "targeted refresh should keep unrelated cached textures");
+
+    // Sprite-sheet sub-ref `guid#sub` shares the base Arc and invalidates when sprite meta changes.
+    let sub_ref = format!("{ref_a}#tile0");
+    let sub1 = db.load_texture(&sub_ref).unwrap();
+    assert!(Arc::ptr_eq(&tex_a1, &sub1));
+    let mut sm = db.sprite_meta("Assets/A.png");
+    sm.pixels_per_unit = 64.0;
+    assert!(db.set_sprite_meta("Assets/A.png", &sm));
+    assert!((db.sprite_meta("Assets/A.png").pixels_per_unit - 64.0).abs() < 1e-5);
+    let sub2 = db.load_texture(&sub_ref).unwrap();
+    assert!(!Arc::ptr_eq(&sub1, &sub2));
+    assert!((sub2.sprite_pixels_per_unit - 64.0).abs() < 1e-5);
+
+    // LRU eviction enforces texture RAM budget while keeping most-recently-used texture.
+    drop((tex_a1, tex_a2, sub1, sub2));
+    db.set_texture_cache_budget(5000); // 32x32 RGBA8 = 4096 bytes -> fits only 1 texture
+    let _ = db.load_texture(&ref_a).unwrap();
+    let _ = db.load_texture(&ref_b).unwrap();
+    assert!(db.texture_cache_bytes() <= 5000, "bytes={}", db.texture_cache_bytes());
+    db.set_texture_cache_budget(DEFAULT_TEXTURE_CACHE_BUDGET);
+
+    // Background async loading decodes textures and OBJ meshes on worker threads.
+    db.invalidate_caches();
+    db.set_async_loading(true);
+    let _ = db.load_texture(&ref_b);
+    let _ = db.load_mesh(&ref_obj);
+    db.wait_background_loads();
+    assert!(!db.has_pending_background_loads());
+    assert_eq!(db.load_texture(&ref_b).unwrap().rgba[0], 200);
+    assert_eq!(db.load_mesh(&ref_obj).unwrap().vertices.len(), 3);
+    db.set_async_loading(false);
+}
+
+#[test]
+fn next_mip_lut_and_bleed_bfs_match_reference() {
+    // Verify sRGB next_mip LUT stays within 1 LSB of exact powf(1/2.2).
+    let mut src = Vec::with_capacity(256 * 2 * 4);
+    for i in 0..256u32 {
+        let a = i as u8;
+        let b = (255 - i) as u8;
+        src.extend_from_slice(&[a, a, 0, 255, b, 0, a, 255]);
+    }
+    let (mip, nw, nh) = import::next_mip(&src, 512, 1, true);
+    assert_eq!((nw, nh), (256, 1));
+    for x in 0..256 {
+        for c in 0..3 {
+            let p0 = src[(x * 2) * 4 + c] as f32 / 255.0;
+            let p1 = src[(x * 2 + 1) * 4 + c] as f32 / 255.0;
+            let lin = (p0.powf(2.2) + p1.powf(2.2)) * 0.5;
+            let exact = ((lin.powf(1.0 / 2.2) * 255.0).round() as i32).clamp(0, 255);
+            let got = mip[x * 4 + c] as i32;
+            assert!((got - exact).abs() <= 1, "x={x} c={c} got={got} exact={exact}");
+        }
+    }
+
+    // Verify 8-wave BFS alpha bleed reaches distance 8 and stops before distance 9.
+    let mut strip = vec![0u8; 12 * 4];
+    strip[0..4].copy_from_slice(&[200, 100, 50, 255]);
+    import::bleed_transparent_rgb(&mut strip, 12, 1);
+    for x in 1..=8 {
+        assert_eq!(&strip[x * 4..x * 4 + 4], &[200, 100, 50, 0], "wave {x}");
+    }
+    assert_eq!(&strip[9 * 4..9 * 4 + 4], &[0, 0, 0, 0], "beyond 8 waves");
+}
+
+#[test]
+fn raycast_bvh_mesh_and_terrain_dda() {
+    register_builtin_components();
+    let (_dir, mut db) = project();
+    let mut scene = Scene::new();
+
+    // Sphere has >= 64 triangles so it uses the lazily-cached MeshBvh.
+    let sphere = scene.create("Sphere", None);
+    let mr = scene.add_component(sphere, "MeshRenderer").unwrap();
+    scene.get_as_mut::<MeshRenderer>(mr).unwrap().mesh = "builtin:Sphere".into();
+    scene.transform_mut(sphere).local_position = Vec3::new(0.0, 2.0, 6.0);
+    let hit = raycast(&mut db, &mut scene, &Ray { origin: Vec3::new(0.0, 2.0, 0.0), dir: Vec3::FORWARD }, 0.0, None)
+        .expect("BVH sphere hit");
+    assert_eq!(hit.object, sphere);
+    assert!((hit.distance - 5.5).abs() < 0.05, "dist={}", hit.distance);
+
+    // Sculpted terrain picked via direct 2D DDA without building a full triangle BVH.
+    let terr_go = scene.create("Terrain", None);
+    let tid = scene.add_component(terr_go, "Terrain").unwrap();
+    {
+        let t = scene.get_as_mut::<zengine_scene::components::Terrain>(tid).unwrap();
+        t.resolution = 65;
+        t.size = Vec3::new(64.0, 20.0, 64.0);
+        t.ensure_data();
+        t.brush(32.0, 32.0, 12.0, 8.0, 0, 0.0);
+    }
+    let expected_h = scene.get_as_mut::<zengine_scene::components::Terrain>(tid).unwrap().height_at_local(32.0, 32.0);
+    assert!(expected_h > 5.0);
+    let down = Ray { origin: Vec3::new(32.0, 30.0, 32.0), dir: Vec3::new(0.0, -1.0, 0.0) };
+    let thit = raycast(&mut db, &mut scene, &down, 0.0, None).expect("terrain vertical hit");
+    assert_eq!(thit.object, terr_go);
+    assert!((thit.point.y - expected_h).abs() < 0.05, "point.y={} expected={expected_h}", thit.point.y);
+    assert!(thit.normal.y > 0.8);
+
+    // Oblique ray across the sculpted peak.
+    let oblique_dir = (Vec3::new(32.0, expected_h, 32.0) - Vec3::new(2.0, 15.0, 4.0)).normalize();
+    let oblique = Ray { origin: Vec3::new(2.0, 15.0, 4.0), dir: oblique_dir };
+    let ohit = raycast(&mut db, &mut scene, &oblique, 0.0, None).expect("terrain oblique hit");
+    assert_eq!(ohit.object, terr_go);
+    let sampled = scene
+        .get_as_mut::<zengine_scene::components::Terrain>(tid)
+        .unwrap()
+        .height_at_local(ohit.point.x, ohit.point.z);
+    assert!((ohit.point.y - sampled).abs() < 0.25, "ohit={:?} sampled={sampled}", ohit.point);
+}

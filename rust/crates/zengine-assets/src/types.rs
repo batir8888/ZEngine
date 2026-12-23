@@ -171,6 +171,18 @@ impl Mesh {
         deformers: impl IntoIterator<Item = &'a VertexDeformer>,
         out: &mut Vec<Vertex>,
     ) {
+        #[derive(Default)]
+        struct DeformScratch {
+            pre_pos: Vec<Vec3>,
+            /// Bit 0: moved without explicit normals, Bit 1: explicit normal delta, Bit 2: touched by moved triangle.
+            flags: Vec<u8>,
+            rest_n: Vec<Vec3>,
+            def_n: Vec<Vec3>,
+        }
+        thread_local! {
+            static DEFORM_SCRATCH: std::cell::RefCell<DeformScratch> = std::cell::RefCell::new(DeformScratch::default());
+        }
+
         out.clear();
         out.extend_from_slice(&self.vertices);
         let mut normals_moved = false;
@@ -187,11 +199,25 @@ impl Mesh {
                 }
             }
         }
-        let mut list = Vec::new();
-        list.extend(deformers);
-        let auto_normals = !self.indices.is_empty() && list.iter().any(|d| !d.is_rest() && !d.moves_normals());
+        // Stack buffer for up to 8 deformers (avoids per-frame Vec allocation in the common case).
+        let mut inline_buf: [Option<&'a VertexDeformer>; 8] = [None; 8];
+        let mut inline_len = 0usize;
+        let mut overflow: Vec<&'a VertexDeformer> = Vec::new();
+        let mut has_auto_normal_deformer = false;
+        for d in deformers {
+            if !d.is_rest() && !d.moves_normals() {
+                has_auto_normal_deformer = true;
+            }
+            if inline_len < inline_buf.len() {
+                inline_buf[inline_len] = Some(d);
+                inline_len += 1;
+            } else {
+                overflow.push(d);
+            }
+        }
+        let auto_normals = !self.indices.is_empty() && has_auto_normal_deformer;
         if !auto_normals {
-            for d in list {
+            for d in inline_buf[..inline_len].iter().flatten().copied().chain(overflow) {
                 normals_moved |= d.moves_normals();
                 d.offsets(|v, position, normal| {
                     if let Some(o) = out.get_mut(v) {
@@ -201,51 +227,74 @@ impl Mesh {
                 });
             }
         } else {
-            let pre_pos: Vec<Vec3> = out.iter().map(|v| v.position).collect();
-            let mut moved = vec![false; out.len()];
-            let mut explicit = vec![false; out.len()];
-            for d in list {
-                let has_normals = d.moves_normals();
-                normals_moved |= has_normals;
-                d.offsets(|v, position, normal| {
-                    if let Some(o) = out.get_mut(v) {
-                        o.position += position;
-                        o.normal += normal;
-                        if has_normals {
-                            if normal != Vec3::ZERO {
-                                explicit[v] = true;
+            let apply_with_scratch = |s: &mut DeformScratch| {
+                const FLAG_MOVED: u8 = 1;
+                const FLAG_EXPLICIT: u8 = 2;
+                const FLAG_TOUCHED: u8 = 4;
+                let n = out.len();
+                s.pre_pos.clear();
+                s.pre_pos.extend(out.iter().map(|v| v.position));
+                s.flags.clear();
+                s.flags.resize(n, 0);
+                let mut any_moved = false;
+                for d in inline_buf[..inline_len].iter().flatten().copied().chain(overflow) {
+                    let has_normals = d.moves_normals();
+                    normals_moved |= has_normals;
+                    d.offsets(|v, position, normal| {
+                        if let Some(o) = out.get_mut(v) {
+                            o.position += position;
+                            o.normal += normal;
+                            if has_normals {
+                                if normal != Vec3::ZERO {
+                                    s.flags[v] |= FLAG_EXPLICIT;
+                                }
+                            } else if position != Vec3::ZERO {
+                                s.flags[v] |= FLAG_MOVED;
+                                any_moved = true;
                             }
-                        } else if position != Vec3::ZERO {
-                            moved[v] = true;
+                        }
+                    });
+                }
+                if any_moved {
+                    s.rest_n.clear();
+                    s.rest_n.resize(n, Vec3::ZERO);
+                    s.def_n.clear();
+                    s.def_n.resize(n, Vec3::ZERO);
+                    for t in self.indices.as_chunks::<3>().0 {
+                        let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
+                        if a >= n || b >= n || c >= n || ((s.flags[a] | s.flags[b] | s.flags[c]) & FLAG_MOVED) == 0 {
+                            continue;
+                        }
+                        let rn = (s.pre_pos[b] - s.pre_pos[a]).cross(s.pre_pos[c] - s.pre_pos[a]);
+                        let dn = (out[b].position - out[a].position).cross(out[c].position - out[a].position);
+                        for i in [a, b, c] {
+                            s.rest_n[i] += rn;
+                            s.def_n[i] += dn;
+                            s.flags[i] |= FLAG_TOUCHED;
                         }
                     }
-                });
-            }
-            if moved.iter().any(|&m| m) {
-                let n = out.len();
-                let mut rest_n = vec![Vec3::ZERO; n];
-                let mut def_n = vec![Vec3::ZERO; n];
-                let mut touched = vec![false; n];
-                for t in self.indices.as_chunks::<3>().0 {
-                    let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
-                    if a >= n || b >= n || c >= n || !(moved[a] || moved[b] || moved[c]) {
-                        continue;
-                    }
-                    let rn = (pre_pos[b] - pre_pos[a]).cross(pre_pos[c] - pre_pos[a]);
-                    let dn = (out[b].position - out[a].position).cross(out[c].position - out[a].position);
-                    for i in [a, b, c] {
-                        rest_n[i] += rn;
-                        def_n[i] += dn;
-                        touched[i] = true;
+                    for v in 0..n {
+                        let f = s.flags[v];
+                        if (f & FLAG_TOUCHED) != 0
+                            && (f & FLAG_EXPLICIT) == 0
+                            && s.rest_n[v] != Vec3::ZERO
+                            && s.def_n[v] != Vec3::ZERO
+                        {
+                            out[v].normal =
+                                rotate_normal(out[v].normal, s.rest_n[v].normalize(), s.def_n[v].normalize());
+                            normals_moved = true;
+                        }
                     }
                 }
-                for v in 0..n {
-                    if touched[v] && !explicit[v] && rest_n[v] != Vec3::ZERO && def_n[v] != Vec3::ZERO {
-                        out[v].normal = rotate_normal(out[v].normal, rest_n[v].normalize(), def_n[v].normalize());
-                        normals_moved = true;
-                    }
+            };
+            DEFORM_SCRATCH.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    apply_with_scratch(&mut guard);
+                } else {
+                    let mut local = DeformScratch::default();
+                    apply_with_scratch(&mut local);
                 }
-            }
+            });
         }
         if normals_moved {
             for o in out.iter_mut() {

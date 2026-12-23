@@ -10,9 +10,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::Map;
-use zengine_core::{Json, NULL_ID, ObjectId, files};
+use zengine_core::{FastMap, FastSet, Json, NULL_ID, ObjectId, files};
 use zengine_scene::components::ScriptComponent;
 use zengine_scene::{JsonReader, Scene, SceneSerializer, Transform};
 
@@ -21,9 +22,9 @@ use crate::AssetDatabase;
 #[derive(Default)]
 pub(crate) struct PrefabState {
     /// Prefab stamp each asset's instances were last synchronised with.
-    sync_stamps: HashMap<String, u64>,
+    sync_stamps: FastMap<String, u64>,
     /// The asset document each instance was last synchronised with (tells user edits from asset edits).
-    last_docs: HashMap<String, Json>,
+    last_docs: FastMap<String, Arc<Json>>,
     /// Non-zero while prefabs are resolved/merged in a scratch scene: the bookkeeping above must not change.
     scratch: u32,
     /// Prefabs being resolved (cycle detection).
@@ -313,9 +314,19 @@ fn apply_object(
 fn refresh_root(scene: &mut Scene, root: ObjectId, doc: &Json) {
     let linked = linked_objects(scene, root);
     let inst_to_src = instance_to_source(&linked);
+    let doc_objs = objects(doc);
+    let mut by_src: FastMap<ObjectId, &Json> = FastMap::with_capacity_and_hasher(doc_objs.len(), Default::default());
+    for o in doc_objs {
+        if o.is_object() {
+            let id = id_of(o, "id");
+            if id != 0 {
+                by_src.entry(id).or_insert(o);
+            }
+        }
+    }
     for (&src, &obj) in &linked {
-        let ov = match find_object(doc, src) {
-            Some(pobj) => compute_overrides(scene, obj, pobj, obj == root, &inst_to_src),
+        let ov = match by_src.get(&src) {
+            Some(&pobj) => compute_overrides(scene, obj, pobj, obj == root, &inst_to_src),
             None => Vec::new(),
         };
         if let Some(o) = scene.get_mut(obj) {
@@ -324,7 +335,7 @@ fn refresh_root(scene: &mut Scene, root: ObjectId, doc: &Json) {
     }
     // Objects of the asset that no longer exist in this instance were deleted on purpose.
     let removed: Vec<ObjectId> =
-        objects(doc).iter().map(|o| id_of(o, "id")).filter(|&id| id != 0 && !linked.contains_key(&id)).collect();
+        doc_objs.iter().map(|o| id_of(o, "id")).filter(|&id| id != 0 && !linked.contains_key(&id)).collect();
     if let Some(r) = scene.get_mut(root) {
         r.prefab_removed = removed;
     }
@@ -403,7 +414,7 @@ pub fn instantiate(db: &mut AssetDatabase, scene: &mut Scene, r: &str, parent: O
     if db.prefab.scratch == 0 {
         let stamp = db.prefab_stamp(r);
         db.prefab.sync_stamps.insert(r.to_owned(), stamp);
-        db.prefab.last_docs.insert(r.to_owned(), (*doc).clone());
+        db.prefab.last_docs.insert(r.to_owned(), Arc::clone(&doc));
     }
     Some(root)
 }
@@ -476,7 +487,7 @@ pub fn sync(db: &mut AssetDatabase, scene: &mut Scene, root: ObjectId) {
     if db.prefab.scratch == 0 {
         let stamp = db.prefab_stamp(&asset);
         db.prefab.sync_stamps.insert(asset.clone(), stamp);
-        db.prefab.last_docs.insert(asset, (*doc).clone());
+        db.prefab.last_docs.insert(asset, Arc::clone(&doc));
     }
 }
 
@@ -615,13 +626,13 @@ fn derived_id(nested_root_doc_id: ObjectId, src: ObjectId) -> ObjectId {
 }
 
 /// The asset document an instance was synchronised with (current one in scratch scenes).
-fn synced_doc(db: &mut AssetDatabase, asset: &str) -> Option<Json> {
+fn synced_doc(db: &mut AssetDatabase, asset: &str) -> Option<Arc<Json>> {
     if db.prefab.scratch == 0
         && let Some(d) = db.prefab.last_docs.get(asset)
     {
-        return Some(d.clone());
+        return Some(Arc::clone(d));
     }
-    db.load_prefab_doc(asset).map(|d| (*d).clone())
+    db.load_prefab_doc(asset)
 }
 
 /// Loads a stored prefab document into a scratch scene with its nested prefabs brought up to date. Fills doc id
@@ -756,11 +767,12 @@ fn write_flat_doc(db: &mut AssetDatabase, r: &str, flat: &Json) -> bool {
             }
             // Objects deleted from the prefab (children of deleted objects go with them).
             let gone: Vec<ObjectId> = doc_to_go.iter().filter(|(d, _)| !keep.contains(*d)).map(|(_, &g)| g).collect();
+            let gone_set: FastSet<ObjectId> = gone.iter().copied().collect();
             for &go in &gone {
                 let mut t = temp.transform(go).parent();
                 let mut under_gone = false;
                 while let Some(p) = t {
-                    if gone.contains(&p) {
+                    if gone_set.contains(&p) {
                         under_gone = true;
                         break;
                     }
@@ -905,7 +917,7 @@ pub fn create_asset(
         let stamp = db.prefab_stamp(&r);
         db.prefab.sync_stamps.insert(r.clone(), stamp);
         if let Some(resolved) = db.load_prefab_doc(&r) {
-            db.prefab.last_docs.insert(r.clone(), (*resolved).clone());
+            db.prefab.last_docs.insert(r.clone(), resolved);
         }
     }
     Some(out_path)
@@ -923,7 +935,7 @@ pub fn apply(db: &mut AssetDatabase, scene: &mut Scene, root: ObjectId) -> bool 
     if !write_flat_doc(db, &asset, &flat) {
         return false;
     }
-    let doc = db.load_prefab_doc(&asset).map_or(flat, |d| (*d).clone());
+    let doc = db.load_prefab_doc(&asset).unwrap_or_else(|| Arc::new(flat));
     for g in all_of(scene, root) {
         let Some(o) = scene.get_mut(g) else { continue };
         if o.prefab_asset == asset || o.prefab_asset.is_empty() {

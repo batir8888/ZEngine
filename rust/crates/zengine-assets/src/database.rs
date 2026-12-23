@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use serde_json::Map;
 use zengine_core::{FastMap, Guid, Json, ObjectId, base64, files, log_error, log_warn};
@@ -69,6 +69,29 @@ pub const BUILTIN_TEXTURES: [&str; 3] = ["White", "Checker", "Soft"];
 pub const CACHE_ONLY_ASSETS: &str = "Library/CacheOnlyAssets.json";
 
 type TerrainLodKey = (ObjectId, u32, [u32; 4]);
+type ImporterCache = FastMap<String, (u64, u64, Option<Json>)>;
+
+/// Default RAM budget for decoded/compressed CPU textures kept in `AssetDatabase::texture_cache` (512 MiB).
+pub const DEFAULT_TEXTURE_CACHE_BUDGET: usize = 512 * 1024 * 1024;
+/// Default RAM budget for CPU meshes kept in `AssetDatabase::mesh_cache` (256 MiB).
+pub const DEFAULT_MESH_CACHE_BUDGET: usize = 256 * 1024 * 1024;
+
+enum BgResult {
+    Texture { reference: String, path: String, tex: Option<Arc<Texture>>, error: String, epoch: u64 },
+    Mesh { reference: String, mesh: Option<Arc<Mesh>>, epoch: u64 },
+}
+
+fn mesh_ram_bytes(m: &Mesh) -> usize {
+    m.vertices.len() * std::mem::size_of::<crate::types::Vertex>()
+        + m.indices.len() * 4
+        + m.skin.len() * std::mem::size_of::<crate::types::SkinWeight>()
+        + m.bind_poses.len() * 64
+        + m.uv1.len() * 8
+}
+
+fn texture_ram_bytes(t: &Texture) -> usize {
+    t.rgba.len() + t.mips.iter().map(Vec::len).sum::<usize>()
+}
 
 pub struct AssetDatabase {
     root: PathBuf,
@@ -83,6 +106,8 @@ pub struct AssetDatabase {
     force_rescan: bool,
     /// GUIDs read from .meta files, by meta path; re-read only when the file's write time changes.
     meta_guids: HashMap<PathBuf, (u64, Guid)>,
+    /// Parsed `.meta` `"importer"` objects cached by project-relative path: `(stamp_epoch, mtime, importer)`.
+    importer_cache: Mutex<ImporterCache>,
     custom_importers: BTreeMap<String, i32>,
     hooks: ImportHooks,
     provider: Option<Box<dyn SubAssetProvider>>,
@@ -90,6 +115,19 @@ pub struct AssetDatabase {
     mesh_cache: FastMap<String, Option<Arc<Mesh>>>,
     texture_cache: FastMap<String, Option<Arc<Texture>>>,
     material_cache: FastMap<String, Option<Arc<Material>>>,
+    lru_clock: u64,
+    mesh_lru: FastMap<String, (u64, usize)>,
+    texture_lru: FastMap<String, (u64, usize)>,
+    mesh_cache_bytes: usize,
+    texture_cache_bytes: usize,
+    mesh_cache_budget: usize,
+    texture_cache_budget: usize,
+    async_loading: bool,
+    bg_epoch: u64,
+    bg_tx: mpsc::Sender<BgResult>,
+    bg_rx: mpsc::Receiver<BgResult>,
+    bg_in_flight_textures: FastMap<String, u64>,
+    bg_in_flight_meshes: FastMap<String, u64>,
     transient_materials: FastMap<String, Arc<Material>>,
     transient_textures: FastMap<String, Arc<Texture>>,
     transient_meshes: FastMap<String, Arc<Mesh>>,
@@ -221,6 +259,7 @@ fn new_meta(guid: Guid, folder: bool) -> String {
 
 impl AssetDatabase {
     pub fn new() -> Self {
+        let (bg_tx, bg_rx) = mpsc::channel();
         Self {
             root: PathBuf::new(),
             records: Vec::new(),
@@ -232,12 +271,26 @@ impl AssetDatabase {
             mounts: Vec::new(),
             force_rescan: false,
             meta_guids: HashMap::new(),
+            importer_cache: Mutex::new(FastMap::default()),
             custom_importers: BTreeMap::new(),
             hooks: ImportHooks::default(),
             provider: None,
             mesh_cache: FastMap::default(),
             texture_cache: FastMap::default(),
             material_cache: FastMap::default(),
+            lru_clock: 0,
+            mesh_lru: FastMap::default(),
+            texture_lru: FastMap::default(),
+            mesh_cache_bytes: 0,
+            texture_cache_bytes: 0,
+            mesh_cache_budget: DEFAULT_MESH_CACHE_BUDGET,
+            texture_cache_budget: DEFAULT_TEXTURE_CACHE_BUDGET,
+            async_loading: false,
+            bg_epoch: 0,
+            bg_tx,
+            bg_rx,
+            bg_in_flight_textures: FastMap::default(),
+            bg_in_flight_meshes: FastMap::default(),
             transient_materials: FastMap::default(),
             transient_textures: FastMap::default(),
             transient_meshes: FastMap::default(),
@@ -466,7 +519,8 @@ impl AssetDatabase {
             });
         }
 
-        let mut changed = self.force_rescan || fresh.len() != self.records.len();
+        let forced = self.force_rescan;
+        let mut changed = forced || fresh.len() != self.records.len();
         self.force_rescan = false;
         if !changed {
             changed = fresh
@@ -484,25 +538,35 @@ impl AssetDatabase {
 
         // Lists for the asset postprocessors: new, deleted and moved (same GUID, other path) assets.
         let (mut imported, mut deleted, mut moved, mut moved_from) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut invalidated_assets: Vec<(Guid, String, Option<String>, AssetType)> = Vec::new();
         let initial = self.records.is_empty();
         {
-            let before: HashMap<Guid, &str> =
-                self.records.iter().filter(|r| !r.is_folder).map(|r| (r.guid, r.path.as_str())).collect();
+            let before: FastMap<Guid, (&str, AssetType)> = self
+                .records
+                .iter()
+                .filter(|r| !r.is_folder)
+                .map(|r| (r.guid, (r.path.as_str(), r.asset_type)))
+                .collect();
             let mut now = HashSet::new();
             for r in fresh.iter().filter(|r| !r.is_folder) {
                 now.insert(r.guid);
                 match before.get(&r.guid) {
                     None => imported.push(r.path.clone()),
-                    Some(&old) if old != r.path => {
+                    Some(&(old, old_ty)) if old != r.path => {
                         moved.push(r.path.clone());
                         moved_from.push(old.to_owned());
+                        invalidated_assets.push((r.guid, old.to_owned(), Some(r.path.clone()), old_ty));
+                    }
+                    Some(&(old, old_ty)) if old_ty != r.asset_type => {
+                        invalidated_assets.push((r.guid, old.to_owned(), None, old_ty));
                     }
                     _ => {}
                 }
             }
-            for (g, p) in &before {
-                if !now.contains(g) {
-                    deleted.push((*p).to_owned());
+            for (&g, &(p, ty)) in &before {
+                if !now.contains(&g) {
+                    deleted.push(p.to_owned());
+                    invalidated_assets.push((g, p.to_owned(), None, ty));
                 }
             }
         }
@@ -517,7 +581,48 @@ impl AssetDatabase {
             self.by_guid.insert(r.guid, i);
             self.by_path.insert(r.path.clone(), i);
         }
-        self.invalidate_caches();
+        if initial || forced {
+            self.invalidate_caches();
+        } else {
+            // Targeted invalidation: keep unrelated cached meshes, textures, materials, prefabs, terrains and models warm.
+            let mut shader_or_mat_changed = false;
+            let mut prefab_changed = false;
+            for (guid, old_path, new_path, ty) in &invalidated_assets {
+                let g = guid.to_string();
+                self.invalidate_asset_entries(&g, Some(old_path));
+                if let Some(np) = new_path {
+                    self.invalidate_path_entries(np);
+                }
+                if matches!(ty, AssetType::Material | AssetType::Shader) {
+                    shader_or_mat_changed = true;
+                }
+                if *ty == AssetType::Prefab {
+                    prefab_changed = true;
+                }
+            }
+            let mut dropped_negative = false;
+            if !imported.is_empty() {
+                for p in &imported {
+                    self.invalidate_path_entries(p);
+                }
+                // Drop negative (`None`) cache entries so newly imported assets resolve on next lookup.
+                let (m0, t0, mat0) = (self.mesh_cache.len(), self.texture_cache.len(), self.material_cache.len());
+                self.mesh_cache.retain(|_, v| v.is_some());
+                self.texture_cache.retain(|_, v| v.is_some());
+                self.material_cache.retain(|_, v| v.is_some());
+                dropped_negative =
+                    self.mesh_cache.len() != m0 || self.texture_cache.len() != t0 || self.material_cache.len() != mat0;
+            }
+            if shader_or_mat_changed {
+                self.drop_shader_variants();
+            }
+            if prefab_changed {
+                self.resolved_prefab_cache.clear();
+            }
+            if !invalidated_assets.is_empty() || dropped_negative {
+                self.cache_generation += 1;
+            }
+        }
         self.version += 1;
         for p in self.update_custom_imports() {
             if !imported.contains(&p) {
@@ -579,33 +684,410 @@ impl AssetDatabase {
         self.find_by_guid(Guid::parse(r)).map(|x| x.path.clone()).unwrap_or_default()
     }
 
-    // ------------------------------------------------------------------ caches and stamps
+    // ------------------------------------------------------------------ caches, LRU, background loading and stamps
+
+    /// Enables or disables non-blocking background decoding/BC compression/OBJ parsing on `load_texture` and
+    /// `load_mesh` misses. Disabled by default so synchronous callers and tests load deterministically.
+    pub fn set_async_loading(&mut self, enabled: bool) {
+        self.async_loading = enabled;
+    }
+
+    pub fn async_loading(&self) -> bool {
+        self.async_loading
+    }
+
+    /// Sets the CPU RAM budget in bytes for cached textures (default [`DEFAULT_TEXTURE_CACHE_BUDGET`]).
+    pub fn set_texture_cache_budget(&mut self, bytes: usize) {
+        self.texture_cache_budget = bytes;
+        if self.texture_cache_bytes > self.texture_cache_budget {
+            self.evict_texture_cache("");
+        }
+    }
+
+    /// Sets the CPU RAM budget in bytes for cached meshes (default [`DEFAULT_MESH_CACHE_BUDGET`]).
+    pub fn set_mesh_cache_budget(&mut self, bytes: usize) {
+        self.mesh_cache_budget = bytes;
+        if self.mesh_cache_bytes > self.mesh_cache_budget {
+            self.evict_mesh_cache("");
+        }
+    }
+
+    pub fn texture_cache_bytes(&self) -> usize {
+        self.texture_cache_bytes
+    }
+
+    pub fn mesh_cache_bytes(&self) -> usize {
+        self.mesh_cache_bytes
+    }
+
+    pub fn has_pending_background_loads(&self) -> bool {
+        !self.bg_in_flight_textures.is_empty() || !self.bg_in_flight_meshes.is_empty()
+    }
+
+    fn insert_mesh_cache(&mut self, key: String, mesh: Option<Arc<Mesh>>, protect_key: Option<&str>) {
+        if let Some((_, old_bytes)) = self.mesh_lru.remove(&key) {
+            self.mesh_cache_bytes = self.mesh_cache_bytes.saturating_sub(old_bytes);
+        }
+        let bytes = mesh.as_deref().map_or(0, mesh_ram_bytes);
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        let tick = self.lru_clock;
+        self.mesh_cache.insert(key.clone(), mesh);
+        if bytes > 0 {
+            self.mesh_lru.insert(key.clone(), (tick, bytes));
+            self.mesh_cache_bytes = self.mesh_cache_bytes.saturating_add(bytes);
+            if self.mesh_cache_bytes > self.mesh_cache_budget {
+                let keep = protect_key.unwrap_or(&key).to_owned();
+                self.evict_mesh_cache(&keep);
+            }
+        }
+    }
+
+    fn insert_texture_cache(
+        &mut self,
+        key: String,
+        tex: Option<Arc<Texture>>,
+        is_alias: bool,
+        protect_key: Option<&str>,
+    ) {
+        if let Some((_, old_bytes)) = self.texture_lru.remove(&key) {
+            self.texture_cache_bytes = self.texture_cache_bytes.saturating_sub(old_bytes);
+        }
+        let bytes = if is_alias { 0 } else { tex.as_deref().map_or(0, texture_ram_bytes) };
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        let tick = self.lru_clock;
+        self.texture_cache.insert(key.clone(), tex);
+        if bytes > 0 {
+            self.texture_lru.insert(key.clone(), (tick, bytes));
+            self.texture_cache_bytes = self.texture_cache_bytes.saturating_add(bytes);
+            if self.texture_cache_bytes > self.texture_cache_budget {
+                let keep = protect_key.unwrap_or(&key).to_owned();
+                self.evict_texture_cache(&keep);
+            }
+        }
+    }
+
+    fn remove_mesh_cache_key(&mut self, key: &str) {
+        self.mesh_cache.remove(key);
+        if let Some((_, b)) = self.mesh_lru.remove(key) {
+            self.mesh_cache_bytes = self.mesh_cache_bytes.saturating_sub(b);
+        }
+    }
+
+    fn remove_texture_cache_prefix(&mut self, guid: &str, path: Option<&str>) {
+        let g_prefix = format!("{guid}#");
+        let p_prefix = path.map(|p| format!("{p}#"));
+        let drop_key = |k: &String| {
+            k == guid
+                || k.starts_with(&g_prefix)
+                || path.is_some_and(|p| k == p)
+                || p_prefix.as_deref().is_some_and(|pp| k.starts_with(pp))
+        };
+        self.texture_cache.retain(|k, _| !drop_key(k));
+        self.texture_lru.retain(|k, (_, b)| {
+            if drop_key(k) {
+                self.texture_cache_bytes = self.texture_cache_bytes.saturating_sub(*b);
+                false
+            } else {
+                true
+            }
+        });
+        self.bg_in_flight_textures.retain(|k, _| !drop_key(k));
+    }
+
+    fn remove_mesh_cache_prefix(&mut self, guid: &str, path: Option<&str>) {
+        let g_prefix = format!("{guid}#");
+        let p_prefix = path.map(|p| format!("{p}#"));
+        let drop_key = |k: &String| {
+            k == guid
+                || k.starts_with(&g_prefix)
+                || path.is_some_and(|p| k == p)
+                || p_prefix.as_deref().is_some_and(|pp| k.starts_with(pp))
+        };
+        self.mesh_cache.retain(|k, _| !drop_key(k));
+        self.mesh_lru.retain(|k, (_, b)| {
+            if drop_key(k) {
+                self.mesh_cache_bytes = self.mesh_cache_bytes.saturating_sub(*b);
+                false
+            } else {
+                true
+            }
+        });
+        self.bg_in_flight_meshes.retain(|k, _| !drop_key(k));
+    }
+
+    fn evict_texture_cache(&mut self, keep_key: &str) {
+        if self.texture_cache_bytes <= self.texture_cache_budget {
+            return;
+        }
+        let mut candidates: Vec<(String, bool, u64, usize)> = self
+            .texture_lru
+            .iter()
+            .filter(|(k, (_, b))| *b > 0 && k.as_str() != keep_key)
+            .map(|(k, &(tick, b))| {
+                let unreferenced =
+                    self.texture_cache.get(k).and_then(|v| v.as_ref()).is_none_or(|arc| Arc::strong_count(arc) == 1);
+                (k.clone(), unreferenced, tick, b)
+            })
+            .collect();
+        // Evict unreferenced entries first (oldest first), then oldest overall if still above budget.
+        candidates.sort_by_key(|&(_, unref, tick, _)| (!unref, tick));
+        let mut evicted_any = false;
+        for (k, _, _, _) in candidates {
+            if self.texture_cache_bytes <= self.texture_cache_budget {
+                break;
+            }
+            self.remove_texture_cache_prefix(&k, None);
+            evicted_any = true;
+        }
+        if evicted_any {
+            self.cache_generation += 1;
+        }
+    }
+
+    fn evict_mesh_cache(&mut self, keep_key: &str) {
+        if self.mesh_cache_bytes <= self.mesh_cache_budget {
+            return;
+        }
+        let mut candidates: Vec<(String, bool, u64, usize)> = self
+            .mesh_lru
+            .iter()
+            .filter(|(k, (_, b))| *b > 0 && k.as_str() != keep_key)
+            .map(|(k, &(tick, b))| {
+                let unreferenced =
+                    self.mesh_cache.get(k).and_then(|v| v.as_ref()).is_none_or(|arc| Arc::strong_count(arc) == 1);
+                (k.clone(), unreferenced, tick, b)
+            })
+            .collect();
+        candidates.sort_by_key(|&(_, unref, tick, _)| (!unref, tick));
+        let mut evicted_any = false;
+        for (k, _, _, _) in candidates {
+            if self.mesh_cache_bytes <= self.mesh_cache_budget {
+                break;
+            }
+            self.remove_mesh_cache_prefix(&k, None);
+            evicted_any = true;
+        }
+        if evicted_any {
+            self.cache_generation += 1;
+        }
+    }
+
+    fn apply_bg_result(&mut self, res: BgResult) -> bool {
+        match res {
+            BgResult::Texture { reference, path, tex, error, epoch } => {
+                let expected = self.bg_in_flight_textures.get(&reference).copied();
+                if expected == Some(epoch) {
+                    self.bg_in_flight_textures.remove(&reference);
+                } else {
+                    return false;
+                }
+                if epoch != self.bg_epoch {
+                    return false;
+                }
+                if tex.is_none() && !error.is_empty() {
+                    log_error!("Failed to decode texture '{path}': {error}");
+                }
+                self.insert_texture_cache(reference, tex, false, None);
+                self.cache_generation += 1;
+                true
+            }
+            BgResult::Mesh { reference, mesh, epoch } => {
+                let expected = self.bg_in_flight_meshes.get(&reference).copied();
+                if expected == Some(epoch) {
+                    self.bg_in_flight_meshes.remove(&reference);
+                } else {
+                    return false;
+                }
+                if epoch != self.bg_epoch {
+                    return false;
+                }
+                self.insert_mesh_cache(reference, mesh, None);
+                self.cache_generation += 1;
+                true
+            }
+        }
+    }
+
+    /// Harvests completed background texture/mesh loads into the RAM caches without blocking.
+    /// Returns the number of newly loaded assets.
+    pub fn poll_background_loads(&mut self) -> usize {
+        if self.bg_in_flight_textures.is_empty() && self.bg_in_flight_meshes.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        while let Ok(res) = self.bg_rx.try_recv() {
+            if self.apply_bg_result(res) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Blocks until all in-flight background texture/mesh loads have completed and been inserted into the caches.
+    pub fn wait_background_loads(&mut self) {
+        while !self.bg_in_flight_textures.is_empty() || !self.bg_in_flight_meshes.is_empty() {
+            match self.bg_rx.recv() {
+                Ok(res) => {
+                    self.apply_bg_result(res);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn wait_for_bg_texture(&mut self, key: &str) {
+        while self.bg_in_flight_textures.contains_key(key) {
+            match self.bg_rx.recv() {
+                Ok(res) => {
+                    self.apply_bg_result(res);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn wait_for_bg_mesh(&mut self, key: &str) {
+        while self.bg_in_flight_meshes.contains_key(key) {
+            match self.bg_rx.recv() {
+                Ok(res) => {
+                    self.apply_bg_result(res);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Queues a plain texture asset for background decoding/BC compression on a worker thread.
+    /// Returns `true` if the texture is already available in cache, `false` if queued or invalid.
+    pub fn request_texture(&mut self, r: &str) -> bool {
+        if !self.bg_in_flight_textures.is_empty() {
+            self.poll_background_loads();
+        }
+        if r.is_empty() {
+            return false;
+        }
+        if self.transient_textures.contains_key(r) || self.texture_cache.contains_key(r) {
+            return true;
+        }
+        let base = if let Some((guid, _)) = split_sub_ref(r) {
+            if self.is_texture_base(guid) {
+                guid
+            } else {
+                return false;
+            }
+        } else {
+            r
+        };
+        if self.transient_textures.contains_key(base)
+            || self.texture_cache.contains_key(base)
+            || base.starts_with("builtin:")
+        {
+            return true;
+        }
+        if self.bg_in_flight_textures.contains_key(base) {
+            return false;
+        }
+        let Some(mut job) = self.make_texture_job(base) else { return false };
+        let path = self.path_from_ref(base);
+        let epoch = self.bg_epoch;
+        let tx = self.bg_tx.clone();
+        self.bg_in_flight_textures.insert(base.to_owned(), epoch);
+        JobSystem::get().submit(move || {
+            import::run_texture_job(&mut job);
+            let tex = job.tex.map(|t| Arc::new(Self::attach_sprite_meta_from_json(job.importer_json.as_ref(), t)));
+            let _ = tx.send(BgResult::Texture { reference: job.reference, path, tex, error: job.error, epoch });
+        });
+        false
+    }
+
+    /// Queues a plain OBJ mesh asset for background cache read / parsing on a worker thread.
+    /// Returns `true` if the mesh is already available in cache, `false` if queued or invalid.
+    pub fn request_mesh(&mut self, r: &str) -> bool {
+        if !self.bg_in_flight_meshes.is_empty() {
+            self.poll_background_loads();
+        }
+        if r.is_empty() {
+            return false;
+        }
+        if self.transient_meshes.contains_key(r) || self.mesh_cache.contains_key(r) {
+            return true;
+        }
+        if r.starts_with("builtin:") || split_sub_ref(r).is_some() || self.resolve_provider_guid(r).is_some() {
+            return false;
+        }
+        if self.bg_in_flight_meshes.contains_key(r) {
+            return false;
+        }
+        let path = self.path_from_ref(r);
+        if path.is_empty() {
+            return false;
+        }
+        let file = self.absolute_path(&path);
+        let cache = self.find_by_path(&path).map(|rec| self.imported_dir(&rec.guid.to_string()).join("mesh.pmesh"));
+        let name = stem(&path);
+        let reference = r.to_owned();
+        let epoch = self.bg_epoch;
+        let tx = self.bg_tx.clone();
+        self.bg_in_flight_meshes.insert(reference.clone(), epoch);
+        JobSystem::get().submit(move || {
+            let mesh = load_obj_file(&file, cache.as_deref(), &name, &path).map(Arc::new);
+            let _ = tx.send(BgResult::Mesh { reference, mesh, epoch });
+        });
+        false
+    }
 
     pub fn invalidate_caches(&mut self) {
         self.cache_generation += 1;
+        self.bg_epoch = self.bg_epoch.wrapping_add(1);
+        self.bg_in_flight_textures.clear();
+        self.bg_in_flight_meshes.clear();
         self.mesh_cache.clear();
         self.texture_cache.clear();
         self.material_cache.clear();
+        self.mesh_lru.clear();
+        self.texture_lru.clear();
+        self.mesh_cache_bytes = 0;
+        self.texture_cache_bytes = 0;
         self.prefab_cache.clear();
+        self.resolved_prefab_cache.clear();
         self.terrain_meshes.clear();
         self.terrain_lod_meshes.clear();
+        self.importer_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(p) = self.provider.as_mut() {
             p.invalidate_all();
         }
     }
 
-    /// Drops every cached import of an asset and its sub-assets (`"<guid>#..."`).
-    pub fn invalidate_asset(&mut self, guid: &str) {
+    fn invalidate_path_entries(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        self.importer_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+        self.ref_cache.remove(path);
+        self.class_cache.remove(path);
+    }
+
+    fn invalidate_asset_entries(&mut self, guid: &str, path: Option<&str>) {
         let prefix = format!("{guid}#");
-        let keep = |k: &String| k != guid && !k.starts_with(&prefix);
-        self.mesh_cache.retain(|k, _| keep(k));
-        self.texture_cache.retain(|k, _| keep(k));
+        let keep = |k: &String| k != guid && !k.starts_with(&prefix) && path.is_none_or(|p| k != p);
+        self.remove_mesh_cache_prefix(guid, path);
+        self.remove_texture_cache_prefix(guid, path);
         self.material_cache.retain(|k, _| keep(k));
-        self.drop_shader_variants();
         self.prefab_cache.remove(guid);
+        if let Some(p) = path {
+            self.invalidate_path_entries(p);
+        }
         if let Some(p) = self.provider.as_mut() {
             p.invalidate(guid);
         }
+    }
+
+    /// Drops every cached import of an asset and its sub-assets (`"<guid>#..."`).
+    pub fn invalidate_asset(&mut self, guid: &str) {
+        let path = self.path_from_ref(guid);
+        self.invalidate_asset_entries(guid, (!path.is_empty()).then_some(path.as_str()));
+        self.drop_shader_variants();
+        self.cache_generation += 1;
         self.version += 1;
     }
 
@@ -671,15 +1153,16 @@ impl AssetDatabase {
             Some(m) => self.transient_meshes.insert(r.to_owned(), m),
             None => self.transient_meshes.remove(r),
         };
-        self.mesh_cache.remove(r);
+        self.remove_mesh_cache_key(r);
         self.transient_version += 1;
     }
 
     /// Forgets every in-memory runtime mesh (the end of play mode).
     pub fn clear_transient_meshes(&mut self) {
         if !self.transient_meshes.is_empty() {
-            for k in self.transient_meshes.keys() {
-                self.mesh_cache.remove(k);
+            let keys: Vec<String> = self.transient_meshes.keys().cloned().collect();
+            for k in &keys {
+                self.remove_mesh_cache_key(k);
             }
             self.transient_meshes.clear();
             self.transient_version += 1;
@@ -700,11 +1183,19 @@ impl AssetDatabase {
         if r.is_empty() {
             return None;
         }
+        if !self.bg_in_flight_meshes.is_empty() {
+            self.poll_background_loads();
+        }
         if let Some(m) = self.transient_meshes.get(r) {
             return Some(m.clone());
         }
         if let Some(m) = self.mesh_cache.get(r) {
-            return m.clone();
+            let out = m.clone();
+            if let Some(entry) = self.mesh_lru.get_mut(r) {
+                self.lru_clock = self.lru_clock.wrapping_add(1);
+                entry.0 = self.lru_clock;
+            }
+            return out;
         }
         let mesh = if let Some((guid, sub)) = split_sub_ref(r) {
             if self.provider_handles(guid) {
@@ -717,9 +1208,24 @@ impl AssetDatabase {
         } else if let Some(guid) = self.resolve_provider_guid(r) {
             self.with_provider(|p, db| p.mesh(db, &guid, "")).flatten()
         } else {
+            if self.bg_in_flight_meshes.contains_key(r) {
+                if self.async_loading {
+                    return None;
+                }
+                self.wait_for_bg_mesh(r);
+                return self.mesh_cache.get(r).and_then(|v| v.clone());
+            }
+            if self.async_loading {
+                self.request_mesh(r);
+                if JobSystem::get().worker_count() == 0 {
+                    self.poll_background_loads();
+                    return self.mesh_cache.get(r).and_then(|v| v.clone());
+                }
+                return None;
+            }
             self.load_obj(r).map(Arc::new)
         };
-        self.mesh_cache.insert(r.to_owned(), mesh.clone());
+        self.insert_mesh_cache(r.to_owned(), mesh.clone(), None);
         mesh
     }
 
@@ -731,25 +1237,8 @@ impl AssetDatabase {
         }
         let file = self.absolute_path(&path);
         let cache = self.find_by_path(&path).map(|rec| self.imported_dir(&rec.guid.to_string()).join("mesh.pmesh"));
-        let stamp = source_stamp(&file);
         let name = stem(&path);
-        // Without the source file (stamp 0) the cache is all there is: player builds leave out the OBJ files.
-        if let Some(c) = cache.as_ref()
-            && let Some(m) = import::read_mesh_cache(c, stamp, &name)
-        {
-            return Some(m);
-        }
-        let text = files::read_text_file(&file).ok()?;
-        let mesh = import::parse_obj(&text, &name);
-        match &mesh {
-            None => log_error!("Failed to import mesh '{path}'"),
-            Some(m) => {
-                if let Some(c) = cache.filter(|_| stamp != 0) {
-                    import::write_mesh_cache(&c, stamp, m);
-                }
-            }
-        }
-        mesh
+        load_obj_file(&file, cache.as_deref(), &name, &path)
     }
 
     /// Returns the cached terrain mesh (LOD 0 or geomipmap LOD) without mutating the `Terrain` component.
@@ -934,7 +1423,7 @@ impl AssetDatabase {
             }
             if keep_loaded {
                 let tex = job.tex.map(|t| Arc::new(Self::attach_sprite_meta_from_json(job.importer_json.as_ref(), t)));
-                self.texture_cache.insert(job.reference, tex);
+                self.insert_texture_cache(job.reference, tex, false, None);
             }
         }
         decoded.into_inner()
@@ -968,11 +1457,19 @@ impl AssetDatabase {
         if r.is_empty() {
             return None;
         }
+        if !self.bg_in_flight_textures.is_empty() {
+            self.poll_background_loads();
+        }
         if let Some(t) = self.transient_textures.get(r) {
             return Some(t.clone());
         }
         if let Some(t) = self.texture_cache.get(r) {
-            return t.clone();
+            let out = t.clone();
+            if let Some(entry) = self.texture_lru.get_mut(r) {
+                self.lru_clock = self.lru_clock.wrapping_add(1);
+                entry.0 = self.lru_clock;
+            }
+            return out;
         }
         let render_texture = (!r.starts_with("builtin:") && !r.contains('#'))
             .then(|| self.find_by_guid(Guid::parse(r)))
@@ -983,13 +1480,17 @@ impl AssetDatabase {
             let (name, file) = (stem(&path), self.absolute_path(&path));
             let j = files::read_text_file(file).ok().and_then(|t| parse_json(&t)).unwrap_or(Json::Null);
             let tex = Some(Arc::new(Texture::render_texture_from_json(&name, &j)));
-            self.texture_cache.insert(r.to_owned(), tex.clone());
+            self.insert_texture_cache(r.to_owned(), tex.clone(), false, None);
             return tex;
         }
         let tex = if let Some((guid, sub)) = split_sub_ref(r) {
             if self.is_texture_base(guid) {
-                // Sprite sheet subregion: share the underlying Texture Arc so GPU batching merges sub-sprites.
-                return self.load_texture(guid);
+                // Sprite sheet subregion: share the underlying Texture Arc and cache the `guid#sub` key directly.
+                let base = self.load_texture(guid);
+                if base.is_some() || !self.bg_in_flight_textures.contains_key(guid) {
+                    self.insert_texture_cache(r.to_owned(), base.clone(), true, Some(guid));
+                }
+                return base;
             } else if self.provider_handles(guid) {
                 self.with_provider(|p, db| p.texture(db, guid, sub)).flatten()
             } else {
@@ -998,6 +1499,21 @@ impl AssetDatabase {
         } else if let Some(name) = r.strip_prefix("builtin:") {
             Some(Arc::new(builtin_texture(name)))
         } else {
+            if self.bg_in_flight_textures.contains_key(r) {
+                if self.async_loading {
+                    return None;
+                }
+                self.wait_for_bg_texture(r);
+                return self.texture_cache.get(r).and_then(|v| v.clone());
+            }
+            if self.async_loading {
+                self.request_texture(r);
+                if JobSystem::get().worker_count() == 0 {
+                    self.poll_background_loads();
+                    return self.texture_cache.get(r).and_then(|v| v.clone());
+                }
+                return None;
+            }
             // Import cache (Library/Imported/<guid>/texture.ptex), else decode the file (and fill the cache).
             self.make_texture_job(r).and_then(|mut job| {
                 import::run_texture_job(&mut job);
@@ -1007,19 +1523,43 @@ impl AssetDatabase {
                 job.tex.map(|t| Arc::new(Self::attach_sprite_meta_from_json(job.importer_json.as_ref(), t)))
             })
         };
-        self.texture_cache.insert(r.to_owned(), tex.clone());
+        self.insert_texture_cache(r.to_owned(), tex.clone(), false, None);
         tex
     }
 
     // ------------------------------------------------------------------ import settings in .meta
 
-    /// The "importer" object of an asset's .meta.
+    /// The "importer" object of an asset's .meta (cached by stamp epoch and `.meta` mtime).
     pub fn importer_settings(&self, path: &str) -> Option<Json> {
         if path.is_empty() {
             return None;
         }
-        let text = files::read_text_file(meta_path(&self.absolute_path(path))).ok()?;
-        parse_json(&text)?.get("importer").cloned()
+        let epoch = self.stamp_epoch;
+        {
+            let cache = self.importer_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_epoch, _, val)) = cache.get(path)
+                && *cached_epoch == epoch
+            {
+                return val.clone();
+            }
+        }
+        let meta = meta_path(&self.absolute_path(path));
+        let mtime = file_stamp(&meta);
+        {
+            let mut cache = self.importer_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_epoch, cached_mtime, val)) = cache.get_mut(path)
+                && *cached_mtime == mtime
+            {
+                *cached_epoch = epoch;
+                return val.clone();
+            }
+        }
+        let val = files::read_text_file(&meta).ok().and_then(|text| parse_json(&text)?.get("importer").cloned());
+        self.importer_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_owned(), (epoch, mtime, val.clone()));
+        val
     }
 
     /// Rewrites the "importer" object of an asset of type `expected` in its .meta.
@@ -1037,9 +1577,17 @@ impl AssetDatabase {
             .unwrap_or_default();
         o.insert("fileFormatVersion".into(), 1.into());
         o.insert("guid".into(), guid.into());
-        o.insert("importer".into(), importer);
+        o.insert("importer".into(), importer.clone());
         self.version += 1;
-        files::write_text_file(&meta, &pretty(&Json::Object(o))).is_ok()
+        let ok = files::write_text_file(&meta, &pretty(&Json::Object(o))).is_ok();
+        let mut cache = self.importer_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if ok {
+            let mtime = file_stamp(&meta);
+            cache.insert(path.to_owned(), (self.stamp_epoch, mtime, Some(importer)));
+        } else {
+            cache.remove(path);
+        }
+        ok
     }
 
     /// Texture import settings (defaults when the .meta has none).
@@ -1068,8 +1616,7 @@ impl AssetDatabase {
             return false;
         }
         let guid = self.ref_from_path(path);
-        self.texture_cache.remove(&guid);
-        self.texture_cache.remove(path);
+        self.remove_texture_cache_prefix(&guid, Some(path));
         self.cache_generation += 1;
         true
     }
@@ -1112,7 +1659,7 @@ impl AssetDatabase {
             return false;
         }
         let guid = self.ref_from_path(path);
-        self.texture_cache.remove(&guid);
+        self.remove_texture_cache_prefix(&guid, Some(path));
         self.cache_generation += 1;
         true
     }
@@ -1128,7 +1675,7 @@ impl AssetDatabase {
             return false;
         }
         let guid = self.ref_from_path(path);
-        self.texture_cache.remove(&guid);
+        self.remove_texture_cache_prefix(&guid, Some(path));
         self.cache_generation += 1;
         true
     }
@@ -1889,6 +2436,27 @@ impl AssetDatabase {
             mirror.provider = Some(cloned);
         }
     }
+}
+
+fn load_obj_file(file: &Path, cache: Option<&Path>, name: &str, path: &str) -> Option<Mesh> {
+    let stamp = source_stamp(file);
+    // Without the source file (stamp 0) the cache is all there is: player builds leave out the OBJ files.
+    if let Some(c) = cache
+        && let Some(m) = import::read_mesh_cache(c, stamp, name)
+    {
+        return Some(m);
+    }
+    let text = files::read_text_file(file).ok()?;
+    let mesh = import::parse_obj(&text, name);
+    match &mesh {
+        None => log_error!("Failed to import mesh '{path}'"),
+        Some(m) => {
+            if let Some(c) = cache.filter(|_| stamp != 0) {
+                import::write_mesh_cache(c, stamp, m);
+            }
+        }
+    }
+    mesh
 }
 
 fn sync_arc_cache<T>(src: &FastMap<String, Option<Arc<T>>>, dst: &mut FastMap<String, Option<Arc<T>>>) {
