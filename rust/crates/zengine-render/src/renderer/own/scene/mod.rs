@@ -1534,6 +1534,10 @@ impl<B: OwnBackend> State<B> {
         let span = (hdr.is_some() || vp.antialiasing != Antialiasing::Off)
             .then(|| timers.begin(&mut list, "GPU.PostProcess"))
             .flatten();
+        let mut aa_src_ready = false;
+        let direct_aa_src = spatial_aa
+            && !(vp.draw_debug_lines && !lines.is_empty())
+            && !vp.command_buffers.iter().any(|(e, _)| *e == CameraEvent::AfterImageEffects);
         if keep_post && let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
             let gi_indirect = gi_targets.as_ref().map(|[indirect, _]| indirect.as_ref());
             let gi = gi_targets.as_ref().filter(|_| ssrtgi_on).map(|[indirect, diffuse]| super::post::GiInputs::<B> {
@@ -1627,7 +1631,7 @@ impl<B: OwnBackend> State<B> {
                 history.prev_vp = original_vp;
                 if original.post.enabled {
                     let fx_span = timers.begin(&mut list, "GPU.Post.Effects");
-                    p.run(&mut list, device, pipelines, original, dst, &output, false)?;
+                    p.run(&mut list, device, pipelines, original, dst, &output, false, false)?;
                     timers.end(&mut list, fx_span);
                 } else {
                     let mut fs = super::post::Fullscreen::<B> { device, pipelines, sampler: pass.clamped };
@@ -1676,7 +1680,8 @@ impl<B: OwnBackend> State<B> {
                 )?;
                 timers.end(&mut list, sl_span);
                 let fx_span = timers.begin(&mut list, "GPU.Post.Effects");
-                p.run(&mut list, device, pipelines, vp, rt, lit.as_deref().unwrap_or(hdr), spatial_aa)?;
+                p.run(&mut list, device, pipelines, vp, rt, lit.as_deref().unwrap_or(hdr), spatial_aa, direct_aa_src)?;
+                aa_src_ready = direct_aa_src;
                 timers.end(&mut list, fx_span);
             }
         }
@@ -1740,13 +1745,22 @@ impl<B: OwnBackend> State<B> {
                 let aa_span = timers.begin(&mut list, "GPU.Post.AA");
                 match vp.antialiasing {
                     Antialiasing::Off => {}
-                    Antialiasing::Fxaa => post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt, grain)?,
+                    Antialiasing::Fxaa => {
+                        post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt, grain, aa_src_ready)?
+                    }
                     Antialiasing::Smaa | Antialiasing::Taa { .. } => {
-                        post.as_mut().expect("made").smaa(&mut list, device, pipelines, rt, grain)?
+                        post.as_mut().expect("made").smaa(&mut list, device, pipelines, rt, grain, aa_src_ready)?
                     }
-                    Antialiasing::FastTaa { sharpness } => {
-                        post.as_mut().expect("made").fast_taa(&mut list, device, pipelines, vp, rt, sharpness, grain)?
-                    }
+                    Antialiasing::FastTaa { sharpness } => post.as_mut().expect("made").fast_taa(
+                        &mut list,
+                        device,
+                        pipelines,
+                        vp,
+                        rt,
+                        sharpness,
+                        grain,
+                        aa_src_ready,
+                    )?,
                 }
                 timers.end(&mut list, aa_span);
             }

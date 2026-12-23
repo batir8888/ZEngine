@@ -55,14 +55,6 @@
 
 Статус: **выполнено 2026-12-22** (`G-6.1..G-6.3`, GPU-тест на 128 источниках света, компиляция DXIL + SPIR-V, откат на WebGL 2 без compute).
 
-### G-10. Пост-обработка и сглаживание (`post.rs`, `builtin.hlsl`)
-
-Статус: открыто.
-
-- **G-10.1.** Убрать безусловный `list.clear()` перед fullscreen-треугольниками в `Fullscreen::pass_with` (`renderer/own/post.rs`, стр. 211–214), которые полностью перезаписывают цель. На Vulkan (`vulkan.rs`, `clear`/`clear_depth`, стр. 3264–3320) каждый `clear` открывает отдельный `vkCmdBeginRendering(CLEAR) → End` перед вторым `LOAD → Draw → End`, удваивая число render pass'ов (~15–25 проходов за кадр).
-- **G-10.2.** Ускорить `PSSsao` и билатеральный `PSBlur` (`builtin.hlsl`, стр. 817–835, 1301–1343): в `PSSsao` заменить 17 вызовов `WorldFromDepth` (матрица 4×4 + `length`) и 16× `ZEngineVogelDisk` на реконструкцию позиции в view-space и предрасчитанный диск, а также читать half-res глубину вместо полноразмерного `depthTex`; в `PSBlur` заменить 10 вызовов `length(WorldFromDepth(...) - p7.yzw)` на `ViewDepth(d)`.
-- **G-10.3.** Оптимизировать SMAA (`builtin.hlsl`, стр. 865–1071; `renderer/own/post.rs`, стр. 683–708): заменить аналитический поиск (`SMAA_STEPS = 32`, `SMAA_DIAG_STEPS = 16`) на предрассчитанные `areaTex`/`searchTex` LUT и выводить `Composite` напрямую в `aa_src`, убрав лишний проход `copy_for_aa`.
-
 ### G-11. Отсечение, Hi-Z, тени и обновление `rc_scene`
 
 Статус: открыто.

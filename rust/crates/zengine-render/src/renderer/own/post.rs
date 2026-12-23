@@ -47,6 +47,8 @@ pub(super) struct PostTextures<B: OwnBackend> {
     ssr_blur: Option<PostTexture<B>>,
     ao_a: Option<PostTexture<B>>,
     ao_b: Option<PostTexture<B>>,
+    /// Half-resolution linear view depth (R32Float) shared by SSAO and its bilateral blur (G-10.2).
+    ao_depth: Option<PostTexture<B>>,
     dof_a: Option<PostTexture<B>>,
     dof_b: Option<PostTexture<B>>,
     bloom_down: [Option<PostTexture<B>>; BLOOM_LEVELS],
@@ -75,6 +77,7 @@ impl<B: OwnBackend> Default for PostTextures<B> {
             ssr_blur: None,
             ao_a: None,
             ao_b: None,
+            ao_depth: None,
             dof_a: None,
             dof_b: None,
             bloom_down: std::array::from_fn(|_| None),
@@ -101,12 +104,19 @@ pub(super) struct GiInputs<'a, B: OwnBackend> {
     pub(super) probes: Option<&'a [B::View; 3]>,
 }
 
+/// Precomputed SMAA LUT textures (`areaTex` 132x192 Rgba8Unorm, `searchTex` 33x99 Rgba8Unorm, G-10.3).
+struct SmaaLuts<B: OwnBackend> {
+    area: Arc<B::View>,
+    search: Arc<B::View>,
+}
+
 /// The programs and state of post-processing.
 pub(super) struct PostPass<B: OwnBackend> {
     bright: Program,
     bloom_down: Program,
     bloom_up: Program,
     blur: Program,
+    half_depth: Program,
     ssao: Program,
     exposure: Program,
     composite: Program,
@@ -136,6 +146,8 @@ pub(super) struct PostPass<B: OwnBackend> {
     time: f32,
     /// What FXAA and SMAA read: a copy of the target.
     aa_src: Option<RenderTarget>,
+    /// Precomputed SMAA LUT textures (`areaTex` 132x192 Rgba8Unorm, `searchTex` 33x99 Rgba8Unorm, G-10.3).
+    smaa_luts: Option<SmaaLuts<B>>,
     /// The upscaled image FSR sharpens.
     fsr_mid: Option<RenderTarget>,
 }
@@ -225,9 +237,8 @@ impl<B: OwnBackend> Fullscreen<'_, B> {
             key.gbuffer = Some(format);
             key.depth_mode = DepthMode::TestWrite; // what lets the second target be written
         }
-        for target in targets {
-            list.clear(target, [0.0, 0.0, 0.0, 1.0]);
-        }
+        // Fullscreen opaque triangles overwrite 100% of pixels with no discard; skipping `list.clear()` avoids
+        // ~15-25 extra CLEAR render passes per frame on Vulkan and redundant RTV clears on D3D12 (G-10.1).
         list.set_targets(targets, None);
         list.set_pipeline(self.pipelines.get(self.device, program, &key)?);
         list.set_constants(3, bytemuck::bytes_of(cb))?;
@@ -252,6 +263,7 @@ impl<B: OwnBackend> PostPass<B> {
             bloom_down: program("PSBloomDown")?,
             bloom_up: program("PSBloomUp")?,
             blur: program("PSBlur")?,
+            half_depth: program("PSHalfDepth")?,
             ssao: program("PSSsao")?,
             exposure: program("PSExposure")?,
             composite: program("PSComposite")?,
@@ -275,6 +287,7 @@ impl<B: OwnBackend> PostPass<B> {
             textures: PostTextures::default(),
             time: 0.0,
             aa_src: None,
+            smaa_luts: None,
             fsr_mid: None,
         })
     }
@@ -480,20 +493,38 @@ impl<B: OwnBackend> PostPass<B> {
             c.gi[1] = pm[3][2];
             c.gi[2] = ortho;
         };
-        // Ambient occlusion (half resolution, G-buffer normals, depth-aware blur); global illumination has its own.
+        // Ambient occlusion (half-res linear depth + view-space SSAO + depth-aware blur); global illumination has its own.
         let ao = match gbuffer.filter(|_| vp.post.ssao && gi.is_none()) {
             Some(g) => {
-                let a = ensure::<B>(device, &mut t.ao_a, half.0, half.1)?;
-                let b = ensure::<B>(device, &mut t.ao_b, half.0, half.1)?;
-                let c = frame::post_constants(vp, rt, none, (0.0, 0.0, 0.0, 0.0), time, false);
-                fs.pass(list, &self.ssao, &a, HDR_FORMAT, &c, &[None, None, Some(&depth), None, None, Some(g)])?;
-                let (tx, ty) = (1.0 / half.0.max(1) as f32, 1.0 / half.1.max(1) as f32);
+                let (hw, hh) = (half.0.max(1), half.1.max(1));
+                let a = ensure::<B>(device, &mut t.ao_a, hw, hh)?;
+                let b = ensure::<B>(device, &mut t.ao_b, hw, hh)?;
+                let d_half = ensure_format::<B>(device, &mut t.ao_depth, hw, hh, Format::R32Float)?;
+                let mut cd = frame::post_constants(vp, rt, none, (0.0, 0.0, 0.0, 0.0), time, false);
+                set_proj(&mut cd);
+                fs.pass(list, &self.half_depth, &d_half, Format::R32Float, &cd, &[None, None, Some(&depth)])?;
+
+                let mut c = frame::post_constants(vp, rt, none, (0.0, 0.0, 0.0, 0.0), time, false);
+                set_proj(&mut c);
+                let (p00, p11) = (
+                    if pm[0][0].abs() > 1e-6 { pm[0][0] } else { 1.0 },
+                    if pm[1][1].abs() > 1e-6 { pm[1][1] } else { 1.0 },
+                );
+                c.gi[4..8].copy_from_slice(&[1.0 / p00, 1.0 / p11, pm[2][0], pm[2][1]]);
+                c.gi[8..12].copy_from_slice(&[p00, p11, pm[3][0], pm[3][1]]);
+                c.gi[12..14].copy_from_slice(&[hw as f32, hh as f32]);
+                c.prev_view_proj = cb::mat(&vp.view);
+                fs.pass(list, &self.ssao, &a, HDR_FORMAT, &c, &[None, None, Some(&d_half), None, None, Some(g)])?;
+
+                let (tx, ty) = (1.0 / hw as f32, 1.0 / hh as f32);
                 let mut ch = frame::post_constants(vp, rt, none, (tx, ty, 1.0, 0.0), time, false);
-                ch.gi[14] = 1.0;
-                fs.pass(list, &self.blur, &b, HDR_FORMAT, &ch, &[Some(&a), None, Some(&depth)])?;
+                set_proj(&mut ch);
+                ch.gi[12..16].copy_from_slice(&[hw as f32, hh as f32, 1.0, 1.0]);
+                fs.pass(list, &self.blur, &b, HDR_FORMAT, &ch, &[Some(&a), None, Some(&d_half)])?;
                 let mut cv = frame::post_constants(vp, rt, none, (tx, ty, 0.0, 1.0), time, false);
-                cv.gi[14] = 1.0;
-                fs.pass(list, &self.blur, &a, HDR_FORMAT, &cv, &[Some(&b), None, Some(&depth)])?;
+                set_proj(&mut cv);
+                cv.gi[12..16].copy_from_slice(&[hw as f32, hh as f32, 1.0, 1.0]);
+                fs.pass(list, &self.blur, &a, HDR_FORMAT, &cv, &[Some(&b), None, Some(&d_half)])?;
                 Some(a)
             }
             None => None,
@@ -552,7 +583,8 @@ impl<B: OwnBackend> PostPass<B> {
         Ok(Some(lit))
     }
 
-    /// Post-processing of `hdr` (with screen-space lighting already applied) into `rt`: auto exposure, depth of field,
+    /// Post-processing of `hdr` (with screen-space lighting already applied) into `rt` (or directly into `aa_src`
+    /// when `to_aa_src` is set so spatial AA skips `copy_for_aa`, backlog G-10.3): auto exposure, depth of field,
     /// bloom, motion blur, tonemapping and colour grading. When `defer_grain` is set, film grain is left for the
     /// spatial anti-aliasing pass so FXAA/SMAA do not blur it or mistake noise for edges.
     #[allow(clippy::too_many_arguments)]
@@ -565,6 +597,7 @@ impl<B: OwnBackend> PostPass<B> {
         rt: &mut RenderTarget,
         hdr: &B::View,
         defer_grain: bool,
+        to_aa_src: bool,
     ) -> Result<(), String> {
         let depth = rt.depth_view.as_own::<B>().ok_or("a target of another renderer")?.clone();
         let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
@@ -678,13 +711,22 @@ impl<B: OwnBackend> PostPass<B> {
         }
         // Apply triangular IGN output dithering only in the final output pass.
         c.gi[15] = if defer_grain { 0.0 } else { 1.0 };
-        let target = rt.srgb_view.as_own::<B>().ok_or("a target of another renderer")?;
         let srcs = [Some(hdr), bloom.as_deref(), Some(&*depth), None, dof.as_deref(), None, adapted.map(|v| &**v)];
-        fs.pass(list, &self.composite, target, COLOR_SRGB, &c, &srcs)
+        if to_aa_src {
+            if self.aa_src.as_ref().is_none_or(|t| (t.width, t.height) != (rt.width, rt.height)) {
+                self.aa_src = Some(render_target::<B>(device, rt.width, rt.height)?);
+            }
+            let target =
+                self.aa_src.as_ref().expect("made").srgb_view.as_own::<B>().ok_or("a target of another renderer")?;
+            fs.pass(list, &self.composite, target, COLOR_SRGB, &c, &srcs)
+        } else {
+            let target = rt.srgb_view.as_own::<B>().ok_or("a target of another renderer")?;
+            fs.pass(list, &self.composite, target, COLOR_SRGB, &c, &srcs)
+        }
     }
 
-    /// FXAA over the finished image of `rt`: copied to a scratch target, filtered back into it, with optional film
-    /// grain applied after edge filtering.
+    /// FXAA over the finished image of `rt`: reads directly from `aa_src` when `aa_src_ready` (skipping `copy_for_aa`),
+    /// otherwise copies `rt` to `aa_src` first, and applies optional film grain after edge filtering.
     pub(super) fn fxaa(
         &mut self,
         list: &mut B::CommandList,
@@ -692,8 +734,9 @@ impl<B: OwnBackend> PostPass<B> {
         pipelines: &mut B::PipelineCache,
         rt: &RenderTarget,
         grain: f32,
+        aa_src_ready: bool,
     ) -> Result<(), String> {
-        let src = self.copy_for_aa(list, device, pipelines, rt)?;
+        let src = self.take_aa_src(list, device, pipelines, rt, aa_src_ready)?;
         let mut c = aa_constants(rt);
         c.v[21] = grain;
         c.v[22] = self.time;
@@ -705,8 +748,8 @@ impl<B: OwnBackend> PostPass<B> {
         Ok(())
     }
 
-    /// SMAA 1x over the finished image of `rt`: the edges of a copy, the share each neighbour takes across them, and
-    /// the blend of the copy back into `rt`, in linear light, with optional film grain applied after blending.
+    /// SMAA 1x over the finished image of `rt`: uses precomputed `areaTex` & `searchTex` LUTs (G-10.3) and reads
+    /// directly from `aa_src` when `aa_src_ready` (skipping `copy_for_aa`), with optional film grain after blending.
     pub(super) fn smaa(
         &mut self,
         list: &mut B::CommandList,
@@ -714,8 +757,10 @@ impl<B: OwnBackend> PostPass<B> {
         pipelines: &mut B::PipelineCache,
         rt: &RenderTarget,
         grain: f32,
+        aa_src_ready: bool,
     ) -> Result<(), String> {
-        let src = self.copy_for_aa(list, device, pipelines, rt)?;
+        let SmaaLuts { area: area_lut, search: search_lut } = self.ensure_smaa_luts(device, list)?;
+        let src = self.take_aa_src(list, device, pipelines, rt, aa_src_ready)?;
         let (w, h) = (rt.width, rt.height);
         let edges = ensure_format::<B>(device, &mut self.textures.smaa_edges, w, h, Format::Rgba8Unorm)?;
         let weights = ensure_format::<B>(device, &mut self.textures.smaa_weights, w, h, Format::Rgba8Unorm)?;
@@ -729,7 +774,14 @@ impl<B: OwnBackend> PostPass<B> {
         let to = view(&rt.srgb_view)?;
         let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
         fs.pass(list, &self.smaa_edges, &edges, Format::Rgba8Unorm, &c, &[Some(&encoded)])?;
-        fs.pass(list, &self.smaa_weights, &weights, Format::Rgba8Unorm, &c, &[Some(&edges)])?;
+        fs.pass(
+            list,
+            &self.smaa_weights,
+            &weights,
+            Format::Rgba8Unorm,
+            &c,
+            &[Some(&edges), Some(&area_lut), None, Some(&search_lut)],
+        )?;
         fs.pass(list, &self.smaa_blend, &to, COLOR_SRGB, &c, &[Some(&linear), Some(&weights)])?;
         self.aa_src = Some(src);
         Ok(())
@@ -747,8 +799,9 @@ impl<B: OwnBackend> PostPass<B> {
         rt: &mut RenderTarget,
         sharpness: f32,
         grain: f32,
+        aa_src_ready: bool,
     ) -> Result<(), String> {
-        let src = self.copy_for_aa(list, device, pipelines, rt)?;
+        let src = self.take_aa_src(list, device, pipelines, rt, aa_src_ready)?;
         let (w, h) = (rt.width, rt.height);
         let mut hist = match rt.fast_taa.take().and_then(|b| b.downcast::<FastTaaHistory<B>>().ok()) {
             Some(h_box) if h_box.width == w && h_box.height == h && h_box.camera == vp.history => h_box,
@@ -777,6 +830,45 @@ impl<B: OwnBackend> PostPass<B> {
         Ok(())
     }
 
+    /// Lazily builds and uploads the SMAA area (`132x192`) and search (`33x99`) LUT textures once per `PostPass`.
+    fn ensure_smaa_luts(&mut self, device: &B::Device, list: &mut B::CommandList) -> Result<SmaaLuts<B>, String> {
+        if let Some(luts) = &self.smaa_luts {
+            return Ok(SmaaLuts { area: luts.area.clone(), search: luts.search.clone() });
+        }
+        let area_bytes = build_smaa_area_lut();
+        let area_desc = TextureDesc::d2(SMAA_AREA_W, SMAA_AREA_H, Format::Rgba8Unorm, Usage::SAMPLED);
+        let area_tex = device.create_texture(&area_desc)?;
+        let area = Arc::new(device.create_view(&area_tex, &whole(&area_desc))?);
+        list.write_texture_box(&area, [0; 3], [SMAA_AREA_W, SMAA_AREA_H, 1], &area_bytes)?;
+
+        let search_bytes = build_smaa_search_lut();
+        let search_desc = TextureDesc::d2(SMAA_SEARCH_W, SMAA_SEARCH_H, Format::Rgba8Unorm, Usage::SAMPLED);
+        let search_tex = device.create_texture(&search_desc)?;
+        let search = Arc::new(device.create_view(&search_tex, &whole(&search_desc))?);
+        list.write_texture_box(&search, [0; 3], [SMAA_SEARCH_W, SMAA_SEARCH_H, 1], &search_bytes)?;
+
+        self.smaa_luts = Some(SmaaLuts { area: area.clone(), search: search.clone() });
+        Ok(SmaaLuts { area, search })
+    }
+
+    /// Returns `aa_src` directly when `Composite` already wrote into it, else copies `rt` into `aa_src`.
+    fn take_aa_src(
+        &mut self,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        pipelines: &mut B::PipelineCache,
+        rt: &RenderTarget,
+        ready: bool,
+    ) -> Result<RenderTarget, String> {
+        if ready
+            && let Some(src) = self.aa_src.take()
+            && (src.width, src.height) == (rt.width, rt.height)
+        {
+            return Ok(src);
+        }
+        self.copy_for_aa(list, device, pipelines, rt)
+    }
+
     /// A copy of `rt` for a pass that filters it back into itself (returned to `aa_src` by the caller).
     fn copy_for_aa(
         &mut self,
@@ -795,6 +887,163 @@ impl<B: OwnBackend> PostPass<B> {
         fs.pass(list, &self.copy, &to, src.unorm_format, &aa_constants(rt), &[Some(&from)])?;
         Ok(src)
     }
+}
+
+const SMAA_AREA_W: u32 = 132;
+const SMAA_AREA_H: u32 = 192;
+const SMAA_SEARCH_W: u32 = 33;
+const SMAA_SEARCH_H: u32 = 99;
+
+fn smaa_piece(a: f32, b: f32, ya: f32, yb: f32, x0: f32) -> (f32, f32) {
+    let from = a.max(x0);
+    let to = b.min(x0 + 1.0);
+    if to <= from {
+        return (0.0, 0.0);
+    }
+    let height = ya + (yb - ya) * (((from + to) * 0.5 - a) / (b - a));
+    let area = height * (to - from);
+    (area.max(0.0), (-area).max(0.0))
+}
+
+/// Generates the SMAA area LUT (`132x192` Rgba8Unorm, values scaled by 2x into `[0..255]`):
+/// - rows `0..132`: orthogonal areas (`4x4` crossing patterns x `33x33` distances `(before, after)`).
+/// - rows `132..183`: diagonal areas (`3x3` endpoint patterns x `17x17` distances `(d1, d2)`).
+fn build_smaa_area_lut() -> Vec<u8> {
+    let mut data = vec![0u8; (SMAA_AREA_W * SMAA_AREA_H * 4) as usize];
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let mut put = |x: u32, y: u32, a: (f32, f32)| {
+        let i = ((y * SMAA_AREA_W + x) * 4) as usize;
+        data[i] = q(a.0 * 2.0);
+        data[i + 1] = q(a.1 * 2.0);
+        data[i + 3] = 255;
+    };
+    for p2 in 0..4u32 {
+        let (c2x, c2y) = (f32::from((p2 & 1) as u8), f32::from(((p2 >> 1) & 1) as u8));
+        for p1 in 0..4u32 {
+            let (c1x, c1y) = (f32::from((p1 & 1) as u8), f32::from(((p1 >> 1) & 1) as u8));
+            let mut h1 = 0.5 * (c1x - c1y);
+            let mut h2 = 0.5 * (c2x - c2y);
+            if p1 == 3 {
+                h1 = -h2;
+            }
+            if p2 == 3 {
+                h2 = -h1;
+            }
+            for after in 0..=32u32 {
+                for before in 0..=32u32 {
+                    let area = if before == 0 && after == 0 && p1 == 3 && p2 == 3 {
+                        (0.0, 0.0)
+                    } else {
+                        let span = (before + after + 1) as f32;
+                        let a0 = smaa_piece(0.0, span * 0.5, h1, 0.0, before as f32);
+                        let a1 = smaa_piece(span * 0.5, span, 0.0, h2, before as f32);
+                        (a0.0 + a1.0, a0.1 + a1.1)
+                    };
+                    put(p1 * 33 + before, p2 * 33 + after, area);
+                }
+            }
+        }
+    }
+    const HEIGHTS: [f32; 3] = [-0.5, 0.0, 0.5];
+    for (h2_idx, &h2) in HEIGHTS.iter().enumerate() {
+        for (h1_idx, &h1) in HEIGHTS.iter().enumerate() {
+            for d2 in 0..=16u32 {
+                for d1 in 0..=16u32 {
+                    let total = (d1 + d2 + 1) as f32;
+                    let area = if total >= 2.0 {
+                        let a0 = smaa_piece(0.0, total * 0.5, h1, 0.0, d1 as f32);
+                        let a1 = smaa_piece(total * 0.5, total, 0.0, h2, d1 as f32);
+                        (a0.0 + a1.0, a0.1 + a1.1)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    put(h1_idx as u32 * 17 + d1, 132 + h2_idx as u32 * 17 + d2, area);
+                }
+            }
+        }
+    }
+    data
+}
+
+/// Decodes a quantized bilinear sample `idx in 0..=32` with superincreasing weights `(21, 7, 3, 1)` back into its
+/// 4 source edge bits `(b0, b1, b2, b3)` using nearest-weight matching.
+fn decode_smaa_bilinear(idx: u32) -> (bool, bool, bool, bool) {
+    let (mut best_m, mut best_d) = (0u32, u32::MAX);
+    for m in 0..16u32 {
+        let sum = 21 * (m & 1) + 7 * ((m >> 1) & 1) + 3 * ((m >> 2) & 1) + ((m >> 3) & 1);
+        let d = sum.abs_diff(idx);
+        if d < best_d {
+            best_d = d;
+            best_m = m;
+        }
+    }
+    ((best_m & 1) != 0, (best_m & 2) != 0, (best_m & 4) != 0, (best_m & 8) != 0)
+}
+
+/// Generates the SMAA 2-texel search LUT (`33x99` Rgba8Unorm):
+/// - rows `0..33`: forward search (`after`)
+/// - rows `33..66`: backward search step 0 (`before`, `k == 0`)
+/// - rows `66..99`: backward search step >= 1 (`before`, `k >= 1`)
+///
+/// Channels: `r` = delta (0..2 encoded as `delta * 85`), `g`/`b` = endpoint crossing `(cx, cy)`, `a` = continue flag.
+fn build_smaa_search_lut() -> Vec<u8> {
+    let mut data = vec![0u8; (SMAA_SEARCH_W * SMAA_SEARCH_H * 4) as usize];
+    for mode in 0..3u32 {
+        for idx_c in 0..33u32 {
+            let (c0_0, c1_0, c0_1, c1_1) = decode_smaa_bilinear(idx_c);
+            let c0_any = c0_0 || c0_1;
+            let c1_any = c1_0 || c1_1;
+            for idx_l in 0..33u32 {
+                let (l0, l1, _, _) = decode_smaa_bilinear(idx_l);
+                let (delta, cx, cy, cont) = match mode {
+                    0 => {
+                        if c0_any {
+                            (0u8, c0_0, c0_1, false)
+                        } else if !l0 {
+                            (0, false, false, false)
+                        } else if c1_any {
+                            (1, c1_0, c1_1, false)
+                        } else if !l1 {
+                            (1, false, false, false)
+                        } else {
+                            (2, false, false, true)
+                        }
+                    }
+                    1 => {
+                        if c0_any {
+                            (0, c0_0, c0_1, false)
+                        } else if !l1 {
+                            (0, false, false, false)
+                        } else if c1_any {
+                            (1, c1_0, c1_1, false)
+                        } else {
+                            (1, false, false, true)
+                        }
+                    }
+                    _ => {
+                        if !l0 {
+                            (0, false, false, false)
+                        } else if c0_any {
+                            (1, c0_0, c0_1, false)
+                        } else if !l1 {
+                            (1, false, false, false)
+                        } else if c1_any {
+                            (2, c1_0, c1_1, false)
+                        } else {
+                            (2, false, false, true)
+                        }
+                    }
+                };
+                let y = mode * 33 + idx_c;
+                let i = ((y * SMAA_SEARCH_W + idx_l) * 4) as usize;
+                data[i] = delta * 85;
+                data[i + 1] = if cx { 255 } else { 0 };
+                data[i + 2] = if cy { 255 } else { 0 };
+                data[i + 3] = if cont { 255 } else { 0 };
+            }
+        }
+    }
+    data
 }
 
 /// The constants of FXAA and SMAA: p2 the size of the image in pixels and one texel of it.

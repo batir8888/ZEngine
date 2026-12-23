@@ -958,20 +958,27 @@ float4 PSBloomUp(FsOut i) : SV_Target {
     float3 base = max(bloomTex.SampleLevel(samPostLin, i.uv, 0).rgb, 0.0);
     return float4(lerp(base, max(t * (1.0 / 16.0), 0.0), 0.65), 1.0);
 }
+float ViewDepth(float d);
 float4 PSBlur(FsOut i) : SV_Target {
     float2 d = p2.zw * p2.xy;
     if (p14.z > 0.5) {
-        // Depth-aware (bilateral) blur for SSAO so occlusion does not bleed across silhouettes.
-        float cDist = length(WorldFromDepth(i.uv, SceneDepth(i.uv)) - p7.yzw);
-        float thresh = 0.04 * cDist + 0.05;
+        // Depth-aware (bilateral) blur using view-space depth (half-res linear depth when p14.w > 0.5,
+        // else raw depth via ViewDepth), avoiding WorldFromDepth 4x4 multiplies and length() (G-10.2).
+        bool linearHalf = p14.w > 0.5;
+        float cZ = linearHalf
+            ? depthTex.Load(int3(clamp(i.uv, 0.0, 0.9999) * p14.xy, 0)).r
+            : ViewDepth(SceneDepth(i.uv));
+        float thresh = 0.04 * cZ + 0.05;
         static const float offsets[5] = { 0.0, 1.384615, -1.384615, 3.230769, -3.230769 };
         static const float weights[5] = { 0.227027, 0.316216, 0.316216, 0.070270, 0.070270 };
         float3 sum = hdrTex.SampleLevel(samPostLin, i.uv, 0).rgb * weights[0];
         float total = weights[0];
         [unroll] for (int k = 1; k < 5; ++k) {
             float2 suv = i.uv + d * offsets[k];
-            float sDist = length(WorldFromDepth(suv, SceneDepth(suv)) - p7.yzw);
-            float w = weights[k] * saturate(1.0 - abs(sDist - cDist) / thresh);
+            float sZ = linearHalf
+                ? depthTex.Load(int3(clamp(suv, 0.0, 0.9999) * p14.xy, 0)).r
+                : ViewDepth(SceneDepth(suv));
+            float w = weights[k] * saturate(1.0 - abs(sZ - cZ) / thresh);
             sum += hdrTex.SampleLevel(samPostLin, suv, 0).rgb * w;
             total += w;
         }
@@ -983,6 +990,11 @@ float4 PSBlur(FsOut i) : SV_Target {
     c += hdrTex.SampleLevel(samPostLin, i.uv + d * 3.230769, 0).rgb * 0.070270;
     c += hdrTex.SampleLevel(samPostLin, i.uv - d * 3.230769, 0).rgb * 0.070270;
     return float4(c, 1.0);
+}
+// Downsamples full-res hardware depth to half-res linear view depth (R32Float) for SSAO & bilateral blur (G-10.2).
+float4 PSHalfDepth(FsOut i) : SV_Target {
+    float d = SceneDepth(i.uv);
+    return float4(d > 1e-5 ? ViewDepth(d) : 0.0, 0.0, 0.0, 1.0);
 }
 // The target's image so far into the HDR buffer (a camera that keeps the colour of the cameras before it).
 float4 PSCopy(FsOut i) : SV_Target { return float4(hdrTex.Sample(samPostLin, i.uv).rgb, 1.0); }
@@ -1038,19 +1050,9 @@ float2 SmaaEdge(int2 p) {
 float2 SmaaCrossing(int2 q, int2 across, float2 crossMask) {
     return float2(dot(SmaaEdge(q), crossMask), dot(SmaaEdge(q + across), crossMask));
 }
-// What a straight piece of the line from height ya at a to yb at b covers of the pixel from x0 to x0 + 1: x on the
-// pixel's side (positive heights), y across. A piece ends on the edge, so it keeps to one side.
-float2 SmaaPiece(float a, float b, float ya, float yb, float x0) {
-    float from = max(a, x0);
-    float to = min(b, x0 + 1.0);
-    if (to <= from) return float2(0.0, 0.0);
-    float height = lerp(ya, yb, ((from + to) * 0.5 - a) / (b - a));
-    float area = height * (to - from);
-    return float2(max(area, 0.0), max(-area, 0.0));
-}
 // Diagonal staircase search starting from `p` along `dir` = (+-1, +-1): counts steps where consecutive top/left edges
-// form a 45-degree diagonal, returning (steps, end_edge_present).
-float2 SmaaSearchDiag(int2 p, int2 dir, out float2 endEdge) {
+// form a 45-degree diagonal, returning step count and endpoint edge.
+int SmaaSearchDiag(int2 p, int2 dir, out float2 endEdge) {
     endEdge = float2(0.0, 0.0);
     int steps = 0;
     int2 q = p;
@@ -1064,84 +1066,140 @@ float2 SmaaSearchDiag(int2 p, int2 dir, out float2 endEdge) {
         }
         steps++;
     }
-    return float2(float(steps), endEdge.x + endEdge.y > 0.5 ? 1.0 : 0.0);
+    return steps;
 }
-// Analytical diagonal blending weights for a pixel on a 45-degree staircase (top edge `e.g` paired with left edge `e.r`
-// or right neighbour's left edge). Returns zero when no diagonal of length >= 2 is present.
+// Diagonal blending weights via precomputed diagonal area LUT (bloomTex rows 132..183, 3x3 blocks of 17x17, G-10.3).
 float2 SmaaDiagWeights(int2 p, float2 e) {
     float2 weights = float2(0.0, 0.0);
-    // Pattern 1: '\' diagonal (top-left to bottom-right), requires left edge at p or (p + (1, 1)).
     bool hasRight = SmaaEdge(p + int2(1, 0)).r > 0.5;
     if (e.r > 0.5 || SmaaEdge(p + int2(0, -1)).r > 0.5) {
         float2 endA, endB;
-        float2 d1 = SmaaSearchDiag(p, int2(-1, -1), endA);
-        float2 d2 = SmaaSearchDiag(p, int2(1, 1), endB);
-        float total = d1.x + d2.x + 1.0;
-        if (total >= 2.0) {
-            float h1 = (endA.y > 0.5 && endA.x < 0.5) ? 0.5 : ((endA.x > 0.5 && endA.y < 0.5) ? -0.5 : 0.0);
-            float h2 = (endB.x > 0.5 && endB.y < 0.5) ? 0.5 : ((endB.y > 0.5 && endB.x < 0.5) ? -0.5 : 0.0);
-            if (h1 == 0.0 && h2 == 0.0) {
-                h1 = 0.5;
-                h2 = -0.5;
-            }
-            weights = SmaaPiece(0.0, total * 0.5, h1, 0.0, d1.x) +
-                      SmaaPiece(total * 0.5, total, 0.0, h2, d1.x);
-            return weights;
+        int d1 = SmaaSearchDiag(p, int2(-1, -1), endA);
+        int d2 = SmaaSearchDiag(p, int2(1, 1), endB);
+        if (d1 + d2 >= 1) {
+            int h1 = (endA.y > 0.5 && endA.x < 0.5) ? 2 : ((endA.x > 0.5 && endA.y < 0.5) ? 0 : 1);
+            int h2 = (endB.x > 0.5 && endB.y < 0.5) ? 2 : ((endB.y > 0.5 && endB.x < 0.5) ? 0 : 1);
+            if (h1 == 1 && h2 == 1) { h1 = 2; h2 = 0; }
+            return bloomTex.Load(int3(h1 * 17 + d1, 132 + h2 * 17 + d2, 0)).rg * 0.5;
         }
     }
-    // Pattern 2: '/' diagonal (bottom-left to top-right), requires right edge at p + (1, 0).
     if (hasRight || SmaaEdge(p + int2(1, -1)).r > 0.5) {
         float2 endA, endB;
-        float2 d1 = SmaaSearchDiag(p, int2(-1, 1), endA);
-        float2 d2 = SmaaSearchDiag(p, int2(1, -1), endB);
-        float total = d1.x + d2.x + 1.0;
-        if (total >= 2.0) {
-            float h1 = (endA.x > 0.5 && endA.y < 0.5) ? 0.5 : ((endA.y > 0.5 && endA.x < 0.5) ? -0.5 : 0.0);
-            float h2 = (endB.y > 0.5 && endB.x < 0.5) ? 0.5 : ((endB.x > 0.5 && endB.y < 0.5) ? -0.5 : 0.0);
-            if (h1 == 0.0 && h2 == 0.0) {
-                h1 = -0.5;
-                h2 = 0.5;
-            }
-            weights = SmaaPiece(0.0, total * 0.5, h1, 0.0, d1.x) +
-                      SmaaPiece(total * 0.5, total, 0.0, h2, d1.x);
-            return weights;
+        int d1 = SmaaSearchDiag(p, int2(-1, 1), endA);
+        int d2 = SmaaSearchDiag(p, int2(1, -1), endB);
+        if (d1 + d2 >= 1) {
+            int h1 = (endA.x > 0.5 && endA.y < 0.5) ? 2 : ((endA.y > 0.5 && endA.x < 0.5) ? 0 : 1);
+            int h2 = (endB.y > 0.5 && endB.x < 0.5) ? 2 : ((endB.x > 0.5 && endB.y < 0.5) ? 0 : 1);
+            if (h1 == 1 && h2 == 1) { h1 = 0; h2 = 2; }
+            return bloomTex.Load(int3(h1 * 17 + d1, 132 + h2 * 17 + d2, 0)).rg * 0.5;
         }
     }
     return weights;
+}
+// 2-texel bilinear search with precomputed searchTex (aoTex, 33x99) and areaTex (bloomTex, 132x192) LUTs (G-10.3).
+// Samples at (q + 0.5 + 0.25*step + 0.125*across) so the 4 texels have exact superincreasing weights (21, 7, 3, 1)/32.
+bool SmaaQuadInside(int2 q, int2 stepDir, int2 across) {
+    int2 a = min(min(q, q + stepDir), min(q + across, q + stepDir + across));
+    int2 b = max(max(q, q + stepDir), max(q + across, q + stepDir + across));
+    return a.x >= 0 && a.y >= 0 && b.x < int(p2.x) && b.y < int(p2.y);
+}
+void SmaaSearchBack(int2 p, int2 along, int2 across, float2 lineMask, float2 crossMask, out int before, out float2 c1) {
+    before = 0;
+    c1 = float2(0.0, 0.0);
+    int2 stepDir = -along;
+    float2 stepUv = float2(stepDir) * (2.0 * p2.zw);
+    float2 uv = (float2(p) + 0.5 + float2(stepDir) * 0.25 + float2(across) * 0.125) * p2.zw;
+    int2 q = p;
+    [loop] for (int k = 0; k < SMAA_STEPS / 2; ++k) {
+        if (!SmaaQuadInside(q, stepDir, across)) {
+            if (k == 0) {
+                c1 = SmaaCrossing(p, across, crossMask);
+                if (c1.x + c1.y > 0.0 || dot(SmaaEdge(p - along), lineMask) < 0.5) return;
+                before = 1;
+                c1 = SmaaCrossing(p - along, across, crossMask);
+                if (c1.x + c1.y > 0.0) return;
+            }
+            [loop] for (int r = before; r < SMAA_STEPS; ++r) {
+                if (dot(SmaaEdge(p - along * (before + 1)), lineMask) < 0.5) return;
+                before++;
+                c1 = SmaaCrossing(p - along * before, across, crossMask);
+                if (c1.x + c1.y > 0.0) return;
+            }
+            return;
+        }
+        float2 s = hdrTex.SampleLevel(samPostLin, uv, 0).rg;
+        float sLine = dot(s, lineMask);
+        float sCross = dot(s, crossMask);
+        if (sLine > 0.85 && sCross < 0.015) {
+            before += (k == 0) ? 1 : 2;
+            q += stepDir * 2;
+            uv += stepUv;
+            continue;
+        }
+        int idxL = clamp((int)(sLine * 32.0 + 0.5), 0, 32);
+        int idxC = clamp((int)(sCross * 32.0 + 0.5), 0, 32);
+        int row = (k == 0 ? 33 : 66) + idxC;
+        float4 lut = aoTex.Load(int3(idxL, row, 0));
+        before += (int)(lut.r * 3.0 + 0.5);
+        c1 = lut.gb;
+        if (lut.a < 0.5) return;
+        q += stepDir * 2;
+        uv += stepUv;
+    }
+    // 16 paired steps covered up to before = 31; check the final 32nd pixel if the line is still open.
+    if (before < SMAA_STEPS && dot(SmaaEdge(p - along * (before + 1)), lineMask) >= 0.5) {
+        before++;
+        c1 = SmaaCrossing(p - along * before, across, crossMask);
+    }
+}
+void SmaaSearchFwd(int2 p, int2 along, int2 across, float2 lineMask, float2 crossMask, out int after, out float2 c2) {
+    after = 0;
+    c2 = float2(0.0, 0.0);
+    int2 q = p + along;
+    float2 stepUv = float2(along) * (2.0 * p2.zw);
+    float2 uv = (float2(q) + 0.5 + float2(along) * 0.25 + float2(across) * 0.125) * p2.zw;
+    [loop] for (int k = 0; k < SMAA_STEPS / 2; ++k) {
+        if (!SmaaQuadInside(q, along, across)) {
+            [loop] for (int r = after; r < SMAA_STEPS; ++r) {
+                c2 = SmaaCrossing(p + along * (after + 1), across, crossMask);
+                if (c2.x + c2.y > 0.0 || dot(SmaaEdge(p + along * (after + 1)), lineMask) < 0.5) return;
+                after++;
+            }
+            c2 = SmaaCrossing(p + along * (after + 1), across, crossMask);
+            return;
+        }
+        float2 s = hdrTex.SampleLevel(samPostLin, uv, 0).rg;
+        float sLine = dot(s, lineMask);
+        float sCross = dot(s, crossMask);
+        if (sLine > 0.85 && sCross < 0.015) {
+            after += 2;
+            q += along * 2;
+            uv += stepUv;
+            continue;
+        }
+        int idxL = clamp((int)(sLine * 32.0 + 0.5), 0, 32);
+        int idxC = clamp((int)(sCross * 32.0 + 0.5), 0, 32);
+        float4 lut = aoTex.Load(int3(idxL, idxC, 0));
+        after += (int)(lut.r * 3.0 + 0.5);
+        c2 = lut.gb;
+        if (lut.a < 0.5) return;
+        q += along * 2;
+        uv += stepUv;
+    }
+    c2 = SmaaCrossing(p + along * (after + 1), across, crossMask);
 }
 // The line through the edge on pixel p's side towards `across`, running `along`; lineMask picks the edge's channel.
 // Returns x: how much of p blends with the pixel across, y: how much that pixel blends with p.
 float2 SmaaArea(int2 p, int2 along, int2 across, float2 lineMask) {
     float2 crossMask = lineMask.yx;
-    // To both ends: where an edge crosses the line, or the line stops.
-    int before = 0;
-    float2 c1 = SmaaCrossing(p, across, crossMask);
-    [loop] for (int k1 = 0; k1 < SMAA_STEPS; k1++) {
-        if (c1.x + c1.y > 0.0 || dot(SmaaEdge(p - along * (before + 1)), lineMask) < 0.5) break;
-        before++;
-        c1 = SmaaCrossing(p - along * before, across, crossMask);
-    }
-    int after = 0;
-    float2 c2 = SmaaCrossing(p + along, across, crossMask);
-    [loop] for (int k2 = 0; k2 < SMAA_STEPS; k2++) {
-        if (c2.x + c2.y > 0.0 || dot(SmaaEdge(p + along * (after + 1)), lineMask) < 0.5) break;
-        after++;
-        c2 = SmaaCrossing(p + along * (after + 1), across, crossMask);
-    }
-    // Preserve fine high-contrast 1x1 checkerboard/texture detail: an isolated 1-pixel edge boxed in on all four sides
-    // (both crossing pairs present at both ends) is texture contrast rather than a geometric staircase.
-    if (before == 0 && after == 0 && c1.x > 0.5 && c1.y > 0.5 && c2.x > 0.5 && c2.y > 0.5) {
-        return float2(0.0, 0.0);
-    }
-    // The line leaves an end half a pixel towards the side its crossing edge is on; edges on both sides take the side
-    // opposite to the other end's.
-    float h1 = 0.5 * (c1.x - c1.y);
-    float h2 = 0.5 * (c2.x - c2.y);
-    if (c1.x > 0.5 && c1.y > 0.5) h1 = -h2;
-    if (c2.x > 0.5 && c2.y > 0.5) h2 = -h1;
-    float span = float(before + after + 1);
-    float2 area = SmaaPiece(0.0, span * 0.5, h1, 0.0, float(before)) +
-                  SmaaPiece(span * 0.5, span, 0.0, h2, float(before));
+    int before, after;
+    float2 c1, c2;
+    SmaaSearchBack(p, along, across, lineMask, crossMask, before, c1);
+    SmaaSearchFwd(p, along, across, lineMask, crossMask, after, c2);
+    int p1 = (c1.x > 0.5 ? 1 : 0) + (c1.y > 0.5 ? 2 : 0);
+    int p2 = (c2.x > 0.5 ? 1 : 0) + (c2.y > 0.5 ? 2 : 0);
+    float2 area = bloomTex.Load(int3(p1 * 33 + before, p2 * 33 + after, 0)).rg * 0.5;
+    if (area.x + area.y <= 0.0) return area;
     // Corners stay sharp: less blending where a crossing edge goes on past the staircase.
     float2 nearer = step(float2(before, after), float2(after, before));
     float2 rounding = 0.75 * nearer / (nearer.x + nearer.y);
@@ -1441,47 +1499,60 @@ float3 AgX(float3 val) {
 Texture2D extraTex : register(t5);   // PSSsao/PSSsr/PSSsrBlur: g-buffer; PSScreenLighting: SSR; PSGiSpatial: giMarch
 float3 DecodeNormal(float2 f);
 float GradientNoise(float2 p);
-// Screen-space ambient occlusion using G-buffer normals (fallback to depth derivatives if empty).
+// Screen-space ambient occlusion in view space using half-res linear view depth (t2, size p14.xy) and precomputed
+// Vogel disk kVogel16 with a single (cos, sin) rotation: zero 4x4 matrix multiplies in the sample loop (G-10.2).
+// p11.z: ortho; p12 = (1/p00, 1/p11, p20, p21); p13 = (p00, p11, p30, p31); pPrevViewProj = view matrix.
 float4 PSSsao(FsOut i) : SV_Target {
-    float d = SceneDepth(i.uv);
-    if (d <= 1e-5) return float4(1, 1, 1, 1);
-    float3 p = WorldFromDepth(i.uv, d);
+    bool isOrtho = p11.z > 0.5;
+    float vz = depthTex.Load(int3(clamp(i.uv, 0.0, 0.9999) * p14.xy, 0)).r;
+    if (vz <= 1e-5) return float4(1, 1, 1, 1);
+    float2 ndc = float2(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
+    float3 vp = isOrtho
+        ? float3((ndc.x - p13.z) * p12.x, (ndc.y - p13.w) * p12.y, vz)
+        : float3((ndc.x - p12.z) * vz * p12.x, (ndc.y - p12.w) * vz * p12.y, vz);
     uint2 gSize;
     extraTex.GetDimensions(gSize.x, gSize.y);
     float4 g = extraTex.Load(int3(clamp(i.uv, 0.0, 0.9999) * gSize, 0));
     float3 n;
     if (dot(g.xy, g.xy) > 1e-6 || g.z > 0.0 || g.w > 0.0) {
-        n = DecodeNormal(g.xy);
+        n = normalize(mul(DecodeNormal(g.xy), (float3x3)pPrevViewProj));
     } else {
-        n = normalize(cross(ddy(p), ddx(p)));
-        if (dot(n, p7.yzw - p) < 0) n = -n;
+        n = normalize(cross(ddy(vp), ddx(vp)));
+        if (dot(n, -vp) < 0) n = -n;
     }
     float3 t = normalize(abs(n.y) < 0.99 ? cross(n, float3(0, 1, 0)) : cross(n, float3(1, 0, 0)));
     float3 b = cross(n, t);
     float rot = GradientNoise(i.pos.xy) * 6.2831853;
+    float rs, rc;
+    sincos(rot, rs, rc);
+    float2 cs = float2(rc, rs);
     float occ = 0;
     float valid = 0;
     const int kSamples = 16;
-    float camDist = length(p - p7.yzw);
-    float bias = max(0.018 * p4.w, camDist * 0.0022);
+    float bias = max(0.018 * p4.w, vz * 0.0022);
+    float radius = p4.w;
     [unroll] for (int k = 0; k < kSamples; ++k) {
-        float2 disk = ZEngineVogelDisk(k, kSamples, rot);
-        float fk = ((float)k + 0.5) / (float)kSamples;
+        float2 disk = ZEngineRot(kVogel16[k], cs);
+        float fk = ((float)k + 0.5) * (1.0 / 16.0);
         float nz = sqrt(saturate(1.0 - dot(disk, disk) * 0.92));
         float3 dir = normalize(t * disk.x + b * disk.y + n * nz);
-        float3 s = p + dir * (p4.w * (0.2 + 0.8 * fk * fk));
-        float4 clip = mul(float4(s, 1.0), pViewProj);
-        if (clip.w <= 1e-4) continue;
-        float2 suv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+        float3 s = vp + dir * (radius * (0.2 + 0.8 * fk * fk));
+        float2 suv;
+        if (isOrtho) {
+            suv = float2((s.x * p13.x + p13.z) * 0.5 + 0.5, 0.5 - (s.y * p13.y + p13.w) * 0.5);
+        } else {
+            if (s.z <= 1e-4) continue;
+            float invZ = 1.0 / s.z;
+            suv = float2((s.x * p13.x * invZ + p12.z) * 0.5 + 0.5, 0.5 - (s.y * p13.y * invZ + p12.w) * 0.5);
+        }
         if (any(suv < 0.0) || any(suv > 1.0)) continue;
-        float sd = SceneDepth(suv);
+        float sceneZ = depthTex.Load(int3(clamp(suv, 0.0, 0.9999) * p14.xy, 0)).r;
         valid += 1.0;
-        if (sd <= 1e-5) continue;
-        float sceneDist = length(WorldFromDepth(suv, sd) - p7.yzw), sampleDist = length(s - p7.yzw);
-        float range = smoothstep(p4.w * 2.0, p4.w * 0.25, abs(camDist - sceneDist));
-        occ += (sceneDist < sampleDist - bias) ? range : 0.0;
+        if (sceneZ <= 1e-5) continue;
+        float range = smoothstep(radius * 2.0, radius * 0.25, abs(vz - sceneZ));
+        occ += (sceneZ < s.z - bias) ? range : 0.0;
     }
-    float distFade = 1.0 - smoothstep(100.0, 220.0, camDist);
+    float distFade = 1.0 - smoothstep(100.0, 220.0, vz);
     float ao = 1.0 - (occ / max(valid, 1.0)) * distFade;
     return float4(saturate(ao), saturate(ao), saturate(ao), 1);
 }
