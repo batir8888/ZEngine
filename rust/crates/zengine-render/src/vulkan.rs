@@ -20,10 +20,11 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::ops::{Deref, Range};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
+use smallvec::SmallVec;
 
 use crate::dxc::MAX_CB_SLOTS;
 use crate::program::{PipelineKey, RenderStates};
@@ -1524,6 +1525,8 @@ impl Device {
             usage,
             aspect,
             states: Mutex::new(vec![state; subresources as usize]),
+            all_shader_read: AtomicBool::new(state == State::ShaderRead),
+            acquire_wait: Mutex::new(None),
             desc,
         });
         let d = &shared.desc;
@@ -1696,13 +1699,6 @@ impl Device {
         let surface = surface(i, window)?;
         // SAFETY: plain queries and creation calls; what is made before a failure is destroyed.
         unsafe {
-            let fence = match i.device.create_fence(&vk::FenceCreateInfo::default(), None) {
-                Ok(f) => f,
-                Err(e) => {
-                    i.surfaces.destroy_surface(surface, None);
-                    return Err(format!("Vulkan fence: {e}"));
-                }
-            };
             // From here the chain's drop destroys what it holds.
             let mut s = Swapchain {
                 inner: i.clone(),
@@ -1712,7 +1708,8 @@ impl Device {
                 current: 0,
                 vsync: true,
                 wanted: None,
-                acquired: fence,
+                acquire_sems: Vec::new(),
+                acquire_cursor: 0,
                 ready: Vec::new(),
             };
             if !check("surface support", i.surfaces.get_physical_device_surface_support(i.physical, i.family, surface))?
@@ -1728,6 +1725,7 @@ impl Device {
     /// own) and takes the first one to draw into. Waits for the GPU.
     fn build_swapchain(&self, s: &mut Swapchain, width: u32, height: u32) -> Result<(), String> {
         let i = &self.inner;
+        drain_pending_acquire(i, &s.buffers);
         // Nothing may refer to the old buffers, the submitted lists' included.
         self.wait_idle()?;
         s.buffers.clear();
@@ -1738,6 +1736,10 @@ impl Device {
             for semaphore in s.ready.drain(..) {
                 i.device.destroy_semaphore(semaphore, None);
             }
+            for (semaphore, _) in s.acquire_sems.drain(..) {
+                i.device.destroy_semaphore(semaphore, None);
+            }
+            s.acquire_cursor = 0;
             let caps = check(
                 "surface capabilities",
                 i.surfaces.get_physical_device_surface_capabilities(i.physical, s.surface),
@@ -1816,22 +1818,37 @@ impl Device {
                 let made = i.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None);
                 s.ready.push(check("semaphore", made)?);
             }
+            // Pool N+2 binary acquire semaphores rotated per acquire so GPU waits via vkQueueSubmit instead of
+            // CPU vkWaitForFences (backlog G-13.2).
+            for _ in 0..s.buffers.len() + 2 {
+                let made = i.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None);
+                s.acquire_sems.push((check("acquire semaphore", made)?, Arc::new(AtomicU64::new(0))));
+            }
             self.acquire(s)
         }
     }
 
-    /// Takes the next buffer of the chain to draw into, waiting until the window gives one.
+    /// Takes the next buffer of the chain to draw into without blocking the CPU: the binary acquire semaphore is
+    /// attached to the acquired back buffer and waited on by the first queue submit that touches it (backlog G-13.2).
     fn acquire(&self, s: &mut Swapchain) -> Result<(), String> {
         let i = &self.inner;
-        // SAFETY: the chain and the fence are alive; the fence is waited for and reset before its next use.
+        let slot = s.acquire_cursor;
+        s.acquire_cursor = (slot + 1) % s.acquire_sems.len();
+        let (sem, fence_cell) = (s.acquire_sems[slot].0, s.acquire_sems[slot].1.clone());
+        let prev_fence = fence_cell.load(Ordering::Acquire);
+        if prev_fence != 0 {
+            i.wait(prev_fence)?;
+            fence_cell.store(0, Ordering::Release);
+        }
+        // SAFETY: the chain and semaphore are alive and the semaphore's last consuming submit has completed.
         unsafe {
             let (index, _suboptimal) = check(
                 "acquiring a back buffer",
-                i.swapchains.acquire_next_image(s.chain, u64::MAX, vk::Semaphore::null(), s.acquired),
+                i.swapchains.acquire_next_image(s.chain, u64::MAX, sem, vk::Fence::null()),
             )?;
-            check("back buffer wait", i.device.wait_for_fences(&[s.acquired], true, u64::MAX))?;
-            check("fence reset", i.device.reset_fences(&[s.acquired]))?;
             s.current = index;
+            *s.buffers[index as usize].view.inner.texture.acquire_wait.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((sem, fence_cell));
         }
         Ok(())
     }
@@ -2231,7 +2248,18 @@ impl Device {
                 rendering: false,
                 binds: [Binds::default(), Binds::default()],
                 last_samplers: [(0, [0; SAMPLER_SLOTS as usize]); 2],
+                last_vertex: [None; 8],
+                last_index: None,
+                last_stencil: 0,
                 constants: [([vk::DescriptorBufferInfo::default(); MAX_CB_SLOTS as usize], 0); 2],
+                pending_img_barriers: Vec::new(),
+                pending_buf_barriers: Vec::new(),
+                pending_mem_barriers: Vec::new(),
+                pending_src_stages: vk::PipelineStageFlags::empty(),
+                pending_dst_stages: vk::PipelineStageFlags::empty(),
+                pending_img_keys: SmallVec::new(),
+                pending_buf_keys: SmallVec::new(),
+                wait_semaphores: SmallVec::new(),
                 storage: [false; 2],
                 uav_written: false,
                 error: None,
@@ -2249,6 +2277,7 @@ impl Device {
     fn submit_signalling(&self, mut list: CommandList, ready: Option<vk::Semaphore>) -> Result<u64, String> {
         let i = &self.inner;
         i.retire();
+        list.flush_barriers();
         list.end_rendering();
         if let Some(e) = list.error.take() {
             return Err(e);
@@ -2259,17 +2288,36 @@ impl Device {
             let queue = i.queue.lock().unwrap_or_else(|e| e.into_inner());
             let value = i.signalled.load(Ordering::SeqCst) + 1;
             let buffers = [list.buffer];
-            let signals: Vec<vk::Semaphore> = std::iter::once(i.timeline).chain(ready).collect();
+            let (signals_arr, signal_len) = match ready {
+                Some(r) => ([i.timeline, r], 2),
+                None => ([i.timeline, vk::Semaphore::null()], 1),
+            };
             // A value per semaphore; a binary one ignores its.
-            let values = [value, 0];
-            let mut timeline =
-                vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values[..signals.len()]);
-            let info = vk::SubmitInfo::default()
+            let signal_values = [value, 0];
+            let wait_len = list.wait_semaphores.len();
+            let mut wait_sems: SmallVec<[vk::Semaphore; 4]> = SmallVec::with_capacity(wait_len);
+            let mut wait_stages: SmallVec<[vk::PipelineStageFlags; 4]> = SmallVec::with_capacity(wait_len);
+            let mut wait_values: SmallVec<[u64; 4]> = SmallVec::with_capacity(wait_len);
+            for (sem, stage, _) in &list.wait_semaphores {
+                wait_sems.push(*sem);
+                wait_stages.push(*stage);
+                wait_values.push(0);
+            }
+            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                .wait_semaphore_values(&wait_values)
+                .signal_semaphore_values(&signal_values[..signal_len]);
+            let mut info = vk::SubmitInfo::default()
                 .command_buffers(&buffers)
-                .signal_semaphores(&signals)
+                .signal_semaphores(&signals_arr[..signal_len])
                 .push_next(&mut timeline);
+            if wait_len > 0 {
+                info = info.wait_semaphores(&wait_sems).wait_dst_stage_mask(&wait_stages);
+            }
             check("submit", i.device.queue_submit(*queue, &[info], vk::Fence::null()))?;
             i.signalled.store(value, Ordering::SeqCst);
+            for (_, _, fence_cell) in list.wait_semaphores.drain(..) {
+                fence_cell.store(value, Ordering::Release);
+            }
             let submitted = Submitted {
                 pool: std::mem::replace(&mut list.pool, vk::CommandPool::null()),
                 buffer: list.buffer,
@@ -2299,6 +2347,11 @@ impl Device {
     /// The GPU's time per frame is not measured on this backend (WebGPU measures it for dynamic resolution).
     pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
         None
+    }
+
+    /// Fence value of the most recently submitted command list (0 if none submitted yet).
+    pub fn last_submitted_fence(&self) -> u64 {
+        self.inner.signalled.load(Ordering::SeqCst)
     }
 
     /// Whether the GPU has reached fence `value` (of [`Device::submit`]), without waiting.
@@ -2375,6 +2428,7 @@ impl Device {
         let mut list = self.command_list()?;
         let (mip, layer) = (v.inner.mips.start, v.inner.layers.start);
         list.transition_range(tex, mip..mip + 1, layer..layer + 1, State::CopySource);
+        list.flush_barriers();
         list.end_rendering();
         list.keep(&buffer.inner);
         let region = vk::BufferImageCopy::default()
@@ -2692,6 +2746,10 @@ struct TextureResource {
     desc: TextureDesc,
     /// By subresource: mip + layer * mips (3D textures: by mip).
     states: Mutex<Vec<State>>,
+    /// True when every subresource is in [`State::ShaderRead`]: skips locking `states` for read-only textures (backlog G-13.3).
+    all_shader_read: AtomicBool,
+    /// Pending binary acquire semaphore for swapchain images, consumed by the first command list touching this image.
+    acquire_wait: Mutex<Option<(vk::Semaphore, Arc<AtomicU64>)>>,
 }
 
 impl TextureResource {
@@ -2778,6 +2836,27 @@ pub struct Sampler {
     id: u32,
 }
 
+/// Drains any unconsumed swapchain acquire semaphores with a zero-command wait submit so they are idle before
+/// destroying the swapchain or semaphores.
+fn drain_pending_acquire(i: &Inner, buffers: &[Texture]) {
+    let mut pending: SmallVec<[vk::Semaphore; 4]> = SmallVec::new();
+    for b in buffers {
+        if let Some((sem, _)) = b.view.inner.texture.acquire_wait.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            pending.push(sem);
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let stages = [vk::PipelineStageFlags::ALL_COMMANDS; 4];
+    let info = vk::SubmitInfo::default().wait_semaphores(&pending).wait_dst_stage_mask(&stages[..pending.len()]);
+    let queue = i.queue.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: waits on binary acquire semaphores signalled by the presentation engine before swapchain teardown.
+    unsafe {
+        let _ = i.device.queue_submit(*queue, &[info], vk::Fence::null());
+    }
+}
+
 /// Frames shown in a window: a swap chain of RGBA8 (where the window takes none, BGRA8) buffers; see
 /// [`Device::create_swapchain`].
 pub struct Swapchain {
@@ -2790,8 +2869,9 @@ pub struct Swapchain {
     vsync: bool,
     /// The size asked for by [`Device::resize_swapchain`], until the next [`Device::present`] gives it.
     wanted: Option<(u32, u32)>,
-    /// Signalled when the window gives the next buffer.
-    acquired: vk::Fence,
+    /// Pool of binary acquire semaphores paired with the timeline fence of the last submit that waited on each.
+    acquire_sems: Vec<(vk::Semaphore, Arc<AtomicU64>)>,
+    acquire_cursor: usize,
     /// Signalled when the frame's last list is done: what the presentation waits for. One per buffer: a
     /// presentation may hold its semaphore until the buffer is taken again.
     ready: Vec<vk::Semaphore>,
@@ -2806,6 +2886,13 @@ impl Swapchain {
 
     pub fn back_buffer(&self) -> &Texture {
         &self.buffers[self.current as usize]
+    }
+
+    /// True when the swapchain images advertise `TRANSFER_DST` so `copy_texture` can blit directly into them.
+    pub fn can_copy_to_back_buffer(&self) -> bool {
+        self.buffers
+            .get(self.current as usize)
+            .is_some_and(|b| b.view.inner.texture.usage.contains(vk::ImageUsageFlags::TRANSFER_DST))
     }
 
     /// The size of the buffers, or the size they are about to get.
@@ -2825,6 +2912,7 @@ impl Swapchain {
 impl Drop for Swapchain {
     fn drop(&mut self) {
         let i = &self.inner;
+        drain_pending_acquire(i, &self.buffers);
         let _ = i.wait(i.signalled.load(Ordering::SeqCst));
         self.buffers.clear();
         // SAFETY: the GPU is idle and the buffers' views are gone.
@@ -2834,7 +2922,9 @@ impl Drop for Swapchain {
                 i.swapchains.destroy_swapchain(self.chain, None);
             }
             i.surfaces.destroy_surface(self.surface, None);
-            i.device.destroy_fence(self.acquired, None);
+            for (semaphore, _) in self.acquire_sems.drain(..) {
+                i.device.destroy_semaphore(semaphore, None);
+            }
             for &semaphore in &self.ready {
                 i.device.destroy_semaphore(semaphore, None);
             }
@@ -3032,6 +3122,8 @@ struct Binds {
     /// Ids of what `textures` holds: the same key is the same set.
     textures_key: Vec<[u64; 4]>,
     storage: Vec<Bound>,
+    /// Ids of what `storage` holds: avoids rewriting descriptor sets when unchanged (backlog G-13.3).
+    storage_key: Vec<[u64; 4]>,
     /// The sets bound, with the layouts they were made for; None: to make before the next draw.
     texture_set: Option<(u64, vk::DescriptorSet)>,
     storage_set: Option<(u64, vk::DescriptorSet)>,
@@ -3042,7 +3134,7 @@ struct Binds {
 
 /// The targets of the draws of a list.
 struct Targets {
-    colors: Vec<vk::ImageView>,
+    colors: SmallVec<[vk::ImageView; 8]>,
     depth: Option<(vk::ImageView, bool)>,
     width: u32,
     height: u32,
@@ -3083,9 +3175,25 @@ pub struct CommandList {
     binds: [Binds; 2],
     /// Last bound sampler set per bind point (count, ids).
     last_samplers: [(usize, [u32; SAMPLER_SLOTS as usize]); 2],
+    /// Last bound vertex buffer per slot (0..8) for dirty filtering.
+    last_vertex: [Option<(vk::Buffer, u64)>; 8],
+    /// Last bound index buffer `(buffer, offset, wide)` for dirty filtering.
+    last_index: Option<(vk::Buffer, u64, bool)>,
+    /// Last set stencil reference (initialized to 0 on command buffer begin).
+    last_stencil: u32,
     /// Constant buffers `b0..` of draws and of dispatches, and which of them were set since the last one (a bit per
     /// slot): pushed together before the next.
     constants: [([vk::DescriptorBufferInfo; MAX_CB_SLOTS as usize], u32); 2],
+    /// Batched pipeline barriers flushed together before GPU work (backlog G-13.3).
+    pending_img_barriers: Vec<vk::ImageMemoryBarrier<'static>>,
+    pending_buf_barriers: Vec<vk::BufferMemoryBarrier<'static>>,
+    pending_mem_barriers: Vec<vk::MemoryBarrier<'static>>,
+    pending_src_stages: vk::PipelineStageFlags,
+    pending_dst_stages: vk::PipelineStageFlags,
+    pending_img_keys: SmallVec<[vk::Image; 16]>,
+    pending_buf_keys: SmallVec<[vk::Buffer; 16]>,
+    /// Binary acquire semaphores consumed by commands in this list, waited on in `submit_signalling`.
+    wait_semaphores: SmallVec<[(vk::Semaphore, vk::PipelineStageFlags, Arc<AtomicU64>); 2]>,
     /// Storage is bound for draws, for dispatches.
     storage: [bool; 2],
     /// A draw or dispatch with storage ran since the last barrier on storage.
@@ -3095,6 +3203,47 @@ pub struct CommandList {
 }
 
 impl CommandList {
+    /// Flushes all queued image/buffer/memory barriers in one `cmd_pipeline_barrier` outside dynamic rendering.
+    #[inline]
+    fn flush_barriers(&mut self) {
+        if self.pending_img_barriers.is_empty()
+            && self.pending_buf_barriers.is_empty()
+            && self.pending_mem_barriers.is_empty()
+        {
+            return;
+        }
+        self.end_rendering();
+        let src = if self.pending_src_stages.is_empty() {
+            vk::PipelineStageFlags::TOP_OF_PIPE
+        } else {
+            self.pending_src_stages
+        };
+        let dst = if self.pending_dst_stages.is_empty() {
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE
+        } else {
+            self.pending_dst_stages
+        };
+        // SAFETY: all queued barriers name images and buffers kept by this list.
+        unsafe {
+            self.inner.device.cmd_pipeline_barrier(
+                self.buffer,
+                src,
+                dst,
+                vk::DependencyFlags::empty(),
+                &self.pending_mem_barriers,
+                &self.pending_buf_barriers,
+                &self.pending_img_barriers,
+            );
+        }
+        self.pending_img_barriers.clear();
+        self.pending_buf_barriers.clear();
+        self.pending_mem_barriers.clear();
+        self.pending_img_keys.clear();
+        self.pending_buf_keys.clear();
+        self.pending_src_stages = vk::PipelineStageFlags::empty();
+        self.pending_dst_stages = vk::PipelineStageFlags::empty();
+    }
+
     /// Closes the rendering scope: what follows is not a draw.
     fn end_rendering(&mut self) {
         if self.rendering {
@@ -3120,8 +3269,11 @@ impl CommandList {
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE)
         };
-        let colors: Vec<_> =
-            t.colors.iter().map(|&v| attachment(v, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)).collect();
+        let mut colors = [vk::RenderingAttachmentInfo::default(); 8];
+        let color_len = t.colors.len().min(8);
+        for (dst, &v) in colors[..color_len].iter_mut().zip(&t.colors) {
+            *dst = attachment(v, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        }
         let depth = t.depth.map(|(v, _)| attachment(v, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
         let mut info = vk::RenderingInfo::default()
             .render_area(vk::Rect2D {
@@ -3129,7 +3281,7 @@ impl CommandList {
                 extent: vk::Extent2D { width: t.width, height: t.height },
             })
             .layer_count(t.layers)
-            .color_attachments(&colors);
+            .color_attachments(&colors[..color_len]);
         if let Some(d) = &depth {
             info = info.depth_attachment(d);
             if t.depth.is_some_and(|(_, stencil)| stencil) {
@@ -3157,14 +3309,26 @@ impl CommandList {
 
     /// Moves the subresources `mips` x `layers` of `tex` into state `to` (barriers only where they are elsewhere).
     fn transition_range(&mut self, tex: &Arc<TextureResource>, mips: Range<u32>, layers: Range<u32>, to: State) {
+        if to == State::ShaderRead && tex.all_shader_read.load(Ordering::Acquire) {
+            self.keep(tex);
+            return;
+        }
         let d3 = tex.desc.dimension == Dimension::D3;
         let layers = if d3 { 0..1 } else { layers };
+        let mut acquired_stage = vk::PipelineStageFlags::empty();
+        if tex.allocation.is_none()
+            && let Some((sem, fence_cell)) = tex.acquire_wait.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let wait_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::TRANSFER;
+            self.wait_semaphores.push((sem, wait_stage, fence_cell));
+            acquired_stage = wait_stage;
+        }
         let mut states = tex.states.lock().unwrap_or_else(|e| e.into_inner());
-        let mut barriers = Vec::new();
-        let mut before = vk::PipelineStageFlags::empty();
+        let mut before = acquired_stage;
+        let mut local: SmallVec<[vk::ImageMemoryBarrier<'static>; 4]> = SmallVec::new();
         let mut barrier = |from: State, mip: u32, mip_count: u32, layer: u32, layer_count: u32| {
             before |= from.stages(true);
-            barriers.push(
+            local.push(
                 vk::ImageMemoryBarrier::default()
                     .src_access_mask(from.access())
                     .dst_access_mask(to.access())
@@ -3188,6 +3352,7 @@ impl CommandList {
                 barrier(states[0], 0, vk::REMAINING_MIP_LEVELS, 0, vk::REMAINING_ARRAY_LAYERS);
                 states.iter_mut().for_each(|s| *s = to);
             }
+            tex.all_shader_read.store(to == State::ShaderRead, Ordering::Release);
         } else {
             for layer in layers {
                 for mip in mips.clone() {
@@ -3198,28 +3363,30 @@ impl CommandList {
                     }
                 }
             }
+            let all_read = to == State::ShaderRead && states.iter().all(|&s| s == State::ShaderRead);
+            tex.all_shader_read.store(all_read, Ordering::Release);
         }
         drop(states);
-        if !barriers.is_empty() {
-            self.end_rendering();
-            // SAFETY: the barriers name an image the list keeps.
-            unsafe {
-                self.inner.device.cmd_pipeline_barrier(
-                    self.buffer,
-                    before,
-                    to.stages(false),
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &barriers,
-                )
-            };
+        if !local.is_empty() {
+            if self.pending_img_keys.contains(&tex.image) {
+                self.flush_barriers();
+            }
+            self.pending_src_stages |= before;
+            self.pending_dst_stages |= to.stages(false);
+            self.pending_img_barriers.extend(local);
+            self.pending_img_keys.push(tex.image);
         }
         self.keep(tex);
     }
 
     /// Records the next use of `b`: what read or wrote it before is done first where the two could clash.
     fn use_buffer(&mut self, b: &Buffer, to: BufferState) {
+        self.use_buffer_inner(b, to, false);
+    }
+
+    /// Like [`Self::use_buffer`], skipping initial zero-fill of [`BufferState::Fresh`] when `full_overwrite` is true
+    /// for a [`BufferState::CopyDest`] write (backlog G-13.3).
+    fn use_buffer_inner(&mut self, b: &Buffer, to: BufferState, full_overwrite: bool) {
         self.keep(&b.inner);
         // Read-back memory is only a copy destination, read by the CPU after the list.
         if b.usage.contains(BufferUsage::MAP_READ) {
@@ -3227,8 +3394,12 @@ impl CommandList {
         }
         let mut from = BufferState::from_u8(b.inner.state.swap(to as u8, Ordering::Relaxed));
         if from == BufferState::Fresh {
+            if full_overwrite && to == BufferState::CopyDest {
+                return;
+            }
             // A new buffer reads zero, as on D3D12 (particles that are not alive, counters): filled before its
             // first use.
+            self.flush_barriers();
             self.end_rendering();
             // SAFETY: the list keeps the buffer.
             unsafe { self.inner.device.cmd_fill_buffer(self.buffer, b.inner.buffer, 0, vk::WHOLE_SIZE, 0) };
@@ -3237,7 +3408,9 @@ impl CommandList {
             // Writes to storage are ordered by `storage_barrier`.
             return;
         }
-        self.end_rendering();
+        if self.pending_buf_keys.contains(&b.inner.buffer) {
+            self.flush_barriers();
+        }
         let barrier = vk::BufferMemoryBarrier::default()
             .src_access_mask(from.access())
             .dst_access_mask(to.access())
@@ -3246,24 +3419,17 @@ impl CommandList {
             .buffer(b.inner.buffer)
             .offset(0)
             .size(vk::WHOLE_SIZE);
-        // SAFETY: the barrier names a buffer the list keeps.
-        unsafe {
-            self.inner.device.cmd_pipeline_barrier(
-                self.buffer,
-                from.stages(),
-                to.stages(),
-                vk::DependencyFlags::empty(),
-                &[],
-                &[barrier],
-                &[],
-            )
-        };
+        self.pending_src_stages |= from.stages();
+        self.pending_dst_stages |= to.stages();
+        self.pending_buf_barriers.push(barrier);
+        self.pending_buf_keys.push(b.inner.buffer);
     }
 
     /// Fills `v` (a colour target view) with a colour (linear RGBA, as stored).
     pub fn clear(&mut self, v: &View, rgba: [f32; 4]) {
         assert!(v.inner.target != vk::ImageView::null(), "a render target view");
         self.transition(v, State::Target);
+        self.flush_barriers();
         self.end_rendering();
         let color = if v.desc().format == Format::R32Uint {
             vk::ClearColorValue { uint32: rgba.map(|c| c as u32) }
@@ -3294,6 +3460,7 @@ impl CommandList {
     pub fn clear_depth(&mut self, v: &View, depth: f32, stencil: u8) {
         assert!(v.inner.target != vk::ImageView::null(), "a depth-stencil view");
         self.transition(v, State::DepthWrite);
+        self.flush_barriers();
         self.end_rendering();
         let attachment = vk::RenderingAttachmentInfo::default()
             .image_view(v.inner.target)
@@ -3330,7 +3497,7 @@ impl CommandList {
     /// covering them.
     pub fn set_targets(&mut self, colors: &[&View], depth: Option<&View>) {
         self.end_rendering();
-        let mut views = Vec::with_capacity(colors.len());
+        let mut views = SmallVec::with_capacity(colors.len());
         for &v in colors {
             assert!(v.inner.target != vk::ImageView::null(), "a render target view");
             self.transition(v, State::Target);
@@ -3449,8 +3616,14 @@ impl CommandList {
     /// Texture registers `t0..` of the next draws read `views` (None: nothing there). Each view moves to the
     /// shader-read state.
     pub fn set_textures(&mut self, views: &[Option<&View>]) -> Result<(), String> {
-        let binds: Vec<Bind> = views.iter().map(|v| v.map_or(Bind::None, Bind::Texture)).collect();
-        self.set_resources(&binds)
+        assert!(views.len() as u32 <= SRV_SLOTS, "{} textures", views.len());
+        let mut binds = [Bind::None; SRV_SLOTS as usize];
+        for (dst, v) in binds.iter_mut().zip(views) {
+            if let Some(v) = v {
+                *dst = Bind::Texture(v);
+            }
+        }
+        self.set_resources(&binds[..views.len()])
     }
 
     /// What a register holds from here on, with the key that tells it from any other.
@@ -3514,13 +3687,21 @@ impl CommandList {
     /// [`Self::set_storage`] for writes that may happen in any order: later draws and dispatches do not wait for them.
     pub fn set_unordered_storage(&mut self, binds: &[Bind]) -> Result<(), String> {
         assert!(binds.len() as u32 <= UAV_SLOTS, "{} storage bindings", binds.len());
-        let mut bound = Vec::with_capacity(binds.len());
+        let mut bound: SmallVec<[Bound; UAV_SLOTS as usize]> = SmallVec::with_capacity(binds.len());
+        let mut key: SmallVec<[[u64; 4]; UAV_SLOTS as usize]> = SmallVec::with_capacity(binds.len());
         for b in binds {
-            bound.push(self.bound(b, true)?.0);
+            let (bd, k) = self.bound(b, true)?;
+            bound.push(bd);
+            key.push(k);
         }
         let state = &mut self.binds[self.compute as usize];
-        state.storage = bound;
-        state.storage_set = None;
+        if key.as_slice() != state.storage_key.as_slice() {
+            state.storage.clear();
+            state.storage.extend_from_slice(&bound);
+            state.storage_key.clear();
+            state.storage_key.extend_from_slice(&key);
+            state.storage_set = None;
+        }
         Ok(())
     }
 
@@ -3753,6 +3934,13 @@ impl CommandList {
     /// Vertex buffer `slot` of the next draws reads `b` from `offset`, at the stride of the pipeline's layout.
     pub fn set_vertex_buffer(&mut self, slot: u32, b: &Buffer, offset: u64) {
         self.use_buffer(b, BufferState::Read);
+        if let Some(entry) = self.last_vertex.get_mut(slot as usize) {
+            let want = Some((b.inner.buffer, offset));
+            if *entry == want {
+                return;
+            }
+            *entry = want;
+        }
         // SAFETY: the list keeps the buffer.
         unsafe { self.inner.device.cmd_bind_vertex_buffers(self.buffer, slot, &[b.inner.buffer], &[offset]) };
     }
@@ -3760,6 +3948,9 @@ impl CommandList {
     /// Vertex buffer `slot` of the next draws reads a copy of `data`.
     pub fn set_vertex_data(&mut self, slot: u32, data: &[u8]) -> Result<(), String> {
         let (buffer, offset, dst, _) = self.upload_space(data.len().max(4) as u64, 16)?;
+        if let Some(entry) = self.last_vertex.get_mut(slot as usize) {
+            *entry = Some((buffer, offset));
+        }
         // SAFETY: the space holds `data.len()` bytes; the GPU reads it only after the list is submitted.
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
@@ -3771,6 +3962,11 @@ impl CommandList {
     /// The index buffer of the next indexed draws: `b` from `offset`, 32-bit indices or 16-bit.
     pub fn set_index_buffer(&mut self, b: &Buffer, offset: u64, wide: bool) {
         self.use_buffer(b, BufferState::Read);
+        let want = Some((b.inner.buffer, offset, wide));
+        if self.last_index == want {
+            return;
+        }
+        self.last_index = want;
         let kind = if wide { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
         // SAFETY: the list keeps the buffer.
         unsafe { self.inner.device.cmd_bind_index_buffer(self.buffer, b.inner.buffer, offset, kind) };
@@ -3778,6 +3974,10 @@ impl CommandList {
 
     /// The stencil reference value of the next draws.
     pub fn set_stencil_reference(&mut self, reference: u32) {
+        if self.last_stencil == reference {
+            return;
+        }
+        self.last_stencil = reference;
         // SAFETY: plain state call.
         unsafe {
             self.inner.device.cmd_set_stencil_reference(self.buffer, vk::StencilFaceFlags::FRONT_AND_BACK, reference)
@@ -3809,7 +4009,9 @@ impl CommandList {
         let (upload, at, dst, _) = self.upload_space(data.len() as u64, 4)?;
         // SAFETY: the space holds `data.len()` bytes; the GPU reads it only after the list is submitted.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
-        self.use_buffer(b, BufferState::CopyDest);
+        let full = offset == 0 && data.len() as u64 >= b.size;
+        self.use_buffer_inner(b, BufferState::CopyDest, full);
+        self.flush_barriers();
         self.end_rendering();
         let region = vk::BufferCopy { src_offset: at, dst_offset: offset, size: data.len() as u64 };
         // SAFETY: both buffers are kept by the list; the ranges lie inside them.
@@ -3873,6 +4075,7 @@ impl CommandList {
         self.end_rendering();
         self.keep(&heap.inner);
         self.use_buffer(dst, BufferState::CopyDest);
+        self.flush_barriers();
         // SAFETY: both are kept by the list.
         unsafe {
             self.inner.device.cmd_copy_query_pool_results(
@@ -3892,6 +4095,7 @@ impl CommandList {
     pub fn copy_buffer(&mut self, src: &Buffer, src_offset: u64, dst: &Buffer, dst_offset: u64, size: u64) {
         self.use_buffer(src, BufferState::Read);
         self.use_buffer(dst, BufferState::CopyDest);
+        self.flush_barriers();
         self.end_rendering();
         let region = vk::BufferCopy { src_offset, dst_offset, size };
         // SAFETY: both buffers are kept by the list; the ranges lie inside them.
@@ -3914,6 +4118,7 @@ impl CommandList {
         let (dm, dl) = (dst.inner.mips.start, dst.inner.layers.start);
         self.transition_range(&s, sm..sm + 1, sl..sl + 1, State::CopySource);
         self.transition_range(&d, dm..dm + 1, dl..dl + 1, State::CopyDest);
+        self.flush_barriers();
         self.end_rendering();
         let layers = |tex: &TextureResource, mip, layer| vk::ImageSubresourceLayers {
             aspect_mask: tex.aspect,
@@ -3978,6 +4183,7 @@ impl CommandList {
         // SAFETY: the space holds `need` bytes; the GPU reads it only after the list is submitted.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, need) };
         self.transition_range(tex, mip..mip + 1, layer..layer + 1, State::CopyDest);
+        self.flush_barriers();
         self.end_rendering();
         let region = vk::BufferImageCopy::default()
             .buffer_offset(offset)
@@ -4095,6 +4301,7 @@ impl CommandList {
     ) -> Result<Arc<AccelStructure>, String> {
         let i = self.inner.clone();
         let Some(accel) = &i.accel else { return Err("Vulkan: this GPU has no ray queries".into()) };
+        self.flush_barriers();
         self.end_rendering();
         let geometries = [geometry];
         let mut build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
@@ -4182,29 +4389,20 @@ impl CommandList {
             return;
         }
         if self.uav_written {
-            self.end_rendering();
             let barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-            // SAFETY: a barrier on all storage.
-            unsafe {
-                self.inner.device.cmd_pipeline_barrier(
-                    self.buffer,
-                    SHADER_STAGES,
-                    SHADER_STAGES,
-                    vk::DependencyFlags::empty(),
-                    &[barrier],
-                    &[],
-                    &[],
-                )
-            };
+            self.pending_src_stages |= SHADER_STAGES;
+            self.pending_dst_stages |= SHADER_STAGES;
+            self.pending_mem_barriers.push(barrier);
         }
         self.uav_written = true;
     }
 
-    /// What a draw needs first: storage complete, the rendering scope open and the sets bound.
+    /// What a draw needs first: storage complete, batched barriers flushed, the rendering scope open and sets bound.
     fn before_draw(&mut self) -> bool {
         self.storage_barrier(false);
+        self.flush_barriers();
         self.push_constants(false);
         self.bind_sets(false);
         self.begin_rendering();
@@ -4301,11 +4499,12 @@ impl CommandList {
         Ok(())
     }
 
-    /// What a dispatch needs first: no rendering scope, storage complete and the sets bound.
+    /// What a dispatch needs first: no rendering scope, storage complete, barriers flushed and the sets bound.
     fn before_dispatch(&mut self) -> bool {
         debug_assert!(self.compute, "dispatch without a compute pipeline");
         self.end_rendering();
         self.storage_barrier(true);
+        self.flush_barriers();
         self.push_constants(true);
         self.bind_sets(true);
         self.error.is_none()

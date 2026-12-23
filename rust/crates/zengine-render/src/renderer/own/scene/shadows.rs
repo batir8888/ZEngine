@@ -262,6 +262,22 @@ impl<'a, B: OwnBackend> CasterKeys<'a, B> {
     }
 }
 
+/// Cached state of a directional shadow cascade (invalidated on scene switch, draw-list version change, or resize).
+#[derive(Clone, Copy)]
+pub(super) struct DrawnCascade {
+    pub(super) mat: [f32; 16],
+    pub(super) scene_uid: u64,
+    pub(super) version: u64,
+    pub(super) size: u32,
+    pub(super) frame: u64,
+}
+
+impl Default for DrawnCascade {
+    fn default() -> Self {
+        Self { mat: [0.0; 16], scene_uid: u64::MAX, version: u64::MAX, size: 0, frame: 0 }
+    }
+}
+
 /// What a shadow pass draws with: programs, cutout materials, the time of the view.
 pub(super) struct ShadowContext<'a, B: OwnBackend> {
     pub(super) shadow: &'a Program,
@@ -739,7 +755,7 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
     cascade_map: Option<&ShadowMap<B>>,
     local_map: Option<&ShadowMap<B>>,
     drawn_slices: &mut [crate::renderer::LocalSlice; LOCAL_SHADOW_SLICES],
-    drawn_cascades: &mut [([f32; 16], u64, u32, u64); SHADOW_CASCADES],
+    drawn_cascades: &mut [DrawnCascade; SHADOW_CASCADES],
     shadow_frame: &mut u64,
     cull: &mut InstanceCull<B>,
     visible: &mut Vec<bool>,
@@ -818,12 +834,17 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
     let mut cascade_kept = [false; SHADOW_CASCADES];
     if !capture.capturing && !cascades_vp.is_empty() {
         let ver = draw_list.version();
+        let scene_uid = world.scene_uid;
         let size = shadows_cx.shadow_size;
         for (c, m) in cascades_vp.iter().enumerate() {
             let mat = cb::mat(m);
-            let (prev_mat, prev_ver, prev_size, prev_frame) = drawn_cascades[c];
-            let age = cur_frame.saturating_sub(prev_frame);
-            let unchanged = prev_mat == mat && prev_ver == ver && prev_size == size && no_skin_deformed;
+            let prev = drawn_cascades[c];
+            let age = cur_frame.saturating_sub(prev.frame);
+            let unchanged = prev.mat == mat
+                && prev.scene_uid == scene_uid
+                && prev.version == ver
+                && prev.size == size
+                && no_skin_deformed;
             // Far cascades (c >= 2) have large texels where subtle foliage wind is sub-texel: refresh every 4 frames,
             // staggered (c=2 on phase 0, c=3 on phase 2) so both never spike the same frame.
             // Near cascades (c < 2) only skip when no custom shader (potentially animated wind) casts into them.
@@ -831,7 +852,7 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
             if unchanged && ((c >= 2 && age < 4 && !staggered_due) || (c < 2 && no_own && age < 60)) {
                 cascade_kept[c] = true;
             } else {
-                drawn_cascades[c] = (mat, ver, size, cur_frame);
+                drawn_cascades[c] = DrawnCascade { mat, scene_uid, version: ver, size, frame: cur_frame };
             }
         }
     }

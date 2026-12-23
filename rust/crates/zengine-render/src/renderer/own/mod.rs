@@ -44,6 +44,15 @@ impl OwnViews for View {
     }
 }
 
+/// Deferred rectangular texture copy folded into the scene command list for [`State::render_viewport`].
+struct ViewportCopy<B: OwnBackend> {
+    src: Arc<B::View>,
+    from: [u32; 2],
+    dst: Arc<B::View>,
+    to: [u32; 2],
+    size: [u32; 2],
+}
+
 /// The UI program, built on first use.
 struct UiProgram<B: OwnBackend> {
     program: Program,
@@ -115,6 +124,10 @@ pub(crate) struct State<B: OwnBackend> {
     /// GPU upload command list recorded during [`State::prepare_extracted_scene`] and consumed by the first view of
     /// that frame on the render thread.
     pending_upload: Option<B::CommandList>,
+    /// Deferred viewport `keep_color` copy-in folded into the scene command list (backlog G-13.5).
+    viewport_copy_in: Option<ViewportCopy<B>>,
+    /// Deferred viewport copy-out folded into the scene command list before submit (backlog G-13.5).
+    viewport_copy_out: Option<ViewportCopy<B>>,
     /// Use bindless material tables + descriptor indexing when the device supports it.
     bindless_on: bool,
     /// Camera distance threshold for v3 lightmap atlas streaming (0 disables eviction/streaming).
@@ -182,6 +195,8 @@ impl<B: OwnBackend> State<B> {
             effects: Default::default(),
             worlds: Default::default(),
             pending_upload: None,
+            viewport_copy_in: None,
+            viewport_copy_out: None,
             bindless_on,
             lightmap_stream_distance,
             warned: Mutex::new(FastSet::default()),
@@ -299,15 +314,35 @@ impl<B: OwnBackend> State<B> {
         }
     }
 
+    /// Copies `self.backbuffer` to the swap chain's `back` buffer using a direct GPU texture copy when format,
+    /// dimensions, and surface usage match, falling back to the fullscreen UI blit otherwise (backlog G-13.5).
+    fn blit_backbuffer_to_swapchain(
+        &mut self,
+        list: &mut B::CommandList,
+        back: &B::Texture,
+        can_copy: bool,
+    ) -> Result<(), String> {
+        let d = back.desc();
+        let (format, w, h) = (d.format, d.width, d.height);
+        if can_copy
+            && let Some(src) = self.backbuffer.unorm_view.as_own::<B>().cloned()
+            && src.desc().format == format
+            && (self.backbuffer.width, self.backbuffer.height) == (w, h)
+        {
+            list.copy_texture(&src, back);
+            return Ok(());
+        }
+        self.show_backbuffer_in(list, back, format, w, h)
+    }
+
     /// Shows the back buffer in the window (a no-op without one). `vsync`: at the next vertical blank.
     pub fn present(&mut self, vsync: bool) {
         let Some(mut chain) = self.swapchain.take() else { return };
         let result = chain.acquire().and_then(|()| {
             self.device.command_list().and_then(|mut list| {
+                let can_copy = chain.can_copy_to_back_buffer();
                 let back = chain.back_buffer();
-                let d = back.desc();
-                let (format, w, h) = (d.format, d.width, d.height);
-                self.show_backbuffer_in(&mut list, back, format, w, h)?;
+                self.blit_backbuffer_to_swapchain(&mut list, back, can_copy)?;
                 self.device.present(&mut chain, list, vsync)
             })
         });
@@ -315,6 +350,62 @@ impl<B: OwnBackend> State<B> {
         if let Err(e) = result {
             self.failed("presenting", &e);
         }
+    }
+
+    /// Draws UI into the back buffer and presents to the swap chain in a single command list and queue submit
+    /// (backlog G-13.5), avoiding a separate UI submit when no read-back sits between UI and present.
+    pub fn draw_ui_and_present(&mut self, data: &UiDrawData, vsync: bool) {
+        if data.vertices.is_empty() {
+            self.present(vsync);
+            return;
+        }
+        let Some(mut chain) = self.swapchain.take() else {
+            let Some(target) = self.backbuffer.srgb_view.as_own::<B>().cloned() else { return };
+            let size = (self.backbuffer.width, self.backbuffer.height);
+            let _p = zengine_platform::profile!("Render.UI");
+            let cpu_start = std::time::Instant::now();
+            let result = self.device.command_list().and_then(|mut list| {
+                let span = self.timers.begin(&mut list, "GPU.UI");
+                self.draw_ui_in(&mut list, data, &target, COLOR_SRGB, size, true)?;
+                self.timers.end(&mut list, span);
+                self.submit_timed(list).map(drop)
+            });
+            if let Err(e) = result {
+                self.timers.discard();
+                self.failed("the UI pass", &e);
+            }
+            self.capture.publish();
+            cpu_track("CPU.UI", cpu_start);
+            return;
+        };
+        let _p = zengine_platform::profile!("Render.UI");
+        let cpu_start = std::time::Instant::now();
+        let Some(target) = self.backbuffer.srgb_view.as_own::<B>().cloned() else {
+            self.swapchain = Some(chain);
+            return;
+        };
+        let size = (self.backbuffer.width, self.backbuffer.height);
+        let result = chain.acquire().and_then(|()| {
+            self.device.command_list().and_then(|mut list| {
+                let span = self.timers.begin(&mut list, "GPU.UI");
+                self.draw_ui_in(&mut list, data, &target, COLOR_SRGB, size, true)?;
+                self.timers.end(&mut list, span);
+                let can_copy = chain.can_copy_to_back_buffer();
+                let back = chain.back_buffer();
+                self.blit_backbuffer_to_swapchain(&mut list, back, can_copy)?;
+                self.timers.resolve(&mut list);
+                let fence = self.device.present(&mut chain, list, vsync)?;
+                self.timers.submitted(fence);
+                Ok(())
+            })
+        });
+        self.swapchain = chain.has_buffers().then_some(chain);
+        if let Err(e) = result {
+            self.timers.discard();
+            self.failed("presenting", &e);
+        }
+        self.capture.publish();
+        cpu_track("CPU.UI", cpu_start);
     }
 
     /// Copies the encoded image of the back buffer to `target` (`format`, `cw` x `ch`), as [`State::present`]
@@ -330,7 +421,8 @@ impl<B: OwnBackend> State<B> {
         }
     }
 
-    /// [`State::show_backbuffer`] recorded into `list`: a full-screen UI quad of the back buffer's linear view.
+    /// [`State::show_backbuffer`] recorded into `list`: a zero-allocation full-screen UI quad of the back buffer's
+    /// linear view.
     fn show_backbuffer_in(
         &mut self,
         list: &mut B::CommandList,
@@ -339,23 +431,33 @@ impl<B: OwnBackend> State<B> {
         cw: u32,
         ch: u32,
     ) -> Result<(), String> {
-        let (w, h) = (cw as f32, ch as f32);
-        let quad = UiDrawData {
-            width: cw,
-            height: ch,
-            vertices: [[0.0, 0.0], [w, 0.0], [w, h], [0.0, 0.0], [w, h], [0.0, h]]
-                .iter()
-                .map(|p| UiVertex { pos: *p, uv: [p[0] / w, p[1] / h], color: [1.0; 4] })
-                .collect(),
-            batches: vec![UiBatch {
-                first: 0,
-                count: 6,
-                texture: None,
-                view: Some(UiView::new(self.backbuffer.unorm_view.clone())),
-                clip: None,
-            }],
+        if self.ui.is_none() {
+            self.ui = Some(ui_program::<B>(&self.device)?);
+        }
+        let ui = self.ui.as_ref().expect("UI program");
+        let Some(src) = self.backbuffer.unorm_view.as_own::<B>() else {
+            return Err("a back buffer of another renderer".into());
         };
-        self.draw_ui_in(list, &quad, target, format, (cw, ch), false)
+        let (w, h) = (cw.max(1) as f32, ch.max(1) as f32);
+        let encode = !format.is_srgb() && self.backbuffer.unorm_view.decoded;
+        let slot = if encode { UI_ENCODE } else { 0 };
+        let clip = [0.0, 0.0, w, h];
+        let verts: [UiGpuVertex; 6] = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, 0.0], [w, h], [0.0, h]]
+            .map(|p| UiGpuVertex { pos: p, uv: [p[0] / w, p[1] / h], color: [1.0; 4], clip, slot });
+        let key = ui_pipeline_key(ui.program.id, format);
+        let pipeline = self.pipelines.get(&self.device, &ui.program, &key)?;
+        let screen = [w, h, 0.0, 0.0];
+        list.set_target(target);
+        list.set_pipeline(pipeline);
+        list.set_constants(3, bytemuck::cast_slice(&screen))?;
+        list.set_vertex_data(0, bytemuck::cast_slice(&verts))?;
+        list.set_samplers(&[ui.sampler; 3])?;
+        let white = ui.white.as_own::<B>().expect("white");
+        let mut slots: [Option<&B::View>; UI_TEXTURE_SLOTS] = [Some(white.as_ref()); UI_TEXTURE_SLOTS];
+        slots[0] = Some(src.as_ref());
+        list.set_textures(&slots)?;
+        list.draw_from(6, 1, 0, 0);
+        Ok(())
     }
 
     pub fn is_capturing(&self) -> bool {
@@ -599,7 +701,9 @@ impl<B: OwnBackend> State<B> {
         let scene_uid = scene.as_deref().map_or_else(|| self.worlds.front().scene_uid, Scene::uid);
         let result = (|| {
             if crate::program::no_compute() {
+                let saved_out = self.viewport_copy_out.take();
                 let feedback = self.try_render_scene(db, scene, vp, &mut low, None)?;
+                self.viewport_copy_out = saved_out;
                 self.try_upscale(&low, dst, true, 2.0 * (1.0 - sharpness))?;
                 return Ok(feedback);
             }
@@ -648,11 +752,15 @@ impl<B: OwnBackend> State<B> {
         };
         let view = |rt: &RenderTarget| rt.unorm_view.as_own::<B>().cloned().ok_or("a target of another renderer");
         let (whole, part) = (view(rt)?, view(&sub)?);
-        if vp.keep_color {
-            let mut list = self.device.command_list()?;
-            list.copy_texture_rect(&whole, [x, y], &part, [0, 0], [w, h]);
-            self.device.submit(list)?;
-        }
+        // Fold keep_color copy-in and final copy-out directly into the single scene command list (backlog G-13.5).
+        self.viewport_copy_in = vp.keep_color.then(|| ViewportCopy {
+            src: whole.clone(),
+            from: [x, y],
+            dst: part.clone(),
+            to: [0, 0],
+            size: [w, h],
+        });
+        self.viewport_copy_out = Some(ViewportCopy { src: part, from: [0, 0], dst: whole, to: [x, y], size: [w, h] });
         let mut inner = ViewParams { viewport: None, keep_depth: false, ..vp.clone() };
         if !own_history {
             if matches!(inner.antialiasing, Antialiasing::Taa { .. }) {
@@ -661,9 +769,13 @@ impl<B: OwnBackend> State<B> {
             sub.has_prev = false;
         }
         let feedback = self.render_scene_inner(db, scene, &inner, &mut sub);
-        let mut list = self.device.command_list()?;
-        list.copy_texture_rect(&part, [0, 0], &whole, [x, y], [w, h]);
-        self.device.submit(list)?;
+        self.viewport_copy_in = None;
+        if let Some(c) = self.viewport_copy_out.take() {
+            // Fallback if the inner pass exited early without consuming the copy-out.
+            let mut list = self.device.command_list()?;
+            list.copy_texture_rect(&c.src, c.from, &c.dst, c.to, c.size);
+            self.device.submit(list)?;
+        }
         self.viewport_rts.insert(key, (sub, now));
         Ok(feedback)
     }
@@ -703,6 +815,9 @@ impl<B: OwnBackend> State<B> {
         let post = self.post.as_mut().expect("made");
         let mut list = self.device.command_list()?;
         post.upscale(&mut list, &self.device, &mut self.pipelines, src, dst, fsr, sharpness)?;
+        if let Some(c) = self.viewport_copy_out.take() {
+            list.copy_texture_rect(&c.src, c.from, &c.dst, c.to, c.size);
+        }
         self.device.submit(list).map(drop)
     }
 
@@ -799,9 +914,12 @@ impl<B: OwnBackend> State<B> {
                 list.set_samplers(&[s; 3])?;
                 bound_point = Some(d.point);
             }
-            let slots: Vec<Option<&B::View>> = (0..UI_TEXTURE_SLOTS)
-                .map(|slot| Some(d.views.get(slot).and_then(View::as_own::<B>).unwrap_or(white).as_ref()))
-                .collect();
+            let mut slots: [Option<&B::View>; UI_TEXTURE_SLOTS] = [Some(white.as_ref()); UI_TEXTURE_SLOTS];
+            for (slot, dst) in slots.iter_mut().enumerate() {
+                if let Some(v) = d.views.get(slot).and_then(View::as_own::<B>) {
+                    *dst = Some(v.as_ref());
+                }
+            }
             list.set_textures(&slots)?;
             list.draw_from(d.count, 1, d.first, 0);
             if count_stats {

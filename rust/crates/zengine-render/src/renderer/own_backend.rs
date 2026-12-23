@@ -68,6 +68,7 @@ pub(crate) trait OwnViewDesc: Send + Sync + 'static {
 pub(crate) trait OwnSwapchain<B: OwnBackend + ?Sized>: 'static {
     fn acquire(&mut self) -> Result<(), String>;
     fn back_buffer(&self) -> &B::Texture;
+    fn can_copy_to_back_buffer(&self) -> bool;
     fn has_buffers(&self) -> bool;
     fn size(&self) -> (u32, u32);
 }
@@ -96,6 +97,7 @@ pub(crate) trait OwnDevice<B: OwnBackend + ?Sized>: 'static {
     fn ray_queries(&self) -> bool;
     fn bindless(&self) -> bool;
     fn bindless_index(&self, v: &B::View) -> Option<u32>;
+    fn last_submitted_fence(&self) -> u64;
     fn reached(&self, value: u64) -> bool;
     fn read_back(&self, v: &B::View) -> Result<Vec<u8>, String>;
     #[cfg(target_os = "emscripten")]
@@ -242,6 +244,10 @@ macro_rules! impl_own_backend {
                 Self::back_buffer(self)
             }
             #[inline(always)]
+            fn can_copy_to_back_buffer(&self) -> bool {
+                Self::can_copy_to_back_buffer(self)
+            }
+            #[inline(always)]
             fn has_buffers(&self) -> bool {
                 Self::has_buffers(self)
             }
@@ -336,6 +342,10 @@ macro_rules! impl_own_backend {
             #[inline(always)]
             fn bindless_index(&self, v: &crate::$m::View) -> Option<u32> {
                 Self::bindless_index(self, v)
+            }
+            #[inline(always)]
+            fn last_submitted_fence(&self) -> u64 {
+                Self::last_submitted_fence(self)
             }
             #[inline(always)]
             fn reached(&self, value: u64) -> bool {

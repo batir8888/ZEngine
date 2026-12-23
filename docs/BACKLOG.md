@@ -99,16 +99,6 @@
 - **G-12.4.** Кэшировать результат `prepare_materials` и таблицу `t34` (`BindlessMaterial`) в `renderer/own/scene/resources.rs` (стр. 701–891) по ревизии материалов/эпохе ассетов вместо пересоздания `FastMap`, повторных `db.load_texture` и полной перезаливки `t34` на каждый вид.
 - **G-12.5.** Убрать мелкие аллокации и копии на горячем пути CPU: `Vec::with_capacity` в `d3d12.rs` `set_targets` (стр. 2394), зануление 1,5 КБ массива `[[0u64; 4]; 48]` в `set_resources` (стр. 2509), `p.strides.clone()` в `set_pipeline` (стр. 2441), клонирование COM-сигнатуры на каждый indirect/multi-draw (стр. 3139, 3170), `vec![false; these.len()]` в `forward.rs` (стр. 689) и линейный `left_out.contains(&r.go)` в `items.rs` (стр. 298).
 
-### G-13. Пайплайн `RenderThread`, `Vulkan::acquire` и накладные расходы GPU-бэкендов
-
-Статус: открыто.
-
-- **G-13.1.** Починить перекрытие `RenderThread` в плеере (`zengine-player/src/lib.rs`, `Game::frame`, стр. 890, 935–959 → `renderer/thread.rs`, `sync_state`, стр. 188–193): сразу после `self.render.submit(job)` вызывается `sync_state()` с блокирующим `join()` ради чтения `stats()`/`gpu_memory_mb()`/`vram_budget_mb()`, что полностью сериализует главный поток и поток рендера; переносить счётчики в `RenderFrameResult` и читать их с уже завершённого кадра `N-1`.
-- **G-13.2.** Убрать CPU-ожидание swapchain в `Vulkan::present` (`vulkan.rs`, `acquire`/`present`, стр. 1824–1865): `acquire()` ждёт `vkWaitForFences` на CPU вместо передачи binary-семафора в `vkAcquireNextImageKHR` и `vkQueueSubmit`, сбрасывая конвейер CPU/GPU каждый кадр.
-- **G-13.3.** Батчить барьеры ресурсов, убрать блокировки текстур и лишние бинды в D3D12/Vulkan/WebGPU (`d3d12.rs`, стр. 2310–2346, 2502, 2541–2561, 2650–2672, 2949; `vulkan.rs`, стр. 2262, 3123, 3159–3261, 3452, 3508–3525; `webgpu.rs`, стр. 2788–2800, 2860, 3015–3016): батчить переходы барьеров вместо поодиночных вызовов; убрать пер-биндовый `Mutex<Vec<State>>` на read-only текстурах; добавить dirty-фильтрацию для `set_storage`/`set_unordered_storage`, `set_index_buffer`, `set_vertex_buffer`, `set_stencil_reference`; в Vulkan не разрывать открытый render pass внутри `use_buffer` и не выполнять `vkCmdFillBuffer(0)` для `BufferState::Fresh` прямо перед `write_buffer`; убрать пер-вызовные аллокации `Vec` (`set_textures`, `before_draw`, `begin_rendering`, `submit_signalling`, `texture_bind_group`).
-- **G-13.4.** Оптимизировать горячий путь WebGL 2 (`webgl.rs`, `Player::play`/`command`/`units`/`attributes`, стр. 1983–1993, 2017–2029, 2483, 2501–2565): убрать переаллокацию UBO/VBO на каждый submit (`buffer_data_size`/`buffer_data_u8_slice`), клонирование `Vec` в `Cmd::Targets`/`Textures`/`Samplers`, `Mutex` текстуры `t.levels` на каждый draw и перенастройку общего VAO вместо кэша VAO при `base_vertex == 0 && first_instance == 0`.
-- **G-13.5.** Убрать лишние queue submit и полноэкранные копии (`renderer/own/mod.rs`, `present`/`render_viewport`, стр. 302–358, 626–668; `mesh_pool.rs`, `seal`, стр. 242–250): отдельный submit + fullscreen-квад в `present`, два лишних submit + копии в `render_viewport` вместо аппаратного viewport, пустой submit в `MeshPool::seal` при каждом drop меша.
-
 ### G-14. Извлечение сцены (`RenderWorld`), инстансы, скиннинг, морфы и `motion`
 
 Статус: открыто.

@@ -897,6 +897,20 @@ impl Renderer {
         }
     }
 
+    /// Draws UI onto the back buffer and presents in a single command list and queue submit (backlog G-13.5).
+    pub fn draw_ui_and_present(&mut self, data: &UiDrawData, vsync: bool) {
+        match &mut self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.draw_ui_and_present(data, vsync),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.draw_ui_and_present(data, vsync),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.draw_ui_and_present(data, vsync),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.draw_ui_and_present(data, vsync),
+        }
+    }
+
     pub fn draw_ui_gamma(&mut self, data: &UiDrawData) {
         match &mut self.backend {
             #[cfg(windows)]

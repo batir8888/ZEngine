@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Range};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use glow::HasContext;
@@ -330,6 +330,14 @@ struct Fixed {
     stencil_reference: u32,
 }
 
+/// Cached WebGL VAO key for steady static-buffer draws with `base_vertex == 0 && first_instance == 0` (backlog G-13.4).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct VaoKey {
+    pipeline: u64,
+    buffers: SmallVec<[(u64, u64); 4]>,
+    index: Option<u64>,
+}
+
 /// What the context has bound, so a draw sets only what changed.
 struct Bound {
     program: Option<glow::Program>,
@@ -342,6 +350,7 @@ struct Bound {
     /// Per unit: the target, the texture there and the sampler.
     units: [(u32, Option<glow::Texture>, Option<glow::Sampler>); UNITS],
     blocks: [Option<(glow::Buffer, i32, i32)>; MAX_CB_SLOTS as usize],
+    vao: Option<glow::VertexArray>,
     attributes: [Option<Attribute>; ATTRIBUTES],
     enabled: u32,
     array_buffer: Option<glow::Buffer>,
@@ -360,6 +369,7 @@ impl Default for Bound {
             active_unit: u32::MAX,
             units: [(0, None, None); UNITS],
             blocks: [None; MAX_CB_SLOTS as usize],
+            vao: None,
             attributes: [None; ATTRIBUTES],
             enabled: 0,
             array_buffer: None,
@@ -372,13 +382,18 @@ impl Default for Bound {
 #[derive(Default)]
 struct Dead {
     textures: Vec<(u64, glow::Texture)>,
-    buffers: Vec<glow::Buffer>,
+    buffers: Vec<(u64, glow::Buffer)>,
     programs: Vec<glow::Program>,
+    pipelines: Vec<u64>,
 }
 
 /// The context's state behind one lock: lists play with it held.
 struct Ctx {
     bound: Bound,
+    /// Shared fallback VAO used for stream-uploaded vertices or non-zero base_vertex/first_instance.
+    default_vao: glow::VertexArray,
+    /// Cached VAOs keyed by pipeline + buffer IDs/offsets + index buffer ID (backlog G-13.4).
+    vaos: HashMap<VaoKey, glow::VertexArray>,
     sampler_ids: HashMap<SamplerDesc, u32>,
     samplers: Vec<(SamplerDesc, glow::Sampler)>,
     /// Linked programs by the hash of their stages' code, with the pipelines' count of them.
@@ -389,9 +404,11 @@ struct Ctx {
     draw_buffers: HashMap<glow::Framebuffer, u32>,
     /// Blank textures for units whose view is missing or of another kind, by target and sampler kind.
     blanks: HashMap<(u32, SamplerKind), glow::Texture>,
-    /// The buffers a list's constants and vertex data are uploaded to (re-specified by each list).
+    /// The buffers a list's constants and vertex data are uploaded to (grown geometrically, never reallocated per submit).
     constants: glow::Buffer,
+    constants_cap: usize,
     vertices: glow::Buffer,
+    vertices_cap: usize,
     /// Zeroes for constant buffers nothing was set for.
     zeros: glow::Buffer,
     /// Fences of the lists the GPU may not be done with, by value.
@@ -645,7 +662,24 @@ impl Inner {
                     gl.delete_texture(*t);
                 }
             }
-            for b in &dead.buffers {
+            if !dead.buffers.is_empty() || !dead.pipelines.is_empty() {
+                let dead_buf_ids: HashSet<u64> = dead.buffers.iter().map(|b| b.0).collect();
+                let dead_pipe_ids: HashSet<u64> = dead.pipelines.iter().copied().collect();
+                ctx.vaos.retain(|k, vao| {
+                    let gone = dead_pipe_ids.contains(&k.pipeline)
+                        || k.index.is_some_and(|id| dead_buf_ids.contains(&id))
+                        || k.buffers.iter().any(|(id, _)| dead_buf_ids.contains(id));
+                    if gone {
+                        if ctx.bound.vao == Some(*vao) {
+                            gl.bind_vertex_array(Some(ctx.default_vao));
+                            ctx.bound.vao = Some(ctx.default_vao);
+                        }
+                        gl.delete_vertex_array(*vao);
+                    }
+                    !gone
+                });
+            }
+            for (_, b) in &dead.buffers {
                 let bound = &mut ctx.bound;
                 for slot in &mut bound.blocks {
                     if slot.is_some_and(|s| s.0 == *b) {
@@ -683,6 +717,10 @@ impl Drop for Inner {
             for (_, s) in &ctx.samplers {
                 self.gl.delete_sampler(*s);
             }
+            for vao in ctx.vaos.values() {
+                self.gl.delete_vertex_array(*vao);
+            }
+            self.gl.delete_vertex_array(ctx.default_vao);
             for fb in ctx.framebuffers.values() {
                 self.gl.delete_framebuffer(*fb);
             }
@@ -797,7 +835,9 @@ impl Device {
                 submitted: AtomicU64::new(0),
                 done: AtomicU64::new(0),
                 ctx: Mutex::new(Ctx {
-                    bound: Bound::default(),
+                    bound: Bound { vao: Some(vao), ..Bound::default() },
+                    default_vao: vao,
+                    vaos: HashMap::new(),
                     sampler_ids: HashMap::new(),
                     samplers: Vec::new(),
                     programs: HashMap::new(),
@@ -805,7 +845,9 @@ impl Device {
                     draw_buffers: HashMap::new(),
                     blanks: HashMap::new(),
                     constants,
+                    constants_cap: 4,
                     vertices,
+                    vertices_cap: 4,
                     zeros,
                     fences: Vec::new(),
                 }),
@@ -894,6 +936,7 @@ impl Device {
             desc,
             stored,
             levels: Mutex::new(None),
+            has_custom_levels: AtomicBool::new(false),
             bytes,
         });
         let d = &shared.desc;
@@ -1015,7 +1058,14 @@ impl Device {
             depth: d.depth,
             stencil_reference: 0,
         };
-        let inner = PipelineInner { program, vertex: d.vertex.to_vec(), mode: topology(d.topology), fixed };
+        let inner = PipelineInner {
+            inner: self.inner.clone(),
+            id: self.inner.id(),
+            program,
+            vertex: d.vertex.to_vec(),
+            mode: topology(d.topology),
+            fixed,
+        };
         Ok(Pipeline { inner: Arc::new(inner) })
     }
 
@@ -1124,11 +1174,15 @@ impl Device {
         let index = usage.contains(BufferUsage::INDEX);
         let gl = &self.inner.gl;
         let mut ctx = self.inner.ctx.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: plain calls on the current context with a buffer just made. An index buffer is bound to the vertex
-        // array's index binding, which the next indexed draw sets again.
+        // SAFETY: plain calls on the current context with a buffer just made. An index buffer is bound to the active
+        // VAO's index binding, so switch to `default_vao` first to avoid mutating any cached VAO.
         let raw = unsafe {
             let raw = gl.create_buffer().map_err(|e| format!("WebGL 2: {e}"))?;
             let (target, hint) = if index {
+                if ctx.bound.vao != Some(ctx.default_vao) {
+                    gl.bind_vertex_array(Some(ctx.default_vao));
+                    ctx.bound.vao = Some(ctx.default_vao);
+                }
                 ctx.bound.index = Some(raw);
                 (glow::ELEMENT_ARRAY_BUFFER, glow::STATIC_DRAW)
             } else if usage.contains(BufferUsage::MAP_READ) {
@@ -1142,7 +1196,7 @@ impl Device {
             raw
         };
         self.inner.allocated_bytes.fetch_add(size, Ordering::Relaxed);
-        let inner = BufferInner { inner: self.inner.clone(), raw, size };
+        let inner = BufferInner { inner: self.inner.clone(), id: self.inner.id(), raw, size };
         Ok(Buffer { inner: Arc::new(inner), size, usage })
     }
 
@@ -1209,6 +1263,11 @@ impl Device {
     /// The GPU's time per frame is not measured on this backend (WebGPU measures it for dynamic resolution).
     pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
         None
+    }
+
+    /// Fence value of the most recently submitted command list (0 if none submitted yet).
+    pub fn last_submitted_fence(&self) -> u64 {
+        self.inner.submitted.load(Ordering::SeqCst)
     }
 
     /// Whether the GPU is done with the list of fence `value`.
@@ -1313,6 +1372,8 @@ struct TextureResource {
     stored: Format,
     /// The mips its views were last sampled through (`TEXTURE_BASE_LEVEL`, `TEXTURE_MAX_LEVEL`); None: all.
     levels: Mutex<Option<Range<u32>>>,
+    /// True once a sub-mip view changed `TEXTURE_BASE_LEVEL`/`TEXTURE_MAX_LEVEL` (avoids locking `levels` per draw).
+    has_custom_levels: AtomicBool,
     bytes: u64,
 }
 
@@ -1394,6 +1455,11 @@ impl Swapchain {
         self.back.as_ref().expect("a swap chain with buffers")
     }
 
+    /// WebGL stores the back buffer as sRGB while the canvas target is linear RGBA8; blit via the UI shader to encode.
+    pub fn can_copy_to_back_buffer(&self) -> bool {
+        false
+    }
+
     /// The size of the buffers, or the size they are about to get.
     pub fn size(&self) -> (u32, u32) {
         self.wanted.unwrap_or_else(|| {
@@ -1448,10 +1514,18 @@ impl Drop for Linked {
 }
 
 struct PipelineInner {
+    inner: Arc<Inner>,
+    id: u64,
     program: Arc<Linked>,
     vertex: Vec<VertexBufferLayout>,
     mode: u32,
     fixed: Fixed,
+}
+
+impl Drop for PipelineInner {
+    fn drop(&mut self) {
+        self.inner.dead.lock().unwrap_or_else(|e| e.into_inner()).pipelines.push(self.id);
+    }
 }
 
 /// A program with fixed-function state ([`Device::create_render_pipeline`]).
@@ -1524,6 +1598,7 @@ pub struct AccelStructure {
 
 struct BufferInner {
     inner: Arc<Inner>,
+    id: u64,
     raw: glow::Buffer,
     size: u64,
 }
@@ -1531,7 +1606,7 @@ struct BufferInner {
 impl Drop for BufferInner {
     fn drop(&mut self) {
         self.inner.allocated_bytes.fetch_sub(self.size, Ordering::Relaxed);
-        self.inner.dead.lock().unwrap_or_else(|e| e.into_inner()).buffers.push(self.raw);
+        self.inner.dead.lock().unwrap_or_else(|e| e.into_inner()).buffers.push((self.id, self.raw));
     }
 }
 
@@ -1953,19 +2028,19 @@ impl CommandList {
     }
 }
 
-/// What the commands played so far have set.
+/// What the commands played so far have set, borrowing slices directly from the list without cloning (backlog G-13.4).
 #[derive(Default)]
-struct Logical {
-    colors: Vec<Arc<ViewInner>>,
-    depth: Option<Arc<ViewInner>>,
+struct Logical<'a> {
+    colors: &'a [Arc<ViewInner>],
+    depth: Option<&'a ViewInner>,
     /// Cached framebuffer for `(colors, depth)` at layer 0; invalidated by `Cmd::Targets`.
     fb: Option<glow::Framebuffer>,
-    pipeline: Option<Arc<PipelineInner>>,
-    constants: [Option<Source>; MAX_CB_SLOTS as usize],
-    textures: Vec<Option<Arc<ViewInner>>>,
-    samplers: Vec<u32>,
-    vertex: Vec<Option<Source>>,
-    index: Option<(Arc<BufferInner>, u64, bool)>,
+    pipeline: Option<&'a PipelineInner>,
+    constants: [Option<&'a Source>; MAX_CB_SLOTS as usize],
+    textures: &'a [Option<Arc<ViewInner>>],
+    samplers: &'a [u32],
+    vertex: SmallVec<[Option<&'a Source>; 8]>,
+    index: Option<(&'a BufferInner, u64, bool)>,
     stencil: u32,
     viewport: [i32; 4],
     depth_range: [f32; 2],
@@ -1977,7 +2052,7 @@ struct Player<'a> {
     i: &'a Inner,
     ctx: &'a mut Ctx,
     list: &'a CommandList,
-    state: Logical,
+    state: Logical<'a>,
 }
 
 impl<'a> Player<'a> {
@@ -1987,17 +2062,27 @@ impl<'a> Player<'a> {
 
     fn play(mut self) -> Result<(), String> {
         let gl = &self.i.gl;
-        // SAFETY: plain calls on the current context; the uploads re-specify the context's own stream buffers.
+        // SAFETY: plain calls on the current context; stream buffers grow geometrically to avoid per-submit reallocs.
         unsafe {
             if !self.list.constants.is_empty() {
-                let need = (self.list.constants.len() + CHUNK_TAIL) as i32;
+                let need = self.list.constants.len() + CHUNK_TAIL;
                 gl.bind_buffer(glow::UNIFORM_BUFFER, Some(self.ctx.constants));
-                gl.buffer_data_size(glow::UNIFORM_BUFFER, need, glow::STREAM_DRAW);
+                if need > self.ctx.constants_cap {
+                    let cap = need.next_power_of_two();
+                    gl.buffer_data_size(glow::UNIFORM_BUFFER, cap as i32, glow::STREAM_DRAW);
+                    self.ctx.constants_cap = cap;
+                }
                 gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, &self.list.constants);
             }
             if !self.list.vertices.is_empty() {
+                let need = self.list.vertices.len();
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.ctx.vertices));
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &self.list.vertices, glow::STREAM_DRAW);
+                if need > self.ctx.vertices_cap {
+                    let cap = need.next_power_of_two();
+                    gl.buffer_data_size(glow::ARRAY_BUFFER, cap as i32, glow::STREAM_DRAW);
+                    self.ctx.vertices_cap = cap;
+                }
+                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, &self.list.vertices);
                 self.ctx.bound.array_buffer = Some(self.ctx.vertices);
             }
         }
@@ -2015,7 +2100,7 @@ impl<'a> Player<'a> {
         Ok(())
     }
 
-    fn command(&mut self, cmd: &Cmd) -> Result<(), String> {
+    fn command(&mut self, cmd: &'a Cmd) -> Result<(), String> {
         let (i, list) = (self.i, self.list);
         let gl = &i.gl;
         let s = &mut self.state;
@@ -2023,27 +2108,27 @@ impl<'a> Player<'a> {
             Cmd::Clear(v, rgba) => self.clear_color(v, *rgba),
             Cmd::ClearDepth(v, depth, stencil) => self.clear_depth(v, *depth, *stencil),
             Cmd::Targets(colors, depth) => {
-                s.colors = colors.clone();
-                s.depth = depth.clone();
+                s.colors = colors.as_slice();
+                s.depth = depth.as_deref();
                 s.fb = None;
-                let first = colors.first().or(depth.as_ref());
+                let first = colors.first().map(|v| &**v).or(s.depth);
                 let (w, h) = first.map_or((1, 1), |v| v.texture.desc.mip_size(v.mips.start));
                 s.viewport = [0, 0, w as i32, h as i32];
                 s.depth_range = [0.0, 1.0];
                 s.scissor = [0, 0, w as i32, h as i32];
             }
-            Cmd::Pipeline(p) => s.pipeline = Some(p.clone()),
-            Cmd::Constants(slot, source) => s.constants[*slot as usize] = Some(source.clone()),
-            Cmd::Textures(views) => s.textures = views.clone(),
-            Cmd::Samplers(ids) => s.samplers = ids.clone(),
+            Cmd::Pipeline(p) => s.pipeline = Some(p),
+            Cmd::Constants(slot, source) => s.constants[*slot as usize] = Some(source),
+            Cmd::Textures(views) => s.textures = views.as_slice(),
+            Cmd::Samplers(ids) => s.samplers = ids.as_slice(),
             Cmd::Vertex(slot, source) => {
                 let slot = *slot as usize;
                 if s.vertex.len() <= slot {
                     s.vertex.resize(slot + 1, None);
                 }
-                s.vertex[slot] = Some(source.clone());
+                s.vertex[slot] = Some(source);
             }
-            Cmd::Index(b, offset, wide) => s.index = Some((b.clone(), *offset, *wide)),
+            Cmd::Index(b, offset, wide) => s.index = Some((b, *offset, *wide)),
             Cmd::Stencil(reference) => s.stencil = *reference,
             Cmd::Scissor([x, y, w, h]) => s.scissor = [*x as i32, *y as i32, *w as i32, *h as i32],
             Cmd::Viewport([x, y, w, h], range) => {
@@ -2106,7 +2191,7 @@ impl<'a> Player<'a> {
             return fb;
         }
         let at = |v: &ViewInner| v.attach(v.layers.start);
-        let key = (self.state.colors.iter().map(|v| at(v)).collect(), self.state.depth.as_deref().map(at));
+        let key = (self.state.colors.iter().map(|v| at(v)).collect(), self.state.depth.map(at));
         let fb = self.i.bind_framebuffer(self.ctx, key);
         self.state.fb = Some(fb);
         fb
@@ -2284,12 +2369,20 @@ impl<'a> Player<'a> {
         first_instance: u32,
         indexed: bool,
     ) -> Result<(), String> {
-        let Some(p) = self.state.pipeline.clone() else {
+        let Some(p) = self.state.pipeline else {
             return Err("WebGL 2: a draw without a pipeline".into());
         };
         if self.state.colors.is_empty() && self.state.depth.is_none() {
             return Err("WebGL 2: a draw without targets".into());
         }
+        let idx_buf = if indexed {
+            let Some((buffer, offset, wide)) = self.state.index else {
+                return Err("WebGL 2: an indexed draw without an index buffer".into());
+            };
+            Some((buffer, offset, wide))
+        } else {
+            None
+        };
         let fb = self.target_framebuffer();
         let i = self.i;
         let gl = &i.gl;
@@ -2324,17 +2417,79 @@ impl<'a> Player<'a> {
             }
             self.blocks(linked);
             self.units(linked);
-            self.attributes(&p, base_vertex, first_instance)?;
-            if indexed {
-                let Some((buffer, offset, wide)) = self.state.index.as_ref() else {
-                    return Err("WebGL 2: an indexed draw without an index buffer".into());
-                };
-                if self.ctx.bound.index != Some(buffer.raw) {
+            // Use a cached VAO for static buffer draws with base_vertex == 0 && first_instance == 0 (backlog G-13.4).
+            let cached_vao = base_vertex == 0
+                && first_instance == 0
+                && !p.vertex.is_empty()
+                && (0..p.vertex.len())
+                    .all(|slot| matches!(self.state.vertex.get(slot), Some(Some(Source::Buffer(..)))));
+            if cached_vao {
+                let mut buffers: SmallVec<[(u64, u64); 4]> = SmallVec::with_capacity(p.vertex.len());
+                for slot in 0..p.vertex.len() {
+                    if let Some(Some(Source::Buffer(buf, off))) = self.state.vertex.get(slot) {
+                        buffers.push((buf.id, *off));
+                    }
+                }
+                let key = VaoKey { pipeline: p.id, buffers, index: idx_buf.map(|(buf, _, _)| buf.id) };
+                if let Some(&vao) = self.ctx.vaos.get(&key) {
+                    if self.ctx.bound.vao != Some(vao) {
+                        gl.bind_vertex_array(Some(vao));
+                        self.ctx.bound.vao = Some(vao);
+                    }
+                } else {
+                    if self.ctx.vaos.len() >= 512 {
+                        gl.bind_vertex_array(Some(self.ctx.default_vao));
+                        self.ctx.bound.vao = Some(self.ctx.default_vao);
+                        for vao in self.ctx.vaos.drain().map(|(_, v)| v) {
+                            gl.delete_vertex_array(vao);
+                        }
+                    }
+                    let vao = gl.create_vertex_array().map_err(|e| format!("WebGL 2: {e}"))?;
+                    gl.bind_vertex_array(Some(vao));
+                    self.ctx.bound.vao = Some(vao);
+                    for (slot, layout) in p.vertex.iter().enumerate() {
+                        let Some(Some(Source::Buffer(buf, offset))) = self.state.vertex.get(slot) else {
+                            continue;
+                        };
+                        if self.ctx.bound.array_buffer != Some(buf.raw) {
+                            gl.bind_buffer(glow::ARRAY_BUFFER, Some(buf.raw));
+                            self.ctx.bound.array_buffer = Some(buf.raw);
+                        }
+                        for a in &layout.attributes {
+                            let (size, ty, integer) = vertex_format(a.format);
+                            let at = (*offset + a.offset as u64) as i32;
+                            if integer {
+                                gl.vertex_attrib_pointer_i32(a.location, size, ty, layout.stride as i32, at);
+                            } else {
+                                gl.vertex_attrib_pointer_f32(a.location, size, ty, false, layout.stride as i32, at);
+                            }
+                            if layout.instance {
+                                gl.vertex_attrib_divisor(a.location, 1);
+                            }
+                            gl.enable_vertex_attrib_array(a.location);
+                        }
+                    }
+                    if let Some((buf, _, _)) = idx_buf {
+                        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buf.raw));
+                    }
+                    self.ctx.vaos.insert(key, vao);
+                }
+            } else {
+                if self.ctx.bound.vao != Some(self.ctx.default_vao) {
+                    gl.bind_vertex_array(Some(self.ctx.default_vao));
+                    self.ctx.bound.vao = Some(self.ctx.default_vao);
+                }
+                self.attributes(p, base_vertex, first_instance)?;
+                if let Some((buffer, _, _)) = idx_buf
+                    && self.ctx.bound.index != Some(buffer.raw)
+                {
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer.raw));
                     self.ctx.bound.index = Some(buffer.raw);
                 }
-                let (ty, size) = if *wide { (glow::UNSIGNED_INT, 4) } else { (glow::UNSIGNED_SHORT, 2) };
-                let at = *offset + first as u64 * size;
+            }
+            if let Some((_, offset, wide)) = idx_buf {
+                let (ty, size) = if wide { (glow::UNSIGNED_INT, 4) } else { (glow::UNSIGNED_SHORT, 2) };
+                let at = offset + first as u64 * size;
                 gl.draw_elements_instanced(p.mode, count as i32, ty, at as i32, instances as i32);
             } else {
                 gl.draw_arrays_instanced(p.mode, first as i32, count as i32, instances as i32);
@@ -2421,8 +2576,8 @@ impl<'a> Player<'a> {
     fn units(&mut self, linked: &Linked) {
         let i = self.i;
         let gl = &i.gl;
-        let colors = &self.state.colors;
-        let depth = self.state.depth.as_deref();
+        let colors = self.state.colors;
+        let depth = self.state.depth;
         for (unit, u) in linked.units.iter().enumerate() {
             let target = dim_target(u.dim);
             let view = self.state.textures.get(u.texture as usize).and_then(|v| v.as_deref());
@@ -2488,13 +2643,16 @@ impl<'a> Player<'a> {
                 if let Some(v) = &view {
                     let t = &v.texture;
                     let whole = v.mips.start == 0 && v.mips.end == t.desc.mips;
-                    let want = if whole { None } else { Some(v.mips.clone()) };
-                    let mut levels = t.levels.lock().unwrap_or_else(|e| e.into_inner());
-                    if *levels != want {
-                        i.unit(self.ctx, unit);
-                        gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, v.mips.start as i32);
-                        gl.tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, v.mips.end as i32 - 1);
-                        *levels = want;
+                    if !whole || t.has_custom_levels.load(Ordering::Acquire) {
+                        let want = if whole { None } else { Some(v.mips.clone()) };
+                        let mut levels = t.levels.lock().unwrap_or_else(|e| e.into_inner());
+                        if *levels != want {
+                            i.unit(self.ctx, unit);
+                            gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, v.mips.start as i32);
+                            gl.tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, v.mips.end as i32 - 1);
+                            *levels = want;
+                            t.has_custom_levels.store(!whole, Ordering::Release);
+                        }
                     }
                 }
                 if bound.2 != Some(sampler) {

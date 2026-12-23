@@ -237,15 +237,22 @@ impl<B: OwnBackend> MeshPool<B> {
         })
     }
 
-    /// Tags the ranges of meshes dropped so far with a fence the GPU reaches after every list submitted before (an
-    /// empty list's): call it when no list that could draw them is still being recorded.
+    /// Tags the ranges of meshes dropped so far with the device's last submitted fence value so no empty
+    /// command list is submitted: call it when no list that could draw them is still being recorded.
     pub fn seal(&self, device: &B::Device) -> Result<(), String> {
-        let pending = std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).pending);
-        if pending.is_empty() {
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.pending.is_empty() {
             return Ok(());
         }
-        let fence = device.submit(device.command_list()?)?;
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).sealed.push((fence, pending));
+        let pending = std::mem::take(&mut pool.pending);
+        let fence = device.last_submitted_fence();
+        if device.reached(fence) {
+            for r in pending {
+                pool.give(r);
+            }
+        } else {
+            pool.sealed.push((fence, pending));
+        }
         Ok(())
     }
 }

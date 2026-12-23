@@ -52,6 +52,8 @@ pub struct RenderFrameResult {
     pub lod_feedback: Vec<(ObjectId, f32, i32)>,
     pub gpu_time: Option<(f32, u32)>,
     pub stats: RendererStats,
+    pub gpu_memory_mb: f64,
+    pub vram_budget_mb: f64,
     pub resolution: [u32; 2],
     pub readback: Option<Vec<u8>>,
     pub completed_shots: Vec<CompletedShot>,
@@ -317,7 +319,11 @@ fn execute_frame(state: &mut RenderThreadState, job: RenderFrameJob) -> RenderFr
         renderer.put_low_res(low);
     }
 
-    renderer.draw_ui(&job.ui, target);
+    let merged_ui_present =
+        job.use_backbuffer && job.present_vsync.is_some() && !job.readback_now && job.async_shots.is_empty();
+    if !merged_ui_present {
+        renderer.draw_ui(&job.ui, target);
+    }
 
     let readback = if job.readback_now {
         renderer.readback_rgba(target)
@@ -347,14 +353,22 @@ fn execute_frame(state: &mut RenderThreadState, job: RenderFrameJob) -> RenderFr
         std::mem::swap(renderer.backbuffer(), target);
     }
     if let Some(vsync) = job.present_vsync {
-        renderer.present(vsync);
+        if merged_ui_present {
+            renderer.draw_ui_and_present(&job.ui, vsync);
+        } else {
+            renderer.present(vsync);
+        }
     }
+    let gpu_memory_mb = renderer.gpu_memory_mb();
+    let vram_budget_mb = renderer.vram_budget_mb();
     zengine_platform::profiler::flush_current_thread();
 
     RenderFrameResult {
         lod_feedback,
         gpu_time,
         stats: *renderer.stats(),
+        gpu_memory_mb,
+        vram_budget_mb,
         resolution,
         readback,
         completed_shots,

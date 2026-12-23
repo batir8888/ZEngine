@@ -14,8 +14,10 @@
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, Range};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use smallvec::SmallVec;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::*;
@@ -1224,6 +1226,7 @@ impl Device {
         let shared = Arc::new(TextureResource {
             resource,
             states: Mutex::new(vec![state; subresources as usize]),
+            all_shader_read: AtomicBool::new(state == SHADER_READ),
             planes: if desc.format.has_stencil() { 2 } else { 1 },
             desc,
             _device: self.inner.clone(),
@@ -1824,10 +1827,15 @@ impl Device {
                 strides: Vec::new(),
                 ring_end: 0,
                 last_srvs: [Vec::new(), Vec::new()],
+                last_uavs: [Vec::new(), Vec::new()],
                 last_samplers: [(0, [0; SAMPLER_SLOTS as usize]); 2],
                 buffer_states: zengine_core::FastMap::default(),
                 vertex_buffers: Vec::new(),
                 vertex_dirty: false,
+                last_index: None,
+                last_stencil: 0,
+                pending_barriers: Vec::new(),
+                pending_barrier_keys: SmallVec::new(),
                 storage: [false; 2],
                 uav_written: false,
             })
@@ -1835,9 +1843,10 @@ impl Device {
     }
 
     /// Closes `list` and queues it; the returned fence value is reached when the GPU is done with it.
-    pub fn submit(&self, list: CommandList) -> Result<u64, String> {
+    pub fn submit(&self, mut list: CommandList) -> Result<u64, String> {
         let i = &self.inner;
         i.retire();
+        list.flush_barriers();
         // SAFETY: what the list uses stays alive in `in_flight` until the fence passes the value signalled after it.
         unsafe {
             check("closing a command list", list.list.Close())?;
@@ -1874,6 +1883,11 @@ impl Device {
     /// The GPU's time per frame is not measured on this backend (WebGPU measures it for dynamic resolution).
     pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
         None
+    }
+
+    /// Fence value of the most recently submitted command list (0 if none submitted yet).
+    pub fn last_submitted_fence(&self) -> u64 {
+        self.inner.signalled.load(Ordering::SeqCst)
     }
 
     /// Whether the GPU has reached fence `value` (of [`Device::submit`]), without waiting.
@@ -1944,6 +1958,7 @@ impl Device {
             list.transition_range(tex, v.mips.start..v.mips.start + 1, v.layers.start..v.layers.start + 1, {
                 D3D12_RESOURCE_STATE_COPY_SOURCE
             });
+            list.flush_barriers();
             let dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: borrowed(&buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -2041,6 +2056,8 @@ struct TextureResource {
     desc: TextureDesc,
     /// By subresource: mip + layer * mips (3D textures: by mip).
     states: Mutex<Vec<D3D12_RESOURCE_STATES>>,
+    /// True when every subresource is in [`SHADER_READ`]: skips locking `states` for read-only textures (backlog G-13.3).
+    all_shader_read: AtomicBool,
     /// Depth and stencil are two planes, moved together.
     planes: u32,
     _device: Arc<Inner>,
@@ -2118,6 +2135,11 @@ impl Swapchain {
     pub fn back_buffer(&self) -> &Texture {
         // SAFETY: reading the chain's index.
         &self.buffers[unsafe { self.chain.GetCurrentBackBufferIndex() } as usize]
+    }
+
+    /// DXGI flip-model back buffers accept `CopyTextureRegion` directly when format and size match.
+    pub fn can_copy_to_back_buffer(&self) -> bool {
+        true
     }
 
     /// The size of the buffers.
@@ -2284,6 +2306,8 @@ pub struct CommandList {
     ring_end: u64,
     /// The last texture table of draws and of dispatches, to reuse it.
     last_srvs: [Vec<[u64; 4]>; 2],
+    /// The last storage table of draws and of dispatches, to reuse it.
+    last_uavs: [Vec<[u64; 4]>; 2],
     /// The last sampler table of draws and of dispatches (count, ids).
     last_samplers: [(usize, [u32; SAMPLER_SLOTS as usize]); 2],
     /// Buffers decay to the common state when a list ends, so each list tracks them from there.
@@ -2291,6 +2315,13 @@ pub struct CommandList {
     /// Address and size of each vertex buffer slot, set before the next draw when `vertex_dirty`.
     vertex_buffers: Vec<Option<(u64, u32)>>,
     vertex_dirty: bool,
+    /// Last bound index buffer `(address, size, wide)` for dirty filtering.
+    last_index: Option<(u64, u32, bool)>,
+    /// Last set stencil reference (D3D12 defaults to 0 on reset).
+    last_stencil: u32,
+    /// Batched resource barriers flushed together before the next GPU command (backlog G-13.3).
+    pending_barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    pending_barrier_keys: SmallVec<[usize; 16]>,
     /// Storage is bound for draws, for dispatches.
     storage: [bool; 2],
     /// A draw or dispatch with storage ran since the last UAV barrier.
@@ -2300,6 +2331,17 @@ pub struct CommandList {
 }
 
 impl CommandList {
+    /// Emits all batched resource barriers in one `ResourceBarrier` call.
+    #[inline]
+    fn flush_barriers(&mut self) {
+        if !self.pending_barriers.is_empty() {
+            // SAFETY: all queued barriers borrow resources retained by this list.
+            unsafe { self.list.ResourceBarrier(&self.pending_barriers) };
+            self.pending_barriers.clear();
+            self.pending_barrier_keys.clear();
+        }
+    }
+
     /// Moves every subresource of `v` into state `to`.
     fn transition(&mut self, v: &View, to: D3D12_RESOURCE_STATES) {
         let (mips, layers) = (v.mips.clone(), v.layers.clone());
@@ -2314,15 +2356,30 @@ impl CommandList {
         layers: Range<u32>,
         to: D3D12_RESOURCE_STATES,
     ) {
+        if to == SHADER_READ && tex.all_shader_read.load(Ordering::Acquire) {
+            self.retain_texture(tex);
+            return;
+        }
+        let tex_key = tex.resource.as_raw() as usize;
         let mut states = tex.states.lock().unwrap_or_else(|e| e.into_inner());
-        let mut barriers = Vec::new();
-        if states.iter().all(|&s| s == states[0]) && mips.len() as u32 == tex.desc.mips && {
-            tex.desc.dimension == Dimension::D3 || layers.len() as u32 == tex.desc.layers
-        } {
+        let whole = mips.len() as u32 == tex.desc.mips
+            && (tex.desc.dimension == Dimension::D3 || layers.len() as u32 == tex.desc.layers);
+        let mut pushed = false;
+        if whole && states.iter().all(|&s| s == states[0]) {
             if states[0] != to {
-                barriers.push(transition(&tex.resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, states[0], to));
+                if self.pending_barrier_keys.contains(&tex_key) {
+                    self.flush_barriers();
+                }
+                self.pending_barriers.push(transition(
+                    &tex.resource,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    states[0],
+                    to,
+                ));
                 states.iter_mut().for_each(|s| *s = to);
+                pushed = true;
             }
+            tex.all_shader_read.store(to == SHADER_READ, Ordering::Release);
         } else {
             let per_plane = states.len() as u32;
             for layer in layers {
@@ -2330,18 +2387,23 @@ impl CommandList {
                     let sub = tex.subresource(mip, layer);
                     let from = std::mem::replace(&mut states[sub as usize], to);
                     if from != to {
-                        for plane in 0..tex.planes {
-                            barriers.push(transition(&tex.resource, sub + plane * per_plane, from, to));
+                        if !pushed && self.pending_barrier_keys.contains(&tex_key) {
+                            self.flush_barriers();
                         }
+                        for plane in 0..tex.planes {
+                            self.pending_barriers.push(transition(&tex.resource, sub + plane * per_plane, from, to));
+                        }
+                        pushed = true;
                     }
                 }
             }
-        }
-        if !barriers.is_empty() {
-            // SAFETY: the barriers borrow a resource the list keeps alive.
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            let all_read = to == SHADER_READ && states.iter().all(|&s| s == SHADER_READ);
+            tex.all_shader_read.store(all_read, Ordering::Release);
         }
         drop(states);
+        if pushed {
+            self.pending_barrier_keys.push(tex_key);
+        }
         self.retain_texture(tex);
     }
 
@@ -2353,7 +2415,7 @@ impl CommandList {
 
     /// Transitions `v` to shader-read state and keeps its texture and bindless slot alive until GPU completion.
     pub fn use_texture(&mut self, v: &View) {
-        self.transition(v, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        self.transition(v, SHADER_READ);
         if v.bindless_slot.load(Ordering::Acquire) != u32::MAX
             && let Some(slot) = v.bindless_guard.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned()
             && !self.bindless_slots.last().is_some_and(|s| Arc::ptr_eq(s, &slot))
@@ -2366,6 +2428,7 @@ impl CommandList {
     pub fn clear(&mut self, v: &View, rgba: [f32; 4]) {
         let rtv = v.target.as_ref().expect("a render target view").handle;
         self.transition(v, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        self.flush_barriers();
         // SAFETY: the view belongs to `v`, which is in the render target state.
         unsafe { self.list.ClearRenderTargetView(rtv, &rgba, None) };
     }
@@ -2374,6 +2437,7 @@ impl CommandList {
     pub fn clear_depth(&mut self, v: &View, depth: f32, stencil: u8) {
         let dsv = v.target.as_ref().expect("a depth-stencil view").handle;
         self.transition(v, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        self.flush_barriers();
         let mut flags = D3D12_CLEAR_FLAG_DEPTH;
         if v.desc().format.has_stencil() {
             flags |= D3D12_CLEAR_FLAG_STENCIL;
@@ -2391,9 +2455,10 @@ impl CommandList {
     /// The next draws go to `colors` and `depth` (views of one mip each, of one size), with the viewport and scissor
     /// covering them.
     pub fn set_targets(&mut self, colors: &[&View], depth: Option<&View>) {
-        let mut rtvs = Vec::with_capacity(colors.len());
-        for &v in colors {
-            rtvs.push(v.target.as_ref().expect("a render target view").handle);
+        assert!(colors.len() <= 8, "{} colour targets", colors.len());
+        let mut rtvs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+        for (dst, &v) in rtvs.iter_mut().zip(colors) {
+            *dst = v.target.as_ref().expect("a render target view").handle;
             self.transition(v, D3D12_RESOURCE_STATE_RENDER_TARGET);
         }
         let dsv = depth.map(|v| {
@@ -2409,10 +2474,10 @@ impl CommandList {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        // SAFETY: the views belong to targets in the right states, kept by the list.
+        // SAFETY: the views belong to targets whose transitions flush before the next clear/draw.
         unsafe {
             self.list.OMSetRenderTargets(
-                rtvs.len() as u32,
+                colors.len() as u32,
                 Some(rtvs.as_ptr()),
                 false,
                 dsv.as_ref().map(|d| d as *const _),
@@ -2499,16 +2564,22 @@ impl CommandList {
     /// Texture registers `t0..` of the next draws read `views` (None: nothing there). Each view moves to the
     /// shader-read state.
     pub fn set_textures(&mut self, views: &[Option<&View>]) -> Result<(), String> {
-        let binds: Vec<Bind> = views.iter().map(|v| v.map_or(Bind::None, Bind::Texture)).collect();
-        self.set_resources(&binds)
+        assert!(views.len() as u32 <= SRV_SLOTS, "{} textures", views.len());
+        let mut binds = [Bind::None; SRV_SLOTS as usize];
+        for (dst, v) in binds.iter_mut().zip(views) {
+            if let Some(v) = v {
+                *dst = Bind::Texture(v);
+            }
+        }
+        self.set_resources(&binds[..views.len()])
     }
 
     /// Registers `t0..` of the next draws or dispatches: textures and buffers moved to the shader-read state.
     pub fn set_resources(&mut self, binds: &[Bind]) -> Result<(), String> {
         assert!(binds.len() as u32 <= SRV_SLOTS, "{} resources", binds.len());
-        let mut key = [[0u64; 4]; SRV_SLOTS as usize];
-        for (slot, b) in key.iter_mut().zip(binds) {
-            *slot = match *b {
+        let mut key: SmallVec<[[u64; 4]; 64]> = SmallVec::with_capacity(binds.len());
+        for b in binds {
+            key.push(match *b {
                 Bind::None => [0; 4],
                 Bind::Texture(v) => {
                     self.transition(v, SHADER_READ);
@@ -2522,17 +2593,16 @@ impl CommandList {
                     self.keep.push(Keep::of(a.resource.clone()));
                     [a.address(), 0, 0, u64::MAX]
                 }
-            };
+            });
         }
-        let slice = &key[..binds.len()];
         let comp = self.compute as usize;
-        if slice == self.last_srvs[comp].as_slice() {
+        if key.as_slice() == self.last_srvs[comp].as_slice() {
             return Ok(());
         }
         let table = self.table(binds, SRV_SLOTS, false)?;
         self.root_table(ROOT_SRV, table);
         self.last_srvs[comp].clear();
-        self.last_srvs[comp].extend_from_slice(slice);
+        self.last_srvs[comp].extend_from_slice(&key);
         Ok(())
     }
 
@@ -2547,16 +2617,29 @@ impl CommandList {
     /// [`Self::set_storage`] for writes that may happen in any order: later draws and dispatches do not wait for them.
     pub fn set_unordered_storage(&mut self, binds: &[Bind]) -> Result<(), String> {
         assert!(binds.len() as u32 <= UAV_SLOTS, "{} storage bindings", binds.len());
+        let mut key: SmallVec<[[u64; 4]; UAV_SLOTS as usize]> = SmallVec::with_capacity(binds.len());
         for b in binds {
-            match *b {
-                Bind::None => {}
-                Bind::Texture(v) => self.transition(v, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                Bind::Buffer(buf, _) => self.transition_buffer(buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            key.push(match *b {
+                Bind::None => [0; 4],
+                Bind::Texture(v) => {
+                    self.transition(v, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    [v.uav.as_ref().expect("a storage texture").handle.ptr as u64, 0, 0, 0]
+                }
+                Bind::Buffer(buf, r) => {
+                    self.transition_buffer(buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    [buf.key() as u64, r.offset, r.size, r.stride as u64 + 1]
+                }
                 Bind::Accel(_) => return Err("an acceleration structure is not storage".into()),
-            }
+            });
+        }
+        let comp = self.compute as usize;
+        if key.as_slice() == self.last_uavs[comp].as_slice() {
+            return Ok(());
         }
         let table = self.table(binds, UAV_SLOTS, true)?;
         self.root_table(ROOT_UAV, table);
+        self.last_uavs[comp].clear();
+        self.last_uavs[comp].extend_from_slice(&key);
         Ok(())
     }
 
@@ -2653,19 +2736,24 @@ impl CommandList {
             self.keep.push(Keep::of(b.resource.clone()));
             return;
         }
-        match self.buffer_states.insert(b.key(), to) {
+        let key = b.key();
+        match self.buffer_states.insert(key, to) {
             None => {
                 self.keep.push(Keep::of(b.resource.clone()));
                 if to != D3D12_RESOURCE_STATE_COMMON {
-                    let barrier = transition(&b.resource, 0, D3D12_RESOURCE_STATE_COMMON, to);
-                    // SAFETY: the barrier borrows a buffer the list keeps.
-                    unsafe { self.list.ResourceBarrier(&[barrier]) };
+                    if self.pending_barrier_keys.contains(&key) {
+                        self.flush_barriers();
+                    }
+                    self.pending_barriers.push(transition(&b.resource, 0, D3D12_RESOURCE_STATE_COMMON, to));
+                    self.pending_barrier_keys.push(key);
                 }
             }
             Some(from) if from != to => {
-                let barrier = transition(&b.resource, 0, from, to);
-                // SAFETY: as above.
-                unsafe { self.list.ResourceBarrier(&[barrier]) };
+                if self.pending_barrier_keys.contains(&key) {
+                    self.flush_barriers();
+                }
+                self.pending_barriers.push(transition(&b.resource, 0, from, to));
+                self.pending_barrier_keys.push(key);
             }
             Some(_) => {}
         }
@@ -2693,16 +2781,26 @@ impl CommandList {
         if self.vertex_buffers.len() <= slot {
             self.vertex_buffers.resize(slot + 1, None);
         }
-        self.vertex_buffers[slot] = Some((address, size));
-        self.vertex_dirty = true;
+        let want = Some((address, size));
+        if self.vertex_buffers[slot] != want {
+            self.vertex_buffers[slot] = want;
+            self.vertex_dirty = true;
+        }
     }
 
     /// The index buffer of the next indexed draws: `b` from `offset`, 32-bit indices or 16-bit.
     pub fn set_index_buffer(&mut self, b: &Buffer, offset: u64, wide: bool) {
         self.transition_buffer(b, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        let addr = b.address() + offset;
+        let size = (b.size - offset) as u32;
+        let key = Some((addr, size, wide));
+        if self.last_index == key {
+            return;
+        }
+        self.last_index = key;
         let view = D3D12_INDEX_BUFFER_VIEW {
-            BufferLocation: b.address() + offset,
-            SizeInBytes: (b.size - offset) as u32,
+            BufferLocation: addr,
+            SizeInBytes: size,
             Format: if wide { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_R16_UINT },
         };
         // SAFETY: the view points into a buffer the list keeps.
@@ -2711,6 +2809,10 @@ impl CommandList {
 
     /// The stencil reference value of the next draws.
     pub fn set_stencil_reference(&mut self, reference: u32) {
+        if self.last_stencil == reference {
+            return;
+        }
+        self.last_stencil = reference;
         // SAFETY: plain state call.
         unsafe { self.list.OMSetStencilRef(reference) };
     }
@@ -2745,6 +2847,7 @@ impl CommandList {
         // SAFETY: the space holds `data.len()` bytes; the GPU reads it only after the list is submitted.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
         self.transition_buffer(b, D3D12_RESOURCE_STATE_COPY_DEST);
+        self.flush_barriers();
         // SAFETY: both buffers are kept by the list; the ranges lie inside them.
         unsafe { self.list.CopyBufferRegion(&b.resource, offset, &upload, at, data.len() as u64) };
         Ok(())
@@ -2759,6 +2862,7 @@ impl CommandList {
         // SAFETY: the upload slice holds `size` bytes; the GPU reads it only after submission.
         unsafe { std::ptr::write_bytes(dst, 0, size as usize) };
         self.transition_buffer(b, D3D12_RESOURCE_STATE_COPY_DEST);
+        self.flush_barriers();
         // SAFETY: both buffers are kept by the list; ranges lie inside them.
         unsafe { self.list.CopyBufferRegion(&b.resource, offset, &upload, at, size) };
         Ok(())
@@ -2766,7 +2870,7 @@ impl CommandList {
 
     /// Begins a PIX / RenderDoc / Nsight debug event region on the command list.
     pub fn begin_debug_event(&mut self, name: &str) {
-        const PIX_EVENT_ANSI_VERSION: u32 = 2;
+        const PIX_EVENT_ANSI_VERSION: u32 = 1;
         if let Ok(c) = std::ffi::CString::new(name) {
             let bytes = c.as_bytes_with_nul();
             // SAFETY: valid NUL-terminated string kept alive for the call.
@@ -2782,7 +2886,7 @@ impl CommandList {
 
     /// Emits an instantaneous marker visible in PIX / RenderDoc / Nsight.
     pub fn set_debug_marker(&mut self, name: &str) {
-        const PIX_EVENT_ANSI_VERSION: u32 = 2;
+        const PIX_EVENT_ANSI_VERSION: u32 = 1;
         if let Ok(c) = std::ffi::CString::new(name) {
             let bytes = c.as_bytes_with_nul();
             // SAFETY: valid NUL-terminated string kept alive for the call.
@@ -2808,6 +2912,7 @@ impl CommandList {
     pub fn copy_buffer(&mut self, src: &Buffer, src_offset: u64, dst: &Buffer, dst_offset: u64, size: u64) {
         self.transition_buffer(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
         self.transition_buffer(dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        self.flush_barriers();
         // SAFETY: both buffers are kept by the list; the ranges lie inside them.
         unsafe { self.list.CopyBufferRegion(&dst.resource, dst_offset, &src.resource, src_offset, size) };
     }
@@ -2829,6 +2934,7 @@ impl CommandList {
         let (sm, sl, dm, dl) = (src.mips.start, src.layers.start, dst.mips.start, dst.layers.start);
         self.transition_range(&s, sm..sm + 1, sl..sl + 1, D3D12_RESOURCE_STATE_COPY_SOURCE);
         self.transition_range(&d, dm..dm + 1, dl..dl + 1, D3D12_RESOURCE_STATE_COPY_DEST);
+        self.flush_barriers();
         let from = D3D12_TEXTURE_COPY_LOCATION {
             pResource: borrowed(&s.resource),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -2881,6 +2987,7 @@ impl CommandList {
         }
         footprint.Offset = offset;
         self.transition_range(&tex, mip..mip + 1, layer..layer + 1, D3D12_RESOURCE_STATE_COPY_DEST);
+        self.flush_barriers();
         let src = D3D12_TEXTURE_COPY_LOCATION {
             pResource: borrowed(&buffer),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -2927,6 +3034,7 @@ impl CommandList {
             },
         };
         self.transition_range(&tex, 0..1, 0..1, D3D12_RESOURCE_STATE_COPY_DEST);
+        self.flush_barriers();
         let src = D3D12_TEXTURE_COPY_LOCATION {
             pResource: borrowed(&buffer),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -2943,10 +3051,10 @@ impl CommandList {
         Ok(())
     }
 
-    /// Vertex buffers set since the last draw, and a UAV barrier after writes to storage.
+    /// Vertex buffers set since the last draw, and batched transition + UAV barriers.
     fn before_draw(&mut self) {
         if self.vertex_dirty {
-            let views: Vec<D3D12_VERTEX_BUFFER_VIEW> = self
+            let views: SmallVec<[D3D12_VERTEX_BUFFER_VIEW; 8]> = self
                 .vertex_buffers
                 .iter()
                 .enumerate()
@@ -2964,6 +3072,7 @@ impl CommandList {
             self.vertex_dirty = false;
         }
         self.storage_barrier();
+        self.flush_barriers();
     }
 
     /// A bottom level acceleration structure of a triangle mesh (`positions`, 32-bit `indices`), opaque, built for
@@ -3060,6 +3169,7 @@ impl CommandList {
             D3D12_RESOURCE_STATE_COMMON,
             uav,
         )?;
+        self.flush_barriers();
         // SAFETY: both buffers are kept by the list; the inputs' memory is the list's upload memory.
         unsafe {
             let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -3107,8 +3217,8 @@ impl CommandList {
                     UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
                 },
             };
-            // SAFETY: a barrier on all storage.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            self.pending_barriers.push(barrier);
+            self.pending_barrier_keys.push(usize::MAX);
         }
         self.uav_written = true;
     }
@@ -3188,6 +3298,7 @@ impl CommandList {
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         debug_assert!(self.compute, "dispatch without a compute pipeline");
         self.storage_barrier();
+        self.flush_barriers();
         // SAFETY: the state was set by the list's own methods.
         unsafe { self.list.Dispatch(x, y, z) };
     }
@@ -3197,6 +3308,7 @@ impl CommandList {
         debug_assert!(self.compute, "dispatch without a compute pipeline");
         self.transition_buffer(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         self.storage_barrier();
+        self.flush_barriers();
         let signature = self.inner.dispatch_signature.clone();
         // SAFETY: the arguments lie in a buffer the list keeps.
         unsafe { self.list.ExecuteIndirect(&signature, 1, &args.resource, offset, None::<&ID3D12Resource>, 0) };

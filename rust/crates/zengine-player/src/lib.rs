@@ -516,6 +516,9 @@ struct Game {
     staging_world: RenderWorld,
     target_size: (u32, u32),
     last_gpu_time: Option<(f32, u32)>,
+    last_stats: zengine_render::RendererStats,
+    last_gpu_memory_mb: f64,
+    last_vram_budget_mb: f64,
     last_resolution: [u32; 2],
     engine: Rc<Engine>,
     fps_meter: Option<FpsMeter>,
@@ -672,6 +675,9 @@ impl Game {
             staging_world: RenderWorld::default(),
             target_size,
             last_gpu_time: None,
+            last_stats: zengine_render::RendererStats::default(),
+            last_gpu_memory_mb: 0.0,
+            last_vram_budget_mb: 0.0,
             last_resolution: [target_size.0, target_size.1],
             engine,
             fps_meter,
@@ -699,6 +705,9 @@ impl Game {
             RenderWorld::apply_lod_feedback(&mut self.engine.scene().borrow_mut(), &done.lod_feedback);
         }
         self.last_gpu_time = done.gpu_time;
+        self.last_stats = done.stats;
+        self.last_gpu_memory_mb = done.gpu_memory_mb;
+        self.last_vram_budget_mb = done.vram_budget_mb;
         self.last_resolution = done.resolution;
         for shot in done.completed_shots {
             match shot.pixels {
@@ -935,10 +944,11 @@ impl Game {
             self.limiter.wait(self.engine.target_frame_rate.get() as f64);
         }
         {
-            let (renderer, _, _) = self.render.sync_state();
-            let rs = *renderer.stats();
-            let gpu_mb = renderer.gpu_memory_mb();
-            let vram_budget = renderer.vram_budget_mb();
+            // Read counters from the most recently completed frame (N-1) so the render thread stays overlapped
+            // with main-thread pacing, input, and next-frame simulation (backlog G-13.1).
+            let rs = self.last_stats;
+            let gpu_mb = self.last_gpu_memory_mb;
+            let vram_budget = self.last_vram_budget_mb;
             let mut p = Profiler::get();
             let c = p.counters_mut();
             c.draw_calls = rs.draw_calls;

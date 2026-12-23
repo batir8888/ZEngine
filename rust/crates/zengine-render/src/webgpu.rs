@@ -1721,6 +1721,11 @@ impl Device {
         (frames > 0).then(|| (std::mem::take(&mut t.busy_ms), frames))
     }
 
+    /// Fence value of the most recently submitted command list (0 if none submitted yet).
+    pub fn last_submitted_fence(&self) -> u64 {
+        self.inner.submitted.load(Ordering::SeqCst)
+    }
+
     /// Whether the GPU has reached fence `value` (of [`Device::submit`]) and the read-back buffers of the lists up
     /// to it are read.
     pub fn reached(&self, value: u64) -> bool {
@@ -1985,7 +1990,7 @@ impl Swapchain {
         let config = WGPUSurfaceConfiguration {
             device: self.inner.device,
             format: WGPUTextureFormat_RGBA8Unorm,
-            usage: WGPUTextureUsage_RenderAttachment,
+            usage: WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopyDst,
             width,
             height,
             alphaMode: WGPUCompositeAlphaMode_Opaque,
@@ -2035,7 +2040,7 @@ impl Swapchain {
         let shared = Arc::new(TextureResource {
             _device: self.inner.clone(),
             texture: current.texture,
-            usage: WGPUTextureUsage_RenderAttachment,
+            usage: WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopyDst,
             desc,
             destroy: false,
             bytes: 0,
@@ -2057,6 +2062,11 @@ impl Swapchain {
     /// The acquired canvas texture of the current frame.
     pub fn back_buffer(&self) -> &Texture {
         self.current.as_ref().expect("Swapchain::acquire before back_buffer")
+    }
+
+    /// Surface textures are configured with `COPY_DST` so `copy_texture` blits directly when format and size match.
+    pub fn can_copy_to_back_buffer(&self) -> bool {
+        true
     }
 
     /// The size of the swap chain, or the size it is about to get.
@@ -2302,6 +2312,8 @@ struct Binds {
     /// Ids of what `textures` holds: the same key is the same group.
     textures_key: Vec<[u64; 4]>,
     storage: Vec<Bound>,
+    /// Ids of what `storage` holds: avoids rebuilding bind groups when unchanged (backlog G-13.3).
+    storage_key: Vec<[u64; 4]>,
     /// Single-slot fast caches for bind groups within this list (avoid Mutex/HashMap on repeated draws).
     last_const_group: Option<(u64, [u64; MAX_CB_SLOTS as usize], WGPUBindGroup)>,
     sampler_group: Option<(u64, WGPUBindGroup)>,
@@ -2406,7 +2418,7 @@ impl CommandList {
             self.error.get_or_insert_with(|| "WebGPU: a draw without targets".into());
             return;
         };
-        let colors: Vec<WGPURenderPassColorAttachment> = t
+        let colors: SmallVec<[WGPURenderPassColorAttachment; 8]> = t
             .colors
             .iter()
             .map(|&(view, slice)| WGPURenderPassColorAttachment {
@@ -2787,15 +2799,23 @@ impl CommandList {
     /// [`Self::set_storage`] for writes that may happen in any order.
     pub fn set_unordered_storage(&mut self, binds: &[Bind]) -> Result<(), String> {
         assert!(binds.len() as u32 <= UAV_SLOTS, "{} storage bindings", binds.len());
-        let mut bound: SmallVec<[Bound; 8]> = SmallVec::with_capacity(binds.len());
+        let mut keys: SmallVec<[[u64; 4]; UAV_SLOTS as usize]> = SmallVec::with_capacity(binds.len());
+        let mut bound: SmallVec<[Bound; UAV_SLOTS as usize]> = SmallVec::with_capacity(binds.len());
         for b in binds {
-            bound.push(self.bound(b)?.0);
+            let (bd, k) = self.bound(b)?;
+            bound.push(bd);
+            keys.push(k);
         }
-        self.storage[self.compute as usize] = false;
-        let state = &mut self.binds[self.compute as usize];
-        state.storage.clear();
-        state.storage.extend_from_slice(&bound);
-        state.storage_group = None;
+        let comp = self.compute as usize;
+        self.storage[comp] = false;
+        let state = &mut self.binds[comp];
+        if keys.as_slice() != state.storage_key.as_slice() {
+            state.storage.clear();
+            state.storage.extend_from_slice(&bound);
+            state.storage_key.clear();
+            state.storage_key.extend_from_slice(&keys);
+            state.storage_group = None;
+        }
         Ok(())
     }
 
@@ -2813,45 +2833,46 @@ impl CommandList {
     }
 
     /// The entries of a group of `layout` holding `bound` at its bindings; an empty one gets a small resource.
-    fn entries(&self, layout: &GroupLayout, bound: &[Bound], storage: bool) -> Result<Vec<WGPUBindGroupEntry>, String> {
+    fn entries(
+        &self,
+        layout: &GroupLayout,
+        bound: &[Bound],
+        storage: bool,
+    ) -> Result<SmallVec<[WGPUBindGroupEntry; 16]>, String> {
         let i = &self.inner;
-        layout
-            .entries
-            .iter()
-            .map(|e| {
-                let mut r = WGPUBindGroupEntry { binding: e.binding, ..zeroed() };
-                let at = bound.get(e.binding as usize).copied().unwrap_or(Bound::None);
-                match (e.kind, at) {
-                    (EntryKind::Texture { sample, dim }, Bound::None) => {
-                        r.textureView = i.dummy(DummyKey::Texture(sample, dim)).0;
-                    }
-                    (EntryKind::Texture { .. }, Bound::Texture(view, _)) if !view.is_null() => r.textureView = view,
-                    (EntryKind::StorageTexture { format, dim, .. }, Bound::None) => {
-                        r.textureView = i.dummy(DummyKey::Storage(format, dim, e.binding)).0;
-                    }
-                    (EntryKind::StorageTexture { .. }, Bound::Texture(_, view)) if !view.is_null() => {
-                        r.textureView = view
-                    }
-                    (EntryKind::Buffer { .. }, Bound::None) => {
-                        r.buffer = i.dummy(DummyKey::Buffer(e.binding)).1;
-                        r.size = WHOLE_SIZE;
-                    }
-                    (EntryKind::Buffer { .. }, Bound::Buffer(buffer, offset, size)) => {
-                        r.buffer = buffer;
-                        r.offset = offset;
-                        r.size = size;
-                    }
-                    (kind, _) => {
-                        let class = if storage { 'u' } else { 't' };
-                        return Err(format!(
-                            "WebGPU: register {class}{} holds something else than the {kind:?} its shader reads",
-                            e.binding
-                        ));
-                    }
+        let mut out: SmallVec<[WGPUBindGroupEntry; 16]> = SmallVec::with_capacity(layout.entries.len());
+        for e in &layout.entries {
+            let mut r = WGPUBindGroupEntry { binding: e.binding, ..zeroed() };
+            let at = bound.get(e.binding as usize).copied().unwrap_or(Bound::None);
+            match (e.kind, at) {
+                (EntryKind::Texture { sample, dim }, Bound::None) => {
+                    r.textureView = i.dummy(DummyKey::Texture(sample, dim)).0;
                 }
-                Ok(r)
-            })
-            .collect()
+                (EntryKind::Texture { .. }, Bound::Texture(view, _)) if !view.is_null() => r.textureView = view,
+                (EntryKind::StorageTexture { format, dim, .. }, Bound::None) => {
+                    r.textureView = i.dummy(DummyKey::Storage(format, dim, e.binding)).0;
+                }
+                (EntryKind::StorageTexture { .. }, Bound::Texture(_, view)) if !view.is_null() => r.textureView = view,
+                (EntryKind::Buffer { .. }, Bound::None) => {
+                    r.buffer = i.dummy(DummyKey::Buffer(e.binding)).1;
+                    r.size = WHOLE_SIZE;
+                }
+                (EntryKind::Buffer { .. }, Bound::Buffer(buffer, offset, size)) => {
+                    r.buffer = buffer;
+                    r.offset = offset;
+                    r.size = size;
+                }
+                (kind, _) => {
+                    let class = if storage { 'u' } else { 't' };
+                    return Err(format!(
+                        "WebGPU: register {class}{} holds something else than the {kind:?} its shader reads",
+                        e.binding
+                    ));
+                }
+            }
+            out.push(r);
+        }
+        Ok(out)
     }
 
     /// A list-owned reference to a group of textures and read-only buffers. Views and buffers have unique device
@@ -2976,7 +2997,7 @@ impl CommandList {
                                 Some(&g) => g,
                                 None => {
                                     let mut missing = None;
-                                    let entries: Vec<WGPUBindGroupEntry> = layout
+                                    let entries: SmallVec<[WGPUBindGroupEntry; 16]> = layout
                                         .entries
                                         .iter()
                                         .zip(&key.1)
@@ -3050,7 +3071,11 @@ impl CommandList {
         if slots.len() <= slot as usize {
             slots.resize(slot as usize + 1, None);
         }
-        slots[slot as usize] = Some((buffer, offset));
+        let want = Some((buffer, offset));
+        if slots[slot as usize] == want {
+            return;
+        }
+        slots[slot as usize] = want;
         if self.bundle.is_none() && !self.render.is_null() {
             // SAFETY: the pass is open; the buffer is kept by the list.
             unsafe { wgpuRenderPassEncoderSetVertexBuffer(self.render, slot, buffer, offset, WHOLE_SIZE) };
@@ -3068,7 +3093,11 @@ impl CommandList {
     /// The index buffer of the next indexed draws: `b` from `offset`, 32-bit indices or 16-bit.
     pub fn set_index_buffer(&mut self, b: &Buffer, offset: u64, wide: bool) {
         self.keep(b.inner.clone());
-        self.draw.index = Some((b.inner.buffer, offset, wide));
+        let want = Some((b.inner.buffer, offset, wide));
+        if self.draw.index == want {
+            return;
+        }
+        self.draw.index = want;
         if self.bundle.is_none() && !self.render.is_null() {
             let f = if wide { WGPUIndexFormat_Uint32 } else { WGPUIndexFormat_Uint16 };
             // SAFETY: the pass is open; the buffer is kept by the list.
@@ -3078,6 +3107,9 @@ impl CommandList {
 
     /// The stencil reference value of the next draws.
     pub fn set_stencil_reference(&mut self, reference: u32) {
+        if self.draw.stencil == reference {
+            return;
+        }
         self.draw.stencil = reference;
         if !self.render.is_null() {
             // SAFETY: plain state call on the open pass.

@@ -63,14 +63,21 @@ fn load_api() -> Option<ApiHandle> {
 
 #[cfg(all(unix, not(target_os = "emscripten")))]
 fn load_api() -> Option<ApiHandle> {
+    use std::ffi::c_char;
+    const RTLD_NOW: i32 = 2;
+    const RTLD_NOLOAD: i32 = 4;
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
     type GetApiFn = unsafe extern "C" fn(version: i32, out_api: *mut *mut c_void) -> i32;
     // SAFETY: RTLD_NOLOAD probes whether RenderDoc is already injected into the process.
     unsafe {
-        let handle = libc::dlopen(c"librenderdoc.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+        let handle = dlopen(c"librenderdoc.so".as_ptr(), RTLD_NOW | RTLD_NOLOAD);
         if handle.is_null() {
             return None;
         }
-        let sym = libc::dlsym(handle, c"RENDERDOC_GetAPI".as_ptr());
+        let sym = dlsym(handle, c"RENDERDOC_GetAPI".as_ptr());
         if sym.is_null() {
             return None;
         }

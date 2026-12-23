@@ -43,7 +43,7 @@ use zengine_gi_data::SkyImage;
 
 use items::{ListOrders, ViewItems, lap};
 use resources::{Morphs, OwnLightmapMesh, OwnLightmaps, OwnPose, sky_texture};
-use shadows::{ShadowContext, ShadowMap};
+use shadows::{DrawnCascade, ShadowContext, ShadowMap};
 
 /// What the scene pass makes on first use and keeps.
 pub(super) struct ScenePass<B: OwnBackend> {
@@ -116,8 +116,8 @@ pub(super) struct ScenePass<B: OwnBackend> {
     slices: [Option<ObjectId>; LOCAL_SHADOW_SLICES],
     /// What each slice was last drawn from.
     drawn_slices: [crate::renderer::LocalSlice; LOCAL_SHADOW_SLICES],
-    /// What each directional cascade was last drawn from (`view_proj`, draw-list version, map size, frame).
-    drawn_cascades: [([f32; 16], u64, u32, u64); SHADOW_CASCADES],
+    /// What each directional cascade was last drawn from (`view_proj`, scene uid, draw-list version, map size, frame).
+    drawn_cascades: [DrawnCascade; SHADOW_CASCADES],
     shadow_frame: u64,
     /// The sky of automatic lighting.
     auto_sky: Option<AutoSky>,
@@ -234,7 +234,7 @@ impl<B: OwnBackend> ScenePass<B> {
             holders: FastMap::default(),
             slices: [None; LOCAL_SHADOW_SLICES],
             drawn_slices: [Default::default(); LOCAL_SHADOW_SLICES],
-            drawn_cascades: [([0.0; 16], u64::MAX, 0, 0); SHADOW_CASCADES],
+            drawn_cascades: [DrawnCascade::default(); SHADOW_CASCADES],
             shadow_frame: 0,
             auto_sky: None,
             baked: None,
@@ -692,6 +692,8 @@ impl<B: OwnBackend> State<B> {
             rtas,
             cmd_scratch,
             last_graph,
+            viewport_copy_in,
+            viewport_copy_out,
             #[cfg(not(target_os = "emscripten"))]
             scene_fences,
             ..
@@ -713,6 +715,9 @@ impl<B: OwnBackend> State<B> {
             Some(l) => l,
             None => device.command_list()?,
         };
+        if let Some(c) = viewport_copy_in.take() {
+            list.copy_texture_rect(&c.src, c.from, &c.dst, c.to, c.size);
+        }
         let default_mat = db.load_material("builtin:Default").ok_or("no default material")?;
 
         frustum.cull(draw_list.bounds(), visible);
@@ -1692,6 +1697,9 @@ impl<B: OwnBackend> State<B> {
         }
         timers.end(&mut list, span);
         cpu_track("CPU.PostProcess", post_start);
+        if let Some(c) = viewport_copy_out.take() {
+            list.copy_texture_rect(&c.src, c.from, &c.dst, c.to, c.size);
+        }
         let submit_start = std::time::Instant::now();
         timers.resolve(&mut list);
         let fence = device.submit(list)?;
