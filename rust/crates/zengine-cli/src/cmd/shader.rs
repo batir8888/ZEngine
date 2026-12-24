@@ -186,39 +186,46 @@ fn jobs_for(
     }
 }
 
-/// Runs the jobs on a few threads; per job: Ok(SPIR-V words) or DXC's diagnostics.
+/// Runs the jobs dynamically across all CPU cores (work-stealing); per job: Ok(SPIR-V words) or DXC's diagnostics.
 fn run_jobs(jobs: &[Job]) -> Vec<Result<usize, (Vec<Diag>, String)>> {
-    let n = jobs.len().div_ceil(8).max(1);
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
+    let next = AtomicUsize::new(0);
+    type JobOut = Result<usize, (Vec<Diag>, String)>;
+    let slots: Vec<Mutex<Option<JobOut>>> = (0..jobs.len()).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|s| {
-        let handles: Vec<_> = jobs
-            .chunks(n)
-            .map(|chunk| {
-                s.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|j| match dxc::compile(&j.source, &j.entry, j.stage, &j.defines) {
-                            Ok(words) => Ok(words.len()),
-                            Err(text) => {
-                                let mut d = parse_dxc(&text);
-                                if d.is_empty() {
-                                    d.push(Diag {
-                                        severity: "error".into(),
-                                        file: j.file.clone(),
-                                        line: 0,
-                                        col: 0,
-                                        id: "DXC".into(),
-                                        message: text.lines().next().unwrap_or("compile failed").to_owned(),
-                                    });
-                                }
-                                Err((d, text))
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(j) = jobs.get(idx) else { break };
+                    let res = match dxc::compile(&j.source, &j.entry, j.stage, &j.defines) {
+                        Ok(words) => Ok(words.len()),
+                        Err(text) => {
+                            let mut d = parse_dxc(&text);
+                            if d.is_empty() {
+                                d.push(Diag {
+                                    severity: "error".into(),
+                                    file: j.file.clone(),
+                                    line: 0,
+                                    col: 0,
+                                    id: "DXC".into(),
+                                    message: text.lines().next().unwrap_or("compile failed").to_owned(),
+                                });
                             }
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-    })
+                            Err((d, text))
+                        }
+                    };
+                    *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                }
+            });
+        }
+    });
+    slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("shader job result")).collect()
 }
 
 /// The project's asset database when there is a project (for `#include "Assets/..."`), else an empty one.

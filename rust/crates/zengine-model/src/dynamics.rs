@@ -14,7 +14,7 @@ pub fn configure(doc: &mut ModelDocument, setup: &Setup) -> Result<usize> {
     doc.designs.dynamics = setup.clone();
     Ok(setup.layers.len())
 }
-pub(crate) fn compile(doc: &ModelDocument, setup: &Setup, meshes: &[&str]) -> Result<Setup> {
+pub fn compile(doc: &ModelDocument, setup: &Setup, meshes: &[&str]) -> Result<Setup> {
     let mut result = setup.clone();
     let mut nodes = meshes.to_vec();
     nodes.extend(doc.skeleton.bones.iter().map(|b| b.name.as_str()));

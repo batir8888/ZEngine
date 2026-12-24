@@ -420,7 +420,7 @@ impl ModelDocument {
         self.mesh_in_model_space(part, mesh)
     }
 
-    pub(crate) fn mesh_in_model_space(&self, part: &ModelPart, mut mesh: BMesh) -> BMesh {
+    pub fn mesh_in_model_space(&self, part: &ModelPart, mut mesh: BMesh) -> BMesh {
         let (world, orientation) = self.world_transform(part);
         if world != Mat4::IDENTITY {
             for id in mesh.vert_ids().collect::<Vec<_>>() {

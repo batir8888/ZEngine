@@ -191,16 +191,15 @@ fn files_of(ws: &Workspace, a: &AssetRef) -> Vec<String> {
 fn references(ws: &mut Workspace, a: &AssetRef) -> Vec<String> {
     let inside = files_of(ws, a);
     let prefix = format!("{}/", a.path);
-    let mut out: Vec<String> = Vec::new();
+    let mut out = std::collections::BTreeSet::new();
     for f in &inside {
         for r in ws.db.find_references(f) {
-            if r != a.path && !r.starts_with(&prefix) && !out.contains(&r) {
-                out.push(r);
+            if r != a.path && !r.starts_with(&prefix) {
+                out.insert(r);
             }
         }
     }
-    out.sort();
-    out
+    out.into_iter().collect()
 }
 
 /// GUIDs an asset mentions that are not in the project.
@@ -1000,18 +999,21 @@ fn material_set(
 
 fn export_package(ws: &mut Workspace, out: &Path, inputs: &[String], deps: bool) -> CliResult<Report> {
     let mut paths: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for i in inputs {
         let a = ws.asset(i)?;
         for f in files_of(ws, &a) {
-            if !paths.contains(&f) {
+            if seen.insert(f.clone()) {
                 paths.push(f);
             }
         }
     }
     if deps {
-        for p in paths.clone() {
+        let initial_len = paths.len();
+        for idx in 0..initial_len {
+            let p = paths[idx].clone();
             for d in ws.db.dependencies(&p, true) {
-                if !paths.contains(&d) {
+                if seen.insert(d.clone()) {
                     paths.push(d);
                 }
             }

@@ -1137,41 +1137,41 @@ impl ProjectSettings {
                 Json::Array(self.quality_profiles.iter().map(QualityProfile::to_json).collect()),
             );
         }
+        let rc_json = |rc: &zengine_render::RenderConfig| {
+            let c = rc.clamped();
+            json!({
+                "shadowsEnabled": c.shadows_enabled,
+                "skyboxEnabled": c.skybox_enabled,
+                "opaqueEnabled": c.opaque_enabled,
+                "transparentEnabled": c.transparent_enabled,
+                "overlaysEnabled": c.overlays_enabled,
+                "postProcessingEnabled": c.post_processing_enabled,
+                "shadowResolution": c.shadow_resolution,
+                "localShadowResolution": c.local_shadow_resolution,
+                "maxLocalShadowSlices": c.max_local_shadow_slices,
+                "shadowDepthBias": c.shadow_depth_bias,
+                "shadowSlopeBias": f(c.shadow_slope_bias_milli as f32 / 1000.0),
+                "cascadeBlendFraction": f(c.cascade_blend_fraction),
+                "occlusionMinTriangles": c.occlusion_min_triangles,
+                "lodBias": f(c.lod_bias),
+                "maxLodLevel": c.max_lod_level,
+                "anisotropicFiltering": c.anisotropic_filtering,
+                "bloomLevels": c.bloom_levels,
+                "ssrSteps": c.ssr_steps,
+                "contactShadowThickness": f(c.contact_shadow_thickness),
+                "giBrightestClamp": f(c.gi_brightest_clamp),
+                "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
+                "giTargetMs": f(c.gi_target_ms),
+                "rc2dEnabled": c.rc2d_enabled,
+                "rc2dCascades": c.rc2d_cascades,
+                "rc2dRayCount": c.rc2d_ray_count,
+                "vtTilesPerView": c.vt_tiles_per_view,
+                "streamingUploadMbPerView": f(c.streaming_upload_mb_per_view),
+            })
+        };
         let rc_def = zengine_render::RenderConfig::default();
         if self.render_config != rc_def {
-            let c = self.render_config.clamped();
-            j.insert(
-                "renderConfig".into(),
-                json!({
-                    "shadowsEnabled": c.shadows_enabled,
-                    "skyboxEnabled": c.skybox_enabled,
-                    "opaqueEnabled": c.opaque_enabled,
-                    "transparentEnabled": c.transparent_enabled,
-                    "overlaysEnabled": c.overlays_enabled,
-                    "postProcessingEnabled": c.post_processing_enabled,
-                    "shadowResolution": c.shadow_resolution,
-                    "localShadowResolution": c.local_shadow_resolution,
-                    "maxLocalShadowSlices": c.max_local_shadow_slices,
-                    "shadowDepthBias": c.shadow_depth_bias,
-                    "shadowSlopeBias": f(c.shadow_slope_bias_milli as f32 / 1000.0),
-                    "cascadeBlendFraction": f(c.cascade_blend_fraction),
-                    "occlusionMinTriangles": c.occlusion_min_triangles,
-                    "lodBias": f(c.lod_bias),
-                    "maxLodLevel": c.max_lod_level,
-                    "anisotropicFiltering": c.anisotropic_filtering,
-                    "bloomLevels": c.bloom_levels,
-                    "ssrSteps": c.ssr_steps,
-                    "contactShadowThickness": f(c.contact_shadow_thickness),
-                    "giBrightestClamp": f(c.gi_brightest_clamp),
-                    "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
-                    "giTargetMs": f(c.gi_target_ms),
-                    "rc2dEnabled": c.rc2d_enabled,
-                    "rc2dCascades": c.rc2d_cascades,
-                    "rc2dRayCount": c.rc2d_ray_count,
-                    "vtTilesPerView": c.vt_tiles_per_view,
-                    "streamingUploadMbPerView": f(c.streaming_upload_mb_per_view),
-                }),
-            );
+            j.insert("renderConfig".into(), rc_json(&self.render_config));
         }
         if self.shadow_split_lambda > 0.0 {
             j.insert("shadowSplitLambda".into(), f(self.shadow_split_lambda.clamp(0.0, 1.0)));
@@ -1241,6 +1241,38 @@ impl ProjectSettings {
                 ("defaultCursorLocked", json!(self.default_cursor_locked)),
                 ("defaultCursorVisible", json!(self.default_cursor_visible)),
                 ("renderPipeline", json!(self.render_pipeline)),
+                ("renderConfig", {
+                    let c = self.render_config.clamped();
+                    json!({
+                        "shadowsEnabled": c.shadows_enabled,
+                        "skyboxEnabled": c.skybox_enabled,
+                        "opaqueEnabled": c.opaque_enabled,
+                        "transparentEnabled": c.transparent_enabled,
+                        "overlaysEnabled": c.overlays_enabled,
+                        "postProcessingEnabled": c.post_processing_enabled,
+                        "shadowResolution": c.shadow_resolution,
+                        "localShadowResolution": c.local_shadow_resolution,
+                        "maxLocalShadowSlices": c.max_local_shadow_slices,
+                        "shadowDepthBias": c.shadow_depth_bias,
+                        "shadowSlopeBias": f(c.shadow_slope_bias_milli as f32 / 1000.0),
+                        "cascadeBlendFraction": f(c.cascade_blend_fraction),
+                        "occlusionMinTriangles": c.occlusion_min_triangles,
+                        "lodBias": f(c.lod_bias),
+                        "maxLodLevel": c.max_lod_level,
+                        "anisotropicFiltering": c.anisotropic_filtering,
+                        "bloomLevels": c.bloom_levels,
+                        "ssrSteps": c.ssr_steps,
+                        "contactShadowThickness": f(c.contact_shadow_thickness),
+                        "giBrightestClamp": f(c.gi_brightest_clamp),
+                        "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
+                        "giTargetMs": f(c.gi_target_ms),
+                        "rc2dEnabled": c.rc2d_enabled,
+                        "rc2dCascades": c.rc2d_cascades,
+                        "rc2dRayCount": c.rc2d_ray_count,
+                        "vtTilesPerView": c.vt_tiles_per_view,
+                        "streamingUploadMbPerView": f(c.streaming_upload_mb_per_view),
+                    })
+                }),
                 ("activeQualityLevel", json!(self.active_quality_level)),
                 ("qualityProfiles", Json::Array(self.quality_profiles.iter().map(QualityProfile::to_json).collect())),
                 ("shadowSplitLambda", f(self.shadow_split_lambda)),

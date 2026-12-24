@@ -339,14 +339,15 @@ pub fn setting_section(key: &str) -> &'static str {
         "activeBuildProfile" | "buildProfiles" | "developmentBuild" | "serverBuild" | "buildTarget"
         | "scriptingBackend" | "buildOutput" => "build",
         "scriptSolution" | "scriptingDefines" | "reloadScriptsOnPlay" | "executionOrder" => "scripting",
-        "audioMixer" | "maxRealVoices" => "audio",
+        "audioMixer" | "maxRealVoices" | "audioConfig" => "audio",
         "tags" | "layers" | "sortingLayers" => "tags_layers",
         "navAreas" => "navigation",
-        "gravity" | "gravity2D" | "fixedTimestep" | "collisionMatrix" => "physics",
+        "gravity" | "gravity2D" | "fixedTimestep" | "collisionMatrix" | "physicsTuning" => "physics",
         "transparencySortMode"
         | "transparencySortAxis"
         | "shadowCascades"
         | "shadowDistance"
+        | "shadowSplitLambda"
         | "autoLighting"
         | "rayTracing"
         | "graphicsApis"
@@ -357,7 +358,11 @@ pub fn setting_section(key: &str) -> &'static str {
         | "dynamicResolution"
         | "streamingMipmaps"
         | "streamingMipmapsMemoryBudget"
-        | "streamingMipmapsMaxLevelReduction" => "graphics",
+        | "streamingMipmapsMaxLevelReduction"
+        | "renderPipeline"
+        | "renderConfig"
+        | "activeQualityLevel"
+        | "qualityProfiles" => "graphics",
         "diagnostics" => "diagnostics",
         _ => "general",
     }

@@ -209,7 +209,7 @@ impl ModelData {
     /// Path of a node below the instantiated container ("Armature/Hips/Spine").
     /// The rest rotation of each node by its [`node_path`](Self::node_path), for
     /// [`AnimationClip::continuous_rotations`].
-    pub(crate) fn rest_rotations(&self) -> HashMap<String, Quat> {
+    pub fn rest_rotations(&self) -> HashMap<String, Quat> {
         (0..self.nodes.len()).map(|i| (self.node_path(i), self.nodes[i].rotation)).collect()
     }
 
@@ -226,7 +226,7 @@ impl ModelData {
 
     /// Unique, non-empty names among siblings (roots, then each node's children) so that animation paths resolve
     /// unambiguously.
-    pub(crate) fn unique_node_names(&mut self) {
+    pub fn unique_node_names(&mut self) {
         let fix = |nodes: &mut [ModelNode], siblings: &[usize]| {
             let mut used = std::collections::HashSet::new();
             for &idx in siblings {

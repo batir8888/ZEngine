@@ -409,38 +409,41 @@ fn stop(g: &Global, root: &Path, save: bool, force: bool) -> CliResult<Report> {
     Ok(Report::new(json!({"stopped": true, "pid": pid, "saved": saved, "discarded": discarded})).human(human))
 }
 
-/// Entries of the end of a log file written by the engine (`[info] ...`).
+/// Entries of the end of a log file written by the engine (`[info] ...`), filtered and capped before JSON allocation.
 fn file_entries(path: &Path, min: u8, limit: usize) -> Vec<Json> {
+    use std::collections::VecDeque;
+    if limit == 0 {
+        return Vec::new();
+    }
     let text = zengine_core::files::read_text_file(path).unwrap_or_default();
-    let mut out: Vec<Json> = Vec::new();
+    let mut ring: VecDeque<(&'static str, String)> = VecDeque::with_capacity(limit.min(1024));
+    let mut keeping_last = false;
     for line in text.lines() {
         let (level, rank, msg) = match line {
-            l if l.starts_with("[info] ") => ("info", 0, &l[7..]),
-            l if l.starts_with("[warn] ") => ("warning", 1, &l[7..]),
-            l if l.starts_with("[error] ") => ("error", 2, &l[8..]),
-            l if l.starts_with("[exception] ") => ("exception", 3, &l[12..]),
+            l if l.starts_with("[info] ") => ("info", 0u8, &l[7..]),
+            l if l.starts_with("[warn] ") => ("warning", 1u8, &l[7..]),
+            l if l.starts_with("[error] ") => ("error", 2u8, &l[8..]),
+            l if l.starts_with("[exception] ") => ("exception", 3u8, &l[12..]),
             l => {
-                // A continuation line of the previous message.
-                if let Some(Json::Object(last)) = out.last_mut()
-                    && let Some(Json::String(m)) = last.get_mut("message")
-                {
+                // A continuation line of the previous message (only append if that entry passed the level filter).
+                if keeping_last && let Some((_, m)) = ring.back_mut() {
                     m.push('\n');
                     m.push_str(l);
                 }
                 continue;
             }
         };
-        out.push(json!({"level": level, "rank": rank, "message": msg}));
-    }
-    out.retain(|e| e["rank"].as_u64().unwrap_or(0) >= min as u64);
-    for e in &mut out {
-        if let Json::Object(m) = e {
-            m.remove("rank");
+        if rank >= min {
+            if ring.len() == limit {
+                ring.pop_front();
+            }
+            ring.push_back((level, msg.to_owned()));
+            keeping_last = true;
+        } else {
+            keeping_last = false;
         }
     }
-    let drop = out.len().saturating_sub(limit);
-    out.drain(..drop);
-    out
+    ring.into_iter().map(|(level, message)| json!({"level": level, "message": message})).collect()
 }
 
 fn level_rank(level: Option<&str>) -> CliResult<u8> {

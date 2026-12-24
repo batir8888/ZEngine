@@ -77,8 +77,11 @@ impl Remote {
         }
     }
 
-    /// Publishes what `player.status` answers.
+    /// Publishes what `player.status` answers (skips per-frame JSON allocation when no client is polling status).
     pub fn publish(&self, engine: &Engine, frame: i32, size: (u32, u32), headless: bool) {
+        if frame > 1 && !self.server.wants_status_update() {
+            return;
+        }
         let (path, name, objects, rev) = {
             let s = engine.scene().borrow();
             (s.path.clone(), s.name.clone(), s.objects().len(), s.revision())

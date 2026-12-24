@@ -27,6 +27,17 @@ pub fn error_code(kind: Kind) -> i64 {
     }
 }
 
+/// `result` of a successful call (moves data without cloning).
+pub fn result_json_owned(r: Report) -> Json {
+    let mut m = Map::new();
+    m.insert("data".into(), r.data);
+    m.insert("warnings".into(), json!(r.warnings));
+    if let Some(h) = r.human {
+        m.insert("human".into(), Json::String(h));
+    }
+    Json::Object(m)
+}
+
 /// `result` of a successful call.
 pub fn result_json(r: &Report) -> Json {
     let mut m = Map::new();
@@ -36,6 +47,23 @@ pub fn result_json(r: &Report) -> Json {
         m.insert("human".into(), json!(h));
     }
     Json::Object(m)
+}
+
+/// `error` of a failed call (moves error fields without cloning).
+pub fn error_json_owned(e: CliError, code: i64) -> Json {
+    let mut data = Map::new();
+    data.insert("token".into(), json!(e.kind.token()));
+    data.insert("exitCode".into(), json!(e.kind.exit_code()));
+    if let Some(d) = e.data {
+        data.insert("data".into(), *d);
+    }
+    if let Some(h) = e.human {
+        data.insert("human".into(), Json::String(h));
+    }
+    if !e.diagnostics.is_empty() {
+        data.insert("diagnostics".into(), Json::Array(e.diagnostics.iter().map(Diag::to_json).collect()));
+    }
+    json!({"code": code, "message": e.message, "data": data})
 }
 
 /// `error` of a failed call.
@@ -53,6 +81,27 @@ pub fn error_json(e: &CliError, code: i64) -> Json {
         data.insert("diagnostics".into(), Json::Array(e.diagnostics.iter().map(Diag::to_json).collect()));
     }
     json!({"code": code, "message": e.message, "data": data})
+}
+
+/// A full response object, consuming `id` and `outcome` without cloning their JSON payloads.
+pub fn response_owned(id: Json, outcome: CliResult<Report>) -> Json {
+    let mut m = Map::with_capacity(3);
+    m.insert("jsonrpc".into(), Json::String("2.0".into()));
+    m.insert("id".into(), id);
+    match outcome {
+        Ok(r) => {
+            m.insert("result".into(), result_json_owned(r));
+        }
+        Err(e) => {
+            let code = if e.kind == Kind::NotFound && e.message.starts_with("Unknown method") {
+                METHOD_NOT_FOUND
+            } else {
+                error_code(e.kind)
+            };
+            m.insert("error".into(), error_json_owned(e, code));
+        }
+    }
+    Json::Object(m)
 }
 
 /// A full response object.
@@ -84,18 +133,22 @@ pub struct Request {
     pub params: Json,
 }
 
-/// Reads a request object; `Err` is the error response to send.
-pub fn parse_request(j: &Json) -> Result<Request, Json> {
-    let id = j.get("id").cloned();
-    let bad = |m: &str| failure(id.as_ref().unwrap_or(&Json::Null), INVALID_REQUEST, Kind::Usage, m);
-    let Some(o) = j.as_object() else { return Err(bad("A request is a JSON object")) };
+/// Reads an owned request object without cloning `id` or `params`; `Err` is the error response to send.
+pub fn parse_request_owned(j: Json) -> Result<Request, Json> {
+    let Json::Object(mut o) = j else {
+        return Err(failure(&Json::Null, INVALID_REQUEST, Kind::Usage, "A request is a JSON object"));
+    };
+    let id = o.remove("id");
+    let bad = |id: &Option<Json>, m: &str| failure(id.as_ref().unwrap_or(&Json::Null), INVALID_REQUEST, Kind::Usage, m);
     if o.get("jsonrpc").and_then(Json::as_str) != Some("2.0") {
-        return Err(bad("\"jsonrpc\" must be \"2.0\""));
+        return Err(bad(&id, "\"jsonrpc\" must be \"2.0\""));
     }
-    let Some(method) = o.get("method").and_then(Json::as_str) else { return Err(bad("No \"method\"")) };
-    let params = match o.get("params") {
+    let Some(Json::String(method)) = o.remove("method") else {
+        return Err(bad(&id, "No \"method\""));
+    };
+    let params = match o.remove("params") {
         None | Some(Json::Null) => Json::Object(Map::new()),
-        Some(p @ Json::Object(_)) => p.clone(),
+        Some(p @ Json::Object(_)) => p,
         Some(_) => {
             return Err(failure(
                 id.as_ref().unwrap_or(&Json::Null),
@@ -105,46 +158,74 @@ pub fn parse_request(j: &Json) -> Result<Request, Json> {
             ));
         }
     };
-    Ok(Request { id, method: method.to_owned(), params })
+    Ok(Request { id, method, params })
 }
 
-/// The outcome of a response object, as the CLI reports it.
-pub fn parse_response(resp: &Json) -> CliResult<Report> {
-    if let Some(r) = resp.get("result") {
-        let data = r.get("data").cloned().unwrap_or(Json::Null);
-        let warnings = r
-            .get("warnings")
-            .and_then(Json::as_array)
-            .map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default();
-        let mut rep = Report::new(data).warnings(warnings);
-        rep.human = r.get("human").and_then(Json::as_str).map(str::to_owned);
-        return Ok(rep);
-    }
-    let Some(e) = resp.get("error") else {
+/// Reads a request object; `Err` is the error response to send.
+pub fn parse_request(j: &Json) -> Result<Request, Json> {
+    parse_request_owned(j.clone())
+}
+
+/// The outcome of a response object, consuming `resp` without cloning its payload.
+pub fn parse_response_owned(resp: Json) -> CliResult<Report> {
+    let Json::Object(mut obj) = resp else {
         return Err(CliError::new(Kind::Internal, format!("Not a JSON-RPC response: {resp}")));
     };
-    let message = e.get("message").and_then(Json::as_str).unwrap_or("").to_owned();
-    let d = e.get("data").cloned().unwrap_or(Json::Null);
+    if let Some(Json::Object(mut r)) = obj.remove("result") {
+        let data = r.remove("data").unwrap_or(Json::Null);
+        let warnings = match r.remove("warnings") {
+            Some(Json::Array(a)) => a
+                .into_iter()
+                .filter_map(|w| match w {
+                    Json::String(s) => Some(s),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut rep = Report::new(data).warnings(warnings);
+        rep.human = match r.remove("human") {
+            Some(Json::String(s)) => Some(s),
+            _ => None,
+        };
+        return Ok(rep);
+    }
+    let Some(Json::Object(mut e)) = obj.remove("error") else {
+        return Err(CliError::new(Kind::Internal, format!("Not a JSON-RPC response: {}", Json::Object(obj))));
+    };
+    let message = match e.remove("message") {
+        Some(Json::String(s)) => s,
+        _ => String::new(),
+    };
+    let code = e.get("code").and_then(Json::as_i64);
+    let mut d = match e.remove("data") {
+        Some(Json::Object(m)) => m,
+        _ => Map::new(),
+    };
     let kind = match d.get("token").and_then(Json::as_str) {
         Some(t) => Kind::from_token(t),
-        None => match e.get("code").and_then(Json::as_i64) {
+        None => match code {
             Some(METHOD_NOT_FOUND) => Kind::NotFound,
             Some(INVALID_PARAMS | INVALID_REQUEST | PARSE_ERROR) => Kind::Usage,
             _ => Kind::Internal,
         },
     };
     let mut err = CliError::new(kind, message);
-    if let Some(x) = d.get("data") {
-        err = err.with_data(x.clone());
+    if let Some(x) = d.remove("data") {
+        err = err.with_data(x);
     }
-    if let Some(h) = d.get("human").and_then(Json::as_str) {
+    if let Some(Json::String(h)) = d.remove("human") {
         err = err.with_human(h);
     }
-    if let Some(ds) = d.get("diagnostics").and_then(Json::as_array) {
+    if let Some(Json::Array(ds)) = d.remove("diagnostics") {
         err = err.with_diagnostics(ds.iter().map(Diag::from_json).collect());
     }
     Err(err)
+}
+
+/// The outcome of a response object, as the CLI reports it.
+pub fn parse_response(resp: &Json) -> CliResult<Report> {
+    parse_response_owned(resp.clone())
 }
 
 #[cfg(test)]

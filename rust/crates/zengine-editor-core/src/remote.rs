@@ -287,14 +287,18 @@ impl EditorApp {
         }
         self.advance_pending();
         let t0 = Instant::now();
+        let mut handled_any = false;
         loop {
             let Some(inc) = self.remote.server.as_ref().and_then(|s| s.try_recv()) else { break };
+            handled_any = true;
             self.handle_remote(inc);
             if t0.elapsed() > FRAME_BUDGET {
                 break;
             }
         }
-        self.publish_remote_status();
+        if handled_any || self.remote.server.as_ref().is_some_and(|s| s.wants_status_update()) {
+            self.publish_remote_status();
+        }
     }
 
     /// Calls answered after a frame was rendered (screenshots).

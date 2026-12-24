@@ -84,52 +84,18 @@ fn meta_of(p: &Path) -> PathBuf {
     PathBuf::from(m)
 }
 
-/// Assets below `dir` (project path `rel`) whose .meta does not exist, as the database scan sees them.
-fn missing_metas(dir: &Path, rel: &str, out: &mut Vec<(PathBuf, String)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<_> = rd.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let p = e.path();
-        if name.is_empty() || name.starts_with('.') || name.ends_with('~') {
-            continue;
-        }
-        if p.extension().is_some_and(|x| x == "meta" || x == "tmp") {
-            continue;
-        }
-        let path = format!("{rel}{name}");
-        let meta = meta_of(&p);
-        if !meta.exists() {
-            out.push((meta, path.clone()));
-        }
-        if e.file_type().is_ok_and(|t| t.is_dir()) {
-            missing_metas(&p, &format!("{path}/"), out);
-        }
-    }
-}
-
 impl Workspace<'static> {
     pub fn open(root: &Path, access: Access) -> CliResult<Workspace<'static>> {
         zengine_scene::components::register_builtin_components();
         if access == Access::Write {
             project::ensure_closed(root)?;
         }
-        let mut missing = Vec::new();
-        let assets = root.join("Assets");
-        if !meta_of(&assets).exists() {
-            missing.push((meta_of(&assets), "Assets".to_string()));
-        }
-        missing_metas(&assets, "Assets/", &mut missing);
-        for (name, dir) in zengine_project::packages::PackageManager::read_mounts(root) {
-            missing_metas(&dir, &format!("Packages/{name}/"), &mut missing);
-        }
         let mut db = AssetDatabase::new();
         db.set_project_root(root);
         #[cfg(feature = "modeling")]
         super::model::register_zmodel_loader();
         zengine_anim::install(&mut db);
-        db.refresh();
+        let (_, missing) = db.refresh_tracking_metas(access == Access::Write);
         let mut ws = Workspace {
             root: root.to_path_buf(),
             db: Db::Owned(Box::new(db)),
@@ -142,9 +108,6 @@ impl Workspace<'static> {
         for (meta, path) in missing {
             match access {
                 Access::Read => {
-                    if meta.exists() {
-                        ws.temp_metas.push(meta);
-                    }
                     ws.missing.insert(path);
                 }
                 Access::Write => {

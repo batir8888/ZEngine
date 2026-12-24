@@ -94,6 +94,6 @@ impl Client {
         let resp: Json = serde_json::from_slice(&bytes).map_err(|e| {
             CliError::new(Kind::Unreachable, format!("{} sent an invalid answer (HTTP {status}): {e}", self.what()))
         })?;
-        protocol::parse_response(&resp)
+        protocol::parse_response_owned(resp)
     }
 }

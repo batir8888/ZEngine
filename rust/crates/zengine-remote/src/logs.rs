@@ -38,6 +38,7 @@ pub fn entries() -> (Vec<(u64, LogEntry)>, u64) {
 
 /// Params: `level` (default info), `since` (seq; entries after it), `limit` (the newest N, default 1000).
 pub fn query(params: &Json) -> CliResult<Report> {
+    use std::fmt::Write as _;
     let level = match params.get("level").and_then(Json::as_str) {
         Some(l) => parse_level(l)?,
         None => LogLevel::Info,
@@ -45,16 +46,16 @@ pub fn query(params: &Json) -> CliResult<Report> {
     let since = params.get("since").and_then(Json::as_u64).unwrap_or(0);
     let limit = params.get("limit").and_then(Json::as_u64).unwrap_or(1000) as usize;
     let (all, version) = entries();
-    let mut hits: Vec<Json> = all
-        .into_iter()
-        .filter(|(seq, e)| *seq > since && e.level as i32 >= level as i32)
-        .map(|(seq, e)| json!({"seq": seq, "level": level_name(e.level), "time": e.timestamp, "message": e.message}))
-        .collect();
-    let dropped = hits.len().saturating_sub(limit);
-    hits.drain(..dropped);
-    let human: String = hits
-        .iter()
-        .map(|h| format!("[{}] {}\n", h["level"].as_str().unwrap_or(""), h["message"].as_str().unwrap_or("")))
-        .collect();
+    let matched: Vec<(u64, LogEntry)> =
+        all.into_iter().filter(|(seq, e)| *seq > since && e.level as i32 >= level as i32).collect();
+    let dropped = matched.len().saturating_sub(limit);
+    let tail = &matched[dropped..];
+    let mut hits = Vec::with_capacity(tail.len());
+    let mut human = String::new();
+    for (seq, e) in tail {
+        let lvl = level_name(e.level);
+        let _ = writeln!(human, "[{lvl}] {}", e.message);
+        hits.push(json!({"seq": seq, "level": lvl, "time": e.timestamp, "message": e.message}));
+    }
     Ok(Report::new(json!({"entries": hits, "last": version, "truncated": dropped})).human(human))
 }

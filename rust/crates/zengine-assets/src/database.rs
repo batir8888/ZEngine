@@ -401,6 +401,7 @@ impl AssetDatabase {
         out: &mut Vec<AssetRecord>,
         rel: &str,
         pending: &mut Vec<(PathBuf, String)>,
+        missing_metas: &mut Vec<(PathBuf, String)>,
         read_only: bool,
     ) {
         let Ok(entries) = files::read_dir(dir) else { return };
@@ -448,31 +449,43 @@ impl AssetDatabase {
             }
             if guid.is_null() {
                 guid = Guid::generate();
+                if mt.is_none() {
+                    missing_metas.push((meta.clone(), path.clone()));
+                }
                 if !read_only {
                     pending.push((meta, new_meta(guid, is_dir))); // written in parallel after the scan
                 }
             }
             out.push(AssetRecord { guid, path: path.clone(), asset_type, is_folder: is_dir });
             if is_dir {
-                self.scan_directory(&p, out, &format!("{path}/"), pending, read_only);
+                self.scan_directory(&p, out, &format!("{path}/"), pending, missing_metas, read_only);
             }
         }
     }
 
     /// Scans Assets/ and the mounted packages, creating .meta files for new assets. True if anything changed.
     pub fn refresh(&mut self) -> bool {
+        self.refresh_tracking_metas(true).0
+    }
+
+    /// Like [`refresh`](Self::refresh), returning `(changed, missing_metas)` where `missing_metas` lists
+    /// `(meta_file_path, project_rel_path)` for assets that had no `.meta` file on disk before this scan.
+    /// When `write_missing` is `false`, no new `.meta` files are written to disk (true read-only scan).
+    pub fn refresh_tracking_metas(&mut self, write_missing: bool) -> (bool, Vec<(PathBuf, String)>) {
         self.new_stamp_epoch();
         if self.root.as_os_str().is_empty() {
-            return false;
+            return (false, Vec::new());
         }
-        let read_only = files::has_pak(&self.root);
+        let read_only = !write_missing || files::has_pak(&self.root);
         let assets = self.assets_root();
         if !read_only {
             let _ = std::fs::create_dir_all(&assets);
         }
         let mut fresh = Vec::new();
+        let mut missing_metas = Vec::new();
         {
             let meta = meta_path(&assets);
+            let meta_exists = meta.exists();
             let mut guid = files::read_text_file(&meta)
                 .ok()
                 .and_then(|t| parse_json(&t))
@@ -480,6 +493,9 @@ impl AssetDatabase {
                 .unwrap_or(Guid::NULL);
             if guid.is_null() {
                 guid = Guid::generate();
+                if !meta_exists {
+                    missing_metas.push((meta.clone(), "Assets".into()));
+                }
                 if !read_only {
                     let _ = files::write_text_file(&meta, &new_meta(guid, true));
                 }
@@ -487,7 +503,7 @@ impl AssetDatabase {
             fresh.push(AssetRecord { guid, path: "Assets".into(), asset_type: AssetType::Folder, is_folder: true });
         }
         let mut pending = Vec::new();
-        self.scan_directory(&assets, &mut fresh, "Assets/", &mut pending, read_only);
+        self.scan_directory(&assets, &mut fresh, "Assets/", &mut pending, &mut missing_metas, read_only);
         if !self.mounts.is_empty() {
             fresh.push(AssetRecord {
                 guid: folder_guid("Packages"),
@@ -503,7 +519,7 @@ impl AssetDatabase {
                     asset_type: AssetType::Folder,
                     is_folder: true,
                 });
-                self.scan_directory(&dir, &mut fresh, &format!("{path}/"), &mut pending, read_only);
+                self.scan_directory(&dir, &mut fresh, &format!("{path}/"), &mut pending, &mut missing_metas, read_only);
             }
         }
         if !self.cache_only.is_empty() {
@@ -533,7 +549,7 @@ impl AssetDatabase {
             if !reimported.is_empty() {
                 self.run_changed_hook(&reimported, &[], &[], &[]);
             }
-            return !reimported.is_empty();
+            return (!reimported.is_empty(), missing_metas);
         }
 
         // Lists for the asset postprocessors: new, deleted and moved (same GUID, other path) assets.
@@ -632,7 +648,7 @@ impl AssetDatabase {
         if !initial && (!imported.is_empty() || !deleted.is_empty() || !moved.is_empty()) {
             self.run_changed_hook(&imported, &deleted, &moved, &moved_from);
         }
-        true
+        (true, missing_metas)
     }
 
     fn run_changed_hook(&mut self, imported: &[String], deleted: &[String], moved: &[String], moved_from: &[String]) {

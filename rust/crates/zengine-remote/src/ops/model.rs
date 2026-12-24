@@ -43,9 +43,484 @@ pub fn register_zmodel_loader() {
 
 fn load_zmodel_into_anim(path: &Path, guid: &str) -> Result<zengine_anim::ModelData, String> {
     let doc = ModelDocument::load_file(path).map_err(|e| e.to_string())?;
-    let bytes = glb::export_glb_bytes(&doc).map_err(|e| e.to_string())?;
-    let base_dir = path.parent().unwrap_or_else(|| Path::new(""));
-    zengine_anim::load_gltf_bytes(&bytes, &doc.name, base_dir, guid)
+    doc_to_model_data(&doc, guid)
+}
+
+/// Computes ZEngine left-handed tangent vectors matching `glb::tangents` flipped back by `load_gltf_bytes`.
+fn compute_lh_tangents(mesh: &zengine_assets::Mesh) -> Vec<[f32; 4]> {
+    let mut tangents = vec![Vec3::ZERO; mesh.vertices.len()];
+    let mut bitangents = vec![Vec3::ZERO; mesh.vertices.len()];
+    for indices in mesh.indices.as_chunks::<3>().0 {
+        let [a, b, c] = indices.map(|i| mesh.vertices[i as usize]);
+        let (u, w) = (b.uv - a.uv, c.uv - a.uv);
+        let det = u.x * w.y - w.x * u.y;
+        if det.abs() < 1e-14 {
+            continue;
+        }
+        let (d, e) = (b.position - a.position, c.position - a.position);
+        for &id in indices {
+            tangents[id as usize] += (d * w.y - e * u.y) / det;
+            bitangents[id as usize] += (e * u.x - d * w.x) / det;
+        }
+    }
+    mesh.vertices
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let n = v.normal.normalize();
+            let mut tangent = (tangents[i] - n * n.dot(tangents[i])).normalize();
+            if tangent == Vec3::ZERO {
+                tangent = n.cross(if n.x.abs() < 0.9 { Vec3::RIGHT } else { Vec3::UP }).normalize();
+            }
+            if tangent == Vec3::ZERO {
+                tangent = Vec3::RIGHT;
+            }
+            let w = if n.cross(tangent).dot(bitangents[i]) < 0. { -1. } else { 1. };
+            [tangent.x, tangent.y, tangent.z, w]
+        })
+        .collect()
+}
+
+/// Converts a `ModelDocument` directly into `zengine_anim::ModelData` in memory without serializing to GLB and
+/// re-parsing through `load_gltf_bytes`.
+pub fn doc_to_model_data(doc: &ModelDocument, model_ref: &str) -> Result<zengine_anim::ModelData, String> {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::Arc;
+    use zengine_anim::{
+        AnimationClip, KeyMode, Keyframe, ModelData, ModelLods, ModelMesh, ModelNode, ModelPrimitive, ModelSkin,
+    };
+    use zengine_assets::{Material, Texture};
+    use zengine_math::Quat;
+    use zengine_model::document::{AlphaMode, PartRole, TextureSlot};
+
+    let slim;
+    let doc = if !doc.designs.atlases.is_empty() {
+        slim = zengine_model::atlas::compact_export(doc).map_err(|e| e.to_string())?;
+        &slim
+    } else {
+        doc
+    };
+
+    let mut model = ModelData { name: doc.name.clone(), ..Default::default() };
+
+    if !doc.motion.rig.is_empty() {
+        let joints = zengine_model::motion::joints(&doc.skeleton);
+        doc.motion.rig.validate(&joints).map_err(|e| e.to_string())?;
+        let character = zengine_model::motion::Character { joints, rig: doc.motion.rig.clone() };
+        let val = serde_json::to_value(&character).map_err(|e| e.to_string())?;
+        let anim_char: zengine_anim::character::Character =
+            serde_json::from_value(val).map_err(|e| format!("invalid character data: {e}"))?;
+        anim_char.rig.validate(&anim_char.joints)?;
+        model.character = Some(Arc::new(anim_char));
+    }
+
+    // 1. Embedded textures -> decode directly from PNG bytes without copying into a GLB binary buffer.
+    for tex in &doc.textures {
+        if !tex.png_bytes.is_empty()
+            && let Ok((width, height, rgba)) = zengine_assets::import::decode_image_bytes(&tex.png_bytes)
+            && !rgba.is_empty()
+        {
+            model.textures.push(Some(Arc::new(Texture {
+                name: tex.name.clone(),
+                width,
+                height,
+                rgba,
+                ..Default::default()
+            })));
+            model.texture_sources.push(Some(Arc::from(tex.png_bytes.as_slice())));
+        } else {
+            model.textures.push(None);
+            model.texture_sources.push(None);
+        }
+    }
+
+    // 2. Materials
+    let tex_ref = |slot: &Option<TextureSlot>| -> Option<String> {
+        let Some(TextureSlot::Embedded(idx)) = slot else { return None };
+        model.textures.get(*idx).and_then(Option::as_ref).map(|_| format!("{model_ref}#tex{idx}"))
+    };
+    for mat in &doc.materials {
+        let mut m = Material { name: mat.name.clone(), ..Default::default() };
+        if let Some(style) = mat.style {
+            if !style.valid() {
+                return Err(format!("invalid art style on '{}'", mat.name));
+            }
+            m.style = Some(style);
+        }
+        m.color =
+            Material::from_linear_factor([mat.base_color[0], mat.base_color[1], mat.base_color[2]], mat.base_color[3]);
+        m.metallic = mat.metallic.clamp(0.0, 1.0);
+        m.roughness = mat.roughness.clamp(0.0, 1.0);
+        if let Some(t) = tex_ref(&mat.albedo_texture) {
+            m.albedo_map = t;
+        }
+        if let Some(t) = tex_ref(&mat.metallic_roughness_texture) {
+            m.metallic_roughness_map = t;
+        }
+        if let Some(t) = tex_ref(&mat.normal_texture) {
+            m.normal_map = t;
+            m.normal_scale = mat.normal_scale;
+        }
+        if let Some(t) = tex_ref(&mat.occlusion_texture) {
+            m.occlusion_map = t;
+            m.occlusion_strength = mat.occlusion_strength.clamp(0.0, 1.0);
+        }
+        if mat.emissive != [0.0, 0.0, 0.0] {
+            m.emission = Material::from_linear_factor(mat.emissive, 1.0);
+        }
+        if let Some(t) = tex_ref(&mat.emissive_texture) {
+            m.emission_map = t;
+        }
+        m.double_sided = mat.double_sided;
+        match mat.alpha_mode {
+            AlphaMode::Opaque => {}
+            AlphaMode::Mask => {
+                m.blend_mode = 1;
+                m.cutoff = mat.alpha_cutoff;
+            }
+            AlphaMode::Blend => m.blend_mode = 2,
+        }
+        let h_idx = match mat.height_texture {
+            Some(TextureSlot::Embedded(idx)) if idx < doc.textures.len() => Some(idx),
+            _ => None,
+        };
+        model.height_maps.push(h_idx);
+        model.materials.push(Some(Arc::new(m)));
+    }
+
+    // 3. Skeleton nodes & skin
+    let mut skin_index: Option<usize> = None;
+    let bind_poses = doc.skeleton.bind_poses();
+    if !doc.skeleton.is_empty() {
+        let base = model.nodes.len();
+        let n_bones = doc.skeleton.bones.len();
+        let mut bone_children: Vec<Vec<usize>> = vec![Vec::new(); n_bones];
+        for (i, b) in doc.skeleton.bones.iter().enumerate() {
+            if let Some(p) = b.parent
+                && p < n_bones
+            {
+                bone_children[p].push(base + i);
+            }
+        }
+        let mut joints = Vec::with_capacity(n_bones);
+        for (i, b) in doc.skeleton.bones.iter().enumerate() {
+            let local_pos = if let Some(p) = b.parent {
+                let ph = doc.skeleton.bones[p].head;
+                Vec3::new(b.head[0] - ph[0], b.head[1] - ph[1], b.head[2] - ph[2])
+            } else {
+                Vec3::new(b.head[0], b.head[1], b.head[2])
+            };
+            let ni = model.nodes.len();
+            model.nodes.push(ModelNode {
+                name: b.name.clone(),
+                parent: b.parent.filter(|&p| p < n_bones).map(|p| base + p),
+                children: std::mem::take(&mut bone_children[i]),
+                translation: local_pos,
+                ..Default::default()
+            });
+            joints.push(ni);
+            if b.parent.is_none() {
+                model.roots.push(ni);
+            }
+        }
+        skin_index = Some(model.skins.len());
+        model.skins.push(ModelSkin { joints });
+    }
+
+    // 4. LOD families validation
+    let mut families: BTreeMap<&String, (Vec<String>, &Vec<f32>)> = BTreeMap::new();
+    for (name, heights) in &doc.designs.lod_heights {
+        if !doc.part(name).is_some_and(|p| p.visible && matches!(p.role, PartRole::Main | PartRole::Lowpoly)) {
+            continue;
+        }
+        if !(2..=17).contains(&heights.len())
+            || heights.windows(2).any(|p| p[0] <= p[1])
+            || heights.iter().any(|h| !(0.0..=1.0).contains(h))
+        {
+            return Err("invalid LOD thresholds".into());
+        }
+        let mut names = vec![name.clone()];
+        for i in 1..heights.len() {
+            let lod = format!("{name}_LOD{i}");
+            let part = doc.part(&lod).ok_or_else(|| "generated LOD missing".to_owned())?;
+            if part.role != PartRole::Lod(i as u8) {
+                return Err("unexpected LOD role".into());
+            }
+            names.push(lod);
+        }
+        families.insert(name, (names, heights));
+    }
+
+    // 5. Parts -> ModelMesh & ModelNode directly in ZEngine LH space
+    let mut part_node_map: HashMap<String, usize> = HashMap::new();
+    let mut part_parents: Vec<(usize, Option<String>)> = Vec::new();
+    let mut mesh_target_names: Vec<Vec<String>> = Vec::new();
+
+    for part in &doc.parts {
+        let lower = matches!(part.role, PartRole::Lod(_))
+            && families.values().any(|(names, _)| names[1..].contains(&part.name));
+        if !lower && (!part.visible || !matches!(part.role, PartRole::Main | PartRole::Lowpoly)) {
+            continue;
+        }
+        let mut eval = doc.evaluate_part_mesh(part);
+        if skin_index.is_some() && eval.vert_ids().any(|id| !eval.vert(id).unwrap().weights.is_empty()) {
+            eval = doc.mesh_in_model_space(part, eval);
+        }
+        let sub_meshes = eval.to_render_meshes(&part.name, doc.auto_smooth_deg, &bind_poses);
+        if sub_meshes.is_empty() {
+            continue;
+        }
+
+        let mut mm = ModelMesh { name: part.name.clone(), primitives: Vec::with_capacity(sub_meshes.len()) };
+        let mut target_names: Vec<String> = Vec::new();
+        let mut any_skinned = false;
+
+        for (mat_slot, mut mesh) in sub_meshes {
+            if mesh.is_skinned() {
+                any_skinned = true;
+                if mesh.bind_poses.is_empty() {
+                    mesh.bind_poses = bind_poses.clone();
+                }
+            }
+            if target_names.is_empty() && !mesh.blend_shapes.is_empty() {
+                target_names = mesh.blend_shapes.iter().map(|b| b.name.clone()).collect();
+            }
+            mesh.tangents = compute_lh_tangents(&mesh);
+            // Match `load_primitive` skin weight normalization.
+            for sw in &mut mesh.skin {
+                let sum: f32 = sw.weights.iter().sum();
+                if sum > 1e-6 {
+                    for w in &mut sw.weights {
+                        *w /= sum;
+                    }
+                } else {
+                    sw.weights[0] = 1.0;
+                }
+            }
+            mesh.recalculate_bounds();
+            let material = Some((mat_slot as usize).min(model.materials.len().saturating_sub(1)));
+            mm.primitives.push(ModelPrimitive { mesh: Some(Arc::new(mesh)), material });
+        }
+
+        let mesh_idx = model.meshes.len();
+        model.meshes.push(mm);
+        mesh_target_names.push(target_names);
+
+        let ni = model.nodes.len();
+        model.nodes.push(ModelNode {
+            name: part.name.clone(),
+            parent: None,
+            children: Vec::new(),
+            translation: part.position,
+            rotation: if part.rotation_deg != Vec3::ZERO { part.rotation_quat().normalized() } else { Quat::IDENTITY },
+            scale: part.scale,
+            mesh: Some(mesh_idx),
+            skin: if any_skinned { skin_index } else { None },
+            camera: None,
+            light: None,
+            weights: Vec::new(),
+        });
+        part_node_map.insert(part.name.clone(), ni);
+        if !lower {
+            part_parents.push((ni, part.parent.clone()));
+        }
+    }
+
+    for (ni, parent) in part_parents {
+        if let Some(pname) = parent
+            && let Some(&pni) = part_node_map.get(&pname)
+        {
+            model.nodes[ni].parent = Some(pni);
+            model.nodes[pni].children.push(ni);
+            continue;
+        }
+        model.roots.push(ni);
+    }
+
+    // 6. Attach lower LODs under their base node's parent/roots (matching `load_gltf_bytes`)
+    if !families.is_empty() {
+        let mut used = HashSet::new();
+        for (names, heights) in families.values() {
+            let nodes: Vec<usize> = names
+                .iter()
+                .map(|name| part_node_map.get(name).copied().ok_or_else(|| "empty LOD mesh".to_owned()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if nodes.iter().any(|&i| !used.insert(i)) {
+                return Err("duplicate LOD node".into());
+            }
+            let base = nodes[0];
+            let parent = model.nodes[base].parent;
+            for &i in &nodes[1..] {
+                if model.nodes[i].skin != model.nodes[base].skin {
+                    return Err("a lower LOD must be a detached leaf sharing its base skin".into());
+                }
+                model.nodes[i].parent = parent;
+                if let Some(p) = parent {
+                    model.nodes[p].children.push(i);
+                } else {
+                    model.roots.push(i);
+                }
+            }
+            model.lod_groups.push(ModelLods { nodes, heights: (*heights).clone() });
+        }
+    }
+
+    model.unique_node_names();
+
+    // 7. Animations directly in ZEngine LH space
+    let rests = model.rest_rotations();
+    let mode = KeyMode::Linear as i32;
+    for clip_src in doc.motion.clips.values() {
+        clip_src.validate(doc).map_err(|e| e.to_string())?;
+        let mut clip = AnimationClip { name: clip_src.name.clone(), looping: true, ..Default::default() };
+        let times: Vec<f32> = clip_src.keys.iter().map(|k| k.time).collect();
+        let mut has_channel = false;
+
+        if !times.is_empty() {
+            for (i, bone) in doc.skeleton.bones.iter().enumerate() {
+                let node_path = model.node_path(i);
+                if clip_src.keys.iter().any(|k| k.state.pose.contains_key(&bone.name)) {
+                    has_channel = true;
+                    let mut last = Quat::IDENTITY;
+                    let rots: Vec<Quat> = clip_src
+                        .keys
+                        .iter()
+                        .map(|k| {
+                            let euler = k.state.pose.get(&bone.name).copied().unwrap_or_default();
+                            let mut q = Quat::euler(Vec3::new(euler[0], euler[1], euler[2]));
+                            if q.x * last.x + q.y * last.y + q.z * last.z + q.w * last.w < 0.0 {
+                                q = Quat::new(-q.x, -q.y, -q.z, -q.w);
+                            }
+                            last = q;
+                            q
+                        })
+                        .collect();
+                    for (prop, comp) in [
+                        ("localRotation.x", 0usize),
+                        ("localRotation.y", 1),
+                        ("localRotation.z", 2),
+                        ("localRotation.w", 3),
+                    ] {
+                        let b = clip.get_or_add(&node_path, "Transform", prop);
+                        b.curve.keys = times
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &time)| {
+                                let q = rots[k];
+                                let value = match comp {
+                                    0 => q.x,
+                                    1 => q.y,
+                                    2 => q.z,
+                                    _ => q.w,
+                                };
+                                Keyframe { time, value, mode }
+                            })
+                            .collect();
+                    }
+                }
+                if clip_src.keys.iter().any(|k| k.state.translations.contains_key(&bone.name)) {
+                    has_channel = true;
+                    let ph = bone.parent.map_or([0.0; 3], |j| doc.skeleton.bones[j].head);
+                    let rest = Vec3::new(bone.head[0] - ph[0], bone.head[1] - ph[1], bone.head[2] - ph[2]);
+                    let pos: Vec<Vec3> = clip_src
+                        .keys
+                        .iter()
+                        .map(|k| {
+                            let t = k.state.translations.get(&bone.name).copied().unwrap_or_default();
+                            rest + Vec3::new(t[0], t[1], t[2])
+                        })
+                        .collect();
+                    for (prop, comp) in [("localPosition.x", 0usize), ("localPosition.y", 1), ("localPosition.z", 2)] {
+                        let b = clip.get_or_add(&node_path, "Transform", prop);
+                        b.curve.keys = times
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &time)| {
+                                let p = pos[k];
+                                let value = match comp {
+                                    0 => p.x,
+                                    1 => p.y,
+                                    _ => p.z,
+                                };
+                                Keyframe { time, value, mode }
+                            })
+                            .collect();
+                    }
+                }
+            }
+
+            for p in &doc.parts {
+                let Some(&node) = part_node_map.get(&p.name) else { continue };
+                let Some(mi) = model.nodes[node].mesh else { continue };
+                let names = &mesh_target_names[mi];
+                if names.is_empty()
+                    || !clip_src.keys.iter().any(|k| names.iter().any(|n| k.state.morph_weights.contains_key(n)))
+                {
+                    continue;
+                }
+                has_channel = true;
+                let mesh = &model.meshes[mi];
+                let node_path = model.node_path(node);
+                let combined = mesh.shared_skin() && model.nodes[node].skin.is_some();
+                for (pi, prim) in mesh.primitives.iter().enumerate() {
+                    if combined && pi > 0 {
+                        break;
+                    }
+                    let shapes =
+                        if combined { names.len() } else { prim.mesh.as_ref().map_or(0, |m| m.blend_shapes.len()) };
+                    if shapes == 0 {
+                        continue;
+                    }
+                    let target_path = if !combined && mesh.primitives.len() > 1 {
+                        if node_path.is_empty() {
+                            format!("{}_{pi}", mesh.name)
+                        } else {
+                            format!("{node_path}/{}_{pi}", mesh.name)
+                        }
+                    } else {
+                        node_path.clone()
+                    };
+                    let comp = if combined
+                        || (model.nodes[node].skin.is_some() && prim.mesh.as_ref().is_some_and(|m| m.is_skinned()))
+                    {
+                        "SkinnedMeshRenderer"
+                    } else {
+                        "MeshRenderer"
+                    };
+                    for (w, shape_name) in names.iter().take(shapes).enumerate() {
+                        let b = clip.get_or_add(&target_path, comp, &format!("blendShape.{w}"));
+                        b.curve.keys = times
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &time)| {
+                                let value =
+                                    clip_src.keys[k].state.morph_weights.get(shape_name).copied().unwrap_or(0.0);
+                                Keyframe { time, value, mode }
+                            })
+                            .collect();
+                    }
+                }
+            }
+        }
+        if !has_channel {
+            return Err("clip has no exported channels".into());
+        }
+        clip.continuous_rotations(|path| rests.get(path).copied());
+        clip.recalculate_length();
+        model.clips.push(Some(Arc::new(clip)));
+    }
+
+    // 8. Dynamics
+    if !doc.designs.dynamics.is_empty() {
+        let names: Vec<&str> = part_node_map.keys().map(String::as_str).collect();
+        let d = zengine_model::dynamics::compile(doc, &doc.designs.dynamics, &names).map_err(|e| e.to_string())?;
+        let meshes: Vec<&str> = model.nodes.iter().filter(|n| n.mesh.is_some()).map(|n| n.name.as_str()).collect();
+        let node_names: Vec<&str> = model.nodes.iter().map(|n| n.name.as_str()).collect();
+        d.validate(&meshes, &node_names)?;
+        model.dynamics = d;
+    }
+
+    Ok(model)
 }
 
 fn map_err(e: zengine_model::ModelError) -> CliError {
@@ -1111,4 +1586,47 @@ fn op_optimize(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
             opt_rep.mean_error
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_doc_to_model_data_matches_glb_round_trip() {
+        let mut doc = ModelDocument::new("BoxHero");
+        let mesh = zengine_model::primitives::build_primitive(&PrimitiveSpec::Cube {
+            size: [1.2, 2.0, 0.8],
+            center: [0.0; 3],
+            subdivisions: 1,
+        })
+        .unwrap();
+        doc.parts.push(zengine_model::document::ModelPart::new("Body", mesh));
+        let guid = "0123456789abcdef0123456789abcdef";
+
+        let direct = doc_to_model_data(&doc, guid).unwrap();
+        let bytes = glb::export_glb_bytes(&doc).unwrap();
+        let via_glb = zengine_anim::load_gltf_bytes(&bytes, &doc.name, Path::new(""), guid).unwrap();
+
+        assert_eq!(direct.name, via_glb.name);
+        assert_eq!(direct.roots, via_glb.roots);
+        assert_eq!(direct.nodes.len(), via_glb.nodes.len());
+        assert_eq!(direct.materials.len(), via_glb.materials.len());
+        assert_eq!(direct.meshes.len(), via_glb.meshes.len());
+        let dm = direct.meshes[0].primitives[0].mesh.as_ref().unwrap();
+        let gm = via_glb.meshes[0].primitives[0].mesh.as_ref().unwrap();
+        assert_eq!(dm.vertices.len(), gm.vertices.len());
+        assert_eq!(dm.indices, gm.indices);
+        assert_eq!(dm.tangents.len(), gm.tangents.len());
+        for (a, b) in dm.vertices.iter().zip(&gm.vertices) {
+            assert!((a.position - b.position).length() < 1e-5);
+            assert!((a.normal - b.normal).length() < 1e-5);
+            assert!((a.uv.x - b.uv.x).abs() < 1e-5 && (a.uv.y - b.uv.y).abs() < 1e-5);
+        }
+        for (a, b) in dm.tangents.iter().zip(&gm.tangents) {
+            for k in 0..4 {
+                assert!((a[k] - b[k]).abs() < 1e-4, "tangent mismatch: {a:?} vs {b:?}");
+            }
+        }
+    }
 }

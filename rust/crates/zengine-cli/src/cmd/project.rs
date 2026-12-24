@@ -174,21 +174,22 @@ fn validate(root: &Path) -> CliResult<Report> {
             }
         }
         if let Some(objects) = doc.get("objects").and_then(Json::as_array) {
-            let ids: Vec<i64> = objects.iter().filter_map(|o| o.get("id").and_then(Json::as_i64)).collect();
             let mut seen = std::collections::BTreeSet::new();
-            for id in &ids {
-                if !seen.insert(*id) {
+            for o in objects {
+                if let Some(id) = o.get("id").and_then(Json::as_i64)
+                    && !seen.insert(id)
+                {
                     is.error("object-id", &r, format!("Duplicate object id {id}"));
                 }
             }
             for (id, ptr) in objs {
-                if id != 0 && !ids.contains(&id) {
+                if id != 0 && !seen.contains(&id) {
                     is.error("object-ref", &r, format!("{{\"$ref\": {id}}} at {ptr}: no object with that id"));
                 }
             }
             for o in objects {
                 let parent = o.get("parent").and_then(Json::as_i64).unwrap_or(0);
-                if parent != 0 && !ids.contains(&parent) {
+                if parent != 0 && !seen.contains(&parent) {
                     let id = o.get("id").and_then(Json::as_i64).unwrap_or(0);
                     is.error("object-ref", &r, format!("Object {id} has a missing parent {parent}"));
                 }

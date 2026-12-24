@@ -72,7 +72,7 @@ fn slots_mut(m: &mut ModelMaterial) -> [&mut Option<TextureSlot>; 6] {
 
 /// Hidden sources remain editable in the document. Compact only the export
 /// copy, keeping all visible and LOD materials and preserving shared textures.
-pub(crate) fn compact_export(doc: &ModelDocument) -> Result<ModelDocument> {
+pub fn compact_export(doc: &ModelDocument) -> Result<ModelDocument> {
     let mut out = doc.clone();
     out.parts.retain(|p| {
         p.visible && matches!(p.role, PartRole::Main | PartRole::Lowpoly) || matches!(p.role, PartRole::Lod(_))

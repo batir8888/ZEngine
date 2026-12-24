@@ -4,7 +4,7 @@
 //! Offline, the scene is loaded through the prefab system (instances follow their assets, as in the editor),
 //! changed and saved as deterministic JSON; `dryRun` reports without writing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use serde_json::{Map, json};
@@ -15,7 +15,7 @@ use zengine_scene::components::{ScriptComponent, add_primitive_collider};
 use zengine_scene::serializer::describe_to_json;
 use zengine_scene::{ComponentRegistry, Scene, SceneSerializer};
 
-use super::project::{self, collect_refs, dump, files_with_ext as walk_files, read_json};
+use super::project::{self, collect_refs, dump, read_json};
 use super::props::{Target, display_type, find_target, set_props};
 use super::workspace::{Workspace, children_of, find_object, object_path, unknown_component_types};
 use super::{Params, glob};
@@ -314,19 +314,13 @@ fn duplicate(scene: &mut Scene, go: ObjectId) -> CliResult<ObjectId> {
     Ok(clone)
 }
 
-/// The project's C# scripts: (project path, text).
-fn scripts(ws: &Workspace) -> Vec<(String, String)> {
-    let mut files = Vec::new();
-    walk_files(&ws.root.join("Assets"), "cs", &mut files);
-    for (_, dir) in ws.db.package_mounts() {
-        walk_files(dir, "cs", &mut files);
-    }
-    files
-        .into_iter()
-        .filter_map(|p| {
-            let text = zengine_core::files::read_text_file(&p).ok()?;
-            Some((project::rel(&ws.root, &p), text))
-        })
+/// Project paths of all `.cs` scripts from the already-scanned asset database (no extra directory walk).
+fn script_paths<'a>(ws: &'a Workspace<'_>) -> Vec<&'a str> {
+    ws.db
+        .all()
+        .iter()
+        .filter(|r| !r.is_folder && r.asset_type == AssetType::Script && r.path.ends_with(".cs"))
+        .map(|r| r.path.as_str())
         .collect()
 }
 
@@ -350,22 +344,40 @@ fn word_after<'a>(text: &'a str, keyword: &str) -> Vec<(usize, &'a str)> {
     out
 }
 
+fn check_script_class(ws: &Workspace, path: &str, name: &str, class: &str) -> Option<(String, String)> {
+    let text = zengine_core::files::read_text_file(ws.absolute(path)).ok()?;
+    if !word_after(&text, "class").iter().any(|(_, w)| *w == class) {
+        return None;
+    }
+    let ns = word_after(&text, "namespace").first().map(|(_, n)| n.to_string());
+    let full = match ns {
+        Some(ns) if !name.contains('.') => format!("{ns}.{class}"),
+        _ => name.to_owned(),
+    };
+    if name.contains('.') && full != name {
+        return None;
+    }
+    Some((path.to_owned(), full))
+}
+
 /// The C# class `name` ("Spinner" or "Game.Spinner"): (file, fully-qualified name).
+/// Checks files whose stem matches `class` first, then scans remaining `.cs` files lazily until the first match.
 fn find_script_class(ws: &Workspace, name: &str) -> Option<(String, String)> {
     let class = name.rsplit('.').next().unwrap_or(name);
-    for (path, text) in scripts(ws) {
-        if !word_after(&text, "class").iter().any(|(_, w)| *w == class) {
-            continue;
+    let paths = script_paths(ws);
+    for &p in &paths {
+        if Path::new(p).file_stem().is_some_and(|s| s.eq_ignore_ascii_case(class))
+            && let Some(hit) = check_script_class(ws, p, name, class)
+        {
+            return Some(hit);
         }
-        let ns = word_after(&text, "namespace").first().map(|(_, n)| n.to_string());
-        let full = match ns {
-            Some(ns) if !name.contains('.') => format!("{ns}.{class}"),
-            _ => name.to_owned(),
-        };
-        if name.contains('.') && full != name {
-            continue;
+    }
+    for &p in &paths {
+        if !Path::new(p).file_stem().is_some_and(|s| s.eq_ignore_ascii_case(class))
+            && let Some(hit) = check_script_class(ws, p, name, class)
+        {
+            return Some(hit);
         }
-        return Some((path, full));
     }
     None
 }
@@ -433,12 +445,37 @@ fn targets(scene: &Scene, go: ObjectId) -> Vec<Target> {
     v
 }
 
-fn object_json(ws: &Workspace, scene: &mut Scene, go: ObjectId, full: bool) -> Map<String, Json> {
+/// Computes `(child_id, full_path)` for every sibling in `kids` in O(K) total without re-walking ancestors.
+fn sibling_paths(scene: &Scene, kids: &[ObjectId], parent_path: &str) -> Vec<(ObjectId, String)> {
+    let mut counts: HashMap<&str, usize> = HashMap::with_capacity(kids.len());
+    let mut out = Vec::with_capacity(kids.len());
+    for &id in kids {
+        let name = scene.get(id).map_or("", |o| o.name.as_str());
+        let nth = counts.entry(name).or_insert(0);
+        *nth += 1;
+        let full = match (parent_path.is_empty(), *nth) {
+            (true, 1) => name.to_owned(),
+            (true, n) => format!("{name}#{n}"),
+            (false, 1) => format!("{parent_path}/{name}"),
+            (false, n) => format!("{parent_path}/{name}#{n}"),
+        };
+        out.push((id, full));
+    }
+    out
+}
+
+fn object_json_with_path(
+    ws: &Workspace,
+    scene: &mut Scene,
+    go: ObjectId,
+    path: String,
+    full: bool,
+) -> Map<String, Json> {
     let mut m = Map::new();
     let Some(o) = scene.get(go) else { return m };
     m.insert("id".into(), json!(go));
     m.insert("name".into(), json!(o.name));
-    m.insert("path".into(), json!(object_path(scene, go)));
+    m.insert("path".into(), Json::String(path));
     m.insert("active".into(), json!(o.active_self()));
     m.insert("tag".into(), json!(o.tag));
     m.insert("layer".into(), json!(o.layer));
@@ -460,16 +497,24 @@ fn object_json(ws: &Workspace, scene: &mut Scene, go: ObjectId, full: bool) -> M
     m
 }
 
-fn tree_node(ws: &Workspace, scene: &mut Scene, go: ObjectId, depth: Option<usize>, full: bool) -> Json {
-    let mut m = object_json(ws, scene, go, full);
+fn object_json(ws: &Workspace, scene: &mut Scene, go: ObjectId, full: bool) -> Map<String, Json> {
+    let path = object_path(scene, go);
+    object_json_with_path(ws, scene, go, path, full)
+}
+
+fn tree_node(ws: &Workspace, scene: &mut Scene, go: ObjectId, path: String, depth: Option<usize>, full: bool) -> Json {
     let kids = children_of(scene, Some(go));
+    let mut m = object_json_with_path(ws, scene, go, path.clone(), full);
     match depth {
         Some(0) if !kids.is_empty() => {
             m.insert("childCount".into(), json!(kids.len()));
         }
         _ => {
             let next = depth.map(|d| d.saturating_sub(1));
-            let c: Vec<Json> = kids.into_iter().map(|k| tree_node(ws, scene, k, next, full)).collect();
+            let c: Vec<Json> = sibling_paths(scene, &kids, &path)
+                .into_iter()
+                .map(|(k, kpath)| tree_node(ws, scene, k, kpath, next, full))
+                .collect();
             m.insert("children".into(), Json::Array(c));
         }
     }
@@ -531,7 +576,9 @@ fn tree(
     warnings: &mut Vec<String>,
 ) -> CliResult<(Json, String)> {
     let roots = scene.roots().to_vec();
-    let objects: Vec<Json> = roots.iter().map(|&r| tree_node(ws, scene, r, depth, full)).collect();
+    let root_paths = sibling_paths(scene, &roots, "");
+    let objects: Vec<Json> =
+        root_paths.into_iter().map(|(r, rpath)| tree_node(ws, scene, r, rpath, depth, full)).collect();
     let mut human = String::new();
     for &r in &roots {
         tree_text(scene, r, 0, depth, &mut human);
@@ -586,26 +633,34 @@ fn find(
     tag: Option<&str>,
     component: Option<&str>,
 ) -> CliResult<(Json, String)> {
-    let mut hits = Vec::new();
-    let mut human = String::new();
-    let mut all = Vec::new();
-    for r in scene.roots().to_vec() {
-        subtree(scene, r, &mut all);
+    struct FindCtx<'a> {
+        scene: &'a Scene,
+        name: Option<&'a str>,
+        tag: Option<&'a str>,
+        component: Option<&'a str>,
+        hits: Vec<Json>,
+        human: String,
     }
-    for go in all {
-        let Some(o) = scene.get(go) else { continue };
-        if name.is_some_and(|n| !glob(n, &o.name)) || tag.is_some_and(|t| o.tag != t) {
-            continue;
+    fn visit(ctx: &mut FindCtx<'_>, kids: &[ObjectId], parent_path: &str) {
+        for (go, opath) in sibling_paths(ctx.scene, kids, parent_path) {
+            if let Some(o) = ctx.scene.get(go) {
+                let matched = !ctx.name.is_some_and(|n| !glob(n, &o.name))
+                    && !ctx.tag.is_some_and(|t| o.tag != t)
+                    && ctx.component.is_none_or(|ty| find_target(ctx.scene, go, ty).is_ok());
+                if matched {
+                    ctx.human += &format!("{opath} [{go}]\n");
+                    ctx.hits.push(json!({"id": go, "name": o.name, "path": opath}));
+                }
+            }
+            let ch = ctx.scene.transform(go).children();
+            if !ch.is_empty() {
+                visit(ctx, ch, &opath);
+            }
         }
-        if let Some(ty) = component
-            && find_target(scene, go, ty).is_err()
-        {
-            continue;
-        }
-        let opath = object_path(scene, go);
-        human += &format!("{opath} [{go}]\n");
-        hits.push(json!({"id": go, "name": o.name, "path": opath}));
     }
+    let mut ctx = FindCtx { scene, name, tag, component, hits: Vec::new(), human: String::new() };
+    visit(&mut ctx, scene.roots(), "");
+    let (hits, mut human) = (ctx.hits, ctx.human);
     if hits.is_empty() {
         human = "No matching objects".into();
     }
@@ -748,10 +803,11 @@ fn validate_file(ws: &mut Workspace, path: &str, classes: &BTreeSet<String>) -> 
         is.warn("version", "Saved by a newer editor".into());
     }
     let objects = doc.get("objects").and_then(Json::as_array).cloned().unwrap_or_default();
-    let ids: Vec<i64> = objects.iter().filter_map(|o| o.get("id").and_then(Json::as_i64)).collect();
     let mut seen = BTreeSet::new();
-    for id in &ids {
-        if !seen.insert(*id) {
+    for o in &objects {
+        if let Some(id) = o.get("id").and_then(Json::as_i64)
+            && !seen.insert(id)
+        {
             is.error("object-id", format!("Duplicate object id {id}"));
         }
     }
@@ -759,7 +815,7 @@ fn validate_file(ws: &mut Workspace, path: &str, classes: &BTreeSet<String>) -> 
         let id = o.get("id").and_then(Json::as_i64).unwrap_or(0);
         let name = o.get("name").and_then(Json::as_str).unwrap_or("");
         let parent = o.get("parent").and_then(Json::as_i64).unwrap_or(0);
-        if parent != 0 && !ids.contains(&parent) {
+        if parent != 0 && !seen.contains(&parent) {
             is.error("object-ref", format!("'{name}' ({id}) has a missing parent {parent}"));
         }
         for c in o.get("components").and_then(Json::as_array).into_iter().flatten() {
@@ -795,7 +851,7 @@ fn validate_file(ws: &mut Workspace, path: &str, classes: &BTreeSet<String>) -> 
         }
     }
     for (id, ptr) in refs {
-        if id != 0 && !ids.contains(&id) {
+        if id != 0 && !seen.contains(&id) {
             is.error("object-ref", format!("{{\"$ref\": {id}}} at {ptr}: no object with that id"));
         }
     }
@@ -814,7 +870,9 @@ fn validate(ws: &mut Workspace, scene: Option<&str>) -> CliResult<Report> {
         None => ws.db.all().iter().filter(|r| r.asset_type == AssetType::Scene).map(|r| r.path.clone()).collect(),
     };
     let mut classes = BTreeSet::new();
-    for (_, text) in scripts(ws) {
+    let cs_files: Vec<String> = script_paths(ws).into_iter().map(str::to_owned).collect();
+    for p in cs_files {
+        let Ok(text) = zengine_core::files::read_text_file(ws.absolute(&p)) else { continue };
         let ns = word_after(&text, "namespace").first().map(|(_, n)| n.to_string());
         for (_, c) in word_after(&text, "class") {
             classes.insert(c.to_owned());

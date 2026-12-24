@@ -57,12 +57,6 @@
 
 ## Сборка, пакеты, веб-шейдеры, BasisU, Remote и CLI
 
-### I-4. Remote RPC и CLI (`zengine-remote`, `zengine-cli`)
-
-Статус: открыто.
-
-- **I-4.1.** Оптимизировать транспорт и горячие операции RPC/CLI (`zengine-remote/src/http.rs`, стр. 65–128; `server.rs`, стр. 118–238, 717–974; `protocol.rs`, стр. 31–123; `ops/workspace.rs`, стр. 88–133, 471–485; `ops/scene.rs`, стр. 318–371, 436–477, 582–613, 751–800; `ops/model.rs`, стр. 44–49; `ops/asset.rs`, стр. 197–295, 1006–1014; `logs.rs`, стр. 32–60; `zengine-cli/src/cmd/project.rs`, стр. 176–196; `live.rs`, стр. 197–592; `shader.rs`, стр. 190–222): добавить HTTP keep-alive и пул потоков вместо нового TCP + OS-потока на запрос, убрать двойное клонирование JSON, раздельный `write_all` и по-кадровое формирование `set_status` JSON при отсутствии опроса; убрать O(N²) `object_path` в `scene.tree`/`object.find` и O(N²) `Vec::contains` в `validate_file`/`validate`/`references`/`export_package`; убрать двойной обход `Assets/` в `Workspace::open` и чтение всех `.cs` в `find_script_class`; конвертировать `ModelDocument → ModelData` напрямую вместо round-trip через `export_glb_bytes` + `load_gltf_bytes`; фильтровать логи до сборки JSON и кэшировать `rpc.discover`; перевести `shader::run_jobs` с фиксированных 8 чанков на динамическое распределение по числу ядер.
-
 ### I-5. Скорость тестов и лишние пересборки Cargo
 
 Статус: открыто.
