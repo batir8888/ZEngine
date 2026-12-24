@@ -49,7 +49,14 @@ const FSR3_DEFINES: &str = "#define FFX_GPU 1\n#define FFX_HLSL 1\n#define FFX_H
 
 fn main() {
     let dir = Path::new("shaders/fsr3");
-    println!("cargo:rerun-if-changed={}", dir.display());
+    // Watch explicit shader/header files instead of the directory so unrelated mtime bumps do not rerun build.rs.
+    let mut fsr3_files: Vec<_> = fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+    fsr3_files.sort();
+    for p in &fsr3_files {
+        if p.is_file() {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
     for file in [
         "shaders/zengine.hlsl",
         "shaders/builtin.hlsl",

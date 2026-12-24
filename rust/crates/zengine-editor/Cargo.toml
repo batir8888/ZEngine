@@ -42,7 +42,4 @@ flate2.workspace = true
 tar.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_System_LibraryLoader",
-] }
+windows-sys.workspace = true

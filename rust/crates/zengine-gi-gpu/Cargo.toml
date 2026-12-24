@@ -11,7 +11,7 @@ zengine-core.workspace = true
 zengine-gi.workspace = true
 zengine-math.workspace = true
 zengine-render.workspace = true
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck.workspace = true
 
 [dev-dependencies]
 zengine-assets.workspace = true

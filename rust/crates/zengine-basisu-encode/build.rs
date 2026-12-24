@@ -67,6 +67,22 @@ fn main() {
     sources.sort();
     build.files(sources);
     build.compile("zengine_basisu_encode");
-    println!("cargo::rerun-if-changed=cpp");
-    println!("cargo::rerun-if-changed={}", encoder_dir.display());
+    // Emit explicit source/header paths instead of directories so directory mtime changes do not trigger C++ rebuilds.
+    emit_rerun_files(Path::new("cpp"));
+    emit_rerun_files(encoder_dir);
+    emit_rerun_files(Path::new("../zengine-basisu/basis_universal/transcoder"));
+}
+
+fn emit_rerun_files(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            emit_rerun_files(&p);
+        } else if p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "cpp" | "c" | "h" | "hpp" | "inc"))
+        {
+            println!("cargo::rerun-if-changed={}", p.display());
+        }
+    }
 }

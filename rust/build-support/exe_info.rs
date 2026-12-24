@@ -36,15 +36,22 @@ struct Commit {
     dirty: bool,
 }
 
-/// Emits `ZENGINE_BUILD` for the `zengine-build` crate (re-runs when `HEAD` or `ZENGINE_BUILD_DIRTY` changes).
+/// Emits `ZENGINE_BUILD` for the `zengine-build` crate.
+/// In `debug` builds without `ZENGINE_BUILD_DIRTY=1`, skips watching `.git/HEAD` so commits, pulls and rebases do not
+/// cascade-rebuild `zengine-editor-core`, `zengine-cli` and `zengine-player` (backlog I-5.1).
 #[allow(dead_code)]
 pub fn emit_build_id() {
     println!("cargo:rerun-if-env-changed=ZENGINE_BUILD_DIRTY");
-    let commit = head_commit();
-    let id = commit.as_ref().map_or_else(
-        || "unknown".to_owned(),
-        |c| format!("{}, {}{}, {}", c.count, c.hash, if c.dirty { "+dirty" } else { "" }, c.date),
-    );
+    let stamp_commit = std::env::var("PROFILE").as_deref() != Ok("debug")
+        || std::env::var("ZENGINE_BUILD_DIRTY").as_deref() == Ok("1");
+    let id = if stamp_commit {
+        head_commit().map_or_else(
+            || "unknown".to_owned(),
+            |c| format!("{}, {}{}, {}", c.count, c.hash, if c.dirty { "+dirty" } else { "" }, c.date),
+        )
+    } else {
+        "dev".to_owned()
+    };
     println!("cargo:rustc-env=ZENGINE_BUILD={id}");
 }
 

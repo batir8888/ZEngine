@@ -55,6 +55,21 @@ fn main() {
     build.file("cpp/zengine_basisu.cpp");
     build.file("basis_universal/transcoder/basisu_transcoder.cpp");
     build.compile("zengine_basisu");
-    println!("cargo::rerun-if-changed=cpp");
-    println!("cargo::rerun-if-changed={}", Path::new("basis_universal/transcoder").display());
+    // Emit explicit file paths instead of directories so unrelated directory mtime bumps do not rebuild C++ at -O3.
+    emit_rerun_files(Path::new("cpp"));
+    emit_rerun_files(Path::new("basis_universal/transcoder"));
+}
+
+fn emit_rerun_files(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            emit_rerun_files(&p);
+        } else if p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "cpp" | "c" | "h" | "hpp" | "inc"))
+        {
+            println!("cargo::rerun-if-changed={}", p.display());
+        }
+    }
 }

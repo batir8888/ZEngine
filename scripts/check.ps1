@@ -47,41 +47,83 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo fmt check failed" }
     }
 
-    Step "Clippy (cargo clippy --workspace --all-targets -- -D warnings)" {
-        & cargo clippy --workspace --all-targets -- -D warnings
-        if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+    # Start managed C# tests and ZEngine.dll build in parallel with clippy so nextest reuses ZENGINE_MANAGED_DIR.
+    $managedJob = $null
+    $managedOut = Join-Path $rust "target/tmp/zengine-managed-nextest"
+    $csTests = Join-Path $root "managed/ZEngine.Tests/ZEngine.Tests.csproj"
+    $csLib = Join-Path $root "managed/ZEngine/ZEngine.csproj"
+    $prevManagedDir = $env:ZENGINE_MANAGED_DIR
+    if (-not $Fast -and -not $SkipTests -and (Test-Path $csTests) -and (Get-Command dotnet -ErrorAction SilentlyContinue)) {
+        $needManagedBuild = -not $prevManagedDir -or -not (Test-Path (Join-Path $prevManagedDir "ZEngine.dll"))
+        $managedJob = Start-Job -ScriptBlock {
+            param($testsProj, $libProj, $outDir, $buildLib)
+            $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
+            $env:DOTNET_NOLOGO = "1"
+            $testOut = & dotnet test $testsProj --nologo -v:minimal 2>&1
+            $testCode = $LASTEXITCODE
+            $buildOut = @()
+            $buildCode = 0
+            if ($testCode -eq 0 -and $buildLib -and (Test-Path $libProj)) {
+                $buildOut = & dotnet build $libProj -c Release -o $outDir --nologo -v:minimal 2>&1
+                $buildCode = $LASTEXITCODE
+            }
+            [PSCustomObject]@{
+                TestCode  = $testCode
+                TestOut   = ($testOut | Out-String)
+                BuildCode = $buildCode
+                BuildOut  = ($buildOut | Out-String)
+            }
+        } -ArgumentList $csTests, $csLib, $managedOut, $needManagedBuild
     }
 
-    if (-not $Fast -and -not $SkipTests) {
-        $csTests = Join-Path $root "managed/ZEngine.Tests/ZEngine.Tests.csproj"
-        if ((Test-Path $csTests) -and (Get-Command dotnet -ErrorAction SilentlyContinue)) {
-            Step "Managed C# unit tests (dotnet test managed/ZEngine.Tests)" {
-                $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
-                $env:DOTNET_NOLOGO = "1"
-                & dotnet test $csTests --nologo -v:minimal
-                if ($LASTEXITCODE -ne 0) { throw "dotnet test failed" }
+    try {
+        Step "Clippy (cargo clippy --workspace --all-targets -- -D warnings)" {
+            & cargo clippy --workspace --all-targets -- -D warnings
+            if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+        }
+
+        if (-not $Fast -and -not $SkipTests) {
+            if ($managedJob) {
+                Step "Managed C# unit tests & runtime build (started in parallel with clippy)" {
+                    $res = Receive-Job -Job $managedJob -Wait
+                    Remove-Job -Job $managedJob -Force
+                    $managedJob = $null
+                    if ($res.TestOut) { Write-Host $res.TestOut.TrimEnd() }
+                    if ($res.TestCode -ne 0) { throw "dotnet test failed ($($res.TestCode))" }
+                    if ($res.BuildOut) { Write-Host $res.BuildOut.TrimEnd() }
+                    if ($res.BuildCode -ne 0) { throw "dotnet build of ZEngine failed ($($res.BuildCode))" }
+                    if (-not $prevManagedDir -and (Test-Path (Join-Path $managedOut "ZEngine.dll"))) {
+                        $env:ZENGINE_MANAGED_DIR = $managedOut
+                    }
+                }
+            }
+            $hasNextest = $false
+            & cargo nextest --version *> $null
+            if ($LASTEXITCODE -eq 0) { $hasNextest = $true }
+            if ($Strict) {
+                Step "Build editor & player binaries for strict live CLI tests" {
+                    & cargo build -p zengine-editor -p zengine-player
+                    if ($LASTEXITCODE -ne 0) { throw "cargo build -p zengine-editor -p zengine-player failed" }
+                }
+            }
+            if ($hasNextest) {
+                Step "Workspace tests (cargo nextest run --workspace)" {
+                    & cargo nextest run --workspace
+                    if ($LASTEXITCODE -ne 0) { throw "cargo nextest failed" }
+                }
+            } else {
+                Step "Workspace tests (cargo test --workspace)" {
+                    & cargo test --workspace
+                    if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+                }
             }
         }
-        $hasNextest = $false
-        & cargo nextest --version *> $null
-        if ($LASTEXITCODE -eq 0) { $hasNextest = $true }
-        if ($Strict) {
-            Step "Build editor & player binaries for strict live CLI tests" {
-                & cargo build -p zengine-editor -p zengine-player
-                if ($LASTEXITCODE -ne 0) { throw "cargo build -p zengine-editor -p zengine-player failed" }
-            }
+    } finally {
+        if ($managedJob) {
+            Stop-Job -Job $managedJob -ErrorAction SilentlyContinue
+            Remove-Job -Job $managedJob -Force -ErrorAction SilentlyContinue
         }
-        if ($hasNextest) {
-            Step "Workspace tests (cargo nextest run --workspace)" {
-                & cargo nextest run --workspace
-                if ($LASTEXITCODE -ne 0) { throw "cargo nextest failed" }
-            }
-        } else {
-            Step "Workspace tests (cargo test --workspace)" {
-                & cargo test --workspace
-                if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
-            }
-        }
+        $env:ZENGINE_MANAGED_DIR = $prevManagedDir
     }
 
     if ($Vulkan) {

@@ -233,13 +233,18 @@ scripts\player-web.cmd                                                 rem со�
 
 | Профиль | Для чего | Настройки |
 |---|---|---|
-| `dev` (`cargo build`) | повседневная разработка | свои крейты `opt-level = 1`, зависимости `opt-level = 3`; отладочная информация — только номера строк (бэктрейсы, крэш-репорты) |
+| `dev` (`cargo build`) | повседневная разработка | свои крейты `opt-level = 1`, горячие зависимости (`rapier*`/`parry*`/`nalgebra`/`image`/`symphonia*`/`ab_glyph`) — `opt-level = 3`, холодные (`schemars`/`ureq-proto`/`kurbo`/`zopfli`/`clap_*`/`windows*`) — `opt-level = 0`, остальные — `opt-level = 1`; отладочная информация — только номера строк (бэктрейсы, крэш-репорты) |
+| `test-fast` (`--profile test-fast`) | ускоренный прогон CPU-тяжёлых тестов (например `zengine-model`) | наследует `dev`, но компилирует свои крейты с `opt-level = 2` |
 | `release` (`--release`) | редактор и `zengine` в `dist.ps1`, бенчмарки, тесты в release | обычный release без LTO, быстро пересобирается и линкуется |
 | `dist` (`--profile dist`) | плеер в `scripts\dist.ps1 -Config Release` и `players.ps1` (он уходит в игры) | fat LTO (с `codegen-units` по умолчанию, чтобы зависимости собирались параллельно), `strip = "symbols"`, `panic = "abort"` (`zengine-player.exe` 28,82 → 21,99 МБ, −23,7 %): на 5–25% быстрее release |
 | `dist-thin` (`--profile dist-thin`) | плеер в `dist.ps1 -Fast` | thin LTO, `strip = "symbols"`, `panic = "abort"`: линкуется в 2–3 раза быстрее fat, плеер на 1–9% медленнее fat |
 
 На Windows линкует `rust-lld` из тулчейна (быстрее `link.exe`). Чтобы пройти крейт отладчиком без «optimized out»,
 временно добавьте `[profile.dev.package.<крейт>]` с `opt-level = 0` и `debug = "full"`.
+
+Для подрезки накопившихся старых артефактов в `rust\target` (`incremental`, устаревшие бинарники и хэши `deps`/`build`)
+есть скрипт `scripts\prune-target.ps1` (поддерживает `-DryRun` и `-MaxAgeDays`, по умолчанию 7 дней). При желании
+ускорить холодные пересборки между сессиями можно подключить `sccache` через переменную `RUSTC_WRAPPER=sccache`.
 
 ## Версии
 
@@ -282,8 +287,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 так крейт и его зависимости линкуются один раз, а не на каждый файл (exe с PDB — сотни МБ). Новый файл тестов
 кладите в `tests/it/` и добавляйте `mod` в `main.rs`: без него файл не компилируется и его тесты молча не
 запускаются, а файл прямо в `tests/` cargo соберёт отдельным exe. Отдельными остаются тесты, запускающие CoreCLR (он
-стартует один раз на процесс): `bench_micro`, `bridge_assemblies`, `bridge_scripting`, `bridge_services`,
-`bridge_entities`, `scripting` в `zengine-engine`, `scripting_tools` в `zengine-editor`, `runtime` в `zengine-script`.
+стартует один раз на процесс): `bench_micro` (исключён из дефолтного `nextest`, запускается через профиль `bench` или `cargo test`), `bridge_assemblies`, `bridge_editor_api`, `bridge_scripting`, `bridge_services`,
+`bridge_entities`, `scripting` в `zengine-engine`, `scripting_tools` в `zengine-editor`, `runtime` и `runtime_lifecycle` в `zengine-script`.
 Один модуль: `cargo test -p zengine-render --test it shaders::`.
 
 ## Бенчмарки

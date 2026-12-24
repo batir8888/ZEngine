@@ -14,7 +14,7 @@ license = "MIT"
 schemars = "1.2.3"
 zengine-math = { path = "crates/zengine-math" }
 zengine-core = { path = "crates/zengine-core" }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "alloc"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 zengine-platform = { path = "crates/zengine-platform" }
 zengine-scene = { path = "crates/zengine-scene" }
@@ -57,7 +57,57 @@ notify = "8"
 ureq = "3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "gif", "hdr"] }
 libloading = "0.8"
-windows-sys = "0.61"
+bytemuck = { version = "1", features = ["derive", "min_const_generics", "aarch64_simd", "extern_crate_alloc"] }
+log = { version = "0.4", features = ["std"] }
+windows = { version = "0.62", features = [
+    "Devices_Power",
+    "Foundation_Collections",
+    "Gaming_Input_ForceFeedback",
+    "System_Power",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ProcessSnapshotting",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tar = { version = "0.4", default-features = false }
@@ -74,20 +124,91 @@ opus-decoder = "0.1"
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "mp3"] }
 
 # Dev builds: our crates get light optimization (opt-level 1 compiles and links no slower than 0 here, and runs scenes,
-# UI and spawning 5-20x faster); dependencies (naga, rapier, symphonia, image...) are fully optimized once and
-# cached. Everything keeps only line tables (backtraces, crash reports): full debug info of our crates doubled the
-# PDBs, each test executable carrying the whole engine, for variables that opt-level 1 mostly optimizes out anyway.
-# Build scripts and proc macros (serde derive) run optimized. To step through a crate in a debugger with every
-# variable visible, temporarily add `[profile.dev.package.<crate>]` with `opt-level = 0` and `debug = "full"`.
+# UI and spawning 5-20x faster). Dependencies default to opt-level 1 for fast LLVM codegen, with opt-level 3 kept
+# selectively on CPU-hot runtime/test crates (physics, imaging, audio, fonts, compression) and opt-level 0 on cold
+# compile-heavy crates (schemas, HTTP, CLI, SVG/curves, Win32 bindings) (backlog I-5.5).
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
+opt-level = 1
+
+# CPU-hot dependencies stay at opt-level 3 in dev/test builds.
+[profile.dev.package.rapier3d]
 opt-level = 3
+[profile.dev.package.rapier2d]
+opt-level = 3
+[profile.dev.package.parry3d]
+opt-level = 3
+[profile.dev.package.parry2d]
+opt-level = 3
+[profile.dev.package.nalgebra]
+opt-level = 3
+[profile.dev.package.simba]
+opt-level = 3
+[profile.dev.package.wide]
+opt-level = 3
+[profile.dev.package.safe_arch]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.texpresso]
+opt-level = 3
+[profile.dev.package.symphonia-core]
+opt-level = 3
+[profile.dev.package.symphonia-codec-vorbis]
+opt-level = 3
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
+[profile.dev.package.symphonia-codec-pcm]
+opt-level = 3
+[profile.dev.package.symphonia-format-ogg]
+opt-level = 3
+[profile.dev.package.symphonia-format-riff]
+opt-level = 3
+[profile.dev.package.opus-decoder]
+opt-level = 3
+[profile.dev.package.ab_glyph]
+opt-level = 3
+[profile.dev.package.ab_glyph_rasterizer]
+opt-level = 3
+
+# Cold compile-heavy dependencies skip LLVM optimization in dev builds.
+[profile.dev.package.schemars]
+opt-level = 0
+[profile.dev.package.ureq-proto]
+opt-level = 0
+[profile.dev.package.kurbo]
+opt-level = 0
+[profile.dev.package.zopfli]
+opt-level = 0
+[profile.dev.package.clap_builder]
+opt-level = 0
+[profile.dev.package.clap_complete]
+opt-level = 0
+[profile.dev.package.windows]
+opt-level = 0
+[profile.dev.package.windows-sys]
+opt-level = 0
+[profile.dev.package.windows-core]
+opt-level = 0
 
 [profile.dev.build-override]
 opt-level = 3
+
+# Faster CPU-bound test runs (e.g. `cargo nextest run --cargo-profile test-fast -p zengine-model`).
+[profile.test-fast]
+inherits = "dev"
+opt-level = 2
 
 # Release: fast to rebuild (benchmarks, release-mode tests).
 [profile.release]

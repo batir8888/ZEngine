@@ -18,9 +18,14 @@ command = 'python ../tools/nextest/managed.py'
 
 [profile.default]
 slow-timeout = { period = "60s" }
+# bench_micro is a CoreCLR microbenchmark (run via `scripts/bench.cmd` or `cargo nextest run --profile bench`).
+default-filter = 'not binary(bench_micro)'
+
+[profile.bench]
+default-filter = 'all()'
 
 [[profile.default.scripts]]
-filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(runtime) | binary(scripting) | binary(scripting_tools) | package(zengine-player) & test(/^server::/)'
+filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(/^runtime/) | binary(scripting) | binary(scripting_tools) | package(zengine-player) & test(/^server::/)'
 setup = 'managed'
 
 # Live CLI tests need a real editor with scripting, including the model preview test.
@@ -29,19 +34,26 @@ setup = 'managed'
 filter = 'package(zengine-cli) & test(/^live::/)'
 setup = 'managed'
 
+# Sequential max-threads=1 queues start immediately at t=0 so they never become the critical-path tail.
 [[profile.default.overrides]]
 filter = 'package(zengine-render) & test(/^auto_lighting::/)'
 test-group = 'auto-lighting'
+priority = 90
 
 [[profile.default.overrides]]
 filter = 'package(zengine-cli) & test(/^live::/)'
 test-group = 'live-editor'
+priority = 90
 
 # The longest tests start first: the run lasts as long as the last of them. CoreCLR starts, Roslyn compiles and the
 # JIT warms up in each of these processes, which slow down most when they share the CPU.
 [[profile.default.overrides]]
-filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(runtime) | binary(scripting) | binary(scripting_tools) | package(zengine-player) & test(/^server::/)'
+filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(/^runtime/) | binary(scripting) | binary(scripting_tools) | package(zengine-player) & test(/^server::/)'
 priority = 100
+
+[[profile.default.overrides]]
+filter = 'package(zengine-model) & test(/^(quad_remesh|remesh_bool_rig|paint_tools|material_stack|game_ready|families|styles|dynamics|modifiers_sculpt|retopo|reference_fit)::/)'
+priority = 60
 
 [[profile.default.overrides]]
 filter = 'package(zengine-render) & (test(/^d3d12::a_window_renders/) | test(/^vulkan::/) | test(/^precompile::/) | test(/^shadergraph::/)) | package(zengine-gi-gpu)'

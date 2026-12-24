@@ -498,7 +498,24 @@ fn run_with_timeout(mut cmd: std::process::Command, limit: Duration) -> std::io:
 }
 
 #[cfg(not(windows))]
-fn run_with_timeout(mut cmd: std::process::Command, _limit: Duration) -> std::io::Result<std::process::Output> {
+fn run_with_timeout(mut cmd: std::process::Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
     use std::process::Stdio;
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output()
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let status = match zengine_platform::os::wait_child_timeout(&mut child, Some(limit))? {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            child.wait()?
+        }
+    };
+    let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(std::process::Output { status, stdout: Vec::new(), stderr })
 }
