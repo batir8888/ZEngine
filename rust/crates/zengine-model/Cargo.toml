@@ -22,6 +22,7 @@ serde.workspace = true
 schemars.workspace = true
 serde_json.workspace = true
 rustc-hash.workspace = true
+rayon.workspace = true
 smallvec.workspace = true
 image.workspace = true
 flate2.workspace = true

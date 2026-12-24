@@ -6,7 +6,9 @@
 use std::path::Path;
 
 use image::{Rgb, RgbImage};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use zengine_math::{PI, Vec2, Vec3};
 
 use crate::bmesh::{BMesh, triangulate_polygon_indices};
@@ -185,11 +187,33 @@ fn bake(
     let wf = w as f32;
     let hf = h as f32;
 
-    for tr in &low_tris {
-        let Some(source) = projections.iter().find(|p| p.faces.as_ref().is_none_or(|fs| fs.contains(&tr.face))) else {
+    #[derive(Clone, Copy)]
+    struct BakeTask {
+        idx: usize,
+        px: u32,
+        py: u32,
+        tri_idx: usize,
+        proj_idx: usize,
+        w0: f32,
+        w1: f32,
+    }
+
+    enum BakeOutcome {
+        Hit { ray: bool, pixels: SmallVec<[Rgb<u8>; 8]> },
+        Miss,
+    }
+
+    // Rasterize lowpoly triangles into primary (unique per-texel) and rare secondary overlap tasks
+    // before TBN orthogonalization and parallel BVH baking.
+    let mut queued = vec![false; (w * h) as usize];
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+
+    for (tri_idx, tr) in low_tris.iter().enumerate() {
+        let Some(proj_idx) = projections.iter().position(|p| p.faces.as_ref().is_none_or(|fs| fs.contains(&tr.face)))
+        else {
             continue;
         };
-        let bvh = &source.bvh;
         let s = [
             [tr.uv[0].x * wf, tr.uv[0].y * hf],
             [tr.uv[1].x * wf, tr.uv[1].y * hf],
@@ -215,118 +239,164 @@ fn bake(
                     continue;
                 }
                 let idx = (py as u32 * w + px as u32) as usize;
-                let lp = tr.p[0] * w0 + tr.p[1] * w1 + tr.p[2] * w2;
-                let ln = (tr.n[0] * w0 + tr.n[1] * w1 + tr.n[2] * w2).normalize();
-                let lt = (tr.t[0] * w0 + tr.t[1] * w1 + tr.t[2] * w2).normalize();
-                let lb = (tr.b[0] * w0 + tr.b[1] * w1 + tr.b[2] * w2).normalize();
-
-                // Orthogonalize TBN frame at texel.
-                let t_orth = (lt - ln * lt.dot(ln)).normalize();
-                let b_orth = if t_orth.length() > 1e-6 {
-                    let sign = if ln.cross(t_orth).dot(lb) < 0.0 { -1.0 } else { 1.0 };
-                    ln.cross(t_orth).normalize() * sign
+                let task = BakeTask { idx, px: px as u32, py: py as u32, tri_idx, proj_idx, w0, w1 };
+                if !queued[idx] {
+                    queued[idx] = true;
+                    primary.push(task);
                 } else {
-                    lb
-                };
-
-                if filled[idx] {
-                    continue;
+                    secondary.push(task);
                 }
-                let (origin, direction) = if let Some(cage) = &source.cage {
-                    let [a, b, c] = tr.ids.map(|i| cage[i.0 as usize]);
-                    let p = a * w0 + b * w1 + c * w2;
-                    (p, pick_unit(lp - p, -ln))
-                } else {
-                    (lp + ln * source.offset, -ln)
-                };
-                let (hp_pos, hp_n, hit_id, hp_uv) =
-                    if let Some(hit) = bvh.raycast(origin, direction, 0., source.distance, None) {
-                        ray_hits += 1;
-                        (hit.position, hit.normal, hit.tri_index, hit.uv)
-                    } else if source.fallback
-                        && let Some(cl) = bvh.closest_point_within(lp, source.distance)
-                    {
-                        fallback_hits += 1;
-                        (cl.position, cl.normal, cl.tri_index, cl.uv)
-                    } else {
-                        missed += 1;
-                        continue;
-                    };
-                let hit = &bvh.tris[hit_id];
-                let hp_mat = hit.material;
-                let color = materials.map(|m| m.sample(hp_mat, hp_uv));
-                let mapped = if let Some(sample) = &color {
-                    let du = hit.uv1 - hit.uv0;
-                    let dv = hit.uv2 - hit.uv0;
-                    let det = du.x * dv.y - du.y * dv.x;
-                    if det.abs() < 1e-10 {
-                        hp_n
-                    } else {
-                        let t = ((hit.p1 - hit.p0) * dv.y - (hit.p2 - hit.p0) * du.y) / det;
-                        let t = (t - hp_n * t.dot(hp_n)).normalize();
-                        let bitangent = hp_n.cross(t) * det.signum() * hp_n.dot(hit.face_normal).signum();
-                        pick_unit(t * sample.normal.x + bitangent * sample.normal.y + hp_n * sample.normal.z, hp_n)
-                    }
-                } else {
-                    hp_n
-                };
+            }
+        }
+    }
 
-                filled[idx] = true;
+    let eval_task = |task: BakeTask| -> BakeOutcome {
+        let tr = &low_tris[task.tri_idx];
+        let source = &projections[task.proj_idx];
+        let bvh = &source.bvh;
+        let w0 = task.w0;
+        let w1 = task.w1;
+        let w2 = 1.0 - w0 - w1;
+        let lp = tr.p[0] * w0 + tr.p[1] * w1 + tr.p[2] * w2;
+        let ln = (tr.n[0] * w0 + tr.n[1] * w1 + tr.n[2] * w2).normalize();
+        let lt = (tr.t[0] * w0 + tr.t[1] * w1 + tr.t[2] * w2).normalize();
+        let lb = (tr.b[0] * w0 + tr.b[1] * w1 + tr.b[2] * w2).normalize();
+
+        // Orthogonalize TBN frame at texel.
+        let t_orth = (lt - ln * lt.dot(ln)).normalize();
+        let b_orth = if t_orth.length() > 1e-6 {
+            let sign = if ln.cross(t_orth).dot(lb) < 0.0 { -1.0 } else { 1.0 };
+            ln.cross(t_orth).normalize() * sign
+        } else {
+            lb
+        };
+
+        let (origin, direction) = if let Some(cage) = &source.cage {
+            let [a, b, c] = tr.ids.map(|i| cage[i.0 as usize]);
+            let p = a * w0 + b * w1 + c * w2;
+            (p, pick_unit(lp - p, -ln))
+        } else {
+            (lp + ln * source.offset, -ln)
+        };
+        let (hp_pos, hp_n, hit_id, hp_uv, is_ray) =
+            if let Some(hit) = bvh.raycast(origin, direction, 0., source.distance, None) {
+                (hit.position, hit.normal, hit.tri_index, hit.uv, true)
+            } else if source.fallback
+                && let Some(cl) = bvh.closest_point_within(lp, source.distance)
+            {
+                (cl.position, cl.normal, cl.tri_index, cl.uv, false)
+            } else {
+                return BakeOutcome::Miss;
+            };
+        let hit = &bvh.tris[hit_id];
+        let hp_mat = hit.material;
+        let color = materials.map(|m| m.sample(hp_mat, hp_uv));
+        let mapped = if let Some(sample) = &color {
+            let du = hit.uv1 - hit.uv0;
+            let dv = hit.uv2 - hit.uv0;
+            let det = du.x * dv.y - du.y * dv.x;
+            if det.abs() < 1e-10 {
+                hp_n
+            } else {
+                let t = ((hit.p1 - hit.p0) * dv.y - (hit.p2 - hit.p0) * du.y) / det;
+                let t = (t - hp_n * t.dot(hp_n)).normalize();
+                let bitangent = hp_n.cross(t) * det.signum() * hp_n.dot(hit.face_normal).signum();
+                pick_unit(t * sample.normal.x + bitangent * sample.normal.y + hp_n * sample.normal.z, hp_n)
+            }
+        } else {
+            hp_n
+        };
+
+        // Precompute AO / Thickness / Curvature once per texel if requested.
+        let ao_val =
+            if need_ao { compute_hemisphere_occlusion(bvh, hp_pos, hp_n, &hemi_dirs, opts.ao_radius) } else { 1.0 };
+        let thick_val =
+            if need_thick { compute_hemisphere_occlusion(bvh, hp_pos, -hp_n, &hemi_dirs, opts.ao_radius) } else { 1.0 };
+        let curv_val = if need_curv {
+            compute_local_curvature(bvh, hp_pos, hp_n, (opts.cage_offset * 0.25).max(1e-3))
+        } else {
+            0.5
+        };
+
+        let mut pixels = SmallVec::<[Rgb<u8>; 8]>::with_capacity(maps.len());
+        for &kind in maps {
+            let pixel = match kind {
+                BakeMapKind::Normal => {
+                    let ts = Vec3::new(mapped.dot(t_orth), mapped.dot(b_orth), mapped.dot(ln)).normalize();
+                    rgb_u8(ts.x * 0.5 + 0.5, ts.y * 0.5 + 0.5, ts.z * 0.5 + 0.5)
+                }
+                BakeMapKind::ObjectNormal => rgb_u8(mapped.x * 0.5 + 0.5, mapped.y * 0.5 + 0.5, mapped.z * 0.5 + 0.5),
+                BakeMapKind::Albedo => Rgb(std::array::from_fn(|i| srgb(color.as_ref().unwrap().color[i]))),
+                BakeMapKind::Roughness => Rgb([byte(color.as_ref().unwrap().roughness); 3]),
+                BakeMapKind::Metallic => Rgb([byte(color.as_ref().unwrap().metallic); 3]),
+                BakeMapKind::Emissive => Rgb(color.as_ref().unwrap().emission.map(|c| srgb(c / emissive_scale))),
+                BakeMapKind::AmbientOcclusion => {
+                    let v = (ao_val.clamp(0.0, 1.0) * 255.0) as u8;
+                    Rgb([v, v, v])
+                }
+                BakeMapKind::Thickness => {
+                    let v = (thick_val.clamp(0.0, 1.0) * 255.0) as u8;
+                    Rgb([v, v, v])
+                }
+                BakeMapKind::Curvature => {
+                    let v = (curv_val.clamp(0.0, 1.0) * 255.0) as u8;
+                    Rgb([v, v, v])
+                }
+                BakeMapKind::Height => {
+                    let signed = (hp_pos - lp).dot(ln);
+                    let h01 = (signed / source.distance.max(1e-4) * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let v = (h01 * 255.0) as u8;
+                    Rgb([v, v, v])
+                }
+                BakeMapKind::MaterialId => material_id_color(hp_mat),
+            };
+            pixels.push(pixel);
+        }
+        BakeOutcome::Hit { ray: is_ray, pixels }
+    };
+
+    let primary_results: Vec<BakeOutcome> = primary.par_iter().map(|&t| eval_task(t)).collect();
+    for (task, outcome) in primary.iter().zip(primary_results) {
+        match outcome {
+            BakeOutcome::Hit { ray, pixels } => {
+                filled[task.idx] = true;
                 texels_baked += 1;
+                if ray {
+                    ray_hits += 1;
+                } else {
+                    fallback_hits += 1;
+                }
+                for ((_, img), pixel) in images.iter_mut().zip(pixels) {
+                    img.put_pixel(task.px, task.py, pixel);
+                }
+            }
+            BakeOutcome::Miss => {
+                missed += 1;
+            }
+        }
+    }
 
-                // Precompute AO / Thickness / Curvature once per texel if requested.
-                let ao_val = if need_ao {
-                    compute_hemisphere_occlusion(bvh, hp_pos, hp_n, &hemi_dirs, opts.ao_radius)
-                } else {
-                    1.0
-                };
-                let thick_val = if need_thick {
-                    compute_hemisphere_occlusion(bvh, hp_pos, -hp_n, &hemi_dirs, opts.ao_radius)
-                } else {
-                    1.0
-                };
-                let curv_val = if need_curv {
-                    compute_local_curvature(bvh, hp_pos, hp_n, (opts.cage_offset * 0.25).max(1e-3))
-                } else {
-                    0.5
-                };
-
-                for (kind, img) in &mut images {
-                    let pixel = match kind {
-                        BakeMapKind::Normal => {
-                            let ts = Vec3::new(mapped.dot(t_orth), mapped.dot(b_orth), mapped.dot(ln)).normalize();
-                            rgb_u8(ts.x * 0.5 + 0.5, ts.y * 0.5 + 0.5, ts.z * 0.5 + 0.5)
-                        }
-                        BakeMapKind::ObjectNormal => {
-                            rgb_u8(mapped.x * 0.5 + 0.5, mapped.y * 0.5 + 0.5, mapped.z * 0.5 + 0.5)
-                        }
-                        BakeMapKind::Albedo => Rgb(std::array::from_fn(|i| srgb(color.as_ref().unwrap().color[i]))),
-                        BakeMapKind::Roughness => Rgb([byte(color.as_ref().unwrap().roughness); 3]),
-                        BakeMapKind::Metallic => Rgb([byte(color.as_ref().unwrap().metallic); 3]),
-                        BakeMapKind::Emissive => {
-                            Rgb(color.as_ref().unwrap().emission.map(|c| srgb(c / emissive_scale)))
-                        }
-                        BakeMapKind::AmbientOcclusion => {
-                            let v = (ao_val.clamp(0.0, 1.0) * 255.0) as u8;
-                            Rgb([v, v, v])
-                        }
-                        BakeMapKind::Thickness => {
-                            let v = (thick_val.clamp(0.0, 1.0) * 255.0) as u8;
-                            Rgb([v, v, v])
-                        }
-                        BakeMapKind::Curvature => {
-                            let v = (curv_val.clamp(0.0, 1.0) * 255.0) as u8;
-                            Rgb([v, v, v])
-                        }
-                        BakeMapKind::Height => {
-                            let signed = (hp_pos - lp).dot(ln);
-                            let h01 = (signed / source.distance.max(1e-4) * 0.5 + 0.5).clamp(0.0, 1.0);
-                            let v = (h01 * 255.0) as u8;
-                            Rgb([v, v, v])
-                        }
-                        BakeMapKind::MaterialId => material_id_color(hp_mat),
-                    };
-                    img.put_pixel(px as u32, py as u32, pixel);
+    // Handle rare secondary overlapping candidates only for texels where the primary triangle missed.
+    if missed > 0 && !secondary.is_empty() {
+        for task in secondary {
+            if filled[task.idx] {
+                continue;
+            }
+            match eval_task(task) {
+                BakeOutcome::Hit { ray, pixels } => {
+                    filled[task.idx] = true;
+                    texels_baked += 1;
+                    if ray {
+                        ray_hits += 1;
+                    } else {
+                        fallback_hits += 1;
+                    }
+                    for ((_, img), pixel) in images.iter_mut().zip(pixels) {
+                        img.put_pixel(task.px, task.py, pixel);
+                    }
+                }
+                BakeOutcome::Miss => {
+                    missed += 1;
                 }
             }
         }
@@ -334,9 +404,9 @@ fn bake(
 
     // Multi-pass UV gutter edge dilation so mipmaps never bleed background color into seams.
     if opts.padding_px > 0 {
-        for (_, img) in &mut images {
+        images.par_iter_mut().for_each(|(_, img)| {
             dilate_image(img, &filled, opts.padding_px);
-        }
+        });
     }
 
     let map_names = maps.iter().map(|m| format!("{m:?}").to_lowercase()).collect();
@@ -553,10 +623,13 @@ fn compute_local_curvature(bvh: &TriBvh, pos: Vec3, normal: Vec3, step: f32) -> 
     let u = ref_v.cross(normal).normalize();
     let v = normal.cross(u).normalize();
     let probes = [u, -u, v, -v];
+    // `pos` lies on the highpoly surface, so the true closest point to `pos + dir * step` is
+    // guaranteed to be within `<= step` of the probe (2x margin guards floating-point rounding).
+    let max_dist = step * 2.0 + 1e-5;
     let mut div = 0.0f32;
     let mut count = 0;
     for dir in probes {
-        if let Some(hit) = bvh.closest_point(pos + dir * step) {
+        if let Some(hit) = bvh.closest_point_within(pos + dir * step, max_dist) {
             // Convex edge: neighbor normal leans in `+dir` direction -> positive dot!
             div += (hit.normal - normal).dot(dir);
             count += 1;
@@ -569,58 +642,108 @@ fn compute_local_curvature(bvh: &TriBvh, pos: Vec3, normal: Vec3, step: f32) -> 
     (0.5 + avg * 0.8).clamp(0.0, 1.0)
 }
 
+/// Multi-pass UV gutter edge dilation using a BFS border frontier with zero full-image clones.
 pub(crate) fn dilate_image(img: &mut RgbImage, initial_mask: &[bool], passes: u32) {
+    if passes == 0 {
+        return;
+    }
     let (w, h) = (img.width() as i32, img.height() as i32);
+    if w <= 0 || h <= 0 {
+        return;
+    }
     let mut mask = initial_mask.to_vec();
-    let mut next_mask = mask.clone();
-    for _ in 0..passes {
-        let prev = img.clone();
-        let mut any = false;
-        for y in 0..h {
-            for x in 0..w {
-                let idx = (y * w + x) as usize;
-                if mask[idx] {
-                    continue;
-                }
-                let mut r = 0u32;
-                let mut g = 0u32;
-                let mut b = 0u32;
-                let mut cnt = 0u32;
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        let (nx, ny) = (x + dx, y + dy);
-                        if nx >= 0 && ny >= 0 && nx < w && ny < h {
-                            let nidx = (ny * w + nx) as usize;
-                            if mask[nidx] {
-                                let p = prev.get_pixel(nx as u32, ny as u32);
-                                r += p[0] as u32;
-                                g += p[1] as u32;
-                                b += p[2] as u32;
-                                cnt += 1;
-                            }
-                        }
+    let mut queued = initial_mask.to_vec();
+    let mut frontier: Vec<(i32, i32)> = Vec::new();
+
+    // Seed initial frontier: all unfilled pixels adjacent (8-connected) to an initially filled pixel.
+    for y in 0..h {
+        let row = (y * w) as usize;
+        for x in 0..w {
+            if !mask[row + x as usize] {
+                continue;
+            }
+            let y0 = (y - 1).max(0);
+            let y1 = (y + 1).min(h - 1);
+            let x0 = (x - 1).max(0);
+            let x1 = (x + 1).min(w - 1);
+            for ny in y0..=y1 {
+                let nrow = (ny * w) as usize;
+                for nx in x0..=x1 {
+                    let nidx = nrow + nx as usize;
+                    if !queued[nidx] {
+                        queued[nidx] = true;
+                        frontier.push((nx, ny));
                     }
-                }
-                if let Some(nr) = r.checked_div(cnt) {
-                    img.put_pixel(
-                        x as u32,
-                        y as u32,
-                        Rgb([nr as u8, g.checked_div(cnt).unwrap_or(0) as u8, b.checked_div(cnt).unwrap_or(0) as u8]),
-                    );
-                    next_mask[idx] = true;
-                    any = true;
                 }
             }
         }
-        mask.copy_from_slice(&next_mask);
-        if !any {
+    }
+
+    let mut updates: Vec<(i32, i32, usize, Rgb<u8>)> = Vec::new();
+    let mut next_frontier: Vec<(i32, i32)> = Vec::new();
+    for _ in 0..passes {
+        if frontier.is_empty() {
             break;
         }
+        updates.clear();
+        next_frontier.clear();
+        for &(x, y) in &frontier {
+            let idx = (y * w + x) as usize;
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            let mut cnt = 0u32;
+            let y0 = (y - 1).max(0);
+            let y1 = (y + 1).min(h - 1);
+            let x0 = (x - 1).max(0);
+            let x1 = (x + 1).min(w - 1);
+            for ny in y0..=y1 {
+                let nrow = (ny * w) as usize;
+                for nx in x0..=x1 {
+                    if mask[nrow + nx as usize] {
+                        let p = img.get_pixel(nx as u32, ny as u32);
+                        r += p[0] as u32;
+                        g += p[1] as u32;
+                        b += p[2] as u32;
+                        cnt += 1;
+                    }
+                }
+            }
+            if let Some(nr) = r.checked_div(cnt) {
+                let ng = g.checked_div(cnt).unwrap_or(0);
+                let nb = b.checked_div(cnt).unwrap_or(0);
+                updates.push((x, y, idx, Rgb([nr as u8, ng as u8, nb as u8])));
+            }
+        }
+        if updates.is_empty() {
+            break;
+        }
+        for &(x, y, idx, rgb) in &updates {
+            img.put_pixel(x as u32, y as u32, rgb);
+            mask[idx] = true;
+        }
+        for &(x, y, _, _) in &updates {
+            let y0 = (y - 1).max(0);
+            let y1 = (y + 1).min(h - 1);
+            let x0 = (x - 1).max(0);
+            let x1 = (x + 1).min(w - 1);
+            for ny in y0..=y1 {
+                let nrow = (ny * w) as usize;
+                for nx in x0..=x1 {
+                    let nidx = nrow + nx as usize;
+                    if !queued[nidx] {
+                        queued[nidx] = true;
+                        next_frontier.push((nx, ny));
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
     }
 }
 
-/// Runs `passes` of dilation strictly inside the `[x0..x0+sw, y0..y0+sh]` subregion,
-/// avoiding full-image clones and scans on high-resolution (1K–4K) paint atlases (M-108).
+/// Runs `passes` of dilation strictly inside the `[x0..x0+sw, y0..y0+sh]` subregion using a BFS
+/// frontier with zero per-pass image clones (M-108 / M-112).
 pub(crate) fn dilate_image_subregion(
     img: &mut RgbImage,
     initial_sub_mask: &[bool],
@@ -633,64 +756,21 @@ pub(crate) fn dilate_image_subregion(
     if passes == 0 || sw == 0 || sh == 0 {
         return;
     }
-    let (sw_i, sh_i) = (sw as i32, sh as i32);
     let mut sub = RgbImage::new(sw, sh);
     for sy in 0..sh {
         for sx in 0..sw {
             sub.put_pixel(sx, sy, *img.get_pixel(x0 + sx, y0 + sy));
         }
     }
-    let mut mask = initial_sub_mask.to_vec();
-    let mut next_mask = mask.clone();
-    for _ in 0..passes {
-        let prev = sub.clone();
-        let mut any = false;
-        for y in 0..sh_i {
-            for x in 0..sw_i {
-                let idx = (y * sw_i + x) as usize;
-                if mask[idx] {
-                    continue;
-                }
-                let mut r = 0u32;
-                let mut g = 0u32;
-                let mut b = 0u32;
-                let mut cnt = 0u32;
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        let (nx, ny) = (x + dx, y + dy);
-                        if nx >= 0 && ny >= 0 && nx < sw_i && ny < sh_i {
-                            let nidx = (ny * sw_i + nx) as usize;
-                            if mask[nidx] {
-                                let p = prev.get_pixel(nx as u32, ny as u32);
-                                r += p[0] as u32;
-                                g += p[1] as u32;
-                                b += p[2] as u32;
-                                cnt += 1;
-                            }
-                        }
-                    }
-                }
-                if let Some(nr) = r.checked_div(cnt) {
-                    sub.put_pixel(
-                        x as u32,
-                        y as u32,
-                        Rgb([nr as u8, g.checked_div(cnt).unwrap_or(0) as u8, b.checked_div(cnt).unwrap_or(0) as u8]),
-                    );
-                    next_mask[idx] = true;
-                    any = true;
-                }
-            }
-        }
-        mask.copy_from_slice(&next_mask);
-        if !any {
-            break;
-        }
-    }
+    dilate_image(&mut sub, initial_sub_mask, passes);
     for sy in 0..sh {
         for sx in 0..sw {
             let idx = (sy * sw + sx) as usize;
-            if mask[idx] && !initial_sub_mask[idx] {
-                img.put_pixel(x0 + sx, y0 + sy, *sub.get_pixel(sx, sy));
+            if !initial_sub_mask[idx] {
+                let p = *sub.get_pixel(sx, sy);
+                if p != *img.get_pixel(x0 + sx, y0 + sy) {
+                    img.put_pixel(x0 + sx, y0 + sy, p);
+                }
             }
         }
     }

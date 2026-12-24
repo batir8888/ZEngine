@@ -4453,6 +4453,7 @@ version = "0.6.0"
 dependencies = [
  "flate2",
  "image",
+ "rayon",
  "rustc-hash",
  "schemars",
  "serde",
