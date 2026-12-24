@@ -1,12 +1,13 @@
-//! Keep the copyable operations and options in both artist guides in sync with the JSON API.
+//! Keep the copyable operations and options in the modeling skill guides in sync with the JSON API.
 use serde_json::Value;
 use zengine_model::{check::CheckOpts, recipe::RecipeStep, render_sheet::SheetOpts};
 
 #[test]
 fn fenced_json_examples_match_the_model_commands() {
     for (name, guide) in [
-        ("studio", include_str!("../../../../../docs/MODELING-STUDIO.md")),
-        ("workflows", include_str!("../../../../../docs/MODELING-WORKFLOWS.md")),
+        ("shape", include_str!("../../../../../tools/skills/zengine-modeling/references/shape.md")),
+        ("character", include_str!("../../../../../tools/skills/zengine-modeling/references/character.md")),
+        ("assemblies", include_str!("../../../../../tools/skills/zengine-modeling/references/assemblies.md")),
     ] {
         let mut count = 0;
         for block in guide.split("```json").skip(1) {

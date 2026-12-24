@@ -27,7 +27,7 @@
 * Play/Pause/Step с откатом изменений при выходе, горячая перезагрузка скриптов.
 * Сцены и префабы в детерминированном текстовом JSON, удобном для VCS; вложенные префабы, варианты, переопределения.
 * Свои окна, инспекторы, меню и инструменты на C# в пространстве `ZEngineEditor`.
-* [Моделирование через CLI и C#](docs/MODELING.md) с построением по сечениям, объёмам и процедурному графу, лепкой, стеком слоёв материалов, покраской, автоупаковкой/оптимизацией (`model pack`/`optimize`), экспортом GLB и живой синхронизацией `.zmodel` со сценой редактора. Подробности: [сценарии](docs/MODELING-WORKFLOWS.md), [проверка и история](docs/MODELING-REVIEW.md), [дорожная карта](docs/MODELING-ROADMAP.md).
+* [Моделирование через CLI и C#](tools/skills/zengine-modeling/SKILL.md) с построением по сечениям, объёмам и процедурному графу, лепкой, стеком слоёв материалов, покраской, автоупаковкой/оптимизацией (`model pack`/`optimize`), экспортом GLB и живой синхронизацией `.zmodel` со сценой редактора. Подробности: [форма и генерация](tools/skills/zengine-modeling/references/shape.md), [персонажи и костюмы](tools/skills/zengine-modeling/references/character.md), [проверка и история](tools/skills/zengine-modeling/references/review.md).
 * Профайлер (`CPU`/`Timeline`/`GPU`/`GC`/`Stats`/`Compare`/`Audit`/`Shaders`, экспорт `.zprof.json` и Chrome Trace, RenderDoc API), Memory Profiler, Frame Debugger, Physics Debugger, Test Runner.
 
 ### Графика
@@ -176,7 +176,7 @@ zengine.exe commands                               rem список всех к�
 | [Онлайн-вики C# API](https://gitflic.ru/project/batir2006/zengine/wiki) | справочник по всем публичным типам `ZEngine.dll` и руководства по скриптингу |
 | [BUILD.md](docs/BUILD.md) | сборка на Windows и Linux, поставка, NativeAOT, веб, тесты, бенчмарки |
 | [SCRIPTING.md](docs/SCRIPTING.md) | справочник по скриптам на C# |
-| [MODELING.md](docs/MODELING.md), [MODELING-STUDIO.md](docs/MODELING-STUDIO.md), [MODELING-WORKFLOWS.md](docs/MODELING-WORKFLOWS.md), [MODELING-REVIEW.md](docs/MODELING-REVIEW.md), [MODELING-ASSEMBLIES.md](docs/MODELING-ASSEMBLIES.md), [MODELING-REFERENCES.md](docs/MODELING-REFERENCES.md), [MODELING-TEXTURING-PLAN.md](docs/MODELING-TEXTURING-PLAN.md), [MODELING-ROADMAP.md](docs/MODELING-ROADMAP.md) | полигональное и процедурное моделирование, скульптинг, стек материалов, покраска, выкройки, сборки, подгонка по референсам, проверка, упаковка/оптимизация игровых ассетов |
+| [zengine-modeling](tools/skills/zengine-modeling/SKILL.md) | документация и скилл по полигональному и процедурному моделированию `.zmodel`, скульптингу, стеку материалов, покраске, кистям, выкройкам, сборкам, подгонке по референсам, проверке, упаковке/оптимизации игровых ассетов |
 | [CLI.md](docs/CLI.md), [CLI-REFERENCE.md](docs/CLI-REFERENCE.md) | руководство по `zengine` и справочник команд |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | устройство движка и принятые решения |
 | [TZ.md](docs/TZ.md), [COVERAGE.md](docs/COVERAGE.md) | функциональное ТЗ и покрытие его требований |

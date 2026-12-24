@@ -157,7 +157,7 @@ Surface brushes use part-local metres. Screen brushes use tile pixels with the o
   `{"op":"displace","material":0,"strength":0.04,"level":3}` to convert a height map to actual relief.
   See `docs/modeling/medallion.json` and `docs/modeling/folds.json` for complete examples.
 
-For a worked character and garment pipeline, see `docs/MODELING-WORKFLOWS.md` and the recipes under `docs/modeling/`.
+For the full modeling reference (characters, garments, texturing, assemblies, review, and procedural modeling), see `tools/skills/zengine-modeling/SKILL.md` and the recipes under `docs/modeling/`.
 
 - `portrait.json` builds an editable head, strand guides, painted expression targets, materials, animation and a LOD family.
   For a blink, run `model sheet Hero.zmodel blink.png --view front --mode color --opts '{"clip":"Smile","time":0.25}'`.
@@ -172,7 +172,7 @@ For a worked character and garment pipeline, see `docs/MODELING-WORKFLOWS.md` an
 - `bracket.json` combines a constrained sketch, an editable boolean stack and generated hardware.
 - Recipe validation, review & history: `model schema`, `model validate-recipe`, `model inspect`, `model measure`, `model diff`,
   `model preview`, `model explain`, `model repair`, `model history`, `model calibrate`, `model fit`, `model brush`.
-- Procedural modeling, material stacks & game-asset finish (`docs/MODELING-ROADMAP.md`): `field`, `geo_graph`, `scatter`,
+- Procedural modeling, material stacks & game-asset finish (`tools/skills/zengine-modeling/references/shape.md` and `texturing.md`): `field`, `geo_graph`, `scatter`,
   `panelize`, `architecture`, `foliage`, `route_cable`, `damage`, `quad_remesh`, `curve`/`curve_edit`/`curve_to_mesh`,
   `material_layer`, `paint_path`, `proc_texture`, `smart_material`, `project_texture`, `trim_strip`, `uv_op`,
   `photo_to_normal`, `build_brush`, `colliders`, `add_socket`, `set_pivot`, `bake_impostor`, plus

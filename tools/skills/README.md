@@ -13,6 +13,6 @@
 | [zengine-audio](zengine-audio/SKILL.md) | `AudioSource`/`AudioListener`, 2D/3D-звук, эффект Доплера, `AudioReverbZone`, `AudioMixer` (группы, эффекты, снапшоты) |
 | [zengine-world](zengine-world/SKILL.md) | `Terrain` (4-слойный PBR-сплатмап, geomipmaps, сшивка границ), `FoliageInstancer`, `WorldStreamer`, `NavMesh` (3D/2D), `Tilemap` и `Light2D` |
 | [zengine-build](zengine-build/SKILL.md) | Build Profiles, кросс-сборки Windows/Linux, CoreCLR/NativeAOT, Dedicated Server, Web/WebGPU/WebGL 2 (`ILLink`, KTX2), пакеты, хуки сборки, тесты и бенчмарки |
-| [zengine-modeling](zengine-modeling/SKILL.md) | 3D-моделирование `.zmodel`, рецепты, подгонка по референсам, скульптинг, покраска, персонажи, проверка и экспорт GLB (с примером вазы и `scripts/review.py`) |
+| [zengine-modeling](zengine-modeling/SKILL.md) | Полная документация и скилл по моделированию `.zmodel`: примитивы, скульптинг, кривые, процедурная генерация, ретопология, выкройки, волосы, риг, покраска/кисти/стек материалов, сборки, подгонка по референсам, проверка, история, упаковка/оптимизация и GLB |
 
 Чтобы установить базовую встроенную инструкцию по CLI в любой проект игры, используйте `zengine skill install` (`.claude/skills/zengine/SKILL.md` или раздел `AGENTS.md`).
