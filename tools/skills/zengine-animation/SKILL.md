@@ -16,6 +16,8 @@ description: "Создавай и отлаживай анимацию в игр�
 
 ## Деформация и кат-сцены
 
+В игровом кадре после `Update` движок продвигает Playables, навигацию и анимацию, вызывает `LateUpdate` и затем обновляет ткань. Если кость возвращается в исходную позу, проверь, кто записывает Transform последним. Для графа, который должен идти при `Time.timeScale = 0`, предусмотрен `DirectorUpdateMode.UnscaledGameTime`.
+
 - Для `SkinnedMeshRenderer` сопоставь кости и имена морфов через `GetBlendShapeName` и `GetBlendShapeIndex` перед записью весов. Сравни нейтральную и предельную позы. При дефекте проверь отдельно вклад Cloth и `VertexDeformer`.
 - Для `.zmodel` до импорта проверь пример позы в PowerShell 7.3+ через `zengine -p $project model sheet Assets/Hero.zmodel "$project/Temp/walk.png" --opts '{"clip":"Walk","time":0.3}' --json`. Здесь время задано в секундах. Для `Animator.Play` время нормализовано.
 - Если поза застывает при подключении `AnimationPlayableOutput`, учти, что граф приостанавливает собственный контроллер Animator. Проверь режим времени графа и `Evaluate` при ручном продвижении. События клипа из графа не доставляются. Для Timeline используй сигналы.

@@ -22,6 +22,24 @@ description: "Управляй проектом ZEngine через CLI zengine. 
 
 В ответе `--json` проверь код выхода, `ok`, `errors[].code` и `warnings`, данные бери из `data`. При `PROJECT_LOCKED` выясни, есть ли доступ к серверу редактора. Не обходи блокировку записью файла. При `TIMEOUT` или `UNREACHABLE` проверь статус и перечитай объект до повтора записи. Сохранение и закрытие чужого редактора затронет и его несвязанные изменения.
 
+## Проверь начальное состояние курсора
+
+У новой игры указатель заблокирован и скрыт. Оба ключа могут отсутствовать в `ProjectSettings.json`. CLI возвращает действующие настройки проекта в `data.value`. Передавай ключ без префикса `app.`.
+
+```powershell
+& $z -p $project project settings get defaultCursorLocked --json
+& $z -p $project project settings get defaultCursorVisible --json
+```
+
+Если игре постоянно нужен свободный указатель, выполни обе команды и перечитай значения.
+
+```powershell
+& $z -p $project project settings set defaultCursorLocked false --json
+& $z -p $project project settings set defaultCursorVisible true --json
+```
+
+Настройки применяются до `Awake` при входе в Play. Для временного меню меняй `Cursor.lockState` и `Cursor.visible` в игровом коде. `project settings get` не показывает их текущие значения в плеере. Проверь также скрипты, которые могут переопределять оба свойства.
+
 ## Измени объект и проверь ссылки
 
 Пример для закрытого проекта в PowerShell 7.3+ с обычной передачей аргументов. Подставь нужную сцену. Если объект уже существует, начни с `scene get` и меняй только нужные свойства.

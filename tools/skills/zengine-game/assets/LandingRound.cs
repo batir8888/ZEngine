@@ -16,14 +16,18 @@ public class LandingRound : MonoBehaviour
     {
         start = transform.position;
         var root = GetComponent<UIDocument>()!.rootVisualElement!;
-        root.style.Set("align-items", "center");
+        // The panel replaces root inline styles when the logical size changes.
+        var hud = new VisualElement();
+        hud.style.flexGrow = 1f;
+        hud.style.Set("align-items", "center");
+        root.Add(hud);
         hint = new Label();
         hint.style.Set("margin-top", "60px");
         hint.style.Set("padding", "18px");
         hint.style.Set("border-radius", "14px");
         hint.style.Set("font-size", "36px");
         hint.style.Set("color", "#ffffff");
-        root.Add(hint);
+        hud.Add(hint);
         ResetRound();
     }
 

@@ -99,6 +99,19 @@ zengine player stop --json
 
 Use `ZENGINE_SESSION=<name>` to run isolated parallel player instances (`Temp/ZEngineRemote.player.<name>.json`, `Logs/player.<name>.log`).
 
+## Pointer and input checks
+
+Play starts with a locked, hidden cursor by default, even when both keys are absent from the settings file.
+Read `zengine project settings get defaultCursorLocked --json` and `zengine project settings get defaultCursorVisible --json`.
+These defaults apply before Awake. For a mouse-driven menu set `Cursor.lockState = CursorLockMode.None;` and
+`Cursor.visible = true;` on entry. Restore the gameplay mode on exit and gate camera and gameplay input while the menu is open.
+For a game that always uses a free pointer, set both project defaults to false and true respectively.
+
+Headless clicks bypass OS pointer capture. Check the first menu, pause and resume in the focused player window.
+Escape can release the pointer in the editor. In a browser, test pointer lock after a user gesture.
+Use client pixels from the top left for `player input --mouse-x ... --mouse-y ...`. C# `Input.mousePosition` starts at the bottom left.
+While paused, `player step` uses the fixed timestep (default 0.02 s). Normal headless frames use 1/60 s.
+
 ## Baked lighting
 
 `zengine lighting bake Assets/Scenes/Main.scene --samples 2048 --json` bakes the scene's ProbeVolumes and the
@@ -207,7 +220,7 @@ Live profiling (add `--game` to target a game started with `zengine run --remote
 - `zengine profile memory` — live RAM, GPU memory breakdown and native memory tags.
 - `zengine profile rdoc-capture` — trigger a RenderDoc frame capture when RenderDoc is attached.
 
-Domain-specific skills (CLI, scripting, graphics, physics, UI, animation, audio, world, build, modeling) live in `tools/skills/`.
+See `tools/skills/README.md` in the engine repository for the game, playtest and domain-specific skills.
 
 ## Pitfalls
 

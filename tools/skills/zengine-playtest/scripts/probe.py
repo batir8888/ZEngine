@@ -20,7 +20,7 @@ def main():
     parser.add_argument("--after", type=int, default=5, help="Steps after release")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--key", help="Key name, e.g. D or Space")
-    action.add_argument("--click", type=int, nargs=2, metavar=("X", "Y"), help="Left click in client pixels")
+    action.add_argument("--click", type=int, nargs=2, metavar=("X", "Y"), help="Left click in pixels from top left")
     args = parser.parse_args()
     if min(args.frames, args.after) < 1:
         parser.error("step counts must be positive")
@@ -65,6 +65,13 @@ def main():
         button = ["--key", args.key]
     elif args.click:
         x, y = args.click
+        # A synthetic click reaches the game even while the OS cursor is captured.
+        locked = run("project", "settings", "get", "defaultCursorLocked")["value"]
+        visible = run("project", "settings", "get", "defaultCursorVisible")["value"]
+        print(f"Project defaults: defaultCursorLocked={locked} defaultCursorVisible={visible}")
+        if locked or not visible:
+            print("Check that menu code releases and shows the cursor on entry.", file=sys.stderr)
+        print("Headless clicks cannot verify the runtime OS cursor. Test in a focused player window.", file=sys.stderr)
         button = ["--mouse-x", str(x), "--mouse-y", str(y), "--mouse-button", "0"]
 
     run("run", "--remote", "--headless", "--size", args.size, *scene)

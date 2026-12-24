@@ -20,8 +20,10 @@ description: "Настраивай и диагностируй физику 3D �
 
 1. Сверь геометрию в **Window → Physics Debugger**. Примитив CLI обычно уже содержит коллайдер, у объектов из шаблона он может отсутствовать. Для проверки падения добавь `scene component add Ground BoxCollider` только при отсутствии подходящей формы. Подбери `size` и `center` с учётом масштаба пола.
 2. Проверь матрицу слоёв обоих объектов. Для триггера проверь `isTrigger` и участие движущегося тела. Если нужен физический упор, оставь сплошную форму отдельно от зоны обнаружения.
-3. Проверь сигнатуру события. Для 3D это `OnCollisionEnter(Collision)` или `OnTriggerEnter(Collider)`, для 2D — `OnCollisionEnter2D(Collision2D)` или `OnTriggerEnter2D(Collider2D)`. При нескольких контактах храни множество участников между Enter и Exit. Сообщений Stay нет. Учитывай удаление и отключение объектов.
-4. Для запросов проверь origin, направление, длину и `LayerMask.GetMask(...)`. В 3D есть `QueryTriggerInteraction`, в 2D проверь `Physics2D.queriesHitTriggers`. Исключи собственный коллайдер. Для быстрого тела сравни шаг до и после преграды, затем проверь `continuous`.
+3. В 3D используй `OnCollisionEnter(Collision)` или `OnTriggerEnter(Collider)` и соответствующие Exit. Текущий 3D-решатель выдаёт Enter и Exit, даже если C# распознаёт методы Stay. При нескольких контактах храни множество участников и учитывай удаление объектов. В 2D есть также `OnCollisionStay2D(Collision2D)` и `OnTriggerStay2D(Collider2D)`.
+4. Для запросов проверь направление, длину и маску. `Physics.DefaultRaycastLayers` включает все слои, `Physics2D.DefaultRaycastLayers` исключает слой 2 (Ignore Raycast). Укажи `LayerMask.GetMask(...)` явно, если луч должен игнорировать игрока или декорации. В 3D для попадания в триггер передай `queryTriggers: true` либо `QueryTriggerInteraction.Collide` в соответствующей перегрузке. В 2D `Physics2D.queriesHitTriggers` по умолчанию false.
+
+Физические шаги идут до `Update`. За кадр их может быть несколько или ни одного. Для расчёта перемещения внутри `FixedUpdate` бери `Time.fixedDeltaTime` (обычно 0,02 с). Для быстрого тела сравни положение до и после преграды и проверь `continuous`.
 
 Для ткани отдели движения костей (Bone Cloth, Bone Spring) от Mesh Cloth на `SkinnedMeshRenderer`. Сравни исходную позу, резкий разворот и остановку. Проверь закреплённые вершины, коллайдеры ткани и вклад скриптового деформера.
 

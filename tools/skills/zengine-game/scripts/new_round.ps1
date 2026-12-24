@@ -23,6 +23,9 @@ function Set-RoundProperty($ObjectName, $Component, $Property, $Value) {
 }
 
 Invoke-RoundCommand project new $Project --empty | Out-Null
+# This keyboard-only demo has no mouse look and should leave the pointer free.
+Invoke-RoundCommand -p $Project project settings set defaultCursorLocked false | Out-Null
+Invoke-RoundCommand -p $Project project settings set defaultCursorVisible true | Out-Null
 Copy-Item -LiteralPath "$PSScriptRoot/../assets/LandingRound.cs" -Destination "$Project/Assets/LandingRound.cs"
 Invoke-RoundCommand -p $Project asset refresh | Out-Null
 Invoke-RoundCommand -p $Project scripts compile --strict | Out-Null
