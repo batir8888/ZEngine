@@ -47,14 +47,16 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo fmt check failed" }
     }
 
-    # Start managed C# tests and ZEngine.dll build in parallel with clippy so nextest reuses ZENGINE_MANAGED_DIR.
+    # Start managed C# tests and ZEngine.dll build in parallel with clippy so nextest's managed.py
+    # reuses the prebuilt directory via ZENGINE_PREBUILT_MANAGED_DIR without leaking ZENGINE_MANAGED_DIR
+    # into non-CoreCLR tests like zengine-editor::it.
     $managedJob = $null
     $managedOut = Join-Path $rust "target/tmp/zengine-managed-nextest"
     $csTests = Join-Path $root "managed/ZEngine.Tests/ZEngine.Tests.csproj"
     $csLib = Join-Path $root "managed/ZEngine/ZEngine.csproj"
-    $prevManagedDir = $env:ZENGINE_MANAGED_DIR
+    $prevPrebuiltManaged = $env:ZENGINE_PREBUILT_MANAGED_DIR
     if (-not $Fast -and -not $SkipTests -and (Test-Path $csTests) -and (Get-Command dotnet -ErrorAction SilentlyContinue)) {
-        $needManagedBuild = -not $prevManagedDir -or -not (Test-Path (Join-Path $prevManagedDir "ZEngine.dll"))
+        $needManagedBuild = -not $env:ZENGINE_MANAGED_DIR -or -not (Test-Path (Join-Path $env:ZENGINE_MANAGED_DIR "ZEngine.dll"))
         $managedJob = Start-Job -ScriptBlock {
             param($testsProj, $libProj, $outDir, $buildLib)
             $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
@@ -92,8 +94,8 @@ try {
                     if ($res.TestCode -ne 0) { throw "dotnet test failed ($($res.TestCode))" }
                     if ($res.BuildOut) { Write-Host $res.BuildOut.TrimEnd() }
                     if ($res.BuildCode -ne 0) { throw "dotnet build of ZEngine failed ($($res.BuildCode))" }
-                    if (-not $prevManagedDir -and (Test-Path (Join-Path $managedOut "ZEngine.dll"))) {
-                        $env:ZENGINE_MANAGED_DIR = $managedOut
+                    if (-not $env:ZENGINE_MANAGED_DIR -and (Test-Path (Join-Path $managedOut "ZEngine.dll"))) {
+                        $env:ZENGINE_PREBUILT_MANAGED_DIR = $managedOut
                     }
                 }
             }
@@ -123,7 +125,7 @@ try {
             Stop-Job -Job $managedJob -ErrorAction SilentlyContinue
             Remove-Job -Job $managedJob -Force -ErrorAction SilentlyContinue
         }
-        $env:ZENGINE_MANAGED_DIR = $prevManagedDir
+        $env:ZENGINE_PREBUILT_MANAGED_DIR = $prevPrebuiltManaged
     }
 
     if ($Vulkan) {

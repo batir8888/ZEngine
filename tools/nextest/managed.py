@@ -10,7 +10,7 @@ import sys
 
 rust = pathlib.Path(__file__).resolve().parents[2] / "rust"
 env_file = os.environ.get("NEXTEST_ENV")
-managed = os.environ.get("ZENGINE_MANAGED_DIR")
+managed = os.environ.get("ZENGINE_MANAGED_DIR") or os.environ.get("ZENGINE_PREBUILT_MANAGED_DIR")
 
 if not managed or not (pathlib.Path(managed) / "ZEngine.dll").is_file():
     out = rust / "target" / "tmp" / "zengine-managed-nextest"
