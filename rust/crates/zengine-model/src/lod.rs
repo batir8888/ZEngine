@@ -4,7 +4,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use zengine_core::FastMap;
 use zengine_math::{Vec2, Vec3};
 
@@ -211,12 +213,12 @@ fn reduce(
     densities: &BTreeMap<VertId, f32>,
 ) -> BMesh {
     // 1. Extract indexed triangulated representation preserving UVs, materials, weights.
-    let mut v_map: FastMap<VertId, usize> = FastMap::default();
+    let mut v_map = vec![usize::MAX; mesh.vert_slots()];
     let mut verts: Vec<QVert> = Vec::with_capacity(mesh.vert_count());
     for vid in mesh.vert_ids() {
         let v = mesh.vert(vid).unwrap();
         let idx = verts.len();
-        v_map.insert(vid, idx);
+        v_map[vid.0 as usize] = idx;
         verts.push(QVert {
             pos: v.pos,
             weights: v.weights.clone(),
@@ -238,7 +240,7 @@ fn reduce(
         let face = mesh.face(fid).unwrap();
         let fn_ = mesh.face_normal(fid);
         for (&vid, &uv) in face.verts.iter().zip(&face.loops) {
-            let v = &mut verts[v_map[&vid]];
+            let v = &mut verts[v_map[vid.0 as usize]];
             if v.uv.is_some_and(|x| x != uv) {
                 v.split = true;
                 v.locked |= opts.preserve_uv_seams;
@@ -247,7 +249,8 @@ fn reduce(
         }
         for [a, b, c] in triangulate_polygon_indices(mesh, &face.verts, fn_) {
             let ti = tris.len();
-            let v_idx = [v_map[&face.verts[a]], v_map[&face.verts[b]], v_map[&face.verts[c]]];
+            let v_idx =
+                [v_map[face.verts[a].0 as usize], v_map[face.verts[b].0 as usize], v_map[face.verts[c].0 as usize]];
             for &vi in &v_idx {
                 verts[vi].tris.push(ti);
             }
@@ -308,7 +311,7 @@ fn reduce(
     }
     for eid in mesh.edge_ids() {
         let e = mesh.edge(eid).unwrap();
-        let (a, b) = (v_map[&e.verts[0]], v_map[&e.verts[1]]);
+        let (a, b) = (v_map[e.verts[0].0 as usize], v_map[e.verts[1].0 as usize]);
         let key = if a < b { (a, b) } else { (b, a) };
         let is_bnd = mesh.is_boundary_edge(eid);
         let is_mat_border = {
@@ -366,8 +369,13 @@ fn reduce(
     }
 
     // 5. Collapse lowest-cost valid edges until target triangle count is reached.
+    // Reuse scratch buffers across pops to eliminate per-collapse heap allocations.
     let mut parents = (0..verts.len()).collect::<Vec<_>>();
     let mut live_tris = init_tris;
+    let mut scratch_shared: SmallVec<[usize; 4]> = SmallVec::new();
+    let mut scratch_around: SmallVec<[usize; 16]> = SmallVec::new();
+    let mut scratch_nbs: SmallVec<[usize; 16]> = SmallVec::new();
+
     while live_tris > target
         && let Some(c) = heap.pop()
     {
@@ -386,7 +394,9 @@ fn reduce(
         } else {
             c.pos
         };
-        if !link_condition(&verts, &tris, c.a, c.b) || collapse_causes_flip(&verts, &tris, c.a, c.b, target_pos, c.t) {
+        if !link_condition(&verts, &tris, c.a, c.b, &mut scratch_shared, &mut scratch_around)
+            || collapse_causes_flip(&verts, &tris, c.a, c.b, target_pos, c.t)
+        {
             continue;
         }
 
@@ -448,15 +458,15 @@ fn reduce(
         verts[c.a].tris.retain(|&ti| tris[ti].alive);
 
         // Re-evaluate all edges incident to `a`.
-        let mut nbs = Vec::new();
+        scratch_nbs.clear();
         for &ti in &verts[c.a].tris {
             for &vi in &tris[ti].v {
-                if vi != c.a && verts[vi].alive && !nbs.contains(&vi) {
-                    nbs.push(vi);
+                if vi != c.a && verts[vi].alive && !scratch_nbs.contains(&vi) {
+                    scratch_nbs.push(vi);
                 }
             }
         }
-        for nb in nbs {
+        for &nb in &scratch_nbs {
             let (u, v) = if c.a < nb { (c.a, nb) } else { (nb, c.a) };
             if let Some(nc) = make_candidate(&verts, u, v) {
                 heap.push(nc);
@@ -464,14 +474,14 @@ fn reduce(
         }
     }
 
-    // 6. Rebuild clean BMesh from surviving triangles.
+    // 6. Rebuild clean BMesh from surviving triangles with precomputed dense tag lookups.
     let mut out = BMesh::new();
     out.morphs = mesh
         .morphs
         .iter()
         .map(|m| MorphTarget { name: m.name.clone(), default_weight: m.default_weight, ..Default::default() })
         .collect();
-    let mut out_v: FastMap<usize, VertId> = FastMap::default();
+    let mut out_v = vec![VertId(u32::MAX); verts.len()];
     for (i, v) in verts.iter().enumerate() {
         if v.alive {
             let nv = out.add_vert_with_weights(v.pos, v.weights.clone());
@@ -480,14 +490,23 @@ fn reduce(
                     m.deltas.insert(nv, d);
                 }
             }
-            out_v.insert(i, nv);
+            out_v[i] = nv;
+        }
+    }
+    let mut face_tags_dense: Vec<SmallVec<[&str; 2]>> =
+        if mesh.face_tags.is_empty() { Vec::new() } else { vec![SmallVec::new(); mesh.face_slots()] };
+    for (name, ids) in &mesh.face_tags {
+        for &fid in ids {
+            if let Some(slot) = face_tags_dense.get_mut(fid.0 as usize) {
+                slot.push(name.as_str());
+            }
         }
     }
     for tr in &tris {
         if !tr.alive {
             continue;
         }
-        let vs = [out_v[&tr.v[0]], out_v[&tr.v[1]], out_v[&tr.v[2]]];
+        let vs = [out_v[tr.v[0]], out_v[tr.v[1]], out_v[tr.v[2]]];
         if vs[0] == vs[1] || vs[1] == vs[2] || vs[2] == vs[0] {
             continue;
         }
@@ -496,21 +515,32 @@ fn reduce(
             LoopData { uv: tr.uv[1], uv1: tr.uv1[1] },
             LoopData { uv: tr.uv[2], uv1: tr.uv1[2] },
         ];
-        if let Ok(fid) = out.add_face(&vs, Some(&ls), tr.material, tr.smooth) {
-            for name in mesh.tags_of_face(tr.face) {
-                out.tag_faces(&name, &[fid]);
+        if let Ok(fid) = out.add_face(&vs, Some(&ls), tr.material, tr.smooth)
+            && let Some(ftags) = face_tags_dense.get(tr.face.0 as usize)
+        {
+            for &name in ftags {
+                out.tag_faces(name, &[fid]);
             }
         }
     }
     let resolve = |v: VertId| {
-        let mut i = v_map[&v];
+        let mut i = v_map[v.0 as usize];
         while i != parents[i] {
             i = parents[i];
         }
-        out_v[&i]
+        out_v[i]
     };
     for (name, ids) in &mesh.vert_tags {
         out.tag_verts(name, &ids.iter().copied().map(resolve).collect::<Vec<_>>());
+    }
+    let mut edge_tags_dense: Vec<SmallVec<[&str; 2]>> =
+        if mesh.edge_tags.is_empty() { Vec::new() } else { vec![SmallVec::new(); mesh.edge_slots()] };
+    for (name, ids) in &mesh.edge_tags {
+        for &eid in ids {
+            if let Some(slot) = edge_tags_dense.get_mut(eid.0 as usize) {
+                slot.push(name.as_str());
+            }
+        }
     }
     for id in mesh.edge_ids() {
         let src = mesh.edge(id).unwrap();
@@ -520,8 +550,8 @@ fn reduce(
             e.sharp |= src.sharp;
             e.seam |= src.seam;
             e.crease = e.crease.max(src.crease);
-            for (name, tags) in &mesh.edge_tags {
-                if tags.contains(&id) {
+            if let Some(etags) = edge_tags_dense.get(id.0 as usize) {
+                for &name in etags {
                     out.tag_edges(name, &[dst]);
                 }
             }
@@ -577,18 +607,26 @@ fn make_candidate(verts: &[QVert], a: usize, b: usize) -> Option<Candidate> {
     Some(Candidate { cost, a, b, va: verts[a].version, vb: verts[b].version, pos, t })
 }
 
-fn link_condition(verts: &[QVert], tris: &[QTri], a: usize, b: usize) -> bool {
-    let mut shared = Vec::new();
-    let mut around = Vec::new();
+fn link_condition(
+    verts: &[QVert],
+    tris: &[QTri],
+    a: usize,
+    b: usize,
+    shared: &mut SmallVec<[usize; 4]>,
+    around: &mut SmallVec<[usize; 16]>,
+) -> bool {
+    shared.clear();
+    around.clear();
     for &ti in &verts[a].tris {
         let t = &tris[ti];
         if !t.alive {
             continue;
         }
+        let has_b = t.v.contains(&b);
         for &x in &t.v {
             if x != a && x != b {
                 around.push(x);
-                if t.v.contains(&b) {
+                if has_b {
                     shared.push(x);
                 }
             }
@@ -639,14 +677,32 @@ fn blend_weights(wa: &[(u16, f32)], wb: &[(u16, f32)], t: f32) -> Vec<(u16, f32)
     if wa.is_empty() && wb.is_empty() {
         return Vec::new();
     }
-    let mut map: BTreeMap<u16, f32> = BTreeMap::new();
+    let mut acc: SmallVec<[(u16, f32); 8]> = SmallVec::new();
+    let s = 1.0 - t;
     for &(bone, w) in wa {
-        *map.entry(bone).or_insert(0.0) += w * (1.0 - t);
+        if let Some((_, cur)) = acc.iter_mut().find(|(b, _)| *b == bone) {
+            *cur += w * s;
+        } else {
+            acc.push((bone, w * s));
+        }
     }
     for &(bone, w) in wb {
-        *map.entry(bone).or_insert(0.0) += w * t;
+        if let Some((_, cur)) = acc.iter_mut().find(|(b, _)| *b == bone) {
+            *cur += w * t;
+        } else {
+            acc.push((bone, w * t));
+        }
     }
-    crate::surface_tools::normalize(map)
+    acc.retain(|x| x.1 > 1e-8);
+    acc.sort_by(|a, b| b.1.total_cmp(&a.1));
+    acc.truncate(4);
+    let sum: f32 = acc.iter().map(|&(_, w)| w).sum();
+    if sum > 0.0 {
+        for (_, w) in &mut acc {
+            *w /= sum;
+        }
+    }
+    acc.into_vec()
 }
 
 /// Generates `Lod(1..=N)` parts in `doc` from `source_part` using the specified triangle ratios (e.g. `[0.5, 0.25, 0.1]`).
@@ -689,7 +745,7 @@ pub struct Level {
     pub poses: BTreeMap<String, Deviation>,
 }
 
-/// Sample both directions, including triangle interiors so a chord through
+/// Sample both directions in parallel, including triangle interiors so a chord through
 /// a bend is visible even if both endpoints lie on the source surface.
 pub fn deviation(a: &BMesh, b: &BMesh) -> Result<Deviation> {
     let a = crate::bmesh_bvh::TriBvh::build(a);
@@ -697,25 +753,43 @@ pub fn deviation(a: &BMesh, b: &BMesh) -> Result<Deviation> {
     if a.is_empty() || b.is_empty() {
         return Err(ModelError::topology("deviation requires two surfaces"));
     }
-    let mut report = Deviation::default();
-    let mut sum = 0.0_f64;
-    for (src, dst) in [(&a, &b), (&b, &a)] {
-        for tr in &src.tris {
-            for p in
-                [tr.p0, tr.p1, tr.p2, tr.centroid, (tr.p0 + tr.p1) * 0.5, (tr.p1 + tr.p2) * 0.5, (tr.p2 + tr.p0) * 0.5]
-            {
-                let d = dst.closest_point(p).unwrap().dist_sq.sqrt();
-                if d > report.maximum {
-                    report.maximum = d;
-                    report.location = crate::surface_tools::xyz(p);
+    let eval_dir = |src: &crate::bmesh_bvh::TriBvh, dst: &crate::bmesh_bvh::TriBvh| -> (usize, f64, f32, [f32; 3]) {
+        src.tris
+            .par_iter()
+            .map(|tr| {
+                let mut sum = 0.0_f64;
+                let mut max_d = 0.0_f32;
+                let mut loc = [0.0_f32; 3];
+                for p in [
+                    tr.p0,
+                    tr.p1,
+                    tr.p2,
+                    tr.centroid,
+                    (tr.p0 + tr.p1) * 0.5,
+                    (tr.p1 + tr.p2) * 0.5,
+                    (tr.p2 + tr.p0) * 0.5,
+                ] {
+                    let d = dst.closest_point(p).unwrap().dist_sq.sqrt();
+                    if d > max_d {
+                        max_d = d;
+                        loc = crate::surface_tools::xyz(p);
+                    }
+                    sum += d as f64;
                 }
-                sum += d as f64;
-                report.samples += 1;
-            }
-        }
-    }
-    report.mean = (sum / report.samples as f64) as f32;
-    Ok(report)
+                (7usize, sum, max_d, loc)
+            })
+            .reduce(
+                || (0usize, 0.0_f64, 0.0_f32, [0.0_f32; 3]),
+                |(s0, sum0, m0, l0), (s1, sum1, m1, l1)| {
+                    if m1 > m0 { (s0 + s1, sum0 + sum1, m1, l1) } else { (s0 + s1, sum0 + sum1, m0, l0) }
+                },
+            )
+    };
+    let (sa, suma, maxa, loca) = eval_dir(&a, &b);
+    let (sb, sumb, maxb, locb) = eval_dir(&b, &a);
+    let samples = sa + sb;
+    let (maximum, location) = if maxb > maxa { (maxb, locb) } else { (maxa, loca) };
+    Ok(Deviation { samples, mean: ((suma + sumb) / samples as f64) as f32, maximum, location })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

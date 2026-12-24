@@ -2,7 +2,9 @@
 //! using plane-splitting along intersecting triangle pairs, multi-ray inside/outside classification,
 //! seam welding, and optional coplanar quadrangulation.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
 use zengine_math::{Aabb, Vec3};
 
@@ -27,6 +29,47 @@ struct SplitTri {
     p: [Vec3; 3],
     corners: [LoopData; 3],
     source: FaceId,
+}
+
+/// Dense per-face/vert/edge tag lookup tables precomputed once per source mesh to avoid
+/// per-triangle scans over `face_tags` / `vert_tags` / `edge_tags`.
+struct SourceTagIndex<'a> {
+    face_tags: Vec<SmallVec<[&'a str; 2]>>,
+    vert_tags: Vec<SmallVec<[&'a str; 2]>>,
+    edge_tags: Vec<SmallVec<[&'a str; 2]>>,
+}
+
+impl<'a> SourceTagIndex<'a> {
+    fn build(source: &'a BMesh) -> Self {
+        let mut face_tags =
+            if source.face_tags.is_empty() { Vec::new() } else { vec![SmallVec::new(); source.face_slots()] };
+        for (name, ids) in &source.face_tags {
+            for &fid in ids {
+                if let Some(slot) = face_tags.get_mut(fid.0 as usize) {
+                    slot.push(name.as_str());
+                }
+            }
+        }
+        let mut vert_tags =
+            if source.vert_tags.is_empty() { Vec::new() } else { vec![SmallVec::new(); source.vert_slots()] };
+        for (name, ids) in &source.vert_tags {
+            for &vid in ids {
+                if let Some(slot) = vert_tags.get_mut(vid.0 as usize) {
+                    slot.push(name.as_str());
+                }
+            }
+        }
+        let mut edge_tags =
+            if source.edge_tags.is_empty() { Vec::new() } else { vec![SmallVec::new(); source.edge_slots()] };
+        for (name, ids) in &source.edge_tags {
+            for &eid in ids {
+                if let Some(slot) = edge_tags.get_mut(eid.0 as usize) {
+                    slot.push(name.as_str());
+                }
+            }
+        }
+        Self { face_tags, vert_tags, edge_tags }
+    }
 }
 
 impl SplitTri {
@@ -70,18 +113,25 @@ impl SplitTri {
         }
     }
 
-    fn append(&self, source: &BMesh, out: &mut BMesh) -> Result<()> {
+    fn append(&self, source: &BMesh, tags_idx: &SourceTagIndex<'_>, out: &mut BMesh) -> Result<()> {
         let face = source.face(self.source).unwrap();
         let verts = self.p.map(|p| out.add_vert(p));
         let fid = out.add_face(&verts, Some(&self.corners), face.material, face.smooth)?;
-        for tag in source.tags_of_face(self.source) {
-            out.tag_faces(&tag, &[fid]);
+        if let Some(ftags) = tags_idx.face_tags.get(self.source.0 as usize) {
+            for &tag in ftags {
+                out.tag_faces(tag, &[fid]);
+            }
         }
-        for (tag, ids) in &source.vert_tags {
+        if !tags_idx.vert_tags.is_empty() {
             for &id in &face.verts {
-                if ids.contains(&id) {
-                    for (i, p) in self.p.iter().enumerate() {
-                        if (*p - source.pos(id)).length() <= WELD {
+                let vtags = &tags_idx.vert_tags[id.0 as usize];
+                if vtags.is_empty() {
+                    continue;
+                }
+                let sp = source.pos(id);
+                for (i, p) in self.p.iter().enumerate() {
+                    if (*p - sp).length() <= WELD {
+                        for &tag in vtags {
                             out.tag_verts(tag, &[verts[i]]);
                         }
                     }
@@ -92,9 +142,8 @@ impl SplitTri {
         // interior diagonal introduced by triangulation.
         for eid in source.face_edges(self.source) {
             let e = source.edge(eid).unwrap();
-            let tags =
-                source.edge_tags.iter().filter(|(_, ids)| ids.contains(&eid)).map(|(name, _)| name).collect::<Vec<_>>();
-            if !(e.sharp || e.seam || e.crease > 0.) && tags.is_empty() {
+            let etags: &[&str] = tags_idx.edge_tags.get(eid.0 as usize).map_or(&[], SmallVec::as_slice);
+            if !(e.sharp || e.seam || e.crease > 0.) && etags.is_empty() {
                 continue;
             }
             let [a, b] = e.verts.map(|id| source.pos(id));
@@ -111,7 +160,7 @@ impl SplitTri {
                     edge.sharp |= e.sharp;
                     edge.seam |= e.seam;
                     edge.crease = edge.crease.max(e.crease);
-                    for tag in &tags {
+                    for &tag in etags {
                         out.tag_edges(tag, &[id]);
                     }
                 }
@@ -136,14 +185,21 @@ pub fn boolean(a: &BMesh, b: &BMesh, op: BoolOp, quadrangulate_coplanar: bool) -
     let split_a = split_against(&tris_a, &bvh_b)?;
     let split_b = split_against(&tris_b, &bvh_a)?;
 
+    let kept_a: Vec<SplitTri> = split_a.into_par_iter().filter(|t| t.keep(&bvh_b, op, true)).collect();
+    let kept_b: Vec<SplitTri> = split_b
+        .into_par_iter()
+        .filter(|t| t.keep(&bvh_a, op, false))
+        .map(|t| if op == BoolOp::Difference { t.flipped() } else { t })
+        .collect();
+
+    let tags_a = SourceTagIndex::build(a);
+    let tags_b = SourceTagIndex::build(b);
     let mut out = BMesh::new();
-    for (tris, source, other, first) in [(split_a, a, &bvh_b, true), (split_b, b, &bvh_a, false)] {
-        for t in tris {
-            if t.keep(other, op, first) {
-                let tri = if !first && op == BoolOp::Difference { t.flipped() } else { t };
-                tri.append(source, &mut out)?;
-            }
-        }
+    for t in kept_a {
+        t.append(a, &tags_a, &mut out)?;
+    }
+    for t in kept_b {
+        t.append(b, &tags_b, &mut out)?;
     }
 
     ops::merge_by_distance(&mut out, WELD);
@@ -176,70 +232,82 @@ fn extract_split_tris(mesh: &BMesh) -> Vec<SplitTri> {
 /// early triangle fan introduces arbitrary diagonals which are split again
 /// by every subsequent plane and can create slivers at the weld tolerance.
 fn split_against(tris: &[SplitTri], other_bvh: &TriBvh) -> Result<Vec<SplitTri>> {
-    let mut result = Vec::with_capacity(tris.len());
-    for &t in tris {
-        let tb = t.bounds();
-        let mut planes = Vec::new();
-        other_bvh.query_aabb(&tb, |idx| {
-            let other = &other_bvh.tris[idx];
-            if other.face_normal.length() > 1e-6 {
-                planes.push((other.p0, other.face_normal, other.bounds));
+    let per_tri: Result<Vec<Vec<SplitTri>>> = tris
+        .par_iter()
+        .map(|&t| {
+            let tb = t.bounds();
+            let mut planes = Vec::new();
+            other_bvh.query_aabb(&tb, |idx| {
+                let other = &other_bvh.tris[idx];
+                if other.face_normal.length() > 1e-6 {
+                    planes.push((other.p0, other.face_normal, other.bounds));
+                }
+            });
+            if planes.is_empty() {
+                return Ok(vec![t]);
             }
-        });
-        if planes.is_empty() {
-            result.push(t);
-            continue;
-        }
-        let mut work = vec![t.p.into_iter().zip(t.corners).collect::<Vec<_>>()];
-        for (origin, n, bounds) in planes {
-            let mut next = Vec::with_capacity(work.len());
+            let mut work = vec![t.p.into_iter().zip(t.corners).collect::<Vec<_>>()];
+            for (origin, n, bounds) in planes {
+                let mut next = Vec::with_capacity(work.len());
+                for poly in work {
+                    let mut region = Aabb::default();
+                    for &(p, _) in &poly {
+                        region.encapsulate_point(p);
+                    }
+                    if !aabb_overlaps(&region, &bounds) {
+                        next.push(poly);
+                        continue;
+                    }
+                    let dist = |p: Vec3| (p - origin).dot(n);
+                    let eps = PLANE_EPS;
+                    if !poly.iter().any(|&(p, _)| dist(p) > eps) || !poly.iter().any(|&(p, _)| dist(p) < -eps) {
+                        next.push(poly);
+                        continue;
+                    }
+                    let mut positive = Vec::new();
+                    let mut negative = Vec::new();
+                    for (i, &(p, a)) in poly.iter().enumerate() {
+                        let (q, b) = poly[(i + 1) % poly.len()];
+                        let (u, v) = (dist(p), dist(q));
+                        if u >= -eps {
+                            positive.push((p, a));
+                        }
+                        if u <= eps {
+                            negative.push((p, a));
+                        }
+                        if (u > eps && v < -eps) || (u < -eps && v > eps) {
+                            let alpha = u / (u - v);
+                            let intersection = (
+                                p + (q - p) * alpha,
+                                LoopData { uv: a.uv + (b.uv - a.uv) * alpha, uv1: a.uv1 + (b.uv1 - a.uv1) * alpha },
+                            );
+                            positive.push(intersection);
+                            negative.push(intersection);
+                        }
+                    }
+                    next.push(positive);
+                    next.push(negative);
+                }
+                work = next;
+                if work.len() > 8192 {
+                    return Err(ModelError::topology("Boolean fragmentation limit exceeded"));
+                }
+            }
+            let mut local = Vec::with_capacity(work.len());
             for poly in work {
-                let mut region = Aabb::default();
-                for &(p, _) in &poly {
-                    region.encapsulate_point(p);
-                }
-                if !aabb_overlaps(&region, &bounds) {
-                    next.push(poly);
-                    continue;
-                }
-                let dist = |p: Vec3| (p - origin).dot(n);
-                let eps = PLANE_EPS;
-                if !poly.iter().any(|&(p, _)| dist(p) > eps) || !poly.iter().any(|&(p, _)| dist(p) < -eps) {
-                    next.push(poly);
-                    continue;
-                }
-                let mut positive = Vec::new();
-                let mut negative = Vec::new();
-                for (i, &(p, a)) in poly.iter().enumerate() {
-                    let (q, b) = poly[(i + 1) % poly.len()];
-                    let (u, v) = (dist(p), dist(q));
-                    if u >= -eps {
-                        positive.push((p, a));
-                    }
-                    if u <= eps {
-                        negative.push((p, a));
-                    }
-                    if (u > eps && v < -eps) || (u < -eps && v > eps) {
-                        let alpha = u / (u - v);
-                        let intersection = (
-                            p + (q - p) * alpha,
-                            LoopData { uv: a.uv + (b.uv - a.uv) * alpha, uv1: a.uv1 + (b.uv1 - a.uv1) * alpha },
-                        );
-                        positive.push(intersection);
-                        negative.push(intersection);
-                    }
-                }
-                next.push(positive);
-                next.push(negative);
+                emit_fan(&poly, t.source, &mut local);
             }
-            work = next;
-            if work.len() > 8192 || result.len() > 1_000_000 {
-                return Err(ModelError::topology("Boolean fragmentation limit exceeded"));
-            }
-        }
-        for poly in work {
-            emit_fan(&poly, t.source, &mut result);
-        }
+            Ok(local)
+        })
+        .collect();
+    let chunks = per_tri?;
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    if total > 1_000_000 {
+        return Err(ModelError::topology("Boolean fragmentation limit exceeded"));
+    }
+    let mut result = Vec::with_capacity(total);
+    for chunk in chunks {
+        result.extend(chunk);
     }
     Ok(result)
 }
@@ -340,6 +408,10 @@ fn matching_uv(a: LoopData, b: LoopData) -> bool {
 
 /// Three-ray majority vote parity check avoids grazing-edge misclassification on axis-aligned boxes.
 fn robust_inside(bvh: &TriBvh, p: Vec3) -> bool {
+    let bb = bvh.bounds();
+    if p.x < bb.min.x || p.x > bb.max.x || p.y < bb.min.y || p.y > bb.max.y || p.z < bb.min.z || p.z > bb.max.z {
+        return false;
+    }
     let dirs = [
         Vec3::new(0.731_21, 0.489_17, 0.475_31).normalize(),
         Vec3::new(-0.371_39, 0.812_41, 0.449_72).normalize(),

@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_2, PI};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use zengine_core::FastMap;
 use zengine_math::Vec3;
 
 use crate::bmesh::{BMesh, VertId};
@@ -183,8 +185,8 @@ pub fn quad_remesh_with_polylines(mesh: &BMesh, opts: &QuadRemeshOpts, guide_pol
         }
         base
     } else {
-        remesh::voxel_remesh(
-            mesh,
+        remesh::voxel_remesh_with_bvh(
+            &bvh,
             &VoxelRemeshOpts {
                 voxel_size: target_edge,
                 smooth_union_k: 0.0,
@@ -199,16 +201,23 @@ pub fn quad_remesh_with_polylines(mesh: &BMesh, opts: &QuadRemeshOpts, guide_pol
         return Err(ModelError::invalid("quad_remesh produced an empty base mesh"));
     }
 
-    // Project all base vertices tightly onto the source surface before feature classification.
-    for v in out.vert_ids().collect::<Vec<_>>() {
-        let p = out.pos(v);
-        if let Some(hit) = bvh.closest_point(p) {
-            out.vert_mut(v).unwrap().pos = hit.position;
+    // Project all base vertices tightly onto the source surface in parallel before feature classification.
+    let init_alive: Vec<VertId> = out.vert_ids().collect();
+    let init_projected: Vec<Option<Vec3>> =
+        init_alive.par_iter().map(|&v| bvh.closest_point(out.pos(v)).map(|h| h.position)).collect();
+    for (&v, proj) in init_alive.iter().zip(init_projected) {
+        if let Some(p) = proj {
+            out.vert_mut(v).unwrap().pos = p;
         }
     }
 
+    // Spatial grids eliminate O(V*S) and O(V*G) linear scans against sharp edges and guide polylines.
+    let sharp_grid = SegmentGrid::from_sharp(&sharp_segs, (0.75 * target_edge).max(1e-4));
+    let guide_segs = flatten_guide_segments(guide_polylines);
+    let guide_grid = SegmentGrid::from_guides(&guide_segs, (1.5 * target_edge).max(1e-4));
+
     // 3. Classify corners and sharp-edge vertices.
-    let mut constraints = classify_features(&mut out, &sharp_segs, &corners, target_edge);
+    let mut constraints = classify_features(&mut out, &sharp_segs, &sharp_grid, &corners, target_edge);
 
     // 4. Compute 4-RoSy direction field on the quad mesh.
     let n_slots = out.vert_slots();
@@ -219,7 +228,9 @@ pub fn quad_remesh_with_polylines(mesh: &BMesh, opts: &QuadRemeshOpts, guide_pol
         &out,
         &bvh,
         &sharp_segs,
-        guide_polylines,
+        &sharp_grid,
+        &guide_segs,
+        &guide_grid,
         target_edge,
         &mut normals,
         &mut field_u,
@@ -236,7 +247,9 @@ pub fn quad_remesh_with_polylines(mesh: &BMesh, opts: &QuadRemeshOpts, guide_pol
                 &out,
                 &bvh,
                 &sharp_segs,
-                guide_polylines,
+                &sharp_grid,
+                &guide_segs,
+                &guide_grid,
                 target_edge,
                 &mut normals,
                 &mut field_u,
@@ -287,8 +300,11 @@ pub fn quad_remesh_with_polylines(mesh: &BMesh, opts: &QuadRemeshOpts, guide_pol
                         slide
                     };
                     let cand = p + clamped_slide;
-                    // Re-snap to the nearest sharp segment (allows sliding across connected segments).
-                    if let Some((best_idx, snapped, _)) = nearest_sharp_segment(cand, &sharp_segs)
+                    // Re-snap to the nearest sharp segment via spatial grid (bounded by slide step + margin).
+                    let nearest = sharp_grid
+                        .nearest_sharp(cand, &sharp_segs, 0.5 * target_edge + 1e-4)
+                        .or_else(|| nearest_sharp_segment(cand, &sharp_segs));
+                    if let Some((best_idx, snapped, _)) = nearest
                         && move_preserves_faces(&out, v, snapped, &face_normals, min_area)
                     {
                         out.vert_mut(v).unwrap().pos = snapped;
@@ -362,11 +378,12 @@ pub fn quad_remesh_with_polylines(mesh: &BMesh, opts: &QuadRemeshOpts, guide_pol
                     }
                     let cand = p + delta;
 
-                    // Project back onto source surface.
-                    let projected = bvh.closest_point(cand).map_or(cand, |h| h.position);
+                    // Project back onto source surface (reuse `hit.normal` from the single BVH query).
+                    let proj_hit = bvh.closest_point(cand);
+                    let projected = proj_hit.map_or(cand, |h| h.position);
                     if move_preserves_faces(&out, v, projected, &face_normals, min_area) {
                         out.vert_mut(v).unwrap().pos = projected;
-                        if let Some(hit) = bvh.closest_point(projected) {
+                        if let Some(hit) = proj_hit {
                             normals[vi] = hit.normal;
                         }
                     }
@@ -375,24 +392,25 @@ pub fn quad_remesh_with_polylines(mesh: &BMesh, opts: &QuadRemeshOpts, guide_pol
         }
     }
 
-    // 6. Final tight projection pass for exact surface/feature fidelity.
-    for v in out.vert_ids().collect::<Vec<_>>() {
-        let vi = v.0 as usize;
-        match constraints[vi] {
-            VertConstraint::Corner(c) => {
-                out.vert_mut(v).unwrap().pos = c;
-            }
-            VertConstraint::SharpEdge(seg_idx) => {
-                let p = out.pos(v);
-                let (snapped, _) = closest_point_on_segment(p, sharp_segs[seg_idx].a, sharp_segs[seg_idx].b);
-                out.vert_mut(v).unwrap().pos = snapped;
-            }
-            VertConstraint::Free => {
-                let p = out.pos(v);
-                if let Some(hit) = bvh.closest_point(p) {
-                    out.vert_mut(v).unwrap().pos = hit.position;
+    // 6. Final tight projection pass in parallel for exact surface/feature fidelity.
+    let final_alive: Vec<VertId> = out.vert_ids().collect();
+    let final_pos: Vec<Option<Vec3>> = final_alive
+        .par_iter()
+        .map(|&v| {
+            let vi = v.0 as usize;
+            match constraints[vi] {
+                VertConstraint::Corner(c) => Some(c),
+                VertConstraint::SharpEdge(seg_idx) => {
+                    let p = out.pos(v);
+                    Some(closest_point_on_segment(p, sharp_segs[seg_idx].a, sharp_segs[seg_idx].b).0)
                 }
+                VertConstraint::Free => bvh.closest_point(out.pos(v)).map(|h| h.position),
             }
+        })
+        .collect();
+    for (&v, pos) in final_alive.iter().zip(final_pos) {
+        if let Some(p) = pos {
+            out.vert_mut(v).unwrap().pos = p;
         }
     }
 
@@ -450,9 +468,130 @@ fn extract_features(mesh: &BMesh, sharp_angle_deg: f32) -> (Vec<SharpSegment>, V
     (segs, corners)
 }
 
+#[derive(Clone, Copy)]
+struct GuideSegment {
+    a: Vec3,
+    b: Vec3,
+    dir: Vec3,
+}
+
+fn flatten_guide_segments(polylines: &[Vec<Vec3>]) -> Vec<GuideSegment> {
+    let mut out = Vec::new();
+    for poly in polylines {
+        for win in poly.windows(2) {
+            let ab = win[1] - win[0];
+            let len = ab.length();
+            if len >= 1e-6 {
+                out.push(GuideSegment { a: win[0], b: win[1], dir: ab / len });
+            }
+        }
+    }
+    out
+}
+
+/// Uniform spatial hash grid over line segments for O(1) bounded nearest-segment queries.
+struct SegmentGrid {
+    inv_cell: f32,
+    cells: FastMap<(i32, i32, i32), Vec<usize>>,
+}
+
+impl SegmentGrid {
+    fn from_sharp(segs: &[SharpSegment], cell_size: f32) -> Self {
+        let inv_cell = 1.0 / cell_size.max(1e-4);
+        let mut cells: FastMap<(i32, i32, i32), Vec<usize>> = FastMap::default();
+        for (i, s) in segs.iter().enumerate() {
+            if s.len < 1e-6 {
+                continue;
+            }
+            Self::insert_segment(&mut cells, inv_cell, s.a, s.b, i);
+        }
+        Self { inv_cell, cells }
+    }
+
+    fn from_guides(segs: &[GuideSegment], cell_size: f32) -> Self {
+        let inv_cell = 1.0 / cell_size.max(1e-4);
+        let mut cells: FastMap<(i32, i32, i32), Vec<usize>> = FastMap::default();
+        for (i, s) in segs.iter().enumerate() {
+            Self::insert_segment(&mut cells, inv_cell, s.a, s.b, i);
+        }
+        Self { inv_cell, cells }
+    }
+
+    fn insert_segment(cells: &mut FastMap<(i32, i32, i32), Vec<usize>>, inv_cell: f32, a: Vec3, b: Vec3, idx: usize) {
+        let mn = a.min(b);
+        let mx = a.max(b);
+        let x0 = (mn.x * inv_cell).floor() as i32;
+        let y0 = (mn.y * inv_cell).floor() as i32;
+        let z0 = (mn.z * inv_cell).floor() as i32;
+        let x1 = (mx.x * inv_cell).floor() as i32;
+        let y1 = (mx.y * inv_cell).floor() as i32;
+        let z1 = (mx.z * inv_cell).floor() as i32;
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    cells.entry((x, y, z)).or_default().push(idx);
+                }
+            }
+        }
+    }
+
+    fn nearest_sharp(&self, p: Vec3, segs: &[SharpSegment], max_dist: f32) -> Option<(usize, Vec3, f32)> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let r = (max_dist * self.inv_cell).ceil() as i32;
+        let cx = (p.x * self.inv_cell).floor() as i32;
+        let cy = (p.y * self.inv_cell).floor() as i32;
+        let cz = (p.z * self.inv_cell).floor() as i32;
+        let mut best: Option<(usize, Vec3, f32)> = None;
+        for dz in -r..=r {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let Some(bucket) = self.cells.get(&(cx + dx, cy + dy, cz + dz)) else { continue };
+                    for &i in bucket {
+                        let seg = &segs[i];
+                        let (q, dist) = closest_point_on_segment(p, seg.a, seg.b);
+                        if dist <= max_dist && best.is_none_or(|(_, _, bd)| dist < bd) {
+                            best = Some((i, q, dist));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn nearest_guide(&self, p: Vec3, segs: &[GuideSegment], max_dist: f32) -> Option<(Vec3, f32)> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let r = (max_dist * self.inv_cell).ceil() as i32;
+        let cx = (p.x * self.inv_cell).floor() as i32;
+        let cy = (p.y * self.inv_cell).floor() as i32;
+        let cz = (p.z * self.inv_cell).floor() as i32;
+        let mut best: Option<(Vec3, f32)> = None;
+        for dz in -r..=r {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let Some(bucket) = self.cells.get(&(cx + dx, cy + dy, cz + dz)) else { continue };
+                    for &i in bucket {
+                        let seg = &segs[i];
+                        let (_, dist) = closest_point_on_segment(p, seg.a, seg.b);
+                        if dist <= max_dist && best.is_none_or(|(_, bd)| dist < bd) {
+                            best = Some((seg.dir, dist));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 fn classify_features(
     mesh: &mut BMesh,
     sharp_segs: &[SharpSegment],
+    sharp_grid: &SegmentGrid,
     corners: &[Vec3],
     target_edge: f32,
 ) -> Vec<VertConstraint> {
@@ -464,27 +603,49 @@ fn classify_features(
 
     let alive: Vec<VertId> = mesh.vert_ids().collect();
 
-    // 1. Pin each source corner to the closest unclaimed mesh vertex within 1.25 * target_edge.
-    let corner_radius_sq = (1.25 * target_edge) * (1.25 * target_edge);
-    for &c in corners {
-        let mut best: Option<(VertId, f32)> = None;
+    // 1. Pin each source corner to the closest unclaimed mesh vertex within 1.25 * target_edge
+    // using a spatial hash grid (avoids O(C * V) scans).
+    let corner_radius = 1.25 * target_edge;
+    let corner_radius_sq = corner_radius * corner_radius;
+    if !corners.is_empty() {
+        let inv_cell = 1.0 / corner_radius.max(1e-4);
+        let mut vert_cells: FastMap<(i32, i32, i32), Vec<VertId>> = FastMap::default();
         for &v in &alive {
-            if !matches!(constraints[v.0 as usize], VertConstraint::Free) {
-                continue;
-            }
-            let d = mesh.pos(v) - c;
-            let dsq = d.dot(d);
-            if dsq <= corner_radius_sq && best.is_none_or(|(_, bsq)| dsq < bsq) {
-                best = Some((v, dsq));
-            }
+            let p = mesh.pos(v);
+            let key =
+                ((p.x * inv_cell).floor() as i32, (p.y * inv_cell).floor() as i32, (p.z * inv_cell).floor() as i32);
+            vert_cells.entry(key).or_default().push(v);
         }
-        if let Some((vid, _)) = best {
-            constraints[vid.0 as usize] = VertConstraint::Corner(c);
-            mesh.vert_mut(vid).unwrap().pos = c;
+        for &c in corners {
+            let cx = (c.x * inv_cell).floor() as i32;
+            let cy = (c.y * inv_cell).floor() as i32;
+            let cz = (c.z * inv_cell).floor() as i32;
+            let mut best: Option<(VertId, f32)> = None;
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let Some(bucket) = vert_cells.get(&(cx + dx, cy + dy, cz + dz)) else { continue };
+                        for &v in bucket {
+                            if !matches!(constraints[v.0 as usize], VertConstraint::Free) {
+                                continue;
+                            }
+                            let d = mesh.pos(v) - c;
+                            let dsq = d.dot(d);
+                            if dsq <= corner_radius_sq && best.is_none_or(|(_, bsq)| dsq < bsq) {
+                                best = Some((v, dsq));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((vid, _)) = best {
+                constraints[vid.0 as usize] = VertConstraint::Corner(c);
+                mesh.vert_mut(vid).unwrap().pos = c;
+            }
         }
     }
 
-    // 2. Snap non-corner vertices near sharp edges onto the sharp segment.
+    // 2. Snap non-corner vertices near sharp edges onto the sharp segment via spatial grid.
     let face_normals: Vec<Vec3> = (0..mesh.face_slots()).map(|i| mesh.face_normal(crate::FaceId(i as u32))).collect();
     let snap_radius = 0.45 * target_edge;
     let min_area = 1e-5 * target_edge * target_edge;
@@ -494,7 +655,7 @@ fn classify_features(
             continue;
         }
         let p = mesh.pos(v);
-        if let Some((seg_idx, snapped, dist)) = nearest_sharp_segment(p, sharp_segs)
+        if let Some((seg_idx, snapped, dist)) = sharp_grid.nearest_sharp(p, sharp_segs, snap_radius)
             && dist < snap_radius
             && move_preserves_faces(mesh, v, snapped, &face_normals, min_area)
         {
@@ -511,7 +672,9 @@ fn compute_rosy_field(
     mesh: &BMesh,
     bvh: &TriBvh,
     sharp_segs: &[SharpSegment],
-    guide_polylines: &[Vec<Vec3>],
+    sharp_grid: &SegmentGrid,
+    guide_segs: &[GuideSegment],
+    guide_grid: &SegmentGrid,
     target_edge: f32,
     normals: &mut [Vec3],
     field_u: &mut [Vec3],
@@ -526,19 +689,25 @@ fn compute_rosy_field(
 
     let alive: Vec<VertId> = mesh.vert_ids().collect();
 
-    // 1. Sample exact surface normals from source BVH and build local tangent bases.
-    for &v in &alive {
-        let vi = v.0 as usize;
-        let p = mesh.pos(v);
-        let n = bvh
-            .closest_point(p)
-            .map(|h| h.normal)
-            .filter(|n| n.length() > 1e-5)
-            .unwrap_or_else(|| {
-                let vn = mesh.vert_normal(v);
-                if vn.length() > 1e-5 { vn } else { Vec3::UP }
-            })
-            .normalize();
+    // 1. Sample exact surface normals from source BVH in parallel and build local tangent bases.
+    let sampled_normals: Vec<(usize, Vec3)> = alive
+        .par_iter()
+        .map(|&v| {
+            let vi = v.0 as usize;
+            let p = mesh.pos(v);
+            let n = bvh
+                .closest_point(p)
+                .map(|h| h.normal)
+                .filter(|n| n.length() > 1e-5)
+                .unwrap_or_else(|| {
+                    let vn = mesh.vert_normal(v);
+                    if vn.length() > 1e-5 { vn } else { Vec3::UP }
+                })
+                .normalize();
+            (vi, n)
+        })
+        .collect();
+    for (vi, n) in sampled_normals {
         normals[vi] = n;
         let (b1, b2) = tangent_basis(n);
         e1[vi] = b1;
@@ -596,13 +765,13 @@ fn compute_rosy_field(
         }
     }
 
-    // 3. Hard constraints from sharp edges.
+    // 3. Hard constraints from sharp edges via spatial grid.
     let sharp_infl = 0.75 * target_edge;
     if !sharp_segs.is_empty() {
         for &v in &alive {
             let vi = v.0 as usize;
             let p = mesh.pos(v);
-            if let Some((seg_idx, _, dist)) = nearest_sharp_segment(p, sharp_segs)
+            if let Some((seg_idx, _, dist)) = sharp_grid.nearest_sharp(p, sharp_segs, sharp_infl)
                 && dist < sharp_infl
             {
                 let d = sharp_segs[seg_idx].dir;
@@ -617,13 +786,13 @@ fn compute_rosy_field(
         }
     }
 
-    // 4. Hard constraints from user guides (highest priority).
+    // 4. Hard constraints from user guides via spatial grid (highest priority).
     let guide_infl = 1.5 * target_edge;
-    if !guide_polylines.is_empty() {
+    if !guide_segs.is_empty() {
         for &v in &alive {
             let vi = v.0 as usize;
             let p = mesh.pos(v);
-            if let Some((tangent, dist)) = nearest_guide_tangent(p, guide_polylines)
+            if let Some((tangent, dist)) = guide_grid.nearest_guide(p, guide_segs, guide_infl)
                 && dist < guide_infl
             {
                 let n = normals[vi];
@@ -750,24 +919,6 @@ fn nearest_sharp_segment(p: Vec3, segs: &[SharpSegment]) -> Option<(usize, Vec3,
         let (q, dist) = closest_point_on_segment(p, seg.a, seg.b);
         if best.is_none_or(|(_, _, bd)| dist < bd) {
             best = Some((i, q, dist));
-        }
-    }
-    best
-}
-
-fn nearest_guide_tangent(p: Vec3, polylines: &[Vec<Vec3>]) -> Option<(Vec3, f32)> {
-    let mut best: Option<(Vec3, f32)> = None;
-    for poly in polylines {
-        for win in poly.windows(2) {
-            let ab = win[1] - win[0];
-            let len = ab.length();
-            if len < 1e-6 {
-                continue;
-            }
-            let (_, dist) = closest_point_on_segment(p, win[0], win[1]);
-            if best.is_none_or(|(_, bd)| dist < bd) {
-                best = Some((ab / len, dist));
-            }
         }
     }
     best

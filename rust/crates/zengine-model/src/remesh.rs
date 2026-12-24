@@ -2,8 +2,8 @@
 //! produces a 100%-quad, watertight, manifold sculpt base from arbitrary overlapping meshes or limbs,
 //! with optional polynomial smooth-union blending and post-remesh Taubin smoothing / surface projection.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use zengine_core::FastMap;
 use zengine_math::{Aabb, Vec3};
 
 use crate::bmesh::{BMesh, VertId};
@@ -12,6 +12,9 @@ use crate::ops;
 use crate::primitives::add_oriented_face;
 use crate::sculpt::{self, SculptOp, ShrinkwrapMode, ShrinkwrapOpts};
 use crate::{ModelError, Result};
+
+const PARITY_DIR_RAW: [f32; 3] = [0.731_21, 0.489_17, 0.475_31];
+const NO_VERT: VertId = VertId(u32::MAX);
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct VoxelRemeshOpts {
@@ -53,12 +56,23 @@ fn default_max_res() -> usize {
     128
 }
 
-/// Remeshes a single `BMesh` into a uniform all-quad manifold mesh via SDF + Surface Nets.
+/// Remeshes a single `BMesh` into a uniform all-quad manifold mesh via narrow-band SDF + Surface Nets.
 pub fn voxel_remesh(mesh: &BMesh, opts: &VoxelRemeshOpts) -> Result<BMesh> {
     voxel_remesh_many(&[mesh], opts)
 }
 
-/// Fuses one or more meshes via (optionally smooth) SDF union + Surface Nets into one watertight quad mesh.
+/// Remeshes a single mesh reusing an already-built `TriBvh` (avoids double BVH build in `quad_remesh`).
+pub(crate) fn voxel_remesh_with_bvh(bvh: &TriBvh, opts: &VoxelRemeshOpts) -> Result<BMesh> {
+    if bvh.is_empty() {
+        return Err(ModelError::invalid("voxel_remesh requires at least one non-empty mesh"));
+    }
+    if opts.voxel_size <= 1e-5 {
+        return Err(ModelError::invalid("voxel_size must be > 1e-5"));
+    }
+    voxel_remesh_bvhs(&[bvh], opts)
+}
+
+/// Fuses one or more meshes via (optionally smooth) narrow-band SDF union + Surface Nets into one watertight quad mesh.
 pub fn voxel_remesh_many(meshes: &[&BMesh], opts: &VoxelRemeshOpts) -> Result<BMesh> {
     if meshes.is_empty() || meshes.iter().all(|m| m.face_count() == 0) {
         return Err(ModelError::invalid("voxel_remesh requires at least one non-empty mesh"));
@@ -68,31 +82,16 @@ pub fn voxel_remesh_many(meshes: &[&BMesh], opts: &VoxelRemeshOpts) -> Result<BM
     }
 
     let bvhs: Vec<TriBvh> = meshes.iter().filter(|m| m.face_count() > 0).map(|m| TriBvh::build(m)).collect();
-    let mut bb = Aabb::default();
-    for b in &bvhs {
-        bb.encapsulate_point(b.bounds().min);
-        bb.encapsulate_point(b.bounds().max);
-    }
-
-    let mut out = extract_surface(bb, opts, |p| {
-        let mut d = bvhs[0].signed_distance(p);
-        for bvh in &bvhs[1..] {
-            let db = bvh.signed_distance(p);
-            d = if opts.smooth_union_k > 1e-6 { smooth_min(d, db, opts.smooth_union_k) } else { d.min(db) };
-        }
-        d
-    })?;
-    if opts.project_to_source && opts.smooth_union_k <= 1e-6 && bvhs.len() == 1 && out.vert_count() > 0 {
-        sculpt::shrinkwrap(
-            &mut out,
-            &bvhs[0],
-            &ShrinkwrapOpts { mode: ShrinkwrapMode::NearestSurface, offset: 0.0, blend: 0.85, mask_tag: None },
-        );
-    }
-    Ok(out)
+    let refs: Vec<&TriBvh> = bvhs.iter().collect();
+    voxel_remesh_bvhs(&refs, opts)
 }
 
-pub(crate) fn extract_surface(bb: Aabb, opts: &VoxelRemeshOpts, distance: impl Fn(Vec3) -> f32) -> Result<BMesh> {
+#[inline]
+fn point_in_aabb(p: Vec3, b: &Aabb) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y && p.z >= b.min.z && p.z <= b.max.z
+}
+
+fn grid_params(bb: Aabb, opts: &VoxelRemeshOpts) -> (Vec3, f32, usize, usize, usize) {
     let pad = opts.voxel_size * 2.5 + opts.smooth_union_k;
     let origin = bb.min - Vec3::ONE * pad;
     let extent = (bb.max + Vec3::ONE * pad) - origin;
@@ -105,32 +104,233 @@ pub(crate) fn extract_surface(bb: Aabb, opts: &VoxelRemeshOpts, distance: impl F
     let nx = ((extent.x / h).ceil() as usize + 1).clamp(3, max_r + 2);
     let ny = ((extent.y / h).ceil() as usize + 1).clamp(3, max_r + 2);
     let nz = ((extent.z / h).ceil() as usize + 1).clamp(3, max_r + 2);
+    (origin, h, nx, ny, nz)
+}
 
-    // 1. Sample SDF on grid vertices `(0..nx, 0..ny, 0..nz)`.
+fn voxel_remesh_bvhs(bvhs: &[&TriBvh], opts: &VoxelRemeshOpts) -> Result<BMesh> {
+    let mut bb = Aabb::default();
+    for b in bvhs {
+        bb.encapsulate_point(b.bounds().min);
+        bb.encapsulate_point(b.bounds().max);
+    }
+    let (origin, h, nx, ny, nz) = grid_params(bb, opts);
     let stride_y = nx;
     let stride_z = nx * ny;
-    let mut sdf = vec![0.0f32; nx * ny * nz];
-    for z in 0..nz {
-        for y in 0..ny {
-            for x in 0..nx {
-                let p = origin + Vec3::new(x as f32 * h, y as f32 * h, z as f32 * h);
-                sdf[x + y * stride_y + z * stride_z] = distance(p);
+    let total = nx * ny * nz;
+
+    // 1. Mark narrow-band grid nodes within `band` of any triangle AABB so interior/exterior bulk
+    // voxels skip expensive unbounded BVH queries.
+    let band = h * 2.5 + opts.smooth_union_k;
+    let mut in_band = vec![false; total];
+    let to_min = |v: f32, o: f32, n: usize| -> usize {
+        let f = ((v - band - o) / h).floor();
+        if f <= 0.0 { 0 } else { (f as usize).min(n - 1) }
+    };
+    let to_max = |v: f32, o: f32, n: usize| -> usize {
+        let f = ((v + band - o) / h).ceil();
+        if f <= 0.0 { 0 } else { (f as usize).min(n - 1) }
+    };
+    for bvh in bvhs {
+        for tr in &bvh.tris {
+            let x0 = to_min(tr.bounds.min.x, origin.x, nx);
+            let x1 = to_max(tr.bounds.max.x, origin.x, nx);
+            let y0 = to_min(tr.bounds.min.y, origin.y, ny);
+            let y1 = to_max(tr.bounds.max.y, origin.y, ny);
+            let z0 = to_min(tr.bounds.min.z, origin.z, nz);
+            let z1 = to_max(tr.bounds.max.z, origin.z, nz);
+            for z in z0..=z1 {
+                let zoff = z * stride_z;
+                for y in y0..=y1 {
+                    let yoff = zoff + y * stride_y;
+                    in_band[yoff + x0..=yoff + x1].fill(true);
+                }
             }
         }
     }
+
+    // 2. Evaluate bounded signed distance in parallel across Z slices only inside the narrow band.
+    let parity_dir = Vec3::new(PARITY_DIR_RAW[0], PARITY_DIR_RAW[1], PARITY_DIR_RAW[2]).normalize();
+    let far = band + h;
+    let single = bvhs.len() == 1;
+    let smooth_k = opts.smooth_union_k;
+    let mut sdf = vec![f32::NAN; total];
+    sdf.par_chunks_mut(stride_z).enumerate().for_each(|(z, slice)| {
+        let pz = origin.z + z as f32 * h;
+        let band_slice = &in_band[z * stride_z..(z + 1) * stride_z];
+        for y in 0..ny {
+            let py = origin.y + y as f32 * h;
+            let row = y * stride_y;
+            for x in 0..nx {
+                if !band_slice[row + x] {
+                    continue;
+                }
+                let p = Vec3::new(origin.x + x as f32 * h, py, pz);
+                if single {
+                    let bvh = bvhs[0];
+                    if let Some(hit) = bvh.closest_point_within(p, band) {
+                        let dist = hit.dist_sq.sqrt();
+                        let inside = point_in_aabb(p, &bvh.bounds()) && bvh.ray_parity_inside(p, parity_dir);
+                        slice[row + x] = if inside { -dist } else { dist };
+                    }
+                } else {
+                    let eval_one = |bvh: &TriBvh| -> f32 {
+                        let bbb = bvh.bounds();
+                        if let Some(hit) = bvh.closest_point_within(p, band) {
+                            let dist = hit.dist_sq.sqrt();
+                            let inside = point_in_aabb(p, &bbb) && bvh.ray_parity_inside(p, parity_dir);
+                            if inside { -dist } else { dist }
+                        } else if point_in_aabb(p, &bbb) && bvh.ray_parity_inside(p, parity_dir) {
+                            -far
+                        } else {
+                            far
+                        }
+                    };
+                    let mut d = eval_one(bvhs[0]);
+                    for bvh in &bvhs[1..] {
+                        let db = eval_one(bvh);
+                        d = if smooth_k > 1e-6 { smooth_min(d, db, smooth_k) } else { d.min(db) };
+                    }
+                    slice[row + x] = d;
+                }
+            }
+        }
+    });
+
+    // 3. Propagate exact exterior/interior sign across all non-band bulk nodes via flood-fill.
+    // Every non-band node is at distance > band >= 2.5*h from the surface, so any 6-neighbor inside
+    // the band is at distance > 1.5*h and strictly shares the same sign.
+    let mut stack: Vec<usize> = Vec::new();
+    for z in 0..nz {
+        let z_border = z == 0 || z + 1 == nz;
+        let zoff = z * stride_z;
+        for y in 0..ny {
+            let y_border = z_border || y == 0 || y + 1 == ny;
+            let row = zoff + y * stride_y;
+            for x in 0..nx {
+                let idx = row + x;
+                if !sdf[idx].is_nan() {
+                    continue;
+                }
+                if y_border || x == 0 || x + 1 == nx {
+                    sdf[idx] = far;
+                    stack.push(idx);
+                    continue;
+                }
+                let mut seeded = None;
+                for nidx in [idx - 1, idx + 1, idx - stride_y, idx + stride_y, idx - stride_z, idx + stride_z] {
+                    let v = sdf[nidx];
+                    if !v.is_nan() {
+                        seeded = Some(if v < 0.0 { -far } else { far });
+                        break;
+                    }
+                }
+                if let Some(val) = seeded {
+                    sdf[idx] = val;
+                    stack.push(idx);
+                }
+            }
+        }
+    }
+    while let Some(idx) = stack.pop() {
+        let val = sdf[idx];
+        let x = idx % nx;
+        let y = (idx / stride_y) % ny;
+        let z = idx / stride_z;
+        if x > 0 && sdf[idx - 1].is_nan() {
+            sdf[idx - 1] = val;
+            stack.push(idx - 1);
+        }
+        if x + 1 < nx && sdf[idx + 1].is_nan() {
+            sdf[idx + 1] = val;
+            stack.push(idx + 1);
+        }
+        if y > 0 && sdf[idx - stride_y].is_nan() {
+            sdf[idx - stride_y] = val;
+            stack.push(idx - stride_y);
+        }
+        if y + 1 < ny && sdf[idx + stride_y].is_nan() {
+            sdf[idx + stride_y] = val;
+            stack.push(idx + stride_y);
+        }
+        if z > 0 && sdf[idx - stride_z].is_nan() {
+            sdf[idx - stride_z] = val;
+            stack.push(idx - stride_z);
+        }
+        if z + 1 < nz && sdf[idx + stride_z].is_nan() {
+            sdf[idx + stride_z] = val;
+            stack.push(idx + stride_z);
+        }
+    }
+    for v in &mut sdf {
+        if v.is_nan() {
+            *v = far;
+        }
+    }
+
+    let mut out = extract_surface_from_sdf(origin, h, nx, ny, nz, sdf, opts)?;
+    if opts.project_to_source && opts.smooth_union_k <= 1e-6 && bvhs.len() == 1 && out.vert_count() > 0 {
+        sculpt::shrinkwrap(
+            &mut out,
+            bvhs[0],
+            &ShrinkwrapOpts { mode: ShrinkwrapMode::NearestSurface, offset: 0.0, blend: 0.85, mask_tag: None },
+        );
+    }
+    Ok(out)
+}
+
+pub(crate) fn extract_surface(
+    bb: Aabb,
+    opts: &VoxelRemeshOpts,
+    distance: impl Fn(Vec3) -> f32 + Sync,
+) -> Result<BMesh> {
+    let (origin, h, nx, ny, nz) = grid_params(bb, opts);
+    let stride_y = nx;
+    let stride_z = nx * ny;
+    let mut sdf = vec![0.0f32; nx * ny * nz];
+    sdf.par_chunks_mut(stride_z).enumerate().for_each(|(z, slice)| {
+        let pz = origin.z + z as f32 * h;
+        for y in 0..ny {
+            let py = origin.y + y as f32 * h;
+            let row = y * stride_y;
+            for x in 0..nx {
+                let p = Vec3::new(origin.x + x as f32 * h, py, pz);
+                slice[row + x] = distance(p);
+            }
+        }
+    });
+    extract_surface_from_sdf(origin, h, nx, ny, nz, sdf, opts)
+}
+
+fn extract_surface_from_sdf(
+    origin: Vec3,
+    h: f32,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    mut sdf: Vec<f32>,
+    opts: &VoxelRemeshOpts,
+) -> Result<BMesh> {
+    let stride_y = nx;
+    let stride_z = nx * ny;
 
     resolve_saddles(&mut sdf, nx, ny, nz, h);
     let at = |x: usize, y: usize, z: usize| sdf[x + y * stride_y + z * stride_z];
 
     // 2. Surface Nets vertex placement: one vertex per active voxel cell straddling iso-level 0.
+    // Flat dense cell array avoids hashing millions of `(x, y, z)` keys.
     let mut out = BMesh::new();
-    let mut cell_vert: FastMap<(usize, usize, usize), VertId> = FastMap::default();
+    let cnx = nx - 1;
+    let cny = ny - 1;
+    let cnz = nz - 1;
+    let cstride_z = cnx * cny;
+    let mut cell_vert = vec![NO_VERT; cnx * cny * cnz];
+    let cell_idx = |x: usize, y: usize, z: usize| x + y * cnx + z * cstride_z;
     const CUBE_EDGES: [(usize, usize); 12] =
         [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
 
-    for z in 0..nz - 1 {
-        for y in 0..ny - 1 {
-            for x in 0..nx - 1 {
+    for z in 0..cnz {
+        for y in 0..cny {
+            for x in 0..cnx {
                 let vals = [
                     at(x, y, z),
                     at(x + 1, y, z),
@@ -175,10 +375,15 @@ pub(crate) fn extract_surface(bb: Aabb, opts: &VoxelRemeshOpts, distance: impl F
                 let world =
                     origin + Vec3::new((x as f32 + local.x) * h, (y as f32 + local.y) * h, (z as f32 + local.z) * h);
                 let vid = out.add_vert(world);
-                cell_vert.insert((x, y, z), vid);
+                cell_vert[cell_idx(x, y, z)] = vid;
             }
         }
     }
+
+    let get_cell = |x: usize, y: usize, z: usize| -> Option<VertId> {
+        let v = cell_vert[cell_idx(x, y, z)];
+        (v != NO_VERT).then_some(v)
+    };
 
     // 3. Emit 1 quad per interior grid edge that crosses 0, oriented from negative (inside) to positive (outside).
     for z in 1..nz - 1 {
@@ -189,12 +394,8 @@ pub(crate) fn extract_surface(bb: Aabb, opts: &VoxelRemeshOpts, distance: impl F
                 // Edge along +X: `(x,y,z) -> (x+1,y,z)` surrounded by 4 cells in YZ.
                 let dx = at(x + 1, y, z);
                 if (d0 < 0.0) != (dx < 0.0)
-                    && let (Some(&v0), Some(&v1), Some(&v2), Some(&v3)) = (
-                        cell_vert.get(&(x, y - 1, z - 1)),
-                        cell_vert.get(&(x, y, z - 1)),
-                        cell_vert.get(&(x, y, z)),
-                        cell_vert.get(&(x, y - 1, z)),
-                    )
+                    && let (Some(v0), Some(v1), Some(v2), Some(v3)) =
+                        (get_cell(x, y - 1, z - 1), get_cell(x, y, z - 1), get_cell(x, y, z), get_cell(x, y - 1, z))
                 {
                     let outward = if d0 < 0.0 { Vec3::RIGHT } else { -Vec3::RIGHT };
                     let _ = add_oriented_face(&mut out, &[v0, v1, v2, v3], &[Default::default(); 4], outward, 0, true);
@@ -203,12 +404,8 @@ pub(crate) fn extract_surface(bb: Aabb, opts: &VoxelRemeshOpts, distance: impl F
                 // Edge along +Y: `(x,y,z) -> (x,y+1,z)` surrounded by 4 cells in XZ.
                 let dy = at(x, y + 1, z);
                 if (d0 < 0.0) != (dy < 0.0)
-                    && let (Some(&v0), Some(&v1), Some(&v2), Some(&v3)) = (
-                        cell_vert.get(&(x - 1, y, z - 1)),
-                        cell_vert.get(&(x, y, z - 1)),
-                        cell_vert.get(&(x, y, z)),
-                        cell_vert.get(&(x - 1, y, z)),
-                    )
+                    && let (Some(v0), Some(v1), Some(v2), Some(v3)) =
+                        (get_cell(x - 1, y, z - 1), get_cell(x, y, z - 1), get_cell(x, y, z), get_cell(x - 1, y, z))
                 {
                     let outward = if d0 < 0.0 { Vec3::UP } else { -Vec3::UP };
                     let _ = add_oriented_face(&mut out, &[v0, v1, v2, v3], &[Default::default(); 4], outward, 0, true);
@@ -217,12 +414,8 @@ pub(crate) fn extract_surface(bb: Aabb, opts: &VoxelRemeshOpts, distance: impl F
                 // Edge along +Z: `(x,y,z) -> (x,y,z+1)` surrounded by 4 cells in XY.
                 let dz = at(x, y, z + 1);
                 if (d0 < 0.0) != (dz < 0.0)
-                    && let (Some(&v0), Some(&v1), Some(&v2), Some(&v3)) = (
-                        cell_vert.get(&(x - 1, y - 1, z)),
-                        cell_vert.get(&(x, y - 1, z)),
-                        cell_vert.get(&(x, y, z)),
-                        cell_vert.get(&(x - 1, y, z)),
-                    )
+                    && let (Some(v0), Some(v1), Some(v2), Some(v3)) =
+                        (get_cell(x - 1, y - 1, z), get_cell(x, y - 1, z), get_cell(x, y, z), get_cell(x - 1, y, z))
                 {
                     let outward = if d0 < 0.0 { Vec3::FORWARD } else { -Vec3::FORWARD };
                     let _ = add_oriented_face(&mut out, &[v0, v1, v2, v3], &[Default::default(); 4], outward, 0, true);

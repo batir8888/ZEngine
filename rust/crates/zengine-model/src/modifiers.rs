@@ -99,115 +99,144 @@ pub fn apply_catmull_clark(mesh: &BMesh, levels: u32, use_creases: bool) -> BMes
     cur
 }
 
+#[inline]
+fn add_weight(acc: &mut SmallVec<[(u16, f32); 8]>, bone: u16, weight: f32) {
+    if let Some((_, w)) = acc.iter_mut().find(|(b, _)| *b == bone) {
+        *w += weight;
+    } else {
+        acc.push((bone, weight));
+    }
+}
+
+fn finalize_weights(acc: &mut SmallVec<[(u16, f32); 8]>) -> Vec<(u16, f32)> {
+    if acc.is_empty() {
+        return Vec::new();
+    }
+    acc.retain(|x| x.1 > 1e-6);
+    acc.sort_unstable_by_key(|&(b, _)| b);
+    acc.iter().copied().collect()
+}
+
 pub(crate) fn catmull_clark_once(mesh: &BMesh, use_creases: bool) -> BMesh {
     if mesh.face_count() == 0 {
         return mesh.clone();
     }
 
-    // 1. Face points: centroid of each face (positions, weights, morphs, UVs).
-    let mut face_pt: FastMap<FaceId, Vec3> = FastMap::default();
-    let mut face_uv: FastMap<FaceId, LoopData> = FastMap::default();
-    let mut face_weights: FastMap<FaceId, Vec<(u16, f32)>> = FastMap::default();
-    let mut face_morphs: FastMap<FaceId, Vec<Vec3>> = FastMap::default();
-
+    const NO_VERT: VertId = VertId(u32::MAX);
+    let vslots = mesh.vert_slots();
+    let eslots = mesh.edge_slots();
+    let fslots = mesh.face_slots();
     let morph_count = mesh.morphs.len();
+
+    // 1. Face points: dense slot-indexed arrays avoid hash-table and per-face BTreeMap allocations.
+    let mut face_pt = vec![Vec3::ZERO; fslots];
+    let mut face_uv = vec![LoopData::default(); fslots];
+    let mut face_weights: Vec<Vec<(u16, f32)>> = vec![Vec::new(); fslots];
+    let mut face_morphs = vec![Vec3::ZERO; fslots * morph_count];
+    let mut w_acc: SmallVec<[(u16, f32); 8]> = SmallVec::new();
+
     for fid in mesh.face_ids() {
+        let fi = fid.0 as usize;
         let face = mesh.face(fid).unwrap();
         let inv = 1.0 / face.verts.len() as f32;
         let mut p = Vec3::ZERO;
         let mut uv = Vec2::default();
         let mut uv1 = Vec2::default();
-        let mut wmap: BTreeMap<u16, f32> = BTreeMap::new();
-        let mut md = vec![Vec3::ZERO; morph_count];
+        w_acc.clear();
+        let m_base = fi * morph_count;
         for (i, &vid) in face.verts.iter().enumerate() {
             let v = mesh.vert(vid).unwrap();
             p += v.pos * inv;
             uv = uv + face.loops[i].uv * inv;
             uv1 = uv1 + face.loops[i].uv1 * inv;
             for &(bone, bw) in &v.weights {
-                *wmap.entry(bone).or_insert(0.0) += bw * inv;
+                add_weight(&mut w_acc, bone, bw * inv);
             }
             for (mi, morph) in mesh.morphs.iter().enumerate() {
                 if let Some(&d) = morph.deltas.get(&vid) {
-                    md[mi] += d * inv;
+                    face_morphs[m_base + mi] += d * inv;
                 }
             }
         }
-        face_pt.insert(fid, p);
-        face_uv.insert(fid, LoopData { uv, uv1 });
-        face_weights.insert(fid, wmap.into_iter().filter(|&(_, w)| w > 1e-6).collect());
-        face_morphs.insert(fid, md);
+        face_pt[fi] = p;
+        face_uv[fi] = LoopData { uv, uv1 };
+        face_weights[fi] = finalize_weights(&mut w_acc);
     }
 
-    // 2. Edge points & edge midpoints.
-    let mut edge_pt: FastMap<EdgeId, Vec3> = FastMap::default();
-    let mut edge_mid: FastMap<EdgeId, Vec3> = FastMap::default();
-    let mut edge_sharpness: FastMap<EdgeId, f32> = FastMap::default();
-    let mut edge_weights: FastMap<EdgeId, Vec<(u16, f32)>> = FastMap::default();
-    let mut edge_morphs: FastMap<EdgeId, Vec<Vec3>> = FastMap::default();
+    // 2. Edge points & edge midpoints (dense slot-indexed).
+    let mut edge_pt = vec![Vec3::ZERO; eslots];
+    let mut edge_mid = vec![Vec3::ZERO; eslots];
+    let mut edge_sharpness = vec![0.0f32; eslots];
+    let mut edge_weights: Vec<Vec<(u16, f32)>> = vec![Vec::new(); eslots];
+    let mut edge_morphs = vec![Vec3::ZERO; eslots * morph_count];
 
     for eid in mesh.edge_ids() {
+        let ei = eid.0 as usize;
         let e = mesh.edge(eid).unwrap();
         let (v0, v1) = (e.verts[0], e.verts[1]);
-        let mid = (mesh.pos(v0) + mesh.pos(v1)) * 0.5;
-        edge_mid.insert(eid, mid);
+        let p0 = mesh.pos(v0);
+        let p1 = mesh.pos(v1);
+        let mid = (p0 + p1) * 0.5;
+        edge_mid[ei] = mid;
 
         let ef = mesh.edge_faces(eid);
         let is_bnd = ef.len() != 2;
         let crease = if use_creases { e.crease.clamp(0.0, 1.0) } else { 0.0 };
         let sharp_w = if is_bnd { 1.0 } else { crease };
-        edge_sharpness.insert(eid, sharp_w);
+        edge_sharpness[ei] = sharp_w;
 
         let smooth_p =
-            if ef.len() == 2 { (mesh.pos(v0) + mesh.pos(v1) + face_pt[&ef[0]] + face_pt[&ef[1]]) * 0.25 } else { mid };
-        edge_pt.insert(eid, smooth_p + (mid - smooth_p) * sharp_w);
+            if ef.len() == 2 { (p0 + p1 + face_pt[ef[0].0 as usize] + face_pt[ef[1].0 as usize]) * 0.25 } else { mid };
+        edge_pt[ei] = smooth_p + (mid - smooth_p) * sharp_w;
 
         // Interpolate weights & morphs linearly along the edge (standard for skinning/morphs).
-        let mut wmap: BTreeMap<u16, f32> = BTreeMap::new();
+        w_acc.clear();
         for &(b, w) in &mesh.vert(v0).unwrap().weights {
-            *wmap.entry(b).or_insert(0.0) += w * 0.5;
+            add_weight(&mut w_acc, b, w * 0.5);
         }
         for &(b, w) in &mesh.vert(v1).unwrap().weights {
-            *wmap.entry(b).or_insert(0.0) += w * 0.5;
+            add_weight(&mut w_acc, b, w * 0.5);
         }
-        edge_weights.insert(eid, wmap.into_iter().filter(|&(_, w)| w > 1e-6).collect());
+        edge_weights[ei] = finalize_weights(&mut w_acc);
 
-        let mut md = vec![Vec3::ZERO; morph_count];
-        for (mi, morph) in mesh.morphs.iter().enumerate() {
-            let d0 = morph.deltas.get(&v0).copied().unwrap_or(Vec3::ZERO);
-            let d1 = morph.deltas.get(&v1).copied().unwrap_or(Vec3::ZERO);
-            md[mi] = (d0 + d1) * 0.5;
+        if morph_count > 0 {
+            let m_base = ei * morph_count;
+            for (mi, morph) in mesh.morphs.iter().enumerate() {
+                let d0 = morph.deltas.get(&v0).copied().unwrap_or(Vec3::ZERO);
+                let d1 = morph.deltas.get(&v1).copied().unwrap_or(Vec3::ZERO);
+                edge_morphs[m_base + mi] = (d0 + d1) * 0.5;
+            }
         }
-        edge_morphs.insert(eid, md);
     }
 
     // 3. Updated original vertex points (smooth, crease, or corner rule).
-    let mut new_vert_pos: FastMap<VertId, Vec3> = FastMap::default();
+    let mut new_vert_pos = vec![Vec3::ZERO; vslots];
     for vid in mesh.vert_ids() {
+        let vi = vid.0 as usize;
         let p = mesh.pos(vid);
         let ve = mesh.vert_edges(vid);
         let vf = mesh.vert_faces(vid);
         if vf.is_empty() {
-            new_vert_pos.insert(vid, p);
+            new_vert_pos[vi] = p;
             continue;
         }
 
         let bnd_edges: SmallVec<[EdgeId; 4]> = ve.iter().copied().filter(|&e| mesh.is_boundary_edge(e)).collect();
         let sharp_edges: SmallVec<[EdgeId; 4]> =
-            ve.iter().copied().filter(|&e| edge_sharpness.get(&e).copied().unwrap_or(0.0) > 1e-4).collect();
+            ve.iter().copied().filter(|&e| edge_sharpness[e.0 as usize] > 1e-4).collect();
 
         // Standard smooth Catmull-Clark position
         let n = vf.len() as f32;
         let smooth_pos = if bnd_edges.is_empty() && ve.len() == vf.len() && vf.len() >= 3 {
             let mut f_avg = Vec3::ZERO;
             for &f in vf {
-                f_avg += face_pt[&f];
+                f_avg += face_pt[f.0 as usize];
             }
             f_avg = f_avg / n;
 
             let mut r_avg = Vec3::ZERO;
             for &e in ve {
-                r_avg += edge_mid[&e];
+                r_avg += edge_mid[e.0 as usize];
             }
             r_avg = r_avg / ve.len() as f32;
 
@@ -231,17 +260,18 @@ pub(crate) fn catmull_clark_once(mesh: &BMesh, use_creases: bool) -> BMesh {
             let a = mesh.other_vert(sharp_edges[0], vid).unwrap();
             let b = mesh.other_vert(sharp_edges[1], vid).unwrap();
             let crease_pos = (mesh.pos(a) + p * 6.0 + mesh.pos(b)) / 8.0;
-            let avg_c = (edge_sharpness[&sharp_edges[0]] + edge_sharpness[&sharp_edges[1]]) * 0.5;
+            let avg_c = (edge_sharpness[sharp_edges[0].0 as usize] + edge_sharpness[sharp_edges[1].0 as usize]) * 0.5;
             smooth_pos + (crease_pos - smooth_pos) * avg_c
         } else if sharp_edges.len() >= 3 {
             // Corner dart/junction: blend toward fixed original position by average crease.
-            let avg_c = sharp_edges.iter().map(|e| edge_sharpness[e]).sum::<f32>() / sharp_edges.len() as f32;
+            let avg_c =
+                sharp_edges.iter().map(|e| edge_sharpness[e.0 as usize]).sum::<f32>() / sharp_edges.len() as f32;
             smooth_pos + (p - smooth_pos) * avg_c
         } else {
             // Single crease dart: smooth rule
             smooth_pos
         };
-        new_vert_pos.insert(vid, pos);
+        new_vert_pos[vi] = pos;
     }
 
     // 4. Construct subdivided BMesh.
@@ -254,30 +284,36 @@ pub(crate) fn catmull_clark_once(mesh: &BMesh, use_creases: bool) -> BMesh {
         });
     }
 
-    let mut v_out: FastMap<VertId, VertId> = FastMap::default();
+    let mut v_out = vec![NO_VERT; vslots];
     for vid in mesh.vert_ids() {
+        let vi = vid.0 as usize;
         let src = mesh.vert(vid).unwrap();
-        let nvid = out.add_vert_with_weights(new_vert_pos[&vid], src.weights.clone());
+        let nvid = out.add_vert_with_weights(new_vert_pos[vi], src.weights.clone());
         for (mi, morph) in mesh.morphs.iter().enumerate() {
             if let Some(&d) = morph.deltas.get(&vid) {
                 out.morphs[mi].deltas.insert(nvid, d);
             }
         }
-        v_out.insert(vid, nvid);
+        v_out[vi] = nvid;
     }
 
-    let mut f_out: FastMap<FaceId, VertId> = FastMap::default();
+    let mut f_out = vec![NO_VERT; fslots];
     for fid in mesh.face_ids() {
-        let nvid = out.add_vert_with_weights(face_pt[&fid], face_weights[&fid].clone());
-        for (mi, &d) in face_morphs[&fid].iter().enumerate() {
-            if d.length() > 1e-7 {
-                out.morphs[mi].deltas.insert(nvid, d);
+        let fi = fid.0 as usize;
+        let nvid = out.add_vert_with_weights(face_pt[fi], std::mem::take(&mut face_weights[fi]));
+        if morph_count > 0 {
+            let m_base = fi * morph_count;
+            for mi in 0..morph_count {
+                let d = face_morphs[m_base + mi];
+                if d.length() > 1e-7 {
+                    out.morphs[mi].deltas.insert(nvid, d);
+                }
             }
         }
-        f_out.insert(fid, nvid);
+        f_out[fi] = nvid;
     }
 
-    let mut e_out: FastMap<EdgeId, VertId> = FastMap::default();
+    let mut e_out = vec![NO_VERT; eslots];
     // Wire meshes rebuild edges in face order. Stable endpoint order makes saved
     // subdivision detail indices independent of the original edge creation order.
     let mut edges: Vec<_> = mesh.edge_ids().collect();
@@ -286,22 +322,40 @@ pub(crate) fn catmull_clark_once(mesh: &BMesh, use_creases: bool) -> BMesh {
         (a.min(b), a.max(b))
     });
     for eid in edges {
-        let nvid = out.add_vert_with_weights(edge_pt[&eid], edge_weights[&eid].clone());
-        for (mi, &d) in edge_morphs[&eid].iter().enumerate() {
-            if d.length() > 1e-7 {
-                out.morphs[mi].deltas.insert(nvid, d);
+        let ei = eid.0 as usize;
+        let nvid = out.add_vert_with_weights(edge_pt[ei], std::mem::take(&mut edge_weights[ei]));
+        if morph_count > 0 {
+            let m_base = ei * morph_count;
+            for mi in 0..morph_count {
+                let d = edge_morphs[m_base + mi];
+                if d.length() > 1e-7 {
+                    out.morphs[mi].deltas.insert(nvid, d);
+                }
             }
         }
-        e_out.insert(eid, nvid);
+        e_out[ei] = nvid;
+    }
+
+    // Precompute per-face tag slices once instead of scanning `mesh.face_tags` per face.
+    let mut face_tags_by_id: Vec<SmallVec<[&str; 2]>> =
+        if mesh.face_tags.is_empty() { Vec::new() } else { vec![SmallVec::new(); fslots] };
+    for (tag, set) in &mesh.face_tags {
+        for &fid in set {
+            let fi = fid.0 as usize;
+            if fi < face_tags_by_id.len() {
+                face_tags_by_id[fi].push(tag.as_str());
+            }
+        }
     }
 
     // Emit N quads per N-sided face, propagating tags, material, smooth, UVs, and edge flags.
     for fid in mesh.face_ids() {
+        let fi = fid.0 as usize;
         let face = mesh.face(fid).unwrap();
-        let tags = mesh.tags_of_face(fid);
+        let tags: &[&str] = if face_tags_by_id.is_empty() { &[] } else { &face_tags_by_id[fi] };
         let n = face.verts.len();
-        let fv = f_out[&fid];
-        let fl = face_uv[&fid];
+        let fv = f_out[fi];
+        let fl = face_uv[fi];
 
         for i in 0..n {
             let v_prev = face.verts[(i + n - 1) % n];
@@ -311,9 +365,9 @@ pub(crate) fn catmull_clark_once(mesh: &BMesh, use_creases: bool) -> BMesh {
             let e_prev = mesh.edge_between(v_prev, v_cur).unwrap();
             let e_next = mesh.edge_between(v_cur, v_next).unwrap();
 
-            let ev_prev = e_out[&e_prev];
-            let ev_next = e_out[&e_next];
-            let vc = v_out[&v_cur];
+            let ev_prev = e_out[e_prev.0 as usize];
+            let ev_next = e_out[e_next.0 as usize];
+            let vc = v_out[v_cur.0 as usize];
 
             let lp = lerp_loop(face.loops[(i + n - 1) % n], face.loops[i], 0.5);
             let lc = face.loops[i];
@@ -322,7 +376,7 @@ pub(crate) fn catmull_clark_once(mesh: &BMesh, use_creases: bool) -> BMesh {
             if let Ok(nfid) =
                 out.add_face(&[ev_prev, vc, ev_next, fv], Some(&[lp, lc, ln, fl]), face.material, face.smooth)
             {
-                for t in &tags {
+                for &t in tags {
                     out.tag_faces(t, &[nfid]);
                 }
             }
@@ -345,7 +399,13 @@ pub(crate) fn catmull_clark_once(mesh: &BMesh, use_creases: bool) -> BMesh {
 
     // Carry over vertex tags for original verts.
     for (tag, set) in &mesh.vert_tags {
-        let mapped: Vec<VertId> = set.iter().filter_map(|v| v_out.get(v).copied()).collect();
+        let mapped: Vec<VertId> = set
+            .iter()
+            .filter_map(|&v| {
+                let mv = v_out[v.0 as usize];
+                (mv != NO_VERT).then_some(mv)
+            })
+            .collect();
         out.tag_verts(tag, &mapped);
     }
     // Carry over edge tags onto split child edges.
@@ -353,11 +413,11 @@ pub(crate) fn catmull_clark_once(mesh: &BMesh, use_creases: bool) -> BMesh {
         let mut mapped = Vec::new();
         for &eid in set {
             if let Some(e) = mesh.edge(eid) {
-                let mid = e_out[&eid];
-                if let Some(e0) = out.edge_between(v_out[&e.verts[0]], mid) {
+                let mid = e_out[eid.0 as usize];
+                if let Some(e0) = out.edge_between(v_out[e.verts[0].0 as usize], mid) {
                     mapped.push(e0);
                 }
-                if let Some(e1) = out.edge_between(mid, v_out[&e.verts[1]]) {
+                if let Some(e1) = out.edge_between(mid, v_out[e.verts[1].0 as usize]) {
                     mapped.push(e1);
                 }
             }

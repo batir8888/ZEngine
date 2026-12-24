@@ -447,64 +447,70 @@ pub fn apply_sculpt(mesh: &mut BMesh, op: &SculptOp) -> Result<usize> {
             }
             let step_len = (radius * spacing.clamp(0.05, 1.0)).max(1e-4);
             let dabs = sample_stroke_points(points, step_len);
+            let mask = resolve_mask(mesh, mask_tag.as_deref());
+            // Build a single uniform spatial hash grid over mesh vertices for all dabs in this stroke
+            // so each dab only visits vertices within its 3x3x3 neighborhood instead of scanning the entire mesh.
+            let mut grid = (*radius > 0.0).then(|| VertGrid::build(mesh, *radius));
             let mut total = 0;
             for p in dabs {
-                let sub = match kind {
-                    StrokeBrushKind::Inflate => SculptOp::Inflate {
-                        center: p,
-                        radius: *radius,
-                        amount: *amount * 0.35,
-                        falloff: *falloff,
-                        symmetry: *symmetry,
-                        mask_tag: mask_tag.clone(),
-                    },
-                    StrokeBrushKind::Crease => SculptOp::Crease {
-                        center: p,
-                        radius: *radius,
-                        depth: *amount * 0.35,
-                        pinch: 0.4,
-                        falloff: *falloff,
-                        symmetry: *symmetry,
-                        mask_tag: mask_tag.clone(),
-                    },
-                    StrokeBrushKind::Smooth => SculptOp::Smooth {
-                        center: p,
-                        radius: *radius,
-                        strength: amount.clamp(0.05, 1.0),
-                        iterations: 2,
-                        preserve_volume: true,
-                        falloff: *falloff,
-                        symmetry: *symmetry,
-                        mask_tag: mask_tag.clone(),
-                    },
-                    StrokeBrushKind::Flatten => SculptOp::Flatten {
-                        center: p,
-                        radius: *radius,
-                        strength: amount.clamp(0.05, 1.0),
-                        plane_normal: None,
-                        falloff: *falloff,
-                        symmetry: *symmetry,
-                        mask_tag: mask_tag.clone(),
-                    },
-                    StrokeBrushKind::Clay => SculptOp::Clay {
-                        center: p,
-                        radius: *radius,
-                        height: *amount,
-                        strength: 0.5,
-                        falloff: *falloff,
-                        symmetry: *symmetry,
-                        mask_tag: mask_tag.clone(),
-                    },
-                    StrokeBrushKind::Pinch => SculptOp::Pinch {
-                        center: p,
-                        radius: *radius,
-                        strength: amount.clamp(0.05, 1.0) * 0.35,
-                        falloff: *falloff,
-                        symmetry: *symmetry,
-                        mask_tag: mask_tag.clone(),
-                    },
+                let c = v3(p);
+                let mut run_dab = |center: Vec3| -> usize {
+                    match kind {
+                        StrokeBrushKind::Inflate => {
+                            apply_inflate_grid(mesh, center, *radius, *amount * 0.35, *falloff, &mask, grid.as_mut())
+                        }
+                        StrokeBrushKind::Crease => apply_crease_grid(
+                            mesh,
+                            center,
+                            *radius,
+                            *amount * 0.35,
+                            0.4,
+                            *falloff,
+                            &mask,
+                            grid.as_mut(),
+                        ),
+                        StrokeBrushKind::Smooth => apply_smooth_grid(
+                            mesh,
+                            center,
+                            *radius,
+                            amount.clamp(0.05, 1.0),
+                            2,
+                            true,
+                            *falloff,
+                            &mask,
+                            grid.as_mut(),
+                        ),
+                        StrokeBrushKind::Flatten => apply_flatten_grid(
+                            mesh,
+                            center,
+                            *radius,
+                            amount.clamp(0.05, 1.0),
+                            None,
+                            false,
+                            *falloff,
+                            &mask,
+                            grid.as_mut(),
+                        ),
+                        StrokeBrushKind::Clay => {
+                            apply_clay_grid(mesh, center, *radius, *amount, 0.5, *falloff, &mask, grid.as_mut())
+                        }
+                        StrokeBrushKind::Pinch => apply_pinch_grid(
+                            mesh,
+                            center,
+                            *radius,
+                            amount.clamp(0.05, 1.0) * 0.35,
+                            *falloff,
+                            &mask,
+                            grid.as_mut(),
+                        ),
+                    }
                 };
-                total += apply_sculpt(mesh, &sub)?;
+                total += run_dab(c);
+                if let Some(ax) = *symmetry
+                    && ax.coord(c).abs() > 1e-4
+                {
+                    total += run_dab(ax.mirror(c));
+                }
             }
             Ok(total)
         }
@@ -535,6 +541,124 @@ fn allowed(vid: VertId, mask: &Option<BTreeSet<VertId>>) -> bool {
     mask.as_ref().is_none_or(|m| m.contains(&vid))
 }
 
+/// Uniform spatial hash grid over mesh vertices for O(k) dab queries during sculpt strokes.
+struct VertGrid {
+    inv_cell: f32,
+    cells: FastMap<(i32, i32, i32), Vec<VertId>>,
+    vert_cell: Vec<(i32, i32, i32)>,
+}
+
+impl VertGrid {
+    fn build(mesh: &BMesh, radius: f32) -> Self {
+        let inv_cell = 1.0 / radius.max(1e-4);
+        let mut cells: FastMap<(i32, i32, i32), Vec<VertId>> = FastMap::default();
+        let mut vert_cell = vec![(0, 0, 0); mesh.vert_slots()];
+        for vid in mesh.vert_ids() {
+            let key = Self::cell_of(mesh.pos(vid), inv_cell);
+            vert_cell[vid.0 as usize] = key;
+            cells.entry(key).or_default().push(vid);
+        }
+        Self { inv_cell, cells, vert_cell }
+    }
+
+    #[inline]
+    fn cell_of(p: Vec3, inv_cell: f32) -> (i32, i32, i32) {
+        ((p.x * inv_cell).floor() as i32, (p.y * inv_cell).floor() as i32, (p.z * inv_cell).floor() as i32)
+    }
+
+    fn query_radius(&self, center: Vec3, radius: f32, out: &mut Vec<VertId>) {
+        out.clear();
+        let r = (radius * self.inv_cell).ceil().max(1.0) as i32;
+        let (cx, cy, cz) = Self::cell_of(center, self.inv_cell);
+        for dz in -r..=r {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if let Some(bucket) = self.cells.get(&(cx + dx, cy + dy, cz + dz)) {
+                        out.extend_from_slice(bucket);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn update_vert(&mut self, vid: VertId, new_pos: Vec3) {
+        let vi = vid.0 as usize;
+        let old_key = self.vert_cell[vi];
+        let new_key = Self::cell_of(new_pos, self.inv_cell);
+        if old_key == new_key {
+            return;
+        }
+        if let Some(bucket) = self.cells.get_mut(&old_key)
+            && let Some(pos) = bucket.iter().position(|&v| v == vid)
+        {
+            bucket.swap_remove(pos);
+        }
+        self.vert_cell[vi] = new_key;
+        self.cells.entry(new_key).or_default().push(vid);
+    }
+}
+
+#[inline]
+fn within_radius_dist(p: Vec3, center: Vec3, radius: f32) -> Option<f32> {
+    let d = p - center;
+    if d.x.abs() > radius || d.y.abs() > radius || d.z.abs() > radius {
+        return None;
+    }
+    let dsq = d.dot(d);
+    if dsq > radius * radius {
+        return None;
+    }
+    Some(dsq.sqrt())
+}
+
+fn collect_dab_weights(
+    mesh: &BMesh,
+    center: Vec3,
+    radius: f32,
+    falloff: Falloff,
+    mask: &Option<BTreeSet<VertId>>,
+    grid: Option<&VertGrid>,
+) -> Vec<(VertId, f32)> {
+    let mut out = Vec::new();
+    if radius <= 0.0 {
+        for vid in mesh.vert_ids() {
+            if allowed(vid, mask) {
+                out.push((vid, 1.0));
+            }
+        }
+        return out;
+    }
+    if let Some(g) = grid {
+        let mut cands = Vec::new();
+        g.query_radius(center, radius, &mut cands);
+        for vid in cands {
+            if !allowed(vid, mask) {
+                continue;
+            }
+            if let Some(d) = within_radius_dist(mesh.pos(vid), center, radius) {
+                let w = falloff.weight(d, radius);
+                if w > 1e-5 {
+                    out.push((vid, w));
+                }
+            }
+        }
+    } else {
+        for vid in mesh.vert_ids() {
+            if !allowed(vid, mask) {
+                continue;
+            }
+            if let Some(d) = within_radius_dist(mesh.pos(vid), center, radius) {
+                let w = falloff.weight(d, radius);
+                if w > 1e-5 {
+                    out.push((vid, w));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn apply_grab(
     mesh: &mut BMesh,
     center: Vec3,
@@ -543,17 +667,10 @@ fn apply_grab(
     falloff: Falloff,
     mask: &Option<BTreeSet<VertId>>,
 ) -> usize {
-    let mut count = 0;
-    for vid in mesh.vert_ids().collect::<Vec<_>>() {
-        if !allowed(vid, mask) {
-            continue;
-        }
-        let d = (mesh.pos(vid) - center).length();
-        let w = falloff.weight(d, radius);
-        if w > 1e-5 {
-            mesh.vert_mut(vid).unwrap().pos += offset * w;
-            count += 1;
-        }
+    let affected = collect_dab_weights(mesh, center, radius, falloff, mask, None);
+    let count = affected.len();
+    for (vid, w) in affected {
+        mesh.vert_mut(vid).unwrap().pos += offset * w;
     }
     count
 }
@@ -566,23 +683,36 @@ fn apply_inflate(
     falloff: Falloff,
     mask: &Option<BTreeSet<VertId>>,
 ) -> usize {
-    let mut updates = Vec::new();
-    for vid in mesh.vert_ids() {
-        if !allowed(vid, mask) {
-            continue;
-        }
-        let d = (mesh.pos(vid) - center).length();
-        let w = falloff.weight(d, radius);
-        if w > 1e-5 {
-            let n = mesh.vert_normal(vid);
-            if n.length() > 1e-6 {
-                updates.push((vid, n * (amount * w)));
-            }
+    apply_inflate_grid(mesh, center, radius, amount, falloff, mask, None)
+}
+
+fn apply_inflate_grid(
+    mesh: &mut BMesh,
+    center: Vec3,
+    radius: f32,
+    amount: f32,
+    falloff: Falloff,
+    mask: &Option<BTreeSet<VertId>>,
+    mut grid: Option<&mut VertGrid>,
+) -> usize {
+    let affected = collect_dab_weights(mesh, center, radius, falloff, mask, grid.as_deref());
+    let mut updates = Vec::with_capacity(affected.len());
+    for (vid, w) in affected {
+        let n = mesh.vert_normal(vid);
+        if n.length() > 1e-6 {
+            updates.push((vid, n * (amount * w)));
         }
     }
     let count = updates.len();
     for (v, delta) in updates {
-        mesh.vert_mut(v).unwrap().pos += delta;
+        let np = {
+            let vert = mesh.vert_mut(v).unwrap();
+            vert.pos += delta;
+            vert.pos
+        };
+        if let Some(g) = grid.as_deref_mut() {
+            g.update_vert(v, np);
+        }
     }
     count
 }
@@ -600,35 +730,47 @@ fn apply_smooth(
     falloff: Falloff,
     mask: &Option<BTreeSet<VertId>>,
 ) -> usize {
-    let mut weights: FastMap<VertId, f32> = FastMap::default();
-    for vid in mesh.vert_ids() {
-        if !allowed(vid, mask) {
-            continue;
-        }
-        let w = if radius <= 0.0 { 1.0 } else { falloff.weight((mesh.pos(vid) - center).length(), radius) };
-        if w > 1e-5 {
-            weights.insert(vid, w);
-        }
-    }
+    apply_smooth_grid(mesh, center, radius, strength, iterations, preserve_volume, falloff, mask, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_smooth_grid(
+    mesh: &mut BMesh,
+    center: Vec3,
+    radius: f32,
+    strength: f32,
+    iterations: u32,
+    preserve_volume: bool,
+    falloff: Falloff,
+    mask: &Option<BTreeSet<VertId>>,
+    grid: Option<&mut VertGrid>,
+) -> usize {
+    let weights = collect_dab_weights(mesh, center, radius, falloff, mask, grid.as_deref());
     if weights.is_empty() {
         return 0;
     }
 
     let lambda = strength.clamp(0.01, 0.9) * 0.5;
     let mu = -(lambda / (1.0 - 0.1 * lambda)).min(0.53);
+    let mut scratch = Vec::with_capacity(weights.len());
 
     for _ in 0..iterations.max(1) {
-        laplacian_step(mesh, &weights, lambda);
+        laplacian_step(mesh, &weights, lambda, &mut scratch);
         if preserve_volume {
-            laplacian_step(mesh, &weights, mu);
+            laplacian_step(mesh, &weights, mu, &mut scratch);
+        }
+    }
+    if let Some(g) = grid {
+        for &(v, _) in &weights {
+            g.update_vert(v, mesh.pos(v));
         }
     }
     weights.len()
 }
 
-fn laplacian_step(mesh: &mut BMesh, weights: &FastMap<VertId, f32>, factor: f32) {
-    let mut next_pos = Vec::with_capacity(weights.len());
-    for (&vid, &w) in weights {
+fn laplacian_step(mesh: &mut BMesh, weights: &[(VertId, f32)], factor: f32, next_pos: &mut Vec<(VertId, Vec3)>) {
+    next_pos.clear();
+    for &(vid, w) in weights {
         let nbs = mesh.vert_neighbors(vid);
         if nbs.is_empty() {
             continue;
@@ -641,7 +783,7 @@ fn laplacian_step(mesh: &mut BMesh, weights: &FastMap<VertId, f32>, factor: f32)
         let p = mesh.pos(vid);
         next_pos.push((vid, p + (avg - p) * (factor * w)));
     }
-    for (v, np) in next_pos {
+    for &(v, np) in next_pos.iter() {
         mesh.vert_mut(v).unwrap().pos = np;
     }
 }
@@ -657,23 +799,30 @@ fn apply_flatten(
     falloff: Falloff,
     mask: &Option<BTreeSet<VertId>>,
 ) -> usize {
-    let mut affected = Vec::new();
+    apply_flatten_grid(mesh, center, radius, strength, plane_normal, scrape_only_above, falloff, mask, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_flatten_grid(
+    mesh: &mut BMesh,
+    center: Vec3,
+    radius: f32,
+    strength: f32,
+    plane_normal: Option<Vec3>,
+    scrape_only_above: bool,
+    falloff: Falloff,
+    mask: &Option<BTreeSet<VertId>>,
+    mut grid: Option<&mut VertGrid>,
+) -> usize {
+    let affected = collect_dab_weights(mesh, center, radius, falloff, mask, grid.as_deref());
     let mut avg_p = Vec3::ZERO;
     let mut avg_n = Vec3::ZERO;
     let mut wsum = 0.0f32;
 
-    for vid in mesh.vert_ids() {
-        if !allowed(vid, mask) {
-            continue;
-        }
-        let p = mesh.pos(vid);
-        let w = falloff.weight((p - center).length(), radius);
-        if w > 1e-5 {
-            affected.push((vid, w));
-            avg_p += p * w;
-            avg_n += mesh.vert_normal(vid) * w;
-            wsum += w;
-        }
+    for &(vid, w) in &affected {
+        avg_p += mesh.pos(vid) * w;
+        avg_n += mesh.vert_normal(vid) * w;
+        wsum += w;
     }
     if affected.is_empty() || wsum <= 1e-8 {
         return 0;
@@ -691,7 +840,11 @@ fn apply_flatten(
         if scrape_only_above && signed <= 0.0 {
             continue;
         }
-        mesh.vert_mut(vid).unwrap().pos = p - n * (signed * (strength * w).clamp(0.0, 1.0));
+        let np = p - n * (signed * (strength * w).clamp(0.0, 1.0));
+        mesh.vert_mut(vid).unwrap().pos = np;
+        if let Some(g) = grid.as_deref_mut() {
+            g.update_vert(vid, np);
+        }
         moved += 1;
     }
     moved
@@ -706,24 +859,40 @@ fn apply_crease(
     falloff: Falloff,
     mask: &Option<BTreeSet<VertId>>,
 ) -> usize {
-    let mut updates = Vec::new();
-    for vid in mesh.vert_ids() {
-        if !allowed(vid, mask) {
-            continue;
-        }
+    apply_crease_grid(mesh, center, radius, depth, pinch, falloff, mask, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_crease_grid(
+    mesh: &mut BMesh,
+    center: Vec3,
+    radius: f32,
+    depth: f32,
+    pinch: f32,
+    falloff: Falloff,
+    mask: &Option<BTreeSet<VertId>>,
+    mut grid: Option<&mut VertGrid>,
+) -> usize {
+    let affected = collect_dab_weights(mesh, center, radius, falloff, mask, grid.as_deref());
+    let mut updates = Vec::with_capacity(affected.len());
+    for (vid, w) in affected {
         let p = mesh.pos(vid);
-        let w = falloff.weight((p - center).length(), radius);
-        if w > 1e-5 {
-            let n = mesh.vert_normal(vid);
-            let to_c = center - p;
-            let tang = to_c - n * to_c.dot(n);
-            let delta = -n * (depth * w) + tang * (pinch * w * 0.5);
-            updates.push((vid, delta));
-        }
+        let n = mesh.vert_normal(vid);
+        let to_c = center - p;
+        let tang = to_c - n * to_c.dot(n);
+        let delta = -n * (depth * w) + tang * (pinch * w * 0.5);
+        updates.push((vid, delta));
     }
     let count = updates.len();
     for (v, d) in updates {
-        mesh.vert_mut(v).unwrap().pos += d;
+        let np = {
+            let vert = mesh.vert_mut(v).unwrap();
+            vert.pos += d;
+            vert.pos
+        };
+        if let Some(g) = grid.as_deref_mut() {
+            g.update_vert(v, np);
+        }
     }
     count
 }
@@ -736,16 +905,26 @@ fn apply_pinch(
     falloff: Falloff,
     mask: &Option<BTreeSet<VertId>>,
 ) -> usize {
-    let mut count = 0;
-    for vid in mesh.vert_ids().collect::<Vec<_>>() {
-        if !allowed(vid, mask) {
-            continue;
-        }
+    apply_pinch_grid(mesh, center, radius, strength, falloff, mask, None)
+}
+
+fn apply_pinch_grid(
+    mesh: &mut BMesh,
+    center: Vec3,
+    radius: f32,
+    strength: f32,
+    falloff: Falloff,
+    mask: &Option<BTreeSet<VertId>>,
+    mut grid: Option<&mut VertGrid>,
+) -> usize {
+    let affected = collect_dab_weights(mesh, center, radius, falloff, mask, grid.as_deref());
+    let count = affected.len();
+    for (vid, w) in affected {
         let p = mesh.pos(vid);
-        let w = falloff.weight((p - center).length(), radius);
-        if w > 1e-5 {
-            mesh.vert_mut(vid).unwrap().pos = p + (center - p) * (strength * w).clamp(-0.9, 0.9);
-            count += 1;
+        let np = p + (center - p) * (strength * w).clamp(-0.9, 0.9);
+        mesh.vert_mut(vid).unwrap().pos = np;
+        if let Some(g) = grid.as_deref_mut() {
+            g.update_vert(vid, np);
         }
     }
     count
@@ -760,23 +939,29 @@ fn apply_clay(
     falloff: Falloff,
     mask: &Option<BTreeSet<VertId>>,
 ) -> usize {
+    apply_clay_grid(mesh, center, radius, height, strength, falloff, mask, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_clay_grid(
+    mesh: &mut BMesh,
+    center: Vec3,
+    radius: f32,
+    height: f32,
+    strength: f32,
+    falloff: Falloff,
+    mask: &Option<BTreeSet<VertId>>,
+    mut grid: Option<&mut VertGrid>,
+) -> usize {
     // Estimate local surface plane, offset it outward by `height`, and pull vertices toward it.
-    let mut affected = Vec::new();
+    let affected = collect_dab_weights(mesh, center, radius, falloff, mask, grid.as_deref());
     let mut avg_p = Vec3::ZERO;
     let mut avg_n = Vec3::ZERO;
     let mut wsum = 0.0f32;
-    for vid in mesh.vert_ids() {
-        if !allowed(vid, mask) {
-            continue;
-        }
-        let p = mesh.pos(vid);
-        let w = falloff.weight((p - center).length(), radius);
-        if w > 1e-5 {
-            affected.push((vid, w));
-            avg_p += p * w;
-            avg_n += mesh.vert_normal(vid) * w;
-            wsum += w;
-        }
+    for &(vid, w) in &affected {
+        avg_p += mesh.pos(vid) * w;
+        avg_n += mesh.vert_normal(vid) * w;
+        wsum += w;
     }
     if affected.is_empty() || wsum <= 1e-8 {
         return 0;
@@ -791,7 +976,11 @@ fn apply_clay(
         let p = mesh.pos(vid);
         let signed = (target_plane - p).dot(n);
         if (height >= 0.0 && signed > 0.0) || (height < 0.0 && signed < 0.0) {
-            mesh.vert_mut(vid).unwrap().pos = p + n * (signed * (strength * w).clamp(0.0, 1.0));
+            let np = p + n * (signed * (strength * w).clamp(0.0, 1.0));
+            mesh.vert_mut(vid).unwrap().pos = np;
+            if let Some(g) = grid.as_deref_mut() {
+                g.update_vert(vid, np);
+            }
             moved += 1;
         }
     }

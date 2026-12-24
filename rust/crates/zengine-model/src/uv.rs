@@ -1,8 +1,10 @@
 //! UV unwrapping, seam marking, conformal LSCM unwrapper, atlas packing, and UV quality diagnostics.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use zengine_core::FastMap;
 use zengine_math::{PI, Vec2, Vec3};
 
@@ -271,21 +273,62 @@ fn unwrap_lscm(mesh: &mut BMesh, margin_px: u32, atlas_size: u32) -> Result<()> 
     }
     let islands = if need_recollect { collect_seam_islands(mesh) } else { islands };
 
-    let mut need_split_folded = false;
-    for isl in &islands {
-        solve_lscm_island(mesh, isl);
-        if island_has_uv_fold(mesh, isl) {
-            split_island_by_normal(mesh, isl);
-            need_split_folded = true;
+    // Solve LSCM across all islands in parallel, then scatter UVs back onto the mesh.
+    let solved: Vec<_> = islands.par_iter().map(|isl| compute_lscm_island(mesh, isl)).collect();
+    for (isl, res) in islands.iter().zip(solved) {
+        if let Some((v_to_idx, uvs)) = res {
+            assign_island_uvs(mesh, isl, &v_to_idx, &uvs);
         }
     }
-    if need_split_folded {
-        for isl in &collect_seam_islands(mesh) {
-            solve_lscm_island(mesh, isl);
+
+    // Re-solve ONLY the islands that actually folded after splitting them along cardinal-axis seams.
+    let mut split_sub_islands: Vec<Vec<FaceId>> = Vec::new();
+    for isl in &islands {
+        if island_has_uv_fold(mesh, isl) {
+            split_island_by_normal(mesh, isl);
+            split_sub_islands.extend(collect_seam_subislands(mesh, isl));
+        }
+    }
+    if !split_sub_islands.is_empty() {
+        let resolved: Vec<_> = split_sub_islands.par_iter().map(|isl| compute_lscm_island(mesh, isl)).collect();
+        for (isl, res) in split_sub_islands.iter().zip(resolved) {
+            if let Some((v_to_idx, uvs)) = res {
+                assign_island_uvs(mesh, isl, &v_to_idx, &uvs);
+            }
         }
     }
     pack_uvs(mesh, margin_px, atlas_size, true);
     Ok(())
+}
+
+/// Collects seam-delimited sub-islands strictly within `subset`, avoiding a global mesh walk.
+fn collect_seam_subislands(mesh: &BMesh, subset: &[FaceId]) -> Vec<Vec<FaceId>> {
+    let allowed: BTreeSet<FaceId> = subset.iter().copied().collect();
+    let mut visited = BTreeSet::new();
+    let mut islands = Vec::new();
+    for &fid in subset {
+        if !visited.insert(fid) {
+            continue;
+        }
+        let mut isl = Vec::new();
+        let mut q = VecDeque::new();
+        q.push_back(fid);
+        while let Some(cur) = q.pop_front() {
+            isl.push(cur);
+            for eid in mesh.face_edges(cur) {
+                if mesh.edge(eid).is_some_and(|e| e.seam) {
+                    continue;
+                }
+                for &nf in mesh.edge_faces(eid) {
+                    if allowed.contains(&nf) && visited.insert(nf) {
+                        q.push_back(nf);
+                    }
+                }
+            }
+        }
+        islands.push(isl);
+    }
+    islands
 }
 
 /// Returns true if an LSCM island contains flipped triangles (sign disagrees with majority) indicating a 2D fold-over.
@@ -410,8 +453,8 @@ fn cut_open_closed_island(mesh: &mut BMesh, island: &[FaceId]) {
     }
 }
 
-/// Solves LSCM conformal parameterization for one seam-bounded face island via sparse Conjugate Gradient.
-fn solve_lscm_island(mesh: &mut BMesh, island: &[FaceId]) {
+/// Computes LSCM conformal UVs for one seam-bounded face island via CSR-backed Conjugate Gradient.
+fn compute_lscm_island(mesh: &BMesh, island: &[FaceId]) -> Option<(FastMap<VertId, usize>, Vec<Vec2>)> {
     // Index unique vertices in this island.
     let mut v_to_idx: FastMap<VertId, usize> = FastMap::default();
     let mut idx_to_v: Vec<VertId> = Vec::new();
@@ -426,7 +469,7 @@ fn solve_lscm_island(mesh: &mut BMesh, island: &[FaceId]) {
     }
     let nv = idx_to_v.len();
     if nv < 3 {
-        return;
+        return None;
     }
 
     // Triangulate all faces in this island into local index triples.
@@ -439,7 +482,7 @@ fn solve_lscm_island(mesh: &mut BMesh, island: &[FaceId]) {
         }
     }
     if tris.is_empty() {
-        return;
+        return None;
     }
 
     // Pick two pinned vertices maximally far apart along the island's longest bounding-box axis.
@@ -497,13 +540,13 @@ fn solve_lscm_island(mesh: &mut BMesh, island: &[FaceId]) {
         let mut uvs = vec![Vec2::default(); nv];
         uvs[pin0] = Vec2::new(0.0, 0.0);
         uvs[pin1] = Vec2::new(1.0, 0.0);
-        assign_island_uvs(mesh, island, &v_to_idx, &uvs);
-        return;
+        return Some((v_to_idx, uvs));
     }
 
-    // Assemble SPD normal equations `M x = rhs` where `M = A^T A` (size `dim = 2 * n_free`), stored as sparse rows.
+    // Assemble SPD normal equations `M x = rhs` where `M = A^T A` (size `dim = 2 * n_free`),
+    // accumulating into cache-local small rows and flattening to CSR for PCG.
     let dim = 2 * n_free;
-    let mut mat: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); dim];
+    let mut rows: Vec<SmallVec<[(usize, f64); 16]>> = vec![SmallVec::new(); dim];
     let mut rhs: Vec<f64> = vec![0.0; dim];
 
     for &[i0, i1, i2] in &tris {
@@ -563,15 +606,23 @@ fn solve_lscm_island(mesh: &mut BMesh, island: &[FaceId]) {
             }
             for &(ca, va) in row_entries.iter().take(rlen) {
                 rhs[ca] += va * b_val;
+                let row = &mut rows[ca];
                 for &(cb, vb) in row_entries.iter().take(rlen) {
-                    *mat[ca].entry(cb).or_insert(0.0) += va * vb;
+                    let prod = va * vb;
+                    if let Some((_, val)) = row.iter_mut().find(|(col, _)| *col == cb) {
+                        *val += prod;
+                    } else {
+                        row.push((cb, prod));
+                    }
                 }
             }
         }
     }
 
-    // Solve `M x = rhs` via Jacobi-Preconditioned Conjugate Gradient.
-    let x = solve_pcg(&mat, &rhs, (dim * 4).clamp(200, 3000), 1e-7);
+    let csr = CsrMatrix::from_rows(rows);
+
+    // Solve `M x = rhs` via Jacobi-Preconditioned Conjugate Gradient over contiguous CSR arrays.
+    let x = solve_pcg(&csr, &rhs, (dim * 4).clamp(200, 3000), 1e-7);
 
     let mut uvs = vec![Vec2::default(); nv];
     for i in 0..nv {
@@ -594,7 +645,7 @@ fn solve_lscm_island(mesh: &mut BMesh, island: &[FaceId]) {
         }
     }
 
-    assign_island_uvs(mesh, island, &v_to_idx, &uvs);
+    Some((v_to_idx, uvs))
 }
 
 fn assign_island_uvs(mesh: &mut BMesh, island: &[FaceId], v_to_idx: &FastMap<VertId, usize>, uvs: &[Vec2]) {
@@ -608,45 +659,77 @@ fn assign_island_uvs(mesh: &mut BMesh, island: &[FaceId], v_to_idx: &FastMap<Ver
     }
 }
 
-fn solve_pcg(mat: &[BTreeMap<usize, f64>], b: &[f64], max_iters: usize, tol: f64) -> Vec<f64> {
+struct CsrMatrix {
+    row_ptr: Vec<usize>,
+    col_idx: Vec<usize>,
+    vals: Vec<f64>,
+    inv_diag: Vec<f64>,
+}
+
+impl CsrMatrix {
+    fn from_rows(mut rows: Vec<SmallVec<[(usize, f64); 16]>>) -> Self {
+        let n = rows.len();
+        let nnz: usize = rows.iter().map(SmallVec::len).sum();
+        let mut row_ptr = Vec::with_capacity(n + 1);
+        let mut col_idx = Vec::with_capacity(nnz);
+        let mut vals = Vec::with_capacity(nnz);
+        let mut inv_diag = vec![1.0f64; n];
+        row_ptr.push(0);
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.sort_unstable_by_key(|&(c, _)| c);
+            for &(c, v) in row.iter() {
+                if c == i && v.abs() > 1e-12 {
+                    inv_diag[i] = 1.0 / v;
+                }
+                col_idx.push(c);
+                vals.push(v);
+            }
+            row_ptr.push(col_idx.len());
+        }
+        Self { row_ptr, col_idx, vals, inv_diag }
+    }
+}
+
+fn solve_pcg(mat: &CsrMatrix, b: &[f64], max_iters: usize, tol: f64) -> Vec<f64> {
     let n = b.len();
     let mut x = vec![0.0f64; n];
-    let inv_diag: Vec<f64> = (0..n)
-        .map(|i| {
-            let d = mat[i].get(&i).copied().unwrap_or(1.0);
-            if d.abs() > 1e-12 { 1.0 / d } else { 1.0 }
-        })
-        .collect();
+    let inv_diag = &mat.inv_diag;
 
     let mut r = b.to_vec();
     let mut z: Vec<f64> = (0..n).map(|i| r[i] * inv_diag[i]).collect();
     let mut p = z.clone();
     let mut rz: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
-    let b_norm = b.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0);
+    let b_norm_sq = b.iter().map(|v| v * v).sum::<f64>().max(1.0);
+    let tol_sq = (tol * tol) * b_norm_sq;
 
     let mut ap = vec![0.0f64; n];
     for _ in 0..max_iters {
-        if r.iter().map(|v| v * v).sum::<f64>().sqrt() <= tol * b_norm {
+        let r_norm_sq: f64 = r.iter().map(|v| v * v).sum();
+        if r_norm_sq <= tol_sq {
             break;
         }
-        for i in 0..n {
+        for (i, ap_i) in ap.iter_mut().enumerate() {
+            let start = mat.row_ptr[i];
+            let end = mat.row_ptr[i + 1];
             let mut sum = 0.0;
-            for (&j, &val) in &mat[i] {
-                sum += val * p[j];
+            for k in start..end {
+                sum += mat.vals[k] * p[mat.col_idx[k]];
             }
-            ap[i] = sum;
+            *ap_i = sum;
         }
         let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
         if pap.abs() < 1e-20 {
             break;
         }
         let alpha = rz / pap;
+        let mut rz_new = 0.0;
         for i in 0..n {
             x[i] += alpha * p[i];
             r[i] -= alpha * ap[i];
-            z[i] = r[i] * inv_diag[i];
+            let zi = r[i] * inv_diag[i];
+            z[i] = zi;
+            rz_new += r[i] * zi;
         }
-        let rz_new: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
         if rz.abs() < 1e-20 {
             break;
         }
