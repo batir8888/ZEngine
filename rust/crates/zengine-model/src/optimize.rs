@@ -2,6 +2,7 @@
 //! with bounded geometric error (`TriBvh`), plus Desktop / Web / Mobile platform profiles.
 
 use image::imageops::FilterType;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -64,21 +65,18 @@ fn count_tris(mesh: &BMesh) -> usize {
     mesh.face_ids().filter_map(|f| mesh.face(f).map(|face| face.verts.len().saturating_sub(2))).sum()
 }
 
-/// Measures `(mean_dist, max_dist)` from `candidate` vertices to `reference_bvh`.
+/// Measures `(mean_dist, max_dist)` from `candidate` vertices to `reference_bvh` in parallel.
 pub fn surface_error(reference_bvh: &TriBvh, candidate: &BMesh) -> (f32, f32) {
-    let mut sum = 0.0f64;
-    let mut max_d = 0.0f32;
-    let mut n = 0usize;
-    for v in candidate.vert_ids() {
-        if let Some(vert) = candidate.vert(v)
-            && let Some(hit) = reference_bvh.closest_point(vert.pos)
-        {
-            let d = hit.dist_sq.sqrt();
-            sum += d as f64;
-            max_d = max_d.max(d);
-            n += 1;
-        }
-    }
+    let verts: Vec<_> = candidate.vert_ids().collect();
+    let (sum, max_d, n) = verts
+        .par_iter()
+        .filter_map(|&v| {
+            let vert = candidate.vert(v)?;
+            let hit = reference_bvh.closest_point(vert.pos)?;
+            Some(hit.dist_sq.sqrt())
+        })
+        .fold(|| (0.0f64, 0.0f32, 0usize), |(sum, mx, cnt), d| (sum + d as f64, mx.max(d), cnt + 1))
+        .reduce(|| (0.0f64, 0.0f32, 0usize), |(s0, m0, c0), (s1, m1, c1)| (s0 + s1, m0.max(m1), c0 + c1));
     let mean = if n > 0 { (sum / n as f64) as f32 } else { 0.0 };
     (mean, max_d)
 }
@@ -101,35 +99,36 @@ pub fn optimize_model(doc: &mut ModelDocument, opts: &OptimizeOpts) -> Result<Op
     if opts.max_tris > 0 && tris_before > opts.max_tris {
         let global_ratio = (opts.max_tris as f32 / tris_before as f32).clamp(0.05, 0.98);
         for &pi in &main_indices {
-            let orig = doc.parts[pi].mesh.clone();
-            let orig_tris = count_tris(&orig);
+            let orig_tris = count_tris(&doc.parts[pi].mesh);
             if orig_tris <= 12 {
                 continue;
             }
-            let bvh = TriBvh::build(&orig);
-            let mut ratio = global_ratio;
-            let mut best_mesh = orig.clone();
-            let mut best_err = (0.0f32, 0.0f32);
+            let (best_mesh, best_err) = {
+                let orig = &doc.parts[pi].mesh;
+                let bvh = TriBvh::build(orig);
+                let mut ratio = global_ratio;
+                let mut best: Option<(BMesh, (f32, f32))> = None;
 
-            // Try requested ratio; if error exceeds `max_error`, back off toward higher detail.
-            for _attempt in 0..4 {
-                let target = ((orig_tris as f32 * ratio).round() as usize).max(12);
-                let dec_opts = DecimateOpts {
-                    ratio,
-                    target_tris: Some(target),
-                    preserve_boundaries: true,
-                    preserve_uv_seams: opts.preserve_uv_seams,
-                    preserve_sharp: true,
-                };
-                let cand = decimate(&orig, &dec_opts);
-                let (mean_e, max_e) = surface_error(&bvh, &cand);
-                best_mesh = cand;
-                best_err = (mean_e, max_e);
-                if opts.max_error <= 0.0 || mean_e <= opts.max_error {
-                    break;
+                // Try requested ratio; if error exceeds `max_error`, back off toward higher detail.
+                for _attempt in 0..4 {
+                    let target = ((orig_tris as f32 * ratio).round() as usize).max(12);
+                    let dec_opts = DecimateOpts {
+                        ratio,
+                        target_tris: Some(target),
+                        preserve_boundaries: true,
+                        preserve_uv_seams: opts.preserve_uv_seams,
+                        preserve_sharp: true,
+                    };
+                    let cand = decimate(orig, &dec_opts);
+                    let err = surface_error(&bvh, &cand);
+                    best = Some((cand, err));
+                    if opts.max_error <= 0.0 || err.0 <= opts.max_error {
+                        break;
+                    }
+                    ratio = (ratio + 1.0) * 0.5;
                 }
-                ratio = (ratio + 1.0) * 0.5;
-            }
+                best.unwrap()
+            };
             doc.parts[pi].mesh = best_mesh;
             mean_err_acc += best_err.0;
             max_err_overall = max_err_overall.max(best_err.1);
@@ -140,17 +139,41 @@ pub fn optimize_model(doc: &mut ModelDocument, opts: &OptimizeOpts) -> Result<Op
     let mut textures_resized = 0usize;
     if opts.max_texture_size > 0 {
         let cap = opts.max_texture_size.max(16);
-        for tex in &mut doc.textures {
-            if let Ok(img) = image::load_from_memory(&tex.png_bytes) {
+        // Inspect header dimensions first so textures already within `cap` skip full PNG decoding,
+        // and resize/re-encode oversized textures in parallel.
+        let resized: Result<Vec<Option<Vec<u8>>>> = doc
+            .textures
+            .par_iter()
+            .map(|tex| {
+                let dims = image::ImageReader::new(std::io::Cursor::new(&tex.png_bytes))
+                    .with_guessed_format()
+                    .ok()
+                    .and_then(|r| r.into_dimensions().ok());
+                if let Some((w, h)) = dims
+                    && w <= cap
+                    && h <= cap
+                {
+                    return Ok(None);
+                }
+                let Ok(img) = image::load_from_memory(&tex.png_bytes) else {
+                    return Ok(None);
+                };
                 let (w, h) = (img.width(), img.height());
                 if w > cap || h > cap {
                     let scale = (cap as f32 / w.max(h) as f32).min(1.0);
                     let nw = ((w as f32 * scale).round() as u32).max(1);
                     let nh = ((h as f32 * scale).round() as u32).max(1);
                     let resized = img.resize_exact(nw, nh, FilterType::Triangle).to_rgba8();
-                    tex.png_bytes = encode_rgba_png(&resized)?;
-                    textures_resized += 1;
+                    Ok(Some(encode_rgba_png(&resized)?))
+                } else {
+                    Ok(None)
                 }
+            })
+            .collect();
+        for (tex, new_bytes) in doc.textures.iter_mut().zip(resized?) {
+            if let Some(bytes) = new_bytes {
+                tex.png_bytes = bytes;
+                textures_resized += 1;
             }
         }
     }
@@ -237,22 +260,30 @@ pub fn build_platform_variant(
         },
     )?;
 
-    // Generate requested LOD levels from main parts if not already present.
+    // Generate requested LOD levels in parallel from main parts without cloning source meshes upfront.
     let mut lods_generated = 0u32;
-    let main_parts: Vec<(String, BMesh)> = variant
+    let main_indices: Vec<usize> = variant
         .parts
         .iter()
-        .filter(|p| p.visible && p.role == PartRole::Main)
-        .map(|p| (p.name.clone(), p.mesh.clone()))
+        .enumerate()
+        .filter(|(_, p)| p.visible && p.role == PartRole::Main)
+        .map(|(i, _)| i)
         .collect();
-    for level in 1..=budget.lod_levels.min(3) {
+    let max_levels = budget.lod_levels.min(3);
+    let mut jobs: Vec<(u32, usize, String, f32)> = Vec::new();
+    for level in 1..=max_levels {
         let ratio = 0.5f32.powi(level as i32);
-        let mut added_any = false;
-        for (name, mesh) in &main_parts {
-            let lod_name = format!("{name}_LOD{level}");
-            if variant.part(&lod_name).is_some() {
-                continue;
+        for &pi in &main_indices {
+            let lod_name = format!("{}_LOD{level}", variant.parts[pi].name);
+            if variant.part(&lod_name).is_none() {
+                jobs.push((level, pi, lod_name, ratio));
             }
+        }
+    }
+    let built: Vec<(u32, String, BMesh)> = jobs
+        .into_par_iter()
+        .map(|(level, pi, lod_name, ratio)| {
+            let mesh = &variant.parts[pi].mesh;
             let target_tris = ((count_tris(mesh) as f32 * ratio).round() as usize).max(12);
             let lod_mesh = decimate(
                 mesh,
@@ -264,15 +295,17 @@ pub fn build_platform_variant(
                     preserve_sharp: true,
                 },
             );
-            let mut p = ModelPart::new(lod_name, lod_mesh);
-            p.role = PartRole::Lod(level as u8);
-            variant.parts.push(p);
-            added_any = true;
-        }
-        if added_any {
-            lods_generated += 1;
-        }
+            (level, lod_name, lod_mesh)
+        })
+        .collect();
+    let mut added_levels = [false; 4];
+    for (level, lod_name, lod_mesh) in built {
+        let mut p = ModelPart::new(lod_name, lod_mesh);
+        p.role = PartRole::Lod(level as u8);
+        variant.parts.push(p);
+        added_levels[level as usize] = true;
     }
+    lods_generated += added_levels.iter().filter(|&&b| b).count() as u32;
 
     let fits_budget = opt_rep.tris_after <= budget.max_tris && opt_rep.within_error_budget;
     Ok((variant, PlatformVariantReport { target: budget.target, optimize: opt_rep, lods_generated, fits_budget }))

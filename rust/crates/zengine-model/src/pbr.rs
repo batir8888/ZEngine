@@ -3,7 +3,8 @@
 //! never pass through an sRGB transfer function.
 use crate::{ModelDocument, ModelError, ModelMaterial, Result, document::TextureSlot};
 use image::RgbaImage;
-use std::collections::BTreeMap;
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
 use zengine_math::{Vec2, Vec3};
 
 pub(crate) fn linear(c: f32) -> f32 {
@@ -33,7 +34,7 @@ pub(crate) struct Sources<'a> {
 }
 impl<'a> Sources<'a> {
     pub fn new(doc: &'a ModelDocument, slots: impl IntoIterator<Item = u16>) -> Result<Self> {
-        let mut textures = BTreeMap::new();
+        let mut needed = BTreeSet::new();
         for index in slots {
             let m = doc
                 .materials
@@ -53,14 +54,22 @@ impl<'a> Sources<'a> {
                 let TextureSlot::Embedded(i) = slot else {
                     return Err(ModelError::invalid("embed external maps before sampling the material"));
                 };
-                if let std::collections::btree_map::Entry::Vacant(e) = textures.entry(*i) {
-                    let tex =
-                        doc.textures.get(*i).ok_or_else(|| ModelError::not_found("missing embedded material map"))?;
-                    let img = image::load_from_memory(&tex.png_bytes).map_err(|e| ModelError::io(e.to_string()))?;
-                    e.insert(img.to_rgba8());
+                if *i >= doc.textures.len() {
+                    return Err(ModelError::not_found("missing embedded material map"));
                 }
+                needed.insert(*i);
             }
         }
+        let ids: Vec<usize> = needed.into_iter().collect();
+        let decoded: Result<Vec<(usize, RgbaImage)>> = ids
+            .par_iter()
+            .map(|&i| {
+                let img =
+                    image::load_from_memory(&doc.textures[i].png_bytes).map_err(|e| ModelError::io(e.to_string()))?;
+                Ok((i, img.to_rgba8()))
+            })
+            .collect();
+        let textures = decoded?.into_iter().collect();
         Ok(Self { materials: &doc.materials, textures })
     }
     fn map(&self, slot: &Option<TextureSlot>, uv: Vec2, color: bool, default: [f32; 4]) -> [f32; 4] {

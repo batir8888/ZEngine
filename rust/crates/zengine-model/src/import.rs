@@ -7,6 +7,7 @@ use crate::{
     rig,
     surface_tools::{v, xyz},
 };
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use zengine_anim::{ModelData, ModelNode};
 use zengine_assets::Material;
@@ -24,22 +25,31 @@ fn unique(used: &mut BTreeSet<String>, seed: &str, default: &str) -> String {
     name
 }
 fn textures(doc: &mut ModelDocument, model: &ModelData) -> Result<()> {
+    // Encode valid embedded textures in parallel directly from borrowed RGBA slices (zero rgba clone).
+    let jobs: Vec<(usize, &zengine_assets::Texture)> = model
+        .textures
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let t = t.as_deref()?;
+            (t.width > 0 && t.height > 0 && !t.rgba.is_empty()).then_some((i, t))
+        })
+        .collect();
+    let encoded: Result<Vec<(usize, EmbeddedTexture)>> = jobs
+        .par_iter()
+        .map(|&(i, t)| {
+            let image =
+                image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(t.width as u32, t.height as u32, &t.rgba)
+                    .ok_or_else(|| ModelError::invalid("invalid asset texture dimensions"))?;
+            let mut png = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut png, image::ImageFormat::Png).map_err(|e| ModelError::io(e.to_string()))?;
+            Ok((i, EmbeddedTexture { name: t.name.clone(), mime: "image/png".into(), png_bytes: png.into_inner() }))
+        })
+        .collect();
     let mut map = BTreeMap::new();
-    for (i, t) in model.textures.iter().enumerate() {
-        let Some(t) = t else { continue };
-        if t.width <= 0 || t.height <= 0 || t.rgba.is_empty() {
-            continue;
-        }
-        let image = image::RgbaImage::from_raw(t.width as u32, t.height as u32, t.rgba.clone())
-            .ok_or_else(|| ModelError::invalid("invalid asset texture dimensions"))?;
-        let mut png = std::io::Cursor::new(Vec::new());
-        image.write_to(&mut png, image::ImageFormat::Png).map_err(|e| ModelError::io(e.to_string()))?;
+    for (i, tex) in encoded? {
         map.insert(i, doc.textures.len());
-        doc.textures.push(EmbeddedTexture {
-            name: t.name.clone(),
-            mime: "image/png".into(),
-            png_bytes: png.into_inner(),
-        });
+        doc.textures.push(tex);
     }
     let slot = |s: &str| {
         if s.is_empty() {
@@ -254,6 +264,20 @@ impl<'a> Hierarchy<'a> {
                 )
             })
             .collect::<Vec<_>>();
+        let rest_local: Vec<Mat4> =
+            nodes.iter().map(|n| Mat4::trs(n.translation, n.rotation.normalized(), n.scale)).collect();
+        let bone_offsets: Vec<Vec3> = doc
+            .skeleton
+            .bones
+            .iter()
+            .map(|bone| v(bone.head) - bone.parent.map_or(Vec3::ZERO, |j| v(doc.skeleton.bones[j].head)))
+            .collect();
+        let mut is_parent_joint = vec![false; doc.skeleton.bones.len()];
+        for bone in &doc.skeleton.bones {
+            if let Some(p) = bone.parent {
+                is_parent_joint[p] = true;
+            }
+        }
         let corrections = self
             .joints
             .iter()
@@ -294,8 +318,13 @@ impl<'a> Hierarchy<'a> {
             if times.len() > 65536 {
                 return Err(ModelError::invalid("asset animation exceeds 65536 distinct times"));
             }
-            let mut keys = Vec::with_capacity(times.len());
-            for time in times {
+            // Only recompute TRS for nodes actually touched by this clip's transform curves.
+            let mut animated_nodes: Vec<usize> = transforms.iter().map(|&(n, _, _, _)| n).collect();
+            animated_nodes.sort_unstable();
+            animated_nodes.dedup();
+
+            let bones = &doc.skeleton.bones;
+            let eval_key = |time: f32| -> Key {
                 let mut state = Pose::default();
                 for &(name, curve) in &weights {
                     state.morph_weights.insert(name.clone(), curve.evaluate(time));
@@ -309,30 +338,36 @@ impl<'a> Hierarchy<'a> {
                             frame[node].0[channel] = curve.evaluate(time);
                         }
                     }
-                    let local = frame
-                        .iter()
-                        .zip(nodes)
-                        .map(|(&(p, [x, y, z, w]), n)| Mat4::trs(v(p), Quat::new(x, y, z, w).normalized(), n.scale))
-                        .collect::<Vec<_>>();
+                    let mut local = rest_local.clone();
+                    for &node in &animated_nodes {
+                        let (p, [x, y, z, w]) = frame[node];
+                        local[node] = Mat4::trs(v(p), Quat::new(x, y, z, w).normalized(), nodes[node].scale);
+                    }
                     let animated = world(nodes, &self.order, &local);
-                    let joints = self
-                        .joints
+                    let joints: Vec<Mat4> =
+                        self.joints.iter().zip(&corrections).map(|(&n, &change)| change * animated[n]).collect();
+                    let joint_invs: Vec<Mat4> = joints
                         .iter()
-                        .zip(&corrections)
-                        .map(|(&n, &change)| change * animated[n])
-                        .collect::<Vec<_>>();
-                    for (i, bone) in doc.skeleton.bones.iter().enumerate() {
-                        let local = bone.parent.map_or(joints[i], |j| joints[i] * joints[j].inverse());
+                        .enumerate()
+                        .map(|(i, m)| if is_parent_joint[i] { m.inverse() } else { Mat4::IDENTITY })
+                        .collect();
+                    for (i, bone) in bones.iter().enumerate() {
+                        let local = bone.parent.map_or(joints[i], |j| joints[i] * joint_invs[j]);
                         let (p, r, _) = local.decompose();
-                        let offset = v(bone.head) - bone.parent.map_or(Vec3::ZERO, |j| v(doc.skeleton.bones[j].head));
+                        let offset = bone_offsets[i];
                         state.pose.insert(bone.name.clone(), xyz(r.to_euler()));
                         if (p - offset).length() > 1e-6 {
                             state.translations.insert(bone.name.clone(), xyz(p - offset));
                         }
                     }
                 }
-                keys.push(Key { time, state });
-            }
+                Key { time, state }
+            };
+            let keys: Vec<Key> = if times.len() >= 16 {
+                times.par_iter().map(|&t| eval_key(t)).collect()
+            } else {
+                times.iter().map(|&t| eval_key(t)).collect()
+            };
             let name = unique(&mut names, &clip.name, "Clip");
             let recovered = Clip { name: name.clone(), keys };
             recovered.validate(doc)?;

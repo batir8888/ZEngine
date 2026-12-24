@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use zengine_core::FastMap;
 use zengine_math::{Aabb, Vec2, Vec3};
 
-use crate::bake::{dilate_image, dilate_image_subregion, encode_png};
+use crate::bake::{dilate_channel_subregion, dilate_image, dilate_image_subregion, encode_png};
 use crate::bmesh::triangulate_polygon_indices;
 use crate::document::TextureSlot;
 use crate::multires;
@@ -552,10 +552,8 @@ fn rasterize_samples(
     let mut samples = Vec::new();
     let mut full_mask = bounds.is_none().then(|| vec![false; (size * size) as usize]);
     let mut sparse_seen: FastMap<(u32, u32), ()> = FastMap::default();
-    let mut normals = vec![Vec3::ZERO; mesh.vert_slots()];
-    for id in mesh.vert_ids() {
-        normals[id.0 as usize] = mesh.vert_normal(id);
-    }
+    // Compute smooth vertex normals lazily only for vertices surviving 3D-AABB culling.
+    let mut normals: Vec<Option<Vec3>> = vec![None; mesh.vert_slots()];
     for &fid in faces {
         let face = mesh.face(fid).unwrap();
         let normal = mesh.face_normal(fid);
@@ -582,7 +580,14 @@ fn rasterize_samples(
                     continue;
                 }
             }
-            let n = ids.map(|i| if face.smooth { normals[face.verts[i].0 as usize] } else { normal });
+            let n = ids.map(|i| {
+                if face.smooth {
+                    let vid = face.verts[i];
+                    *normals[vid.0 as usize].get_or_insert_with(|| mesh.vert_normal(vid))
+                } else {
+                    normal
+                }
+            });
             let min = |a: f32, b: f32, c: f32| a.min(b).min(c).floor().max(0.0) as u32;
             let max = |a: f32, b: f32, c: f32| (a.max(b).max(c).ceil() as u32).min(size);
             for y in min(a.y, b.y, c.y)..max(a.y, b.y, c.y) {
@@ -687,11 +692,13 @@ fn rasterize_subregion_mask(
     sub_mask
 }
 
+#[allow(clippy::too_many_arguments)]
 fn raster(
     mesh: &BMesh,
     faces: &[FaceId],
     opts: &Paint,
     img: &mut RgbImage,
+    packed_channel: Option<usize>,
     projector: Option<&crate::screen::Projector>,
     cache: Option<&CoverageCache>,
     precomputed: Option<&Rasterized>,
@@ -704,12 +711,31 @@ fn raster(
         owned = rasterize_samples(mesh, faces, opts.size, projector, opts.space, bounds)?;
         &owned
     };
-    let (count, dirty) = composite::apply(mesh, opts, img, projector, &rast.samples, cache)?;
+    let (count, dirty) = if let Some(ch_idx) = packed_channel {
+        composite::apply_single_channel(mesh, opts, img, ch_idx, projector, &rast.samples, cache)?
+    } else {
+        composite::apply(mesh, opts, img, projector, &rast.samples, cache)?
+    };
     if count == 0 {
         return Err(ModelError::selection("no painted texels: check the path, facing, material, mask and UV density"));
     }
     if opts.padding > 0 {
-        if let Some(mask) = &rast.full_mask {
+        if let Some(ch_idx) = packed_channel {
+            let (x0, y0, sw, sh) = dirty.expanded(opts.padding, opts.size);
+            let sub_mask = if let Some(mask) = &rast.full_mask {
+                let mut sm = vec![false; (sw * sh) as usize];
+                for sy in 0..sh {
+                    let src_row = ((y0 + sy) * opts.size + x0) as usize;
+                    let dst_row = (sy * sw) as usize;
+                    sm[dst_row..dst_row + sw as usize].copy_from_slice(&mask[src_row..src_row + sw as usize]);
+                }
+                sm
+            } else {
+                rasterize_subregion_mask(mesh, faces, opts.size, x0, y0, sw, sh)
+            };
+            let img_w = img.width();
+            dilate_channel_subregion(img.as_mut(), img_w, 3, ch_idx, &sub_mask, opts.padding, x0, y0, sw, sh);
+        } else if let Some(mask) = &rast.full_mask {
             let (x0, y0, sw, sh) = dirty.expanded(opts.padding, opts.size);
             if sw * sh * 2 < opts.size * opts.size {
                 let mut sub_mask = vec![false; (sw * sh) as usize];
@@ -879,27 +905,26 @@ fn paint_inner(
     if base.is_none() && channel.slot(mat).is_some() {
         apply_map_strength(&mut img, mat, channel);
     }
-    // glTF packs linear roughness into G and metalness into B. Preserve every
-    // other byte, including the padding, and fold the scalar into its own channel.
+    // glTF packs linear roughness into G and metalness into B. Operate directly in-place on that
+    // channel without cloning or scanning the full image on local strokes.
     let packed = match channel {
-        Channel::Roughness => Some((img.clone(), 1, mat.roughness)),
-        Channel::Metallic => Some((img.clone(), 2, mat.metallic)),
+        Channel::Roughness => Some((1usize, mat.roughness)),
+        Channel::Metallic => Some((2usize, mat.metallic)),
         _ => None,
     };
-    if let Some((_, index, factor)) = packed.as_ref() {
-        for pixel in img.pixels_mut() {
-            let byte = scalar.unwrap_or_else(|| (pixel[*index] as f32 * factor).round() as u8);
-            pixel.0 = [byte; 3];
+    if let Some((index, factor)) = packed {
+        if let Some(s) = scalar {
+            for pixel in img.pixels_mut() {
+                pixel.0[index] = s;
+            }
+        } else if (factor - 1.0).abs() > 1e-6 {
+            for pixel in img.pixels_mut() {
+                pixel.0[index] = (pixel.0[index] as f32 * factor).round() as u8;
+            }
         }
     }
-    let (painted_texels, dirty) = raster(mesh, &faces, opts, &mut img, projector, cache, precomputed)?;
-    if let Some((original, index, _)) = packed {
-        for (dst, src) in img.pixels_mut().zip(original.pixels()) {
-            let byte = dst[0];
-            *dst = *src;
-            dst[index] = byte;
-        }
-    }
+    let (painted_texels, dirty) =
+        raster(mesh, &faces, opts, &mut img, packed.map(|(i, _)| i), projector, cache, precomputed)?;
     // Copy-on-write for shared materials and textures. Do not modify the document before validation succeeds.
     let shared = doc.parts.iter().any(|p| {
         !std::ptr::eq(p, target) && p.mesh.face_ids().any(|id| p.mesh.face(id).unwrap().material == opts.material)
@@ -1425,11 +1450,6 @@ impl PbrPaint {
                 }
                 out
             });
-            let target_a = (alpha_val * 255.0).round() as u8;
-            let mut a_img = RgbImage::from_fn(self.size, self.size, |x, y| {
-                let a = rgba.get_pixel(x, y)[3];
-                Rgb([a, a, a])
-            });
             let stroke = Stroke {
                 brush: self.brush.clone(),
                 stroke: self.stroke.clone(),
@@ -1472,15 +1492,41 @@ impl PbrPaint {
                     clip: None,
                 }],
             };
-            let mesh_ref = doc.part_or_default(Some(&self.part))?.mesh.clone();
-            let faces: Vec<_> =
-                mesh_ref.face_ids().filter(|&f| mesh_ref.face(f).unwrap().material == material).collect();
-            let (a_painted, a_dirty) =
-                raster(&mesh_ref, &faces, &opts, &mut a_img, projector.as_ref(), Some(&cache), Some(&precomputed))?;
-            for (dst, src) in rgba.pixels_mut().zip(a_img.pixels()) {
-                dst.0[3] = src[0];
-            }
-            let _ = target_a;
+            let (a_painted, a_dirty) = {
+                let mesh_ref = &doc.part_or_default(Some(&self.part))?.mesh;
+                let (cnt, dirty) = composite::apply_alpha(
+                    mesh_ref,
+                    &opts,
+                    &mut rgba,
+                    projector.as_ref(),
+                    &precomputed.samples,
+                    Some(&cache),
+                )?;
+                if cnt == 0 {
+                    return Err(ModelError::selection(
+                        "no painted texels: check the path, facing, material, mask and UV density",
+                    ));
+                }
+                if opts.padding > 0 {
+                    let (x0, y0, sw, sh) = dirty.expanded(opts.padding, opts.size);
+                    let sub_mask = if let Some(mask) = &precomputed.full_mask {
+                        let mut sm = vec![false; (sw * sh) as usize];
+                        for sy in 0..sh {
+                            let src_row = ((y0 + sy) * opts.size + x0) as usize;
+                            let dst_row = (sy * sw) as usize;
+                            sm[dst_row..dst_row + sw as usize].copy_from_slice(&mask[src_row..src_row + sw as usize]);
+                        }
+                        sm
+                    } else {
+                        let faces: Vec<_> =
+                            mesh_ref.face_ids().filter(|&f| mesh_ref.face(f).unwrap().material == material).collect();
+                        rasterize_subregion_mask(mesh_ref, &faces, opts.size, x0, y0, sw, sh)
+                    };
+                    let rw = rgba.width();
+                    dilate_channel_subregion(rgba.as_mut(), rw, 4, 3, &sub_mask, opts.padding, x0, y0, sw, sh);
+                }
+                (cnt, dirty)
+            };
             dirty_union.union(a_dirty);
             batch.store(tex_id, rgb_img, Some(rgba), format!("{}_albedo_{material}", self.part), a_dirty);
             doc.materials[slot].albedo_texture = Some(TextureSlot::Embedded(tex_id));
@@ -1681,17 +1727,18 @@ pub fn diagnose_uv_paint(mesh: &BMesh, material: u16, size: u32, padding: u32) -
         diag.max_stretch = max_s;
     }
 
-    // 3. Estimate mip gutter clearance between disconnected UV islands.
-    let mut island_of: FastMap<u32, u32> = FastMap::default();
+    // 3. Estimate exact minimum Chebyshev mip gutter clearance between disconnected UV islands
+    // via dense slot indexing + O(probe_size^2) multi-source BFS (instead of ~285M FastMap lookups).
+    let mut island_of = vec![u32::MAX; mesh.face_slots()];
     let mut next_island = 0u32;
     for &fid in &faces {
-        if island_of.contains_key(&fid.0) {
+        if island_of[fid.0 as usize] != u32::MAX {
             continue;
         }
         let iid = next_island;
         next_island += 1;
         let mut q = std::collections::VecDeque::new();
-        island_of.insert(fid.0, iid);
+        island_of[fid.0 as usize] = iid;
         q.push_back(fid);
         while let Some(cur) = q.pop_front() {
             for eid in mesh.face_edges(cur) {
@@ -1699,8 +1746,9 @@ pub fn diagnose_uv_paint(mesh: &BMesh, material: u16, size: u32, padding: u32) -
                     continue;
                 }
                 for &nf in mesh.edge_faces(eid) {
-                    if nf != cur && !island_of.contains_key(&nf.0) && mesh.face(nf).unwrap().material == material {
-                        island_of.insert(nf.0, iid);
+                    if nf != cur && island_of[nf.0 as usize] == u32::MAX && mesh.face(nf).unwrap().material == material
+                    {
+                        island_of[nf.0 as usize] = iid;
                         q.push_back(nf);
                     }
                 }
@@ -1711,26 +1759,85 @@ pub fn diagnose_uv_paint(mesh: &BMesh, material: u16, size: u32, padding: u32) -
     let check_r = ((padding.max(2) as f32 / scale_factor).ceil() as i32).clamp(1, 16);
     let mut min_gap = u32::MAX;
     if next_island > 1 {
-        for y in 0..probe_size as i32 {
-            for x in 0..probe_size as i32 {
-                let f0 = owner[(y * probe_size as i32 + x) as usize];
-                if f0 == u32::MAX {
+        let ps = probe_size as i32;
+        let total = (probe_size * probe_size) as usize;
+        let mut src_island = vec![u32::MAX; total];
+        let mut dist = vec![u16::MAX; total];
+        for (i, &f0) in owner.iter().enumerate() {
+            if f0 != u32::MAX {
+                src_island[i] = island_of[f0 as usize];
+                dist[i] = 0;
+            }
+        }
+        // Seed frontier strictly with boundary pixels of each island (8-adjacent to empty or another island).
+        let mut frontier: Vec<(i32, i32)> = Vec::new();
+        let mut best_cheb = u32::MAX;
+        for y in 0..ps {
+            let row = (y * ps) as usize;
+            for x in 0..ps {
+                let i0 = src_island[row + x as usize];
+                if i0 == u32::MAX {
                     continue;
                 }
-                let i0 = island_of[&f0];
-                for dy in -check_r..=check_r {
-                    for dx in -check_r..=check_r {
-                        let (nx, ny) = (x + dx, y + dy);
-                        if nx >= 0 && ny >= 0 && nx < probe_size as i32 && ny < probe_size as i32 {
-                            let f1 = owner[(ny * probe_size as i32 + nx) as usize];
-                            if f1 != u32::MAX && island_of[&f1] != i0 {
-                                let dist_px = ((dx.abs().max(dy.abs()) as f32) * scale_factor).round() as u32;
-                                min_gap = min_gap.min(dist_px);
+                let mut is_border = false;
+                let y0 = (y - 1).max(0);
+                let y1 = (y + 1).min(ps - 1);
+                let x0 = (x - 1).max(0);
+                let x1 = (x + 1).min(ps - 1);
+                for ny in y0..=y1 {
+                    let nrow = (ny * ps) as usize;
+                    for nx in x0..=x1 {
+                        let i1 = src_island[nrow + nx as usize];
+                        if i1 != i0 {
+                            is_border = true;
+                            if i1 != u32::MAX {
+                                best_cheb = 1;
+                            }
+                        }
+                    }
+                }
+                if is_border {
+                    frontier.push((x, y));
+                }
+            }
+        }
+        let max_steps = (check_r / 2 + 1) as u32;
+        let mut next_frontier: Vec<(i32, i32)> = Vec::new();
+        for step in 1..=max_steps {
+            if best_cheb < 2 * step || frontier.is_empty() {
+                break;
+            }
+            next_frontier.clear();
+            for &(x, y) in &frontier {
+                let idx = (y * ps + x) as usize;
+                let i0 = src_island[idx];
+                let d0 = dist[idx] as u32;
+                let y0 = (y - 1).max(0);
+                let y1 = (y + 1).min(ps - 1);
+                let x0 = (x - 1).max(0);
+                let x1 = (x + 1).min(ps - 1);
+                for ny in y0..=y1 {
+                    let nrow = (ny * ps) as usize;
+                    for nx in x0..=x1 {
+                        let nidx = nrow + nx as usize;
+                        let i1 = src_island[nidx];
+                        if i1 == u32::MAX {
+                            src_island[nidx] = i0;
+                            dist[nidx] = step as u16;
+                            next_frontier.push((nx, ny));
+                        } else if i1 != i0 {
+                            let cand = d0 + dist[nidx] as u32 + 1;
+                            if cand <= check_r as u32 {
+                                best_cheb = best_cheb.min(cand);
                             }
                         }
                     }
                 }
             }
+            std::mem::swap(&mut frontier, &mut next_frontier);
+        }
+        if best_cheb != u32::MAX {
+            min_gap = (best_cheb as f32 * scale_factor).round() as u32;
         }
     }
     diag.min_gutter_px = if min_gap == u32::MAX { size } else { min_gap };

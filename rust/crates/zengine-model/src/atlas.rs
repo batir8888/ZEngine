@@ -9,6 +9,7 @@ use crate::{
     uv::{collect_seam_islands, face_uv_area, try_shelf_pack},
 };
 use image::{Rgb, RgbImage, Rgba, RgbaImage};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use zengine_math::Vec2;
@@ -71,17 +72,22 @@ fn slots_mut(m: &mut ModelMaterial) -> [&mut Option<TextureSlot>; 6] {
 }
 
 /// Hidden sources remain editable in the document. Compact only the export
-/// copy, keeping all visible and LOD materials and preserving shared textures.
+/// copy, keeping all visible and LOD materials and preserving shared textures
+/// without cloning hidden source parts, unused textures, or edit history.
 pub fn compact_export(doc: &ModelDocument) -> Result<ModelDocument> {
-    let mut out = doc.clone();
-    out.parts.retain(|p| {
-        p.visible && matches!(p.role, PartRole::Main | PartRole::Lowpoly) || matches!(p.role, PartRole::Lod(_))
-    });
+    let mut parts: Vec<_> = doc
+        .parts
+        .iter()
+        .filter(|p| {
+            p.visible && matches!(p.role, PartRole::Main | PartRole::Lowpoly) || matches!(p.role, PartRole::Lod(_))
+        })
+        .cloned()
+        .collect();
     let mut used = BTreeSet::new();
-    for p in &out.parts {
+    for p in &parts {
         used.extend(p.mesh.face_ids().map(|f| p.mesh.face(f).unwrap().material));
     }
-    let mut mats = Vec::new();
+    let mut mats = Vec::with_capacity(used.len());
     let mut textures = Vec::new();
     let mut slots = BTreeMap::new();
     let mut ids = BTreeMap::new();
@@ -100,17 +106,16 @@ pub fn compact_export(doc: &ModelDocument) -> Result<ModelDocument> {
         slots.insert(index, mats.len() as u16);
         mats.push(mat);
     }
-    for p in &mut out.parts {
+    for p in &mut parts {
         for id in p.mesh.face_ids().collect::<Vec<_>>() {
             let face = p.mesh.face_mut(id).unwrap();
             face.material = slots[&face.material];
         }
     }
-    out.materials = mats;
-    out.textures = textures;
+    let mut designs = doc.designs.clone();
     let mut impostors = BTreeMap::new();
-    for (key, mut meta) in doc.designs.impostors.clone() {
-        if out.parts.iter().any(|p| p.name == meta.part)
+    for (key, mut meta) in designs.impostors {
+        if parts.iter().any(|p| p.name == meta.part)
             && let (Some(&mat), Some(&tex)) = (slots.get(&(meta.material as u16)), ids.get(&meta.texture))
         {
             meta.material = mat as usize;
@@ -118,8 +123,21 @@ pub fn compact_export(doc: &ModelDocument) -> Result<ModelDocument> {
             impostors.insert(key, meta);
         }
     }
-    out.designs.impostors = impostors;
-    Ok(out)
+    designs.impostors = impostors;
+    Ok(ModelDocument {
+        history: Default::default(),
+        version: doc.version,
+        name: doc.name.clone(),
+        auto_smooth_deg: doc.auto_smooth_deg,
+        parts,
+        materials: mats,
+        textures,
+        skeleton: doc.skeleton.clone(),
+        motion: doc.motion.clone(),
+        curves: doc.curves.clone(),
+        designs,
+        recipe: doc.recipe.clone(),
+    })
 }
 
 impl Atlas {
@@ -315,24 +333,40 @@ impl Atlas {
                 }
             }
         }
-        let mut textures = Vec::new();
-        let mut add = |name: &str, img: image::DynamicImage| -> Result<Option<TextureSlot>> {
-            let mut raw = Vec::new();
-            img.write_to(&mut std::io::Cursor::new(&mut raw), image::ImageFormat::Png)
-                .map_err(|e| ModelError::io(e.to_string()))?;
-            let idx = doc.textures.len() + textures.len();
-            textures.push(EmbeddedTexture {
-                name: format!("{}_{name}", self.name),
-                mime: "image/png".into(),
-                png_bytes: raw,
-            });
-            Ok(Some(TextureSlot::Embedded(idx)))
-        };
-        let albedo = add("albedo", color.into())?;
-        let packed = add("orm", packed.into())?;
-        let normal = normal.map(|img| add("normal", img.into())).transpose()?.flatten();
-        let emission = emission.map(|img| add("emission", img.into())).transpose()?.flatten();
-        let relief = relief.map(|img| add("height", img.into())).transpose()?.flatten();
+        // Encode all atlas maps to PNG in parallel across CPU cores.
+        let mut jobs: Vec<(&str, image::DynamicImage)> = vec![("albedo", color.into()), ("orm", packed.into())];
+        let normal_pos = normal.map(|img| {
+            let p = jobs.len();
+            jobs.push(("normal", img.into()));
+            p
+        });
+        let emission_pos = emission.map(|img| {
+            let p = jobs.len();
+            jobs.push(("emission", img.into()));
+            p
+        });
+        let relief_pos = relief.map(|img| {
+            let p = jobs.len();
+            jobs.push(("height", img.into()));
+            p
+        });
+        let atlas_name = &self.name;
+        let textures: Result<Vec<EmbeddedTexture>> = jobs
+            .into_par_iter()
+            .map(|(name, img)| {
+                let mut raw = Vec::new();
+                img.write_to(&mut std::io::Cursor::new(&mut raw), image::ImageFormat::Png)
+                    .map_err(|e| ModelError::io(e.to_string()))?;
+                Ok(EmbeddedTexture { name: format!("{atlas_name}_{name}"), mime: "image/png".into(), png_bytes: raw })
+            })
+            .collect();
+        let textures = textures?;
+        let base_idx = doc.textures.len();
+        let albedo = Some(TextureSlot::Embedded(base_idx));
+        let packed = Some(TextureSlot::Embedded(base_idx + 1));
+        let normal = normal_pos.map(|p| TextureSlot::Embedded(base_idx + p));
+        let emission = emission_pos.map(|p| TextureSlot::Embedded(base_idx + p));
+        let relief = relief_pos.map(|p| TextureSlot::Embedded(base_idx + p));
         let materials = groups
             .iter()
             .enumerate()

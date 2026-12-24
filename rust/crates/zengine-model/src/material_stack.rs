@@ -3,12 +3,15 @@
 //! opacity, visibility, locking, reordering, duplication, and multi-channel before/after diffing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use image::{Rgb, RgbImage};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use zengine_math::{Vec2, Vec3};
 
-use crate::bake::{dilate_image, encode_png};
+use crate::bake::{dilate_image, dilate_image_subregion, encode_png};
 use crate::bmesh::triangulate_polygon_indices;
 use crate::document::TextureSlot;
 use crate::multires;
@@ -803,14 +806,9 @@ pub fn apply(doc: &mut ModelDocument, op: &MaterialLayerOp) -> Result<StackRepor
         LayerAction::Rebake => {}
     }
 
-    // Validate and bake on a staged copy for atomic rollback on any error.
-    let history = std::mem::take(&mut doc.history);
-    let mut staged = doc.clone();
-    doc.history = history;
-    staged.materials[slot].layers = Some(stack.clone());
-    let baked = composite_into_document(&mut staged, op.part.as_deref(), op.material, &stack)?;
-    staged.history = std::mem::take(&mut doc.history);
-    *doc = staged;
+    // Validate, render, and encode maps against `&*doc` first for zero-clone atomic rollback.
+    let baked = composite_into_document(doc, op.part.as_deref(), op.material, &stack)?;
+    doc.materials[slot].layers = Some(stack.clone());
     Ok(StackReport { layers: count_layers(&stack.layers), channels_baked: baked, material: slot })
 }
 
@@ -1040,24 +1038,44 @@ fn combine_mask(cur: f32, sel: f32, mode: MaskCombine) -> f32 {
     }
 }
 
-fn morph_mask_grid(grid: &mut [f32], size: u32, radius: u32, dilate: bool) {
-    let (w, h) = (size as i32, size as i32);
+/// Double-buffered separable 3x3 morphological dilation/erosion (`radius` passes, zero per-pass clones).
+fn morph_mask_grid(grid: &mut [f32], w: u32, h: u32, radius: u32, dilate: bool) {
+    let (wi, hi) = (w as usize, h as usize);
+    if wi == 0 || hi == 0 || radius == 0 {
+        return;
+    }
+    let mut tmp = vec![0.0f32; wi * hi];
     for _ in 0..radius {
-        let prev = grid.to_vec();
-        for y in 0..h {
-            for x in 0..w {
-                let idx = (y * w + x) as usize;
-                let mut best = prev[idx];
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        let (nx, ny) = (x + dx, y + dy);
-                        if nx >= 0 && ny >= 0 && nx < w && ny < h {
-                            let v = prev[(ny * w + nx) as usize];
-                            best = if dilate { best.max(v) } else { best.min(v) };
-                        }
-                    }
+        // Horizontal 1D pass: `grid` -> `tmp`.
+        for y in 0..hi {
+            let row = y * wi;
+            for x in 0..wi {
+                let mut best = grid[row + x];
+                if x > 0 {
+                    let v = grid[row + x - 1];
+                    best = if dilate { best.max(v) } else { best.min(v) };
                 }
-                grid[idx] = best;
+                if x + 1 < wi {
+                    let v = grid[row + x + 1];
+                    best = if dilate { best.max(v) } else { best.min(v) };
+                }
+                tmp[row + x] = best;
+            }
+        }
+        // Vertical 1D pass: `tmp` -> `grid`.
+        for y in 0..hi {
+            let row = y * wi;
+            for x in 0..wi {
+                let mut best = tmp[row + x];
+                if y > 0 {
+                    let v = tmp[(y - 1) * wi + x];
+                    best = if dilate { best.max(v) } else { best.min(v) };
+                }
+                if y + 1 < hi {
+                    let v = tmp[(y + 1) * wi + x];
+                    best = if dilate { best.max(v) } else { best.min(v) };
+                }
+                grid[row + x] = best;
             }
         }
     }
@@ -1202,29 +1220,46 @@ fn eval_mask(
         }
     }
 
-    // 3. Optional UV-space expand, shrink, and Gaussian feathering.
-    if m.expand_px > 0 || m.shrink_px > 0 || m.feather_px > 0.05 {
-        let mut grid = vec![0.0f32; (size * size) as usize];
+    // 3. Optional UV-space expand, shrink, and Gaussian feathering restricted to the active sample bbox.
+    if (m.expand_px > 0 || m.shrink_px > 0 || m.feather_px > 0.05) && !samples.is_empty() {
+        let expand = m.expand_px.min(32);
+        let shrink = m.shrink_px.min(32);
+        let feather = m.feather_px.min(32.0);
+        let pad = expand + shrink + if feather > 0.05 { (feather * 3.0).ceil() as u32 + 2 } else { 0 };
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+        for s in samples {
+            x0 = x0.min(s.x);
+            y0 = y0.min(s.y);
+            x1 = x1.max(s.x);
+            y1 = y1.max(s.y);
+        }
+        x0 = x0.saturating_sub(pad);
+        y0 = y0.saturating_sub(pad);
+        x1 = (x1.saturating_add(pad) + 1).min(size);
+        y1 = (y1.saturating_add(pad) + 1).min(size);
+        let gw = (x1 - x0).max(1);
+        let gh = (y1 - y0).max(1);
+        let mut grid = vec![0.0f32; (gw * gh) as usize];
         for (i, s) in samples.iter().enumerate() {
-            grid[(s.y * size + s.x) as usize] = vals[i].clamp(0.0, 1.0);
+            grid[((s.y - y0) * gw + (s.x - x0)) as usize] = vals[i].clamp(0.0, 1.0);
         }
-        if m.expand_px > 0 {
-            morph_mask_grid(&mut grid, size, m.expand_px.min(32), true);
+        if expand > 0 {
+            morph_mask_grid(&mut grid, gw, gh, expand, true);
         }
-        if m.shrink_px > 0 {
-            morph_mask_grid(&mut grid, size, m.shrink_px.min(32), false);
+        if shrink > 0 {
+            morph_mask_grid(&mut grid, gw, gh, shrink, false);
         }
-        if m.feather_px > 0.05 {
-            let gray = image::GrayImage::from_fn(size, size, |x, y| {
-                image::Luma([(grid[(y * size + x) as usize] * 255.0).round() as u8])
+        if feather > 0.05 {
+            let gray = image::GrayImage::from_fn(gw, gh, |x, y| {
+                image::Luma([(grid[(y * gw + x) as usize] * 255.0).round() as u8])
             });
-            let blurred = image::imageops::blur(&gray, m.feather_px.min(32.0));
+            let blurred = image::imageops::blur(&gray, feather);
             for (i, s) in samples.iter().enumerate() {
-                vals[i] = blurred.get_pixel(s.x, s.y)[0] as f32 / 255.0;
+                vals[i] = blurred.get_pixel(s.x - x0, s.y - y0)[0] as f32 / 255.0;
             }
         } else {
             for (i, s) in samples.iter().enumerate() {
-                vals[i] = grid[(s.y * size + s.x) as usize];
+                vals[i] = grid[((s.y - y0) * gw + (s.x - x0)) as usize];
             }
         }
     }
@@ -1344,16 +1379,17 @@ fn composite_layers(
                 }
             }
             LayerKind::Paint { strokes } => {
+                if !strokes.iter().any(|s| s.erase || stroke_value(s, ch).is_some()) {
+                    continue;
+                }
                 let mut surface = None;
                 let mut layer_buf = buf.to_vec();
                 let mut alpha = vec![0.0f32; samples.len()];
-                let mut any = false;
                 for s in strokes {
                     let target = if s.erase { None } else { stroke_value(s, ch) };
                     if !s.erase && target.is_none() {
                         continue;
                     }
-                    any = true;
                     let path = crate::detail::stabilized(&s.path, s.stabilize)?;
                     let fp = Footprint::new(&path, mesh, &mut surface, true)?;
                     let wear = s.wear.as_ref().map(|w| w.prepare(mesh)).transpose()?;
@@ -1386,9 +1422,6 @@ fn composite_layers(
                         }
                     }
                 }
-                if !any {
-                    continue;
-                }
                 for (i, dst) in buf.iter_mut().enumerate() {
                     let a = alpha[i];
                     let w = (layer.opacity * mask[i]).clamp(0.0, 1.0);
@@ -1419,12 +1452,25 @@ fn composite_layers(
             }
             LayerKind::Filter { filter } => {
                 let blurred = match filter {
-                    LayerFilter::Blur { sigma } | LayerFilter::Sharpen { sigma, .. } => {
-                        let mut img = RgbImage::new(size, size);
-                        for (i, s) in samples.iter().enumerate() {
-                            img.put_pixel(s.x, s.y, Rgb(encode_channel(ch, buf[i])));
+                    LayerFilter::Blur { sigma } | LayerFilter::Sharpen { sigma, .. } if !samples.is_empty() => {
+                        let pad = (*sigma * 3.0).ceil() as u32 + 2;
+                        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+                        for s in samples {
+                            x0 = x0.min(s.x);
+                            y0 = y0.min(s.y);
+                            x1 = x1.max(s.x);
+                            y1 = y1.max(s.y);
                         }
-                        Some(image::imageops::blur(&img, *sigma))
+                        x0 = x0.saturating_sub(pad);
+                        y0 = y0.saturating_sub(pad);
+                        x1 = (x1.saturating_add(pad) + 1).min(size);
+                        y1 = (y1.saturating_add(pad) + 1).min(size);
+                        let (cw, ch_h) = ((x1 - x0).max(1), (y1 - y0).max(1));
+                        let mut img = RgbImage::new(cw, ch_h);
+                        for (i, s) in samples.iter().enumerate() {
+                            img.put_pixel(s.x - x0, s.y - y0, Rgb(encode_channel(ch, buf[i])));
+                        }
+                        Some((x0, y0, image::imageops::blur(&img, *sigma)))
                     }
                     _ => None,
                 };
@@ -1451,11 +1497,13 @@ fn composite_layers(
                         }
                         LayerFilter::Blur { .. } => {
                             let s = &samples[i];
-                            blurred.as_ref().unwrap().get_pixel(s.x, s.y).0.map(|x| x as f32 / 255.0)
+                            let (x0, y0, bimg) = blurred.as_ref().unwrap();
+                            bimg.get_pixel(s.x - x0, s.y - y0).0.map(|x| x as f32 / 255.0)
                         }
                         LayerFilter::Sharpen { amount, .. } => {
                             let s = &samples[i];
-                            let b = blurred.as_ref().unwrap().get_pixel(s.x, s.y).0.map(|x| x as f32 / 255.0);
+                            let (x0, y0, bimg) = blurred.as_ref().unwrap();
+                            let b = bimg.get_pixel(s.x - x0, s.y - y0).0.map(|x| x as f32 / 255.0);
                             std::array::from_fn(|k| (dst[k] + (dst[k] - b[k]) * amount).clamp(0.0, 1.0))
                         }
                         LayerFilter::Invert => dst.map(|v| 1.0 - v),
@@ -1468,6 +1516,83 @@ fn composite_layers(
         }
     }
     Ok(())
+}
+
+type CachedRaster = Arc<(Vec<Sample>, Vec<bool>)>;
+type PrefixEntry = ((u64, u8, u64), Vec<[f32; 3]>);
+type PrevChannelKey = (u64, u8, u32, u32, u64);
+type PrevChannelVal = (u64, Vec<[f32; 3]>, RgbImage);
+
+/// Bounded in-memory cache for material-stack rasterization, per-layer prefix buffers, and
+/// previous channel images (for dirty-rect incremental re-dilation and fast `compare_layer`).
+#[derive(Default)]
+struct StackCache {
+    raster: Vec<(u64, CachedRaster)>,
+    prefixes: Vec<PrefixEntry>,
+    /// Previous channel state `(mesh_key, ch_id, size, padding, blank_hash) -> (stack_hash, buf, img)`.
+    prev_channel: Vec<(PrevChannelKey, PrevChannelVal)>,
+}
+
+fn stack_cache() -> &'static Mutex<StackCache> {
+    static CACHE: OnceLock<Mutex<StackCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(StackCache::default()))
+}
+
+fn fingerprint_mesh(mesh: &BMesh, faces: &[FaceId], material: u16, size: u32) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    material.hash(&mut h);
+    size.hash(&mut h);
+    faces.len().hash(&mut h);
+    mesh.vert_count().hash(&mut h);
+    for &fid in faces {
+        fid.0.hash(&mut h);
+        let f = mesh.face(fid).unwrap();
+        f.smooth.hash(&mut h);
+        f.verts.len().hash(&mut h);
+        for (&vid, l) in f.verts.iter().zip(&f.loops) {
+            vid.0.hash(&mut h);
+            let p = mesh.pos(vid);
+            p.x.to_bits().hash(&mut h);
+            p.y.to_bits().hash(&mut h);
+            p.z.to_bits().hash(&mut h);
+            l.uv.x.to_bits().hash(&mut h);
+            l.uv.y.to_bits().hash(&mut h);
+        }
+        for eid in mesh.face_edges(fid) {
+            if mesh.edge(eid).is_some_and(|e| e.seam) {
+                eid.0.hash(&mut h);
+            }
+        }
+    }
+    for (tag, ids) in &mesh.face_tags {
+        tag.hash(&mut h);
+        ids.len().hash(&mut h);
+        for &fid in ids {
+            fid.0.hash(&mut h);
+        }
+    }
+    for (tag, ids) in &mesh.vert_tags {
+        tag.hash(&mut h);
+        ids.len().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_layer_step(prev: u64, layer: &MaterialLayer) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    prev.hash(&mut h);
+    if let Ok(bytes) = serde_json::to_vec(layer) {
+        bytes.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_blank(blank: [f32; 3]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in blank {
+        c.to_bits().hash(&mut h);
+    }
+    h.finish()
 }
 
 fn render_stack_maps(
@@ -1498,31 +1623,166 @@ fn render_stack_maps(
         active_ids.insert(channel_id(Channel::Albedo));
     }
 
-    let (samples, uv_mask) = rasterize_material(mesh, &faces, stack.size)?;
-    let mut maps = BTreeMap::new();
-    for id in active_ids {
-        let ch = channel_from_id(id);
-        let blank = channel_blank(ch, mat);
-        let mut buf = vec![blank; samples.len()];
-        composite_layers(mesh, &samples, stack.size, ch, &stack.layers, &mut buf)?;
-
-        let mut img = RgbImage::from_pixel(stack.size, stack.size, Rgb(encode_channel(ch, blank)));
-        for (i, s) in samples.iter().enumerate() {
-            img.put_pixel(s.x, s.y, Rgb(encode_channel(ch, buf[i])));
+    let mesh_key = fingerprint_mesh(mesh, &faces, material, stack.size);
+    let cached_rast = {
+        let guard = stack_cache().lock().unwrap();
+        guard.raster.iter().find(|(k, _)| *k == mesh_key).map(|(_, v)| Arc::clone(v))
+    };
+    let rast = if let Some(r) = cached_rast {
+        r
+    } else {
+        let computed = Arc::new(rasterize_material(mesh, &faces, stack.size)?);
+        let mut guard = stack_cache().lock().unwrap();
+        if guard.raster.len() >= 4 {
+            guard.raster.remove(0);
         }
-        if stack.padding > 0 {
-            dilate_image(&mut img, &uv_mask, stack.padding);
-            if ch == Channel::Normal {
-                for (pixel, &covered) in img.pixels_mut().zip(&uv_mask) {
-                    if !covered {
-                        pixel.0 = encode_channel(ch, pixel.0.map(|x| x as f32 / 255.0));
+        guard.raster.push((mesh_key, Arc::clone(&computed)));
+        computed
+    };
+    let (samples, uv_mask) = (&rast.0, &rast.1);
+
+    let active_vec: Vec<u8> = active_ids.into_iter().collect();
+    let per_channel: Result<Vec<(u8, RgbImage)>> = active_vec
+        .par_iter()
+        .map(|&id| {
+            let ch = channel_from_id(id);
+            let blank = channel_blank(ch, mat);
+            let blank_hash = hash_blank(blank);
+            let mut prefix_hashes = Vec::with_capacity(stack.layers.len() + 1);
+            let mut cur_hash = blank_hash;
+            prefix_hashes.push(cur_hash);
+            for l in &stack.layers {
+                cur_hash = hash_layer_step(cur_hash, l);
+                prefix_hashes.push(cur_hash);
+            }
+            let full_hash = cur_hash;
+            let pkey = (mesh_key, id, stack.size, stack.padding, blank_hash);
+
+            // Check exact full-channel cache hit or longest cached layer prefix.
+            let (exact_hit, start_idx, mut buf, prev_state) = {
+                let guard = stack_cache().lock().unwrap();
+                let prev = guard.prev_channel.iter().find(|(k, _)| *k == pkey).map(|(_, v)| v.clone());
+                if let Some((ph, _, ref img)) = prev
+                    && ph == full_hash
+                {
+                    (Some(img.clone()), stack.layers.len(), Vec::new(), None)
+                } else {
+                    let mut hit_idx = 0usize;
+                    let mut hit_buf = None;
+                    for k in (1..=stack.layers.len()).rev() {
+                        let key = (mesh_key, id, prefix_hashes[k]);
+                        if let Some((_, snap)) = guard.prefixes.iter().find(|(pk, _)| *pk == key) {
+                            hit_idx = k;
+                            hit_buf = Some(snap.clone());
+                            break;
+                        }
+                    }
+                    (None, hit_idx, hit_buf.unwrap_or_else(|| vec![blank; samples.len()]), prev)
+                }
+            };
+            if let Some(img) = exact_hit {
+                return Ok((id, img));
+            }
+
+            // Evaluate only uncached top layers `start_idx..len`, recording intermediate prefixes.
+            let mut new_prefixes = Vec::new();
+            for idx in start_idx..stack.layers.len() {
+                composite_layers(mesh, samples, stack.size, ch, &stack.layers[idx..=idx], &mut buf)?;
+                new_prefixes.push(((mesh_key, id, prefix_hashes[idx + 1]), buf.clone()));
+            }
+
+            // Incremental dirty-rect image update + subregion dilation when a previous image for this
+            // channel exists, otherwise full raster + BFS dilation.
+            let img = if let Some((_, prev_buf, mut prev_img)) = prev_state
+                && prev_buf.len() == buf.len()
+            {
+                let mut dirty = DirtyRect::empty();
+                for (i, s) in samples.iter().enumerate() {
+                    let new_px = encode_channel(ch, buf[i]);
+                    let old_px = encode_channel(ch, prev_buf[i]);
+                    if new_px != old_px {
+                        prev_img.put_pixel(s.x, s.y, Rgb(new_px));
+                        dirty.include(s.x, s.y);
                     }
                 }
+                let [_, _, dw, dh] = dirty.to_array();
+                if stack.padding > 0 && dw > 0 && dh > 0 {
+                    let (x0, y0, sw, sh) = dirty.expanded(stack.padding, stack.size);
+                    if sw * sh * 2 < stack.size * stack.size {
+                        let mut sub_mask = vec![false; (sw * sh) as usize];
+                        for sy in 0..sh {
+                            let src_row = ((y0 + sy) * stack.size + x0) as usize;
+                            let dst_row = (sy * sw) as usize;
+                            sub_mask[dst_row..dst_row + sw as usize]
+                                .copy_from_slice(&uv_mask[src_row..src_row + sw as usize]);
+                        }
+                        dilate_image_subregion(&mut prev_img, &sub_mask, stack.padding, x0, y0, sw, sh);
+                        if ch == Channel::Normal {
+                            for sy in 0..sh {
+                                for sx in 0..sw {
+                                    if !sub_mask[(sy * sw + sx) as usize] {
+                                        let p = prev_img.get_pixel_mut(x0 + sx, y0 + sy);
+                                        p.0 = encode_channel(ch, p.0.map(|x| x as f32 / 255.0));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        dilate_image(&mut prev_img, uv_mask, stack.padding);
+                        if ch == Channel::Normal {
+                            for (pixel, &covered) in prev_img.pixels_mut().zip(uv_mask) {
+                                if !covered {
+                                    pixel.0 = encode_channel(ch, pixel.0.map(|x| x as f32 / 255.0));
+                                }
+                            }
+                        }
+                    }
+                }
+                prev_img
+            } else {
+                let mut img = RgbImage::from_pixel(stack.size, stack.size, Rgb(encode_channel(ch, blank)));
+                for (i, s) in samples.iter().enumerate() {
+                    img.put_pixel(s.x, s.y, Rgb(encode_channel(ch, buf[i])));
+                }
+                if stack.padding > 0 {
+                    dilate_image(&mut img, uv_mask, stack.padding);
+                    if ch == Channel::Normal {
+                        for (pixel, &covered) in img.pixels_mut().zip(uv_mask) {
+                            if !covered {
+                                pixel.0 = encode_channel(ch, pixel.0.map(|x| x as f32 / 255.0));
+                            }
+                        }
+                    }
+                }
+                img
+            };
+
+            {
+                let mut guard = stack_cache().lock().unwrap();
+                for entry in new_prefixes {
+                    if let Some(pos) = guard.prefixes.iter().position(|(k, _)| *k == entry.0) {
+                        guard.prefixes[pos].1 = entry.1;
+                    } else {
+                        if guard.prefixes.len() >= 24 {
+                            guard.prefixes.remove(0);
+                        }
+                        guard.prefixes.push(entry);
+                    }
+                }
+                if let Some(pos) = guard.prev_channel.iter().position(|(k, _)| *k == pkey) {
+                    guard.prev_channel[pos].1 = (full_hash, buf, img.clone());
+                } else {
+                    if guard.prev_channel.len() >= 12 {
+                        guard.prev_channel.remove(0);
+                    }
+                    guard.prev_channel.push((pkey, (full_hash, buf, img.clone())));
+                }
             }
-        }
-        maps.insert(id, img);
-    }
-    Ok(maps)
+            Ok((id, img))
+        })
+        .collect();
+
+    Ok(per_channel?.into_iter().collect())
 }
 
 fn composite_into_document(
@@ -1536,23 +1796,13 @@ fn composite_into_document(
     let target_name = doc.part_or_default(part)?.name.clone();
     let count = maps.len();
 
-    let put_tex =
-        |doc: &mut ModelDocument, existing: Option<TextureSlot>, name: String, img: &RgbImage| -> Result<usize> {
-            let tex = EmbeddedTexture { name, mime: "image/png".into(), png_bytes: encode_png(img)? };
-            match existing {
-                Some(TextureSlot::Embedded(id)) if id < doc.textures.len() => {
-                    doc.textures[id] = tex;
-                    Ok(id)
-                }
-                _ => {
-                    let id = doc.textures.len();
-                    doc.textures.push(tex);
-                    Ok(id)
-                }
-            }
-        };
+    // Prepare all PNG encodes in parallel on immutable `&*doc` so any failure leaves `doc` untouched.
+    enum EncodedTarget {
+        MetallicRoughness { has_r: bool, has_m: bool },
+        Channel(Channel),
+    }
 
-    // Handle glTF packed metallic (B) + roughness (G) map when either or both are active.
+    let mut encode_jobs: Vec<(EncodedTarget, Option<TextureSlot>, String, RgbImage)> = Vec::new();
     let r_map = maps.get(&channel_id(Channel::Roughness));
     let m_map = maps.get(&channel_id(Channel::Metallic));
     if r_map.is_some() || m_map.is_some() {
@@ -1567,19 +1817,16 @@ fn composite_into_document(
                 mr.put_pixel(x, y, Rgb([255, g, b]));
             }
         }
-        let existing = doc.materials[slot].metallic_roughness_texture.clone();
-        let id = put_tex(doc, existing, format!("{target_name}_mr_{slot}"), &mr)?;
-        doc.materials[slot].metallic_roughness_texture = Some(TextureSlot::Embedded(id));
-        if r_map.is_some() {
-            doc.materials[slot].roughness = 1.0;
-        }
-        if m_map.is_some() {
-            doc.materials[slot].metallic = 1.0;
-        }
+        encode_jobs.push((
+            EncodedTarget::MetallicRoughness { has_r: r_map.is_some(), has_m: m_map.is_some() },
+            doc.materials[slot].metallic_roughness_texture.clone(),
+            format!("{target_name}_mr_{slot}"),
+            mr,
+        ));
     }
 
-    for (id, img) in &maps {
-        let ch = channel_from_id(*id);
+    for (&id, img) in &maps {
+        let ch = channel_from_id(id);
         if matches!(ch, Channel::Roughness | Channel::Metallic) {
             continue;
         }
@@ -1591,26 +1838,66 @@ fn composite_into_document(
             Channel::Emissive => doc.materials[slot].emissive_texture.clone(),
             _ => None,
         };
-        let tex_id = put_tex(doc, existing, format!("{target_name}_{}_{slot}", channel_name(ch)), img)?;
+        encode_jobs.push((
+            EncodedTarget::Channel(ch),
+            existing,
+            format!("{target_name}_{}_{slot}", channel_name(ch)),
+            img.clone(),
+        ));
+    }
+
+    let encoded: Result<Vec<(EncodedTarget, Option<TextureSlot>, EmbeddedTexture)>> = encode_jobs
+        .into_par_iter()
+        .map(|(target, existing, name, img)| {
+            let png_bytes = encode_png(&img)?;
+            Ok((target, existing, EmbeddedTexture { name, mime: "image/png".into(), png_bytes }))
+        })
+        .collect();
+    let encoded = encoded?;
+
+    // All fallible work succeeded: commit textures and material slots atomically in-place.
+    for (target, existing, tex) in encoded {
+        let tex_id = match existing {
+            Some(TextureSlot::Embedded(id)) if id < doc.textures.len() => {
+                doc.textures[id] = tex;
+                id
+            }
+            _ => {
+                let id = doc.textures.len();
+                doc.textures.push(tex);
+                id
+            }
+        };
         let m = &mut doc.materials[slot];
-        match ch {
-            Channel::Albedo => m.albedo_texture = Some(TextureSlot::Embedded(tex_id)),
-            Channel::Normal => {
-                m.normal_texture = Some(TextureSlot::Embedded(tex_id));
-                m.normal_scale = 1.0;
-            }
-            Channel::Height => m.height_texture = Some(TextureSlot::Embedded(tex_id)),
-            Channel::Occlusion => {
-                m.occlusion_texture = Some(TextureSlot::Embedded(tex_id));
-                m.occlusion_strength = 1.0;
-            }
-            Channel::Emissive => {
-                m.emissive_texture = Some(TextureSlot::Embedded(tex_id));
-                if m.emissive == [0.0; 3] {
-                    m.emissive = [1.0; 3];
+        match target {
+            EncodedTarget::MetallicRoughness { has_r, has_m } => {
+                m.metallic_roughness_texture = Some(TextureSlot::Embedded(tex_id));
+                if has_r {
+                    m.roughness = 1.0;
+                }
+                if has_m {
+                    m.metallic = 1.0;
                 }
             }
-            _ => {}
+            EncodedTarget::Channel(ch) => match ch {
+                Channel::Albedo => m.albedo_texture = Some(TextureSlot::Embedded(tex_id)),
+                Channel::Normal => {
+                    m.normal_texture = Some(TextureSlot::Embedded(tex_id));
+                    m.normal_scale = 1.0;
+                }
+                Channel::Height => m.height_texture = Some(TextureSlot::Embedded(tex_id)),
+                Channel::Occlusion => {
+                    m.occlusion_texture = Some(TextureSlot::Embedded(tex_id));
+                    m.occlusion_strength = 1.0;
+                }
+                Channel::Emissive => {
+                    m.emissive_texture = Some(TextureSlot::Embedded(tex_id));
+                    if m.emissive == [0.0; 3] {
+                        m.emissive = [1.0; 3];
+                    }
+                }
+                _ => {}
+            },
         }
     }
 

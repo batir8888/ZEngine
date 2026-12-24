@@ -776,6 +776,108 @@ pub(crate) fn dilate_image_subregion(
     }
 }
 
+/// Runs `passes` of dilation strictly inside the `[x0..x0+sw, y0..y0+sh]` subregion on a single
+/// interleaved byte channel (`channel < stride`, e.g. G=1/B=2 in RGB or A=3 in RGBA) using a BFS
+/// frontier with zero full-image clones (M-112.3).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dilate_channel_subregion(
+    data: &mut [u8],
+    img_w: u32,
+    stride: usize,
+    channel: usize,
+    initial_sub_mask: &[bool],
+    passes: u32,
+    x0: u32,
+    y0: u32,
+    sw: u32,
+    sh: u32,
+) {
+    if passes == 0 || sw == 0 || sh == 0 {
+        return;
+    }
+    let (w, h) = (sw as i32, sh as i32);
+    let mut sub = vec![0u8; (sw * sh) as usize];
+    for sy in 0..sh {
+        let row_src = ((y0 + sy) * img_w + x0) as usize;
+        let row_dst = (sy * sw) as usize;
+        for sx in 0..sw {
+            sub[row_dst + sx as usize] = data[(row_src + sx as usize) * stride + channel];
+        }
+    }
+
+    let mut mask = initial_sub_mask.to_vec();
+    let mut queued = initial_sub_mask.to_vec();
+    let mut frontier: Vec<(i32, i32)> = Vec::new();
+    for y in 0..h {
+        let row = (y * w) as usize;
+        for x in 0..w {
+            if !mask[row + x as usize] {
+                continue;
+            }
+            for ny in (y - 1).max(0)..=(y + 1).min(h - 1) {
+                let nrow = (ny * w) as usize;
+                for nx in (x - 1).max(0)..=(x + 1).min(w - 1) {
+                    let nidx = nrow + nx as usize;
+                    if !queued[nidx] {
+                        queued[nidx] = true;
+                        frontier.push((nx, ny));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut updates: Vec<(i32, i32, usize, u8)> = Vec::new();
+    let mut next_frontier: Vec<(i32, i32)> = Vec::new();
+    for _ in 0..passes {
+        if frontier.is_empty() {
+            break;
+        }
+        updates.clear();
+        next_frontier.clear();
+        for &(x, y) in &frontier {
+            let idx = (y * w + x) as usize;
+            let mut sum = 0u32;
+            let mut cnt = 0u32;
+            for ny in (y - 1).max(0)..=(y + 1).min(h - 1) {
+                let nrow = (ny * w) as usize;
+                for nx in (x - 1).max(0)..=(x + 1).min(w - 1) {
+                    let nidx = nrow + nx as usize;
+                    if mask[nidx] {
+                        sum += sub[nidx] as u32;
+                        cnt += 1;
+                    }
+                }
+            }
+            if let Some(avg) = sum.checked_div(cnt) {
+                updates.push((x, y, idx, avg as u8));
+            }
+        }
+        if updates.is_empty() {
+            break;
+        }
+        for &(x, y, idx, val) in &updates {
+            sub[idx] = val;
+            mask[idx] = true;
+            let dst_idx = ((y0 + y as u32) * img_w + (x0 + x as u32)) as usize * stride + channel;
+            data[dst_idx] = val;
+        }
+        for &(x, y, _, _) in &updates {
+            for ny in (y - 1).max(0)..=(y + 1).min(h - 1) {
+                let nrow = (ny * w) as usize;
+                for nx in (x - 1).max(0)..=(x + 1).min(w - 1) {
+                    let nidx = nrow + nx as usize;
+                    if !queued[nidx] {
+                        queued[nidx] = true;
+                        next_frontier.push((nx, ny));
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
+    }
+}
+
 #[inline]
 fn rgb_u8(r: f32, g: f32, b: f32) -> Rgb<u8> {
     Rgb([(r.clamp(0.0, 1.0) * 255.0) as u8, (g.clamp(0.0, 1.0) * 255.0) as u8, (b.clamp(0.0, 1.0) * 255.0) as u8])

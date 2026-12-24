@@ -7,10 +7,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 
 use crate::atlas::{Atlas, compact_export};
 use crate::bake::{BakeMapKind, BakeOpts, bake_maps, encode_png};
+use crate::bmesh::{MorphTarget, VertId};
 use crate::document::{AlphaMode, TextureSlot};
 use crate::impostor::{ImpostorMode, ImpostorOpts, bake_impostor};
 use crate::lod::{DecimateOpts, decimate};
@@ -173,13 +176,101 @@ impl AtlasBucket {
     }
 }
 
+/// Extracts faces matching `keep` directly into a fresh `BMesh` without cloning and deleting
+/// non-matching geometry.
 fn extract_faces(src: &BMesh, keep: impl Fn(u16) -> bool) -> BMesh {
-    let mut out = src.clone();
-    let drop_ids: Vec<_> = out.face_ids().filter(|&fid| out.face(fid).is_none_or(|f| !keep(f.material))).collect();
-    for fid in drop_ids {
-        out.remove_face(fid);
+    const NO_VERT: VertId = VertId(u32::MAX);
+    let mut out = BMesh::new();
+    out.morphs = src
+        .morphs
+        .iter()
+        .map(|m| MorphTarget { name: m.name.clone(), default_weight: m.default_weight, deltas: BTreeMap::new() })
+        .collect();
+    let mut vmap = vec![NO_VERT; src.vert_slots()];
+    let mut face_tags_dense: Vec<SmallVec<[&str; 2]>> =
+        if src.face_tags.is_empty() { Vec::new() } else { vec![SmallVec::new(); src.face_slots()] };
+    for (tag, ids) in &src.face_tags {
+        for &fid in ids {
+            if let Some(slot) = face_tags_dense.get_mut(fid.0 as usize) {
+                slot.push(tag.as_str());
+            }
+        }
     }
-    out.cleanup_loose();
+    let mut vbuf = SmallVec::<[VertId; 8]>::new();
+    for fid in src.face_ids() {
+        let face = src.face(fid).unwrap();
+        if !keep(face.material) {
+            continue;
+        }
+        vbuf.clear();
+        for &vid in &face.verts {
+            let vi = vid.0 as usize;
+            let mapped = if vmap[vi] != NO_VERT {
+                vmap[vi]
+            } else {
+                let sv = src.vert(vid).unwrap();
+                let nv = out.add_vert_with_weights(sv.pos, sv.weights.clone());
+                for (mi, morph) in src.morphs.iter().enumerate() {
+                    if let Some(&d) = morph.deltas.get(&vid) {
+                        out.morphs[mi].deltas.insert(nv, d);
+                    }
+                }
+                vmap[vi] = nv;
+                nv
+            };
+            vbuf.push(mapped);
+        }
+        if let Ok(nfid) = out.add_face(&vbuf, Some(&face.loops), face.material, face.smooth)
+            && let Some(ftags) = face_tags_dense.get(fid.0 as usize)
+        {
+            for &tag in ftags {
+                out.tag_faces(tag, &[nfid]);
+            }
+        }
+    }
+    if out.face_count() == 0 {
+        return out;
+    }
+    for (tag, ids) in &src.vert_tags {
+        let mapped: Vec<VertId> = ids
+            .iter()
+            .filter_map(|&v| {
+                let mv = vmap[v.0 as usize];
+                (mv != NO_VERT).then_some(mv)
+            })
+            .collect();
+        if !mapped.is_empty() {
+            out.tag_verts(tag, &mapped);
+        }
+    }
+    let mut edge_tags_dense: Vec<SmallVec<[&str; 2]>> =
+        if src.edge_tags.is_empty() { Vec::new() } else { vec![SmallVec::new(); src.edge_slots()] };
+    for (tag, ids) in &src.edge_tags {
+        for &eid in ids {
+            if let Some(slot) = edge_tags_dense.get_mut(eid.0 as usize) {
+                slot.push(tag.as_str());
+            }
+        }
+    }
+    for eid in src.edge_ids() {
+        let se = src.edge(eid).unwrap();
+        let a = vmap[se.verts[0].0 as usize];
+        let b = vmap[se.verts[1].0 as usize];
+        if a != NO_VERT
+            && b != NO_VERT
+            && let Some(de) = out.edge_between(a, b)
+        {
+            let e = out.edge_mut(de).unwrap();
+            e.sharp |= se.sharp;
+            e.seam |= se.seam;
+            e.crease = e.crease.max(se.crease);
+            if let Some(etags) = edge_tags_dense.get(eid.0 as usize) {
+                for &tag in etags {
+                    out.tag_edges(tag, &[de]);
+                }
+            }
+        }
+    }
     out
 }
 
@@ -292,19 +383,19 @@ pub fn pack_asset(doc: &mut ModelDocument, opts: &PackOpts) -> Result<PackReport
     let mut seen_slots = BTreeSet::new();
 
     for pname in &part_names {
-        let part = staged
-            .part(pname)
-            .ok_or_else(|| ModelError::not_found(format!("pack_asset part '{pname}' not found")))?
-            .clone();
+        let part =
+            staged.part(pname).ok_or_else(|| ModelError::not_found(format!("pack_asset part '{pname}' not found")))?;
         if !part.visible || !matches!(part.role, PartRole::Main | PartRole::Lowpoly) {
             return Err(ModelError::invalid("pack_asset needs visible main or lowpoly parts"));
         }
-        let world = staged.world_mesh(&part, true);
+        let world = staged.world_mesh(part, true);
         let mut part_buckets = BTreeSet::new();
+        let mut has_kept = false;
         for fid in world.face_ids() {
             let slot = world.face(fid).unwrap().material;
             seen_slots.insert(slot);
             if keep_set.contains(&slot) {
+                has_kept = true;
                 continue;
             }
             let mat = staged
@@ -314,7 +405,17 @@ pub fn pack_asset(doc: &mut ModelDocument, opts: &PackOpts) -> Result<PackReport
             part_buckets.insert(AtlasBucket::classify(mat.alpha_mode, mat.double_sided));
         }
 
-        if !keep_set.is_empty() {
+        if part_buckets.len() == 1 && !has_kept {
+            let bucket = *part_buckets.iter().next().unwrap();
+            bucket_meshes.entry(bucket).or_default().append(&world, 0);
+            continue;
+        }
+        if part_buckets.is_empty() && has_kept {
+            kept_mesh.append(&world, 0);
+            continue;
+        }
+
+        if has_kept {
             let sub = extract_faces(&world, |slot| keep_set.contains(&slot));
             if sub.face_count() > 0 {
                 kept_mesh.append(&sub, 0);
@@ -401,61 +502,77 @@ pub fn pack_asset(doc: &mut ModelDocument, opts: &PackOpts) -> Result<PackReport
     }
 
     // 4. Optional AO baking on the packed opaque material slot (without overwriting cutout foliage).
-    if opts.bake_ao
-        && let Some(packed_part) = staged.part(&opts.name).cloned()
-    {
-        let opaque_mat =
-            packed_part.mesh.face_ids().filter_map(|f| packed_part.mesh.face(f).map(|fc| fc.material as usize)).find(
-                |&mi| {
+    if opts.bake_ao {
+        let ao_result = if let Some(packed_part) = staged.part(&opts.name) {
+            let opaque_mat = packed_part
+                .mesh
+                .face_ids()
+                .filter_map(|f| packed_part.mesh.face(f).map(|fc| fc.material as usize))
+                .find(|&mi| {
                     staged.materials.get(mi).is_some_and(|m| {
                         m.alpha_mode == AlphaMode::Opaque && !m.double_sided && m.occlusion_texture.is_none()
                     })
-                },
-            );
-        if let Some(mat_idx) = opaque_mat {
-            let target_mesh = extract_faces(&packed_part.mesh, |m| m as usize == mat_idx);
-            let ao_size = opts.atlas_size.min(1024);
-            let (baked, _) = bake_maps(
-                &target_mesh,
-                &packed_part.mesh,
-                &[BakeMapKind::AmbientOcclusion],
-                &BakeOpts {
-                    width: ao_size,
-                    height: ao_size,
-                    padding_px: opts.padding.max(2),
-                    ao_samples: 16,
-                    ..Default::default()
-                },
-            )?;
-            if let Some((_, ao_img)) = baked.into_iter().next() {
-                let tid = staged.textures.len();
-                staged.textures.push(EmbeddedTexture {
-                    name: format!("{}_ao", opts.name),
-                    mime: "image/png".into(),
-                    png_bytes: encode_png(&ao_img)?,
                 });
-                staged.materials[mat_idx].occlusion_texture = Some(TextureSlot::Embedded(tid));
-                staged.materials[mat_idx].occlusion_strength = 1.0;
+            if let Some(mat_idx) = opaque_mat {
+                let target_mesh = extract_faces(&packed_part.mesh, |m| m as usize == mat_idx);
+                let ao_size = opts.atlas_size.min(1024);
+                let (baked, _) = bake_maps(
+                    &target_mesh,
+                    &packed_part.mesh,
+                    &[BakeMapKind::AmbientOcclusion],
+                    &BakeOpts {
+                        width: ao_size,
+                        height: ao_size,
+                        padding_px: opts.padding.max(2),
+                        ao_samples: 16,
+                        ..Default::default()
+                    },
+                )?;
+                baked
+                    .into_iter()
+                    .next()
+                    .map(|(_, ao_img)| encode_png(&ao_img).map(|bytes| (mat_idx, bytes)))
+                    .transpose()?
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some((mat_idx, png_bytes)) = ao_result {
+            let tid = staged.textures.len();
+            staged.textures.push(EmbeddedTexture {
+                name: format!("{}_ao", opts.name),
+                mime: "image/png".into(),
+                png_bytes,
+            });
+            staged.materials[mat_idx].occlusion_texture = Some(TextureSlot::Embedded(tid));
+            staged.materials[mat_idx].occlusion_strength = 1.0;
         }
     }
 
-    // 5. Optional LOD generation on the packed part.
+    // 5. Optional LOD generation in parallel on the packed part (without cloning the base mesh).
     let mut lods = 0usize;
     if !opts.lod_ratios.is_empty() {
-        let base_mesh =
-            staged.part(&opts.name).ok_or_else(|| ModelError::not_found("packed part missing"))?.mesh.clone();
-        for (i, &ratio) in opts.lod_ratios.iter().enumerate() {
-            let lod_mesh = decimate(
-                &base_mesh,
-                &DecimateOpts {
-                    ratio,
-                    target_tris: None,
-                    preserve_boundaries: true,
-                    preserve_uv_seams: true,
-                    preserve_sharp: true,
-                },
-            );
+        let lod_meshes: Vec<BMesh> = {
+            let base_mesh = &staged.part(&opts.name).ok_or_else(|| ModelError::not_found("packed part missing"))?.mesh;
+            opts.lod_ratios
+                .par_iter()
+                .map(|&ratio| {
+                    decimate(
+                        base_mesh,
+                        &DecimateOpts {
+                            ratio,
+                            target_tris: None,
+                            preserve_boundaries: true,
+                            preserve_uv_seams: true,
+                            preserve_sharp: true,
+                        },
+                    )
+                })
+                .collect()
+        };
+        for (i, lod_mesh) in lod_meshes.into_iter().enumerate() {
             let mut lod_part = ModelPart::new(format!("{}_LOD{}", opts.name, i + 1), lod_mesh);
             lod_part.role = PartRole::Lod((i + 1) as u8);
             lod_part.visible = false;

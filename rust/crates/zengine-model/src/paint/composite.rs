@@ -2,8 +2,9 @@
 //! cannot read their own output by accident, even across a UV seam.
 use super::{Blend, Channel, Footprint, Layer, Paint, Stroke, Texel, Tool};
 use crate::{BMesh, ModelError, Result, bmesh_bvh::TriBvh, screen::Projector, surface_tools::v};
-use image::{Rgb, RgbImage};
+use image::{Rgb, RgbImage, RgbaImage};
 use std::collections::{BTreeMap, BTreeSet};
+use zengine_core::FastMap;
 use zengine_math::Vec3;
 
 type Color = [f32; 3];
@@ -13,9 +14,91 @@ pub(super) struct Sample {
     pub texel: Texel,
     pub stencil: f32,
 }
-fn read(img: &RgbImage, x: u32, y: u32) -> Color {
-    img.get_pixel(x, y).0.map(|x| x as f32 / 255.)
+
+#[derive(Clone, Copy)]
+enum ImageView<'a> {
+    Rgb(&'a RgbImage),
+    RgbChannel(&'a RgbImage, usize),
+    RgbaAlpha(&'a RgbaImage),
 }
+
+impl ImageView<'_> {
+    #[inline]
+    fn width(&self) -> u32 {
+        match self {
+            Self::Rgb(im) | Self::RgbChannel(im, _) => im.width(),
+            Self::RgbaAlpha(im) => im.width(),
+        }
+    }
+
+    #[inline]
+    fn height(&self) -> u32 {
+        match self {
+            Self::Rgb(im) | Self::RgbChannel(im, _) => im.height(),
+            Self::RgbaAlpha(im) => im.height(),
+        }
+    }
+
+    #[inline]
+    fn get_rgb(&self, x: u32, y: u32) -> [u8; 3] {
+        match self {
+            Self::Rgb(im) => im.get_pixel(x, y).0,
+            Self::RgbChannel(im, ch) => [im.get_pixel(x, y).0[*ch]; 3],
+            Self::RgbaAlpha(im) => [im.get_pixel(x, y).0[3]; 3],
+        }
+    }
+}
+
+/// Fast `(x, y) -> sample_idx` overlay lookup so wet and filter tools can read prior stroke pixels
+/// without ever cloning a full 4K `RgbImage`.
+enum SampleLookup {
+    Sparse(FastMap<(u32, u32), usize>),
+    Dense { w: u32, idx: Vec<u32> },
+}
+
+impl SampleLookup {
+    fn build(samples: &[Sample], w: u32, h: u32) -> Self {
+        let total = (w as usize).saturating_mul(h as usize);
+        if total > 0 && samples.len() * 4 >= total {
+            let mut idx = vec![u32::MAX; total];
+            for (i, s) in samples.iter().enumerate() {
+                idx[(s.y * w + s.x) as usize] = i as u32;
+            }
+            Self::Dense { w, idx }
+        } else {
+            let mut map = FastMap::with_capacity_and_hasher(samples.len(), Default::default());
+            for (i, s) in samples.iter().enumerate() {
+                map.insert((s.x, s.y), i);
+            }
+            Self::Sparse(map)
+        }
+    }
+
+    #[inline]
+    fn get(&self, x: u32, y: u32) -> Option<usize> {
+        match self {
+            Self::Sparse(map) => map.get(&(x, y)).copied(),
+            Self::Dense { w, idx } => {
+                let v = idx[(y * *w + x) as usize];
+                (v != u32::MAX).then_some(v as usize)
+            }
+        }
+    }
+}
+
+struct BlurCrop {
+    x0: u32,
+    y0: u32,
+    img: RgbImage,
+}
+
+impl BlurCrop {
+    #[inline]
+    fn read(&self, x: u32, y: u32) -> Color {
+        self.img.get_pixel(x - self.x0, y - self.y0).0.map(|c| c as f32 / 255.)
+    }
+}
+
 fn mix(a: Color, b: Color, f: f32) -> Color {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * f)
 }
@@ -31,62 +114,38 @@ fn blend(mode: Blend, base: Color, over: Color) -> Color {
         }
     })
 }
+
 struct Context<'a> {
     mesh: &'a BMesh,
     channel: Channel,
     samples: &'a [Sample],
+    base: ImageView<'a>,
     camera: Option<&'a Projector>,
     target: Option<TriBvh>,
     surface: Option<TriBvh>,
+    lookup: Option<SampleLookup>,
     cache: Option<&'a super::CoverageCache>,
 }
-enum WorkBuf {
-    /// Sample-indexed buffer (3 bytes per rasterized sample): avoids cloning full 4K images on local dabs.
-    Sparse(Vec<[u8; 3]>),
-    /// Full image buffer used when strokes read arbitrary/neighbor pixels (Clone, Smudge, Mix, Blur, Sharpen).
-    Full(RgbImage),
-}
+
+/// Sample-indexed working buffer (3 bytes per rasterized sample): avoids cloning 4K images across
+/// all tools, including Blur, Sharpen, Clone, Smudge, Mix, and Heal.
+#[derive(Clone)]
+struct WorkBuf(Vec<[u8; 3]>);
 
 impl WorkBuf {
-    fn from_image(img: &RgbImage, samples: &[Sample], needs_full: bool) -> Self {
-        if needs_full {
-            Self::Full(img.clone())
-        } else {
-            Self::Sparse(samples.iter().map(|s| img.get_pixel(s.x, s.y).0).collect())
-        }
-    }
-
-    fn clone_buf(&self) -> Self {
-        match self {
-            Self::Sparse(v) => Self::Sparse(v.clone()),
-            Self::Full(img) => Self::Full(img.clone()),
-        }
+    fn from_view(view: ImageView<'_>, samples: &[Sample]) -> Self {
+        Self(samples.iter().map(|s| view.get_rgb(s.x, s.y)).collect())
     }
 
     #[inline]
-    fn read_sample(&self, idx: usize, x: u32, y: u32) -> Color {
-        match self {
-            Self::Sparse(v) => v[idx].map(|c| c as f32 / 255.),
-            Self::Full(img) => read(img, x, y),
-        }
+    fn read_sample(&self, idx: usize) -> Color {
+        self.0[idx].map(|c| c as f32 / 255.)
     }
 
     #[inline]
-    fn write_sample(&mut self, idx: usize, x: u32, y: u32, rgb: [u8; 3]) {
-        match self {
-            Self::Sparse(v) => v[idx] = rgb,
-            Self::Full(img) => img.put_pixel(x, y, Rgb(rgb)),
-        }
+    fn write_sample(&mut self, idx: usize, rgb: [u8; 3]) {
+        self.0[idx] = rgb;
     }
-}
-
-fn layers_need_full_image(layers: &[Layer]) -> bool {
-    layers.iter().any(|l| {
-        l.strokes
-            .iter()
-            .any(|s| matches!(s.tool, Tool::Clone | Tool::Smudge | Tool::Mix | Tool::Blur | Tool::Sharpen | Tool::Heal))
-            || layers_need_full_image(&l.layers)
-    })
 }
 
 fn rgb_to_hsl(c: Color) -> Color {
@@ -138,17 +197,31 @@ pub(super) fn apply(
     samples: &[Sample],
     cache: Option<&super::CoverageCache>,
 ) -> Result<(usize, super::DirtyRect)> {
-    let mut context = Context { mesh, channel: opts.channel, samples, camera, target: None, surface: None, cache };
-    let needs_full = layers_need_full_image(&opts.layers);
-    let mut working = WorkBuf::from_image(img, samples, needs_full);
-    let coverage = context.stack(&opts.layers, &mut working, 0)?;
+    let (working, coverage) = {
+        let view = ImageView::Rgb(img);
+        let mut context = Context {
+            mesh,
+            channel: opts.channel,
+            samples,
+            base: view,
+            camera,
+            target: None,
+            surface: None,
+            lookup: None,
+            cache,
+        };
+        let mut working = WorkBuf::from_view(view, samples);
+        let coverage = context.stack(&opts.layers, &mut working, 0)?;
+        (working, coverage)
+    };
     let mut count = 0;
     let mut dirty = super::DirtyRect::empty();
     for (i, (s, a)) in samples.iter().zip(coverage).enumerate() {
         if a <= 0. {
             continue;
         }
-        let rgb = mix(read(img, s.x, s.y), working.read_sample(i, s.x, s.y), s.stencil);
+        let base_c = img.get_pixel(s.x, s.y).0.map(|x| x as f32 / 255.);
+        let rgb = mix(base_c, working.read_sample(i), s.stencil);
         img.put_pixel(s.x, s.y, Rgb(opts.channel.encode(rgb)));
         dirty.include(s.x, s.y);
         count += 1;
@@ -156,7 +229,136 @@ pub(super) fn apply(
     Ok((count, dirty))
 }
 
+/// Applies `opts` strictly onto a single byte channel (`channel_idx` = 1 for Roughness, 2 for Metallic)
+/// of a packed ORM `RgbImage` without cloning or scanning the full image.
+pub(super) fn apply_single_channel(
+    mesh: &BMesh,
+    opts: &Paint,
+    img: &mut RgbImage,
+    channel_idx: usize,
+    camera: Option<&Projector>,
+    samples: &[Sample],
+    cache: Option<&super::CoverageCache>,
+) -> Result<(usize, super::DirtyRect)> {
+    let (working, coverage) = {
+        let view = ImageView::RgbChannel(img, channel_idx);
+        let mut context = Context {
+            mesh,
+            channel: opts.channel,
+            samples,
+            base: view,
+            camera,
+            target: None,
+            surface: None,
+            lookup: None,
+            cache,
+        };
+        let mut working = WorkBuf::from_view(view, samples);
+        let coverage = context.stack(&opts.layers, &mut working, 0)?;
+        (working, coverage)
+    };
+    let mut count = 0;
+    let mut dirty = super::DirtyRect::empty();
+    for (i, (s, a)) in samples.iter().zip(coverage).enumerate() {
+        if a <= 0. {
+            continue;
+        }
+        let p = img.get_pixel_mut(s.x, s.y);
+        let base_v = p.0[channel_idx] as f32 / 255.;
+        let rgb = mix([base_v; 3], working.read_sample(i), s.stencil);
+        p.0[channel_idx] = opts.channel.encode(rgb)[0];
+        dirty.include(s.x, s.y);
+        count += 1;
+    }
+    Ok((count, dirty))
+}
+
+/// Applies `opts` directly onto the alpha byte (`rgba[3]`) of an `RgbaImage` without allocating a
+/// full-resolution temporary RGB copy.
+pub(super) fn apply_alpha(
+    mesh: &BMesh,
+    opts: &Paint,
+    rgba: &mut RgbaImage,
+    camera: Option<&Projector>,
+    samples: &[Sample],
+    cache: Option<&super::CoverageCache>,
+) -> Result<(usize, super::DirtyRect)> {
+    let (working, coverage) = {
+        let view = ImageView::RgbaAlpha(rgba);
+        let mut context = Context {
+            mesh,
+            channel: opts.channel,
+            samples,
+            base: view,
+            camera,
+            target: None,
+            surface: None,
+            lookup: None,
+            cache,
+        };
+        let mut working = WorkBuf::from_view(view, samples);
+        let coverage = context.stack(&opts.layers, &mut working, 0)?;
+        (working, coverage)
+    };
+    let mut count = 0;
+    let mut dirty = super::DirtyRect::empty();
+    for (i, (s, a)) in samples.iter().zip(coverage).enumerate() {
+        if a <= 0. {
+            continue;
+        }
+        let p = rgba.get_pixel_mut(s.x, s.y);
+        let base_v = p.0[3] as f32 / 255.;
+        let rgb = mix([base_v; 3], working.read_sample(i), s.stencil);
+        p.0[3] = opts.channel.encode(rgb)[0];
+        dirty.include(s.x, s.y);
+        count += 1;
+    }
+    Ok((count, dirty))
+}
+
 impl Context<'_> {
+    fn ensure_lookup(&mut self) {
+        if self.lookup.is_none() {
+            self.lookup = Some(SampleLookup::build(self.samples, self.base.width(), self.base.height()));
+        }
+    }
+
+    #[inline]
+    fn read_work_at(&self, work: &WorkBuf, x: u32, y: u32) -> [u8; 3] {
+        match self.lookup.as_ref().and_then(|l| l.get(x, y)) {
+            Some(idx) => work.0[idx],
+            None => self.base.get_rgb(x, y),
+        }
+    }
+
+    #[inline]
+    fn read_work_color(&self, work: &WorkBuf, x: u32, y: u32) -> Color {
+        self.read_work_at(work, x, y).map(|c| c as f32 / 255.)
+    }
+
+    /// Blurs strictly the padded `[min_x..=max_x, min_y..=max_y]` sub-rectangle instead of the
+    /// full 4K texture.
+    fn build_blur_crop(&self, work: &WorkBuf, min_x: u32, min_y: u32, max_x: u32, max_y: u32, sigma: f32) -> BlurCrop {
+        let w = self.base.width();
+        let h = self.base.height();
+        let pad = (sigma * 3.0).ceil() as u32 + 4;
+        let x0 = min_x.saturating_sub(pad);
+        let y0 = min_y.saturating_sub(pad);
+        let x1 = (max_x.saturating_add(pad) + 1).min(w);
+        let y1 = (max_y.saturating_add(pad) + 1).min(h);
+        let cw = (x1 - x0).max(1);
+        let ch = (y1 - y0).max(1);
+        let mut crop = RgbImage::new(cw, ch);
+        for sy in 0..ch {
+            let py = y0 + sy;
+            for sx in 0..cw {
+                let px = x0 + sx;
+                crop.put_pixel(sx, sy, Rgb(self.read_work_at(work, px, py)));
+            }
+        }
+        BlurCrop { x0, y0, img: image::imageops::blur(&crop, sigma) }
+    }
+
     fn stack(&mut self, layers: &[Layer], image: &mut WorkBuf, depth: usize) -> Result<Vec<f32>> {
         if depth > 8 || layers.is_empty() {
             return Err(ModelError::invalid("use nonempty paint groups, at most eight deep"));
@@ -190,7 +392,7 @@ impl Context<'_> {
                         .ok_or_else(|| ModelError::selection(format!("unknown or forward clipping mask '{name}'")))
                 })
                 .transpose()?;
-            let mut work = image.clone_buf();
+            let mut work = image.clone();
             let mut layer_alpha = if !layer.layers.is_empty() {
                 self.stack(&layer.layers, &mut work, depth + 1)?
             } else {
@@ -211,8 +413,8 @@ impl Context<'_> {
                 if layer_alpha[i] <= 0. {
                     continue;
                 }
-                let base = image.read_sample(i, s.x, s.y);
-                let result = work.read_sample(i, s.x, s.y);
+                let base = image.read_sample(i);
+                let result = work.read_sample(i);
                 let pixel = if layer.blend == Blend::Normal {
                     mix(base, result, weight)
                 } else {
@@ -220,7 +422,7 @@ impl Context<'_> {
                     let source = std::array::from_fn(|c| ((result[c] - base[c] * (1. - a)) / a).clamp(0., 1.));
                     mix(base, blend(layer.blend, base, source), layer_alpha[i])
                 };
-                image.write_sample(i, s.x, s.y, pixel.map(|v| (v * 255.).round() as u8));
+                image.write_sample(i, pixel.map(|v| (v * 255.).round() as u8));
                 coverage[i] += (1. - coverage[i]) * layer_alpha[i];
             }
             if clips.contains(layer.name.as_str())
@@ -296,20 +498,81 @@ impl Context<'_> {
             }
         }
         let wet = matches!(s.tool, Tool::Clone | Tool::Smudge | Tool::Mix | Tool::Heal);
+        let needs_blur = matches!(s.tool, Tool::Blur | Tool::Sharpen | Tool::Heal);
         if wet && self.target.is_none() {
             let bvh = TriBvh::build(self.mesh);
             let material = self.samples.first().and_then(|s| self.mesh.face(s.texel.face)).map(|f| f.material);
             self.target =
                 Some(TriBvh::from_tris(bvh.tris.into_iter().filter(|t| Some(t.material) == material).collect()));
         }
-        let copy = wet.then(|| match work {
-            WorkBuf::Full(img) => img.clone(),
-            WorkBuf::Sparse(_) => unreachable!("wet tools always use WorkBuf::Full"),
-        });
-        let blur = matches!(s.tool, Tool::Blur | Tool::Sharpen | Tool::Heal).then(|| match work {
-            WorkBuf::Full(img) => image::imageops::blur(img, s.sigma.max(2.0)),
-            WorkBuf::Sparse(_) => unreachable!("filter tools always use WorkBuf::Full"),
-        });
+        if wet || needs_blur {
+            self.ensure_lookup();
+        }
+
+        // For Blur/Sharpen, compute a tight padded blur crop strictly around active samples.
+        // For Heal, pre-resolve source coords so both destination and source regions are cropped tightly.
+        let img_w = self.base.width();
+        let sigma_eff = s.sigma.max(2.0);
+        let dst_blur: Option<BlurCrop> = if matches!(s.tool, Tool::Blur | Tool::Sharpen) && !self.samples.is_empty() {
+            let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+            for sample in self.samples {
+                x0 = x0.min(sample.x);
+                y0 = y0.min(sample.y);
+                x1 = x1.max(sample.x);
+                y1 = y1.max(sample.y);
+            }
+            Some(self.build_blur_crop(work, x0, y0, x1, y1, sigma_eff))
+        } else {
+            None
+        };
+
+        // Pre-resolve Heal source UVs so we only blur the small destination and source patches.
+        let mut heal_src_uv: Vec<Option<(u32, u32)>> = Vec::new();
+        let mut heal_dst_blur: Option<BlurCrop> = None;
+        let mut heal_src_blur: Option<BlurCrop> = None;
+        if s.tool == Tool::Heal && !self.samples.is_empty() {
+            let tree = self.target.as_ref().unwrap();
+            let coord = |f: f32| ((f * img_w as f32) as u32).min(img_w - 1);
+            let (mut dx0, mut dy0, mut dx1, mut dy1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+            let (mut sx0, mut sy0, mut sx1, mut sy1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+            heal_src_uv.resize(self.samples.len(), None);
+            for (i, sample) in self.samples.iter().enumerate() {
+                let w = match &footprint {
+                    Some(fp) => fp.texel(&sample.texel),
+                    None => stamps.get().unwrap().alpha[i],
+                } * s.opacity;
+                if w <= 0. {
+                    continue;
+                }
+                let at = if s.clone_aligned { sample.texel.p + offset } else { source_pt };
+                let uv = if let Some(camera) = self.camera {
+                    camera.source_uv(tree, at)
+                } else {
+                    tree.closest_point_within(at, path.radius).map(|h| h.uv)
+                };
+                if let Some(uv) = uv {
+                    let (sx, sy) = (coord(uv.x), coord(uv.y));
+                    heal_src_uv[i] = Some((sx, sy));
+                    dx0 = dx0.min(sample.x);
+                    dy0 = dy0.min(sample.y);
+                    dx1 = dx1.max(sample.x);
+                    dy1 = dy1.max(sample.y);
+                    sx0 = sx0.min(sx);
+                    sy0 = sy0.min(sy);
+                    sx1 = sx1.max(sx);
+                    sy1 = sy1.max(sy);
+                }
+            }
+            if dx0 <= dx1 {
+                heal_dst_blur = Some(self.build_blur_crop(work, dx0, dy0, dx1, dy1, sigma_eff));
+                heal_src_blur = Some(self.build_blur_crop(work, sx0, sy0, sx1, sy1, sigma_eff));
+            }
+        }
+
+        // Buffer writes for wet strokes so `work` stays strictly immutable while reading `(sx, sy)`
+        // without cloning a full 4K image.
+        let mut pending: Vec<(usize, [u8; 3], f32)> = Vec::new();
+
         for (i, sample) in self.samples.iter().enumerate() {
             let p = sample.texel.p;
             let mut w = match &footprint {
@@ -342,11 +605,11 @@ impl Context<'_> {
                 continue;
             }
             let (x, y) = (sample.x, sample.y);
-            let base = work.read_sample(i, x, y);
+            let base = work.read_sample(i);
             if s.tool == Tool::Erase {
-                let bg = backdrop.read_sample(i, x, y);
+                let bg = backdrop.read_sample(i);
                 let pixel = mix(base, bg, w);
-                work.write_sample(i, x, y, pixel.map(|v| (v * 255.).round() as u8));
+                work.write_sample(i, pixel.map(|v| (v * 255.).round() as u8));
                 alpha[i] *= (1. - w).clamp(0., 1.);
                 continue;
             }
@@ -354,54 +617,55 @@ impl Context<'_> {
                 Tool::Brush => start,
                 Tool::Gradient => mix(start, stop, ((p - first).dot(dir) / dir.dot(dir)).clamp(0., 1.)),
                 Tool::Clone | Tool::Smudge | Tool::Mix | Tool::Heal => {
-                    let at = if matches!(s.tool, Tool::Clone | Tool::Heal) {
-                        if s.clone_aligned { p + offset } else { source_pt }
+                    let (sx, sy) = if s.tool == Tool::Heal {
+                        let Some(pair) = heal_src_uv[i] else { continue };
+                        pair
                     } else {
-                        // Pick up pigment upstream from the nearest segment
-                        // instead of smearing across the chord of a bent stroke.
-                        let (mut closest, mut source) = (f32::INFINITY, first);
-                        for pair in path.points.windows(2) {
-                            let a = v(pair[0]);
-                            let d = v(pair[1]) - a;
-                            let t = ((p - a).dot(d) / d.dot(d).max(1e-12)).clamp(0., 1.);
-                            let dist = (p - a - d * t).length();
-                            if dist < closest {
-                                closest = dist;
-                                source = p - d * t * s.pickup;
+                        let at = if s.tool == Tool::Clone {
+                            if s.clone_aligned { p + offset } else { source_pt }
+                        } else {
+                            // Pick up pigment upstream from the nearest segment
+                            // instead of smearing across the chord of a bent stroke.
+                            let (mut closest, mut source) = (f32::INFINITY, first);
+                            for pair in path.points.windows(2) {
+                                let a = v(pair[0]);
+                                let d = v(pair[1]) - a;
+                                let t = ((p - a).dot(d) / d.dot(d).max(1e-12)).clamp(0., 1.);
+                                let dist = (p - a - d * t).length();
+                                if dist < closest {
+                                    closest = dist;
+                                    source = p - d * t * s.pickup;
+                                }
                             }
-                        }
-                        source
+                            source
+                        };
+                        let tree = self.target.as_ref().unwrap();
+                        let uv = if let Some(camera) = self.camera {
+                            camera.source_uv(tree, at)
+                        } else {
+                            tree.closest_point_within(at, path.radius).map(|h| h.uv)
+                        };
+                        let Some(uv) = uv else { continue };
+                        let coord = |f: f32| ((f * img_w as f32) as u32).min(img_w - 1);
+                        (coord(uv.x), coord(uv.y))
                     };
-                    let tree = self.target.as_ref().unwrap();
-                    let uv = if let Some(camera) = self.camera {
-                        camera.source_uv(tree, at)
-                    } else {
-                        tree.closest_point_within(at, path.radius).map(|h| h.uv)
-                    };
-                    let Some(uv) = uv else { continue };
-                    let coord = |f: f32| {
-                        let w = copy.as_ref().unwrap().width();
-                        ((f * w as f32) as u32).min(w - 1)
-                    };
-                    let (sx, sy) = (coord(uv.x), coord(uv.y));
-                    let color = read(copy.as_ref().unwrap(), sx, sy);
+                    let color = self.read_work_color(work, sx, sy);
                     match s.tool {
                         Tool::Mix => mix(start, color, s.pickup),
                         Tool::Heal => {
                             // High-frequency detail from source + low-frequency tone from destination.
-                            let b_img = blur.as_ref().unwrap();
-                            let src_mean = read(b_img, sx, sy);
-                            let dst_mean = read(b_img, x, y);
+                            let src_mean = heal_src_blur.as_ref().unwrap().read(sx, sy);
+                            let dst_mean = heal_dst_blur.as_ref().unwrap().read(x, y);
                             std::array::from_fn(|k| (dst_mean[k] + (color[k] - src_mean[k])).clamp(0., 1.))
                         }
                         _ => color,
                     }
                 }
-                Tool::Blur => read(blur.as_ref().unwrap(), x, y),
-                Tool::Sharpen => mix(base, read(blur.as_ref().unwrap(), x, y), -1.),
+                Tool::Blur => dst_blur.as_ref().unwrap().read(x, y),
+                Tool::Sharpen => mix(base, dst_blur.as_ref().unwrap().read(x, y), -1.),
                 Tool::Invert => base.map(|v| 1. - v),
                 Tool::Desaturate => [base[0] * 0.2126 + base[1] * 0.7152 + base[2] * 0.0722; 3],
-                Tool::Restore => backdrop.read_sample(i, x, y),
+                Tool::Restore => backdrop.read_sample(i),
                 Tool::Dodge => {
                     let exp = s.value.unwrap_or(0.5).clamp(0., 1.);
                     base.map(|v| (v + (1. - v) * exp).clamp(0., 1.))
@@ -427,8 +691,16 @@ impl Context<'_> {
             } else {
                 color
             };
-            let pixel = mix(base, pigment.unwrap_or(color), w);
-            work.write_sample(i, x, y, pixel.map(|v| (v * 255.).round() as u8));
+            let pixel = mix(base, pigment.unwrap_or(color), w).map(|v| (v * 255.).round() as u8);
+            if wet {
+                pending.push((i, pixel, w));
+            } else {
+                work.write_sample(i, pixel);
+                alpha[i] += (1. - alpha[i]) * w;
+            }
+        }
+        for (i, pixel, w) in pending {
+            work.write_sample(i, pixel);
             alpha[i] += (1. - alpha[i]) * w;
         }
         Ok(())

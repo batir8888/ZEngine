@@ -51,14 +51,12 @@ impl BinBuilder {
         }
     }
 
-    fn push_raw(&mut self, data: &[u8], target: Option<u32>) -> usize {
-        self.align4();
-        let offset = self.bytes.len();
-        self.bytes.extend_from_slice(data);
+    fn finish_view(&mut self, offset: usize, target: Option<u32>) -> usize {
+        let len = self.bytes.len() - offset;
         let mut bv = json!({
             "buffer": 0,
             "byteOffset": offset,
-            "byteLength": data.len(),
+            "byteLength": len,
         });
         if let Some(t) = target {
             bv["target"] = json!(t);
@@ -68,25 +66,42 @@ impl BinBuilder {
         idx
     }
 
-    fn push_vec3(&mut self, data: &[[f32; 3]], with_bounds: bool) -> usize {
-        let mut raw = Vec::with_capacity(data.len() * 12);
+    fn push_raw(&mut self, data: &[u8], target: Option<u32>) -> usize {
+        self.align4();
+        let offset = self.bytes.len();
+        self.bytes.extend_from_slice(data);
+        self.finish_view(offset, target)
+    }
+
+    fn push_vec3_iter(
+        &mut self,
+        iter: impl ExactSizeIterator<Item = [f32; 3]>,
+        with_bounds: bool,
+        target: Option<u32>,
+    ) -> usize {
+        let count = iter.len();
+        self.align4();
+        let offset = self.bytes.len();
+        self.bytes.reserve(count * 12);
         let mut mn = [f32::INFINITY; 3];
         let mut mx = [f32::NEG_INFINITY; 3];
-        for v in data {
+        for v in iter {
             for k in 0..3 {
-                raw.extend_from_slice(&v[k].to_le_bytes());
-                mn[k] = mn[k].min(v[k]);
-                mx[k] = mx[k].max(v[k]);
+                self.bytes.extend_from_slice(&v[k].to_le_bytes());
+                if with_bounds {
+                    mn[k] = mn[k].min(v[k]);
+                    mx[k] = mx[k].max(v[k]);
+                }
             }
         }
-        let bv = self.push_raw(&raw, Some(34962));
+        let bv = self.finish_view(offset, target);
         let mut acc = json!({
             "bufferView": bv,
             "componentType": 5126,
-            "count": data.len(),
+            "count": count,
             "type": "VEC3",
         });
-        if with_bounds && !data.is_empty() {
+        if with_bounds && count > 0 {
             acc["min"] = json!(mn);
             acc["max"] = json!(mx);
         }
@@ -95,81 +110,205 @@ impl BinBuilder {
         idx
     }
 
-    fn push_vec2(&mut self, data: &[[f32; 2]]) -> usize {
-        let mut raw = Vec::with_capacity(data.len() * 8);
-        for v in data {
-            raw.extend_from_slice(&v[0].to_le_bytes());
-            raw.extend_from_slice(&v[1].to_le_bytes());
+    fn push_vec2_iter(&mut self, iter: impl ExactSizeIterator<Item = [f32; 2]>) -> usize {
+        let count = iter.len();
+        self.align4();
+        let offset = self.bytes.len();
+        self.bytes.reserve(count * 8);
+        for v in iter {
+            self.bytes.extend_from_slice(&v[0].to_le_bytes());
+            self.bytes.extend_from_slice(&v[1].to_le_bytes());
         }
-        let bv = self.push_raw(&raw, Some(34962));
+        let bv = self.finish_view(offset, Some(34962));
         let idx = self.accessors.len();
         self.accessors.push(json!({
             "bufferView": bv,
             "componentType": 5126,
-            "count": data.len(),
+            "count": count,
             "type": "VEC2",
         }));
         idx
     }
 
-    fn push_vec4_f32(&mut self, data: &[[f32; 4]]) -> usize {
-        let mut raw = Vec::with_capacity(data.len() * 16);
-        for v in data {
+    fn push_vec4_f32_iter(&mut self, iter: impl ExactSizeIterator<Item = [f32; 4]>) -> usize {
+        let count = iter.len();
+        self.align4();
+        let offset = self.bytes.len();
+        self.bytes.reserve(count * 16);
+        for v in iter {
             for c in v {
-                raw.extend_from_slice(&c.to_le_bytes());
+                self.bytes.extend_from_slice(&c.to_le_bytes());
             }
         }
-        let bv = self.push_raw(&raw, Some(34962));
+        let bv = self.finish_view(offset, Some(34962));
         let idx = self.accessors.len();
         self.accessors.push(json!({
             "bufferView": bv,
             "componentType": 5126,
-            "count": data.len(),
+            "count": count,
             "type": "VEC4",
         }));
         idx
     }
 
-    fn push_vec4_u8(&mut self, data: &[[u8; 4]]) -> usize {
-        let mut raw = Vec::with_capacity(data.len() * 4);
-        for v in data {
-            raw.extend_from_slice(v);
+    fn push_vec4_u8_iter(&mut self, iter: impl ExactSizeIterator<Item = [u8; 4]>) -> usize {
+        let count = iter.len();
+        self.align4();
+        let offset = self.bytes.len();
+        self.bytes.reserve(count * 4);
+        for v in iter {
+            self.bytes.extend_from_slice(&v);
         }
-        let bv = self.push_raw(&raw, Some(34962));
+        let bv = self.finish_view(offset, Some(34962));
         let idx = self.accessors.len();
         self.accessors.push(json!({
             "bufferView": bv,
             "componentType": 5121,
-            "count": data.len(),
+            "count": count,
             "type": "VEC4",
         }));
         idx
     }
 
-    fn push_indices_u32(&mut self, data: &[u32]) -> usize {
-        let mut raw = Vec::with_capacity(data.len() * 4);
-        for &i in data {
-            raw.extend_from_slice(&i.to_le_bytes());
+    fn push_indices_flipped(&mut self, indices: &[u32]) -> usize {
+        let chunks = indices.as_chunks::<3>().0;
+        let count = chunks.len() * 3;
+        self.align4();
+        let offset = self.bytes.len();
+        self.bytes.reserve(count * 4);
+        for tri in chunks {
+            self.bytes.extend_from_slice(&tri[0].to_le_bytes());
+            self.bytes.extend_from_slice(&tri[2].to_le_bytes());
+            self.bytes.extend_from_slice(&tri[1].to_le_bytes());
         }
-        let bv = self.push_raw(&raw, Some(34963));
+        let bv = self.finish_view(offset, Some(34963));
         let idx = self.accessors.len();
         self.accessors.push(json!({
             "bufferView": bv,
             "componentType": 5125,
-            "count": data.len(),
+            "count": count,
             "type": "SCALAR",
         }));
         idx
     }
 
-    fn push_mat4(&mut self, mats: &[[f32; 16]]) -> usize {
-        let mut raw = Vec::with_capacity(mats.len() * 64);
-        for m in mats {
-            for c in m {
-                raw.extend_from_slice(&c.to_le_bytes());
+    /// Writes a morph target POSITION delta accessor using glTF 2.0 `sparse` encoding whenever
+    /// sparse representation is smaller than a dense VEC3 buffer.
+    fn push_morph_deltas(&mut self, vcount: usize, vertices: &[u32], positions: &[Vec3]) -> usize {
+        let mut entries: Vec<(u32, [f32; 3])> = Vec::with_capacity(vertices.len());
+        for (&vi, &pos) in vertices.iter().zip(positions) {
+            if (vi as usize) < vcount && pos != Vec3::ZERO {
+                entries.push((vi, flip_pos(pos)));
             }
         }
-        let bv = self.push_raw(&raw, None);
+        entries.sort_unstable_by_key(|&(vi, _)| vi);
+        // Deduplicate in case a vertex appears twice (keep last).
+        let mut deduped: Vec<(u32, [f32; 3])> = Vec::with_capacity(entries.len());
+        for (vi, d) in entries {
+            if let Some(last) = deduped.last_mut()
+                && last.0 == vi
+            {
+                last.1 = d;
+            } else {
+                deduped.push((vi, d));
+            }
+        }
+
+        let sparse_count = deduped.len();
+        if sparse_count == 0 {
+            let mut acc = json!({
+                "componentType": 5126,
+                "count": vcount,
+                "type": "VEC3",
+            });
+            if vcount > 0 {
+                acc["min"] = json!([0.0f32, 0.0, 0.0]);
+                acc["max"] = json!([0.0f32, 0.0, 0.0]);
+            }
+            let idx = self.accessors.len();
+            self.accessors.push(acc);
+            return idx;
+        }
+
+        let max_vi = deduped.last().map_or(0, |&(vi, _)| vi);
+        let use_u16 = max_vi <= u16::MAX as u32;
+        let idx_bytes = if use_u16 { 2usize } else { 4usize };
+
+        if sparse_count * (12 + idx_bytes) < vcount * 12 {
+            // Compute bounds including implicit zero entries for untouched vertices.
+            let mut mn = if sparse_count < vcount { [0.0f32; 3] } else { [f32::INFINITY; 3] };
+            let mut mx = if sparse_count < vcount { [0.0f32; 3] } else { [f32::NEG_INFINITY; 3] };
+            for &(_, d) in &deduped {
+                for k in 0..3 {
+                    mn[k] = mn[k].min(d[k]);
+                    mx[k] = mx[k].max(d[k]);
+                }
+            }
+
+            // Sparse indices bufferView (glTF 2.0 spec: MUST NOT set `target`).
+            self.align4();
+            let idx_offset = self.bytes.len();
+            self.bytes.reserve(sparse_count * idx_bytes);
+            if use_u16 {
+                for &(vi, _) in &deduped {
+                    self.bytes.extend_from_slice(&(vi as u16).to_le_bytes());
+                }
+            } else {
+                for &(vi, _) in &deduped {
+                    self.bytes.extend_from_slice(&vi.to_le_bytes());
+                }
+            }
+            let idx_bv = self.finish_view(idx_offset, None);
+
+            // Sparse values bufferView (glTF 2.0 spec: MUST NOT set `target`).
+            self.align4();
+            let val_offset = self.bytes.len();
+            self.bytes.reserve(sparse_count * 12);
+            for &(_, d) in &deduped {
+                self.bytes.extend_from_slice(&d[0].to_le_bytes());
+                self.bytes.extend_from_slice(&d[1].to_le_bytes());
+                self.bytes.extend_from_slice(&d[2].to_le_bytes());
+            }
+            let val_bv = self.finish_view(val_offset, None);
+
+            let idx = self.accessors.len();
+            self.accessors.push(json!({
+                "componentType": 5126,
+                "count": vcount,
+                "type": "VEC3",
+                "min": mn,
+                "max": mx,
+                "sparse": {
+                    "count": sparse_count,
+                    "indices": {
+                        "bufferView": idx_bv,
+                        "componentType": if use_u16 { 5123 } else { 5125 },
+                    },
+                    "values": {
+                        "bufferView": val_bv,
+                    },
+                },
+            }));
+            idx
+        } else {
+            let mut deltas = vec![[0.0f32; 3]; vcount];
+            for (vi, d) in deduped {
+                deltas[vi as usize] = d;
+            }
+            self.push_vec3_iter(deltas.into_iter(), true, Some(34962))
+        }
+    }
+
+    fn push_mat4(&mut self, mats: &[[f32; 16]]) -> usize {
+        self.align4();
+        let offset = self.bytes.len();
+        self.bytes.reserve(mats.len() * 64);
+        for m in mats {
+            for c in m {
+                self.bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let bv = self.finish_view(offset, None);
         let idx = self.accessors.len();
         self.accessors.push(json!({
             "bufferView": bv,
@@ -576,39 +715,26 @@ fn tangents(mesh: &Mesh) -> Vec<[f32; 4]> {
 }
 
 fn emit_primitive(bin: &mut BinBuilder, mesh: &Mesh, material_idx: usize) -> Value {
-    let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|v| flip_pos(v.position)).collect();
-    let normals: Vec<[f32; 3]> = mesh.vertices.iter().map(|v| flip_pos(v.normal)).collect();
-    let uvs: Vec<[f32; 2]> = mesh.vertices.iter().map(|v| [v.uv.x, v.uv.y]).collect();
-
+    let pos_acc = bin.push_vec3_iter(mesh.vertices.iter().map(|v| flip_pos(v.position)), true, Some(34962));
+    let nrm_acc = bin.push_vec3_iter(mesh.vertices.iter().map(|v| flip_pos(v.normal)), false, Some(34962));
+    let uv0_acc = bin.push_vec2_iter(mesh.vertices.iter().map(|v| [v.uv.x, v.uv.y]));
     // Reverse triangle winding when flipping X so RH glTF stays outward CCW.
-    let mut indices = Vec::with_capacity(mesh.indices.len());
-    for tri in mesh.indices.as_chunks::<3>().0 {
-        indices.push(tri[0]);
-        indices.push(tri[2]);
-        indices.push(tri[1]);
-    }
-
-    let pos_acc = bin.push_vec3(&positions, true);
-    let nrm_acc = bin.push_vec3(&normals, false);
-    let uv0_acc = bin.push_vec2(&uvs);
-    let idx_acc = bin.push_indices_u32(&indices);
+    let idx_acc = bin.push_indices_flipped(&mesh.indices);
+    let tan_acc = bin.push_vec4_f32_iter(tangents(mesh).into_iter());
 
     let mut attrs = json!({
         "POSITION": pos_acc,
         "NORMAL": nrm_acc,
-        "TANGENT":bin.push_vec4_f32(&tangents(mesh)),
+        "TANGENT": tan_acc,
         "TEXCOORD_0": uv0_acc,
     });
 
     if mesh.uv1.len() == mesh.vertices.len() {
-        let uv1s: Vec<[f32; 2]> = mesh.uv1.iter().map(|u| [u.x, u.y]).collect();
-        attrs["TEXCOORD_1"] = json!(bin.push_vec2(&uv1s));
+        attrs["TEXCOORD_1"] = json!(bin.push_vec2_iter(mesh.uv1.iter().map(|u| [u.x, u.y])));
     }
     if mesh.skin.len() == mesh.vertices.len() {
-        let joints: Vec<[u8; 4]> = mesh.skin.iter().map(|s| s.joints).collect();
-        let weights: Vec<[f32; 4]> = mesh.skin.iter().map(|s| s.weights).collect();
-        attrs["JOINTS_0"] = json!(bin.push_vec4_u8(&joints));
-        attrs["WEIGHTS_0"] = json!(bin.push_vec4_f32(&weights));
+        attrs["JOINTS_0"] = json!(bin.push_vec4_u8_iter(mesh.skin.iter().map(|s| s.joints)));
+        attrs["WEIGHTS_0"] = json!(bin.push_vec4_f32_iter(mesh.skin.iter().map(|s| s.weights)));
     }
 
     let mut prim = json!({
@@ -620,13 +746,7 @@ fn emit_primitive(bin: &mut BinBuilder, mesh: &Mesh, material_idx: usize) -> Val
     if !mesh.blend_shapes.is_empty() {
         let mut targets = Vec::with_capacity(mesh.blend_shapes.len());
         for bs in &mesh.blend_shapes {
-            let mut deltas = vec![[0.0f32; 3]; mesh.vertices.len()];
-            for (k, &vi) in bs.vertices.iter().enumerate() {
-                if (vi as usize) < deltas.len() {
-                    deltas[vi as usize] = flip_pos(bs.positions[k]);
-                }
-            }
-            let d_acc = bin.push_vec3(&deltas, true);
+            let d_acc = bin.push_morph_deltas(mesh.vertices.len(), &bs.vertices, &bs.positions);
             targets.push(json!({ "POSITION": d_acc }));
         }
         prim["targets"] = json!(targets);
@@ -635,18 +755,20 @@ fn emit_primitive(bin: &mut BinBuilder, mesh: &Mesh, material_idx: usize) -> Val
 }
 
 fn animation_data(bin: &mut BinBuilder, values: impl IntoIterator<Item = f32>, width: usize) -> usize {
-    let mut raw = Vec::new();
+    bin.align4();
+    let offset = bin.bytes.len();
     for x in values {
-        raw.extend_from_slice(&x.to_le_bytes());
+        bin.bytes.extend_from_slice(&x.to_le_bytes());
     }
-    let view = bin.push_raw(&raw, None);
+    let byte_len = bin.bytes.len() - offset;
+    let view = bin.finish_view(offset, None);
     let kind = match width {
         3 => "VEC3",
         4 => "VEC4",
         _ => "SCALAR",
     };
     let i = bin.accessors.len();
-    bin.accessors.push(json!({"bufferView":view,"componentType":5126,"count":raw.len()/(4*width),"type":kind}));
+    bin.accessors.push(json!({"bufferView":view,"componentType":5126,"count":byte_len/(4*width),"type":kind}));
     i
 }
 
