@@ -1,4 +1,4 @@
 interface:
-  display_name: "Сборка, тесты и профайлинг ZEngine"
-  short_description: "Build Profiles, NativeAOT, Web/ILLink, пакеты, тесты ZEngine.Testing и bench/profile"
-  default_prompt: "Используй $zengine-build, чтобы настроить профиль веб-сборки с link.xml, прогнать тесты и сравнить прогоны бенчмарка."
+  display_name: "Сборка игр ZEngine"
+  short_description: "Сборки Windows, Linux и Web, тесты и замеры"
+  default_prompt: "Используй $zengine-build, чтобы собрать веб-версию игры и проверить её запуск."

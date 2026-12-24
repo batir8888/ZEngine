@@ -1,56 +1,51 @@
 ---
 name: zengine-scripting
-description: Написание C# 15 / .NET 11 скриптов в ZEngine: MonoBehaviour, жизненный цикл, сериализация, атрибуты Inspector, ScriptableObject, .asmdef, корутины, математика (float3, quaternion, math), Jobs/Collections/Burst, ECS (ZEngine.Entities на нативном zengine-ecs), ZEngine.Profiling и расширения редактора (ZEngineEditor). Применяй при создании, правке или отладке игрового и редакторского C#-кода.
+description: "Пиши и отлаживай C# для игр и расширений редактора ZEngine. Применяй для MonoBehaviour, сериализации и Inspector, ScriptableObject, ECS, Jobs, asmdef и команд редактора."
 ---
 
-# Скриптинг в ZEngine (C# 15 / .NET 11)
+# C# в проекте ZEngine
 
-Скрипты лежат в `Assets/` и компилируются Roslyn внутри редактора. Пространства имён — `ZEngine` и `ZEngineEditor` (`using UnityEngine;` не компилируется).
+Скрипты игры лежат в `Assets/`. Проверь соседние `.asmdef` и пространство имён. Roslyn компилирует код проекта в контексте движка. Для точных сигнатур установленной версии выполни `zengine -p <проект> schema api --filter <тип> --json`. Добавь `--project-code` для типов игры. Математика в `ZEngine` использует `float3`, `quaternion` и `math`.
 
-## Базовые правила
+## От нового класса до работающего объекта
 
-- Математика едина во всём движке (стиль `Unity.Mathematics`, левосторонняя система, Y вверх): `float2`, `float3`, `float4`, `quaternion`, `float4x4`, `math`, `noise`, `RigidTransform`. Вместо `Vector3` / `Quaternion` / `Mathf` используй `float3` / `quaternion` / `math`.
-- Сообщения жизненного цикла: `Awake`, `OnEnable`, `Start` (может быть `IEnumerator`), `Update`, `LateUpdate`, `FixedUpdate`, `OnDisable`, `OnDestroy`, `OnCollisionEnter/Exit(Collision)`, `OnTriggerEnter/Exit(Collider)`, `OnCollisionEnter2D/Exit2D(Collision2D)`, `OnTriggerEnter2D/Exit2D(Collider2D)`. Методов `OnCollisionStay` / `OnTriggerStay` нет — храни состояние между `Enter` и `Exit`.
-- Экземпляры скриптов создаются и на неактивных объектах: `Awake` срабатывает при активации объекта, `OnEnable` и `Start` — когда активны объект и скрипт.
-- Атрибуты жизненного цикла кода: `[OnCodeLoaded]`, `[OnCodeInitializing]`, `[OnCodeDeinitializing]`, `[OnCodeUnloading]`, `[OnEnteringPlayMode]`, `[OnExitingPlayMode]`, `[OnEnteringEditMode]`, `[OnExitingEditMode]`, `[RuntimeInitializeOnLoadMethod]`. `[InitializeOnLoad]` устарел.
-
-## Сериализация и Inspector
-
-- Сериализуются публичные поля (кроме `[NonSerialized]`) и закрытые с `[SerializeField]`: примитивы, `enum`, `float2/3/4`, `Color`, ссылки на `GameObject`/`Transform`/`Component`, ассеты (`TileBase`, `AnimationClip`, `ScriptableObject`, `SceneReference`), `T[]`, `List<T>` и вложенные `[Serializable]` типы (до 7 уровней).
-- Атрибуты Unity: `[Header]`, `[Tooltip]`, `[Space]`, `[Range]`, `[Min]`, `[Multiline]`, `[TextArea]`, `[HideInInspector]`, `[ColorUsage]`, `[RequireComponent]`, `[DisallowMultipleComponent]`, `[ExecuteAlways]`, `[DefaultExecutionOrder]`.
-- Odin-подобные атрибуты в `ZEngine`: `[Title]`, `[LabelText]`, `[SuffixLabel]`, `[ReadOnly]`, `[Required]`, `[InfoBox]`, `[ValidateInput]`, `[ShowIf]`, `[HideIf]`, `[FoldoutGroup]`, `[BoxGroup]`, `[TabGroup]`, `[EnumToggleButtons]`, `[ProgressBar]`, `[MinMaxSlider]`, `[ValueDropdown]`, `[TableList]`, `[Button]`, `[OnValueChanged]`, `[ShowInInspector]`.
-- `ScriptableObject`: создаётся ассетом `.asset` (`zengine asset create scriptable-object ... --class Namespace.Type` или `AssetDatabase.CreateAsset`).
-
-## Сборки, Jobs, Burst и ECS
-
-- Дели код на `.asmdef` / `.asmref` (`includePlatforms`/`excludePlatforms`, `defineConstraints`, `versionDefines`, `allowUnsafeCode`). Editor-код клади в `Assets/Editor/` или editor-only сборку.
-- Jobs и нативные коллекции: `ZEngine.Jobs` (`IJob`, `IJobParallelFor`, `IJobFor`, `IJobParallelForBatch`, `IJobParallelForDefer`), `ZEngine.Collections` (`NativeArray`, `NativeList`, `NativeHashMap`, `NativeHashSet`, `NativeQueue`, `NativeParallelMultiHashMap`, `NativeReference`, `FixedString32…4096Bytes`; обязательно освобождай `Dispose()`).
-- Burst (`ZEngine.Burst`): `[BurstCompile]`, `[BurstDiscard]`, `FunctionPointer<T>`, `SharedStatic<T>` (проверка HPC#-подмножества BC1001–BC1008 при компиляции; код компилируется RyuJIT).
-- ECS (`ZEngine.Entities` + `ZEngine.Transforms` поверх нативного Rust-ядра `zengine-ecs` с 16 КБ `#[repr(C)]` SoA-чанками): `Entity`, `IComponentData`, `IBufferElementData`, `ISharedComponentData`, `IEnableableComponent`, `ISystem`/`SystemBase`, `SystemAPI.Query`, `EntityQuery`, `IJobEntity`, `IJobChunk`, `EntityCommandBuffer`, `LocalTransform`, `LocalToWorld`, `Parent`.
-- Мост `GameObject ↔ Entity`: `gameObject.entity` и расширения `EntityBridgeExtensions` (`HasGameObject`, `TryGetGameObject`, `GetGameObject`, `GetComponent<T>`, `AttachGameObject`, `HydrateToGameObject`).
-
-## Профилирование из C# (`ZEngine.Profiling`)
+`zengine -p <проект> scripts new OrbMover --json` вернёт `data.path`. Пример перемещения без динамического тела для проверки ввода и привязки поля в инспекторе.
 
 ```csharp
-using ZEngine.Profiling;
+using ZEngine;
 
-static readonly ProfilerMarker WorkMarker = new(ProfilerCategory.Scripts, "AI.Tick");
-using var _ = WorkMarker.Auto();
-Profiler.SetCounter("Enemies", count);
+public class OrbMover : MonoBehaviour
+{
+    public float speed = 3f;
+
+    void Update()
+    {
+        if (Input.GetKey(KeyCode.D))
+            transform.position += new float3(speed * Time.deltaTime, 0, 0);
+    }
+}
 ```
 
-Также доступны `CustomSampler.Create`, `ProfilerRecorder.StartNew`, `Profiler.DeepEnabled` и счётчики управляемой кучи (`GetTotalAllocatedMemoryLong`, `GetAllocatedBytesForCurrentThread` и др.).
+В PowerShell 7.3+ задай путь к CLI в `$z` и корень игры в `$project`. Пример предполагает объект Orb в стартовой сцене без этого компонента.
 
-## Расширения редактора (`ZEngineEditor`)
+```powershell
+& $z -p $project scripts compile --strict --json
+& $z -p $project schema script OrbMover --json
+& $z -p $project scene component add Orb OrbMover --props '{"speed":4}' --json
+& $z -p $project scene get Orb --component OrbMover --json
+```
 
-- `EditorWindow` (`CreateGUI`/`rootVisualElement` на UI Toolkit или `OnGUI`), `[CustomEditor]`/`Editor`, `PropertyDrawer`, `SerializedObject`/`SerializedProperty`.
-- `[MenuItem]`, `[Shortcut]`, `[Overlay]`, `EditorTool`, `Handles`, `Gizmos`, `ScriptedImporter`, `AssetPostprocessor`, `[SettingsProvider]`, `Selection`, `Undo`, `AssetDatabase`, `EditorUtility`.
-- Свои команды CLI: статический метод с `[CliCommand("level.spawn", "...")]` и `[CliArg(...)]` в editor-коде (`zengine cmd list/run`).
+При ошибках компиляции смотри `errors` и `data.diagnostics`. Для изолированной проверки в общем редакторе используй `--agent <id> scripts compile --check-only`. Она не обновляет загруженные типы. Сверяй имена и типы с `data.schema.properties` до записи. Проверь удержание и отпускание D на реально загруженной сцене. Смещение X за время движения должно соответствовать сериализованной скорости.
 
-## Проверка после правок
+## Когда код собирается, но ничего не происходит
 
-1. `zengine -p $project scripts compile --strict --json` (для проверки без замены живых сборок — `--check-only --agent <id>`).
-2. `zengine -p $project schema script <ClassName> --json` — проверка сериализованных полей.
-3. `zengine -p $project schema api --filter <Name> --json` — точные сигнатуры из `ZEngine.dll`.
-4. `zengine -p $project test run --platform all --json`.
-5. Подробности: `docs/SCRIPTING.md` и `tools/apidocs/guides/`.
+- **Поле сбрасывается.** Сериализуются публичные поля и закрытые с `[SerializeField]`, включая `[Serializable]` типы, массивы и `List<T>`. Проверь сохранённое значение у экземпляра и префаба до смены имени поля. Для общих данных подойдёт ассет `asset create scriptable-object Assets/Tuning --class Game.Tuning`.
+- **Пропущен первый кадр.** Экземпляр скрипта возможен на неактивном объекте. `Awake` привязан к активации объекта, `OnEnable` и `Start` требуют также включённого скрипта. Проверь родителя, `active` и `enabled`. Парные подписки в `OnEnable` и `OnDisable` проверь повторным включением.
+- **Движение дёргается.** Считай разовое нажатие в `Update`, сохрани команду до `FixedUpdate` для динамического тела и погаси её после применения. Проверяй, не записывает ли другой компонент тот же Transform.
+- **Работает только в редакторе.** Помести код `ZEngineEditor` в `Assets/Editor/` или editor-only сборку. Для статического метода с `[CliCommand]` проверь регистрацию через `cmd list`. `scripts eval` выполняет C# в редакторе, состояние плеера смотри через `scene get --game`.
+
+## Данные и тесты
+
+При работе с `ZEngine.Entities` проверь, кто создаёт и удаляет сущность и как она связана с `gameObject.entity`. Структурные изменения при обходе запроса отложи через `EntityCommandBuffer`. Для `ZEngine.Jobs` заверши зависимости до чтения и освобождения `NativeArray`. `[BurstCompile]` проверяет подмножество HPC#, в данном движке исполняется код RyuJIT. Измеряй горячий участок через `ProfilerMarker.Auto()`.
+
+Для чистой логики есть `scripts new ScoreTests --template edit-mode-test`, для поведения по кадрам — `--template play-mode-test`. Запускай `test run --platform all --filter ScoreTests --json` и проверь, что выбраны нужные тесты.

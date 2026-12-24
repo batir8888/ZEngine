@@ -1,111 +1,43 @@
 ---
 name: zengine-cli
-description: Работа с проектами ZEngine через CLI zengine: сцены, префабы, ассеты, компиляция C#, eval, свои [CliCommand], живой редактор, запущенная игра (--game), мультиагентная координация (agent, lease, scene batch/shard), тесты, сборка и профайлинг. Применяй для любых операций с файлами проекта, запуска проверок и автоматизации редактора/плеера вместо ручной правки JSON.
+description: "Управляй проектом ZEngine через CLI zengine. Применяй для правки сцен, объектов, префабов и ассетов, подключения к открытому редактору и координации правок нескольких агентов."
 ---
 
-# Командная строка `zengine`
+# Сцены и ассеты через zengine
 
-Всегда управляй проектом (`ProjectSettings/ProjectSettings.json`, `Assets/`) через `zengine`, а не ручной правкой `.scene`, `.prefab`, `.meta` или `ProjectSettings.json`: CLI сохраняет GUID, ID объектов, ссылки и проверяет типы полей.
+В PowerShell `$z` — путь к `zengine.exe` из поставки проекта, `PATH` или `dist/` движка. `$project` — корень игры с `ProjectSettings/ProjectSettings.json`. Для живых команд бери CLI той же поставки, что редактор. Справку дают `& $z commands --json` и `& $z scene create --help`. Флаг `--help` у редактора и плеера открывает GUI.
 
-## Подготовка и контракт вывода
-
-- Найди `zengine` (`dist/zengine.exe`, `rust/target/release/zengine.exe` или `PATH`). Для живых команд версии CLI и редактора/плеера должны совпадать. `zengine-editor.exe --help` запускает GUI.
-- Передавай `--json` (без терминала JSON включён по умолчанию). В `stdout` всегда один конверт `{ok, command, data, errors: [{code, message, file?, line?, col?, id?}], warnings, durationMs}`; логи идут в `stderr`.
-- Ветвись по `errors[0].code` и коду выхода, а не по тексту:
-  `0` ok · `1` INTERNAL / ALREADY_EXISTS / TOOL_MISSING / RUN_FAILED / CHECKS_FAILED / RESOLVE_FAILED / UNSAVED_CHANGES · `2` USAGE · `3` PROJECT_NOT_FOUND / PROJECT_INVALID · `4` PROJECT_LOCKED · `5` COMPILE_ERRORS · `6` TESTS_FAILED · `7` BUILD_FAILED · `8` UNREACHABLE / REMOTE_DISABLED (повторить) · `9` TIMEOUT (повторить) · `10` VALIDATION_FAILED · `11` NOT_FOUND.
-- Полный машиночитаемый манифест: `zengine commands --json`; справочник — `docs/CLI-REFERENCE.md`.
-
-## Основные циклы
-
-### Осмотр и правка проекта (offline / live)
+## Определи, где находится актуальная сцена
 
 ```powershell
-zengine -p $project project info --json
-zengine -p $project scene list --json
-zengine -p $project scene tree --depth 2 --json
-zengine -p $project scene get "Player" --json
-zengine -p $project schema components --json
-zengine -p $project schema script EnemyAI --json
-zengine -p $project schema api --filter Rigidbody --json
-
-zengine -p $project scene create Enemy --primitive capsule --pos 3,1,0 --component Rigidbody --json
-zengine -p $project scene component set Enemy Rigidbody mass 2 --json
-zengine -p $project scene component add Enemy EnemyAI --props '{"speed":4,"target":"@Player"}' --json
-zengine -p $project asset create material Assets/Materials/Enemy --props '{"color":[1,0.2,0.2]}' --json
-zengine -p $project scene component set Enemy MeshRenderer material Assets/Materials/Enemy.mat --json
-zengine -p $project prefab create Enemy Assets/Prefabs/Enemy.prefab --json
-zengine -p $project scene validate --json
-zengine -p $project project validate --json
+& $z -p $project project info --json
+& $z -p $project scene list --json
 ```
 
-Адресация: объекты по числовому `id` или пути (`Root/Child`, `Name#2`), ассеты по `Assets/...` или 32-hex GUID, компоненты по типу (`Light`, `Light#2`) или классу C#. В ссылочных полях `Assets/...` превращается в GUID, `"@Root/Child"` — в `{"$ref": id}`. Записывающие команды поддерживают `--dry-run`.
+| Цель | Как читать и записывать |
+|---|---|
+| Файл на диске | Передавай `--scene Assets/Scenes/Main.scene` с фактическим путём. Без него большинство операций со сценой выбирает `startScene`. |
+| Открытый редактор | Проверь `openInEditor`, `controlServer` и `editor status`. `scene tree --live` показывает несохранённые правки. Запись при открытом проекте идёт через редактор. Проверь предупреждения о сохранении. |
+| Запущенная игра | `--session <имя> scene tree --game` читает плеер, запущенный через `run --remote`. Правки в нём временные. |
 
-### Код, тесты, запуск и сборка
+В ответе `--json` проверь код выхода, `ok`, `errors[].code` и `warnings`, данные бери из `data`. При `PROJECT_LOCKED` выясни, есть ли доступ к серверу редактора. Не обходи блокировку записью файла. При `TIMEOUT` или `UNREACHABLE` проверь статус и перечитай объект до повтора записи. Сохранение и закрытие чужого редактора затронет и его несвязанные изменения.
+
+## Измени объект и проверь ссылки
+
+Пример для закрытого проекта в PowerShell 7.3+ с обычной передачей аргументов. Подставь нужную сцену. Если объект уже существует, начни с `scene get` и меняй только нужные свойства.
 
 ```powershell
-zengine -p $project scripts new EnemyAI --json
-zengine -p $project scripts compile --strict --json
-zengine -p $project scripts eval "Object.FindObjectsByType<Light>(FindObjectsSortMode.None).Length" --json
-zengine -p $project cmd list --json
-zengine -p $project cmd run level.spawn --arg count=3 --json
-zengine -p $project test run --platform all --json
-zengine -p $project run --headless --frames 300 --screenshot "$project/Temp/shot.png" --json
-zengine -p $project build --profile Release --json
+$scene = 'Assets/Scenes/Main.scene'
+& $z -p $project scene tree --scene $scene --depth 2 --json
+& $z -p $project schema component MeshRenderer --json
+& $z -p $project scene create Orb --primitive sphere --pos '0,1,0' --scene $scene --json
+& $z -p $project scene component set Orb MeshRenderer tint '[1,0.6,0.05,1]' --scene $scene --json
+& $z -p $project scene get Orb --scene $scene --json
+& $z -p $project scene validate --scene $scene --json
+& $z -p $project project validate --json
 ```
 
-### Живой редактор и запущенная игра
-
-```powershell
-zengine -p $project editor start --headless --wait --json
-zengine -p $project scene tree --live --json
-zengine -p $project editor screenshot "$project/Temp/game.png" --view game --json
-zengine -p $project editor save --json
-zengine -p $project editor stop --save --json
-
-zengine -p $project --session s1 run --remote --headless --json
-zengine -p $project --session s1 player status --json
-zengine -p $project --session s1 scene tree --game --json
-zengine -p $project --session s1 player input --key W --down true --json
-zengine -p $project --session s1 player step 15 --json
-zengine -p $project --session s1 player input --reset --json
-zengine -p $project --session s1 player screenshot "$project/Temp/frame.png" --json
-zengine -p $project --session s1 player stop --json
-```
-
-### Профайлинг
-
-```powershell
-zengine -p $project profile capture --frames 10 --out "$project/Temp/prof.csv" --json
-zengine -p $project profile trace --out "$project/Temp/trace.json" --json
-zengine -p $project profile recording --out "$project/Temp/run.zprof.json" --json
-zengine -p $project profile compare "$project/Temp/base.zprof.json" "$project/Temp/run.zprof.json" --json
-zengine -p $project profile memory --json
-zengine -p $project profile rdoc-capture --json
-```
-
-Для замеров в запущенном плеере добавляй `--game` (в плеере `profile capture` возвращает текущие выборки без ожидания `--frames`).
-
-## Мультиагентная работа
-
-При работе нескольких агентов с одним редактором передавай `--agent <id>` (`ZENGINE_AGENT`) и при необходимости `--if-match-rev <rev>` (`ZENGINE_IF_MATCH_REV`), а для параллельных плееров — `--session <name>` (`ZENGINE_SESSION`):
-
-```powershell
-zengine -p $project --agent a1 agent register --role level --note "building props" --scope scene:Assets/Scenes/Main.scene --json
-zengine -p $project --agent a1 lease acquire scene:Assets/Scenes/Main.scene#Props --ttl 120 --json
-zengine -p $project --agent a1 scene batch "@ops.json" --label "Spawn Props" --json
-zengine -p $project --agent a1 scripts compile --check-only --json
-zengine -p $project --agent a1 agent events --since 0 --exclude-self --json
-zengine -p $project --agent a1 editor undo --scene Assets/Scenes/Main.scene --json
-zengine -p $project --agent a1 lease release --all --json
-zengine -p $project --agent a1 agent unregister --json
-```
-
-Для бесконфликтного слияния больших сцен используй `scene shard` и `scene merge-shards`.
-
-## Частые ловушки
-
-- `PROJECT_LOCKED` (код 4): проект открыт в редакторе без сервера управления (`--remote` / Preferences → Allow local agents).
-- `UNREACHABLE` / `REMOTE_DISABLED` (код 8): проверь `zengine editor status` или `zengine player status`.
-- В headless-режиме `zengine run` требует `--frames` (или `--remote`); звук выключен без `--audio`.
-- `lighting bake` требует закрытого редактора (`PROJECT_LOCKED`).
-- Для подробного описания команд и протокола JSON-RPC смотри `docs/CLI.md` и `docs/CLI-REFERENCE.md`.
+- Различай одноимённые объекты по `id` или пути `Root/Child#2`, компоненты по типу и номеру `Light#2`. Для скрипта узнай имена полей через `schema script EnemyAI`. Офлайн-запись пропускает даже опечатки в полях C#.
+- Для ссылок на объект используй `"@Root/Child"`, на ассет — путь `Assets/...` или GUID. Вектор поворота `--rot` при создании задаётся в градусах, `Transform.rotation` в данных объекта имеет четыре компонента.
+- Команда `asset refresh` создаёт отсутствующие `.meta` во всём проекте. Оцени объём через `--dry-run`. Переноси существующие ассеты через `asset move` вместе с GUID. Для префаба используй `prefab create Orb Assets/Orb.prefab`, для копии — `prefab instantiate Assets/Orb.prefab --name Orb2`. Перед `prefab apply` выясни, должны ли изменения распространиться на остальные экземпляры.
+- Для общей сцены используй `--agent <id>`, `agent register` и `lease acquire` на изменяемое поддерево. Защити запись актуальной `--if-match-rev`, освободи свою аренду по завершении. Живой `scene batch "@ops.json" --dry-run` проверяет массив операций `{method, params}` до атомарного применения (до 256 операций). При конфликте перечитай сцену и пересчитай изменения.

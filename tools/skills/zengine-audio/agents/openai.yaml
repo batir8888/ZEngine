@@ -1,4 +1,4 @@
 interface:
   display_name: "Звук в ZEngine"
-  short_description: "AudioSource/Listener, 3D-звук, реверберация и AudioMixer со снапшотами"
-  default_prompt: "Используй $zengine-audio, чтобы настроить AudioMixer с группами Music и SFX, снапшот паузы и 3D-звук шагов."
+  short_description: "Источники звука, микшер и пауза в игре"
+  default_prompt: "Используй $zengine-audio, чтобы выяснить, почему при паузе не слышны кнопки меню."

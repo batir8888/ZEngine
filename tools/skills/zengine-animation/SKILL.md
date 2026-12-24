@@ -1,38 +1,24 @@
 ---
 name: zengine-animation
-description: Анимация в ZEngine: клипы .anim, Animator и контроллеры .controller (параметры, слои Override/Additive, деревья смешивания 1D/2D Freeform, события), SkinnedMeshRenderer (кости, блендшейпы/морфы, субмеши), Playables (ZEngine.Playables / ZEngine.Animations) и Timeline (.timeline, PlayableDirector, дорожки, маркеры). Применяй при настройке персонажей, кат-сцен и процедурной анимации свойств.
+description: "Создавай и отлаживай анимацию в игре ZEngine. Применяй для клипов .anim, переходов Animator, слоёв, морфов, Playables и кат-сцен Timeline."
 ---
 
-# Анимация, Playables и Timeline в ZEngine
+# Анимация ZEngine
 
-Система анимации (`zengine-anim`) работает поверх `describe`-архива компонентов: клипом `.anim` можно анимировать `Transform`, `GameObject.active` и любое числовое свойство любого компонента.
+## Отдели клип от контроллера
 
-## Клипы и `Animator`
+Через `zengine -p <проект> scene get <объект> --json` найди корень с `Animator`. Проверь поля `clip`, `controller` и `speed`. Уточни типы через `schema component Animator`. Для новых ассетов есть `asset create animation Assets/Walk` и `asset create controller Assets/Hero`.
 
-- `.anim`: кривые свойств (`Smooth`, `Linear`, `Constant`) с путём объекта относительно корня, именем компонента и свойством, плюс события анимации (вызывают метод скрипта с `AnimationEvent`, `string`, `float`, `int` или без аргументов).
-- `.controller`: состояния, параметры (`Float`, `Int`, `Bool`, `Trigger`), переходы (условия, exit time, затухание, `Any State`), дополнительные слои (вес, маска по путям, `Override`/`Additive`) и деревья смешивания 1D / 2D Freeform.
-- Из C#: `anim.SetFloat/SetInt/SetBool/SetTrigger`, `anim.SetLayerWeight(layer, w)`, `anim.Play(state, layer, normalizedTime)`.
-- В редакторе: окна **Animation** (dope sheet, кривые, предпросмотр с восстановлением сцены) и **Animator** (граф состояний).
-- Ограничения: без подавтоматов, root motion, гуманоидного ретаргетинга и редактирования касательных в окне Animation.
+1. Воспроизведи один клип. В `.anim` путь цели считается относительно корня. После переименования кости проверь путь, имя компонента и числовое свойство через `schema component`. Для переключения активности используй ступенчатые ключи Constant. Для непрерывного движения сравни Linear и Smooth на стыке цикла.
+2. Проверь состояние напрямую через `anim.Play("Walk", 0, 0f)` и возвращаемый `bool`. После обновления прочитай `anim.currentStateName`, `anim.normalizedTime` и `anim.isInTransition`. До первого обновления имя может быть пустым.
+3. Восстанови штатный переход. Тип параметра должен совпадать с вызовом `SetFloat`, `SetInteger`, `SetBool` или `SetTrigger`. Для зависшего перехода проверь условия Any State, exit time и длительность смешивания. Если требуется движение героя по миру, задай его игровым кодом с учётом отсутствия root motion.
+4. Для удара на ходу проверь `GetCurrentStateName(layer)` и `GetLayerWeight(layer)`, пути в маске и режим Override или Additive. Проверь ноги в середине удара и возврат в обычную походку. Событие удара должно сработать один раз даже при переходе.
 
-## Скелетные меши и морфы (`SkinnedMeshRenderer`)
+## Деформация и кат-сцены
 
-- Импорт glTF 2.0 / GLB, FBX (`ufbx`) и `.zmodel`: иерархия костей, GPU-скиннинг в вершинном шейдере, GPU-морфинг (до 64 blend shapes через compute-шейдер `CSMorph`; CPU-путь для `VertexDeformer`/`Cloth` и WebGL 2).
-- C# API на `SkinnedMeshRenderer`:
-  - `bones`, `subMeshCount`, `Get/SetSubMeshVisible`, `Get/SetSubMeshMaterial`, `Get/SetSubMeshColor`;
-  - `blendShapeCount`, `GetBlendShapeName/Index`, `Get/SetBlendShapeWeight(s)`;
-  - вершинный деформер: `SetDeformer`, `SetDeformerOffsets`, `ClearDeformer`, `deformerNodeCount`, `GetVertices/Normals/Triangles`.
-- С симуляцией ткани `Cloth` деформеры складываются автоматически (см. `$zengine-physics`).
+- Для `SkinnedMeshRenderer` сопоставь кости и имена морфов через `GetBlendShapeName` и `GetBlendShapeIndex` перед записью весов. Сравни нейтральную и предельную позы. При дефекте проверь отдельно вклад Cloth и `VertexDeformer`.
+- Для `.zmodel` до импорта проверь пример позы в PowerShell 7.3+ через `zengine -p $project model sheet Assets/Hero.zmodel "$project/Temp/walk.png" --opts '{"clip":"Walk","time":0.3}' --json`. Здесь время задано в секундах. Для `Animator.Play` время нормализовано.
+- Если поза застывает при подключении `AnimationPlayableOutput`, учти, что граф приостанавливает собственный контроллер Animator. Проверь режим времени графа и `Evaluate` при ручном продвижении. События клипа из графа не доставляются. Для Timeline используй сигналы.
+- У `PlayableDirector` проверь привязки дорожек, `playOnAwake` и поведение конца Hold, Loop или None. Посмотри кадры до наложения, во время смешивания и после остановки. Проверь повторный запуск и возврат управления игроку.
 
-## Playables и Timeline
-
-- `ZEngine.Playables` + `ZEngine.Animations` + `ZEngine.Audio`: `PlayableGraph` (`GameTime`/`Unscaled`/`Manual`, `Play`/`Stop`/`Evaluate`, `Connect`/`Disconnect`), `AnimationClipPlayable`, `AnimationMixerPlayable`, `AnimationLayerMixerPlayable`, `AnimationPlayableOutput` (приостанавливает собственный контроллер `Animator`), `AudioClipPlayable`, `ScriptPlayable<T>` / `PlayableBehaviour`.
-- `ZEngine.Timeline`: ассет `.timeline` и компонент `PlayableDirector` (`playOnAwake`, режимы `Hold`/`Loop`/`None`, привязки, `Play`/`Pause`/`Resume`/`Stop`/`Evaluate`).
-- Дорожки: `Animation` (clip in, скорость, ease in/out, автоматический кросс-фейд при наложении), `Audio`, `Activation`, `Control` (объекты, частицы, вложенные директоры), `Signal` (маркеры), а также свои дорожки из C# (`TrackAsset` + `[TrackClipType]` / `[TrackBindingType]`).
-- Ограничения: без записи анимации прямо в Timeline, вложенных под-таймлайнов и событий анимации из `PlayableGraph`.
-
-## Проверка
-
-- Осматривай позы и клипы `.zmodel` до экспорта через `zengine model sheet Model.zmodel pose.png --opts '{"clip":"Walk","time":0.3}'` (в живом редакторе `--mode pbr`).
-- В рантайме проверяй переходы `Animator` и `PlayableDirector` через `zengine run --remote` + `player step` / `player screenshot` или Play Mode тесты.
-- Подробности: `docs/SCRIPTING.md`, `tools/apidocs/guides/Guide-Graphics.md` и `docs/COVERAGE.md` (раздел 4.9).
+Для проверки в игре используй `player step` и `player screenshot` в своей сессии `run --remote`. Сопоставь видимую позу и данные Animator из диагностического скрипта или Play Mode теста.

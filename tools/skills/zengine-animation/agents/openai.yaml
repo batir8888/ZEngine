@@ -1,4 +1,4 @@
 interface:
-  display_name: "Анимация и Timeline ZEngine"
-  short_description: "Клипы, Animator, SkinnedMeshRenderer/морфы, Playables и Timeline"
-  default_prompt: "Используй $zengine-animation, чтобы настроить контроллер Animator со слоем атаки, блендшейпы и кат-сцену на Timeline."
+  display_name: "Анимация в ZEngine"
+  short_description: "Клипы, переходы Animator, морфы и Timeline"
+  default_prompt: "Используй $zengine-animation, чтобы проверить переход от ходьбы к атаке и возврат в исходное состояние."

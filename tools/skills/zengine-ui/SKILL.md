@@ -1,36 +1,49 @@
 ---
 name: zengine-ui
-description: Интерфейсы в ZEngine: UI Toolkit (ZEngine.UIElements, UXML/USS, Flexbox, UIDocument, виртуализированные ListView/TreeView, привязка данных, UI Builder/Debugger), Canvas-UI (ZEngine.UI, RectTransform, Button, Toggle, Slider, Dropdown, ScrollRect, LayoutGroup, 9-slice, EventSystem) и UI окон редактора (CreateGUI/OnGUI). Применяй при создании игрового HUD, меню и инструментов редактора.
+description: "Создавай и отлаживай меню, HUD, формы и окна редактора в ZEngine. Применяй для UI Toolkit, UIDocument, UXML/USS, Canvas-UI, раскладки и обработки кликов."
 ---
 
-# Интерфейс в ZEngine: UI Toolkit и Canvas-UI
+# Интерфейсы ZEngine
 
-В движке две системы интерфейса. Для меню, списков, инвентарей, сложных экранов и окон редактора выбирай **UI Toolkit**; для простого HUD и быстрых прототипов — **Canvas-UI**.
+Сохраняй систему интерфейса существующего экрана. Определи её через `zengine -p <проект> scene tree --json`. В UI Toolkit на сцене виден объект с `UIDocument`, а вложенные кнопки находятся в дереве `VisualElement`. В Canvas-UI элементы сами являются объектами сцены.
 
-## UI Toolkit (`ZEngine.UIElements`)
+## UI Toolkit
 
-- Ассеты `.uxml` (разметка) и `.uss` (стили), вывод на экран через компонент `UIDocument` (*Source Asset*, *Style Sheet*, *Sorting Order*, масштабирование).
-- Вёрстка на Flexbox (Yoga). Селекторы USS: тип (`Button`), `.class`, `#name`, псевдосостояния `:hover`, `:active`, `:focus`, `:checked`, `:disabled`, переменные `--name` / `var()`, `transition`.
-- Элементы: `Label`, `Button`, `Image`, `Toggle`, `TextField`, `IntegerField`, `FloatField`, `Slider`, `ProgressBar`, `Foldout`, `ScrollView`, виртуализированные `ListView` и `TreeView` (множественный выбор), `DropdownField`, `RadioButtonGroup`, `Vector*Field`, `ColorField`, `HelpBox`, `GroupBox`, `TabView`, `IMGUIContainer`.
-- События синхронные (фазы погружения `TrickleDown.TrickleDown` и всплытия, `StopPropagation()`, `PreventDefault()`): `PointerDown/Up/Move/Enter/Leave`, `Click`, `Wheel`, `KeyDown/Up`, `FocusIn/Out`, `ChangeEvent<T>`, `GeometryChanged`, `AttachToPanel`.
-- Поиск и привязка: `root.Q<Button>("play")`, `RegisterValueChangedCallback`, двусторонний `binding-path`, планировщик `root.schedule.Execute(...).Every(ms)`.
-- В редакторе: **Window → UI Toolkit → UI Builder** (визуальная правка `.uxml`/`.uss`) и **Window → UI Toolkit → Debugger** (Pick Element, дерево, box model, совпавшие правила USS).
+Подходит для разметки, прокрутки, виртуализированных списков и текстового ввода. Пример файла `Assets/Menu.uxml` для уже существующего объекта Menu с `UIDocument`.
 
-## Canvas-UI (`ZEngine.UI`)
+```xml
+<ui:UXML xmlns:ui="UnityEngine.UIElements">
+    <ui:VisualElement class="menu">
+        <ui:Button name="play" text="Начать" />
+    </ui:VisualElement>
+</ui:UXML>
+```
 
-- Элементы живут как `GameObject` с `RectTransform` под `Canvas` (`CanvasRenderMode`: `ScreenSpaceOverlay`, `ScreenSpaceCamera`, `WorldSpace`; `CanvasScreenMatchMode`).
-- Компоненты: `Text` (встроенный шрифт с Latin + кириллица или свой `.ttf`, `outline*`, `shadow*`), `Image` (простой, `Sliced` 9-slice по `TextureImporter.spriteBorder`, `Tiled`, fill), `Button`, `Toggle`, `Slider`, `Dropdown` (`options`, `value`, `onValueChanged`, `SetOptions`, `SetValueWithoutNotify`, `Dropdown.Create(...)`), `ScrollRect`, `Mask`, `RectMask2D`, `CanvasGroup`, `HorizontalLayoutGroup`, `VerticalLayoutGroup`, `ContentSizeFitter`, `LayoutElement`, `Outline`, `Shadow`.
-- События указателя: `IPointerClickHandler`, `IPointerDownHandler`, `IPointerUpHandler`, `IPointerEnterHandler`, `IPointerExitHandler`, `PointerEventData`, `EventSystem.isPointerOverGameObject` (не передавай клик в игру, если курсор над UI).
-- В `UI.Dropdown` для встроенного шрифта используется ASCII-индикатор раскрытия (учитывай при кастомизации шрифта/символов).
+Создай `Assets/Menu.uss` для центрирования и назначения размера.
 
-## UI редактора (`ZEngineEditor`)
+```css
+.menu { flex-grow: 1; align-items: center; justify-content: center; }
+#play { width: 280px; height: 72px; font-size: 30px; }
+```
 
-- Рекомендуемый путь для `EditorWindow` — `CreateGUI()` и `rootVisualElement` (тот же UI Toolkit).
-- Для совместимости и быстрых инспекторов доступны `OnGUI` / `OnInspectorGUI` (`GUI`, `GUILayout`, `EditorGUI`, `EditorGUILayout`) — внутри движка они тоже строят элементы UI Toolkit.
+В PowerShell `$z` и `$project` — пути к CLI и проекту. После импорта проверь привязки и масштабирование.
 
-## Ограничения и проверка
+```powershell
+& $z -p $project scene component set Menu UIDocument sourceAsset Assets/Menu.uxml --json
+& $z -p $project scene component set Menu UIDocument styleSheet Assets/Menu.uss --json
+& $z -p $project scene get Menu --component UIDocument --json
+```
 
-- Шрифты `.ttf` / `.otf` растрируются в атласы (без SDF, цепочек резервных шрифтов и RTL).
-- `Canvas-UI` не включает `InputField` (для текстового ввода бери `TextField` из UI Toolkit).
-- Проверяй вёрстку снимками: `zengine run --headless --frames 10 --screenshot ui.png --size 1280x720` (и при другом соотношении сторон, например `1920x1080` и `1024x768`).
-- Подробности: `tools/apidocs/guides/Guide-UI.md` и `docs/SCRIPTING.md`.
+В `MonoBehaviour` используй `using ZEngine.UIElements;`. В `Start` получи `GetComponent<UIDocument>()?.rootVisualElement`, найди `root?.Q<Button>("play")` по атрибуту name и подключи `button.clicked += StartGame`. При повторном создании экрана сними подписку со старого элемента и привяжись к новому. Если результат поиска пуст, проверь момент создания дерева и назначение UXML через **UI Toolkit → Debugger**. Для текстового ввода используй `TextField`.
+
+## Canvas и редактор
+
+- У `ZEngine.UI` проверь родительский Canvas, режим экранного или мирового пространства, опорную точку и якоря RectTransform. Для растягиваемой панели Sliced проверь границы `spriteBorder`. При обрезке списка проверь ScrollRect и маску.
+- У кнопки Canvas подписывайся на `onClick`. Проверь `EventSystem.isPointerOverGameObject` в обработчике игрового ввода, если клик по HUD одновременно действует на мир. При обновлении Dropdown из модели используй `SetValueWithoutNotify` для предотвращения обратного вызова.
+- Для `ZEngineEditor.EditorWindow` создавай дерево в `CreateGUI()` через `rootVisualElement`. В существующем инспекторе IMGUI используй `OnInspectorGUI`. Проверь повторное открытие и смену выделения.
+
+## Проверка
+
+Сними игровой кадр при широком и узком экране через `run --headless --frames 10 --size 1280x720 --screenshot <путь.png>` и, например, `1024x768`. Сравни переносы длинных подписей, наложения, отступы, видимость фокуса и доступность кнопок. Для UIDocument проверь `scaleMode`, `referenceResolution` и `match`.
+
+В `run --remote` сравни нажатие, отпускание и клик за пределами элемента. Сними кадры и проверь однократное изменение состояния. Для `$zengine-playtest` выбирай координаты по контрольному снимку в том же разрешении.

@@ -11,7 +11,7 @@
 План и его история — в [CLI-PLAN.md](CLI-PLAN.md) (реализованы все пять этапов). Справочник всех команд и флагов —
 [CLI-REFERENCE.md](CLI-REFERENCE.md): он генерируется `zengine commands --markdown`, тест проверяет, что он актуален.
 Агентам: `zengine skill show` печатает инструкцию, `zengine skill install` кладёт её в проект.
-Для создания и проверки 3D-ассетов и других подсистем есть набор скиллов в [tools/skills/](../tools/skills/README.md) (CLI, скриптинг/ECS, графика, физика, UI, анимация, звук, мир/навигация/тайлмапы, сборка/тесты/профайлинг, [моделирование](../tools/skills/zengine-modeling/SKILL.md)).
+В [каталоге скиллов](../tools/skills/README.md) собраны инструкции для работы с проектами ZEngine, включая [создание игры](../tools/skills/zengine-game/SKILL.md), [проверку управления и интерфейса в плеере](../tools/skills/zengine-playtest/SKILL.md) и [моделирование](../tools/skills/zengine-modeling/SKILL.md).
 
 ## Контракт вывода
 

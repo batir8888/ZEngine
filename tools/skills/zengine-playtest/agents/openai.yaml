@@ -1,0 +1,4 @@
+interface:
+  display_name: "Проверка игры в ZEngine"
+  short_description: "Ввод, снимки и проверка состояния в плеере"
+  default_prompt: "Используй $zengine-playtest, чтобы проверить движение персонажа при удержании и отпускании клавиши D."

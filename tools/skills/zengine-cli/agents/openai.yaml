@@ -1,4 +1,4 @@
 interface:
-  display_name: "CLI ZEngine"
-  short_description: "Управление проектами, сценами, кодом, агентами и профайлингом через zengine"
-  default_prompt: "Используй $zengine-cli, чтобы проверить сцены и скрипты проекта, скомпилировать код и снять скриншот в headless-запуске."
+  display_name: "Сцены и ассеты ZEngine"
+  short_description: "Правки через CLI, префабы и живой редактор"
+  default_prompt: "Используй $zengine-cli, чтобы собрать префаб из выбранного объекта и проверить его ссылки."

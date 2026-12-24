@@ -1,33 +1,36 @@
 ---
 name: zengine-world
-description: Большие миры, 2D-мир и навигация в ZEngine: Terrain (4-слойный PBR-сплатмап, anti-tiling, смешивание по наклону/высоте, geomipmap LOD со сшивкой границ), FoliageInstancer, WorldStreamer, NavMesh (ZEngine.AI: NavMeshSurface для 3D/2D, NavMeshAgent, NavMeshObstacle carving, OffMeshLink), Tilemap (ZEngine.Tilemaps: Grid, rule/animated tiles, палитры, TilemapCollider2D) и Light2D/ShadowCaster2D.
+description: "Создавай уровни ZEngine с Terrain, растительностью и подгрузкой чанков. Настраивай и отлаживай NavMesh, поиск пути, Tilemap и двумерное освещение."
 ---
 
-# Мир, навигация и 2D-слои в ZEngine
+# Мир и навигация ZEngine
 
-## Большие миры (`Terrain`, `FoliageInstancer`, `WorldStreamer`)
+Для нужного компонента используй `zengine -p <проект> schema component <тип> --json`. В `data.schema.properties` видны сериализуемые поля. Например, у Terrain это `layer0Albedo` и `tileGroup`. Внутренние имена полей Rust могут отличаться.
 
-- **`Terrain`** (`zengine-scene`): карта высот (из текстуры или кистями raise/lower/smooth/flatten в Scene view), коллайдер физики, 4-слойный PBR-сплатмап (`splatmap`, `layer_albedo[4]`, `layer_normal[4]`, `layer_tile[4]`, `layer_roughness[4]`, `layer_metallic[4]`).
-  - Процедурный anti-tiling (`anti_tiling`, `macro_scale`, `macro_strength`), смешивание по наклону (`slope_blend/start/end/layer`) и высоте (`height_blend/start/end/layer`).
-  - Geomipmap LOD (`lod_distance`, `choose_lod`, `build_lod_geometry`) и бесшовная сшивка границ/нормалей между соседними тайлами (`tile_x`, `tile_z`, `tile_group`, `TerrainNeighbors`, `stitch_tile_group`, `compute_seamless_normals`).
-- **`FoliageInstancer`**: GPU-инстансинг тысяч объектов (трава, камни, деревья) без накладных расходов `GameObject` на экземпляр. Поддерживает вариацию масштаба/поворота/оттенка (`seed`, `radius`, `count`, `scale_min/max`, `color_min/max`, `random_yaw`), `shadow_distance`, `shadow_lod_bias` и упрощённый `shadow_proxy_mesh` вместо двустороннего alpha-test в тенях.
-- **`WorldStreamer`**: потоковая аддитивная подгрузка/выгрузка чанков `.scene` по расстоянию от якоря/камеры с гистерезисом (`unload_distance >= load_distance`) и покадровым бюджетом (`max_loads_per_tick`, `max_unloads_per_tick`).
+## Агент не доходит до цели
 
-## Навигация (`ZEngine.AI`)
+1. У `NavMeshSurface` проверь плоскость (`is2D` для XY), `collectObjects`, `layerMask` и `useGeometry`. Если запекаешь коллайдеры, один видимый меш не даст пола. Сопоставь ширину прохода и ступень с `agentRadius`, `agentHeight`, `cellSize`, `stepHeight` и `maxSlope`. Проверь назначение `navMeshData`. При построении в игре проверяй результат `BuildNavMesh()`.
+2. Отдели поиск пути от движения. Для `ZEngine.AI.NavMeshAgent agent` и точки `float3 target` проверь достижимость с маской реального агента.
 
-- `NavMeshSurface`: воксельное запекание по рендер-мешам или коллайдерам (вся сцена, объём или иерархия, маска слоёв, `cellSize`, режим `is2D` для XY). Ассет `.navmesh`, перестройка в рантайме через `BuildNavMesh()` / `UpdateNavMesh()`.
-- Модификаторы и связи: `NavMeshModifier`, `NavMeshModifierVolume`, области и стоимости (`NavMesh.SetAreaCost`, **Navigation → Areas**), `OffMeshLink` (двунаправленные), `NavMeshObstacle` с вырезанием (`carving`) и автоперестроением путей.
-- `NavMeshAgent`: скорость, ускорение, торможение, поворот, дистанция остановки, `updateUpAxis`, простое избегание, `CompleteOffMeshLink`. Запросы: `NavMesh.CalculatePath`, `SamplePosition`, `Raycast`.
-- Ограничения: сетка воксельная (без полигонизации), избегание без RVO.
+```csharp
+var path = new NavMeshPath();
+bool reachable = agent.isOnNavMesh
+    && NavMesh.SamplePosition(target, out var hit, 1f, agent.areaMask)
+    && agent.CalculatePath(hit.position, path)
+    && path.status == NavMeshPathStatus.PathComplete;
+```
 
-## 2D-тайлмапы и 2D-свет
+Радиус поиска подбери под уровень. На этажах и у стен сравни найденную точку с исходной целью. Частичный путь не гарантирует прибытие. В текущем API расчёт синхронный, `pathPending` всегда возвращает false.
 
-- `ZEngine.Tilemaps`: `Grid` (прямоугольная, гексагональная с острым/плоским верхом, изометрическая), `Tilemap`, `TilemapRenderer` (сортировка через `SortingGroup` и Sorting Layers), `TilemapCollider2D` (слияние смежных ячеек в прямоугольники).
-- Тайлы `.tile` (простой кадр, автотайлинг по 8 соседям, анимированный) и палитры `.palette` (окно **Tile Palette**: кисть, прямоугольник, заливка, ластик, пипетка, поворот/отражение).
-- `Light2D` и `ShadowCaster2D` (`ZEngine.Rendering.Universal`): глобальный, точечный, спрайт-«печенька», `Freeform` (`shapePath`), карты нормалей спрайтов (`_NormalMap`) и полярные 2D-тени.
+3. Проверь результат `SetDestination` для доступной точки. Если путь есть, а агент стоит, посмотри `isStopped`, `speed`, `updatePosition` и динамику `remainingDistance`. На разрыве проверь направление OffMeshLink и `autoTraverseOffMeshLink`. Для ручного перехода заверши его через `CompleteOffMeshLink()`.
+4. Пройди доступную цель, заведомо изолированную и тот же маршрут после изменения препятствия. Для `NavMeshObstacle` с carving проверь перестроение пути.
 
-## Известные ограничения больших миров
+## Ландшафт и подгрузка
 
-- `InstanceBatch` с несколькими LOD пока отсекается напрямую через `CSInstanceCull` в обход одноуровневого Hi-Z пути.
-- Для октаэдрических импосторов (`zengine-model` экспортирует `ZENGINE_impostors`) видозависимый выбор кадра/UV выполняется на стороне материала/шейдера.
-- Подробности: `docs/BACKLOG.md` (раздел «Огромные миры»), `docs/COVERAGE.md` (разделы 4.8 и 4.13–4.14).
+- Сопоставь размер, высоту, разрешение и крайние отсчёты соседних Terrain. Для сшивки согласуй `tileX`, `tileZ` и `tileGroup`. Если виден шов, сравни силуэт и нормали отдельно от четырёх каналов splatmap и масштаба текстур.
+- Для `FoliageInstancer` зафиксируй seed до сравнения плотности и теней. На дальней дистанции проверь упрощённый меш тени. Если меняешь LOD, осмотри границу переключения при движении камеры в обе стороны.
+- Для `WorldStreamer` проверь `enabledStreaming`, точку отсчёта и наличие сцен чанков в поставке. Подбери `defaultUnloadDistance` больше `defaultLoadDistance`, чтобы исключить повторную загрузку около границы. Сопоставь `maxLoadsPerTick` и `maxUnloadsPerTick` со скоростью игрока. Проедь туда и обратно, проверь дубликаты объектов и коллизии на границе.
+
+## Карта в XY
+
+Проверь координаты ячейки и ориентацию `Grid`, содержимое `Tilemap`, слой сортировки `TilemapRenderer` и форму `TilemapCollider2D` независимо. После удаления тайла проверь соседей автотайла и проходимость образовавшегося проёма. Для `Light2D` начни с одного источника и спрайта, затем проверь нормали и силуэт `ShadowCaster2D`. Сравни кадры игровой камеры и реальные границы столкновений.

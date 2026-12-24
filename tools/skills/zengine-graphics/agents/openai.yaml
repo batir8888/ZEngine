@@ -1,4 +1,4 @@
 interface:
-  display_name: "Графика и шейдеры ZEngine"
-  short_description: "PBR, GI, постобработка, HLSL-шейдеры, Shader/VFX Graph, FSR и диагностика GPU"
-  default_prompt: "Используй $zengine-graphics, чтобы написать HLSL-шейдер с ZEnginePBR, настроить Volume с AgX и проверить его через zengine shader check."
+  display_name: "Графика в ZEngine"
+  short_description: "Свет, материалы, шейдеры и сравнение кадров"
+  default_prompt: "Используй $zengine-graphics, чтобы исправить пересвет в игровой камере и сравнить кадры."

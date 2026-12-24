@@ -1,45 +1,50 @@
 ---
 name: zengine-build
-description: Сборка, упаковка, пакеты, тестирование, бенчмарки и профайлинг игр в ZEngine: Build Profiles, кросс-сборка Windows/Linux, CoreCLR и NativeAOT (rd.xml), Dedicated Server, веб-сборки (WebGPU/WebGL 2, Basis/KTX2, ILLink-обрезка, link.xml), профили dist/dist-thin (panic=abort), Packages/manifest.json, хуки ZEngine.Build, тесты ZEngine.Testing, bench и profile.
+description: "Собирай и проверяй игры ZEngine для Windows, Linux, Web и Dedicated Server. Используй для Build Profiles, пакетов, тестов ZEngine.Testing, замеров bench и профилей игры. Сборка исходников движка через Cargo выполняется отдельно."
 ---
 
-# Сборка, тесты и производительность в ZEngine
+# Сборка игры ZEngine
 
-## Build Profiles и цели
+## Проверь входные данные
 
-- Окно **File → Build Profiles...** (`Ctrl+Shift+B`) или `zengine build [--profile NAME] [--out DIR] [--development] [--target windows|linux|web] [--backend coreclr|aot] [--server]`.
-- Справочные команды: `zengine build profiles`, `zengine build targets`, `zengine build report`.
-- Бэкенды скриптов:
-  - **CoreCLR** (JIT + `dotnet/`): кросс-сборка на Windows и Linux (другая ОС берётся из `players/<rid>/` редактора; Linux-сборка с Windows упаковывается в `.tar.gz`, чтобы сохранить бит исполнения).
-  - **NativeAOT** (`GameAssembly.dll`/`.so`): только под ОС редактора, без рантайма .NET; редактор сам пишет `Library/AotBuild/GameAssembly.csproj` и `rd.xml` для generic-полей скриптов.
-  - **Mono (browser-wasm)** для Web: 1 поток (`players/web/`) или многопоточный (`players/web-mt/`).
-- **Dedicated Server** (`--server`): `boot.json`, без окна, рендера, звука, текстур и шрифтов; в скриптах `ZENGINE_SERVER` и `Application.isBatchMode`.
-- Профили Rust: `dist` (fat LTO, `strip = "symbols"`, `panic = "abort"`) и `dist-thin` (thin LTO для быстрой пробы).
-
-## Веб-сборки (WebGPU / WebGL 2)
-
-- Игры пакуются в `game.pak` + `.wasm.z` (deflate), страница распаковывает через `DecompressionStream` и кэширует в Cache API под хэшем сборки.
-- Скрипты и framework-сборки в `_framework/` автоматически обрезаются по членам через `ILLink` (`coreAssembly` остаётся `copy` для сохранения токенов icall; пользовательские исключения — `Assets/link.xml`). При отсутствии инструментов или `ZENGINE_WEB_IL_TRIM=0` идёт откат на обрезку по графу сборок.
-- Текстуры (`Compression: Normal`) перекодируются в Basis Universal ETC1S (KTX2, кэш в `Library/BuildTextures`).
-- Запускать только по HTTP (не `file://`). В браузере нет `ComputeBuffer.GetData` (используй `AsyncGPUReadback`), нет HTTP-запросов, геймпадов и буфера обмена.
-
-## Пакеты и хуки сборки
-
-- `Packages/manifest.json` и `packages-lock.json`: `zengine package list/add/remove/resolve` (поддерживаются `file:`, архивы `.zip`/`.tgz`, Git URL, scoped-реестры `--registry`).
-- Хуки `ZEngine.Build`: `IPreprocessBuildWithReport`, `IPostprocessBuildWithReport` (`callbackOrder`), остановка сборки через `BuildFailedException`.
-- Скрипты выпуска: `scripts/build-release.cmd`, `scripts/build-fast.cmd`, `scripts/build-linux.sh`, `scripts/player-windows.cmd`, `scripts/player-linux.cmd`, `scripts/player-web.cmd`.
-
-## Тесты, бенчмарки и профайлинг
+Задай `$z` как путь к CLI из поставки с редактором и нужным плеером, `$project` как корень игры. Сначала установи фактическую цель, профиль и порядок сцен.
 
 ```powershell
-zengine -p $project test list --platform all --json
-zengine -p $project test run --platform all --results "$project/TestResults/all.xml" --json
-zengine -p $project bench run --scene Assets/Scenes/Main.scene --out "$project/Temp/bench-new" --json
-zengine bench compare "$project/Temp/bench-base" "$project/Temp/bench-new" --threshold 5 --fail-on-worse --json
-zengine -p $project profile recording --out "$project/Temp/new.zprof.json" --json
-zengine profile compare "$project/Temp/base.zprof.json" "$project/Temp/new.zprof.json" --json
+& $z -p $project project info --json
+& $z -p $project build profiles --json
+& $z -p $project build targets --json
+& $z -p $project project validate --json
 ```
 
-- `ZEngine.Testing`: `[Test]`, `[TestCase]`, `[TestCaseSource]`, `[ZEngineTest]` (корутины и кадры), `async Task`, `Assert`, `LogAssert`, `Measure`; NUnit 3 XML.
-- Единый скрипт проверок движка: `scripts/check.cmd` (`-Fast`, `-Vulkan`, `-Wasm`, `-Linux`, `-All`, `-Strict`).
-- Подробности: `docs/BUILD.md` и `tools/apidocs/guides/Guide-Build.md`.
+- Проверь `scenesInBuild` и первую сцену. При пустом списке профилей не подставляй вымышленное имя Release. Выбери существующий `--profile` или явный `--target`, проверь унаследованные настройки разработки и сервера.
+- При ошибке зависимостей сравни `package list`, `Packages/manifest.json` и lock-файл. Перед `package resolve` проверь источники пакетов. При прерывании сборки проверь диагностику `IPreprocessBuildWithReport`, `IPostprocessBuildWithReport` и `BuildFailedException`.
+- Для тестов проекта используй `test list --platform all` и `test run --platform all --results <путь.xml>`. Без платформы запускается Edit Mode. При коде 6 разбери `data.failures` и стек. Проверь число реально выполненных тестов и фильтр.
+
+## Собери в отдельный каталог
+
+Пример для Windows, где `$out` — свободный абсолютный путь вне Assets. При ошибке проверь ответ команды до обращения к последнему отчёту.
+
+```powershell
+& $z -p $project build --target windows --backend coreclr --out $out --json
+if ($LASTEXITCODE) { throw 'Build failed' }
+& $z -p $project build report --json
+```
+
+| Цель | Что проверить |
+|---|---|
+| Windows или Linux | Для CoreCLR при кросс-сборке нужен `players/<rid>/`. Linux с Windows поставляется в tar.gz для сохранения прав запуска. NativeAOT (`--backend aot`) доступен на целевой ОС. Для ошибок отражения проверь сгенерированный `Library/AotBuild/rd.xml`. |
+| Web | Используй `--target web` с плеером `players/web/` или `players/web-mt/` согласно профилю. Отдавай результат по HTTP. Проверь загрузку `game.pak` и `_framework/`, консоль и первый интерактивный кадр. Если пропадают типы, вызываемые через reflection, проверь ILLink и точечные исключения `Assets/link.xml`. |
+| Dedicated Server | `--server` исключает рендер, звук, текстуры и шрифты. Проверь старт по журналу и работу тиков с `ZENGINE_SERVER` и `Application.isBatchMode`. |
+
+Запусти именно созданную сборку на доступной целевой платформе. Сравни её первую сцену, ввод и загрузку ассетов с проектом. Укажи каталог или архив, профиль, целевую ОС и результат запуска. Если доступна только кросс-сборка, отдели результат упаковки от проверки на устройстве.
+
+## Диагностика производительности
+
+В `bench run` по умолчанию используются готовые сборки скриптов. После правок C# укажи `--compile`. Сравнивай одинаковые сцены, разрешение, прогрев и число кадров на свободной машине.
+
+```powershell
+& $z -p $project bench run --compile --scene $scene --size 1280x720 --warmup 120 --frames 600 --out $candidate --json
+& $z bench compare $baseline $candidate --threshold 5 --json
+```
+
+Для шумных результатов чередуй варианты и сравнивай медианы, p95 и p99. Чтобы найти причину, сними `profile recording --out <файл.zprof.json>` в работающем редакторе или добавь `--session <имя> --game` для плеера. В плеере `profile capture` возвращает уже накопленные выборки. Записывай после воспроизведения проблемы.

@@ -1,45 +1,34 @@
 ---
 name: zengine-graphics
-description: Графика и рендер ZEngine: PBR, освещение (каскадные тени, PCSS, HDR GGX-зонды отражений, GI ProbeVolume/lightmaps/autoLighting), Reversed-Z, постобработка (AgX/ACES Fitted, 6-уровневый bloom с Karis, SSAO, SSR, SSRTGI, contact shadows, FastTAA/TAA/SMAA/FXAA), HLSL-шейдеры, Shader Graph, VFX Graph, ComputeShader/AsyncGPUReadback, трассировка лучей, FSR 1/3.1, стриминг мипов, режимы экрана и Light2D.
+description: "Настраивай изображение игры в ZEngine. Применяй для материалов PBR, света, теней, GI, камеры, постобработки, HLSL, Shader Graph, VFX и диагностики графических артефактов."
 ---
 
-# Графика и рендер в ZEngine
+# Изображение и шейдеры ZEngine
 
-Единый прямой кластерный forward-пайплайн поверх собственных бэкендов: D3D12 и Vulkan на Windows, Vulkan на Linux, WebGPU и WebGL 2 в браузере (`renderer/own`). Буфер глубины — Reversed-Z, рабочее пространство освещения — линейное HDR (`Rgba16Float`), лицевые грани по часовой стрелке.
+## Локализуй дефект по одному кадру
 
-## Освещение, окружение и туман
+Зафиксируй сцену, камеру, разрешение и время прогрева. Сними исходный и изменённый кадры с разными именами. В PowerShell `$z` — путь к CLI, `$project` — проект, `$scene` — путь `Assets/...scene`.
 
-- Источники: `Directional`, `Point`, `Spot` (с `innerSpotAngle`), запекаемые области `Rectangle` и `Disc`. Режим `lightmapBakeType`: `Realtime`, `Mixed`, `Baked`.
-- Тени: 1–4 каскада 2048² для направленного света; до 64 срезов 1024² для `Spot`/`Point`; мягкие тени PCSS (`shadowRadius`, `shadowAngle`).
-- Автоматическое освещение (`autoLighting` в `ProjectSettings.json`, включено по умолчанию): атмосфера, непрямой свет от мировых каскадов излучения на GPU, экранные отражения половинного разрешения, автоэкспозиция.
-- Запекание (`ProbeVolume` + lightmaps для `Contribute GI`): окно Lighting или `zengine lighting bake Assets/Scenes/Main.scene --samples 2048 --json` (при закрытом редакторе).
-- Зонды отражений (`ReflectionProbe`): HDR `RGBA16F` кубические карты с бесшовной префильтрацией GGX по мипам. Поддерживается импорт `.hdr` текстур.
-- Туман сцены: `fogMode` `0` (выкл), `1` (Linear), `2` (Exponential squared), `3` (Exponential height + aerial perspective: `fogHeightFalloff`, `fogBaseHeight`, `fogScatterIntensity`, `fogScatterExponent`).
+```powershell
+& $z -p $project scene get 'Main Camera' --scene $scene --json
+& $z -p $project schema component PostProcess --json
+& $z -p $project run --headless --scene $scene --frames 60 --size 1280x720 --screenshot "$project/Temp/before.png" --json
+```
 
-## Постобработка, сглаживание и апскейл
+Проверь `data.logErrors` и открой кадр. Подставь реальное имя камеры. У движущегося объекта оцени также смену кадров, особенно при TAA, FastTAA и апскейле.
 
-- `PostProcess` на камере и глобальные/локальные `Volume` (`blendDistance`, приоритет, вес):
-  - Тонмаппинг: `AgX` (по умолчанию), `ACES Fitted`, `Reinhard`, `None`.
-  - 6-уровневая пирамида bloom с подавлением firefly (Karis), цветокоррекция, виньетка, DoF, motion blur, `lens_distortion`, хроматическая аберрация, зерно.
-  - `SSAO`, `SSR` (с размытием), `SSRTGI` (Low…Extreme/Custom), экранные контактные тени (`contact_shadows`, `contact_shadow_length`, `contact_shadow_strength`).
-- Сглаживание (`Camera.antiAliasing` / `QualitySettings.antiAliasing`): `Default` (Auto), `Off`, `FXAA`, `SMAA` (с диагоналями и защитой мелкой шахматки), `FastTAA` (однопроходное), `TAA` (FSR 3.1 при scale 1). MSAA нет.
-- Апскейл: `Off`, `Bilinear`, `FSR 1` (EASU + RCAS), `AMD FSR 3.1.6` (D3D12, Vulkan, WebGPU; на WebGL 2 — FSR 1).
-- Экран и курсор из C#: `Screen.fullScreenMode` (`FullScreenMode`), `Screen.currentResolution`, `Screen.resolutions`, `Screen.SetResolution(w, h, mode, refreshRate)`, `Cursor.lockState`, `Cursor.visible`.
+| Симптом | Как разделить причины |
+|---|---|
+| Объект исчез | Проверь `active`, маску камеры, `nearClip`, `farClip`, масштаб и Cull. Лицевой обход по часовой стрелке, глубина Reversed-Z. Для материала сравни тот же меш со стандартным шейдером. |
+| Неверный цвет или блеск | `MeshRenderer.tint` умножается на цвет материала. Например, на `builtin:Blue` оранжевый tint даёт почти чёрный шар. Сравни с `builtin:Default`. Осмотри Normals и UV Checker. Для второго UV проверь, занят ли канал лайтмапом. Зонд отражений и непрямое освещение проверяй раздельно. |
+| Сцена пересвечена | Проверь автоматическую экспозицию, затем тонмаппинг, интенсивность света и bloom. Линейный HDR проходит через PostProcess камеры и Volume с весом, приоритетом и областью. Для локального эффекта проверь кадр за границей Volume. |
+| Пропали тени | Сверь `Light.shadows`, `lightmapping`, `castShadows`, `receiveShadows` и bias. При запекании проверь Contribute GI. WebGL 2 имеет отдельные ограничения. |
 
-## Шейдеры, Shader Graph, VFX и Compute
+Например, для камеры без PostProcess добавь `scene component add 'Main Camera' PostProcess --props '{"bloom":true,"bloomThreshold":1.2,"bloomIntensity":0.2}'` в PowerShell 7.3+. У существующего компонента меняй одно поле через `scene component set`. Запекание `lighting bake <сцена> --samples 2048` требует закрытого редактора и меняет ссылку сцены на LightingData.
 
-- `.shader` (форма ShaderLab + HLSL): `Properties`, `Cull`, `ZWrite`, `ZTest`, `Blend`, `ColorMask`, `Offset`, `Queue`, `Stencil`, `Pass`, `UsePass`, `GrabPass`, `HLSLINCLUDE`, `#include "ZEngine.hlsl"`, `#pragma multi_compile` / `shader_feature` / `multi_compile_instancing`.
-- Функции `ZEngine.hlsl`: `ZEngineObjectToClip`, `ZEnginePBR`, `ZEngineApplyFog`, `ZEngineDetailMask`, `ZEngineApplyDetailAlbedo`, `ZEngineApplyDetailNormal`, `ZENGINE_LIGHTMAP_*`, `ZE_SAMPLE_VT` (виртуальные текстуры `[VirtualTexture]`).
-- Из C#: `MaterialPropertyBlock`, `Shader.EnableKeyword`, `Shader.SetGlobalFloat/Int/Vector/Color/Texture`, `Shader.ClearGlobalTexture`, `Shader.PropertyToID`, `Mesh.UploadMeshData`/`Apply`/`Release` и `uv2`.
-- `ComputeShader` / `ComputeBuffer` (HLSL `#pragma kernel`) и inline ray tracing (`RayTracingAccelerationStructure`, `RayTracingShader` `.raytrace` на DX12/Vulkan, проверка `SystemInfo.supportsInlineRayTracing`). В веб-сборках синхронный `ComputeBuffer.GetData` бросает исключение — используй `AsyncGPUReadback`.
-- Графы: `.shadergraph` / `.shadersubgraph` (Lit/Unlit, ~60 узлов, Custom Function) и `.vfx` (GPU-частицы).
-- Стриминг мипов: флаг в `.meta` + `QualitySettings.streamingMipmapsActive/MemoryBudget/MaxLevelReduction`.
+## Новый шейдер и проверка проходов
 
-## Проверка и отладка
-
-1. `zengine -p $project shader check --json` или `zengine shader compile Assets/Shaders/Foo.shader --json`.
-2. `zengine -p $project run --headless --frames 60 --screenshot "$project/Temp/render.png" --json`.
-3. `zengine -p $project profile capture/trace/memory/rdoc-capture [--game] --json`.
-4. В редакторе: **Frame Debugger**, **Profiler → GPU / Shaders**, **Scene View** режимы (Lighting Only, Normals, UV Checker, Overdraw, Mipmaps).
-5. На WebGL 2 нет compute, теней, пробников отражений, SSRTGI, GPU occlusion culling и VFX Graph — учитывай это при проектировании веб-игр.
-6. Подробности: `docs/ARCHITECTURE.md`, `docs/COVERAGE.md` (раздел 4.8) и `docs/SCRIPTING.md`.
+1. Для исходной структуры возьми `asset create shader Assets/Shaders/Surface` или соседний шейдер проекта. Проверь привязку свойств материала, `#include "ZEngine.hlsl"` и преобразование `ZEngineObjectToClip`. Для вариаций на экземплярах проверь `MaterialPropertyBlock`.
+2. Для Deferred+ проверь проход с `Tags { "LightMode" = "GBuffer" }` и упаковку `ZEnginePackGBuffer*`. Шейдеры без такого прохода и прозрачность попадают в Forward+. В профиле разделяй `GPU.GBuffer`, `GPU.DeferredLight` и `GPU.ForwardFallback`. Для непрямого света проверь `GPU.Probes`.
+3. Выполни `shader compile Assets/Shaders/Surface.shader --json`, затем `shader check --json`. Для отдельного HLSL укажи `--entry` и `--stage vs|ps|cs`. Проверь список файлов и диагностику, затем кадр именно с этим материалом.
+4. В веб-сборке шейдеры переводятся заранее. На WebGL 2 нет compute, VFX Graph, теней и зондов отражений. Предусмотри доступный вариант эффекта. Для чтения буфера в браузере используй `AsyncGPUReadback`. Проверь запрошенный бэкенд и укажи, какие варианты удалось запустить.

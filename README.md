@@ -146,7 +146,7 @@ zengine.exe commands                               rem список всех к�
 
 Редактор и плеер тоже управляются флагами: `--headless`, `--run-tests`, `--test-script` (скриптовый UI-драйвер),
 `zengine-player --record <папка> [--record-fps N]` (каждый кадр в PNG с постоянным шагом игрового времени).
-Подробности — в [docs/CLI.md](docs/CLI.md), справочник — в [docs/CLI-REFERENCE.md](docs/CLI-REFERENCE.md), набор скиллов для ИИ-агентов (CLI, скриптинг, графика, физика, UI, анимация, звук, мир, сборка, моделирование) — в [tools/skills/](tools/skills/README.md).
+Подробнее о командах читайте в [руководстве по CLI](docs/CLI.md) и [справочнике](docs/CLI-REFERENCE.md). В [наборе скиллов](tools/skills/README.md) есть [пример игры с перезапуском](tools/skills/zengine-game/SKILL.md) и [проверка ввода в плеере](tools/skills/zengine-playtest/SKILL.md).
 
 ## Платформы
 

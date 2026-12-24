@@ -1,0 +1,4 @@
+interface:
+  display_name: "Создание игры в ZEngine"
+  short_description: "От проекта и первой сцены до игрового цикла"
+  default_prompt: "Используй $zengine-game, чтобы создать в ZEngine игру про сбор кристаллов с таймером и повторным стартом."

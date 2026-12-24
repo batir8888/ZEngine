@@ -1,34 +1,32 @@
 ---
 name: zengine-audio
-description: Звуковая подсистема ZEngine (cpal + symphonia): AudioSource, AudioListener, 2D/3D пространственный звук, затухание, эффект Доплера, приоритеты и виртуальные голоса, зоны реверберации AudioReverbZone, ассеты микшера .mixer (группы, эффекты, снапшоты, экспортируемые параметры) и настройки импорта аудио. Применяй при добавлении звуков, музыки и микширования.
+description: "Подключай существующие аудиоассеты и диагностируй воспроизведение в игре ZEngine. Применяй для AudioSource, AudioListener, пространственного звука, AudioMixer, паузы и снапшотов."
 ---
 
 # Звук в ZEngine
 
-Аудиосистема (`zengine-audio`) работает поверх `cpal` и `symphonia` (WAV, MP3, FLAC, OGG Vorbis и Opus).
+## Проследи путь от клипа до слушателя
 
-## `AudioSource` и `AudioListener`
+Для каждого проблемного источника проверь `zengine -p <проект> scene get <объект> --component AudioSource --json`. Изучи `schema component AudioSource` для сериализованных полей и `schema api --filter AudioSource` для C#.
 
-- На главной камере держи один `AudioListener`: `AudioListener.volume` (мастер-громкость 0..1), `AudioListener.pause` (глобальная пауза всех источников, кроме `ignoreListenerPause`).
-- На `AudioSource`:
-  - назначение клипа: `clipAsset` (`AudioClip`);
-  - управление: `Play()`, `Pause()`, `UnPause()`, `Stop()`, `time`, `isPlaying`, `mute`, `ignoreListenerPause`;
-  - одноразовые эффекты: `PlayOneShot(clip, volumeScale)`, `AudioSource.PlayClipAtPoint(clip, position, volume)`;
-  - 3D-пространство: `rolloffMode` (`AudioRolloffMode`: `Logarithmic`, `Linear`, `Custom`), `dopplerLevel`, `priority` (0 — самый важный; источники сверх лимита реальных голосов становятся виртуальными).
-- `AudioReverbZone`: добавляет реверберацию, когда `AudioListener` находится внутри зоны.
+- В сцене ссылка на клип называется `clip`. Пример для существующего файла и компонента — `zengine -p $project scene component set Door AudioSource clip Assets/Audio/Door.wav --json`. Проверь GUID через повторный `scene get`. В C# типизированная ссылка — `clipAsset`.
+- Убедись, что активен нужный `AudioListener`, особенно при смене камеры. Проверь `AudioListener.volume`, `AudioListener.pause`, затем `mute`, `volume`, `playOnAwake` и `loop` источника. Установи, кто вызывает `Play()` или `PlayOneShot(clip, volumeScale)`. При частых звуках проверь `priority`, где 0 — самый высокий приоритет.
+- Для 3D проверь `spatialBlend`, `minDistance`, `maxDistance`, `rolloffMode` и `dopplerLevel` на одном маршруте слушателя. У `AudioReverbZone` имеет значение положение слушателя. Для UI проверь, сохраняется ли уровень при движении камеры.
 
-## Микшер (`.mixer`, `AudioMixer`)
+## Различай уровни микшера
 
-- Создаётся через **Create → Audio Mixer** или `zengine asset create`, назначается в **Project Settings → Audio** и на источниках.
-- Иерархия групп с громкостью (дБ), эффектами (НЧ/ВЧ-фильтры, эхо, реверберация, дисторшн, параметрический эквалайзер), снапшотами и экспортируемыми параметрами.
-- Из C#:
-  - `AudioMixer.TransitionToSnapshot("Paused", 0.5f)` — плавный переход между снапшотами;
-  - `AudioMixer.SetFloat("MusicCutoff", 800f)` — изменение экспортированного параметра или ключа вида `"Music.volume"` / `"Music.0.cutoff"`.
-- Ограничение: посылов/возвратов (sends/returns) между группами нет.
+Создай `.mixer` через **Create → Audio Mixer** в редакторе и назначь в **Project Settings → Audio**, если проекту нужен новый микшер. CLI `asset create` не содержит типа mixer. Поле `AudioSource.group` должно совпасть с именем группы.
 
-## Импорт и особенности запуска
+```csharp
+AudioMixer.SetVolume("SFX", 0.5f);
+bool changed = AudioMixer.SetFloat("SFX.volume", -6f);
+bool started = AudioMixer.TransitionToSnapshot("Paused", 0.25f);
+```
 
-- Настройки импорта `.meta`: режим загрузки (`Decompress On Load`, `Compressed In Memory`, `Streaming`) и `Force To Mono` (меняются в Inspector или через `zengine asset import-settings set`).
-- В headless-прогонах (`zengine run --headless`, `bench run`) звук по умолчанию выключен (`--no-audio`); для проверки со звуком передай `--audio`.
-- В веб-сборках браузер разрешает запуск звука только после первого клика или нажатия клавиши пользователя.
-- Подробности: `tools/apidocs/guides/Guide-Graphics.md` (раздел «Звук») и `docs/COVERAGE.md` (раздел 4.11).
+Это независимые операции. `SetVolume` задаёт линейный множитель поверх микшера. `SetFloat` для ключа `Group.volume` принимает дБ. Используй один регулятор на одну пользовательскую настройку. Для параметра эффекта проверь экспортированное имя или ключ вида `Music.0.cutoff` через `GetFloat`. При `false` проверь регистрацию параметра или снапшота.
+
+## Подтверди результат
+
+Проверь запуск, паузу и возобновление. Для звука меню во время глобальной паузы проверь `ignoreListenerPause`. Убедись, что выход из паузы восстанавливает пользовательский уровень и прежний снапшот.
+
+В `run --headless --frames 180` звук по умолчанию выключен. Для проверки аудиотракта добавь `--audio`. В браузере начни с пользовательского клика или клавиши. Отдельно укажи, что удалось установить по журналу и состоянию `isPlaying`, а что проверено прослушиванием.
