@@ -8,6 +8,7 @@ fn fenced_json_examples_match_the_model_commands() {
         ("shape", include_str!("../../../../../tools/skills/zengine-modeling/references/shape.md")),
         ("character", include_str!("../../../../../tools/skills/zengine-modeling/references/character.md")),
         ("assemblies", include_str!("../../../../../tools/skills/zengine-modeling/references/assemblies.md")),
+        ("operations", include_str!("../../../../../tools/skills/zengine-modeling/references/operations.md")),
     ] {
         let mut count = 0;
         for block in guide.split("```json").skip(1) {

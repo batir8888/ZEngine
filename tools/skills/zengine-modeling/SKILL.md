@@ -7,12 +7,16 @@ description: Документация и руководство по 3D-моде
 
 Полная документация и рабочий регламент подсистемы процедурного и полигонального моделирования ZEngine (`rust/crates/zengine-model`). Позволяет AI-агентам, CLI-сценариям и C#-скриптам создавать highpoly- и оптимизированные lowpoly-модели, пропсы, hard-surface сборки, одежду и риггированных персонажей прямо внутри проекта.
 
+> **Рекомендуемый путь использования** — либо через **CLI-команды** (`zengine model ...`), либо через **C# API** (`ZEngine.Modeling` внутри редакторских скриптов, `zengine scripts eval` и `[CliCommand]`). Оба пути автоматически валидируют операции и синхронизируют изменённые `.zmodel` со сценой редактора. RPC-методы `model.*` и внутренние мосты `editor.model.*` описаны как транспортный слой для `--live` и внешних интеграций.
+
 Работай с редактируемым ассетом. Для новой модели сохраняй воспроизводимый JSON-рецепт, собирай `.zmodel` и открывай полученные PNG. Для правки готовой модели сначала сними исходные виды. При запросе только на анализ оставь исходник без изменений.
 
 ## Карта документации
 
 | Файл | Что внутри |
 |---|---|
+| [Полный справочник операций (126 `RecipeStep`)](references/operations.md) | Проверенные тестом JSON-примеры всех операций, не вошедших в тематические разделы: Edit Mode, отверстия, теги/флаги рёбер, все модификаторы, `voxel_remesh`, `rig_from_template`/`auto_skin`, P2-генераторы, материалы и game-ready (плюс оговорка по `uv_op`) |
+| [C# API (`ZEngine.Modeling`) и RPC (`model.*`)](references/api.md) | Полный справочник методов `ModelTools` и `ModelSession`, таблица всех 32 RPC-методов `model.*` и внутренних мостов `editor.model.*` |
 | [Форма, топология и процедурная генерация](references/shape.md) | Примитивы, `sweep`, `volume`, семантический выбор, `multires` (включая локальный `region` и слои), `warp`, `relief`, кривые Безье (`M-53`), `quad_remesh` (`M-52`), `displace`, запекание и LOD, процедурное моделирование (`M-54–M-61`), упаковка/оптимизация игровых ассетов (`M-84`, `M-89–M-96`, `M-111`), примеры C# |
 | [Референсы и локальная правка](references/reference.md) | Сравнение силуэтов и `compare.regions`, системы координат и `--pick`, экранная правка `screen_edit` с трафаретом, `contours.py` и `fit_landmarks`, калибровка камеры (`M-37`), подгонка по маскам и ориентирам (`M-40`, `M-41`, `M-43`), симметризация (`M-42`), `warp` |
 | [Персонажи, костюмы и деформации](references/character.md) | Анатомия (`head`/`body`/`hand`/`creature`), `detail` и `curvature_mask`, выкройки/швы/отделка и `patterns.py`, `separate`/`drape`/`dynamics`, волосы/шерсть `groom`/`edit_groom`, ретопология `feature_loops`/`patch`/`stitch`, скелет/IK/FK/корректоры, аудит контактов в движении, `bake_material`, `character_atlas`, стили материалов и `fiber`, PBR-проверка в редакторе, `pose_lods` и профиль GPU |
@@ -20,7 +24,7 @@ description: Документация и руководство по 3D-моде
 | [Параметрические сборки и механика](references/assemblies.md) | `parameters`, `define` и формулы с единицами (`M-31`), граф пересчёта, `instance` и `detach` (`M-32`, `M-35`), крепления `mount` (`M-33`), сопряжения `mate`/`unmate` (`M-34`), эскизы `sketch`/`adjust_sketch`, `boolean_stack`/`edit_stack`, `profile_bevel`, `patch` (Безье/NURBS), `lathe`, `path_array`, крепёж `hardware`, `decal`, `pbr_paint.wear` |
 | [Проверка, история и тесты](references/review.md) | JSON Schema и `validate-recipe` (`M-85`, `M-109`), `inspect` (`M-78`), `measure` и `conditions` (`M-79`, `M-88`), `preview` и `diff` (`M-80`, `M-81`), ветвящаяся история `history` (`M-82`, `M-108`), устойчивые ссылки (`M-87`), `explain` и `repair` (`M-83`, `M-86`), наборы тестов и границы области подсистемы |
 
-В дереве движка эталонные рецепты и тестовые маски находятся в `docs/modeling/` (13 JSON-рецептов, `reference-fit.json` и `references/*.png`). Точный контракт шагов хранится в `RecipeStep` (`rust/crates/zengine-model/src/recipe.rs`) и выводится командой `zengine model schema`. В отдельной поставке общая подсказка по CLI доступна через `& $z skill show --format human`.
+В дереве движка эталонные рецепты и тестовые маски находятся в `docs/modeling/` (13 JSON-рецептов, `reference-fit.json` и `references/*.png`). Точный контракт всех **126** операций хранится в `RecipeStep` (`rust/crates/zengine-model/src/recipe.rs`) и выводится командой `zengine model schema`. В отдельной поставке общая подсказка по CLI доступна через `& $z skill show --format human`.
 
 ## Архитектура и формат `.zmodel`
 
