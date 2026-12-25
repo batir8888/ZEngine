@@ -9,8 +9,7 @@ license.workspace = true
 [dependencies]
 zengine-assets.workspace = true
 zengine-render.workspace = true
-naga = { version = "30", features = ["spv-in", "wgsl-out", "glsl-out"] }
+naga.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-naga = { version = "30", features = ["spv-in", "wgsl-in", "wgsl-out", "glsl-out"] }
