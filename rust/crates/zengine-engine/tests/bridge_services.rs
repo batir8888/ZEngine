@@ -756,6 +756,14 @@ public class ClothProbe : MonoBehaviour
         var cuff = new GameObject("Cuff").AddComponent<SkinnedMeshRenderer>();
         var garment = new GameObject("Garment").AddComponent<Cloth>();
         garment.enabled = false;
+        garment.clothType = ClothType.MeshCloth;
+        bool soft = garment.ApplyPreset(ClothPreset.SoftBody) && garment.volumeStiffness == 0.9f
+                    && garment.collisionMode == ClothCollisionMode.Edge;
+        garment.volumeStiffness = 0.75f;
+        garment.contactIterations = 5;
+        garment.contactRelaxation = 0.95f;
+        new GameObject("SoftBody:" + soft + ":" + garment.volumeStiffness + ":"
+                       + garment.contactIterations + ":" + garment.contactRelaxation);
         int before = garment.additionalRenderers.Length;
         garment.additionalRenderers = new[] { cuff, collar };
         var parts = garment.additionalRenderers;
@@ -809,6 +817,7 @@ public class ClothProbe : MonoBehaviour
         "Cloth:True:True:True:BoneCloth:90:Point:1:Keep:True:0:True",
         "Colliders:0.25:0.05:0.4:1",
         "Parts:0:2:True:True",
+        "SoftBody:True:0.75:5:0.95",
         "Paused:True:True",
         "Pose:True:5",
         "Early:0",

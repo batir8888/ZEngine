@@ -9,12 +9,12 @@ use zengine_math::Vec3;
 use zengine_scene::Scene;
 use zengine_scene::components::{
     CLOTH_COLLIDE_NONE, CLOTH_MESH, CLOTH_TELEPORT_RESET, Cloth, MeshRenderer, SkinnedMeshRenderer, WindSource,
-    WindZone,
 };
 
 use crate::collide::{self, Shape};
 use crate::contact::{Contacts, CoupledBody, Neighbours, Surface};
 use crate::solver::{Attribute, Frame, Particles, Pose, SimCloth, Step, Topology};
+use crate::volume::Volumes;
 use crate::{bones, mesh};
 
 /// Most steps a frame takes; a longer frame slows the cloth down.
@@ -74,6 +74,8 @@ struct Instance {
     pose: Pose,
     frame: Frame,
     colliders: Vec<Shape>,
+    shape_ids: Vec<ObjectId>,
+    next_shape_ids: Vec<ObjectId>,
     // ---- the last step
     step_frame: Frame,
     step_colliders: Vec<Shape>,
@@ -193,6 +195,7 @@ fn setup_key(scene: &Scene, owner: ObjectId, c: &Cloth, mut bones_cache: Option<
         f.to_bits().hash(&mut h);
     }
     if c.cloth_type == CLOTH_MESH {
+        (c.volume_stiffness > 0.0).hash(&mut h);
         let first = if c.renderer != 0 { c.renderer } else { owner };
         for object in std::iter::once(first).chain(c.additional_renderers.iter().copied()) {
             let alive = scene.is_alive(object);
@@ -223,15 +226,19 @@ fn setup_key(scene: &Scene, owner: ObjectId, c: &Cloth, mut bones_cache: Option<
 fn build_rig(db: &mut AssetDatabase, scene: &Scene, owner: ObjectId, cloth: &Cloth) -> Built {
     if cloth.cloth_type == CLOTH_MESH {
         let (rig, topology) = mesh::build(db, scene, owner, cloth)?;
-        Ok((Box::new(rig), topology))
+        let volumes = if cloth.volume_stiffness > 0.0 { Volumes::new(&topology) } else { Volumes::default() };
+        if !topology.attributes.contains(&Attribute::Fixed) && volumes.vertex_count() != topology.len() {
+            return Err("unpinned soft bodies require closed, consistently wound mesh shells".into());
+        }
+        Ok((Box::new(rig), topology, volumes))
     } else {
         let (rig, topology) = bones::build(scene, cloth).ok_or_else(String::new)?;
-        Ok((Box::new(rig), topology))
+        Ok((Box::new(rig), topology, Volumes::default()))
     }
 }
 
 /// A rig and what it is made of, or why there is none.
-type Built = Result<(Box<dyn Rig>, Topology), String>;
+type Built = Result<(Box<dyn Rig>, Topology, Volumes), String>;
 
 /// Current loaded paint map asset handle if this mesh cloth reads one.
 fn current_paint_map(db: &mut AssetDatabase, cloth: &Cloth) -> Option<Arc<Texture>> {
@@ -266,13 +273,13 @@ impl Preview {
             *k == key
                 && same_texture(saved_paint, &paint)
                 && cloth.cloth_type == CLOTH_MESH
-                && built.as_ref().map_or(true, |(rig, _)| rig.is_valid(scene, true) && rig.is_current(db))
+                && built.as_ref().map_or(true, |(rig, ..)| rig.is_valid(scene, true) && rig.is_current(db))
         });
         if !keep {
             self.built = Some((key, paint, build_rig(db, scene, owner, cloth)));
         }
         let (_, _, built) = self.built.as_mut()?;
-        let (rig, topology) = built.as_mut().ok()?;
+        let (rig, topology, _) = built.as_mut().ok()?;
         let sim = SimCloth::from_cloth(cloth);
         rig.read(scene, &sim, &mut self.pose).then(|| debug_of(cloth, topology, &self.pose.positions))
     }
@@ -284,12 +291,12 @@ pub fn preview(db: &mut AssetDatabase, scene: &Scene, component: ObjectId) -> Op
 }
 
 impl Instance {
-    fn new(key: u64, owner: ObjectId, rig: Box<dyn Rig>, topology: Topology) -> Instance {
+    fn new(key: u64, owner: ObjectId, rig: Box<dyn Rig>, topology: Topology, volumes: Volumes) -> Instance {
         let neighbours = Neighbours::of(&topology);
         Instance {
             key,
             owner,
-            particles: Particles::new(topology.len()),
+            particles: Particles::new(topology.len(), volumes),
             rig,
             topology,
             neighbours,
@@ -297,6 +304,8 @@ impl Instance {
             pose: Pose::default(),
             frame: Frame::default(),
             colliders: Vec::new(),
+            shape_ids: Vec::new(),
+            next_shape_ids: Vec::new(),
             step_frame: Frame::default(),
             step_colliders: Vec::new(),
             remainder: 0.0,
@@ -339,7 +348,21 @@ impl Instance {
             return None;
         }
         let frame = Frame { position: scene.position(self.owner), rotation: scene.rotation(self.owner) };
-        collide::gather(scene, collider_ids, &mut self.next_colliders);
+        self.next_shape_ids.clear();
+        collide::gather(scene, collider_ids, &mut self.next_colliders, |id| self.next_shape_ids.push(id));
+        if self.shape_ids != self.next_shape_ids {
+            // A disabled, replaced or reordered collider must never sweep from another collider's old position.
+            let remap = |shapes: &mut Vec<Shape>| {
+                let old = std::mem::take(shapes);
+                for (&id, &shape) in self.next_shape_ids.iter().zip(&self.next_colliders) {
+                    let previous = self.shape_ids.iter().position(|&i| i == id).and_then(|i| old.get(i));
+                    shapes.push(previous.copied().unwrap_or(shape));
+                }
+            };
+            remap(&mut self.colliders);
+            remap(&mut self.step_colliders);
+            std::mem::swap(&mut self.shape_ids, &mut self.next_shape_ids);
+        }
         self.others.retain(|o| listed.iter().any(|&(id, _)| id == o.id));
         self.other_ids_scratch.clear();
         for &(id, other) in listed {
@@ -423,9 +446,6 @@ impl Instance {
         dt: f32,
     ) {
         let total = self.remainder + dt;
-        let wind = |p: Vec3| {
-            if wind_sources.is_empty() { Vec3::ZERO } else { WindZone::wind_at(wind_sources, p, time) }
-        };
         for k in 1..=steps {
             let at = if wanted > steps {
                 k as f32 / steps as f32
@@ -478,7 +498,8 @@ impl Instance {
                     colliders: &self.mid_colliders,
                     colliders_before: &self.step_colliders,
                     gravity,
-                    wind: &wind,
+                    wind: wind_sources,
+                    time,
                     surfaces: &surfaces,
                 },
                 &mut self.contacts,
@@ -903,9 +924,9 @@ impl ClothSystem {
         if instance.is_none() && !self.failed.get(&id).is_some_and(|(k, p)| *k == key && same_texture(p, &paint)) {
             let cloth = scene.get_as::<Cloth>(id)?.clone();
             match build_rig(db, scene, owner, &cloth) {
-                Ok((rig, topology)) => {
+                Ok((rig, topology, volumes)) => {
                     self.failed.remove(&id);
-                    instance = Some(Instance::new(key, owner, rig, topology));
+                    instance = Some(Instance::new(key, owner, rig, topology, volumes));
                 }
                 Err(why) => {
                     if !why.is_empty() {
@@ -1071,12 +1092,11 @@ impl ClothSystem {
             })
             .collect();
 
-        let wind = |p: Vec3| if env.wind.is_empty() { Vec3::ZERO } else { WindZone::wind_at(env.wind, p, env.time) };
         let run_parallel = members.len() >= 2 && !cfg!(target_os = "emscripten");
         let mut step_targets = std::mem::take(&mut self.cluster_step_targets);
         step_targets.resize(members.len(), Frame::default());
         let contact_iters = members.iter().map(|m| m.cloth.contact_iterations.clamp(1, 12) as usize).max().unwrap_or(3);
-        let contact_relax = members.iter().map(|m| m.cloth.contact_relaxation.clamp(0.1, 1.0)).fold(0.8f32, f32::min);
+        let contact_relax = members.iter().map(|m| m.cloth.contact_relaxation.clamp(0.1, 1.0)).fold(1.0f32, f32::min);
 
         for k in 1..=steps {
             let at = if wanted > steps {
@@ -1105,7 +1125,6 @@ impl ClothSystem {
             if run_parallel {
                 let m_ptr = members.as_mut_ptr() as usize;
                 let t_ptr = step_targets.as_mut_ptr() as usize;
-                let wind_ref = &wind;
                 zengine_platform::JobSystem::get().parallel_for(members.len(), |i| {
                     let m = unsafe { &mut *(m_ptr as *mut Member).add(i) };
                     let target = unsafe { &mut *(t_ptr as *mut Frame).add(i) };
@@ -1135,7 +1154,8 @@ impl ClothSystem {
                         colliders: &inst.mid_colliders,
                         colliders_before: &inst.step_colliders,
                         gravity: env.gravity,
-                        wind: wind_ref,
+                        wind: env.wind,
+                        time: env.time,
                         surfaces: &[],
                     };
                     inst.particles.step_pre_contacts(&inst.topology, &m.cloth, &step);
@@ -1168,7 +1188,8 @@ impl ClothSystem {
                         colliders: &inst.mid_colliders,
                         colliders_before: &inst.step_colliders,
                         gravity: env.gravity,
-                        wind: &wind,
+                        wind: env.wind,
+                        time: env.time,
                         surfaces: &[],
                     };
                     inst.particles.step_pre_contacts(&inst.topology, &m.cloth, &step);
@@ -1212,7 +1233,6 @@ impl ClothSystem {
             if run_parallel {
                 let m_ptr = members.as_mut_ptr() as usize;
                 let t_ref = &step_targets;
-                let wind_ref = &wind;
                 zengine_platform::JobSystem::get().parallel_for(members.len(), |i| {
                     let m = unsafe { &mut *(m_ptr as *mut Member).add(i) };
                     let to = t_ref[i];
@@ -1225,7 +1245,8 @@ impl ClothSystem {
                         colliders: &inst.mid_colliders,
                         colliders_before: &inst.step_colliders,
                         gravity: env.gravity,
-                        wind: wind_ref,
+                        wind: env.wind,
+                        time: env.time,
                         surfaces: &[],
                     };
                     inst.particles.step_post_contacts(&inst.topology, &m.cloth, &step);
@@ -1244,7 +1265,8 @@ impl ClothSystem {
                         colliders: &inst.mid_colliders,
                         colliders_before: &inst.step_colliders,
                         gravity: env.gravity,
-                        wind: &wind,
+                        wind: env.wind,
+                        time: env.time,
                         surfaces: &[],
                     };
                     inst.particles.step_post_contacts(&inst.topology, &m.cloth, &step);

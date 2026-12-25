@@ -204,6 +204,8 @@ pub struct Cloth {
     /// Vertices closer than this share a particle.
     pub reduction: f32,
     pub bend_stiffness: f32,
+    /// Preserve the volume of each closed, consistently wound mesh shell (0: off).
+    pub volume_stiffness: f32,
     /// A sphere behind each vertex (against its normal) that it cannot enter; 0: off.
     pub backstop_radius: f32,
     pub backstop_distance: f32,
@@ -311,6 +313,7 @@ impl Default for Cloth {
             pin_height: 0.1,
             reduction: 0.0,
             bend_stiffness: 0.2,
+            volume_stiffness: 0.0,
             backstop_radius: 0.0,
             backstop_distance: 0.0,
             gravity: 1.0,
@@ -398,7 +401,10 @@ impl Cloth {
             "Skirt" => (0.15, 0.05, 0.5, 0.8, 90.0, 0.03, CLOTH_COLLIDE_EDGE, 0.8),
             "Cape" => (0.15, 0.02, 0.5, 0.8, 180.0, 0.03, CLOTH_COLLIDE_EDGE, 0.9),
             "Accessory" => (0.15, 0.3, 0.8, 0.5, 45.0, 0.02, CLOTH_COLLIDE_POINT, 1.0),
-            "Soft Body" => (0.1, 0.3, 1.0, 0.6, 45.0, 0.03, CLOTH_COLLIDE_NONE, 1.0),
+            "Soft Body" if self.cloth_type == CLOTH_MESH => {
+                (0.18, 0.02, 1.0, 0.6, 180.0, 0.01, CLOTH_COLLIDE_EDGE, 1.0)
+            }
+            "Soft Body" => (0.1, 0.3, 1.0, 0.6, 45.0, 0.03, CLOTH_COLLIDE_POINT, 1.0),
             _ => return false,
         };
         (self.damping, self.restoration, self.restoration_tip) = (damping, restoration, tip);
@@ -407,6 +413,11 @@ impl Cloth {
         (self.gravity, self.stiffness, self.radius_tip) = (d.gravity, d.stiffness, d.radius_tip);
         (self.spring_stiffness, self.spring_limit) = (d.spring_stiffness, d.spring_limit);
         self.spring_normal_ratio = if name == "Soft Body" { 0.5 } else { d.spring_normal_ratio };
+        self.volume_stiffness = d.volume_stiffness;
+        if name == "Soft Body" && self.cloth_type == CLOTH_MESH {
+            self.stiffness = 0.55;
+            self.volume_stiffness = 0.9;
+        }
         true
     }
 
@@ -449,6 +460,7 @@ impl Component for Cloth {
         ar.float(&used(p_range("pinHeight", 0.0, 1.0), mesh), &mut self.pin_height);
         ar.float(&used(p("reduction").speed(0.005), mesh), &mut self.reduction);
         ar.float(&used(p_range("bendStiffness", 0.0, 1.0), mesh), &mut self.bend_stiffness);
+        ar.float(&used(p_range("volumeStiffness", 0.0, 1.0), mesh), &mut self.volume_stiffness);
         ar.float(&used(p("backstopRadius").speed(0.005), mesh), &mut self.backstop_radius);
         ar.float(&used(p("backstopDistance").speed(0.005), mesh), &mut self.backstop_distance);
 

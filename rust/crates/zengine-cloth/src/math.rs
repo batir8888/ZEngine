@@ -23,6 +23,49 @@ pub(crate) fn spring_step(k: f32, dt: f32) -> f32 {
     (k * r * r).clamp(0.0, 1.0)
 }
 
+/// Exact transition of a damped oscillator around a fixed target for one substep.
+/// All spring roots are at depth zero, so they share these four coefficients.
+#[derive(Clone, Copy)]
+pub(crate) struct Spring {
+    xx: f32,
+    xv: f32,
+    vx: f32,
+    vv: f32,
+}
+
+impl Spring {
+    pub(crate) fn new(strength: f32, damping: f32, dt: f32) -> Self {
+        if strength >= 1.0 {
+            return Self { xx: 0.0, xv: 0.0, vx: 0.0, vv: 0.0 };
+        }
+        // Work in reference steps. Preserve the decay envelope of the 90 Hz position solver:
+        // its position/velocity transition has determinant (1 - strength) * (1 - 0.2 * damping).
+        let k = -(-strength.max(0.0)).ln_1p();
+        let decay = 0.5 * (k - (-0.2 * damping.clamp(0.0, 1.0)).ln_1p());
+        let t = dt / REFERENCE_STEP;
+        let d = k - decay * decay;
+        let w = d.abs().sqrt();
+        let (c, s) = if w < 1e-5 {
+            (1.0, t)
+        } else if d > 0.0 {
+            ((w * t).cos(), (w * t).sin() / w)
+        } else {
+            ((w * t).cosh(), (w * t).sinh() / w)
+        };
+        let envelope = (-decay * t).exp();
+        Self {
+            xx: envelope * (c + decay * s),
+            xv: envelope * s * REFERENCE_STEP,
+            vx: -envelope * s * k / REFERENCE_STEP,
+            vv: envelope * (c - decay * s),
+        }
+    }
+
+    pub(crate) fn advance(self, x: Vec3, v: Vec3) -> (Vec3, Vec3) {
+        (x * self.xx + v * self.xv, x * self.vx + v * self.vv)
+    }
+}
+
 /// A unit vector at a right angle to the unit vector `v`.
 pub(crate) fn orthogonal(v: Vec3) -> Vec3 {
     let other = if v.x.abs() < 0.9 { Vec3::RIGHT } else { Vec3::UP };
@@ -104,6 +147,25 @@ mod tests {
         assert!((angle_between(x, y) - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
         assert!(close(turn_toward(x, y, 1.0), y));
         assert!(turn_toward(x, -x, 0.5).dot(x).abs() < 1.0 - 1e-3);
+    }
+
+    #[test]
+    fn spring_impulse_is_independent_of_substep_rate() {
+        for k in [0.001, 0.05, 0.25, 0.99, 1.0] {
+            let run = |hz: usize| {
+                let step = Spring::new(k, 0.6, 1.0 / hz as f32);
+                let mut state = (Vec3::UP * 0.03, Vec3::RIGHT);
+                for _ in 0..hz / 10 {
+                    state = step.advance(state.0, state.1);
+                }
+                state
+            };
+            let (x, v) = run(240);
+            for hz in [30, 60, 90, 120] {
+                let (p, speed) = run(hz);
+                assert!(close(x, p) && close(v, speed), "k={k}, hz={hz}");
+            }
+        }
     }
 
     #[test]

@@ -597,9 +597,19 @@ pub(crate) fn build(
         }
     }
 
-    let order = order(&group_paint, &at, &neighbours);
+    // A wholly unpinned soft body has no tether tree. All vertices have equal mass.
+    // build_rig validates that every moving component really encloses a volume.
+    let free = cloth.volume_stiffness > 0.0 && !group_paint.contains(&Paint::Fixed);
+    let order = if free {
+        let group: Vec<_> =
+            (0..group_paint.len()).filter(|&i| group_paint[i] == Paint::Move).map(|i| i as u32).collect();
+        let n = group.len();
+        Order { group, parent: vec![NONE; n], anchor: vec![NONE; n], distance: vec![1.0; n] }
+    } else {
+        order(&group_paint, &at, &neighbours)
+    };
     let count = order.group.len();
-    if order.parent.iter().all(|&p| p == NONE) {
+    if count == 0 || (!free && order.parent.iter().all(|&p| p == NONE)) {
         return Err(if group_paint.contains(&Paint::Fixed) {
             "nothing to simulate: no moving vertex is joined to a pinned one".into()
         } else {
@@ -617,7 +627,7 @@ pub(crate) fn build(
     let mut t = Topology::default();
     let longest = order.distance.iter().copied().fold(0.0, f32::max).max(1e-6);
     for p in 0..count {
-        let pinned = order.parent[p] == NONE;
+        let pinned = !free && order.parent[p] == NONE;
         t.attributes.push(if pinned { Attribute::Fixed } else { Attribute::Move });
         t.depths.push(if pinned { 0.0 } else { order.distance[p] / longest });
     }
@@ -851,7 +861,7 @@ pub(crate) fn build(
 }
 
 /// Area weighted normals of the particles' surface.
-fn surface_normals(triangles: &[[u32; 3]], at: &[Vec3], out: &mut Vec<Vec3>) {
+pub(crate) fn surface_normals(triangles: &[[u32; 3]], at: &[Vec3], out: &mut Vec<Vec3>) {
     out.clear();
     out.resize(at.len(), Vec3::ZERO);
     for t in triangles {

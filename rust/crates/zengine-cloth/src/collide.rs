@@ -46,6 +46,137 @@ pub(crate) struct SegmentContact {
     pub contact: Contact,
 }
 
+/// A sphere is a capsule with coincident ends. Both ends move linearly within a substep.
+#[derive(Clone, Copy)]
+pub(crate) struct Sweep {
+    from: [Vec3; 2],
+    to: [Vec3; 2],
+    old_radii: [f32; 2],
+    radii: [f32; 2],
+}
+
+impl Sweep {
+    pub(crate) fn new(before: &Shape, shape: &Shape) -> Option<Self> {
+        let ends = |s: &Shape| match *s {
+            Shape::Sphere { center, radius } => Some(([center; 2], [radius; 2])),
+            Shape::Capsule { a, b, radius_a, radius_b } => Some(([a, b], [radius_a, radius_b])),
+            Shape::Plane { .. } => None,
+        };
+        let (from, old_radii) = ends(before)?;
+        let (to, radii) = ends(shape)?;
+        Some(Self { from, to, old_radii, radii })
+    }
+
+    /// Small relative steps cannot pass through the axis. Keep the discrete path for those.
+    pub(crate) fn fast(&self, particle_travel: f32) -> bool {
+        let min_radius = self.radii[0].min(self.radii[1]).min(self.old_radii[0]).min(self.old_radii[1]);
+        let travel = (self.to[0] - self.from[0]).length().max((self.to[1] - self.from[1]).length());
+        travel + particle_travel > 0.5 * min_radius
+    }
+
+    /// Conservative advancement of the closest pair of axes. Test the entry side before
+    /// discrete depenetration can push a fast point/edge through to the other side.
+    pub(crate) fn segment(&self, start: [Vec3; 2], end: [Vec3; 2], radii: [f32; 2]) -> Option<SegmentContact> {
+        let mix = |[a, b]: [f32; 2], t: f32| a + (b - a) * t;
+        let mut t = 0.0;
+        for _ in 0..10 {
+            let [a, b] = [0, 1].map(|i| self.from[i].lerp(self.to[i], t));
+            let [p, q] = [0, 1].map(|i| start[i].lerp(end[i], t));
+            let (u, v) = closest_on_segments(p, q, a, b);
+            let d = p.lerp(q, u) - a.lerp(b, v);
+            let distance = d.length();
+            let r0 = mix(self.old_radii, v);
+            let r1 = mix(self.radii, v);
+            let gap = distance - (mix(radii, u) + r0 + (r1 - r0) * t);
+            if distance < 1e-8 || (t == 0.0 && gap < -1e-5) {
+                return None;
+            }
+            let normal = d / distance;
+            if gap <= 1e-5 {
+                let center = self.to[0].lerp(self.to[1], v);
+                let depth = r1 + mix(radii, u) - (end[0].lerp(end[1], u) - center).dot(normal);
+                return (depth > 0.0).then_some(SegmentContact {
+                    along: u,
+                    contact: Contact { normal, depth, at: center + normal * r1 },
+                });
+            }
+            // Bound closing speed on the separating axis with the fastest ends, including growth.
+            let collider = |i: usize| (self.to[i] - self.from[i]).dot(normal) + self.radii[i] - self.old_radii[i];
+            let cloth = |i: usize| (end[i] - start[i]).dot(normal);
+            let closing = collider(0).max(collider(1)) - cloth(0).min(cloth(1));
+            if closing * (1.0 - t) < gap {
+                break;
+            }
+            t += gap / closing;
+        }
+        None
+    }
+
+    /// Interior contact on a coarse triangle, where all three edges can miss a small collider.
+    /// A capsule parallel to a face either has an end over it or touches a boundary edge.
+    pub(crate) fn face(&self, start: [Vec3; 3], end: [Vec3; 3], radii: [f32; 3]) -> Option<(Contact, [f32; 3])> {
+        let [a, b, c] = end;
+        let n = (b - a).cross(c - a);
+        let sq = n.dot(n);
+        if sq < 1e-18 {
+            return None;
+        }
+        let normal = n / sq.sqrt();
+        let before_normal = (start[1] - start[0]).cross(start[2] - start[0]).normalize();
+        let heights = self.to.map(|p| (p - a).dot(normal));
+        let old_heights = self.from.map(|p| (p - start[0]).dot(before_normal));
+        // A thin shaft may already pierce a coarse face, missing all edges and both
+        // end-cap tests. Slide the face towards the nearer cap, or back to its original
+        // side if the capsule entered this step. Limit deep overlap recovery per pass.
+        if heights[0] * heights[1] < 0.0 {
+            let t = heights[0] / (heights[0] - heights[1]);
+            let center = self.to[0].lerp(self.to[1], t);
+            let (_, weights) = crate::contact::closest_on_triangle(center, a, b, c);
+            if weights.iter().all(|&w| w > 1e-4) {
+                let i = if old_heights[0] * old_heights[1] > 0.0 {
+                    usize::from(heights[0] * old_heights[0] > 0.0)
+                } else {
+                    usize::from(heights[1].abs() + self.radii[1] < heights[0].abs() + self.radii[0])
+                };
+                let normal = normal * heights[i].signum();
+                let radius = radii[0] * weights[0] + radii[1] * weights[1] + radii[2] * weights[2];
+                let depth = heights[i].abs() + self.radii[i] + radius;
+                let depth =
+                    if old_heights[0] * old_heights[1] < 0.0 { depth.min(0.25 * sq.sqrt().sqrt()) } else { depth };
+                return Some((Contact { normal, depth, at: self.to[i] + normal * self.radii[i] }, weights));
+            }
+        }
+        let mut best = None;
+        let mut deepest = 0.0;
+        let count = if self.to[0] == self.to[1] && self.from[0] == self.from[1] { 1 } else { 2 };
+        for i in 0..count {
+            let old = old_heights[i];
+            let h = heights[i];
+            let side = if old.abs() > 1e-6 { old.signum() } else { h.signum() };
+            if h * side >= self.radii[i] + radii[0].max(radii[1]).max(radii[2]) {
+                continue;
+            }
+            // For a crossing use the material point at the intersection, even if the
+            // collider has already moved past the rim at the end of the step.
+            let t = if old * h < 0.0 { old / (old - h) } else { 1.0 };
+            let tri = [0, 1, 2].map(|j| start[j].lerp(end[j], t));
+            let center = self.from[i].lerp(self.to[i], t);
+            let (_, weights) = crate::contact::closest_on_triangle(center, tri[0], tri[1], tri[2]);
+            if weights.iter().any(|&w| w <= 1e-4) {
+                continue;
+            }
+            let radius = radii[0] * weights[0] + radii[1] * weights[1] + radii[2] * weights[2];
+            let depth = self.radii[i] + radius - h * side;
+            if depth > deepest {
+                deepest = depth;
+                let normal = normal * -side;
+                best = Some((Contact { normal, depth, at: self.to[i] + normal * self.radii[i] }, weights));
+            }
+        }
+        best
+    }
+}
+
 /// A ball of `radius` at `center` against a point of radius `r`.
 fn ball(center: Vec3, radius: f32, p: Vec3, r: f32) -> Option<Contact> {
     let d = p - center;
@@ -157,7 +288,13 @@ impl Shape {
             (Shape::Capsule { a, b, .. }, Shape::Capsule { a: old_a, b: old_b, .. }) => {
                 (a - old_a).lerp(b - old_b, along_segment(a, b, at))
             }
-            (Shape::Plane { point, normal }, Shape::Plane { point: old, .. }) => normal * (point - old).dot(normal),
+            (Shape::Plane { point, normal }, Shape::Plane { point: old, normal: was }) => {
+                if normal == was {
+                    point - old
+                } else {
+                    at - (old + crate::math::from_to(normal, was).rotate(at - point))
+                }
+            }
             _ => Vec3::ZERO,
         };
         moved / dt
@@ -190,6 +327,10 @@ impl Shape {
 
 /// Appends the cloth colliders of object `go` (enabled components), in world space.
 pub fn collider_shapes(scene: &Scene, go: ObjectId, out: &mut Vec<Shape>) {
+    append_shapes(scene, go, out, &mut |_| {});
+}
+
+fn append_shapes(scene: &Scene, go: ObjectId, out: &mut Vec<Shape>, record: &mut impl FnMut(ObjectId)) {
     let Some(object) = scene.get(go) else { return };
     for &id in object.components() {
         let Some(entry) = scene.component(id).filter(|e| e.enabled) else { continue };
@@ -221,19 +362,22 @@ pub fn collider_shapes(scene: &Scene, go: ObjectId, out: &mut Vec<Shape>) {
         } else if let Some(c) = entry.data.downcast_ref::<ClothPlaneCollider>() {
             let point = scene.local_to_world(go).transform_point(c.center);
             out.push(Shape::Plane { point, normal: scene.up(go).normalize() });
+        } else {
+            continue;
         }
+        record(id);
     }
 }
 
 /// The shapes of the colliders a cloth names ([`gather`]).
 pub fn listed_colliders(scene: &Scene, listed: &[ObjectId]) -> Vec<Shape> {
     let mut out = Vec::new();
-    gather(scene, listed, &mut out);
+    gather(scene, listed, &mut out, |_| {});
     out
 }
 
 /// The colliders a cloth names: those of each listed object, or without any on it, of all the objects below it.
-pub(crate) fn gather(scene: &Scene, listed: &[ObjectId], out: &mut Vec<Shape>) {
+pub(crate) fn gather(scene: &Scene, listed: &[ObjectId], out: &mut Vec<Shape>, mut record: impl FnMut(ObjectId)) {
     out.clear();
     let mut stack = Vec::new();
     for &go in listed {
@@ -241,14 +385,14 @@ pub(crate) fn gather(scene: &Scene, listed: &[ObjectId], out: &mut Vec<Shape>) {
             continue;
         }
         let before = out.len();
-        collider_shapes(scene, go, out);
+        append_shapes(scene, go, out, &mut record);
         if out.len() > before {
             continue;
         }
         stack.extend(scene.transform(go).children().iter().rev());
         while let Some(child) = stack.pop() {
             if scene.get(child).is_some_and(|g| g.active_self()) {
-                collider_shapes(scene, child, out);
+                append_shapes(scene, child, out, &mut record);
                 stack.extend(scene.transform(child).children().iter().rev());
             }
         }
@@ -298,7 +442,29 @@ mod tests {
     }
 
     #[test]
+    fn a_piercing_capsule_uses_the_entry_side_or_nearest_end() {
+        let tri = [v(-1.0, 0.0, -1.0), v(1.0, 0.0, -1.0), v(0.0, 0.0, 1.0)];
+        let capsule = |y| Shape::Capsule { a: v(0.0, y, 0.0), b: v(0.0, y + 0.4, 0.0), radius_a: 0.02, radius_b: 0.02 };
+        let after = capsule(-0.25);
+        let contact = |from| {
+            let s = Sweep::new(&from, &after).expect("capsule");
+            let (hit, w) = s.face(tri, tri, [0.01; 3]).expect("piercing");
+            assert_eq!(w, [0.25, 0.25, 0.5]);
+            hit
+        };
+        let inside = contact(after);
+        assert_eq!(inside.normal, Vec3::UP);
+        assert!((inside.depth - 0.18).abs() < 1e-5);
+        let entered = contact(capsule(0.1));
+        assert_eq!(entered.normal, -Vec3::UP);
+        assert!((entered.depth - 0.28).abs() < 1e-5);
+    }
+
+    #[test]
     fn moving_colliders_have_a_velocity() {
+        let floor = Shape::Plane { point: Vec3::ZERO, normal: Vec3::UP };
+        let conveyor = Shape::Plane { point: Vec3::RIGHT, normal: Vec3::UP };
+        assert_eq!(conveyor.velocity_at(&floor, Vec3::ZERO, 0.5), Vec3::RIGHT * 2.0);
         let before = Shape::Capsule { a: Vec3::ZERO, b: v(0.0, 2.0, 0.0), radius_a: 0.1, radius_b: 0.1 };
         let after = Shape::Capsule { a: Vec3::ZERO, b: v(1.0, 2.0, 0.0), radius_a: 0.1, radius_b: 0.1 };
         let speed = after.velocity_at(&before, v(0.5, 1.0, 0.0), 0.5);

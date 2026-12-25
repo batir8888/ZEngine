@@ -9,12 +9,6 @@ use crate::collide::{Contact, closest_on_segments};
 use crate::grid::{Bounds, Grid, overlap};
 use crate::solver::{Particles, Topology};
 
-/// Times the contacts of a step are gone over.
-const ITERATIONS: usize = 3;
-/// The share of the way a pass pushes: all of it lets contacts that disagree (layers piled on a floor) trade places
-/// step after step.
-const RELAXATION: f32 = 0.8;
-
 /// Another cloth as it is at the end of a step, at its start, and in its animated pose.
 pub(crate) struct Surface<'a> {
     pub now: &'a [Vec3],
@@ -146,7 +140,7 @@ impl World<'_, '_> {
     /// How easily a contact moves a particle: listed external cloths do not yield.
     fn weight(cluster: &[CoupledBody<'_>], body: u32, i: u32) -> f32 {
         let b = body as usize;
-        if b < cluster.len() { cluster[b].topology.inverse_mass(i as usize) } else { 0.0 }
+        if b < cluster.len() { cluster[b].particles.inv_masses[i as usize] } else { 0.0 }
     }
 
     /// The box around the points `list` of `body`, over the step.
@@ -160,7 +154,7 @@ impl World<'_, '_> {
 }
 
 /// The point of the triangle `a` `b` `c` nearest to `p` and its weights of the corners (Ericson 5.1.5).
-fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f32; 3]) {
+pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f32; 3]) {
     let (ab, ac, ap) = (b - a, c - a, p - a);
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
     if d1 <= 0.0 && d2 <= 0.0 {
@@ -473,6 +467,8 @@ pub(crate) struct Pass<'a, 'b> {
     pub base: &'a [Vec3],
     pub surfaces: &'a [Surface<'b>],
     pub itself: bool,
+    pub iterations: usize,
+    pub relaxation: f32,
     pub thickness: f32,
     pub resolve_rest: bool,
     pub dt: f32,
@@ -494,7 +490,7 @@ impl Contacts {
             peers: &[],
             external_peers: &external_peers,
         }];
-        self.solve_coupled_tuned(&mut body, pass.surfaces, pass.dt, ITERATIONS, RELAXATION);
+        self.solve_coupled_tuned(&mut body, pass.surfaces, pass.dt, pass.iterations, pass.relaxation);
     }
 
     pub(crate) fn solve_coupled_tuned(
@@ -685,21 +681,30 @@ impl Contacts {
             neighbours_cache.get(&key).map(|c| &c.neighbours)
         };
         let pairs = &mut self.pairs;
-        // Particles of each dynamic body against triangles.
-        for body in 0..dyn_count {
+        // A one-way contact can also put a read-only point against the interior of a
+        // dynamic face. In either direction only particles in the cluster may yield.
+        let query_external = cluster.iter().any(|b| !b.external_peers.is_empty() && !b.topology.triangles.is_empty());
+        for body in 0..if query_external { bodies } else { dyn_count } {
             if !self.active_body[body as usize] {
                 continue;
             }
-            let nb = get_nb(body);
+            let nb = if body < dyn_count { get_nb(body) } else { None };
             let row = body as usize * bodies_u;
-            let len = cluster[body as usize].topology.len() as u32;
+            let len = World::topology(cluster, world.surfaces, body).len() as u32;
             for i in 0..len {
                 let (low, high) = world.swept(cluster, body, [i]);
                 let at = (low - grow, high + grow);
                 let wi = World::weight(cluster, body, i);
                 self.triangles.query(&at, |found| {
                     let t = self.triangle_list[found as usize];
-                    let Some((h, resolve_rest)) = pair_table[row + t.body as usize] else { return };
+                    let settings = if body < dyn_count {
+                        pair_table[row + t.body as usize]
+                    } else if t.body < dyn_count {
+                        pair_table[t.body as usize * bodies_u + body as usize]
+                    } else {
+                        None
+                    };
+                    let Some((h, resolve_rest)) = settings else { return };
                     let c = World::topology(cluster, world.surfaces, t.body).triangles[t.index as usize];
                     if body == t.body && c.iter().any(|&c| c == i || nb.is_some_and(|n| n.tied(i, c))) {
                         return;

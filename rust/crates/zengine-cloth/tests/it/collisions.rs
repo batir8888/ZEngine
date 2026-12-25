@@ -97,6 +97,79 @@ fn capsules_and_planes_hold_a_chain_up() {
 }
 
 #[test]
+fn fast_spheres_and_capsules_cannot_change_sides_between_substeps() {
+    let dt = 1.0 / 90.0;
+    for mode in [CLOTH_COLLIDE_POINT, CLOTH_COLLIDE_EDGE] {
+        for capsule in [false, true] {
+            let mut rig =
+                Rig::chain(4, Cloth { gravity: 0.0, stiffness: 0.0, radius: 0.005, collision_mode: mode, ..limp() });
+            let x = if mode == CLOTH_COLLIDE_EDGE { 0.3 } else { 0.4 };
+            let go = object(&mut rig.scene, v(x, 2.0, -0.07));
+            if capsule {
+                rig.scene.add(go, ClothCapsuleCollider { radius: 0.02, height: 0.5, ..Default::default() });
+            } else {
+                rig.scene.add(go, ClothSphereCollider { center: Vec3::ZERO, radius: 0.02 });
+            }
+            rig.settings().colliders = vec![go];
+            rig.frame(dt);
+            rig.frame_with(dt, |s| s.transform_mut(go).local_position.z = 0.07);
+            rig.frame(dt); // the renderer interpolates from the previous complete step
+            let p = rig.particles();
+            let z = if mode == CLOTH_COLLIDE_EDGE { (p[1].z + p[2].z) * 0.5 } else { p[2].z };
+            assert!(z >= 0.094, "mode={mode}, capsule={capsule}, {p:?}");
+            assert_eq!(p[0], v(0.0, 2.0, 0.0));
+        }
+    }
+}
+
+#[test]
+fn replacing_a_collider_does_not_sweep_between_unrelated_objects() {
+    let mut rig = Rig::chain(4, Cloth { gravity: 0.0, ..limp() });
+    for z in [-0.1, 0.1] {
+        let go = object(&mut rig.scene, v(0.4, 2.0, z));
+        rig.scene.add(go, ClothSphereCollider { center: Vec3::ZERO, radius: 0.03 });
+        rig.settings().colliders = vec![go];
+        rig.frame(1.0 / 45.0);
+    }
+    assert!(rig.particles().iter().all(|p| p.z.abs() < 1e-5));
+}
+
+#[test]
+fn edge_mode_covers_the_interior_of_coarse_triangles() {
+    use zengine_scene::components::CLOTH_SEQUENCE;
+    // The tiny collider fits between both diagonals and all four sides of a quad.
+    for mode in [CLOTH_COLLIDE_POINT, CLOTH_COLLIDE_EDGE] {
+        let mut rig = Rig::new(
+            &[Vec3::ZERO, v(0.0, 0.0, 0.2)],
+            3,
+            Vec3::RIGHT,
+            Cloth {
+                connection: CLOTH_SEQUENCE,
+                gravity: 0.0,
+                stiffness: 0.0,
+                lateral_stiffness: 0.0,
+                radius: 0.002,
+                collision_mode: mode,
+                ..limp()
+            },
+        );
+        let ball = object(&mut rig.scene, v(0.30, 2.04, 0.04));
+        rig.scene.add(ball, ClothSphereCollider { center: Vec3::ZERO, radius: 0.012 });
+        rig.settings().colliders = vec![ball];
+        rig.frame(1.0 / 90.0);
+        rig.frame_with(1.0 / 90.0, |s| s.transform_mut(ball).local_position.y = 1.98);
+        rig.frame(1.0 / 90.0);
+        let p = rig.particles();
+        let y = p[1].y * 0.3 + p[5].y * 0.2 + p[2].y * 0.5;
+        if mode == CLOTH_COLLIDE_EDGE {
+            assert!(y < 1.968, "{p:?}");
+        } else {
+            assert!((y - 2.0).abs() < 1e-5, "{p:?}");
+        }
+    }
+}
+
+#[test]
 fn a_moving_collider_pushes_the_chain_away() {
     let mut rig = Rig::chain(4, Cloth { collision_mode: CLOTH_COLLIDE_EDGE, ..limp() });
     rig.run(3.0, 60.0);

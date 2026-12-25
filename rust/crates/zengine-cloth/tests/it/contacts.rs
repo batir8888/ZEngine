@@ -208,6 +208,51 @@ fn drop_on_table(listed: bool, table_first: bool) -> (Vec<Vec3>, Vec<Vec3>) {
 }
 
 #[test]
+fn a_listed_strand_supports_a_face_between_its_edges() {
+    let press = |iterations, relaxation| {
+        let mut rig = Rig::new(
+            &[Vec3::ZERO, v(0.0, 0.0, 0.2)],
+            3,
+            Vec3::RIGHT,
+            Cloth {
+                connection: CLOTH_SEQUENCE,
+                gravity: 0.0,
+                stiffness: 0.0,
+                lateral_stiffness: 0.0,
+                thickness: 0.015,
+                contact_iterations: iterations,
+                contact_relaxation: relaxation,
+                ..limp()
+            },
+        );
+        let holder = rig.scene.create("Strand", None);
+        let pin = rig.scene.create("Pin", Some(holder));
+        let at = v(0.3, 1.997, 0.04);
+        rig.scene.transform_mut(pin).local_position = at;
+        let other = rig
+            .scene
+            .add(
+                holder,
+                Cloth {
+                    root_bones: vec![pin],
+                    tip_axis: -Vec3::UP,
+                    tip_length: 0.05,
+                    gravity: 0.0,
+                    ..Cloth::default()
+                },
+            )
+            .unwrap();
+        rig.settings().colliders = vec![holder];
+        rig.frame(1.0 / 45.0);
+        assert_eq!(rig.system.positions(other).unwrap().1[0], at);
+        let p = rig.particles();
+        p[1].y * 0.3 + p[5].y * 0.2 + p[2].y * 0.5 - at.y
+    };
+    let (one, more, firm) = (press(1, 0.25), press(6, 0.25), press(1, 1.0));
+    assert!(one > 0.005 && more > one + 0.005 && firm > 0.0149, "{one}, {more}, {firm}");
+}
+
+#[test]
 fn a_cloth_rests_on_the_cloth_it_lists() {
     let (table_alone, through) = drop_on_table(false, true);
     let (table, resting) = drop_on_table(true, true);

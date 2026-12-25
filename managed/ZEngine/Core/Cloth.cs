@@ -80,6 +80,8 @@ namespace ZEngine
         public float pinHeight { get => Native.GetFloat(id, "pinHeight", 0.1f); set => Native.SetFloat(id, "pinHeight", value); }
         public float reduction { get => Native.GetFloat(id, "reduction"); set => Native.SetFloat(id, "reduction", value); }
         public float bendStiffness { get => Native.GetFloat(id, "bendStiffness", 0.2f); set => Native.SetFloat(id, "bendStiffness", value); }
+        // Keeps each closed mesh shell near its animated volume. Open surfaces are ignored.
+        public float volumeStiffness { get => Native.GetFloat(id, "volumeStiffness"); set => Native.SetFloat(id, "volumeStiffness", value); }
         public float backstopRadius { get => Native.GetFloat(id, "backstopRadius"); set => Native.SetFloat(id, "backstopRadius", value); }
         public float backstopDistance { get => Native.GetFloat(id, "backstopDistance"); set => Native.SetFloat(id, "backstopDistance", value); }
 
@@ -121,6 +123,8 @@ namespace ZEngine
         public bool selfCollision { get => Native.GetBool(id, "selfCollision"); set => Native.SetBool(id, "selfCollision", value); }
         // The distance kept between cloth surfaces: its own with selfCollision, and those of listed cloths.
         public float thickness { get => Native.GetFloat(id, "thickness", 0.01f); set => Native.SetFloat(id, "thickness", value); }
+        public int contactIterations { get => Native.GetInt(id, "contactIterations", 3); set => Native.SetInt(id, "contactIterations", value); }
+        public float contactRelaxation { get => Native.GetFloat(id, "contactRelaxation", 0.8f); set => Native.SetFloat(id, "contactRelaxation", value); }
 
         // ---- inertia and wind
         public float inertia { get => Native.GetFloat(id, "inertia", 1f); set => Native.SetFloat(id, "inertia", value); }

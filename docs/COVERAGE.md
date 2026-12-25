@@ -202,7 +202,8 @@
 | FR-PHY-02 | ✓ | Raycast/Linecast, Sphere/Box/CapsuleCast, варианты `*All` и `NonAlloc`, OverlapSphere/Box/Capsule, Check*, пакетные лучи `RaycastBatch`; маски слоёв и учёт триггеров |
 | FR-PHY-04 | ✓ | Window → Physics Debugger: коллайдеры всех объектов (или выделенных) с цветом по состоянию тела — статическое, динамическое активное/спящее, кинематическое, триггер; точки и нормали контактов, счётчики |
 | FR-PHY-03 | ✓ | 2D-физика на Rapier 2D (`rapier2d`) в плоскости XY: Rigidbody2D (dynamic/kinematic/static, масса, демпфирование, gravityScale, freezeRotation, continuous), Box/Circle/Capsule/Polygon/Edge Collider2D, CompositeCollider2D (составные тела из дочерних коллайдеров), суставы Hinge/Distance/Spring/Slider/Wheel/Fixed Joint2D (к телу или к точке мира), эффекторы Area/Point/Surface/Platform (одностороняя платформа)/Buoyancy, запросы Physics2D (Raycast/All, Linecast, Overlap Circle/Box/Point, Circle/BoxCast), матрица слоёв, события OnCollisionEnter2D/Exit2D и OnTriggerEnter2D/Exit2D, гравитация 2D в Project Settings, контуры коллайдеров в окне сцены. Альтернативных ядер симуляции нет |
-| FR-PHY-05…07 | ✗ | |
+| FR-PHY-05…06 | ✗ | |
+| FR-PHY-07 | ◐ | [Cloth](SCRIPTING.md#ткань-мягкие-тела-и-пружинные-кости-cloth) учитывает направление ветра относительно полотна, поддерживает пружинные кости и сохранение объёма замкнутых оболочек, в том числе без закреплений. Есть самоколлизии, контакты между тканями и отдельные коллайдеры ткани. Обратная передача импульсов телам Rapier не реализована |
 
 ## 4.11 Аудио · 4.15 Ввод
 
