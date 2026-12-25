@@ -1,6 +1,6 @@
 # Справочник C# API (`ZEngine.Modeling`) и RPC (`model.*`)
 
-> **Рекомендуемый путь использования подсистемы моделирования** — либо **CLI-команды** (`zengine model ...`), либо **C# API** (`ZEngine.Modeling` внутри редакторских скриптов, `zengine scripts eval` и `[CliCommand]`). Оба пути автоматически уведомляют редактор об изменении `.zmodel` и обновляют экземпляры на сцене. RPC-методы `model.*` и мосты `editor.model.*` являются транспортным слоем, который используют CLI (`--live`), C# API и внешние интеграции.
+> Используй только CLI `zengine model` и публичный C# API `ZEngine.Modeling` в скриптах редактора, `zengine scripts eval` и `[CliCommand]`. Оба интерфейса уведомляют редактор об изменении `.zmodel` и обновляют экземпляры на сцене. Таблицы RPC ниже поясняют работу этих интерфейсов. Не обращайся к `model.*` и `editor.model.*` напрямую.
 
 Исходники: `managed/ZEngine/EditorApi/Modeling.cs`, `rust/crates/zengine-remote/src/methods.rs`, `rust/crates/zengine-remote/src/ops/model.rs`, `rust/crates/zengine-editor-scripting/src/editor_scripting.rs`.
 
@@ -8,7 +8,7 @@
 
 ## 1. C# API: `ZEngine.Modeling.ModelTools`
 
-Статический класс для файловых операций над `.zmodel` и прямого вызова любого RPC `model.*`. Все методы, возвращающие `JsonDocument`, нужно освобождать (`using`). При `ok: false` или недоступности редактора выбрасывается `InvalidOperationException`.
+Статический класс для операций над `.zmodel`. Если для операции нет отдельного метода, используй публичный `ModelTools.Call`. Все методы, возвращающие `JsonDocument`, нужно освобождать (`using`). При `ok: false` или недоступности редактора выбрасывается `InvalidOperationException`.
 
 | Метод | Назначение | RPC под капотом |
 |---|---|---|

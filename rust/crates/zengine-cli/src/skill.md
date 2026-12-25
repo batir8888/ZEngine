@@ -1,8 +1,13 @@
 # ZEngine projects with the `zengine` CLI
 
-This is a ZEngine game project (`ProjectSettings/ProjectSettings.json`, `Assets/`, C# scripts). Work on it through the
-`zengine` command line instead of editing scene, prefab, `.meta` or settings JSON by hand: the CLI keeps GUIDs,
-object ids and references consistent and checks values the way the engine reads them.
+**Interact with ZEngine only through the `zengine` CLI and the engine's public C# API.** This applies to
+inspecting and changing the project, controlling the editor and player, and running tests.
+Do not automate the GUI, send RPC requests directly, call engine internals or access engine-managed data
+(`.scene`, `.prefab`, `.zmodel`, `.meta`, project settings) directly.
+
+You can edit game scripts and prepare inputs such as JSON recipes. For missing functionality, check
+`zengine commands --json` and `zengine schema api --json`. If neither interface supports the operation,
+report the limitation and continue with the supported work.
 
 ## Rules
 
@@ -107,8 +112,8 @@ These defaults apply before Awake. For a mouse-driven menu set `Cursor.lockState
 `Cursor.visible = true;` on entry. Restore the gameplay mode on exit and gate camera and gameplay input while the menu is open.
 For a game that always uses a free pointer, set both project defaults to false and true respectively.
 
-Headless clicks bypass OS pointer capture. Check the first menu, pause and resume in the focused player window.
-Escape can release the pointer in the editor. In a browser, test pointer lock after a user gesture.
+Use `player input` to test the first menu, pause and resume. Headless clicks bypass OS pointer capture.
+Report OS cursor behavior and browser pointer lock as unverified when they require a real user gesture.
 Use client pixels from the top left for `player input --mouse-x ... --mouse-y ...`. C# `Input.mousePosition` starts at the bottom left.
 While paused, `player step` uses the fixed timestep (default 0.02 s). Normal headless frames use 1/60 s.
 
