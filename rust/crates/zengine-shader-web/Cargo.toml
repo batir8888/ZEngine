@@ -13,3 +13,5 @@ naga.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Match `thiserror` v2 `default`/`std` so `-p zengine-shader-web` tests reuse cached `naga`.
+thiserror.workspace = true

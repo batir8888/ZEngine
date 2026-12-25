@@ -4104,6 +4104,7 @@ name = "zengine-basisu"
 version = "0.6.0"
 dependencies = [
  "cc",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -4511,12 +4512,14 @@ dependencies = [
  "libloading",
  "log",
  "notify",
+ "num-traits",
  "raw-window-handle",
  "serde",
  "serde_json",
  "tempfile",
  "ureq",
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "winit",
  "zengine-core",
@@ -4594,6 +4597,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tempfile",
+ "thiserror 2.0.21",
  "windows",
  "zengine-assets",
  "zengine-basisu-encode",
@@ -4639,6 +4643,7 @@ version = "0.6.0"
 dependencies = [
  "naga",
  "tempfile",
+ "thiserror 2.0.21",
  "zengine-assets",
  "zengine-render",
 ]

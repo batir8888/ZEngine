@@ -63,6 +63,11 @@ log = { version = "0.4", features = ["std"] }
 # Shared across zengine-shader-web (editor-only) and render/web shader tests so `dev` builds and `cargo test`
 # never rebuild naga or split `unicode-ident` between target and host/build-override profiles.
 naga = { version = "30", features = ["spv-in", "wgsl-out", "glsl-out", "wgsl-in"] }
+# Unified across single-crate `-p` and `--workspace` builds (pulled by cpal, physics/geometry, and clap_derive).
+windows-core = { version = "0.62", features = ["default"] }
+num-traits = { version = "0.2", features = ["i128", "libm", "std"] }
+syn = { version = "3", features = ["full"] }
+thiserror = "2"
 windows = { version = "0.62", features = [
     "Devices_Power",
     "Foundation_Collections",

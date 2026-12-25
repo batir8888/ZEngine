@@ -9,3 +9,9 @@ build = "build.rs"
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }
+# Unify `syn` v3 `full` (used by `clap_derive` in `zengine-cli`) across single-crate `-p` builds (host-only).
+syn.workspace = true
+
+[lints.cargo]
+# `syn` is declared solely for workspace feature unification (`I-5.8`), not imported by `build.rs`.
+unused_dependencies = "allow"
