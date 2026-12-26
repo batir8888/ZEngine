@@ -493,16 +493,19 @@ fn collect_pairs(
         }
         return;
     }
-    const CHUNK: usize = 128;
-    let jobs = count.div_ceil(CHUNK);
+    // Independent cloths already run in parallel. For typical garment
+    // meshes, enlist one helper instead of waking the entire pool twice
+    // per substep. Scale up only on larger surfaces.
+    let jobs = count.div_ceil(3072).max(2);
+    let chunk = count.div_ceil(jobs);
     if batches.len() < jobs {
         batches.resize_with(jobs, Mutex::default);
     }
     JobSystem::get().parallel_for(jobs, |job| {
         let mut batch = batches[job].lock().unwrap_or_else(|e| e.into_inner());
         batch.clear();
-        let start = job * CHUNK;
-        for i in start..(start + CHUNK).min(count) {
+        let start = job * chunk;
+        for i in start..(start + chunk).min(count) {
             query(i, &mut batch);
         }
     });
@@ -958,7 +961,7 @@ mod tests {
     fn parallel_contact_batches_preserve_order_and_drop_stale_pairs() {
         let mut scratch = Vec::new();
         let mut pairs = Vec::new();
-        for count in [4099, 512, 3, 0, 900] {
+        for count in [8195, 512, 3, 0, 901] {
             pairs.clear();
             collect_pairs(count, &mut scratch, &mut pairs, |i, out| {
                 for j in 0..i % 5 {
