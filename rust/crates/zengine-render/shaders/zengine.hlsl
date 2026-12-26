@@ -185,6 +185,14 @@ Texture2D skyTex : register(t3);
 Texture2D metalRoughTex : register(t16);              // G roughness, B metallic
 Texture2D occlusionTex : register(t17);               // R occlusion
 Texture2DArray<float> localShadowMap : register(t18);   // spot and point light shadows
+// Literal uniform indices for ANGLE. Selecting only the rows keeps a single
+// copy of the BRDF and the grid texture samples inside each WebGL loop.
+#ifdef ZENGINE_GLES
+#define ZENGINE_FRAME_ROW(a,i) ((i) < 4 ? ((i) < 2 ? ((i) == 0 ? a[0] : a[1]) : ((i) == 2 ? a[2] : a[3])) : \
+                                         ((i) < 6 ? ((i) == 4 ? a[4] : a[5]) : ((i) == 6 ? a[6] : a[7])))
+#else
+#define ZENGINE_FRAME_ROW(a,i) a[i]
+#endif
 #ifdef ZENGINE_LIGHT_CONSTANTS
 #ifndef ZENGINE_NO_SHADOW_MAPS
 // Only the view-projections of the local shadow slices, four rows each (cb::LOCAL_SHADOW_SLICES of them): small
@@ -192,12 +200,12 @@ Texture2DArray<float> localShadowMap : register(t18);   // spot and point light 
 cbuffer LightRowsCB : register(b7) { float4 zengineLightData[256]; };
 #endif
 // The view's most significant lights are in the frame constants.
-#define ZENGINE_LIGHT_POS(k) lightPos[k]
-#define ZENGINE_LIGHT_COLOR(k) lightColor[k]
-#define ZENGINE_LIGHT_DIR(k) lightDir[k]
-#define ZENGINE_LIGHT_SHADOW(k) lightShadow[k]
-#define ZENGINE_LIGHT_SOFT(k) lightSoft[k]
-#define ZENGINE_LIGHT_CONE(k) lightCone[k]
+#define ZENGINE_LIGHT_POS(k) ZENGINE_FRAME_ROW(lightPos,k)
+#define ZENGINE_LIGHT_COLOR(k) ZENGINE_FRAME_ROW(lightColor,k)
+#define ZENGINE_LIGHT_DIR(k) ZENGINE_FRAME_ROW(lightDir,k)
+#define ZENGINE_LIGHT_SHADOW(k) ZENGINE_FRAME_ROW(lightShadow,k)
+#define ZENGINE_LIGHT_SOFT(k) ZENGINE_FRAME_ROW(lightSoft,k)
+#define ZENGINE_LIGHT_CONE(k) ZENGINE_FRAME_ROW(lightCone,k)
 #else
 // All lights of the view, six rows each (the frame constants' lightPos, lightColor, lightDir, lightShadow, lightSoft,
 // lightCone), then four rows per view-projection of a local shadow slice (point lights use six: +X -X +Y -Y +Z -Z).
@@ -683,7 +691,9 @@ float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
 #endif
 
 // Every light that reaches `wpos`: F(k) with the light's index.
-#ifdef ZENGINE_LIGHT_CONSTANTS
+#if defined(ZENGINE_GLES) && defined(ZENGINE_LIGHT_CONSTANTS)
+#define ZENGINE_EACH_LIGHT_AT(wpos, F) { [loop] for (int zl = 0; zl < (int)params.x; ++zl) F(zl); }
+#elif defined(ZENGINE_LIGHT_CONSTANTS)
 #define ZENGINE_EACH_LIGHT_AT(wpos, F) ZENGINE_EACH_LIGHT((int)params.x, F)
 #else
 // The light grid's cell of a point: the screen tile and the depth slice it is in.
@@ -827,22 +837,22 @@ float3 ZEngineAmbient(float3 N) {
 // Grid k's share of what the finer grids left open: all of it in its box, fading out over one probe spacing outside.
 // Sampled off the surface towards N, so that probes behind a wall count less.
 void ZEngineAddGrid(int k, float3 N, float3 wpos, float3 viewDir, inout float open, inout float4 r, inout float4 g, inout float4 b) {
-    float spacing = giMin[k].w;
-    float invSpacing = giMax[k].w > 0.0 ? giMax[k].w : (1.0 / max(spacing, 1e-3));
-    float3 inside = min(wpos - giMin[k].xyz, giMax[k].xyz - wpos);
+    float spacing = ZENGINE_FRAME_ROW(giMin,k).w;
+    float invSpacing = ZENGINE_FRAME_ROW(giMax,k).w > 0.0 ? ZENGINE_FRAME_ROW(giMax,k).w : (1.0 / max(spacing, 1e-3));
+    float3 inside = min(wpos - ZENGINE_FRAME_ROW(giMin,k).xyz, ZENGINE_FRAME_ROW(giMax,k).xyz - wpos);
     float w = saturate(1.0 + min(inside.x, min(inside.y, inside.z)) * invSpacing) * open;
     if (w > 0.0) {
-        float3 size = max(giMax[k].xyz - giMin[k].xyz, 1e-4);
-        float3 samplePos = wpos + N * giBias[k].xyz;
+        float3 size = max(ZENGINE_FRAME_ROW(giMax,k).xyz - ZENGINE_FRAME_ROW(giMin,k).xyz, 1e-4);
+        float3 samplePos = wpos + N * ZENGINE_FRAME_ROW(giBias,k).xyz;
 #ifndef ZENGINE_NO_REALTIME_PROBES
-        bool isRealtime = giFirst[k].w > 0.5;
+        bool isRealtime = ZENGINE_FRAME_ROW(giFirst,k).w > 0.5;
         if (isRealtime) {
             // Pull slightly towards the camera so pixels on a wall-floor junction (where N is parallel to the wall)
             // stay on the camera's side of the cell's wall plane instead of snapping to the lit exterior.
             samplePos += viewDir * (spacing * 0.05);
         }
 #endif
-        float3 q = saturate((samplePos - giMin[k].xyz) / size);
+        float3 q = saturate((samplePos - ZENGINE_FRAME_ROW(giMin,k).xyz) / size);
         float chebWeight = 1.0;
 #ifndef ZENGINE_NO_REALTIME_PROBES
         if (isRealtime) {
@@ -852,7 +862,7 @@ void ZEngineAddGrid(int k, float3 N, float3 wpos, float3 viewDir, inout float op
             float3 at = q * cells;
             float3 cell = min(floor(at), cells - 1.0);
             float3 f = at - cell;
-            int4 metaCoord = int4(int3(cell) + int3((int)giFirst[k].w, 0, 0), 0);
+            int4 metaCoord = int4(int3(cell) + int3((int)ZENGINE_FRAME_ROW(giFirst,k).w, 0, 0), 0);
             // Issue wall and moments loads back-to-back so the GPU hides latency across both 3D reads.
             float4 wall = giR.Load(metaCoord);
             float4 moments = w >= 0.02 ? giG.Load(metaCoord) : 0.0;
@@ -861,7 +871,7 @@ void ZEngineAddGrid(int k, float3 N, float3 wpos, float3 viewDir, inout float op
             }
             if (moments.w > 0.5 && moments.z > 0.15) {
                 float3 reloc = giB.Load(metaCoord).xyz;
-                float3 probeCenter = giMin[k].xyz + (cell + 0.5) * spacing + reloc;
+                float3 probeCenter = ZENGINE_FRAME_ROW(giMin,k).xyz + (cell + 0.5) * spacing + reloc;
                 float dist = length(wpos - probeCenter);
                 if (dist > moments.x + spacing * 0.5) {
                     float d = dist - moments.x;
@@ -871,7 +881,7 @@ void ZEngineAddGrid(int k, float3 N, float3 wpos, float3 viewDir, inout float op
             }
         }
 #endif
-        float3 uvw = giFirst[k].xyz + q * giExtent[k].xyz;
+        float3 uvw = ZENGINE_FRAME_ROW(giFirst,k).xyz + q * ZENGINE_FRAME_ROW(giExtent,k).xyz;
         float ww = w * chebWeight;
         r += giR.SampleLevel(samProbe, uvw, 0) * ww;
         g += giG.SampleLevel(samProbe, uvw, 0) * ww;
@@ -892,15 +902,9 @@ float ZEngineProbes(float3 N, float3 wpos, out float4 r, out float4 g, out float
     float3 toCam = cameraPos.xyz - wpos;
     float camLen2 = dot(toCam, toCam);
     float3 viewDir = camLen2 > 1e-8 ? toCam * rsqrt(camLen2) : 0.0;
-#ifdef ZENGINE_GLES
-#define ZENGINE_GRID(k) if (open > 0.001) ZEngineAddGrid(k, N, wpos, viewDir, open, r, g, b);
-    ZENGINE_EACH_LIGHT(count, ZENGINE_GRID)
-#undef ZENGINE_GRID
-#else
     for (int k = 0; k < count && open > 0.001; ++k) {
         ZEngineAddGrid(k, N, wpos, viewDir, open, r, g, b);
     }
-#endif
     return 1.0 - open;
 }
 

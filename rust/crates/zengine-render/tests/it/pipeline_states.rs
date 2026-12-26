@@ -26,6 +26,7 @@ fn key(color: Option<Format>, depth: Option<Format>) -> PipelineKey {
         color_mask: 15,
         depth_only_fragment: false,
         stencil: None,
+        msaa4: false,
         alpha_to_coverage: false,
         reversed_z: false,
     }

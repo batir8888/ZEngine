@@ -12,9 +12,7 @@ use std::sync::{Arc, OnceLock};
 use zengine_assets::{AssetDatabase, AssetRecord, AssetType, Material, Mesh, SubAssetProvider, Texture};
 use zengine_core::{Guid, Json, files, log_error};
 
-use crate::cache::{
-    MODEL_CACHE_FILE, model_cache_current, model_settings_hash, model_source_stamp, read_model_cache, write_model_cache,
-};
+use crate::cache::{MODEL_CACHE_FILE, model_cache_current, model_settings_hash, model_source_stamp, write_model_cache};
 use crate::clip::AnimationClip;
 use crate::controller::AnimatorController;
 use crate::fbx::load_fbx;
@@ -90,7 +88,11 @@ fn import_model(db: &AssetDatabase, guid: &str) -> Option<Arc<ModelData>> {
     let stamp = model_source_stamp(&file);
     let settings = model_import_settings(db, &path);
     let shash = model_settings_hash(&settings, guid);
-    if let Some(cached) = read_model_cache(&cache, stamp, shash) {
+    let player_zmodel =
+        ZMODEL_LOADER.get().is_none() && file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zmodel"));
+    if let Ok(bytes) = files::read_binary_file(&cache)
+        && let Some(cached) = crate::cache::decode_import(&bytes, stamp, shash, player_zmodel)
+    {
         return Some(Arc::new(cached));
     }
     if stamp == 0 {

@@ -588,6 +588,87 @@ fn custom_shaders_with_the_lightmap_macros_take_the_baked_light() {
 }
 
 #[test]
+fn lightmap_atlas_does_not_replace_material_uv1() {
+    use zengine_assets::Texture;
+    use zengine_gi::{LightingData, Lightmap, LightmapEntry, LightmapUvs};
+    use zengine_math::Vec2;
+
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    let mut plane = (*db.load_mesh("builtin:Plane").unwrap()).clone();
+    for v in &mut plane.vertices {
+        v.uv = Vec2::new(0.25, 0.5);
+    }
+    plane.uv1 = vec![Vec2::new(0.75, 0.5); plane.vertices.len()];
+    let mut scene = Scene::new();
+    scene.settings.ambient = Color::BLACK;
+    let go = object(&mut scene, "mesh:charts", "test:charts", Vec3::ZERO, Vec3::ONE);
+    // The left atlas texel is red, the right one green. Albedo reads white only on the right.
+    let data = LightingData {
+        lightmaps: vec![Lightmap { width: 2, height: 2, texels: [[1.5, 0., 0.], [0., 1.5, 0.]].repeat(2) }],
+        renderers: vec![LightmapEntry {
+            object: go,
+            mesh_ref: "mesh:charts".into(),
+            atlas: 0,
+            rect: [0, 0, 2, 2],
+            scale_offset: [1., 1., 0., 0.],
+        }],
+        mesh_uvs: vec![LightmapUvs {
+            mesh: "mesh:charts".into(),
+            remap: (0..plane.vertices.len() as u32).collect(),
+            indices: plane.indices.clone(),
+            uv2: vec![[0.25, 0.5]; plane.vertices.len()],
+        }],
+        ..Default::default()
+    };
+    std::fs::write(dir.path().join("Assets/Charts.lighting"), data.to_packed()).unwrap();
+    db.refresh();
+    scene.settings.lighting_data = db.ref_from_path("Assets/Charts.lighting");
+    db.register_transient_mesh("mesh:charts", Some(Arc::new(plane)));
+    db.register_transient_texture(
+        "test:stripe",
+        Some(Arc::new(Texture {
+            width: 2,
+            height: 1,
+            rgba: vec![0, 0, 0, 255, 255, 255, 255, 255],
+            ..Default::default()
+        })),
+    );
+    db.register_transient_material(
+        "test:charts",
+        Some(Arc::new(Material {
+            color: Color::WHITE,
+            albedo_map: "test:stripe".into(),
+            uv1_maps: Material::UV1_ALBEDO,
+            ..Default::default()
+        })),
+    );
+    let eye = Vec3::new(0., 6., -0.01);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60. * DEG2RAD, 1., 0.1, 200.),
+        use_skybox: false,
+        draw_debug_lines: false,
+        shadows: false,
+        ..Default::default()
+    };
+    let mut rt = r.create_render_target(64, 64);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let pixels = r.readback_rgba(&rt).unwrap();
+    let i = (32 * 64 + 32) * 4;
+    assert!(
+        pixels[i] > 150 && pixels[i + 1] < 30,
+        "expected white albedo times red atlas, got {:?}",
+        &pixels[i..i + 4]
+    );
+}
+
+#[test]
 fn lightmap_atlases_stream_by_camera_distance() {
     use zengine_gi::{LightingData, Lightmap, LightmapEntry, LightmapUvs};
 

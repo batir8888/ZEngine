@@ -158,7 +158,7 @@ fn anti_aliasing_comes_from_the_camera_or_the_project() {
     set(&e, &|c| c.antialiasing = 1);
     assert_eq!(mode(&e, true), Antialiasing::Off);
 
-    // Split-screen viewports keep their own temporal history and get TAA; a camera drawing over another keeps SMAA.
+    // Split-screen viewports keep their own temporal history and get TAA; a camera drawing over another uses composite FastTAA.
     set(&e, &|c| {
         c.antialiasing = 4;
         c.viewport_size = Vec2::new(0.5, 1.0);
@@ -168,7 +168,7 @@ fn anti_aliasing_comes_from_the_camera_or_the_project() {
         c.viewport_size = Vec2::new(1.0, 1.0);
         c.clear_flags = CameraClear::Depth as i32;
     });
-    assert_eq!(mode(&e, true), Antialiasing::Smaa);
+    assert_eq!(mode(&e, true), Antialiasing::FastTaa { sharpness });
     // A camera over another leaves the project's choice to the one below.
     set(&e, &|c| c.antialiasing = 0);
     assert_eq!(mode(&e, true), Antialiasing::Off);
@@ -216,4 +216,27 @@ fn physical_cameras_take_the_field_of_view_from_the_lens() {
     e.scene().borrow_mut().get_as_mut::<Camera>(id).unwrap().aperture = 1.4;
     let (_, wide_open) = range(&e);
     assert!(wide_open > 0.0 && wide_open < stopped_down * 0.2, "{wide_open} vs {stopped_down}");
+}
+
+#[test]
+fn spatial_aa_resolves_once_per_stack_and_texture_cameras_own_their_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Cameras");
+    let e = engine(&root);
+    std::fs::write(root.join("Assets/View.renderTexture"), r#"{"width": 32, "height": 16}"#).unwrap();
+    e.db().borrow_mut().refresh();
+    let rt = e.db().borrow().ref_from_path("Assets/View.renderTexture");
+    camera(&e, "Mirror", |c| {
+        c.target_texture = rt;
+        c.antialiasing = 4;
+    });
+    camera(&e, "Base", |c| c.antialiasing = 2);
+    camera(&e, "Overlay", |c| {
+        c.depth = 1;
+        c.clear_flags = CameraClear::Depth as i32;
+    });
+    let passes = camera_passes(&e, 64, 32, 0, &ViewParams::default());
+    assert!(matches!(passes[0].vp.antialiasing, Antialiasing::Taa { .. }));
+    assert_eq!(passes[1].vp.antialiasing, Antialiasing::Off);
+    assert_eq!(passes[2].vp.antialiasing, Antialiasing::Fxaa);
 }

@@ -36,6 +36,12 @@ fn builtin_shaders_translate_to_webgl2() {
                 if let Some(read) = dynamic_light_index(&out.glsl) {
                     failures.push(format!("{entry}: a light array indexed by a variable ({read})"));
                 }
+                // Expanding the entire BRDF and probe loop for every uniform
+                // slot produced 136-140 kB per lit stage on ANGLE. Leave room
+                // for normal shader growth above the compact 64-68 kB stages.
+                if matches!(entry, "PSMesh" | "PSMeshG" | "PSMeshGI") && out.glsl.len() > 96 * 1024 {
+                    failures.push(format!("{entry}: expanded WebGL lighting shader ({} bytes)", out.glsl.len()));
+                }
                 let back = GlslStage::from_bytes(&out.to_bytes()).expect("read back");
                 assert_eq!(back.glsl, out.glsl);
                 assert_eq!(back.samplers.len(), out.samplers.len());
@@ -82,6 +88,7 @@ fn precompile_web_caches_for_webgpu_and_webgl2() {
     let stages = BUILTIN_STAGES.len()
         + culling_kernels().len()
         + cascade_kernels().count()
+        + 1 // Deferred lighting
         + zengine_render::renderer::fsr3_kernels().len()
         + 4;
     assert_eq!(kinds(&webgpu), (0, 0, stages, stages, 0));

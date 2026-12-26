@@ -96,6 +96,32 @@ pub struct ModelMesh {
     pub primitives: Vec<ModelPrimitive>,
 }
 
+/// Append channels after the vertex stream. Each primitive can map its own material's
+/// secondary chart into the common rendering slot. Missing charts fall back to UV0.
+fn append_uvs(combined: &mut Mesh, part: &Mesh) {
+    let start = combined.vertices.len() - part.vertices.len();
+    let prefix = &combined.vertices[..start];
+    let append = |dst: &mut Vec<Vec2>, src: &[Vec2]| {
+        if dst.is_empty() {
+            dst.extend(prefix.iter().map(|v| v.uv));
+        }
+        if src.len() == part.vertices.len() {
+            dst.extend_from_slice(src);
+        } else {
+            dst.extend(part.vertices.iter().map(|v| v.uv));
+        }
+    };
+    if !combined.uv1.is_empty() || !part.material_uvs().is_empty() {
+        append(&mut combined.uv1, part.material_uvs());
+    }
+    for &set in part.extra_uvs.keys() {
+        combined.extra_uvs.entry(set).or_default();
+    }
+    for (set, dst) in &mut combined.extra_uvs {
+        append(dst, part.extra_uvs.get(set).map_or(&[], Vec::as_slice));
+    }
+}
+
 impl ModelMesh {
     /// Keep the old per-primitive objects for rigid meshes and mixed or incomplete skins.
     pub fn shared_skin(&self) -> bool {
@@ -110,7 +136,6 @@ impl ModelMesh {
         }
         let first = self.primitives.first()?.mesh.as_ref()?;
         let mut mesh = Mesh { name: self.name.clone(), bind_poses: first.bind_poses.clone(), ..Default::default() };
-        let uv1 = self.primitives.iter().any(|p| p.mesh.as_ref().is_some_and(|m| !m.uv1.is_empty()));
         for p in &self.primitives {
             let part = p.mesh.as_ref()?;
             let base = u32::try_from(mesh.vertices.len()).ok()?;
@@ -119,13 +144,7 @@ impl ModelMesh {
             mesh.skin.extend_from_slice(&part.skin);
             mesh.indices.extend(part.indices.iter().map(|&i| base + i));
             mesh.sub_meshes.push(start..u32::try_from(mesh.indices.len()).ok()?);
-            if uv1 {
-                if part.uv1.len() == part.vertices.len() {
-                    mesh.uv1.extend_from_slice(&part.uv1);
-                } else {
-                    mesh.uv1.extend(part.vertices.iter().map(|v| v.uv));
-                }
-            }
+            append_uvs(&mut mesh, part);
             for (i, src) in part.blend_shapes.iter().enumerate() {
                 if i == mesh.blend_shapes.len() {
                     mesh.blend_shapes.push(BlendShape {
@@ -338,7 +357,6 @@ impl ModelData {
             return Some(Arc::clone(parts[0].1));
         }
 
-        let has_uv1 = parts.iter().any(|(_, m)| !m.uv1.is_empty());
         let mut combined = Mesh { name: self.name.clone(), ..Default::default() };
         for (world, part) in parts {
             let base = u32::try_from(combined.vertices.len()).ok()?;
@@ -355,13 +373,7 @@ impl ModelData {
                 let normal = if n.length() > 1e-12 { n.normalize() } else { v.normal };
                 combined.vertices.push(Vertex { position, normal, uv: v.uv });
             }
-            if has_uv1 {
-                if part.uv1.len() == part.vertices.len() {
-                    combined.uv1.extend_from_slice(&part.uv1);
-                } else {
-                    combined.uv1.extend(part.vertices.iter().map(|v| v.uv));
-                }
-            }
+            append_uvs(&mut combined, part);
             combined.indices.reserve(part.indices.len());
             if flipped {
                 let (tris, rem) = part.indices.as_chunks::<3>();
@@ -839,6 +851,7 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
         model.textures.get(ti)?.as_ref().map(|_| format!("{model_ref}#tex{ti}"))
     };
     let mut materials = Vec::new();
+    let mut material_uv_sets = Vec::new();
     for mj in array(doc, "materials") {
         let mut m = Material { name: get_str(obj(mj), "name", "Material"), ..Default::default() };
         if let Some(style) = mj.pointer("/extras/ZENGINE_style") {
@@ -849,7 +862,19 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
             }
             m.style = Some(style);
         }
-        // Maps read from TEXCOORD_1 (higher sets are not imported and read the first).
+        // Standard has one secondary material chart. Preserve every imported set on Mesh,
+        // prioritizing TEXCOORD_1 if several different nonzero sets are requested.
+        let tex_coord = |slot: &Json| {
+            slot.pointer("/extensions/KHR_texture_transform/texCoord")
+                .or_else(|| slot.get("texCoord"))
+                .and_then(Json::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0)
+        };
+        let mut charts = BTreeMap::<u32, u32>::new();
+        if m.style.is_some_and(|s| s.flow_uv1) {
+            charts.insert(1, 0);
+        }
         let pbr_null = Json::Null;
         let pbr_j = mj.get("pbrMetallicRoughness").unwrap_or(&pbr_null);
         for (bit, slot) in [
@@ -859,8 +884,8 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
             (Material::UV1_OCCLUSION, mj.get("occlusionTexture")),
             (Material::UV1_EMISSION, mj.get("emissiveTexture")),
         ] {
-            if slot.is_some_and(|t| int(t, "texCoord", 0) == 1) {
-                m.uv1_maps |= bit;
+            if let Some(set) = slot.map(tex_coord).filter(|&n| n != 0) {
+                *charts.entry(set).or_default() |= bit;
             }
         }
         if let Some(pbr) = mj.get("pbrMetallicRoughness") {
@@ -917,11 +942,11 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
                     .and_then(|s| s.get("scale").and_then(Json::as_f64))
                     .map_or_else(|| float(d, "detailNormalScale", 1.0), |v| v as f32);
             }
-            if albedo_slot.is_some_and(|s| int(s, "texCoord", 0) == 1)
-                || normal_slot.is_some_and(|s| int(s, "texCoord", 0) == 1)
-                || int(d, "detailUv", 0) == 1
-            {
-                m.uv1_maps |= Material::UV1_DETAIL;
+            let detail_uv = u32::try_from(int(d, "detailUv", 0)).unwrap_or_default();
+            for set in [albedo_slot, normal_slot, mask_slot].into_iter().flatten().map(tex_coord).chain([detail_uv]) {
+                if set > 0 {
+                    *charts.entry(set).or_default() |= Material::UV1_DETAIL;
+                }
             }
             let khr_scale = albedo_slot.or(normal_slot).and_then(|s| {
                 s.get("extensions").and_then(|x| x.get("KHR_texture_transform")).and_then(|tt| floats(tt, "scale", 2))
@@ -940,6 +965,9 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
             _ => {}
         }
         model.height_maps.push(mj.pointer("/extras/zengineHeightTexture").and_then(|s| index(s, "index")));
+        let (set, mask) = charts.into_iter().next().unwrap_or((1, 0));
+        m.uv1_maps = mask;
+        material_uv_sets.push((set > 1).then_some(set));
         materials.push(Some(Arc::new(m)));
     }
     model.materials = materials;
@@ -948,8 +976,10 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
     for (mesh_index, mj) in array(doc, "meshes").iter().enumerate() {
         let mut mm = ModelMesh { name: get_str(obj(mj), "name", &format!("Mesh{mesh_index}")), ..Default::default() };
         for pj in array(mj, "primitives") {
-            if let Some(mesh) = load_primitive(&r, pj, mj, &mm.name) {
-                mm.primitives.push(ModelPrimitive { mesh: Some(Arc::new(mesh)), material: index(pj, "material") });
+            if let Some(mut mesh) = load_primitive(&r, pj, mj, &mm.name) {
+                let material = index(pj, "material");
+                mesh.material_uv_set = material.and_then(|m| material_uv_sets.get(m).copied().flatten());
+                mm.primitives.push(ModelPrimitive { mesh: Some(Arc::new(mesh)), material });
             }
         }
         model.meshes.push(mm);
@@ -1288,7 +1318,9 @@ fn load_primitive(r: &GltfReader, pj: &Json, mj: &Json, name: &str) -> Option<Me
     if pc != 3 {
         return None;
     }
-    let read = |k: &str, comps: usize| attr(k).and_then(|a| r.read_floats(a)).filter(|f| f.1 == comps).map(|f| f.0);
+    let read = |k: &str, comps: usize| {
+        attr(k).and_then(|a| r.read_floats(a)).filter(|f| f.1 == comps && f.2 == count).map(|f| f.0)
+    };
     let nrm = read("NORMAL", 3);
     let uv = read("TEXCOORD_0", 2);
     let uv1 = read("TEXCOORD_1", 2);
@@ -1311,6 +1343,14 @@ fn load_primitive(r: &GltfReader, pj: &Json, mj: &Json, name: &str) -> Option<Me
     }
     if let Some(t) = &uv1 {
         mesh.uv1 = (0..count).map(|i| Vec2::new(t[i * 2], t[i * 2 + 1])).collect();
+    }
+    for key in obj(attrs).keys() {
+        if let Some(set) = key.strip_prefix("TEXCOORD_").and_then(|s| s.parse::<u32>().ok())
+            && set >= 2
+            && let Some(data) = read(key, 2)
+        {
+            mesh.extra_uvs.insert(set, data.as_chunks::<2>().0.iter().map(|&[u, v]| Vec2::new(u, v)).collect());
+        }
     }
     if let Some(t) = &tan {
         // Mirroring X flips both tangent X and bitangent handedness W.
@@ -1569,7 +1609,7 @@ fn weld(m: &mut Mesh) {
     let skinned = m.is_skinned();
     let has_uv1 = m.uv1.len() == m.vertices.len();
     let mut order = Vec::new();
-    let mut seen: HashMap<([u32; 10], [u32; 5]), u32> = HashMap::new();
+    let mut seen = HashMap::new();
     let mut remap = vec![0u32; m.vertices.len()];
     for (i, v) in m.vertices.iter().enumerate() {
         let uv1 = if has_uv1 { m.uv1[i] } else { Vec2::default() };
@@ -1598,7 +1638,8 @@ fn weld(m: &mut Mesh) {
         } else {
             [0; 5]
         };
-        remap[i] = *seen.entry((vk, sk)).or_insert_with(|| {
+        let extra: Vec<_> = m.extra_uvs.values().map(|uvs| [uvs[i].x.to_bits(), uvs[i].y.to_bits()]).collect();
+        remap[i] = *seen.entry((vk, sk, extra)).or_insert_with(|| {
             order.push(i as u32);
             (order.len() - 1) as u32
         });
@@ -1716,6 +1757,7 @@ fn optimize_mesh_cache(m: &mut Mesh) {
         m.vertices.clear();
         m.skin.clear();
         m.uv1.clear();
+        m.extra_uvs.clear();
         m.tangents.clear();
         return;
     }

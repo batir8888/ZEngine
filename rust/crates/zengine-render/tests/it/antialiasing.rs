@@ -544,3 +544,53 @@ fn fast_taa_converges_and_smooths_edges() {
         err(&off_px)
     );
 }
+
+#[test]
+fn msaa4_resolves_coverage() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene(&mut db);
+    let ref_img = reference(&mut r, &mut db, &mut s, 22.0);
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    r.render_scene(&mut db, &mut s, &view(22.0, Antialiasing::Off), &mut rt);
+    let off_px = grey(&r, &rt);
+    r.render_scene(&mut db, &mut s, &view(22.0, Antialiasing::Msaa4), &mut rt);
+    let px = grey(&r, &rt);
+    let mid = px[(SIZE / 2 * SIZE + SIZE / 2) as usize];
+    let corner = px[0];
+    assert!(mid > 235.0, "MSAA4 center should stay bright: {mid}");
+    assert!(corner < 10.0, "MSAA4 corner should stay black: {corner}");
+    let err = |a: &[f32]| a.iter().zip(&ref_img).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32;
+    assert!(
+        err(&px) < err(&off_px),
+        "MSAA4 should come closer to supersampling than Off: msaa4={:.2} vs off={:.2}",
+        err(&px),
+        err(&off_px)
+    );
+}
+
+#[test]
+fn msaa4_cutout_threshold_covers_part_of_a_pixel() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene(&mut db);
+    let cutout = Material {
+        name: "cutout".into(),
+        shader: "Unlit".into(),
+        color: Color::rgba(1.0, 1.0, 1.0, 0.5),
+        blend_mode: 1,
+        cutoff: 0.5,
+        ..Default::default()
+    };
+    db.register_transient_material("test:cutout", Some(Arc::new(cutout)));
+    let id = s.view::<MeshRenderer>()[0];
+    s.get_as_mut::<MeshRenderer>(id).unwrap().material = "test:cutout".into();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let mut vp = view(0.0, Antialiasing::Msaa4);
+    vp.config.renderer_kind = zengine_render::PipelineRendererKind::Forward;
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let mid = grey(&r, &rt)[(SIZE / 2 * SIZE + SIZE / 2) as usize];
+    assert!((110.0..235.0).contains(&mid), "expected partial coverage on a flat face, got {mid}");
+}

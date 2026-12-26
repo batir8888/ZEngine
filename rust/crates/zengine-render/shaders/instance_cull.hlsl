@@ -7,46 +7,6 @@
 // - CSInstancePack writes prefix-summed `first_instance` offsets into `args` and packs all LOD buckets contiguously
 //   into a single `count * 112 B` `visible` buffer (up to 4x less VRAM than `lodCount * count * 112 B`).
 
-cbuffer CullParams : register(b0) {
-    // CPU-normalized frustum planes (length(p.xyz) == 1).
-    float4 planes[6];
-    // The mesh's bounding sphere in object space.
-    float4 sphere;
-    // Camera world position (xyz) and projection vertical scale proj[1][1] (w).
-    float4 camera;
-    // Max world distance per LOD level (<= 0: unbounded fallback when minScreenHeight is 0).
-    float4 lodMaxDist;
-    // Min projected screen-height fraction per LOD level (> 0 takes precedence over lodMaxDist).
-    float4 lodMinScreen;
-    uint count;
-    uint lodCount;
-    int lodBias;
-    float maxDist;
-    uint compactLod;
-    uint _pad0;
-    uint _pad1;
-    uint _pad2;
-};
-
-// Raw affine world rows uploaded from the CPU (64 B).
-struct WorldMatrix {
-    float4 r0;
-    float4 r1;
-    float4 r2;
-    float4 r3;
-};
-
-// World rows, then the rows of the normal matrix (cb.rs: InstanceData, 112 B).
-struct Instance {
-    float4 r0;
-    float4 r1;
-    float4 r2;
-    float4 r3;
-    float4 n0;
-    float4 n1;
-    float4 n2;
-};
-
 StructuredBuffer<WorldMatrix> input : register(t0);
 StructuredBuffer<Instance> expanded : register(t1);
 StructuredBuffer<uint> lodIdsIn : register(t2);
@@ -54,37 +14,6 @@ RWStructuredBuffer<Instance> visible : register(u0);
 // DrawIndexedIndirect arguments: index count, instance count, first index, base vertex, first instance.
 RWByteAddressBuffer args : register(u1);
 RWStructuredBuffer<uint> lodIds : register(u2);
-
-float Comp4(float4 v, uint i) {
-    if (i == 0u) return v.x;
-    if (i == 1u) return v.y;
-    if (i == 2u) return v.z;
-    return v.w;
-}
-
-uint SelectLod(float3 center, float radius) {
-    if (lodCount <= 1u) {
-        return 0u;
-    }
-    float dist = length(center - camera.xyz);
-    float screenH = (camera.w > 0.0 && dist > 1e-4) ? (radius * camera.w / dist) : 1.0;
-    for (uint l = 0u; l < lodCount; l++) {
-        float minSh = Comp4(lodMinScreen, l);
-        float maxD = Comp4(lodMaxDist, l);
-        if (minSh > 0.0) {
-            if (screenH >= minSh) {
-                return (uint)clamp((int)l + lodBias, 0, (int)lodCount - 1);
-            }
-        } else if (maxD > 0.0) {
-            if (dist <= maxD) {
-                return (uint)clamp((int)l + lodBias, 0, (int)lodCount - 1);
-            }
-        } else {
-            return (uint)clamp((int)l + lodBias, 0, (int)lodCount - 1);
-        }
-    }
-    return 0xFFFFFFFFu;
-}
 
 Instance ToInstance(WorldMatrix w) {
     float3 a = w.r0.xyz;
@@ -156,20 +85,30 @@ void CSInstanceCull(uint3 id : SV_DispatchThreadID) {
 
 [numthreads(64, 1, 1)]
 void CSInstancePack(uint3 id : SV_DispatchThreadID) {
-    uint c0 = args.Load(4u);
-    uint c1 = lodCount > 1u ? args.Load(24u) : 0u;
-    uint c2 = lodCount > 2u ? args.Load(44u) : 0u;
-    uint c3 = lodCount > 3u ? args.Load(64u) : 0u;
+    // Two records per LOD for Hi-Z. The late draw appends to the early instances,
+    // reusing the compact ID scratch buffer and never allocating a second visible stream.
+    uint stride = phase == 0u ? 20u : 40u;
+    uint start = phase == 2u ? 20u : 0u;
+    uint c0 = args.Load(start + 4u);
+    uint c1 = lodCount > 1u ? args.Load(start + stride + 4u) : 0u;
+    uint c2 = lodCount > 2u ? args.Load(start + stride * 2u + 4u) : 0u;
+    uint c3 = lodCount > 3u ? args.Load(start + stride * 3u + 4u) : 0u;
+    uint first = 0u;
+    if (phase == 2u) {
+        first = args.Load(4u) + args.Load(44u);
+        if (lodCount > 2u) first += args.Load(84u);
+        if (lodCount > 3u) first += args.Load(124u);
+    }
     uint b0 = 0u;
     uint b1 = c0;
     uint b2 = b1 + c1;
     uint b3 = b2 + c2;
     uint totalVis = b3 + c3;
     if (id.x == 0u) {
-        args.Store(16u, b0);
-        if (lodCount > 1u) args.Store(36u, b1);
-        if (lodCount > 2u) args.Store(56u, b2);
-        if (lodCount > 3u) args.Store(76u, b3);
+        args.Store(start + 0u * stride + 16u, first + b0);
+        if (lodCount > 1u) args.Store(start + 1u * stride + 16u, first + b1);
+        if (lodCount > 2u) args.Store(start + 2u * stride + 16u, first + b2);
+        if (lodCount > 3u) args.Store(start + 3u * stride + 16u, first + b3);
     }
     if (id.x >= totalVis) {
         return;
@@ -187,5 +126,5 @@ void CSInstancePack(uint3 id : SV_DispatchThreadID) {
         local = id.x - b1;
     }
     uint srcIdx = lodIdsIn[lod * count + local];
-    visible[id.x] = expanded[srcIdx];
+    visible[first + id.x] = expanded[srcIdx];
 }

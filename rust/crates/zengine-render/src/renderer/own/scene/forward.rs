@@ -213,6 +213,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         .sum();
     let capturing = capture.capturing;
     let mut occluding = if vp.occlusion_culling
+        && targets.samples == 1
         && targets.draw_mode == DrawMode::Shaded
         && !capturing
         && triangles >= occlusion.min_triangles
@@ -227,26 +228,6 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         Some(_) => crate::renderer::occlusion::unculled_from(opaque.iter().map(|i| i.shader.as_deref())),
         None => usize::MAX,
     };
-    // Big entity batches: their instances culled on the GPU for this view (after the shadow maps, which use the same
-    // buffers), a batch once; with occlusion culling, by its kernels (single-LOD batches only).
-    let mut culled: SmallVec<[(u32, instance_cull::Culled<B>); 4]> = SmallVec::new();
-    for (i, it) in opaque.iter().enumerate().filter(|_| !overdraw) {
-        let r = draws[it.rec].r;
-        if let Some(c) = r.instances.as_ref().filter(|_| !capturing && instance_cull::on_gpu(r))
-            && !culled.iter().any(|x| x.0 == c.batch)
-        {
-            let buffers = if c.lod_count > 1 {
-                cull.cull_multi_lod(list, device, r, view_proj, vp.camera_pos, vp.proj.m[1][1])?
-            } else {
-                let occludable = it.shader.as_ref().is_none_or(|s| s.occludable(false));
-                match occluding.as_mut().filter(|_| occludable && i < unculled_item) {
-                    Some(v) => v.batch(device, list, cull, r, r.index_count, view_proj)?,
-                    None => cull.cull(list, device, r, r.index_count, view_proj)?,
-                }
-            };
-            culled.push((c.batch, buffers));
-        }
-    }
     // Instanced runs: consecutive opaque items with the same mesh, material (or compatible bindless materials), tint
     // and shadow receiving, none skinned, fading between LOD levels or lightmapped. Transparent ones one at a time,
     // back to front.
@@ -443,7 +424,11 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             *lightmap = None;
         }
     }
-    let prepass_allowed = !overdraw && !capturing && targets.draw_mode == DrawMode::Shaded && !B::SUPPORTS_BUNDLES;
+    let prepass_allowed = targets.samples == 1
+        && !overdraw
+        && !capturing
+        && targets.draw_mode == DrawMode::Shaded
+        && !B::SUPPORTS_BUNDLES;
     let zprepass_customs: Vec<Option<custom::CustomRun<B>>> = runs
         .iter()
         .zip(&lightmapped)
@@ -490,9 +475,45 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 && r.gpu.page != NO_PAGE
         })
         .collect();
+    // Each batch shares one compact stream. Split it around the depth pyramid only when
+    // all its runs participate in both passes (never split deferred forward-only draws).
+    let mut culled: SmallVec<[(u32, instance_cull::Culled<B>, bool); 4]> = SmallVec::new();
+    let first_instance = device.supports_indirect_first_instance();
+    let camera = [vp.camera_pos.x, vp.camera_pos.y, vp.camera_pos.z, vp.proj.m[1][1]];
+    let mut unsplit = SmallVec::<[u32; 4]>::new();
+    if occluding.is_some() {
+        for (k, &(run, transparent)) in runs.iter().enumerate() {
+            if let Some(c) = draws[run[0].rec].r.instances.as_ref()
+                && (transparent
+                    || k >= unculled
+                    || (is_deferred && !gbuf_eligible[k])
+                    || run[0].shader.as_ref().is_some_and(|s| !s.occludable(false)))
+            {
+                unsplit.push(c.batch);
+            }
+        }
+    }
+    for it in opaque.iter().filter(|_| !overdraw && !capturing) {
+        let r = draws[it.rec].r;
+        if let Some(c) = r.instances.as_ref().filter(|_| instance_cull::on_gpu(r))
+            && !culled.iter().any(|x| x.0 == c.batch)
+        {
+            let view = occluding.as_mut().filter(|_| first_instance && !unsplit.contains(&c.batch));
+            let (buffers, split) = if let Some(v) = view {
+                (v.batch(device, list, cull, r, camera, view_proj)?, true)
+            } else {
+                (cull.cull_multi_lod(list, device, r, view_proj, vp.camera_pos, vp.proj.m[1][1])?, false)
+            };
+            culled.push((c.batch, buffers, split));
+        }
+    }
     let batch_of = |run: &[Item]| {
-        let batch = draws[run[0].rec].r.instances.as_ref().map(|c| c.batch);
-        culled.iter().find(|c| Some(c.0) == batch).map(|c| &c.1)
+        let c = draws[run[0].rec].r.instances.as_ref()?;
+        let (_, (visible, args), split) = culled.iter().find(|x| x.0 == c.batch)?;
+        let vb_off =
+            if first_instance { 0 } else { c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64 };
+        let args_off = u64::from(c.lod) * RECORD * if *split { 2 } else { 1 };
+        Some((visible, args, vb_off, args_off, *split))
     };
     // What culling makes of each run (none without it), and its kernels before the first part of the pass.
     let plans: Vec<Culling> = match occluding.as_mut() {
@@ -581,7 +602,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 continue;
             }
             let lightmap = lightmapped[k].as_ref();
-            let albedo_on_uv1 = cutout && lightmap.is_none() && uses_uv1(it) && (it.mat.uv1_maps & 1) != 0;
+            let albedo_on_uv1 = cutout && uses_uv1(it) && (it.mat.uv1_maps & 1) != 0;
             if albedo_on_uv1 {
                 continue; // drawn via VSMeshLM with uv1 stream in slot 1 (no InstanceData)
             }
@@ -714,7 +735,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
             key.depth_mode = depth_mode;
             key.cull = rhi::Cull::None;
-            list.set_pipeline(pipelines.get(device, programs.sky, &key)?);
+            list.set_pipeline(pipelines.main_pipeline(device, programs.sky, &key, targets.samples)?);
             let mut binds: [OwnBind<'_, B>; 4] = [Bind::None; 4];
             if let Some(v) = scene_views.sky {
                 binds[3] = Bind::Texture(v);
@@ -908,6 +929,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             solid_fade_cb.color = [1.0; 4];
             let white_view = programs.white.as_own::<B>().ok_or("a texture of another renderer")?;
             list.set_targets(&[], Some(targets.depth));
+            // Even the depth-only instanced vertex program checks the billboard flag.
+            list.set_constants(1, bytemuck::bytes_of(&ObjectCb::zeroed()))?;
             for pass_cutout in [false, true] {
                 let mut waiting_z: Option<ZPrepassPool<'_, B>> = None;
                 for (k, &(run, _)) in these[..opaque_end].iter().enumerate().skip(start_k) {
@@ -919,6 +942,10 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     let fade_val = lod_fade.get(&r.go).copied();
                     let is_fading = fade_val.is_some_and(|(f, _)| f < 0.999);
                     let is_cutout = is_custom || it.mat.blend_mode == 1 || is_fading;
+                    if !is_cutout && r.instances.as_ref().is_some_and(|c| c.octa_grid != 0) {
+                        // Opaque impostors draw once with their object constants in the colour pass.
+                        continue;
+                    }
                     if is_cutout != pass_cutout {
                         continue;
                     }
@@ -940,7 +967,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     }
                     let plan = plans.get(k).filter(|_| !chunked || batch.is_some() || k < unculled);
                     let drawn = match (plan, batch) {
-                        (_, Some(_)) | (None, _) => true,
+                        (_, Some((_, _, _, _, split))) => !late || split,
+                        (None, _) => true,
                         (Some(Culling::Plain), _) => !late,
                         (Some(Culling::Indirect(_, step, _)), _) => late || *step != Step::Late,
                         (Some(Culling::Chunks(c)), _) => c.iter().any(|i| i.is_some() == late),
@@ -1003,19 +1031,14 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                             pkey.depth_mode = DepthMode::TestWrite;
                             pkey.depth_bias = 0;
                             pkey.slope_bias_milli = 0;
-                            list.set_pipeline(pipelines.get(device, &p.program.program, &pkey)?);
-                            if let Some((visible, args)) = batch {
-                                let c = r.instances.as_ref().expect("chunk");
-                                let (vb_off, args_off) = if c.lod_count > 1 {
-                                    let off = if device.supports_indirect_first_instance() {
-                                        0
-                                    } else {
-                                        c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64
-                                    };
-                                    (off, c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE)
-                                } else {
-                                    (0, if late { RECORD } else { 0 })
-                                };
+                            list.set_pipeline(pipelines.main_pipeline(
+                                device,
+                                &p.program.program,
+                                &pkey,
+                                targets.samples,
+                            )?);
+                            if let Some((visible, args, vb_off, args_off, _)) = batch {
+                                let args_off = args_off + if late { RECORD } else { 0 };
                                 list.set_vertex_buffer(1, visible, vb_off);
                                 list.draw_indexed_indirect(args, args_off);
                             } else {
@@ -1082,7 +1105,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         key.depth_only_fragment = need_ps;
                         key.depth_mode = DepthMode::TestWrite;
                         key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
-                        list.set_pipeline(pipelines.get(device, program, &key)?);
+                        list.set_pipeline(pipelines.main_pipeline(device, program, &key, targets.samples)?);
                         if need_ps {
                             let mut o = ObjectCb::zeroed();
                             o.world = cb::mat(&Mat4::IDENTITY);
@@ -1124,7 +1147,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     }
 
                     // Cutout material whose albedo samples UV1: draw with VSMeshLM + uv1 stream in slot 1.
-                    let albedo_on_uv1 = cutout && lightmap.is_none() && uses_uv1(it) && (it.mat.uv1_maps & 1) != 0;
+                    let albedo_on_uv1 = cutout && uses_uv1(it) && (it.mat.uv1_maps & 1) != 0;
                     if albedo_on_uv1 {
                         if !programs.cutouts.contains_key(&mat_key) {
                             continue;
@@ -1141,7 +1164,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         key.depth_only_fragment = true;
                         key.depth_mode = DepthMode::TestWrite;
                         key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
-                        list.set_pipeline(pipelines.get(device, programs.shadow_cutout_lm, &key)?);
+                        list.set_pipeline(pipelines.main_pipeline(
+                            device,
+                            programs.shadow_cutout_lm,
+                            &key,
+                            targets.samples,
+                        )?);
                         let mut o = frame::object_cb(
                             false,
                             &r.world,
@@ -1167,7 +1195,11 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                             None => (&*mesh.vb, mesh.vb_offset()),
                         };
                         list.set_vertex_buffer(0, vb, offset);
-                        list.set_vertex_buffer(1, mesh.uv1.as_ref().ok_or("uv1 buffer")?, 0);
+                        if let Some(lm) = lightmap {
+                            list.set_vertex_buffer(1, &lm.mesh.uv2, lm.mesh.uv2_offset());
+                        } else {
+                            list.set_vertex_buffer(1, mesh.uv1.as_ref().ok_or("uv1 buffer")?, 0);
+                        }
                         list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
                         match plan {
                             Some(Culling::Indirect(offset, step, _)) => {
@@ -1262,7 +1294,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                             key.depth_only_fragment = need_ps;
                             key.depth_mode = DepthMode::TestWrite;
                             key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
-                            list.set_pipeline(pipelines.get(device, program, &key)?);
+                            list.set_pipeline(pipelines.main_pipeline(device, program, &key, targets.samples)?);
                             if need_ps {
                                 let mut o = ObjectCb::zeroed();
                                 o.world = cb::mat(&Mat4::IDENTITY);
@@ -1311,7 +1343,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     key.depth_only_fragment = need_ps;
                     key.depth_mode = DepthMode::TestWrite;
                     key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
-                    list.set_pipeline(pipelines.get(device, program, &key)?);
+                    list.set_pipeline(pipelines.main_pipeline(device, program, &key, targets.samples)?);
                     if need_ps {
                         let mut o = ObjectCb::zeroed();
                         o.world = cb::mat(&Mat4::IDENTITY);
@@ -1327,6 +1359,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         if lightmap.is_some() {
                             o.lod_fade[3] = 1.0;
                         }
+                        r.set_impostor(&mut o);
                         list.set_constants(1, bytemuck::bytes_of(&o))?;
                         if use_bindless_cutout {
                             let (mat_buf, mat_range) = scene_views.materials.expect("checked");
@@ -1356,18 +1389,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     list.set_index_buffer(&mesh.ib, if indirect_pooled { 0 } else { mesh.ib_offset() }, true);
                     let index_count = lightmap.map_or(r.index_count, |_| mesh.indices);
                     let first_index = if lightmap.is_some() { 0 } else { r.first_index };
-                    if let Some((visible, args)) = batch {
-                        let c = r.instances.as_ref().expect("chunk");
-                        let (vb_off, args_off) = if c.lod_count > 1 {
-                            let off = if device.supports_indirect_first_instance() {
-                                0
-                            } else {
-                                c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64
-                            };
-                            (off, c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE)
-                        } else {
-                            (0, if late { RECORD } else { 0 })
-                        };
+                    if let Some((visible, args, vb_off, args_off, _)) = batch {
+                        let args_off = args_off + if late { RECORD } else { 0 };
                         list.set_vertex_buffer(1, visible, vb_off);
                         list.draw_indexed_indirect(args, args_off);
                     } else {
@@ -1689,7 +1712,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
             }
             let drawn = match (plan, batch) {
-                (_, Some(_)) | (None, _) => true,
+                (_, Some((_, _, _, _, split))) => !late || split,
+                (None, _) => true,
                 (Some(Culling::Plain), _) => !late,
                 (Some(Culling::Indirect(_, step, _)), _) => late || *step != Step::Late,
                 (Some(Culling::Chunks(c)), _) => c.iter().any(|i| i.is_some() == late),
@@ -1830,7 +1854,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         key.depth_mode = DepthMode::Compare(rhi::Compare::Equal, false);
                     }
                     key.wireframe = targets.draw_mode == DrawMode::Wireframe;
-                    list.set_pipeline(pipelines.get(device, program, &key)?);
+                    key.alpha_to_coverage = targets.samples > 1;
+                    list.set_pipeline(pipelines.main_pipeline(device, program, &key, targets.samples)?);
                     let mb = &materials[&mat_key];
                     let [clamped, compare, point] =
                         [programs.samplers.clamped, programs.samplers.compare, programs.samplers.point];
@@ -1997,21 +2022,23 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     if eq {
                         let mut pkey = p.key;
                         pkey.depth_mode = DepthMode::Compare(rhi::Compare::Equal, false);
-                        list.set_pipeline(pipelines.get(device, &p.program.program, &pkey)?);
+                        list.set_pipeline(pipelines.main_pipeline(
+                            device,
+                            &p.program.program,
+                            &pkey,
+                            targets.samples,
+                        )?);
                     } else {
-                        list.set_pipeline(pipelines.get(device, &p.program.program, &p.key)?);
+                        list.set_pipeline(pipelines.main_pipeline(
+                            device,
+                            &p.program.program,
+                            &p.key,
+                            targets.samples,
+                        )?);
                     }
                     list.set_stencil_reference(p.stencil);
-                    if let Some((visible, args)) = batch {
-                        let ir = r.instances.as_ref().expect("chunk");
-                        let (vb_off, args_off) = if ir.lod_count > 1 {
-                            (
-                                ir.lod as u64 * ir.total as u64 * std::mem::size_of::<InstanceData>() as u64,
-                                ir.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE,
-                            )
-                        } else {
-                            (0, if late { RECORD } else { 0 })
-                        };
+                    if let Some((visible, args, vb_off, args_off, _)) = batch {
+                        let args_off = args_off + if late { RECORD } else { 0 };
                         list.set_vertex_buffer(1, visible, vb_off);
                         list.draw_indexed_indirect(args, args_off);
                     } else {
@@ -2106,9 +2133,9 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 if eq {
                     key.depth_mode = DepthMode::Compare(rhi::Compare::Equal, false);
                 }
-                key.alpha_to_coverage = !in_gbuf && it.mat.blend_mode == 1 && targets.samples > 1;
+                key.alpha_to_coverage = !in_gbuf && targets.samples > 1;
                 key.wireframe = targets.draw_mode == DrawMode::Wireframe;
-                list.set_pipeline(pipelines.get(device, program, &key)?);
+                list.set_pipeline(pipelines.main_pipeline(device, program, &key, targets.samples)?);
                 let mb = &materials[&mat_key];
                 let [clamped, compare, point] =
                     [programs.samplers.clamped, programs.samplers.compare, programs.samplers.point];
@@ -2215,11 +2242,10 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     } else if eq {
                         key.depth_mode = DepthMode::Compare(rhi::Compare::Equal, false);
                     }
-                    key.alpha_to_coverage =
-                        !in_gbuf && !transparent_pass && it.mat.blend_mode == 1 && targets.samples > 1;
+                    key.alpha_to_coverage = !in_gbuf && !transparent_pass && targets.samples > 1;
                     key.wireframe = targets.draw_mode == DrawMode::Wireframe;
                 }
-                list.set_pipeline(pipelines.get(device, program, &key)?);
+                list.set_pipeline(pipelines.main_pipeline(device, program, &key, targets.samples)?);
             }
             if rebind {
                 bound_lm_atlas = lm_atlas_ptr;
@@ -2251,6 +2277,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             if use_uv1 {
                 o.lightmap_st = [1.0, 1.0, 0.0, 0.0];
             }
+            r.set_impostor(&mut o);
             list.set_constants(1, bytemuck::bytes_of(&o))?;
             if pool {
                 // The first of pooled runs: its state is bound, its draw waits for the next runs.
@@ -2300,22 +2327,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
                 list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
             }
-            if let Some((visible, args)) = batch {
-                // A big batch: all its instances culled on the GPU (single-LOD occlusion or multi-LOD buckets).
-                let c = r.instances.as_ref().expect("chunk");
-                let (vb_off, args_off) = if c.lod_count > 1 {
-                    let off = if device.supports_indirect_first_instance() {
-                        0
-                    } else {
-                        c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64
-                    };
-                    (off, c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE)
-                } else {
-                    (0, if late { RECORD } else { 0 })
-                };
+            if let Some((visible, args, vb_off, args_off, _)) = batch {
+                let args_off = args_off + if late { RECORD } else { 0 };
                 list.set_vertex_buffer(1, visible, vb_off);
                 list.draw_indexed_indirect(args, args_off);
                 if plan.is_none() {
+                    let c = r.instances.as_ref().expect("chunk");
                     let count: i32 = if c.lod == 0 {
                         run.iter().filter_map(|it| draws[it.rec].r.instances.as_ref()).map(|c| c.count as i32).sum()
                     } else {
@@ -2723,7 +2740,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                             set_main_targets::<B>(list, targets);
                             list.set_resources(&binds)?;
                         }
-                        list.set_pipeline(pipelines.get(device, &p.program.program, &p.key)?);
+                        list.set_pipeline(pipelines.main_pipeline(
+                            device,
+                            &p.program.program,
+                            &p.key,
+                            targets.samples,
+                        )?);
                         list.set_stencil_reference(p.stencil);
                         if r.instances.is_some() {
                             draw_list.chunk_runs(run.iter().map(|it| draws[it.rec].slot as usize), &mut chunk_runs);
@@ -2776,7 +2798,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         key.blend = Blend::Alpha;
                         key.depth_mode = DepthMode::Test;
                     }
-                    list.set_pipeline(pipelines.get(device, program, &key)?);
+                    key.alpha_to_coverage = targets.samples > 1 && !transparent_pass;
+                    list.set_pipeline(pipelines.main_pipeline(device, program, &key, targets.samples)?);
                 }
                 if rebind {
                     bound_lm_atlas = lm_atlas_ptr;

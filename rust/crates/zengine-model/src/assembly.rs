@@ -58,6 +58,9 @@ pub struct Assembly {
     mates: BTreeMap<String, Mate>,
     /// Refuse to discard manual mesh edits during a later generator rebuild.
     edited: BTreeSet<String>,
+    /// Replay semantic, part-local edits in order on fresh generator output.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    edits: BTreeMap<String, Vec<RecipeStep>>,
 }
 
 impl Assembly {
@@ -68,6 +71,7 @@ impl Assembly {
             && self.mounts.is_empty()
             && self.mates.is_empty()
             && self.edited.is_empty()
+            && self.edits.is_empty()
     }
 
     fn linked(&self, part: &str) -> bool {
@@ -90,7 +94,7 @@ pub fn describe(doc: &ModelDocument) -> Result<Value> {
     }
     Ok(json!({"parameters":plan.env.describe(),"formulas":state.parameters,"mounts":mounts,"mates":state.mates,
         "instances":state.instances,"generators":state.definitions,"order":plan.order,"dependencies":plan.dependencies,
-        "edited":state.edited}))
+        "edited":state.edited, "edits":state.edits}))
 }
 
 fn checked_name(name: &str) -> Result<()> {
@@ -150,6 +154,7 @@ pub(crate) fn change(doc: &mut ModelDocument, op: &RecipeStep) -> Result<&'stati
             state.instances.remove(part);
             state.definitions.remove(part);
             state.edited.remove(part);
+            state.edits.remove(part);
             doc.designs.stacks.remove(part);
             doc.designs.sketches.remove(part);
             Ok("detach")
@@ -262,7 +267,7 @@ pub(crate) fn execute(doc: &mut ModelDocument, index: usize, step: &RecipeStep) 
         }
         _ => {}
     }
-    let changes = graph::propagate(doc, &mut next, edited)?;
+    let changes = graph::propagate(doc, &mut next, edited, Some(step))?;
     if !changes.is_empty() {
         report.details.insert("updated_parts".into(), changes.len());
         report.updated_parts = changes;
@@ -283,7 +288,7 @@ impl BeforeEdit {
     }
     pub fn propagate(self, doc: &mut ModelDocument) -> Result<()> {
         if let Some(previous) = self.0
-            && let Err(e) = graph::propagate(&previous, doc, None)
+            && let Err(e) = graph::propagate(&previous, doc, None, None)
         {
             *doc = previous;
             return Err(e);

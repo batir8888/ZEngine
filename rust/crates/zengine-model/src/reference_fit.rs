@@ -107,6 +107,8 @@ pub struct Request {
     smooth_steps: u32,
     #[serde(default = "enabled")]
     align: bool,
+    #[serde(default = "enabled")]
+    avoid_intersections: bool,
     #[serde(default)]
     focus: Option<([f32; 3], [f32; 3])>,
     targets: Vec<Target>,
@@ -204,11 +206,22 @@ impl Request {
         let mut parts = Vec::new();
         let mut moved = 0;
         let mut images = render.then(|| display::Sheet::new(views, self.tile_size));
+        let mut obstacles = std::collections::BTreeMap::new();
+        if self.avoid_intersections && self.iterations > 0 && doc.parts.len() > 1 {
+            for part in &doc.parts {
+                if part.visible
+                    && matches!(part.role, crate::document::PartRole::Main | crate::document::PartRole::Lowpoly)
+                {
+                    let mesh = doc.world_mesh(part, true);
+                    obstacles.insert(part.name.clone(), crate::bmesh_bvh::TriBvh::build(&mesh));
+                }
+            }
+        }
         for target in &self.targets {
             if !targets.insert(&target.part) || target.views.is_empty() {
                 return Err(ModelError::invalid("each fit target needs a unique part and at least one view"));
             }
-            let (edit, info) = solve::run(self, doc, root, target, images.as_mut())?;
+            let (edit, info) = solve::run(self, doc, root, target, images.as_mut(), &mut obstacles)?;
             moved += edit.positions.len();
             parts.push(edit);
             report.push(info);

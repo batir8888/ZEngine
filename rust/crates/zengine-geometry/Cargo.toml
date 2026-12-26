@@ -1,0 +1,17 @@
+[package]
+name = "zengine-geometry"
+description = "Polygon mesh topology, spatial indexing, selection, editing and UV unwrapping."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-assets = { workspace = true, features = ["recipe-schema"] }
+serde.workspace = true
+schemars.workspace = true
+rayon.workspace = true
+smallvec.workspace = true
+rustc-hash.workspace = true

@@ -1,4 +1,4 @@
-use zengine_math::Vec3;
+use zengine_math::{Vec2, Vec3};
 use zengine_model::bmesh::{BMesh, MorphTarget};
 use zengine_model::bmesh_bvh::TriBvh;
 use zengine_model::primitives::{self, CapMode};
@@ -218,31 +218,89 @@ fn quad_remesh_deterministic() {
 }
 
 #[test]
-fn quad_remesh_rejects_open_mesh_and_rig_morph_multires() {
-    // Open mesh (plane) must fail with "closed mesh required".
-    let plane = primitives::plane(1.0, 1.0, 2, 2, Vec3::ZERO);
-    let err = quad_remesh(&plane, &QuadRemeshOpts::default()).unwrap_err();
-    assert!(err.to_string().contains("closed mesh required"), "unexpected error: {err}");
+fn quad_remesh_open_sheet_keeps_boundary_winding_and_both_uv_channels() {
+    let mut plane = primitives::plane(1., 1., 2, 2, -Vec3::UP);
+    for f in plane.face_ids().collect::<Vec<_>>() {
+        let right = plane.face_center(f).x > 0.;
+        let face = plane.face_mut(f).unwrap();
+        face.material = u16::from(right);
+        for l in &mut face.loops {
+            l.uv1 = Vec2::new(l.uv.y, l.uv.x);
+            if right {
+                l.uv.x += 1.;
+            }
+        }
+    }
+    let out = quad_remesh(&plane, &QuadRemeshOpts::default()).unwrap();
+    let info = out.describe();
+    assert_eq!(info.faces, info.quads);
+    assert!(info.faces > plane.face_count());
+    assert_eq!(info.non_manifold_edges, 0);
+    assert_eq!(info.material_slots, [0, 1]);
+    let mut length = 0.;
+    for e in out.edge_ids().filter(|&e| out.is_boundary_edge(e)) {
+        length += out.edge_length(e);
+    }
+    assert!((length - 4.).abs() < 1e-4);
+    assert!(out.edge_ids().any(|e| out.edge(e).unwrap().seam));
+    for f in out.face_ids() {
+        assert!(out.face_normal(f).y > 0.99);
+        let face = out.face(f).unwrap();
+        for (&v, l) in face.verts.iter().zip(&face.loops) {
+            let p = out.pos(v);
+            assert!((l.uv.x - (p.x + 0.5 + f32::from(face.material))).abs() < 1e-4);
+            assert!((l.uv1.x - (p.z + 0.5)).abs() < 1e-4);
+            assert!((l.uv1.y - (p.x + 0.5)).abs() < 1e-4);
+        }
+    }
+}
 
-    // Morph target rejection in recipe.
-    let mut doc = ModelDocument::new("morph_test");
-    let mut part = ModelPart::new("body", primitives::cube(Vec3::ONE, Vec3::ZERO, 1));
-    part.mesh.morphs.push(MorphTarget { name: "smile".into(), ..Default::default() });
-    doc.parts.push(part);
-    let step = RecipeStep::QuadRemesh { part: Some("body".into()), opts: QuadRemeshOpts::default() };
-    let err = execute_step(&mut doc, 0, &step).unwrap_err();
-    assert!(err.to_string().contains("morph"), "unexpected error: {err}");
+#[test]
+fn quad_remesh_open_triangle_patch_keeps_the_hole() {
+    let mut sheet = primitives::plane(1., 1., 3, 3, Vec3::ZERO);
+    let center = sheet.face_ids().find(|&f| sheet.face_center(f).length() < 1e-5).unwrap();
+    sheet.remove_face(center);
+    ops::triangulate_faces(&mut sheet, &[]);
+    let out = quad_remesh(&sheet, &QuadRemeshOpts::default()).unwrap();
+    assert_eq!(out.describe().quads, out.face_count());
+    assert_eq!(out.describe().non_manifold_edges, 0);
+    let area: f32 = out.face_ids().map(|f| out.face_area(f)).sum();
+    assert!((area - 8. / 9.).abs() < 1e-4);
+    assert!(TriBvh::build(&out).closest_point(Vec3::ZERO).unwrap().dist_sq > 0.02);
+}
 
-    // Skin weights rejection in recipe.
-    let mut doc_w = ModelDocument::new("weight_test");
-    let mut part_w = ModelPart::new("body", primitives::cube(Vec3::ONE, Vec3::ZERO, 1));
-    let first_v = part_w.mesh.vert_ids().next().unwrap();
-    part_w.mesh.vert_mut(first_v).unwrap().weights.push((0, 1.0));
-    doc_w.parts.push(part_w);
-    let err = execute_step(&mut doc_w, 0, &step).unwrap_err();
-    assert!(err.to_string().contains("skin weights"), "unexpected error: {err}");
+#[test]
+fn quad_remesh_recipe_transfers_skin_and_sparse_morphs_on_solids_and_sheets() {
+    for mut mesh in [primitives::cube(Vec3::ONE, Vec3::ZERO, 1), primitives::plane(1., 1., 1, 1, Vec3::ZERO)] {
+        let mut morph = MorphTarget { name: "stretch".into(), default_weight: 0.25, ..Default::default() };
+        for v in mesh.vert_ids().collect::<Vec<_>>() {
+            let x = mesh.pos(v).x + 0.5;
+            mesh.vert_mut(v).unwrap().weights.push((u16::from(x > 0.), 1.));
+            if x > 0. {
+                morph.deltas.insert(v, Vec3::UP * 0.2);
+            }
+        }
+        mesh.morphs.push(morph);
+        let mut doc = ModelDocument::new("rig_test");
+        doc.parts.push(ModelPart::new("body", mesh));
+        let step = RecipeStep::QuadRemesh { part: Some("body".into()), opts: QuadRemeshOpts::default() };
+        execute_step(&mut doc, 0, &step).unwrap();
+        let out = &doc.parts[0].mesh;
+        assert_eq!(out.morphs[0].name, "stretch");
+        assert_eq!(out.morphs[0].default_weight, 0.25);
+        for v in out.vert_ids() {
+            let x = out.pos(v).x + 0.5;
+            let weights = &out.vert(v).unwrap().weights;
+            let w = weights.iter().find(|w| w.0 == 1).map_or(0., |w| w.1);
+            assert!((x - w).abs() < 1e-4);
+            let delta = out.morphs[0].deltas.get(&v).copied().unwrap_or_default();
+            assert!((delta - Vec3::UP * (x * 0.2)).length() < 1e-4);
+        }
+    }
+}
 
-    // Multires modifier rejection in recipe.
+#[test]
+fn quad_remesh_rejects_unbaked_multires() {
     let recipe_m: Recipe = serde_json::from_value(serde_json::json!({
         "name": "multires_test",
         "steps": [

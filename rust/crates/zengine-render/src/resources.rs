@@ -303,18 +303,19 @@ pub fn vertex_bytes(vertices: &[Vertex]) -> Vec<u8> {
 /// The skin stream of a skinned mesh (28 bytes a vertex: four joint indices, four weights, the second UV set or the
 /// first when it has none) and the joints its vertices reference; None for a mesh without skin data for every vertex.
 /// Bytes a vertex of [`mesh_skin_bytes`].
-pub const SKIN_STRIDE: u32 = 28;
+pub use rhi::SKIN_STRIDE;
 
 pub fn mesh_skin_bytes(mesh: &Mesh) -> Option<(Vec<u8>, u32)> {
     if !mesh.is_skinned() || mesh.skin.len() != mesh.vertices.len() {
         return None;
     }
     let joints = mesh.skin.iter().flat_map(|w| w.joints).max().map_or(0, |j| j as u32 + 1);
-    let uv1 = mesh.uv1.len() == mesh.vertices.len();
+    let material_uvs = mesh.material_uvs();
+    let uv1 = material_uvs.len() == mesh.vertices.len();
     let mut s = Vec::with_capacity(mesh.skin.len() * SKIN_STRIDE as usize);
     for (i, w) in mesh.skin.iter().enumerate() {
         s.extend_from_slice(&w.joints);
-        let uv = if uv1 { mesh.uv1[i] } else { mesh.vertices[i].uv };
+        let uv = if uv1 { material_uvs[i] } else { mesh.vertices[i].uv };
         for f in w.weights.into_iter().chain([uv.x, uv.y]) {
             s.extend_from_slice(&f.to_le_bytes());
         }

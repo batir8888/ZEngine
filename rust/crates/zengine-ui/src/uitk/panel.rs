@@ -298,7 +298,9 @@ impl PanelInner {
     /// Logical pixels.
     pub fn set_size(&self, w: f32, h: f32) {
         self.st.borrow_mut().size = Vec2::new(w, h);
-        self.root.set_inline_style(&format!("width: {}px; height: {}px", fmt_g(w as f64), fmt_g(h as f64)));
+        // The document owns the remaining inline declarations, including layout and background.
+        self.root.set_style("width", &format!("{}px", fmt_g(w as f64)));
+        self.root.set_style("height", &format!("{}px", fmt_g(h as f64)));
         self.overlay.set_inline_style(&format!(
             "position: absolute; left: 0; top: 0; width: {}px; height: {}px",
             fmt_g(w as f64),

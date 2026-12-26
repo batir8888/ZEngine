@@ -399,7 +399,7 @@ namespace ZEngine
 
     // Default: of a camera, the project's setting; of the project, SMAA on automatically lit 3D cameras. TAA is
     // FSR 3.1 at full resolution (WebGL 2 draws SMAA instead).
-    public enum AntiAliasingMode { Default = 0, Off = 1, FXAA = 2, SMAA = 3, TAA = 4, FastTAA = 5 }
+    public enum AntiAliasingMode { Default = 0, Off = 1, FXAA = 2, SMAA = 3, TAA = 4, FastTAA = 5, MSAA4x = 6 }
 
     // Rectangle and Disc are area lights: baked only (lightmaps and probes), as in Unity's built-in pipeline.
     public enum LightType { Directional = 0, Point = 1, Spot = 2, Rectangle = 3, Disc = 4 }

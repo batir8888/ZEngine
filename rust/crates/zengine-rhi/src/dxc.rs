@@ -132,7 +132,17 @@ pub fn compile_reflect(source: &str, entry: &str, stage: Stage, defines: &[Strin
 
 /// A compute kernel with ray queries to SPIR-V (Vulkan 1.2, SPV_KHR_ray_query).
 pub fn compile_ray_query(source: &str, entry: &str, defines: &[String]) -> Result<Vec<u32>, String> {
-    compile_args(source, entry, Stage::Compute, defines, &[], "vulkan1.2")
+    compile_ray_query_stage(source, entry, Stage::Compute, defines)
+}
+
+/// Inline ray queries are legal in graphics as well as compute stages and require the Vulkan 1.2 target.
+pub fn compile_ray_query_stage(
+    source: &str,
+    entry: &str,
+    stage: Stage,
+    defines: &[String],
+) -> Result<Vec<u32>, String> {
+    compile_args(source, entry, stage, defines, &[], "vulkan1.2")
 }
 
 /// A compute kernel to DXIL (shader model 6.5: ray queries), with DXC's listing (its resource binding table).

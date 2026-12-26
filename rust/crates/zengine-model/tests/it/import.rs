@@ -21,6 +21,71 @@ fn roundtrip(doc: &ModelDocument) -> ModelDocument {
     editable
 }
 #[test]
+fn reconstructed_quads_keep_authored_normals_and_dissolved_diagonal_until_edited() {
+    use zengine_assets::{Mesh, Vertex};
+    use zengine_math::Vec3;
+    use zengine_model::{ModelPart, rig::bmesh_from_render_meshes};
+
+    // The 0–2 diagonal is longer, so a fresh triangulation would swap it.
+    let points = [Vec3::ZERO, Vec3::UP, Vec3::new(1.2, 1., 0.), Vec3::RIGHT];
+    let normal = Vec3::new(0.6, 0., -0.8);
+    let mesh = Mesh {
+        vertices: points.into_iter().map(|position| Vertex { position, normal, ..Default::default() }).collect(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        ..Default::default()
+    };
+    for recover in [true, false] {
+        let editable = bmesh_from_render_meshes(&[(0, &mesh)], 1e-6, recover);
+        assert_eq!(editable.describe().quads, usize::from(recover));
+        let mut doc = ModelDocument::new("authored");
+        doc.parts.push(ModelPart::new("panel", editable));
+        let mut loaded = roundtrip(&doc);
+        let part = &mut loaded.parts[0].mesh;
+        let rebuilt = part.to_single_mesh("panel", 30.);
+        assert_eq!(rebuilt.indices.len(), 6);
+        for tri in rebuilt.indices.as_chunks::<3>().0 {
+            for corner in [points[0], points[2]] {
+                assert!(tri.iter().any(|&v| rebuilt.vertices[v as usize].position == corner));
+            }
+        }
+        assert!(rebuilt.vertices.iter().all(|v| (v.normal - normal).length() < 1e-6));
+        let first = part.vert_ids().next().unwrap();
+        part.vert_mut(first).unwrap().pos.z += 0.1;
+        assert!(part.to_single_mesh("edited", 30.).vertices.iter().all(|v| v.normal.x.abs() < 0.2));
+    }
+}
+
+#[test]
+fn reconstruction_keeps_coincident_vertices_with_different_deformations() {
+    use zengine_assets::{BlendShape, Mesh, SkinWeight, Vertex};
+    use zengine_math::Vec3;
+    use zengine_model::rig::bmesh_from_render_meshes;
+
+    let mut mesh = Mesh {
+        vertices: [Vec3::ZERO, Vec3::UP, Vec3::RIGHT, Vec3::ZERO, Vec3::UP, -Vec3::RIGHT]
+            .into_iter()
+            .map(|position| Vertex { position, ..Default::default() })
+            .collect(),
+        indices: vec![0, 1, 2, 4, 3, 5],
+        skin: vec![SkinWeight { joints: [0; 4], weights: [1., 0., 0., 0.] }; 6],
+        blend_shapes: vec![BlendShape {
+            name: "Blink".into(),
+            vertices: vec![3],
+            positions: vec![Vec3::UP],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    mesh.skin[4].joints[0] = 2;
+    let editable = bmesh_from_render_meshes(&[(0, &mesh)], 1e-6, true);
+    assert_eq!(editable.vert_count(), 6);
+    assert_eq!(editable.morphs[0].deltas.len(), 1);
+    let restored = editable.to_single_mesh("deformed", 30.);
+    assert_eq!(restored.skin.iter().filter(|w| w.joints[0] == 2).count(), 1);
+    assert_eq!(restored.skin[restored.indices[3] as usize], mesh.skin[4]);
+}
+
+#[test]
 fn editable_glb_keeps_skin_lods_clips_drivers_and_all_channel_maps() {
     let mut doc = rig();
     let paint=serde_json::from_value(json!({"op":"pbr_paint","part":"Sleeve","size":64,"points":[[0,0,-0.2]],"radius":0.4,

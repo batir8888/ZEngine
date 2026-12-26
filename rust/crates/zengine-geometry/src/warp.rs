@@ -64,7 +64,7 @@ fn coefficients(points: &[(Vec3, Vec3)], radius: f32) -> Result<Vec<[f64; 3]>> {
     Ok(out)
 }
 
-pub(crate) fn warp(
+pub fn warp(
     mesh: &mut BMesh,
     controls: &[Control],
     radius: f32,

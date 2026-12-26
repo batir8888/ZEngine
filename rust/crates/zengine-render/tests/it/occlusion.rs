@@ -518,3 +518,40 @@ ENDHLSL
     assert!(seen > 1000, "{seen} pixels show the wall");
     assert!(lab.r.shader_error("Assets/G.shader").is_empty(), "{}", lab.r.shader_error("Assets/G.shader"));
 }
+
+#[test]
+fn multi_lod_hiz_packs_early_and_late_instances_in_each_bucket() {
+    use zengine_scene::InstanceLod;
+
+    let Some(mut lab) = Lab::new() else { return };
+    let wall = big_wall(&mut lab.scene);
+    // Two instances in front of the wall, two behind it and one beyond the last LOD.
+    let mut matrices = vec![
+        Mat4::from_translation(Vec3::new(-4.0, 2.0, -2.0)),
+        Mat4::from_translation(Vec3::new(-2.0, 2.0, 2.0)),
+        Mat4::from_translation(Vec3::new(4.0, 2.0, -1.0)),
+        Mat4::from_translation(Vec3::new(8.0, 2.0, 1.0)),
+        Mat4::from_translation(Vec3::new(24.0, 2.0, 0.0)),
+    ];
+    matrices.resize(2048, Mat4::from_translation(Vec3::new(-20.0, 0.0, 0.0)));
+    let lods = [("Red", 5.0), ("Blue", 8.0), ("Green", 14.0), ("Red", 20.0)]
+        .into_iter()
+        .map(|(color, max_distance)| InstanceLod {
+            material: format!("builtin:{color}"),
+            max_distance,
+            ..Default::default()
+        })
+        .collect();
+    lab.scene.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Default".into(),
+        lods,
+        matrices,
+        ..Default::default()
+    }]);
+    assert_eq!(lab.frame(FRONT).0, OcclusionCounts { early: 0, late: 5 });
+    assert_eq!(lab.settle(FRONT), OcclusionCounts { early: 3, late: 0 });
+    lab.scene.transform_mut(wall).local_position.y = -200.0;
+    assert_eq!(lab.frame(FRONT).0, OcclusionCounts { early: 2, late: 2 });
+    assert_eq!(lab.frame(FRONT).0, OcclusionCounts { early: 4, late: 0 });
+}

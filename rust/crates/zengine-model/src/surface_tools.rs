@@ -215,7 +215,18 @@ pub(crate) fn resample(
     morphs: bool,
     limit: Option<f32>,
 ) -> Result<()> {
-    let bvh = TriBvh::build(src);
+    resample_with_bvh(src, &TriBvh::build(src), dst, offset, skin, morphs, limit)
+}
+
+pub(crate) fn resample_with_bvh(
+    src: &BMesh,
+    bvh: &TriBvh,
+    dst: &mut BMesh,
+    offset: Option<f32>,
+    skin: bool,
+    morphs: bool,
+    limit: Option<f32>,
+) -> Result<()> {
     if bvh.is_empty() || limit.is_some_and(|x| x <= 0. || !x.is_finite()) {
         return Err(ModelError::invalid("empty transfer source or invalid max_distance"));
     }

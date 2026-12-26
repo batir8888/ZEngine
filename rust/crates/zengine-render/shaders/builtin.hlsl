@@ -66,7 +66,7 @@ struct VSOut {
     float3 wpos : TEXCOORD0;
     float3 nrm : TEXCOORD1;
     float2 uv : TEXCOORD2;
-    float2 uv2 : TEXCOORD3;   // lightmap (lightmapped draws), else the second UV set (uv of meshes without one)
+    float4 uv2 : TEXCOORD3;   // XY atlas, ZW independent material UV1 (UV0 when missing)
 #ifdef ZENGINE_BINDLESS
     nointerpolation uint matId : TEXCOORD4;
     nointerpolation uint lmTex : TEXCOORD5;
@@ -87,7 +87,7 @@ VSOut VSMesh(VSIn i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, (float3x3)worldInvT);
     o.uv = i.uv;
-    o.uv2 = i.uv;
+    o.uv2 = i.uv.xyxy;
 #ifdef ZENGINE_BINDLESS
     o.matId = 0u;
     o.lmTex = 0xffffffffu;
@@ -99,7 +99,7 @@ VSOut VSMesh(VSIn i) {
 
 // Lightmapped static objects: the lightmap UVs come as a second stream.
 struct VSInLM {
-    float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; float2 uv2 : TEXCOORD1; float4 tan : TANGENT0;
+    float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; float4 uv2 : TEXCOORD1; float4 tan : TANGENT0;
 };
 VSOut VSMeshLM(VSInLM i) {
     VSOut o;
@@ -108,7 +108,7 @@ VSOut VSMeshLM(VSInLM i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, (float3x3)worldInvT);
     o.uv = i.uv;
-    o.uv2 = i.uv2 * lightmapST.xy + lightmapST.zw;
+    o.uv2 = float4(i.uv2.xy * lightmapST.xy + lightmapST.zw, i.uv2.zw);
 #ifdef ZENGINE_BINDLESS
     o.matId = 0u;
     o.lmTex = 0xffffffffu;
@@ -126,16 +126,43 @@ struct VSInInst {
     float4 n0 : INSTNORMAL0; float4 n1 : INSTNORMAL1; float4 n2 : INSTNORMAL2;
     float4 tan : TANGENT0;
 };
+// Match zengine-model's hemi_octahedral_dir and rasterize_ortho_dir in object space.
+// Using the camera in local space keeps rotated and non-uniformly scaled instances independent.
+void FaceOctahedralAtlas(inout VSInInst i, float4x4 w, float3x3 n) {
+    float3 pivot = lightmapST.xyz;
+    uint dims = (uint)lightmapST.w;
+    float2 grid = float2(dims & 255u, dims >> 8u);
+    float3 toEye = mul(n, cameraPos.xyz - mul(float4(pivot, 1.0), w).xyz);
+    float3 dir = dot(toEye, toEye) > 1e-12 ? normalize(toEye) : float3(0, 0, 1);
+    float2 p = dir.xz / max(abs(dir.x) + max(dir.y, 0.0) + abs(dir.z), 1e-6);
+    float2 oct = saturate(float2(p.x + p.y, p.x - p.y) * 0.5 + 0.5);
+    float2 cell = min(floor(oct * grid), grid - 1.0);
+    // The static fallback is +Z. Preserve the half-texel inset of the baked UVs.
+    i.uv += (cell - float2(grid.x - 1.0, 0.0)) / grid;
+    // The baker changes its up reference near the pole, using the *cell centre* direction.
+    float2 q = (cell + 0.5) * 2.0 / grid - 1.0;
+    float2 xz = float2(q.x + q.y, q.x - q.y) * 0.5;
+    float y = 1.0 - abs(xz.x) - abs(xz.y);
+    bool top = y > 0.95 * sqrt(dot(xz, xz) + y * y) || abs(dir.y) > 0.99999;
+    float3 upRef = top ? float3(0, 0, 1) : float3(0, 1, 0);
+    float3 right = normalize(cross(upRef, dir));
+    float3 up = cross(dir, right);
+    float2 corner = i.pos.xy - pivot.xy;
+    i.pos = pivot + right * corner.x + up * corner.y;
+    i.nrm = dir;
+    i.tan.xyz = right;
+}
 VSOut VSMeshInst(VSInInst i) {
     VSOut o;
     float4x4 w = float4x4(i.w0, i.w1, i.w2, i.w3);
     float3x3 n = float3x3(i.n0.xyz, i.n1.xyz, i.n2.xyz);
+    if (lodFade.w < 0.0) FaceOctahedralAtlas(i, w, n);
     float4 wp = mul(float4(i.pos, 1.0), w);
     o.wpos = wp.xyz;
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, n);
     o.uv = i.uv;
-    o.uv2 = i.uv;
+    o.uv2 = i.uv.xyxy;
 #ifdef ZENGINE_BINDLESS
     o.matId = asuint(i.n0.w);
     o.lmTex = 0xffffffffu;
@@ -155,7 +182,7 @@ VSOut VSMeshInst(VSInInst i) {
 // Instanced lightmapped meshes: per-vertex uv2 stream + per-instance transform, lightmap ST (and bindless ids).
 struct VSInLMInst {
     float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;
-    float2 uv2 : TEXCOORD1;
+    float4 uv2 : TEXCOORD1;
     float4 w0 : INSTWORLD0; float4 w1 : INSTWORLD1; float4 w2 : INSTWORLD2; float4 w3 : INSTWORLD3;
     float4 n0 : INSTNORMAL0; float4 n1 : INSTNORMAL1; float4 n2 : INSTNORMAL2;
     float4 lmSt : INSTLMST0;
@@ -170,7 +197,7 @@ VSOut VSMeshLMInst(VSInLMInst i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, n);
     o.uv = i.uv;
-    o.uv2 = i.uv2 * i.lmSt.xy + i.lmSt.zw;
+    o.uv2 = float4(i.uv2.xy * i.lmSt.xy + i.lmSt.zw, i.uv2.zw);
 #ifdef ZENGINE_BINDLESS
     o.matId = asuint(i.n0.w);
     o.lmTex = asuint(i.n1.w);
@@ -194,7 +221,7 @@ VSOut VSSkinned(VSInSkin i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, (float3x3)m);
     o.uv = i.uv;
-    o.uv2 = i.uv1;
+    o.uv2 = i.uv1.xyxy;
 #ifdef ZENGINE_BINDLESS
     o.matId = 0u;
     o.lmTex = 0xffffffffu;
@@ -215,11 +242,10 @@ float3 DecodeNormal(float2 f) {
 }
 
 // The texture coordinates of a map (misc2.z bit: 1 albedo, 2 normal, 4 metallic/roughness, 8 occlusion, 16 emission,
-// 32 the detail maps): the second set when the material asks for it, never on lightmapped draws (their uv2 is the
-// lightmap's).
+// 32 the detail maps): the second set when the material asks for it, independent of atlas UVs.
 float2 MapUvWith(VSOut i, uint bit, float mapUvBits, float4 matTiling) {
-    uint maps = lodFade.w > 0.5 ? 0u : (uint)(mapUvBits + 0.5);
-    float2 uv = (maps & bit) != 0u ? i.uv2 : i.uv;
+    uint maps = (uint)(mapUvBits + 0.5);
+    float2 uv = (maps & bit) != 0u ? i.uv2.zw : i.uv;
     return uv * (bit == 32u ? matTiling.zw : matTiling.xy);
 }
 
@@ -305,7 +331,7 @@ void ZEngineArtLight(int index, float3 wpos, float3 N, float3 V, float3 T, float
 float3 ZEngineArt(VSOut i, float3 N, float3 albedo, float rough, float3 ambientLight,
                   float4 ramp, float4 ink, float4 lobe, float4 sheen, out float3 indirect) {
     float3 V = normalize(cameraPos.xyz - i.wpos);
-    float3 grain = ZEngineGrain(i.wpos, N, lobe.w > 0.5 ? i.uv2 : i.uv, lobe.z);
+    float3 grain = ZEngineGrain(i.wpos, N, lobe.w > 0.5 ? i.uv2.zw : i.uv, lobe.z);
     float3 diffuse = 0, spec = 0;
     float3 wpos = i.wpos;
     #define ZENGINE_ART_LIGHT(k) ZEngineArtLight(k, wpos, N, V, grain, rough, ramp, ink, lobe, sheen, diffuse, spec)
@@ -400,8 +426,16 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
             albedo, ZE_SAMPLE(detailAlbedoTex, bm.tex1.y, ZE_UV(32u)).rgb, detailMask
         );
     }
-    if (mMisc2.x > 0.5 && mMisc2.x < 1.5) clip(alpha - mMisc2.y);
+    bool cutout = mMisc2.x > 0.5 && mMisc2.x < 1.5;
     float outAlpha = mMisc2.x > 1.5 ? saturate(alpha) : 1.0;
+    if (cutout) {
+        // Preserve the artist's threshold at half coverage. The hardware turns the
+        // locally linearized edge into a four-sample coverage mask.
+        if (debugParams.y > 0.5)
+            outAlpha = saturate((alpha - mMisc2.y) / max(fwidth(alpha), 1.0 / 255.0) + 0.5);
+        else
+            clip(alpha - mMisc2.y);
+    }
     float3 em = mEmission.rgb;
     if (mMisc5.z > 0.5) em *= ZE_SAMPLE(emissionTex, bm.tex1.x, ZE_UV(16u)).rgb;
     // Scene view draw modes.
@@ -452,10 +486,10 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     // Lightmapped objects take their ambient light from the lightmap, the others from the probes / the scene.
 #ifdef ZENGINE_BINDLESS
     float3 ambientLight = i.lmTex != 0xffffffffu
-        ? ZEngineSampleBindlessProbe(i.lmTex, i.uv2)
-        : (lodFade.w > 0.5 ? lightmapTex.Sample(samProbe, i.uv2).rgb : ZEngineAmbientAt(N, i.wpos));
+        ? ZEngineSampleBindlessProbe(i.lmTex, i.uv2.xy)
+        : (lodFade.w > 0.5 ? lightmapTex.Sample(samProbe, i.uv2.xy).rgb : ZEngineAmbientAt(N, i.wpos));
 #else
-    float3 ambientLight = lodFade.w > 0.5 ? lightmapTex.Sample(samProbe, i.uv2).rgb : ZEngineAmbientAt(N, i.wpos);
+    float3 ambientLight = lodFade.w > 0.5 ? lightmapTex.Sample(samProbe, i.uv2.xy).rgb : ZEngineAmbientAt(N, i.wpos);
 #endif
     float3 indirectLight;
     float specShare;
@@ -628,13 +662,13 @@ ZEngineGBuffer ShadeMeshGBuf(VSOut i, bool front) {
     bool isLm = i.lmTex != 0xffffffffu || lodFade.w > 0.5;
     if (isLm) {
         float3 lmAmb = i.lmTex != 0xffffffffu
-            ? ZEngineSampleBindlessProbe(i.lmTex, i.uv2)
-            : lightmapTex.Sample(samProbe, i.uv2).rgb;
+            ? ZEngineSampleBindlessProbe(i.lmTex, i.uv2.xy)
+            : lightmapTex.Sample(samProbe, i.uv2.xy).rgb;
         return ZEnginePackGBufferLightmapped(albedo, ao, N, roughness, saturate(metallic), mMisc.x, lmAmb, receive);
     }
 #else
     if (lodFade.w > 0.5) {
-        float3 lmAmb = lightmapTex.Sample(samProbe, i.uv2).rgb;
+        float3 lmAmb = lightmapTex.Sample(samProbe, i.uv2.xy).rgb;
         return ZEnginePackGBufferLightmapped(albedo, ao, N, roughness, saturate(metallic), mMisc.x, lmAmb, receive);
     }
 #endif

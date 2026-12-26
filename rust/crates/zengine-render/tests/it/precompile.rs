@@ -223,11 +223,21 @@ fn builds_ship_the_variants_their_materials_use() {
         + zengine_render::vfx::VFX_STAGES.len()
         + culling_kernels().len()
         + cascade_kernels().count()
+        + 3 // Deferred lighting and two native MSAA stages
         + zengine_render::renderer::fsr3_kernels().len();
+    // Two RayQuery kernels each ship rtspv, dxil and dxil.txt.
+    let ray_kernels = 2;
+    for entry in ["CSTrace", "CSRenew", "CSTexels", "CSRays"] {
+        let hash = zengine_render::program::shader_hashes::DDGI_HASH;
+        let (source, _) =
+            cascade_kernels().find(|(s, e)| *e == entry && zengine_render::program::source_hash(s) == hash).unwrap();
+        let dxil = zengine_render::program::dxil_cache_file(&source, entry, zengine_render::dxc::Stage::Compute, &[]);
+        assert!(cache.join(dxil.file_name().unwrap()).is_file(), "{entry}");
+    }
     // +5 SPIR-V / +4 DXIL for the always-precompiled builtin:TerrainSplat forward pass (including g-buffer targets).
-    assert_eq!(report.files.len() - dxil(&report.files), stages + 11 * 3 + 2 + 5 + 5 + 1 + 1);
+    assert_eq!(report.files.len() - dxil(&report.files), stages + 2 * ray_kernels + 11 * 3 + 2 + 5 + 5 + 1 + 1);
     // The same stages as DXIL, but for the vertex stages with semantics (11 variants, lightmapped, and TerrainSplat).
-    assert_eq!(dxil(&report.files), stages + 11 * 2 + 2 + 4 + 4 + 1);
+    assert_eq!(dxil(&report.files), stages + ray_kernels + 11 * 2 + 2 + 4 + 4 + 1);
     assert!(report.files.iter().all(|f| f.starts_with(&cache) && f.is_file()));
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(cache.join("variants.json")).unwrap()).unwrap();

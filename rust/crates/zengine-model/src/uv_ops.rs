@@ -15,7 +15,7 @@ use crate::proc_tex::encode_rgba_png;
 use crate::{ModelError, Result};
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UvOpKind {
     /// Stitches split UV coordinates of shared 3D vertices within `max_uv_dist`.
     Stitch {

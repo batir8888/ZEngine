@@ -245,14 +245,15 @@ const MAX_GPU_MORPH_ENTRIES: usize = 1_000_000;
 struct MorphParams {
     vertex_count: u32,
     shape_count: u32,
-    _pad: [u32; 2],
+    defer_normals: u32,
+    _pad: u32,
     weights: [f32; MAX_GPU_MORPH_SHAPES],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct DeformParams {
-    /// `[vertex_count, moves_normals (0/1), in_place (0/1), 0]`.
+    /// `[vertex_count, moves_normals (0/1), in_place (0/1), surface (0: off, 1: start, 2: continue)]`.
     params: [u32; 4],
 }
 
@@ -260,6 +261,7 @@ struct DeformParams {
 struct GpuMorphMesh<B: OwnBackend> {
     base: Arc<B::Buffer>,
     deltas: Option<Arc<B::Buffer>>,
+    adjacency: Option<Arc<B::Buffer>>,
     vertex_count: u32,
     shape_count: u32,
     used: u64,
@@ -300,6 +302,51 @@ struct GpuDeformDispatch<B: OwnBackend> {
     params: DeformParams,
 }
 
+struct GpuNormalDispatch<B: OwnBackend> {
+    adjacency: Arc<B::Buffer>,
+    out: Arc<B::Buffer>,
+    vertex_count: u32,
+}
+
+/// For each vertex, the oriented opposite edge of each incident triangle, in source order.
+/// The prefix contains absolute word offsets into this same array. Ignore malformed triangles as the CPU does.
+fn normal_adjacency(n: usize, indices: &[u32]) -> Option<Vec<u32>> {
+    let count = u32::try_from(n).ok()?;
+    let triangles = indices.as_chunks::<3>().0.iter().filter(|t| t.iter().all(|&i| i < count));
+    let mut next = vec![0u32; n + 1];
+    next[0] = count.checked_add(1)?;
+    for tri in triangles.clone() {
+        for &v in tri {
+            let slot = &mut next[v as usize + 1];
+            *slot = slot.checked_add(2)?;
+        }
+    }
+    for i in 1..=n {
+        next[i] = next[i].checked_add(next[i - 1])?;
+    }
+    let mut data = Vec::with_capacity(next[n] as usize);
+    data.extend_from_slice(&next);
+    data.resize(next[n] as usize, 0);
+    for &[a, b, c] in triangles {
+        for (v, j, k) in [(a, b, c), (b, c, a), (c, a, b)] {
+            let slot = &mut next[v as usize];
+            data[*slot as usize] = j;
+            data[*slot as usize + 1] = k;
+            *slot += 2;
+        }
+    }
+    Some(data)
+}
+
+fn needs_surface_normals(mesh: &zengine_assets::Mesh, defs: &[&zengine_scene::components::VertexDeformer]) -> bool {
+    !crate::program::no_compute() && !mesh.indices.is_empty() && defs.iter().any(|d| !d.moves_normals())
+}
+
+/// Two scratch float4s per vertex after the vertex stream, only for indexed position-only deformation.
+fn deform_size(count: u64, surface: bool) -> u64 {
+    count * (mesh_pool::VERTEX_BYTES + if surface { 32 } else { 0 })
+}
+
 /// Cached per-skinned-renderer bone palette and world bounds keyed by bone transform versions (`G-14.2`).
 pub(super) struct CachedPose<B: OwnBackend> {
     pub(super) mesh: usize,
@@ -336,6 +383,8 @@ pub(super) struct Morphs<B: OwnBackend> {
     pub(super) writes: Vec<(Arc<B::Buffer>, Vec<u8>)>,
     pipeline: Option<B::Pipeline>,
     deform_pipeline: Option<B::Pipeline>,
+    normal_pipeline: Option<B::Pipeline>,
+    normal_dispatches: Vec<GpuNormalDispatch<B>>,
     gpu_meshes: FastMap<(usize, usize), GpuMorphMesh<B>>,
     /// Cached per-shape max vertex position displacement (`sqrt(max_d2)`) per `(mesh_ptr, vcount)` (`G-14.1`).
     shape_max_disp: FastMap<(usize, usize), (Vec<f32>, u64)>,
@@ -356,6 +405,8 @@ impl<B: OwnBackend> Default for Morphs<B> {
             writes: Vec::new(),
             pipeline: None,
             deform_pipeline: None,
+            normal_pipeline: None,
+            normal_dispatches: Vec::new(),
             gpu_meshes: FastMap::default(),
             shape_max_disp: FastMap::default(),
             gpu_deformer_bindings: FastMap::default(),
@@ -373,16 +424,6 @@ impl<B: OwnBackend> Morphs<B> {
             && !mesh.vertices.is_empty()
             && mesh.blend_shapes.len() <= MAX_GPU_MORPH_SHAPES
             && mesh.vertices.len().saturating_mul(mesh.blend_shapes.len()) <= MAX_GPU_MORPH_ENTRIES
-    }
-
-    fn can_gpu_deform(mesh: &zengine_assets::Mesh, deformers: &[&zengine_scene::components::VertexDeformer]) -> bool {
-        if crate::program::no_compute() || mesh.vertices.is_empty() || deformers.is_empty() {
-            return false;
-        }
-        // Position-only deformers on indexed meshes need CPU triangle-area normal recomputation (`auto_normals`);
-        // cloth (`cloth_deformer`) and normal-moving script deformers run 100% on the GPU (`CSDeform`).
-        let needs_auto_normals = !mesh.indices.is_empty() && deformers.iter().any(|d| !d.moves_normals());
-        !needs_auto_normals
     }
 
     fn touch_gpu_caches(&mut self, scene_uid: u64, oid: ObjectId, key: (usize, usize), bindings: [usize; 2]) {
@@ -451,9 +492,29 @@ impl<B: OwnBackend> Morphs<B> {
         self.writes.push((base.clone(), base_bytes));
         let deltas =
             if need_deltas && scount > 0 { Some(self.build_delta_buffer(device, mesh, vcount, scount)?) } else { None };
-        let entry =
-            GpuMorphMesh { base, deltas, vertex_count: vcount as u32, shape_count: scount as u32, used: self.update };
+        let entry = GpuMorphMesh {
+            base,
+            deltas,
+            adjacency: None,
+            vertex_count: vcount as u32,
+            shape_count: scount as u32,
+            used: self.update,
+        };
         Some(self.gpu_meshes.entry(key).or_insert(entry))
+    }
+
+    fn ensure_adjacency(&mut self, device: &B::Device, mesh: &Arc<zengine_assets::Mesh>) -> Option<SharedBuf<B>> {
+        let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
+        let entry = self.gpu_meshes.get_mut(&key)?;
+        if let Some(adjacency) = &entry.adjacency {
+            return Some(adjacency.clone());
+        }
+        let data = normal_adjacency(mesh.vertices.len(), &mesh.indices)?;
+        let bytes = bytemuck::cast_slice(&data);
+        let buffer = Arc::new(device.create_buffer(bytes.len() as u64, BufferUsage::READ).ok()?);
+        self.writes.push((buffer.clone(), bytes.to_vec()));
+        entry.adjacency = Some(buffer.clone());
+        Some(buffer)
     }
 
     fn build_delta_buffer(
@@ -574,11 +635,11 @@ impl<B: OwnBackend> Morphs<B> {
         out: Arc<B::Buffer>,
     ) -> bool {
         let has_weights = weights.iter().any(|&w| w != 0.0);
-        let has_deformers = !deformers.is_empty();
+        let surface = needs_surface_normals(mesh, deformers);
         if has_weights && !Self::can_gpu_morph(mesh, weights) {
             return false;
         }
-        if has_deformers && !Self::can_gpu_deform(mesh, deformers) {
+        if crate::program::no_compute() || mesh.vertices.is_empty() {
             return false;
         }
         let Some(gpu) = self.ensure_gpu_mesh(device, mesh, has_weights) else {
@@ -587,6 +648,12 @@ impl<B: OwnBackend> Morphs<B> {
         let (base, deltas, vertex_count, shape_count) =
             (gpu.base.clone(), gpu.deltas.clone(), gpu.vertex_count, gpu.shape_count);
 
+        let adjacency = if surface {
+            let Some(data) = self.ensure_adjacency(device, mesh) else { return false };
+            Some(data)
+        } else {
+            None
+        };
         // Pre-resolve all deformer buffers before mutating dispatch queues so partial failure falls back cleanly.
         let mut resolved_deformers: SmallVec<[ResolvedDeformer<B>; 2]> = SmallVec::new();
         for (slot, &d) in deformers.iter().enumerate() {
@@ -605,7 +672,8 @@ impl<B: OwnBackend> Morphs<B> {
             let mut params = MorphParams {
                 vertex_count,
                 shape_count: (weights.len() as u32).min(shape_count),
-                _pad: [0; 2],
+                defer_normals: u32::from(surface),
+                _pad: 0,
                 weights: [0.0; MAX_GPU_MORPH_SHAPES],
             };
             for (dst, &w) in params.weights.iter_mut().zip(weights) {
@@ -614,21 +682,36 @@ impl<B: OwnBackend> Morphs<B> {
             self.dispatches.push(GpuMorphDispatch { base: base.clone(), deltas, out: out.clone(), params });
             in_place = true;
         }
-        for (starts, influences, nodes, moves_normals) in resolved_deformers {
+        for (index, (starts, influences, nodes, moves_normals)) in resolved_deformers.into_iter().enumerate() {
+            let phase = if surface { 1 + index as u32 } else { 0 };
             self.deform_dispatches.push(GpuDeformDispatch {
                 base: base.clone(),
                 starts,
                 influences,
                 nodes,
                 out: out.clone(),
-                params: DeformParams { params: [vertex_count, u32::from(moves_normals), u32::from(in_place), 0] },
+                params: DeformParams { params: [vertex_count, u32::from(moves_normals), u32::from(in_place), phase] },
             });
             in_place = true;
+        }
+        if let Some(adjacency) = adjacency {
+            self.normal_dispatches.push(GpuNormalDispatch { adjacency, out, vertex_count });
         }
         true
     }
 
-    /// Uploads any queued CPU vertex/delta/CSR buffers and dispatches queued GPU `CSMorph` & `CSDeform` kernels.
+    fn compute_pipeline(device: &B::Device, entry: &str) -> Result<B::Pipeline, String> {
+        #[cfg(target_os = "emscripten")]
+        let (code, _) = B::compile_stage_hashed(crate::program::shader_hashes::MORPH_HASH, entry, Stage::Compute, &[])?;
+        #[cfg(not(target_os = "emscripten"))]
+        let (code, _) = {
+            let (source, _) = culling_kernels().into_iter().find(|k| k.1 == entry).expect("a morph kernel");
+            B::compile_stage(&source, entry, Stage::Compute, &[])?
+        };
+        device.create_compute_pipeline(&code)
+    }
+
+    /// Upload static mesh and node data, then dispatch morphs, deformers and surface normals in dependency order.
     pub(super) fn flush(&mut self, device: &B::Device, list: &mut B::CommandList) -> Result<(), String> {
         let update = self.update;
         self.gpu_meshes.retain(|_, m| m.used == update);
@@ -640,16 +723,7 @@ impl<B: OwnBackend> Morphs<B> {
         }
         if !self.dispatches.is_empty() {
             if self.pipeline.is_none() {
-                #[cfg(target_os = "emscripten")]
-                let (code, _) =
-                    B::compile_stage_hashed(crate::program::shader_hashes::MORPH_HASH, "CSMorph", Stage::Compute, &[])?;
-                #[cfg(not(target_os = "emscripten"))]
-                let (code, _) = {
-                    let (source, entry) =
-                        culling_kernels().into_iter().find(|k| k.1 == "CSMorph").expect("CSMorph kernel");
-                    B::compile_stage(&source, entry, Stage::Compute, &[])?
-                };
-                self.pipeline = Some(device.create_compute_pipeline(&code)?);
+                self.pipeline = Some(Self::compute_pipeline(device, "CSMorph")?);
             }
             let pipe = self.pipeline.as_ref().expect("made");
             list.set_pipeline(pipe);
@@ -667,20 +741,7 @@ impl<B: OwnBackend> Morphs<B> {
         }
         if !self.deform_dispatches.is_empty() {
             if self.deform_pipeline.is_none() {
-                #[cfg(target_os = "emscripten")]
-                let (code, _) = B::compile_stage_hashed(
-                    crate::program::shader_hashes::MORPH_HASH,
-                    "CSDeform",
-                    Stage::Compute,
-                    &[],
-                )?;
-                #[cfg(not(target_os = "emscripten"))]
-                let (code, _) = {
-                    let (source, entry) =
-                        culling_kernels().into_iter().find(|k| k.1 == "CSDeform").expect("CSDeform kernel");
-                    B::compile_stage(&source, entry, Stage::Compute, &[])?
-                };
-                self.deform_pipeline = Some(device.create_compute_pipeline(&code)?);
+                self.deform_pipeline = Some(Self::compute_pipeline(device, "CSDeform")?);
             }
             let pipe = self.deform_pipeline.as_ref().expect("made");
             list.set_pipeline(pipe);
@@ -690,7 +751,8 @@ impl<B: OwnBackend> Morphs<B> {
                 let starts_range = BufferRange { offset: 0, size: d.starts.size(), stride: 4 };
                 let inf_range = BufferRange { offset: 0, size: d.influences.size(), stride: 8 };
                 let nodes_range = BufferRange { offset: 0, size: d.nodes.size(), stride: 16 };
-                let out_range = BufferRange { offset: 0, size: v_bytes, stride: 16 };
+                let size = deform_size(d.params.params[0] as u64, d.params.params[3] != 0);
+                let out_range = BufferRange { offset: 0, size, stride: 16 };
                 list.set_constants(1, bytemuck::bytes_of(&d.params))?;
                 list.set_resources(&[
                     Bind::Buffer(&d.base, base_range),
@@ -706,6 +768,21 @@ impl<B: OwnBackend> Morphs<B> {
                     list.set_unordered_storage(&[Bind::Buffer(&d.out, out_range)])?;
                 }
                 list.dispatch(d.params.params[0].div_ceil(64), 1, 1);
+            }
+        }
+        if !self.normal_dispatches.is_empty() {
+            if self.normal_pipeline.is_none() {
+                self.normal_pipeline = Some(Self::compute_pipeline(device, "CSDeformNormals")?);
+            }
+            list.set_pipeline(self.normal_pipeline.as_ref().expect("made"));
+            for d in self.normal_dispatches.drain(..) {
+                let range = BufferRange { offset: 0, size: d.adjacency.size(), stride: 4 };
+                let out = BufferRange { offset: 0, size: deform_size(u64::from(d.vertex_count), true), stride: 16 };
+                list.set_constants(1, bytemuck::cast_slice(&[d.vertex_count, 0, 0, 0]))?;
+                list.set_resources(&[Bind::None, Bind::None, Bind::Buffer(&d.adjacency, range)])?;
+                // This per-resource UAV barrier makes the entire snapshot visible to neighbouring vertices.
+                list.set_storage(&[Bind::Buffer(&d.out, out)])?;
+                list.dispatch(d.vertex_count.div_ceil(64), 1, 1);
             }
         }
         Ok(())
@@ -747,7 +824,7 @@ impl<B: OwnBackend> Morphs<B> {
             self.touch_gpu_caches(scene_uid, sid, key, bkeys);
             return Some((b, ver));
         }
-        let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
+        let size = deform_size(mesh.vertices.len() as u64, needs_surface_normals(mesh, &active_defs));
         let usage = if !crate::program::no_compute() {
             BufferUsage::VERTEX | BufferUsage::STORAGE
         } else {
@@ -817,7 +894,7 @@ impl<B: OwnBackend> Morphs<B> {
             return Some(((b, ver), reach));
         }
         let reach = def_reach + if has_weights { self.blend_shape_reach(mesh, weights) } else { 0.0 };
-        let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
+        let size = deform_size(mesh.vertices.len() as u64, needs_surface_normals(mesh, &active_defs));
         let usage = if !crate::program::no_compute() {
             BufferUsage::VERTEX | BufferUsage::STORAGE
         } else {
@@ -1018,8 +1095,10 @@ pub(in super::super) fn upload_mesh<B: OwnBackend>(
         }
         None => (None, 0),
     };
-    let uv1 = if skin.is_none() && mesh.uv1.len() == mesh.vertices.len() {
-        let raw: Vec<[f32; 2]> = mesh.uv1.iter().map(|u| [u.x, u.y]).collect();
+    let material_uvs = mesh.material_uvs();
+    let uv1 = if skin.is_none() && material_uvs.len() == mesh.vertices.len() {
+        // Same layout as the lightmap pool. No atlas in the first two lanes for regular meshes.
+        let raw: Vec<[f32; 4]> = material_uvs.iter().map(|u| [0., 0., u.x, u.y]).collect();
         let bytes: &[u8] = bytemuck::cast_slice(&raw);
         let buf = device.create_buffer(bytes.len() as u64, BufferUsage::VERTEX)?;
         list.write_buffer(&buf, 0, bytes)?;
@@ -1367,5 +1446,95 @@ mod sampler_tests {
         // Bilinear/point textures keep their own aniso slot untouched in the key.
         let bilinear = Texture { filter_mode: 1, wrap_mode: 0, aniso_level: 4, mipmap_bias: 6.0, ..Default::default() };
         assert_eq!(sampler_key_for(&bilinear, 16), (1, 0, 4, 4000));
+    }
+}
+
+#[cfg(all(test, not(target_os = "emscripten")))]
+mod normal_tests {
+    use super::*;
+    use zengine_assets::{BlendShape, Mesh, Vertex};
+    use zengine_scene::components::VertexDeformer;
+
+    #[test]
+    fn adjacency_keeps_winding_and_ignores_invalid_triangles() {
+        let data = normal_adjacency(4, &[0, 1, 2, 1, 3, 2, 1, 7, 2, 1]).unwrap();
+        assert_eq!(data, [5, 7, 11, 15, 17, 1, 2, 2, 0, 3, 2, 0, 1, 1, 3, 2, 1]);
+    }
+
+    fn check_normals<B: OwnBackend>() {
+        let device = match B::Device::new(true) {
+            Ok(device) => device,
+            Err(e) if std::env::var_os("ZENGINE_STRICT_TESTS").is_none_or(|v| v != "1") => {
+                eprintln!("SKIP: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        // One incident triangle crosses a thread-group boundary. Vertex 1 has a custom normal,
+        // vertex 2 an explicit node normal, and vertices outside this quad must stay untouched.
+        let mut mesh = Mesh {
+            vertices: vec![Vertex { normal: Vec3::FORWARD, ..Default::default() }; 66],
+            indices: vec![0, 1, 65, 0, 65, 2],
+            blend_shapes: vec![BlendShape {
+                vertices: vec![1],
+                positions: vec![Vec3::new(0.0, 0.0, 0.5)],
+                normals: vec![Vec3::new(0.1, 0.0, 0.0)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        mesh.vertices[1].position = Vec3::RIGHT;
+        mesh.vertices[1].normal = Vec3::new(0.0, 0.6, 0.8);
+        mesh.vertices[2].position = Vec3::UP;
+        mesh.vertices[65].position = Vec3::new(1.0, 1.0, 0.0);
+        let mesh = Arc::new(mesh);
+        let mut move_corner = VertexDeformer::new("mesh", 66, 1, &[65], &[0], &[1.0]).unwrap();
+        let mut explicit = VertexDeformer::new("mesh", 66, 1, &[2], &[0], &[1.0]).unwrap();
+        explicit.set(0, &[0.0; 3], &[0.0, 0.5, 0.0]).unwrap();
+        let mut morphs = Morphs::<B>::default();
+        let size = 66 * mesh_pool::VERTEX_BYTES;
+        let output = Arc::new(device.create_buffer(deform_size(66, true), BufferUsage::STORAGE).unwrap());
+        let readback = device.create_buffer(size, BufferUsage::MAP_READ).unwrap();
+        for (frame, (delta, weight)) in
+            [([0.0, 0.0, 0.7], 0.0), ([0.0, 0.0, -0.5], 0.8), ([-2.0, -2.0, 0.0], 0.0), ([-1.0, -1.0, 0.0], 0.0)]
+                .into_iter()
+                .enumerate()
+        {
+            move_corner.set(0, &delta, &[]).unwrap();
+            let defs = [&move_corner, &explicit];
+            let mut reference = Vec::new();
+            mesh.deformed_vertices(&[weight], defs, &mut reference);
+            morphs.update += 1;
+            assert!(morphs.queue_gpu_morph_and_deform(&device, 1, 1, &mesh, &[weight], &defs, output.clone()));
+            assert_eq!(morphs.normal_dispatches.len(), 1);
+            let mut list = device.command_list().unwrap();
+            morphs.flush(&device, &mut list).unwrap();
+            list.copy_buffer(&output, 0, &readback, 0, size);
+            device.submit(list).unwrap();
+            let bytes = device.read_buffer(&readback).unwrap();
+            for (i, (vertex, data)) in reference.iter().zip(bytes.as_chunks::<48>().0).enumerate() {
+                let v: [f32; 12] = bytemuck::pod_read_unaligned(data);
+                let actual = Vec3::new(v[3], v[4], v[5]);
+                assert!(
+                    (actual - vertex.normal).length() < 1e-4,
+                    "frame {frame}, vertex {i}: {actual:?} vs {:?}",
+                    vertex.normal
+                );
+                assert!(actual.dot(Vec3::new(v[8], v[9], v[10])).abs() < 1e-4);
+            }
+        }
+        let messages = device.debug_messages();
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn d3d12_position_only_normals_match_cpu() {
+        check_normals::<crate::renderer::own_backend::D3d12>();
+    }
+
+    #[test]
+    fn vulkan_position_only_normals_match_cpu() {
+        check_normals::<crate::renderer::own_backend::Vulkan>();
     }
 }

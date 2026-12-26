@@ -8,6 +8,7 @@ use super::scene::OwnDraws;
 use super::*;
 use crate::cb::InstanceData;
 use crate::renderer::draw_list::Rec;
+use crate::renderer::instance_cull::MAX_LODS;
 use crate::renderer::occlusion::{
     BatchParams, CullItem, Gather, HI_Z_TILE, ItemParams, MIN_TRIANGLES, RECORD, VIEWS_PER_TARGET, WORKGROUP,
     add_counts,
@@ -91,8 +92,9 @@ struct QueuedBatch<B: OwnBackend> {
     visible: Arc<B::Buffer>,
     args: Arc<B::Buffer>,
     history: Arc<B::Buffer>,
-    count: u32,
-    indices: u32,
+    indices: [u32; MAX_LODS],
+    lod_ids: Option<Arc<B::Buffer>>,
+    pack: Arc<B::Pipeline>,
 }
 
 /// What occlusion culling keeps for a camera drawing into a target.
@@ -111,8 +113,8 @@ pub(crate) struct ViewCulling<B: OwnBackend> {
     output: B::Buffer,
     batches: Vec<Option<BatchCulling<B>>>,
     queued: Vec<QueuedBatch<B>>,
-    /// Arguments of the batches drawn this frame.
-    batch_args: Vec<Arc<B::Buffer>>,
+    /// Unused u3 binding in single-LOD dispatches.
+    dummy_ids: B::Buffer,
 }
 
 /// A buffer of at least `size` bytes: `current` when large enough, else a new one (a power of two in bytes).
@@ -209,7 +211,7 @@ impl<B: OwnBackend> Occlusion<B> {
                     output: buffer(INSTANCE as u64, OUTPUT)?,
                     batches: Vec::new(),
                     queued: Vec::new(),
-                    batch_args: Vec::new(),
+                    dummy_ids: buffer(4, STORAGE)?,
                 }
             }
         };
@@ -225,7 +227,6 @@ impl<B: OwnBackend> Occlusion<B> {
         }
         view.gather.begin();
         view.queued.clear();
-        view.batch_args.clear();
         if let Some((buffer, state)) = &mut view.readback
             && let Readback::Submitted(value) = *state
             && device.reached(value)
@@ -253,8 +254,12 @@ impl<B: OwnBackend> Occlusion<B> {
         let k = self.kernels.as_ref().expect("made");
         for q in &view.queued {
             // The instance counts start from zero: shadow maps used these arguments.
-            let values = [q.indices, 0, 0, 0, 0, q.indices, 0, 0, 0, 0];
-            list.write_buffer(&q.args, 0, bytemuck::cast_slice(&values))?;
+            let mut values = [[0u32; 10]; MAX_LODS];
+            for (record, indices) in values.iter_mut().zip(q.indices) {
+                record[0] = indices;
+                record[5] = indices;
+            }
+            list.write_buffer(&q.args, 0, bytemuck::cast_slice(&values[..q.params.cull.lod_count as usize]))?;
         }
         if !g.items.is_empty() {
             list.write_buffer(&view.items, 0, bytemuck::cast_slice(&g.items))?;
@@ -264,7 +269,7 @@ impl<B: OwnBackend> Occlusion<B> {
                 view.dispatch_items(list, &k.items_early, view_proj)?;
             }
         }
-        view.dispatch_batches(list, &k.batch_early)?;
+        view.dispatch_batches(list, &k.batch_early, false)?;
         Ok(true)
     }
 
@@ -317,7 +322,7 @@ impl<B: OwnBackend> Occlusion<B> {
         if !view.gather.items.is_empty() {
             view.dispatch_items(list, &k.items_late, view_proj)?;
         }
-        view.dispatch_batches(list, &k.batch_late)?;
+        view.dispatch_batches(list, &k.batch_late, true)?;
         // The history for the CPU, unless the last copy is still on its way.
         let size = view.history.size();
         let readback = match &mut view.readback {
@@ -347,19 +352,18 @@ impl<B: OwnBackend> ViewCulling<B> {
         &self.args
     }
 
-    /// Queues the culling of the big batch of chunk `r` (see [`super::instance_cull::on_gpu`]), a mesh of `indices`
-    /// indices, instance by instance: the buffers its draw reads, its two records at the start of the arguments.
+    /// Queue a batch once, returning the visible stream and a pair of indirect records per LOD.
     pub(super) fn batch(
         &mut self,
         device: &B::Device,
         list: &mut B::CommandList,
         cull: &mut InstanceCull<B>,
         r: &Rec<OwnDraws<B>>,
-        indices: u32,
+        camera: [f32; 4],
         view_proj: &Mat4,
     ) -> Result<Culled<B>, String> {
         let range = r.instances.as_ref().expect("a chunk");
-        let super::instance_cull::ExpandedBatch { expanded, visible, args, .. } =
+        let super::instance_cull::ExpandedBatch { expanded, visible, args, lod_ids, pack } =
             cull.ensure_expanded(list, device, r)?;
         let batch = range.batch as usize;
         if self.batches.len() <= batch {
@@ -374,16 +378,16 @@ impl<B: OwnBackend> ViewCulling<B> {
         }
         let culling = slot.as_ref().expect("just made");
         self.queued.push(QueuedBatch {
-            params: BatchParams::new(view_proj, &r.mesh.bounds, range.total),
+            params: BatchParams::new(view_proj, camera, r),
             input: range.buffer.clone(),
             expanded,
             visible: visible.clone(),
             args: args.clone(),
             history: culling.history.clone(),
-            count: range.total,
-            indices,
+            indices: r.batch_lods.as_ref().map_or([r.index_count; MAX_LODS], |m| m.index_counts),
+            lod_ids,
+            pack,
         });
-        self.batch_args.push(args.clone());
         Ok((visible, args))
     }
 
@@ -406,18 +410,17 @@ impl<B: OwnBackend> ViewCulling<B> {
         Ok(())
     }
 
-    fn dispatch_batches(&self, list: &mut B::CommandList, kernel: &B::Pipeline) -> Result<(), String> {
-        if self.queued.is_empty() {
-            return Ok(());
-        }
-        list.set_pipeline(kernel);
+    fn dispatch_batches(&self, list: &mut B::CommandList, kernel: &B::Pipeline, late: bool) -> Result<(), String> {
         let hi_z: &B::View = &self.hi_z.all;
         for q in &self.queued {
+            let count = q.params.cull.count;
+            let ids = q.lod_ids.as_deref().unwrap_or(&self.dummy_ids);
+            list.set_pipeline(kernel);
             list.set_constants(0, bytemuck::bytes_of(&q.params))?;
             let world_stride = std::mem::size_of::<[f32; 16]>();
             let worlds =
-                BufferRange { offset: 0, size: q.count as u64 * world_stride as u64, stride: world_stride as u32 };
-            let instances = BufferRange { offset: 0, size: q.count as u64 * INSTANCE as u64, stride: INSTANCE as u32 };
+                BufferRange { offset: 0, size: count as u64 * world_stride as u64, stride: world_stride as u32 };
+            let instances = BufferRange { offset: 0, size: count as u64 * INSTANCE as u64, stride: INSTANCE as u32 };
             list.set_resources(&[
                 Bind::Buffer(&q.input, worlds),
                 Bind::Texture(hi_z),
@@ -427,8 +430,22 @@ impl<B: OwnBackend> ViewCulling<B> {
                 Bind::Buffer(&q.visible, instances),
                 Bind::Buffer(&q.args, all::<B>(&q.args, 0)),
                 Bind::Buffer(&q.history, all::<B>(&q.history, 0)),
+                Bind::Buffer(ids, all::<B>(ids, 4)),
             ])?;
-            list.dispatch(q.count.div_ceil(WORKGROUP), 1, 1);
+            list.dispatch(count.div_ceil(WORKGROUP), 1, 1);
+            if q.params.cull.lod_count > 1 {
+                let mut pack = q.params.cull;
+                pack.phase = if late { 2 } else { 1 };
+                list.set_pipeline(&q.pack);
+                list.set_constants(0, bytemuck::bytes_of(&pack))?;
+                list.set_resources(&[
+                    Bind::None,
+                    Bind::Buffer(&q.expanded, instances),
+                    Bind::Buffer(ids, all::<B>(ids, 4)),
+                ])?;
+                list.set_storage(&[Bind::Buffer(&q.visible, instances), Bind::Buffer(&q.args, all::<B>(&q.args, 0))])?;
+                list.dispatch(count.div_ceil(WORKGROUP), 1, 1);
+            }
         }
         Ok(())
     }
@@ -447,7 +464,7 @@ impl<B: OwnBackend> ViewCulling<B> {
     pub(super) fn counts(&self, device: &B::Device) -> Result<OcclusionCounts, String> {
         let mut counts = OcclusionCounts { early: self.gather.plain, late: 0 };
         let mut sources: Vec<(&B::Buffer, u64)> = vec![(&self.args, self.gather.args.len() as u64 * RECORD)];
-        sources.extend(self.batch_args.iter().map(|a| (&**a, 2 * RECORD)));
+        sources.extend(self.queued.iter().map(|q| (&*q.args, u64::from(q.params.cull.lod_count) * 2 * RECORD)));
         sources.retain(|s| s.1 > 0);
         if sources.is_empty() {
             return Ok(counts);

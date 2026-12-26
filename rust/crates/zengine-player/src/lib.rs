@@ -194,6 +194,8 @@ pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
     if !engine.initialize(engine_config(args, exe_dir, false)) {
         return EXIT_STARTUP_FAILED;
     }
+    engine.screen_width.set(0);
+    engine.screen_height.set(0);
     let scene_path = start_scene(&engine, args);
     if !engine.open_scene(&scene_path) {
         log_error!("Start scene '{scene_path}' not found");
@@ -203,8 +205,6 @@ pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
         log_error!("Could not start the server");
         return EXIT_GAME_FAILED;
     }
-    engine.screen_width.set(0);
-    engine.screen_height.set(0);
     engine.input_enabled.set(false);
     log_info!("Server running ({scene_path}); press Ctrl+C to stop");
     if !args.record.as_os_str().is_empty() {
@@ -622,6 +622,14 @@ impl Game {
         log_info!("Frame rate limit: {text}");
         apply_frame_limit(&engine, limit);
 
+        // Awake and Start can read Screen.width and Screen.height during enter_play.
+        let (sw, sh) = match &window {
+            Some(w) => (w.width() as i32, w.height() as i32),
+            None => (args.width.max(1), args.height.max(1)),
+        };
+        engine.screen_width.set(sw);
+        engine.screen_height.set(sh);
+        let target_size = (sw.max(1) as u32, sh.max(1) as u32);
         let scene_path = start_scene(&engine, &args);
         let benchmark = !args.bench.as_os_str().is_empty();
         let mut bench = benchmark.then(|| {
@@ -642,13 +650,6 @@ impl Game {
             b.set("sceneLoadMs", json!(load_end.duration_since(load_start).as_secs_f64() * 1000.0));
         }
 
-        let (sw, sh) = match &window {
-            Some(w) => (w.width() as i32, w.height() as i32),
-            None => (args.width, args.height),
-        };
-        engine.screen_width.set(sw);
-        engine.screen_height.set(sh);
-        let target_size = (sw.max(1) as u32, sh.max(1) as u32);
         let mut render_db = zengine_assets::AssetDatabase::new();
         engine.db().borrow().sync_render_mirror(&mut render_db);
         // Non-benchmark headless runs skip the dedicated render worker thread to save thread/sync overhead.

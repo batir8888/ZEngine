@@ -87,6 +87,17 @@ fn shift(view: &View, world: Vec3, delta: Vec2, req: &Request) -> Vec3 {
     }
     let cam = &view.cam;
     let extent = if cam.ortho { cam.half_extent } else { (world - cam.eye).dot(cam.forward) * cam.fov_tan };
+    if !cam.lens.standard() {
+        let Some([x, y, _]) = cam.project(world, 1.) else {
+            return Vec3::ZERO;
+        };
+        let from = Vec2::new(x, y);
+        let to = from + delta * (req.max_step_px.min(distance - req.tolerance_px * 0.6) / distance / view.size as f32);
+        let (Some(a), Some(b)) = (cam.lens.unproject(from), cam.lens.unproject(to)) else {
+            return Vec3::ZERO;
+        };
+        return (cam.right * (b.x - a.x) + cam.up * (b.y - a.y)) * extent;
+    }
     let px = 2. * extent / view.size as f32;
     (cam.right * delta.x - cam.up * delta.y) * (px * req.max_step_px.min(distance - req.tolerance_px * 0.6) / distance)
 }
@@ -222,6 +233,7 @@ pub(super) fn run(
     root: &Path,
     target: &Target,
     mut sheet: Option<&mut Sheet>,
+    obstacles: &mut std::collections::BTreeMap<String, TriBvh>,
 ) -> Result<(PartEdit, Value)> {
     let part = doc.part_or_default(Some(&target.part))?;
     let ids = part.mesh.vert_ids().collect::<Vec<_>>();
@@ -261,6 +273,8 @@ pub(super) fn run(
         output.draw(&target.part, &views, &state.views, false);
     }
     let mut accepted = 0;
+    let mut blocked = 0usize;
+    let guard = obstacles.remove(&target.part).is_some();
     let mut changes = motion(req, &mesh, &views, &state, &fixed);
     let mut aligned_steps = 0;
     let mut coarse = req.align && !fixed.iter().any(|b| *b);
@@ -288,6 +302,11 @@ pub(super) fn run(
                 && let Ok(next) = State::evaluate(&candidate, &views)
                 && next.improves(&state, req.tolerance_px)
             {
+                if obstacles.values().any(|tree| crate::collision::crosses_surface(&base, &mesh, &candidate, tree)) {
+                    blocked += 1;
+                    fraction *= 0.5;
+                    continue;
+                }
                 mesh = candidate;
                 state = next;
                 accepted += 1;
@@ -325,8 +344,16 @@ pub(super) fn run(
     if let Some(output) = sheet {
         output.draw(&target.part, &views, &state.views, true);
     }
+    if guard {
+        // Subsequent targets must see the latest accepted pose.
+        let mut next = part.clone();
+        for p in &positions {
+            next.mesh.vert_mut(ids[p.vertex]).unwrap().pos = crate::surface_tools::v(p.to);
+        }
+        obstacles.insert(target.part.clone(), TriBvh::build(&doc.world_mesh(&next, true)));
+    }
     let after = state.views.iter().map(|s| &s.report).collect::<Vec<_>>();
-    let info = json!({"part":target.part,"support":support,"remaining":changes.report(&ids,&mesh),"before":before,"after":after,"accepted":accepted,"aligned_steps":aligned_steps,"within_tolerance":state.satisfied(req.tolerance_px),"loss_px":trace,
+    let info = json!({"part":target.part,"support":support,"remaining":changes.report(&ids,&mesh),"before":before,"after":after,"accepted":accepted,"blocked_steps":blocked,"aligned_steps":aligned_steps,"within_tolerance":state.satisfied(req.tolerance_px),"loss_px":trace,
         "protected":fixed.iter().filter(|&&b|b).count(),"moved":positions.len()});
     Ok((
         PartEdit {

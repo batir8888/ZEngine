@@ -1,0 +1,35 @@
+[package]
+name = "zengine-rhi"
+description = "Graphics hardware interfaces, native and web GPU backends, shader compilation and disk caches."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-platform.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+smallvec.workspace = true
+rustc-hash.workspace = true
+bytemuck.workspace = true
+
+# One graphics API per platform. Windows renders on the engine's own D3D12 backend (backlog G-1); these are the versions
+# winit uses.
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+# The engine's own Vulkan backend (backlog G-1, stage 2): the API of Linux, and the second one of Windows.
+[target.'cfg(not(target_os = "emscripten"))'.dependencies]
+ash = "0.38"
+raw-window-handle = "0.6"
+
+# The engine's own WebGL 2 backend of web builds (webgl.rs; WebGPU goes through emdawnwebgpu, webgpu.rs).
+[target.'cfg(target_os = "emscripten")'.dependencies]
+glow = "0.17"
+
+zengine-assets.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

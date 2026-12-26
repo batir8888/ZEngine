@@ -92,8 +92,10 @@ pub fn camera_passes(
             2 => Antialiasing::Fxaa,
             3 => Antialiasing::Smaa,
             // TAA blends the frames of a camera that owns its colour output (including split-screen viewports).
-            4 if target.is_none() && !vp.keep_color => Antialiasing::Taa { sharpness: engine.settings().fsr_sharpness },
-            4 => Antialiasing::Smaa,
+            4 if !vp.keep_color => Antialiasing::Taa { sharpness: engine.settings().fsr_sharpness },
+            // The overlay does not own the other camera's motion vectors.
+            4 => Antialiasing::FastTaa { sharpness: engine.settings().fsr_sharpness },
+            6 => Antialiasing::Msaa4,
             5 => Antialiasing::FastTaa { sharpness: engine.settings().fsr_sharpness },
             _ => Antialiasing::Off,
         };
@@ -105,11 +107,32 @@ pub fn camera_passes(
         passes.push((target.is_some(), cam.depth, CameraPass { camera: cid, go, target, vp, command_buffers }));
     }
     passes.sort_by_key(|(offscreen, depth, _)| (!offscreen, *depth)); // stable: scene order among equals
-    passes.into_iter().map(|(_, _, p)| p).collect()
+    // Resolve spatial AA once, after the last overlay covering the same rectangle.
+    // Keep temporal histories, MSAA geometry and upscaling on their owning cameras.
+    let mut result: Vec<CameraPass> = Vec::with_capacity(passes.len());
+    for (_, _, mut pass) in passes {
+        if pass.vp.keep_color
+            && let Some(previous) = result.iter_mut().rev().find(|p| match (&p.target, &pass.target) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            })
+            && previous.vp.viewport == pass.vp.viewport
+            && matches!(previous.vp.antialiasing, Antialiasing::Fxaa | Antialiasing::Smaa)
+            && previous.vp.temporal_upscale.is_none()
+        {
+            if pass.vp.antialiasing == Antialiasing::Off {
+                pass.vp.antialiasing = previous.vp.antialiasing;
+            }
+            previous.vp.antialiasing = Antialiasing::Off;
+        }
+        result.push(pass);
+    }
+    result
 }
 
 /// The anti-aliasing of the camera on `go` as a value of
-/// [`ANTIALIASING_NAMES`](crate::ANTIALIASING_NAMES) (1 off .. 4 TAA): its own choice, else the project's. A switched
+/// [`ANTIALIASING_NAMES`](crate::ANTIALIASING_NAMES) (1 off .. 6 MSAA4x): its own choice, else the project's. A switched
 /// off PostProcess turns it off with the other effects.
 fn antialiasing_mode(scene: &Scene, go: ObjectId, cam: &Camera, project: i32, vp: &ViewParams<'_>) -> i32 {
     if post_process_disabled(scene, go) {

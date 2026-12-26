@@ -307,14 +307,7 @@ impl Fit {
                 let [u, v] = if locked { [x, y] } else { obs.target };
                 // Each pixel defines an orthographic line or a perspective
                 // ray. Minimise weighted squared distance to all those lines.
-                let a = 2. * u / p.size - 1.;
-                let b = 1. - 2. * v / p.size;
-                let s = p.cam.right * a + p.cam.up * b;
-                let (origin, dir) = if p.cam.ortho {
-                    (p.cam.target + s * p.cam.half_extent, p.cam.forward)
-                } else {
-                    (p.cam.eye, (p.cam.forward + s * p.cam.fov_tan).normalize())
-                };
+                let (origin, dir) = p.cam.ray(zengine_math::Vec2::new(u, v), p.size);
                 handles.entry(id).or_default().push((origin - pos, dir, obs.weight, locked));
             }
         }

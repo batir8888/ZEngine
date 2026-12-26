@@ -1211,7 +1211,7 @@ pub fn slice_plane(
     slice_plane_with_epsilon(mesh, origin, normal, fill, clear_inner, clear_outer, 1e-5)
 }
 
-pub(crate) fn slice_plane_with_epsilon(
+pub fn slice_plane_with_epsilon(
     mesh: &mut BMesh,
     origin: Vec3,
     normal: Vec3,
@@ -2026,6 +2026,12 @@ where
 
 /// Dissolves manifold edges by merging the two adjacent faces into one polygon.
 pub fn dissolve_edges(mesh: &mut BMesh, edges: &[EdgeId]) -> usize {
+    let dissolved = dissolve_edges_inner(mesh, edges);
+    mesh.cleanup_loose();
+    dissolved
+}
+
+fn dissolve_edges_inner(mesh: &mut BMesh, edges: &[EdgeId]) -> usize {
     let mut dissolved = 0;
     for &eid in edges {
         let Some(e) = mesh.edge(eid).cloned() else { continue };
@@ -2052,7 +2058,6 @@ pub fn dissolve_edges(mesh: &mut BMesh, edges: &[EdgeId]) -> usize {
             dissolved += 1;
         }
     }
-    mesh.cleanup_loose();
     dissolved
 }
 
@@ -2372,16 +2377,54 @@ pub fn quadrangulate_faces(mesh: &mut BMesh, max_angle_deg: f32) -> usize {
         }
     }
     candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // Imported triangle pairs are special: the merged face starts at one endpoint of the
+    // dissolved edge and its opposite corner is the other endpoint. Keep the 0-2 diagonal
+    // and both source normals there. Sharp normal discontinuities are excluded above.
+    let mut normals = Vec::new();
+    if mesh.face_ids().next().is_some_and(|f| mesh.imported_normals(f).is_some()) {
+        normals.resize(mesh.face_slots(), [Vec3::ZERO; 4]);
+        for f in mesh.face_ids() {
+            let src = mesh.imported_normals(f).unwrap();
+            normals[f.0 as usize][..src.len()].copy_from_slice(src);
+        }
+    }
     let mut merged = 0;
     for (_, eid) in candidates {
-        if mesh.edge(eid).is_some() && mesh.edge_faces(eid).len() == 2 {
-            let ef = mesh.edge_faces(eid);
-            if mesh.face(ef[0]).is_some_and(|f| f.verts.len() == 3)
-                && mesh.face(ef[1]).is_some_and(|f| f.verts.len() == 3)
-                && dissolve_edges(mesh, &[eid]) > 0
-            {
-                merged += 1;
+        let &[a, b] = mesh.edge_faces(eid) else { continue };
+        let (Some(left), Some(right)) = (mesh.face(a), mesh.face(b)) else { continue };
+        if left.verts.len() != 3 || right.verts.len() != 3 {
+            continue;
+        }
+        let corners = if normals.is_empty() {
+            None
+        } else {
+            let [u, v] = mesh.edge(eid).unwrap().verts;
+            let Some(quad) = merge_two_faces_across_edge(left, right, u, v) else { continue };
+            let normal = |face: &crate::bmesh::Face, id: FaceId, v| {
+                normals[id.0 as usize][face.verts.iter().position(|&i| i == v).unwrap()]
+            };
+            if [u, v].iter().any(|&i| normal(left, a, i) != normal(right, b, i)) {
+                continue;
             }
+            Some([
+                normal(left, a, quad[0].0),
+                normal(left, a, quad[1].0),
+                normal(left, a, quad[2].0),
+                normal(right, b, quad[3].0),
+            ])
+        };
+        if dissolve_edges_inner(mesh, &[eid]) > 0 {
+            merged += 1;
+            if let Some(ns) = corners {
+                normals.push(ns);
+            }
+        }
+    }
+    if merged > 0 {
+        // A whole-mesh cleanup per candidate makes reconstructing a high-poly GLB quadratic.
+        mesh.cleanup_loose();
+        if !normals.is_empty() {
+            mesh.set_imported_normals(normals).expect("one normal frame per imported triangle or merged quad");
         }
     }
     merged

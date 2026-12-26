@@ -1312,6 +1312,7 @@ impl Device {
             topology: Topology::TriangleList,
             cull: Cull::None,
             wireframe: false,
+            msaa4: false,
             alpha_to_coverage: false,
         })
     }
@@ -2192,6 +2193,7 @@ impl PipelineCache {
                     topology: states.topology,
                     cull: states.cull,
                     wireframe: states.wireframe,
+                    msaa4: key.msaa4,
                     alpha_to_coverage: states.alpha_to_coverage,
                 })?;
                 self.created += 1;

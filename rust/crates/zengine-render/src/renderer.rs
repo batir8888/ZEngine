@@ -110,6 +110,8 @@ pub enum Antialiasing {
     Off,
     /// FXAA over the finished image (gizmos and lines included).
     Fxaa,
+    /// Four-sample forward rasterization on native backends, SMAA for incompatible views.
+    Msaa4,
     /// SMAA 1x over the finished image.
     Smaa,
     /// Temporal: FSR 3.1 at the target's own size over the jittered frames the target remembers, sharpened by
@@ -608,25 +610,28 @@ pub const BUILTIN_NATIVE_STAGES: [(&str, Stage); 5] = [
 /// The compute kernels of GPU culling and morphing ([`occlusion`], [`instance_cull`], `CSMorph`, `CSDeform`): HLSL
 /// sources and their entry points, compiled without defines when first used (and precompiled by builds).
 #[cfg(not(target_os = "emscripten"))]
-pub fn culling_kernels() -> [(String, &'static str); 11] {
+pub fn culling_kernels() -> [(String, &'static str); 12] {
     let test = include_str!("../shaders/occlusion_test.hlsl");
     let hi_z = include_str!("../shaders/hi_z.hlsl");
-    let cull = include_str!("../shaders/instance_cull.hlsl");
+    let lod = include_str!("../shaders/instance_lod.hlsl");
+    let cull = format!("{lod}\n{}", include_str!("../shaders/instance_cull.hlsl"));
     let items = format!("{test}\n{}", include_str!("../shaders/occlusion_items.hlsl"));
-    let instances = format!("{test}\n{}", include_str!("../shaders/occlusion_instances.hlsl"));
+    let instances =
+        format!("{test}\n#define HI_Z_BATCH\n{lod}\n{}", include_str!("../shaders/occlusion_instances.hlsl"));
     let morph = include_str!("../shaders/morph.hlsl");
     [
         (hi_z.to_owned(), "CSHiZFromDepth"),
         (hi_z.to_owned(), "CSHiZDownsample"),
-        (cull.to_owned(), "CSExpandInstances"),
-        (cull.to_owned(), "CSInstanceCull"),
-        (cull.to_owned(), "CSInstancePack"),
+        (cull.clone(), "CSExpandInstances"),
+        (cull.clone(), "CSInstanceCull"),
+        (cull, "CSInstancePack"),
         (items.clone(), "CSOcclusionItemsEarly"),
         (items, "CSOcclusionItemsLate"),
         (instances.clone(), "CSOcclusionBatchEarly"),
         (instances, "CSOcclusionBatchLate"),
         (morph.to_owned(), "CSMorph"),
         (morph.to_owned(), "CSDeform"),
+        (morph.to_owned(), "CSDeformNormals"),
     ]
 }
 
@@ -636,9 +641,22 @@ pub fn fsr3_kernels() -> impl ExactSizeIterator<Item = (String, &'static str)> {
     fsr3::KERNELS.into_iter().map(|source| (source.to_owned(), "CS"))
 }
 
-/// The compute kernels of real-time light probes.
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) use own::ddgi::ddgi_kernel_source;
+
+/// The compute kernels of real-time light probes and 2D cascades.
 #[cfg(not(target_os = "emscripten"))]
 pub fn cascade_kernels() -> impl Iterator<Item = (String, &'static str)> {
     let source = rc_scene::kernel_source();
-    rc_scene::KERNELS.into_iter().map(move |entry| (source.clone(), entry))
+    let ddgi = own::ddgi::ddgi_kernel_source();
+    let rc2d = own::radiance_cascades::rc2d_kernel_source();
+    rc_scene::KERNELS
+        .into_iter()
+        .map(move |entry| (source.clone(), entry))
+        .chain(rc_scene::KERNELS.into_iter().map(move |entry| (ddgi.clone(), entry)))
+        .chain(
+            ["CSRc2dSeed", "CSRc2dJfa", "CSRc2dSdf", "CSRc2dCascade", "CSRc2dResolve"]
+                .into_iter()
+                .map(move |entry| (rc2d.to_owned(), entry)),
+        )
 }

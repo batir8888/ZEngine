@@ -73,25 +73,31 @@ impl ItemParams {
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub(super) struct BatchParams {
+    pub cull: super::instance_cull::CullParams,
     rows: [f32; 16],
-    planes: [[f32; 4]; 6],
-    center: [f32; 4],
     half: [f32; 4],
-    count: u32,
-    _pad: [u32; 3],
 }
 
 impl BatchParams {
-    /// For `total` instances of a mesh with `bounds`.
-    pub(super) fn new(view_proj: &Mat4, bounds: &Aabb, total: u32) -> BatchParams {
-        let (center, half) = (bounds.center(), bounds.extents());
+    pub(super) fn new<G: DrawGpu>(view_proj: &Mat4, camera: [f32; 4], r: &Rec<G>) -> BatchParams {
+        let meta = r.batch_lods.as_deref();
+        let bounds = meta.map_or(&r.mesh.bounds, |m| &m.base_bounds);
+        let center = bounds.center();
+        let half = meta.map_or_else(|| bounds.extents(), |m| m.half);
         BatchParams {
+            cull: super::instance_cull::CullParams {
+                planes: super::instance_cull::normalized_planes(view_proj),
+                sphere: [center.x, center.y, center.z, bounds.extents().length()],
+                camera,
+                lod_max_dist: meta.map_or([0.0; 4], |m| m.max_dist),
+                lod_min_screen: meta.map_or([0.0; 4], |m| m.min_screen),
+                count: r.instances.as_ref().expect("a chunk").total,
+                lod_count: meta.map_or(1, |m| u32::from(m.count)),
+                compact_lod: u32::from(meta.is_some()),
+                ..Zeroable::zeroed()
+            },
             rows: cb::mat(view_proj),
-            planes: super::instance_cull::normalized_planes(view_proj),
-            center: [center.x, center.y, center.z, half.length()],
             half: [half.x, half.y, half.z, 0.0],
-            count: total,
-            _pad: [0; 3],
         }
     }
 }

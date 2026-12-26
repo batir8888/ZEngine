@@ -864,6 +864,7 @@ fn hash_graphics_pso(d: &PipelineDesc) -> u64 {
     d.topology.hash(&mut h);
     d.cull.hash(&mut h);
     d.wireframe.hash(&mut h);
+    d.msaa4.hash(&mut h);
     d.alpha_to_coverage.hash(&mut h);
     h.finish()
 }
@@ -1355,7 +1356,7 @@ impl Device {
             DepthOrArraySize: desc.layers.max(1) as u16,
             MipLevels: desc.mips.max(1) as u16,
             Format: resource_format(desc),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: if desc.usage.contains(Usage::MSAA4) { 4 } else { 1 }, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: flags,
         };
@@ -1431,6 +1432,9 @@ impl Device {
                             },
                         },
                     ),
+                    ViewDimension::D2 if d.usage.contains(Usage::MSAA4) => {
+                        (D3D12_SRV_DIMENSION_TEXTURE2DMS, Default::default())
+                    }
                     ViewDimension::D2 => (
                         D3D12_SRV_DIMENSION_TEXTURE2D,
                         D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -1503,6 +1507,9 @@ impl Device {
                 None
             } else if d.usage.contains(Usage::RENDER_TARGET) {
                 let (dimension, anon) = match d.dimension {
+                    Dimension::D2 if d.usage.contains(Usage::MSAA4) => {
+                        (D3D12_RTV_DIMENSION_TEXTURE2DMS, Default::default())
+                    }
                     Dimension::D3 => (
                         D3D12_RTV_DIMENSION_TEXTURE3D,
                         D3D12_RENDER_TARGET_VIEW_DESC_0 {
@@ -1529,7 +1536,11 @@ impl Device {
             } else if d.usage.contains(Usage::DEPTH) {
                 let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
                     Format: dxgi(format),
-                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+                    ViewDimension: if d.usage.contains(Usage::MSAA4) {
+                        D3D12_DSV_DIMENSION_TEXTURE2DMS
+                    } else {
+                        D3D12_DSV_DIMENSION_TEXTURE2DARRAY
+                    },
                     Flags: D3D12_DSV_FLAG_NONE,
                     Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
                         Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
@@ -1731,6 +1742,7 @@ impl Device {
             topology: Topology::TriangleList,
             cull: Cull::None,
             wireframe: false,
+            msaa4: false,
             alpha_to_coverage: false,
         })
     }
@@ -1838,7 +1850,7 @@ impl Device {
             NumRenderTargets: d.targets.len() as u32,
             RTVFormats: formats,
             DSVFormat: d.depth.map_or(DXGI_FORMAT_UNKNOWN, |z| dxgi(z.format)),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: if d.msaa4 { 4 } else { 1 }, Quality: 0 },
             ..Default::default()
         };
         let pso_hash = hash_graphics_pso(d);
@@ -2538,6 +2550,7 @@ impl PipelineCache {
                     topology: states.topology,
                     cull: states.cull,
                     wireframe: states.wireframe,
+                    msaa4: key.msaa4,
                     alpha_to_coverage: states.alpha_to_coverage,
                 })?;
                 self.created += 1;

@@ -93,7 +93,7 @@ pub(super) fn view<'a>(vp: &ViewParams<'a>) -> Option<ViewParams<'a>> {
     let mode = match v.antialiasing {
         Antialiasing::Off => None,
         Antialiasing::Fxaa => Some("fxaa"),
-        Antialiasing::Smaa => Some("smaa"),
+        Antialiasing::Smaa | Antialiasing::Msaa4 => Some("smaa"),
         Antialiasing::Taa { .. } | Antialiasing::FastTaa { .. } => Some("taa"),
     };
     if mode.is_some_and(is_off) {

@@ -194,6 +194,33 @@ fn m66_trim_sheet_strip_closed_loop_snaps_integer_repeats() {
 }
 
 #[test]
+fn m67_uv_recipe_round_trips_all_kinds() {
+    use serde_json::json;
+    use zengine_model::recipe::{RecipeStep, execute_step};
+
+    let mut doc = ModelDocument::new("UvRecipe");
+    let mut cube = primitives::cube(Vec3::ONE, Vec3::ZERO, 1);
+    unwrap(&mut cube, UnwrapMethod::Box, 2, 256).unwrap();
+    doc.parts.push(ModelPart::new("Surface", cube.clone()));
+    doc.parts.push(ModelPart::new("Source", cube));
+    for kind in ["stitch", "straighten", "relax", "equalize_density", "pack_islands", "transfer_textures"] {
+        let mut raw = json!({"op":"uv_op", "kind":kind, "part":"Surface"});
+        if kind == "transfer_textures" {
+            raw["source_part"] = json!("Source");
+            raw["resolution"] = json!(32);
+        }
+        let step: RecipeStep = serde_json::from_value(raw).unwrap();
+        let data = serde_json::to_string(&step).unwrap();
+        assert_eq!(data.matches("\"op\"").count(), 1);
+        let value: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(value["op"], "uv_op");
+        assert_eq!(value["kind"], kind);
+        let step = serde_json::from_value(value).unwrap();
+        execute_step(&mut doc, 0, &step).unwrap();
+    }
+}
+
+#[test]
 fn m67_uv_ops_relax_pinned_pack_and_transfer_textures() {
     let mut doc = ModelDocument::new("UvOps");
     let mut cube = primitives::cube(Vec3::new(1.0, 1.0, 1.0), Vec3::ZERO, 1);

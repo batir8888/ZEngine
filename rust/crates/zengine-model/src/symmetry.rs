@@ -12,6 +12,9 @@ pub struct Query {
     normal: Option<DirSpec>,
     offset_m: Option<f32>,
     protect: Vec<String>,
+    /// Pin individual vertices even during completion of the other half.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pin: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -216,9 +219,9 @@ fn fit(points: &[Vec3], sample: &[Vec3], center: Vec3, scale: f32, bvh: &TriBvh,
 }
 
 impl Query {
-    fn protected(&self, mesh: &BMesh) -> Result<BTreeSet<VertId>> {
+    fn tagged(mesh: &BMesh, tags: &[String]) -> Result<BTreeSet<VertId>> {
         let mut out = BTreeSet::new();
-        for tag in &self.protect {
+        for tag in tags {
             let vertices = mesh
                 .vert_tags
                 .get(tag)
@@ -276,7 +279,9 @@ impl Query {
         })
     }
     pub fn inspect(&self, mesh: &BMesh) -> Result<Value> {
-        Ok(self.estimate(mesh, &self.protected(mesh)?)?.report())
+        let mut fixed = Self::tagged(mesh, &self.protect)?;
+        fixed.extend(Self::tagged(mesh, &self.pin)?);
+        Ok(self.estimate(mesh, &fixed)?.report())
     }
 }
 
@@ -392,6 +397,59 @@ fn complete(mesh: &mut BMesh, estimate: &Estimate, positive: bool) -> Result<usi
     Ok(added)
 }
 
+// A pin on the discarded side belongs to the nearest replacement corner.
+// Ambiguous many-to-one matches and reversals invalidate the entire edit.
+fn restore_pins(
+    mesh: &mut BMesh,
+    old: &BMesh,
+    tags: &[String],
+    pins: &BTreeSet<VertId>,
+    estimate: &Estimate,
+) -> Result<()> {
+    if pins.is_empty() {
+        return Ok(());
+    }
+    let bvh = TriBvh::build(mesh);
+    let mut mapped = BTreeMap::new();
+    let mut occupied = BTreeSet::new();
+    for &id in pins {
+        let p = old.pos(id);
+        let target = if mesh.vert(id).is_some() {
+            id
+        } else {
+            let hit = bvh.closest_point(p).ok_or_else(|| ModelError::selection("no surface for symmetry pin"))?;
+            let plane = estimate.plane;
+            bvh.tris[hit.tri_index]
+                .vertices
+                .into_iter()
+                .filter(|&v| plane.distance(mesh.pos(v)) * plane.distance(p) > estimate.eps * estimate.eps)
+                .min_by(|&a, &b| (mesh.pos(a) - p).length().total_cmp(&(mesh.pos(b) - p).length()))
+                .ok_or_else(|| ModelError::selection("no matching vertex for symmetry pin"))?
+        };
+        if !occupied.insert(target) {
+            return Err(ModelError::selection("multiple symmetry pins match one vertex"));
+        }
+        mapped.insert(id, target);
+    }
+    for tag in tags {
+        mesh.vert_tags.insert(tag.clone(), old.vert_tags[tag].iter().filter_map(|v| mapped.get(v).copied()).collect());
+    }
+    for (from, to) in mapped {
+        *mesh.vert_mut(to).unwrap() = old.vert(from).unwrap().clone();
+        for (next, prior) in mesh.morphs.iter_mut().zip(&old.morphs) {
+            if let Some(&d) = prior.deltas.get(&from) {
+                next.deltas.insert(to, d);
+            } else {
+                next.deltas.remove(&to);
+            }
+        }
+    }
+    if !bvh.preserves_winding(mesh) {
+        return Err(ModelError::topology("symmetry pin would flip a face"));
+    }
+    Ok(())
+}
+
 fn balance(mesh: &mut BMesh, estimate: &Estimate, protected: &BTreeSet<VertId>, strength: f32) -> Result<usize> {
     if estimate.positive == 0 || estimate.negative == 0 {
         return Err(ModelError::selection("balance requires both sides of the plane; use complete for a missing half"));
@@ -432,13 +490,15 @@ impl Symmetrize {
     pub fn apply(&self, doc: &mut ModelDocument) -> Result<usize> {
         let part = doc.part_or_default_mut(Some(&self.part))?;
         let mut mesh = part.mesh.clone();
-        let mut protect = self.plane.protected(&mesh)?;
+        let mut protect = Query::tagged(&mesh, &self.plane.protect)?;
+        let mut pins = Query::tagged(&mesh, &self.plane.pin)?;
         let changed = match self.mode {
             Mode::Balance => {
                 let strength = self.strength.unwrap_or(1.);
                 if self.keep_positive.is_some() || !(0.0..=1.).contains(&strength) {
                     return Err(ModelError::invalid("balance uses strength 0..1 without keep_positive"));
                 }
+                protect.extend(pins);
                 let estimate = self.plane.estimate(&mesh, &protect)?;
                 balance(&mut mesh, &estimate, &protect, strength)?
             }
@@ -450,9 +510,11 @@ impl Symmetrize {
                     return Err(ModelError::topology("apply multires before changing cage topology"));
                 }
                 let saved = split_islands(&mut mesh, &mut protect)?;
-                let estimate = self.plane.estimate(&mesh, &BTreeSet::new())?;
+                pins.retain(|v| !protect.contains(v));
+                let estimate = self.plane.estimate(&mesh, &pins)?;
                 let positive = self.keep_positive.unwrap_or(estimate.positive >= estimate.negative);
                 let added = complete(&mut mesh, &estimate, positive)?;
+                restore_pins(&mut mesh, &part.mesh, &self.plane.pin, &pins, &estimate)?;
                 if let Some(islands) = saved {
                     mesh.append(&islands, 0);
                 }

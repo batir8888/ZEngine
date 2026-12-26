@@ -53,7 +53,7 @@ fn center(s: &Section) -> Vec3 {
 
 /// Computes rotation-minimising frames `(tangent, u, v)` along `path`.
 /// For closed paths, distributes closure twist uniformly so the last ring aligns with the first.
-pub(crate) fn rmf_frames(path: &[Vec3], closed: bool, width_axis: Option<[f32; 3]>) -> Result<Vec<(Vec3, Vec3, Vec3)>> {
+pub fn rmf_frames(path: &[Vec3], closed: bool, width_axis: Option<[f32; 3]>) -> Result<Vec<(Vec3, Vec3, Vec3)>> {
     let min_pts = if closed { 3 } else { 2 };
     if path.len() < min_pts {
         return Err(ModelError::invalid("path needs at least 2 points (3 for closed)"));

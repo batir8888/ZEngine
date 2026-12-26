@@ -4398,6 +4398,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zengine-geometry"
+version = "0.6.0"
+dependencies = [
+ "rayon",
+ "rustc-hash",
+ "schemars",
+ "serde",
+ "smallvec",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+]
+
+[[package]]
 name = "zengine-gi"
 version = "0.6.0"
 dependencies = [
@@ -4466,6 +4480,7 @@ dependencies = [
  "zengine-assets",
  "zengine-cloth",
  "zengine-core",
+ "zengine-geometry",
  "zengine-math",
  "zengine-render",
  "zengine-scene",
@@ -4585,13 +4600,9 @@ dependencies = [
 name = "zengine-render"
 version = "0.6.0"
 dependencies = [
- "ash",
  "bytemuck",
- "flate2",
- "glow",
  "image",
  "naga",
- "raw-window-handle",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -4607,8 +4618,28 @@ dependencies = [
  "zengine-gi-gpu",
  "zengine-math",
  "zengine-platform",
+ "zengine-rhi",
  "zengine-scene",
  "zengine-tilemap",
+]
+
+[[package]]
+name = "zengine-rhi"
+version = "0.6.0"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "flate2",
+ "glow",
+ "raw-window-handle",
+ "rustc-hash",
+ "serde_json",
+ "smallvec",
+ "tempfile",
+ "windows",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-platform",
 ]
 
 [[package]]

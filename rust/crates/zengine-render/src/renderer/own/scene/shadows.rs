@@ -282,6 +282,7 @@ impl Default for DrawnCascade {
 pub(super) struct ShadowContext<'a, B: OwnBackend> {
     pub(super) shadow: &'a Program,
     pub(super) shadow_cutout: &'a Program,
+    pub(super) shadow_cutout_lm: &'a Program,
     pub(super) shadow_cutout_bindless: Option<&'a Program>,
     pub(super) shadow_skinned: &'a Program,
     pub(super) shadow_cutout_skinned: &'a Program,
@@ -410,6 +411,7 @@ fn shadow_pass<B: OwnBackend>(
     list.bind_for_draws();
     let mut frame = FrameCb::zeroed();
     frame.view_proj = cb::mat(view.view_proj);
+    frame.camera_pos = [cx.camera_pos.x, cx.camera_pos.y, cx.camera_pos.z, 1.0];
     frame.time_params = time_params(cx.time);
     list.set_constants(0, bytemuck::bytes_of(&frame))?;
     let key_of = |program: &Program, vertex: VertexKind, two_sided: bool| {
@@ -432,6 +434,13 @@ fn shadow_pass<B: OwnBackend>(
         let r = draws[draw_idx as usize].r;
         r.shadow_proxy.as_ref().map_or(&r.gpu, |p| &p.1)
     };
+    let cutout_uv1 = |c: &Caster| {
+        c.group.0 != 0
+            && !c.skin
+            && !c.chunk
+            && draws[c.draw as usize].mat.uv1_maps & zengine_assets::Material::UV1_ALBEDO != 0
+            && caster_gpu(c.draw).uv1.is_some()
+    };
     let mut draw_runs = |list: &mut B::CommandList, programs: [&Program; 2], run: &[&Caster], multi: bool| {
         let key = |c: &&Caster| (c.mesh, c.two_sided, c.chunk, c.skin, c.deformed);
         let mut pooled: Vec<(bool, u32, &[&Caster])> = Vec::new();
@@ -453,6 +462,30 @@ fn shadow_pass<B: OwnBackend>(
                     list.set_vertex_buffer(0, vb, offset);
                     list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
                     list.draw_indexed(r.index_count, 1, r.first_index, 0, 0);
+                }
+                continue;
+            }
+            if cutout_uv1(same[0]) {
+                // The alpha test must sample the same chart as the main and depth passes.
+                // Use the original mesh here, before the atlas has split its vertices.
+                let program = cx.shadow_cutout_lm;
+                list.set_pipeline(pipelines.get(
+                    device,
+                    program,
+                    &key_of(program, VertexKind::MeshLightmapped, two_sided),
+                )?);
+                list.set_vertex_buffer(1, mesh.uv1.as_ref().expect("material UV stream"), 0);
+                list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                for c in same {
+                    let r = draws[c.draw as usize].r;
+                    let (vb, offset) =
+                        r.deformed_vertices.as_ref().map_or((&*mesh.vb, mesh.vb_offset()), |(b, _)| (b.as_ref(), 0));
+                    list.set_vertex_buffer(0, vb, offset);
+                    let mut o = ObjectCb::zeroed();
+                    o.world = cb::mat(&r.world);
+                    o.tint = cb::color(r.tint);
+                    list.set_constants(1, bytemuck::bytes_of(&o))?;
+                    list.draw_indexed(mesh.indices, 1, 0, 0, 0);
                 }
                 continue;
             }
@@ -570,7 +603,19 @@ fn shadow_pass<B: OwnBackend>(
         Ok::<(), String>(())
     };
     let plain: Vec<&Caster> = seen.plain.iter().map(|&i| &casters.plain[i as usize]).collect();
-    draw_runs(list, [cx.shadow, cx.shadow_skinned], &plain, multi_draw_casters())?;
+    // A shadow proxy replaces the billboard geometry and needs no atlas transform.
+    let billboard = |c: &Caster| {
+        let r = draws[c.draw as usize].r;
+        r.instances.as_ref().filter(|i| i.octa_grid != 0 && r.shadow_proxy.is_none()).map(|_| c.mesh)
+    };
+    for group in plain.chunk_by(|a, b| billboard(a) == billboard(b)) {
+        let mut o = ObjectCb::zeroed();
+        if billboard(group[0]).is_some() {
+            draws[group[0].draw as usize].r.set_impostor(&mut o);
+        }
+        list.set_constants(1, bytemuck::bytes_of(&o))?;
+        draw_runs(list, [cx.shadow, cx.shadow_skinned], group, multi_draw_casters())?;
+    }
     // Cutout casters: with bindless + MDI, pooled static casters sharing (two_sided, sampler, page, tint.a) go in one
     // multi-draw reading from the GPU material table (`t34`); skinned, chunked or fallback casters go per material.
     let cut: Vec<&Caster> = seen.cut.iter().map(|&i| &casters.cut[i as usize]).collect();
@@ -585,6 +630,7 @@ fn shadow_pass<B: OwnBackend>(
             let mesh = caster_gpu(c.draw);
             if !c.skin
                 && !c.chunk
+                && !cutout_uv1(c)
                 && mesh.page != NO_PAGE
                 && let Some(&mat_id) = mat_ids.get(&c.group.0)
             {
@@ -604,11 +650,14 @@ fn shadow_pass<B: OwnBackend>(
     } else {
         cut_fallback = cut;
     }
-    for group in cut_fallback.chunk_by(|a, b| a.group == b.group) {
+    for group in cut_fallback.chunk_by(|a, b| a.group == b.group && billboard(a) == billboard(b)) {
         let (cb, albedo, sampler) = &cx.cutouts[&group[0].group.0];
         let mut o = ObjectCb::zeroed();
         o.world = cb::mat(&Mat4::IDENTITY);
         o.tint = cb::color(draws[group[0].draw as usize].r.tint);
+        if billboard(group[0]).is_some() {
+            draws[group[0].draw as usize].r.set_impostor(&mut o);
+        }
         list.set_constants(1, bytemuck::bytes_of(&o))?;
         list.set_constants(2, bytemuck::bytes_of(cb))?;
         let albedo = albedo.as_ref().and_then(View::as_own::<B>).map_or(cx.white, |v| v.as_ref());

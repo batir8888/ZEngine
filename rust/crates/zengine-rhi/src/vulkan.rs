@@ -2,7 +2,7 @@
 //! queue and a timeline semaphore for a fence, command lists, textures of every format the renderer uses with views,
 //! mips and the state of each subresource, samplers, uploads, clears, read-back, draws and dispatches of pipelines
 //! made from DXC's SPIR-V with constants, textures, samplers and storage per draw, and swap chains presenting to
-//! windows. The renderer does not run on it yet; ray tracing structures are not made yet.
+//! windows. Devices with inline ray queries also build bottom- and top-level acceleration structures.
 //!
 //! Bindings follow the engine's model (`dxc.rs`) the way D3D12's root signature does, by kind ([`spirv`]): constant
 //! buffers `b0..b15` are push descriptors, so each draw can point each of them anywhere in the list's upload memory;
@@ -132,6 +132,16 @@ const SHADER_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
         | vk::PipelineStageFlags::FRAGMENT_SHADER.as_raw()
         | vk::PipelineStageFlags::COMPUTE_SHADER.as_raw(),
 );
+
+/// A BLAS can immediately feed a TLAS build, and the same list can immediately query the TLAS.
+/// Keep this dependency explicit: sync validation does not reliably track reads via device addresses.
+fn accel_build_dependency() -> (vk::PipelineStageFlags, vk::PipelineStageFlags, vk::MemoryBarrier<'static>) {
+    let build = vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR;
+    let memory = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
+        .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR);
+    (build, build | SHADER_STAGES, memory)
+}
 
 /// Stages every binding is visible to.
 const ALL_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
@@ -1497,7 +1507,11 @@ impl Device {
             .extent(vk::Extent3D { width: desc.width, height: desc.height, depth: if d3 { desc.layers } else { 1 } })
             .mip_levels(desc.mips)
             .array_layers(if d3 { 1 } else { desc.layers })
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(if desc.usage.contains(Usage::MSAA4) {
+                vk::SampleCountFlags::TYPE_4
+            } else {
+                vk::SampleCountFlags::TYPE_1
+            })
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -1929,6 +1943,7 @@ impl Device {
             topology: Topology::TriangleList,
             cull: Cull::None,
             wireframe: false,
+            msaa4: false,
             alpha_to_coverage: false,
         })
     }
@@ -2000,7 +2015,7 @@ impl Device {
             .depth_bias_slope_factor(bias.map_or(0.0, |z| z.slope_bias))
             .line_width(1.0);
         let samples = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1)
+            .rasterization_samples(if d.msaa4 { vk::SampleCountFlags::TYPE_4 } else { vk::SampleCountFlags::TYPE_1 })
             .alpha_to_coverage_enable(d.alpha_to_coverage);
         let stencil = d.depth.and_then(|z| z.stencil);
         let face = match stencil {
@@ -3111,6 +3126,7 @@ impl PipelineCache {
                     topology: states.topology,
                     cull: states.cull,
                     wireframe: states.wireframe,
+                    msaa4: key.msaa4,
                     alpha_to_coverage: states.alpha_to_coverage,
                 })?;
                 self.created += 1;
@@ -4560,23 +4576,8 @@ impl CommandList {
                 .scratch_data(vk::DeviceOrHostAddressKHR { device_address: start.next_multiple_of(i.scratch_align) });
             let range = vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(primitives);
             accel.cmd_build_acceleration_structures(self.buffer, &[build], &[&[range]]);
-            // Complete for what reads it next: a top level build, a dispatch.
-            let barrier = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
-                .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR);
-            let build_stage = vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR;
-            i.device.cmd_pipeline_barrier(
-                self.buffer,
-                build_stage,
-                build_stage
-                    | vk::PipelineStageFlags::COMPUTE_SHADER
-                    | vk::PipelineStageFlags::VERTEX_SHADER
-                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[barrier],
-                &[],
-                &[],
-            );
+            let (src, dst, barrier) = accel_build_dependency();
+            i.device.cmd_pipeline_barrier(self.buffer, src, dst, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
             Ok(Arc::new(AccelStructure { inner: made }))
         }
     }
@@ -4861,6 +4862,28 @@ impl Drop for CommandList {
         }
         for chunk in self.uploads.drain(..) {
             self.inner.destroy_chunk(chunk);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accel_build_writes_are_visible_to_tlas_builds_and_all_query_stages() {
+        use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
+        let (src, dst, barrier) = accel_build_dependency();
+        assert!(src.contains(Stage::ACCELERATION_STRUCTURE_BUILD_KHR));
+        assert!(barrier.src_access_mask.contains(Access::ACCELERATION_STRUCTURE_WRITE_KHR));
+        assert!(barrier.dst_access_mask.contains(Access::ACCELERATION_STRUCTURE_READ_KHR));
+        for reader in [
+            Stage::ACCELERATION_STRUCTURE_BUILD_KHR,
+            Stage::COMPUTE_SHADER,
+            Stage::VERTEX_SHADER,
+            Stage::FRAGMENT_SHADER,
+        ] {
+            assert!(dst.contains(reader), "missing acceleration structure reader: {reader:?}");
         }
     }
 }

@@ -169,7 +169,8 @@ fn builds_precompile_virtual_texture_shaders_both_ways() {
         + zengine_render::renderer::BUILTIN_NATIVE_STAGES.len()
         + zengine_render::renderer::culling_kernels().len()
         + zengine_render::renderer::cascade_kernels().count()
+        + 3 // Deferred lighting and two native MSAA stages
         + zengine_render::renderer::fsr3_kernels().len();
-    // Again as DXIL, without the vertex stages with semantics.
-    assert_eq!(report.files.len(), builtin + 2 * 3 + 5 + 1 + builtin + 2 * 2 + 4);
+    // Again as DXIL, without the vertex stages with semantics, plus 2 RayQuery kernels in 3 formats.
+    assert_eq!(report.files.len(), builtin + 2 * 3 + 5 + 1 + builtin + 2 * 2 + 4 + 2 * 3);
 }

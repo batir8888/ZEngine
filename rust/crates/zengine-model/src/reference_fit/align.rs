@@ -38,6 +38,10 @@ pub(super) fn estimate(req: &Request, mesh: &BMesh, views: &[View], observed: &[
     let mut residual = 0f32;
     for (view, obs) in views.iter().zip(observed) {
         let cam = &view.cam;
+        // A non-linear lens does not admit a global screen-space affine fit.
+        if !cam.lens.standard() {
+            return None;
+        }
         let size = view.size as f32;
         let mut current = Box2::new();
         let mut visible = Box2::new();

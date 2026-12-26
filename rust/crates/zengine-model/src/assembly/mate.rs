@@ -18,6 +18,7 @@ pub enum Kind {
     Plane,
     Gap,
     Tangent,
+    SurfaceTangent,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -112,7 +113,7 @@ impl Mate {
         if self.kind == Kind::Parallel && gap.is_some() || self.kind == Kind::Gap && gap.is_none() {
             return Err(ModelError::invalid("parallel takes no gap, a gap mate needs a signed gap"));
         }
-        if self.flip && matches!(self.kind, Kind::Point | Kind::Gap | Kind::Tangent) {
+        if self.flip && matches!(self.kind, Kind::Point | Kind::Gap | Kind::Tangent | Kind::SurfaceTangent) {
             return Err(ModelError::invalid("flip requires an orientation constraint"));
         }
         let z = if self.flip { -target.z } else { target.z };
@@ -128,6 +129,15 @@ impl Mate {
             Kind::Coaxial if gap.is_none() => d - target.z * target.z.dot(d),
             Kind::Coaxial => d,
             Kind::Plane | Kind::Gap => target.z * target.z.dot(d),
+            Kind::SurfaceTangent => {
+                let tree = |id: &str| -> Result<_> {
+                    let mesh = doc.world_mesh(doc.part_or_default(Some(id))?, true);
+                    Ok(crate::bmesh_bvh::TriBvh::build(&mesh))
+                };
+                let base = &doc.designs.assembly.mounts[&self.target].part;
+                let offset = crate::collision::surface_offset(&tree(name)?, &tree(base)?, target.z)?;
+                target.z * (offset + gap.unwrap_or(0.))
+            }
             Kind::Tangent => {
                 // Support of the evaluated surface against the target's tangent plane.
                 let mesh = doc.world_mesh(doc.part_or_default(Some(name))?, true);

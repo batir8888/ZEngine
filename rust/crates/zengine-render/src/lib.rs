@@ -12,14 +12,12 @@ pub mod cb;
 pub mod compute;
 pub mod custom;
 #[cfg(windows)]
-pub mod d3d12;
-#[cfg(not(target_os = "emscripten"))]
-mod driver;
-pub mod dxc;
-pub mod dxil_reflect;
-pub mod glsl;
+pub use zengine_rhi::d3d12;
+pub use zengine_rhi::dxc;
+pub use zengine_rhi::dxil_reflect;
+pub use zengine_rhi::glsl;
 pub mod gpu;
-pub mod passthrough;
+pub use zengine_rhi::passthrough;
 pub mod pipeline;
 pub mod precompile;
 pub mod program;
@@ -27,7 +25,7 @@ pub mod raytracing;
 pub mod renderdoc;
 pub mod renderer;
 pub mod resources;
-pub mod rhi;
+pub use zengine_rhi::rhi;
 pub mod shader;
 pub mod shader_analysis;
 pub mod shadergraph;
@@ -37,12 +35,12 @@ pub mod target;
 mod tilemaps;
 pub mod vfx;
 #[cfg(not(target_os = "emscripten"))]
-pub mod vulkan;
+pub use zengine_rhi::vulkan;
 #[cfg(target_os = "emscripten")]
-pub mod webgl;
+pub use zengine_rhi::webgl;
 #[cfg(target_os = "emscripten")]
-pub mod webgpu;
-pub mod wgsl;
+pub use zengine_rhi::webgpu;
+pub use zengine_rhi::wgsl;
 
 pub use capture::FrameEvent;
 pub use gpu::GraphicsApi;

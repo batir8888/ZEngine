@@ -117,6 +117,34 @@ fn calibration_ignores_outliers_and_rejects_unsolvable_frames() {
     }
 }
 
+#[test]
+fn calibrates_tilted_planes_and_off_center_distorted_photographs() {
+    for ortho in [true, false] {
+        let mut opts = calibration_landmarks(ortho, false);
+        opts["projection"] = json!(if ortho { "orthographic" } else { "perspective" });
+        opts["image_size"] = json!([960, 512]);
+        opts["principal_px"] = json!([428, 270]);
+        opts["radial"] = json!([0.06, 0.01]);
+        let marks = opts["landmarks"].as_array_mut().unwrap();
+        for mark in marks.iter_mut() {
+            let x = mark["pixel"][0].as_f64().unwrap() - 256.;
+            let y = mark["pixel"][1].as_f64().unwrap() - 256.;
+            let r2 = (x * x + y * y) / (256. * 256.);
+            let scale = 1. + r2 * (0.06 + r2 * 0.01);
+            mark["pixel"] = json!([428. + x * scale, 270. + y * scale]);
+        }
+        let result = solve(opts.clone()).unwrap();
+        assert!(result["rms_px"].as_f64().unwrap() < 0.002, "{result}");
+        let _: ViewSpec = serde_json::from_value(result["view"].clone()).unwrap();
+        opts["landmarks"].as_array_mut().unwrap().retain(|m| m["point"][2].as_f64() == Some(0.));
+        opts["planar"] = json!(true);
+        let result = solve(opts.clone()).unwrap();
+        assert!(result["rms_px"].as_f64().unwrap() < 0.002, "{result}");
+        opts["radial"] = json!([-1., 0.]);
+        assert!(solve(opts).is_err());
+    }
+}
+
 fn camera(side: bool) -> Value {
     json!({"label":if side{"Right"}else{"Front"},"eye":if side{[4,0,0]}else{[0,0,-4]},"target":[0,0,0],"up":[0,1,0],"ortho_height_m":4})
 }
@@ -246,6 +274,34 @@ fn diagnostics_emit_world_corrections_and_preserve_matching_landmarks_and_pins()
     assert!(solve(active).is_err());
 }
 
+#[test]
+fn fitting_stops_at_thin_obstacles_even_when_a_step_would_cross_them() {
+    let mut doc = model(cube(Vec3::ONE, Vec3::ZERO, 1));
+    doc.parts.push(ModelPart::new("Coat", cube(Vec3::new(0.01, 2., 2.), Vec3::RIGHT * 0.55, 1)));
+    let landmarks = doc.parts[0]
+        .mesh
+        .vert_ids()
+        .enumerate()
+        .map(|(i, id)| {
+            let p = doc.parts[0].mesh.pos(id);
+            json!({"vertex":i,"target":[128.+p.x*64.+10.,128.-p.y*64.]})
+        })
+        .collect::<Vec<_>>();
+    let mut opts =
+        json!({"tile_size":256,"targets":[{"part":"Body","views":[{"view":camera(false),"landmarks":landmarks}]}]});
+    let run =
+        |input: Value| serde_json::from_value::<Request>(input).unwrap().run(&doc, Path::new("."), false).unwrap();
+    let result = run(opts.clone());
+    assert!(result.report["targets"][0]["blocked_steps"].as_u64().unwrap() > 0);
+    let mut after = doc.clone();
+    result.step.apply(&mut after).unwrap();
+    assert!(after.parts[0].mesh.bounds().max.x <= 0.545);
+    opts["avoid_intersections"] = json!(false);
+    let mut after = doc.clone();
+    run(opts).step.apply(&mut after).unwrap();
+    assert!(after.parts[0].mesh.bounds().max.x > 0.6);
+}
+
 fn inspect(mesh: &BMesh, opts: Value) -> Value {
     let request: Inspect = serde_json::from_value(json!({"limit":1,"symmetry":opts})).unwrap();
     request.run(&model(mesh.clone()), Some("Body")).unwrap()["symmetry"].clone()
@@ -346,6 +402,29 @@ fn finds_principal_axes_and_balances_noisy_surfaces_without_touching_a_locked_ti
     let impossible = json!({"op":"symmetrize","part":"Body","mode":"complete","plane":plane});
     assert!(step(&mut doc, impossible).is_err());
     assert_eq!(doc.to_json_string().unwrap(), saved);
+}
+
+#[test]
+fn completion_preserves_individual_pins_on_the_replaced_side() {
+    let mut mesh = cube(Vec3::ONE, Vec3::ZERO, 2);
+    let pin = mesh.vert_ids().find(|&v| mesh.pos(v).x < -0.49).unwrap();
+    mesh.vert_mut(pin).unwrap().pos.x -= 0.075;
+    let pos = mesh.pos(pin);
+    mesh.vert_mut(pin).unwrap().weights = vec![(0, 1.)];
+    mesh.tag_verts("keep", &[pin]);
+    let mut doc = model(mesh);
+    step(
+        &mut doc,
+        json!({"op":"symmetrize","part":"Body","mode":"complete","keep_positive":true,
+        "plane":{"normal":"+X","offset_m":0,"pin":["keep"]}}),
+    )
+    .unwrap();
+    let result = &doc.parts[0].mesh;
+    assert_eq!(result.vert_tags["keep"].len(), 1);
+    let id = *result.vert_tags["keep"].first().unwrap();
+    assert_eq!(result.pos(id), pos);
+    assert_eq!(result.vert(id).unwrap().weights, [(0, 1.)]);
+    assert_eq!(result.describe().boundary_edges, 0);
 }
 
 #[test]

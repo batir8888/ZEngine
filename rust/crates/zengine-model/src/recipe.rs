@@ -1426,12 +1426,9 @@ pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &Recip
         RecipeStep::QuadRemesh { part, opts } => {
             let eval = {
                 let p = doc.part_or_default(part.as_deref())?;
-                let has_weights = p.mesh.vert_ids().any(|v| p.mesh.vert(v).is_some_and(|vd| !vd.weights.is_empty()));
-                let has_morphs = !p.mesh.morphs.is_empty();
-                let has_multires = p.modifiers.iter().any(|m| matches!(m, Modifier::Multires { .. }));
-                if has_weights || has_morphs || has_multires {
+                if p.modifiers.iter().any(|m| matches!(m, Modifier::Multires { .. })) {
                     return Err(ModelError::invalid(
-                        "quad_remesh cannot run on a part with skin weights, morph targets, or a multires modifier; bake or strip them first",
+                        "quad_remesh requires baking or removing the multires modifier first",
                     ));
                 }
                 doc.evaluate_part_mesh(p)

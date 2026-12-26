@@ -1,5 +1,5 @@
 //! Field-aligned quad remeshing (M-52):
-//! builds a watertight 100%-quad base via Surface Nets (`remesh::voxel_remesh`),
+//! builds a quad base via Surface Nets for solids or boundary-constrained refinement for sheets,
 //! computes a 4-RoSy direction field from principal curvatures with hard constraints
 //! along sharp creases and user guides (polylines or M-53 curves), and iteratively
 //! optimizes quad vertex positions with tangential relaxation, surface projection,
@@ -115,7 +115,7 @@ pub fn resolve_guides(doc: &ModelDocument, guides: &[QuadRemeshGuide], target_ed
     Ok(out)
 }
 
-/// Remeshes a closed `BMesh` into a field-aligned quad mesh (inline polyline guides only).
+/// Remeshes a `BMesh` into a field-aligned quad mesh (inline polyline guides only).
 pub fn quad_remesh(mesh: &BMesh, opts: &QuadRemeshOpts) -> Result<BMesh> {
     let mut polylines = Vec::new();
     for g in &opts.guides {
@@ -144,13 +144,7 @@ pub fn quad_remesh_with_polylines(mesh: &BMesh, opts: &QuadRemeshOpts, guide_pol
         return Err(ModelError::invalid("target_edge must be > 1e-5"));
     }
 
-    let boundary = mesh.edge_ids().filter(|&e| mesh.is_boundary_edge(e)).count();
-    if boundary > 0 {
-        return Err(ModelError::invalid(format!(
-            "quad_remesh: closed mesh required (found {boundary} boundary edges)"
-        )));
-    }
-
+    let open = mesh.edge_ids().any(|e| mesh.is_boundary_edge(e));
     let sharp_angle = opts.sharp_angle_deg.clamp(1.0, 179.0);
     let smooth_param = opts.smooth.clamp(0.0, 1.0);
     let target_edge = opts.target_edge;
@@ -158,12 +152,14 @@ pub fn quad_remesh_with_polylines(mesh: &BMesh, opts: &QuadRemeshOpts, guide_pol
     // 1. Extract sharp edges and corner vertices from the source mesh.
     let (sharp_segs, corners) = extract_features(mesh, sharp_angle);
 
-    // 2. Build source BVH and extract 100%-quad base mesh via Surface Nets.
+    // 2. Build source BVH and extract the all-quad base.
     // When user guides are present, orient the Surface Nets grid to the dominant guide frame
     // so the extracted quad topology naturally flows along the guide without shearing.
     let bvh = TriBvh::build(mesh);
     let guide_frame = dominant_guide_frame(guide_polylines, &bvh);
-    let mut out = if let Some((origin, bx, by, bz)) = guide_frame {
+    let mut out = if open {
+        open_quad_base(mesh, target_edge, sharp_angle)?
+    } else if let Some((origin, bx, by, bz)) = guide_frame {
         let mut rotated = mesh.clone();
         for v in rotated.vert_ids().collect::<Vec<_>>() {
             let d = rotated.pos(v) - origin;
@@ -217,7 +213,22 @@ pub fn quad_remesh_with_polylines(mesh: &BMesh, opts: &QuadRemeshOpts, guide_pol
     let guide_grid = SegmentGrid::from_guides(&guide_segs, (1.5 * target_edge).max(1e-4));
 
     // 3. Classify corners and sharp-edge vertices.
-    let mut constraints = classify_features(&mut out, &sharp_segs, &sharp_grid, &corners, target_edge);
+    let mut constraints = if open {
+        // Unlike a voxel surface, this base already contains the original boundary and crease chains.
+        // Pin their vertices in place so narrow slits or two nearby hems cannot snap together.
+        let mut fixed = vec![VertConstraint::Free; out.vert_slots()];
+        for e in out.edge_ids() {
+            let edge = out.edge(e).unwrap();
+            if out.is_boundary_edge(e) || edge.sharp || edge.seam {
+                for v in edge.verts {
+                    fixed[v.0 as usize] = VertConstraint::Corner(out.pos(v));
+                }
+            }
+        }
+        fixed
+    } else {
+        classify_features(&mut out, &sharp_segs, &sharp_grid, &corners, target_edge)
+    };
 
     // 4. Compute 4-RoSy direction field on the quad mesh.
     let n_slots = out.vert_slots();
@@ -414,16 +425,97 @@ pub fn quad_remesh_with_polylines(mesh: &BMesh, opts: &QuadRemeshOpts, guide_pol
         }
     }
 
-    // Mark sharp edges on the output mesh and recompute normals.
-    for e in out.edge_ids().collect::<Vec<_>>() {
-        let is_sharp = out.edge_dihedral_deg(e).is_some_and(|a| a > sharp_angle);
-        if let Some(ed) = out.edge_mut(e) {
-            ed.sharp = is_sharp;
+    // A sheet has no signed volume. Preserve its authored winding, including translated sheets.
+    if !open {
+        ops::recalc_normals(&mut out);
+    }
+
+    // Transfer the rig per vertex and UV channels per corner (the sides of a seam may differ).
+    let skin = mesh.vert_ids().any(|v| !mesh.vert(v).unwrap().weights.is_empty());
+    if skin || !mesh.morphs.is_empty() {
+        crate::surface_tools::resample_with_bvh(mesh, &bvh, &mut out, None, skin, !mesh.morphs.is_empty(), None)?;
+    }
+    crate::retopo::transfer_corners(mesh, &bvh, &mut out)?;
+    if !open {
+        for f in out.face_ids().collect::<Vec<_>>() {
+            if let Some(hit) = bvh.closest_point(out.face_center(f)) {
+                out.face_mut(f).unwrap().material = bvh.tris[hit.tri_index].material;
+            }
         }
     }
-    ops::recalc_normals(&mut out);
+
+    for e in out.edge_ids().collect::<Vec<_>>() {
+        let is_sharp = out.edge_dihedral_deg(e).is_some_and(|a| a > sharp_angle);
+        let is_seam = uv_split(&out, e);
+        if let Some(ed) = out.edge_mut(e) {
+            ed.sharp |= is_sharp;
+            ed.seam |= is_seam;
+        }
+    }
 
     Ok(out)
+}
+
+fn uv_split(mesh: &BMesh, edge: crate::EdgeId) -> bool {
+    let [a, b] = mesh.edge_faces(edge) else { return false };
+    let corner = |f, v| {
+        let face = mesh.face(f).unwrap();
+        face.loops[face.verts.iter().position(|&id| id == v).unwrap()]
+    };
+    mesh.edge(edge).unwrap().verts.iter().any(|&v| {
+        let (l, r) = (corner(*a, v), corner(*b, v));
+        [l.uv - r.uv, l.uv1 - r.uv1].iter().any(|d| d.x.abs().max(d.y.abs()) > 1e-5)
+    })
+}
+
+/// Open surfaces cannot be classified by ray parity. Reduce dense sheets with QEM, then
+/// split faces at shared edge midpoints and centroids. A uniform pass avoids T-junctions.
+fn open_quad_base(mesh: &BMesh, target_edge: f32, sharp_angle: f32) -> Result<BMesh> {
+    const MAX_QUADS: usize = 500_000;
+    let area: f32 = mesh.face_ids().map(|f| mesh.face_area(f)).sum();
+    let target = (area / target_edge.powi(2)).round().max(1.0) as usize;
+    if target > MAX_QUADS {
+        return Err(ModelError::invalid("quad_remesh: increase target_edge to stay within the 500000 quad budget"));
+    }
+    let mut base = mesh.clone();
+    base.cleanup_loose();
+    for e in base.edge_ids().collect::<Vec<_>>() {
+        if base.edge_faces(e).len() > 2 {
+            return Err(ModelError::topology("quad_remesh: non-manifold sheet edge"));
+        }
+        if base.edge_dihedral_deg(e).is_some_and(|a| a > sharp_angle) {
+            base.edge_mut(e).unwrap().sharp = true;
+        }
+        if uv_split(&base, e) {
+            base.edge_mut(e).unwrap().seam = true;
+        }
+    }
+    let ngons = base.face_ids().filter(|&f| base.face(f).unwrap().verts.len() > 4).collect::<Vec<_>>();
+    if !ngons.is_empty() {
+        ops::triangulate_faces(&mut base, &ngons);
+    }
+    let mut needs_split = base.face_ids().any(|f| base.face(f).unwrap().verts.len() != 4);
+    if base.face_count() > 2 * target || needs_split && base.face_count() > target {
+        // Boundary quadrics alone penalize movement but still allow a hole to collapse.
+        for e in base.edge_ids().filter(|&e| base.is_boundary_edge(e)).collect::<Vec<_>>() {
+            base.edge_mut(e).unwrap().sharp = true;
+        }
+        base = crate::lod::decimate(
+            &base,
+            &crate::lod::DecimateOpts { target_tris: Some(target / 3), ..Default::default() },
+        );
+        needs_split = base.face_ids().any(|f| base.face(f).unwrap().verts.len() != 4);
+    }
+    while needs_split || base.face_count() < target.div_ceil(2) {
+        let faces = base.face_ids().collect::<Vec<_>>();
+        if faces.len() > MAX_QUADS / 4 {
+            return Err(ModelError::invalid("quad_remesh: sheet subdivision exceeds the quad budget"));
+        }
+        ops::subdivide_faces(&mut base, &faces, 1)?;
+        needs_split = false;
+    }
+    base.compact();
+    Ok(base)
 }
 
 fn extract_features(mesh: &BMesh, sharp_angle_deg: f32) -> (Vec<SharpSegment>, Vec<Vec3>) {

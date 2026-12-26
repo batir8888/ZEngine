@@ -10,14 +10,19 @@
 //! A manifest ([`MANIFEST`]) lists the variants of each pass. A player draws a pass only with them: for keywords
 //! that were stripped it takes the closest shipped variant ([`shipped_variant`]); release builds have no compiler.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(target_os = "emscripten"))]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(not(target_os = "emscripten"))]
+use std::sync::Mutex;
 #[cfg(not(target_os = "emscripten"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
 
 use zengine_assets::{AssetDatabase, Material};
-use zengine_core::{Json, log_warn};
+#[cfg(not(target_os = "emscripten"))]
+use zengine_core::Json;
 
 #[cfg(not(target_os = "emscripten"))]
 use crate::compute::{KERNEL_DEFINES, kernel_source};
@@ -44,11 +49,9 @@ use crate::vfx::{VFX_DEFINES, VFX_STAGES, VfxAsset, effect_source};
 /// Variants of one pass past this many are not precompiled (they compile when first used).
 pub const MAX_PASS_VARIANTS: usize = 4096;
 
-/// The manifest of a precompiled cache: `{"shaders": {"<shader path>": {"<pass>": [[keywords], ...]}}}`.
-pub const MANIFEST: &str = "variants.json";
-
-/// Precompiled variants per (shader path, pass).
-type Manifest = BTreeMap<(String, usize), Vec<Vec<String>>>;
+#[cfg(not(target_os = "emscripten"))]
+use zengine_rhi::manifest::Manifest;
+pub use zengine_rhi::manifest::{MANIFEST, nearest_variant, shipped_variant};
 
 #[derive(Debug, Default)]
 pub struct PrecompileReport {
@@ -227,6 +230,26 @@ pub fn precompile_with_translators(
         jobs.push((builtin.clone(), entry.to_owned(), stage, Vec::new(), false));
     }
     if !outputs.wgsl && !outputs.glsl {
+        let msaa = Arc::new(include_str!("../shaders/msaa.hlsl").to_owned());
+        jobs.push((msaa.clone(), "VSResolve4".into(), Stage::Vertex, Vec::new(), false));
+        jobs.push((msaa, "PSResolve4".into(), Stage::Fragment, Vec::new(), false));
+        // RayQuery uses shader model 6.5 and a distinct cache format. The other two
+        // DDGI kernels and the complete proxy-BVH path use normal compute stages below.
+        let source = crate::renderer::ddgi_kernel_source();
+        for entry in ["CSTrace", "CSRays"] {
+            match crate::passthrough::precompile_with(
+                dir,
+                &source,
+                entry,
+                &["ZENGINE_RAY_QUERY=1".to_owned()],
+                outputs.spirv,
+                outputs.dxil,
+                outputs.reflect,
+            ) {
+                Ok(files) => report.files.extend(files),
+                Err(e) => report.errors.push(format!("DDGI {entry}: {e}")),
+            }
+        }
         let bindless = vec!["ZENGINE_BINDLESS=1".to_owned()];
         for (entry, stage) in BUILTIN_BINDLESS_STAGES {
             jobs.push((builtin.clone(), entry.to_owned(), stage, bindless.clone(), false));
@@ -239,6 +262,14 @@ pub fn precompile_with_translators(
     for (source, entry) in culling_kernels().into_iter().chain(cascade_kernels()) {
         jobs.push((Arc::new(source), entry.to_owned(), Stage::Compute, Vec::new(), false));
     }
+    let deferred = format!("{ZENGINE_LIBRARY}\n{}", include_str!("../shaders/deferred_lighting.hlsl"));
+    jobs.push((
+        Arc::new(deferred),
+        "CSDeferredLighting".into(),
+        Stage::Compute,
+        vec!["ZENGINE_COMPUTE_LIGHTING=1".into()],
+        false,
+    ));
     let fsr3_defines =
         if !outputs.wgsl && !outputs.glsl { vec!["ZENGINE_FSR3_COMPACT=1".to_owned()] } else { Vec::new() };
     for (source, entry) in crate::renderer::fsr3_kernels() {
@@ -509,63 +540,4 @@ fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<PathBuf, String> {
         std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
     }
     Ok(file)
-}
-
-/// The manifests of the shipped caches, by folder.
-static SHIPPED: RwLock<Vec<(PathBuf, Manifest)>> = RwLock::new(Vec::new());
-
-/// Reads the manifest of a shipped cache folder ([`crate::program::add_shipped_cache`]).
-pub(crate) fn load_manifest(dir: &Path) {
-    let Some(j) = zengine_core::files::read_text_file(dir.join(MANIFEST))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Json>(&t).ok())
-    else {
-        return;
-    };
-    let mut m = Manifest::new();
-    for (path, passes) in j.get("shaders").and_then(Json::as_object).into_iter().flatten() {
-        for (pass, variants) in passes.as_object().into_iter().flatten() {
-            let Ok(pass) = pass.parse::<usize>() else { continue };
-            let list: Vec<Vec<String>> = serde_json::from_value(variants.clone()).unwrap_or_default();
-            m.insert((path.clone(), pass), list);
-        }
-    }
-    let mut s = SHIPPED.write().unwrap_or_else(|e| e.into_inner());
-    s.retain(|(d, _)| d != dir);
-    s.push((dir.to_path_buf(), m));
-}
-
-pub(crate) fn unload_manifest(dir: &Path) {
-    SHIPPED.write().unwrap_or_else(|e| e.into_inner()).retain(|(d, _)| d != dir);
-}
-
-/// The variant of `variants` closest to `active`: the most keywords in common, then the fewest others.
-pub fn nearest_variant<'a>(variants: &'a [Vec<String>], active: &[String]) -> Option<&'a Vec<String>> {
-    variants.iter().max_by_key(|v| {
-        let common = v.iter().filter(|k| active.contains(k)).count();
-        (common, std::cmp::Reverse(v.len() - common))
-    })
-}
-
-/// The keywords to draw pass `pass` of the shader at `path` with: `active` when no shipped cache knows the shader
-/// or one has this variant, else the closest shipped variant (a build strips variants; its player has no
-/// compiler). The substitution is logged once per variant.
-pub fn shipped_variant(path: &str, pass: usize, active: Vec<String>) -> Vec<String> {
-    let shipped = SHIPPED.read().unwrap_or_else(|e| e.into_inner());
-    let key = (path.to_owned(), pass);
-    let lists: Vec<&Vec<Vec<String>>> = shipped.iter().filter_map(|(_, m)| m.get(&key)).collect();
-    if lists.is_empty() || lists.iter().any(|l| l.contains(&active)) {
-        return active;
-    }
-    let all: Vec<Vec<String>> = lists.into_iter().flatten().cloned().collect();
-    let Some(near) = nearest_variant(&all, &active).cloned() else { return active };
-    static LOGGED: Mutex<BTreeSet<(String, usize, Vec<String>)>> = Mutex::new(BTreeSet::new());
-    if LOGGED.lock().unwrap_or_else(|e| e.into_inner()).insert((key.0, pass, active.clone())) {
-        log_warn!(
-            "Shader {path} pass {pass}: variant [{}] was stripped from the build; drawing with [{}]",
-            active.join(" "),
-            near.join(" ")
-        );
-    }
-    near
 }

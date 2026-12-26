@@ -21,6 +21,7 @@ pub(super) struct ExpandedBatch<B: OwnBackend> {
     pub(super) visible: Arc<B::Buffer>,
     pub(super) args: Arc<B::Buffer>,
     pub(super) lod_ids: Option<Arc<B::Buffer>>,
+    pub(super) pack: Arc<B::Pipeline>,
 }
 
 /// The buffers of a batch's culling, made again when its instance buffer changes or grows for more LODs.
@@ -33,14 +34,14 @@ struct CullBatch<B: OwnBackend> {
     visible: Arc<B::Buffer>,
     /// Temporary 4-byte visible indices per LOD bucket (`lod_count * total * 4 B`) for `CSInstancePack`.
     lod_ids: Option<Arc<B::Buffer>>,
-    /// Two records for single-LOD occlusion culling, or `lod_count` 20-byte records for multi-LOD GPU culling.
+    /// Early and late indirect records per LOD for Hi-Z. Other passes use just the first half.
     args: Arc<B::Buffer>,
 }
 
 struct Pipelines<B: OwnBackend> {
     expand: B::Pipeline,
     cull: B::Pipeline,
-    pack: B::Pipeline,
+    pack: Arc<B::Pipeline>,
 }
 
 /// The kernels (made on first use) and the buffers of each batch, by batch.
@@ -112,7 +113,7 @@ impl<B: OwnBackend> InstanceCull<B> {
             self.pipelines = Some(Pipelines {
                 expand: make("CSExpandInstances")?,
                 cull: make("CSInstanceCull")?,
-                pack: make("CSInstancePack")?,
+                pack: Arc::new(make("CSInstancePack")?),
             });
         }
         Ok(())
@@ -142,7 +143,7 @@ impl<B: OwnBackend> InstanceCull<B> {
         let visible_size = ((visible_slots as u64 * range.total as u64 * stride).max(stride)).next_multiple_of(256);
         let lod_ids_size =
             if compact_lod { ((lod_count as u64 * range.total as u64 * 4).max(4)).next_multiple_of(256) } else { 0 };
-        let args_size = (lod_count as u64 * INDIRECT_STRIDE).max(40);
+        let args_size = 2 * lod_count as u64 * INDIRECT_STRIDE;
         let recreate = self.batches[batch].as_ref().is_none_or(|c| {
             !Arc::ptr_eq(&c.input, input)
                 || c.expanded.size() < expanded_size
@@ -181,7 +182,8 @@ impl<B: OwnBackend> InstanceCull<B> {
                 lod_bias: 0,
                 max_dist: 0.0,
                 compact_lod: 0,
-                _pad: [0; 3],
+                phase: 0,
+                _pad: [0; 2],
             };
             let world_stride = std::mem::size_of::<[f32; 16]>();
             let world_range = BufferRange {
@@ -203,6 +205,7 @@ impl<B: OwnBackend> InstanceCull<B> {
             visible: c.visible.clone(),
             args: c.args.clone(),
             lod_ids: c.lod_ids.clone(),
+            pack: self.pipelines.as_ref().expect("made").pack.clone(),
         })
     }
 
@@ -324,10 +327,11 @@ impl<B: OwnBackend> InstanceCull<B> {
     ) -> Result<Culled<B>, String> {
         let range = r.instances.as_ref().expect("a chunk");
         let lod_count = index_counts.len().clamp(1, MAX_LODS);
-        let ExpandedBatch { expanded, visible, args, lod_ids } = self.ensure_expanded(list, device, r)?;
+        let ExpandedBatch { expanded, visible, args, lod_ids, .. } = self.ensure_expanded(list, device, r)?;
         let compact_lod = lod_count > 1 && lod_ids.is_some();
         let input = &range.buffer;
-        let (center, radius) = (r.mesh.bounds.center(), r.mesh.bounds.extents().length());
+        let bounds = r.batch_lods.as_ref().map_or(&r.mesh.bounds, |m| &m.base_bounds);
+        let (center, radius) = (bounds.center(), bounds.extents().length());
         let params = CullParams {
             planes: normalized_planes(view_proj),
             sphere: [center.x, center.y, center.z, radius],
@@ -339,7 +343,8 @@ impl<B: OwnBackend> InstanceCull<B> {
             lod_bias,
             max_dist,
             compact_lod: u32::from(compact_lod),
-            _pad: [0; 3],
+            phase: 0,
+            _pad: [0; 2],
         };
         // Reset every LOD bucket's indirect arguments (instance count starts from zero, view after view).
         let mut init_args = [0u32; MAX_LODS * 5];

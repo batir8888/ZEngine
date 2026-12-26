@@ -2,14 +2,20 @@
 //! Never silently accept a recycled numeric slot or choose between coincident
 //! candidates. A unique semantic tag takes precedence over position.
 use crate::{
-    BMesh, EdgeId, FaceId, ModelError, Result, VertId,
-    bmesh::triangulate_polygon_indices,
+    BMesh, EdgeId, FaceId, ModelError, Result, VertId, bmesh::triangulate_polygon_indices,
     bmesh_bvh::closest_point_on_tri,
-    surface_tools::{v, xyz},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use zengine_math::Vec3;
+
+fn v([x, y, z]: [f32; 3]) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+fn xyz(p: Vec3) -> [f32; 3] {
+    [p.x, p.y, p.z]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -64,7 +70,7 @@ fn choose<T: Ord + Copy + std::fmt::Debug>(
 }
 
 impl Anchor {
-    pub(crate) fn face(m: &BMesh, id: FaceId) -> Self {
+    pub fn face(m: &BMesh, id: FaceId) -> Self {
         let face = m.face(id).unwrap();
         let normal = m.face_normal(id);
         // An asymmetric interior point avoids common subdivision boundaries.
@@ -84,7 +90,7 @@ impl Anchor {
             tolerance: tolerance(),
         }
     }
-    pub(crate) fn edge(m: &BMesh, id: EdgeId) -> Self {
+    pub fn edge(m: &BMesh, id: EdgeId) -> Self {
         let [a, b] = m.edge(id).unwrap().verts.map(|i| m.pos(i));
         let dir = (b - a).normalize();
         Self {
@@ -95,7 +101,7 @@ impl Anchor {
             tolerance: tolerance(),
         }
     }
-    pub(crate) fn vertex(m: &BMesh, id: VertId) -> Self {
+    pub fn vertex(m: &BMesh, id: VertId) -> Self {
         Self {
             kind: Feature::Vertex,
             at: xyz(m.pos(id)),
@@ -104,7 +110,7 @@ impl Anchor {
             tolerance: tolerance(),
         }
     }
-    pub(crate) fn resolve(&self, m: &BMesh, expected: Feature, conflict: bool) -> Result<u32> {
+    pub fn resolve(&self, m: &BMesh, expected: Feature, conflict: bool) -> Result<u32> {
         if self.kind != expected || conflict {
             return Err(ModelError::invalid(format!("use one {expected:?} reference without ids or tag selectors")));
         }

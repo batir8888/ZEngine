@@ -266,10 +266,17 @@ impl<M> LightmapState<M> {
                     src_tangents = mesh.compute_tangents();
                     src_tangents.as_slice()
                 };
+                if uvs.uv2.len() != uvs.remap.len() {
+                    return None;
+                }
                 let mut vertices = Vec::with_capacity(uvs.remap.len() * 48);
-                for &v in &uvs.remap {
+                let mut charts = Vec::with_capacity(uvs.remap.len());
+                let material_uvs = mesh.material_uvs();
+                for (&v, &[u, t]) in uvs.remap.iter().zip(&uvs.uv2) {
                     let vi = v as usize;
                     let vert = &mesh.vertices[vi];
+                    let uv1 = material_uvs.get(vi).copied().unwrap_or(vert.uv);
+                    charts.push([u, t, uv1.x, uv1.y]);
                     let tan = tangents[vi];
                     for f in [
                         vert.position.x,
@@ -288,7 +295,7 @@ impl<M> LightmapState<M> {
                         vertices.extend_from_slice(&f.to_le_bytes());
                     }
                 }
-                let m = Arc::new(gpu.mesh(&vertices, &uvs.indices, bytemuck::cast_slice(&uvs.uv2))?);
+                let m = Arc::new(gpu.mesh(&vertices, &uvs.indices, bytemuck::cast_slice(&charts))?);
                 self.meshes.insert(key, m.clone());
                 m
             }

@@ -16,7 +16,7 @@ use zengine_nav::{NAV_MAX_AREAS, NavArea, default_nav_areas};
 pub const UPSCALING_NAMES: [&str; 4] = ["Off", "Bilinear", "FSR 1", "FSR 3.1"];
 
 /// Anti-aliasing modes of [`ProjectSettings::antialiasing`] by value (a camera counts the same from 1 on).
-pub const ANTIALIASING_NAMES: [&str; 6] = ["Auto", "Off", "FXAA", "SMAA", "TAA", "FastTAA"];
+pub const ANTIALIASING_NAMES: [&str; 7] = ["Auto", "Off", "FXAA", "SMAA", "TAA", "FastTAA", "MSAA4x"];
 
 /// A scene of the Build Settings list.
 #[derive(Clone, Debug, PartialEq)]
@@ -355,7 +355,7 @@ impl QualityProfile {
             "shadowCascades": self.shadow_cascades.clamp(1, 4),
             "shadowDistance": f(self.shadow_distance.clamp(1.0, 100_000.0)),
             "shadowSplitLambda": f(self.shadow_split_lambda.clamp(0.0, 1.0)),
-            "antiAliasing": ANTIALIASING_NAMES[self.antialiasing.clamp(0, 5) as usize],
+            "antiAliasing": ANTIALIASING_NAMES[self.antialiasing.clamp(0, 6) as usize],
             "upscaling": UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize],
             "renderScale": f(self.render_scale.clamp(0.25, 1.0)),
             "fsrSharpness": f(self.fsr_sharpness.clamp(0.0, 1.0)),
@@ -542,7 +542,7 @@ pub struct ProjectSettings {
     /// default order.
     pub graphics_apis: Vec<String>,
     /// Anti-aliasing of cameras that leave it to the project: 0 auto (SMAA on automatically lit cameras), 1 off,
-    /// 2 FXAA, 3 SMAA, 4 TAA ([`ANTIALIASING_NAMES`]).
+    /// 2 FXAA, 3 SMAA, 4 TAA, 5 FastTAA, 6 MSAA4x ([`ANTIALIASING_NAMES`]).
     pub antialiasing: i32,
     /// Upscaling of the game's frames: 0 off, 1 bilinear, 2 AMD FSR 1, 3 AMD FSR 3.1; the scenes are drawn at
     /// `render_scale` (0.25..1) of the window, the UI at full size. `fsr_sharpness` 0..1 (1 the sharpest), of TAA
@@ -774,7 +774,7 @@ impl ProjectSettings {
             self.shadow_cascades = p.shadow_cascades.clamp(1, 4);
             self.shadow_distance = p.shadow_distance.clamp(1.0, 100_000.0);
             self.shadow_split_lambda = p.shadow_split_lambda.clamp(0.0, 1.0);
-            self.antialiasing = p.antialiasing.clamp(0, 5);
+            self.antialiasing = p.antialiasing.clamp(0, 6);
             self.upscaling = p.upscaling.clamp(0, 3);
             self.render_scale = p.render_scale.clamp(0.25, 1.0);
             self.fsr_sharpness = p.fsr_sharpness.clamp(0.0, 1.0);
@@ -1088,7 +1088,7 @@ impl ProjectSettings {
             j.insert("graphicsApis".into(), json!(self.graphics_apis));
         }
         if self.antialiasing != 0 {
-            j.insert("antiAliasing".into(), json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 5) as usize]));
+            j.insert("antiAliasing".into(), json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 6) as usize]));
         }
         if self.upscaling != 0 {
             j.insert("upscaling".into(), json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize]));
@@ -1226,7 +1226,7 @@ impl ProjectSettings {
                 ("rayTracing", json!(self.ray_tracing)),
                 ("diagnostics", serde_json::to_value(self.diagnostics).unwrap_or_else(|_| json!({}))),
                 ("graphicsApis", json!(self.graphics_apis)),
-                ("antiAliasing", json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 5) as usize])),
+                ("antiAliasing", json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 6) as usize])),
                 ("upscaling", json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize])),
                 ("renderScale", f(self.render_scale)),
                 ("fsrSharpness", f(self.fsr_sharpness)),

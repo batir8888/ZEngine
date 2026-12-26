@@ -727,6 +727,7 @@ fn pick_n(vn: Vec3, fn_: Vec3) -> Vec3 {
 }
 
 pub(crate) struct Camera {
+    pub(crate) lens: crate::calibration::Lens,
     pub(crate) label: String,
     pub(crate) eye: Vec3,
     pub(crate) target: Vec3,
@@ -794,7 +795,8 @@ impl Camera {
     }
 
     pub(crate) fn ray(&self, pixel: Vec2, size: f32) -> (Vec3, Vec3) {
-        let offset = self.right * (2. * pixel.x / size - 1.) + self.up * (1. - 2. * pixel.y / size);
+        let film = self.lens.unproject(pixel * (1. / size)).unwrap_or_default();
+        let offset = self.right * film.x + self.up * film.y;
         if self.ortho {
             (self.eye + offset * self.half_extent, self.forward)
         } else {
@@ -818,9 +820,8 @@ impl Camera {
             let s = z * self.fov_tan;
             (x / s, y / s)
         };
-        let px = (ndc_x * 0.5 + 0.5) * size;
-        let py = (0.5 - ndc_y * 0.5) * size;
-        Some([px, py, z])
+        let pixel = self.lens.project(ndc_x, ndc_y) * size;
+        Some([pixel.x, pixel.y, z])
     }
 }
 
@@ -878,7 +879,18 @@ pub(crate) fn resolve_view(spec: &ViewSpec, bb: &Aabb) -> Camera {
         radius * 1.2
     };
 
-    Camera { label, eye, target: center, right, up, forward, ortho, half_extent: half_ext, fov_tan }
+    Camera {
+        lens: Default::default(),
+        label,
+        eye,
+        target: center,
+        right,
+        up,
+        forward,
+        ortho,
+        half_extent: half_ext,
+        fov_tan,
+    }
 }
 
 fn bbox_corners(bb: &Aabb) -> [Vec3; 8] {

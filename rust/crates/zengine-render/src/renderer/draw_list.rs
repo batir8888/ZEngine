@@ -82,8 +82,10 @@ pub(super) struct BatchLodMeta {
     pub(super) index_counts: [u32; zengine_scene::MAX_INSTANCE_LODS],
     pub(super) max_dist: [f32; zengine_scene::MAX_INSTANCE_LODS],
     pub(super) min_screen: [f32; zengine_scene::MAX_INSTANCE_LODS],
-    #[allow(dead_code)]
-    pub(super) impostors: [zengine_scene::InstanceImpostorMode; zengine_scene::MAX_INSTANCE_LODS],
+    /// All buckets use the same reference sphere, independent of material sort order.
+    pub(super) base_bounds: Aabb,
+    /// Conservative half-size about the base centre, including the other LODs.
+    pub(super) half: Vec3,
 }
 
 /// The mesh of a record on the GPU (None: it does not draw).
@@ -276,10 +278,52 @@ pub(super) struct InstanceRange<B> {
     pub lod: u8,
     /// Number of LOD buckets in this GPU-culled batch (`1` for single-LOD fast path, `2..=4` for multi-LOD).
     pub lod_count: u8,
+    /// Packed (columns, rows) of a baked hemi-octahedral atlas. Zero for regular meshes.
+    pub octa_grid: u16,
     /// True when the batch buffer stores raw 64-byte world matrices expanded to `InstanceData` on the GPU.
     pub raw_world: bool,
     /// The scene's stamp of the chunk's last move ([`Scene::instance_stamps`]; 0: as the batches were set).
     pub stamp: u64,
+}
+
+/// The baker maps the static quad to the +Z cell (last column, first row).
+/// Its UV centre determines both grid dimensions exactly, even with half-texel insets.
+/// This also works for mesh assets without access to the glTF document extras.
+fn octa_grid(lod: &zengine_scene::InstanceLod, mesh: &Mesh) -> u16 {
+    if lod.impostor != zengine_scene::InstanceImpostorMode::Octahedral
+        || mesh.indices.len() != 6
+        || !mesh.bounds.is_valid()
+    {
+        return 0;
+    }
+    let mut uv_bounds = Aabb::default();
+    for vertex in &mesh.vertices {
+        uv_bounds.encapsulate_point(Vec3::new(vertex.uv.x, vertex.uv.y, 0.0));
+    }
+    let uv = uv_bounds.center();
+    let cols = (0.5 / (1.0 - uv.x)).round();
+    let rows = (0.5 / uv.y).round();
+    if !(2.0..=16.0).contains(&cols)
+        || !(2.0..=16.0).contains(&rows)
+        || ((1.0 - uv.x) * cols - 0.5).abs() > 0.001
+        || (uv.y * rows - 0.5).abs() > 0.001
+    {
+        return 0;
+    }
+    cols as u16 | ((rows as u16) << 8)
+}
+
+impl<G: DrawGpu> Rec<G> {
+    /// Instanced batches have no lightmap. Reuse its constants for the local pivot and atlas dimensions.
+    pub(super) fn set_impostor(&self, object: &mut cb::ObjectCb) {
+        if let Some(c) = &self.instances
+            && c.octa_grid != 0
+        {
+            let pivot = self.mesh.bounds.center();
+            object.lod_fade[3] = -1.0;
+            object.lightmap_st = [pivot.x, pivot.y, pivot.z, f32::from(c.octa_grid)];
+        }
+    }
 }
 
 impl<G: DrawGpu> List<G> {
@@ -1240,6 +1284,7 @@ impl<G: DrawGpu> List<G> {
             };
             let cast = b.cast_shadows && !lmat.as_ref().is_some_and(|m| m.blend_mode == 2);
             let per_inst = !can_chunk_mat(db, lmat.as_ref(), can_chunk_custom);
+            let grid = octa_grid(lod, &lm);
             let lod_shadow_proxy = explicit_shadow_proxy.clone().or_else(|| {
                 if shadow_lod_bias > 0 {
                     let target = (l as i32 + shadow_lod_bias).clamp(0, b.lods.len() as i32 - 1) as usize;
@@ -1258,7 +1303,13 @@ impl<G: DrawGpu> List<G> {
             let mut chunk_bounds = std::mem::take(&mut self.chunk_bounds);
             let (buffers, scratch) = (&mut self.instance_buffers, &mut self.instance_scratch);
             let buffer = chunks.as_mut().filter(|_| !per_inst).and_then(|upload| {
-                upload(buffers, scratch, *chunked, &buckets_m[l], &buckets_t[l], &lm.bounds, &mut chunk_bounds)
+                let mut bounds = lm.bounds;
+                if grid != 0 {
+                    let half = Vec3::ONE * bounds.extents().length();
+                    let pivot = bounds.center();
+                    bounds = Aabb { min: pivot - half, max: pivot + half };
+                }
+                upload(buffers, scratch, *chunked, &buckets_m[l], &buckets_t[l], &bounds, &mut chunk_bounds)
             });
             if let Some(buffer) = buffer {
                 for (k, ws) in buckets_m[l].chunks(CHUNK_INSTANCES).enumerate() {
@@ -1294,6 +1345,7 @@ impl<G: DrawGpu> List<G> {
                             total: buckets_m[l].len() as u32,
                             lod: 0,
                             lod_count: 1,
+                            octa_grid: grid,
                             raw_world: false,
                             stamp: 0,
                         }),
@@ -1427,7 +1479,7 @@ impl<G: DrawGpu> List<G> {
                 let base_mat = db.load_material(&b.material);
                 let mut per_instance_base = !can_chunk_mat(db, base_mat.as_ref(), can_chunk_custom);
                 let is_gpu = is_gpu_batch(b.matrices.len(), &base_mesh.bounds);
-                if b.lods.len() >= 2 && is_gpu && !per_instance_base && chunks.is_some() {
+                if is_gpu && !per_instance_base && chunks.is_some() {
                     let all_ok = b.lods.iter().take(zengine_scene::MAX_INSTANCE_LODS).all(|lod| {
                         let lmat = if lod.material.is_empty() {
                             base_mat.clone()
@@ -1513,15 +1565,17 @@ impl<G: DrawGpu> List<G> {
             let shadow_lod_bias = b.shadow_lod_bias.max(0);
 
             // Multi-LOD GPU path (Zone A): one raw-world buffer, per-LOD records sharing `batch` and `batch_lods`.
-            if b.lods.len() >= 2 && is_gpu && !per_instance_base && chunks.is_some() {
+            if !b.lods.is_empty() && is_gpu && !per_instance_base && chunks.is_some() {
                 let lod_count = b.lods.len().min(zengine_scene::MAX_INSTANCE_LODS);
                 let mut resolved = Vec::with_capacity(lod_count);
+                let mut grids = [0; zengine_scene::MAX_INSTANCE_LODS];
                 let mut meta = BatchLodMeta {
                     count: lod_count as u8,
                     index_counts: [0; zengine_scene::MAX_INSTANCE_LODS],
                     max_dist: [0.0; zengine_scene::MAX_INSTANCE_LODS],
                     min_screen: [0.0; zengine_scene::MAX_INSTANCE_LODS],
-                    impostors: [zengine_scene::InstanceImpostorMode::None; zengine_scene::MAX_INSTANCE_LODS],
+                    base_bounds: base_mesh.bounds,
+                    half: base_mesh.bounds.extents(),
                 };
                 for (l, lod) in b.lods.iter().take(lod_count).enumerate() {
                     let lm = if lod.mesh.is_empty() {
@@ -1535,10 +1589,20 @@ impl<G: DrawGpu> List<G> {
                     } else {
                         db.load_material(&lod.material).or_else(|| base_mat.clone())
                     };
+                    grids[l] = octa_grid(lod, &lm);
                     meta.index_counts[l] = lm.indices.len() as u32;
                     meta.max_dist[l] = lod.max_distance;
                     meta.min_screen[l] = lod.min_screen_height;
-                    meta.impostors[l] = lod.impostor;
+                    if lm.bounds.is_valid() {
+                        let offset = lm.bounds.center() - meta.base_bounds.center();
+                        let mut half = lm.bounds.extents();
+                        if grids[l] != 0 {
+                            half = Vec3::ONE * half.length();
+                        }
+                        meta.half.x = meta.half.x.max(offset.x.abs() + half.x);
+                        meta.half.y = meta.half.y.max(offset.y.abs() + half.y);
+                        meta.half.z = meta.half.z.max(offset.z.abs() + half.z);
+                    }
                     resolved.push((lm, lg, lmat));
                 }
                 if !resolved.iter().all(|(_, _, lmat)| can_chunk_mat(db, lmat.as_ref(), can_chunk_custom)) {
@@ -1568,7 +1632,9 @@ impl<G: DrawGpu> List<G> {
                 } else {
                     let (buffers, scratch) = (&mut self.instance_buffers, &mut self.instance_scratch);
                     chunks.as_mut().and_then(|upload| {
-                        upload(buffers, scratch, chunked, &b.matrices, &b.tints, &base_mesh.bounds, &mut chunk_bounds)
+                        let center = meta.base_bounds.center();
+                        let bounds = Aabb { min: center - meta.half, max: center + meta.half };
+                        upload(buffers, scratch, chunked, &b.matrices, &b.tints, &bounds, &mut chunk_bounds)
                     })
                 };
                 if let Some(buffer) = buffer {
@@ -1614,6 +1680,7 @@ impl<G: DrawGpu> List<G> {
                                 total: b.matrices.len() as u32,
                                 lod: 0,
                                 lod_count: lod_count as u8,
+                                octa_grid: grids[0],
                                 raw_world: true,
                                 stamp: if source < scene.instances().len() {
                                     scene.instance_stamps(source).get(k).copied().unwrap_or(0)
@@ -1667,6 +1734,7 @@ impl<G: DrawGpu> List<G> {
                                 total: b.matrices.len() as u32,
                                 lod: l as u8,
                                 lod_count: lod_count as u8,
+                                octa_grid: grids[l],
                                 raw_world: true,
                                 stamp: 0,
                             }),
@@ -1773,6 +1841,7 @@ impl<G: DrawGpu> List<G> {
                             total: b.matrices.len() as u32,
                             lod: 0,
                             lod_count: 1,
+                            octa_grid: 0,
                             raw_world: is_gpu,
                             stamp: if source < scene.instances().len() {
                                 scene.instance_stamps(source).get(k).copied().unwrap_or(0)

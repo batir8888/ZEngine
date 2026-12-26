@@ -147,6 +147,43 @@ fn formula_order_local_overrides_and_master_edits_are_independent() {
     );
 }
 
+#[test]
+fn semantic_edits_replay_once_on_new_topology_and_propagate_to_instances() {
+    let doc = make(json!([
+        {"op":"parameters","values":{"cuts":"1"}},
+        {"op":"define","name":"Panel","generator":{"op":"new_part","primitive":{"kind":"cube","size":[1,1,1],"subdivisions":"=cuts"}}},
+        {"op":"instance","name":"Twin","source":"Panel"},
+        {"op":"tag_verts","part":"Panel","tag":"top","query":{"extreme":"+Y"}},
+        {"op":"move","part":"Panel","verts":{"tag":"top"},"offset":[0,0.2,0]}
+    ]));
+    let mut doc = ModelDocument::from_json_str(&doc.to_json_string().unwrap()).unwrap();
+    for count in [2, 3] {
+        op(&mut doc, json!({"op":"parameters","values":{"cuts":count.to_string()}})).unwrap();
+        for name in ["Panel", "Twin"] {
+            let mesh = &doc.part(name).unwrap().mesh;
+            assert_eq!(mesh.vert_tags["top"].len(), (count + 1) * (count + 1));
+            assert!((mesh.describe().dimensions[1] - 1.2).abs() < 1e-5);
+        }
+    }
+    op(&mut doc, json!({"op":"detach","part":"Panel"})).unwrap();
+    assert!(assembly::describe(&doc).unwrap()["edits"].get("Panel").is_none());
+}
+
+#[test]
+fn failed_replay_is_atomic_and_index_based_edits_are_protected() {
+    let mut doc = make(json!([
+        {"op":"parameters","values":{"cuts":"1"}},
+        {"op":"define","name":"Panel","generator":{"op":"new_part","primitive":{"kind":"cube","size":[1,1,1],"subdivisions":"=cuts"}}},
+        {"op":"move","part":"Panel","verts":{"extreme":"+Y","expect":4},"offset":[0,0.2,0]}
+    ]));
+    let before = doc.to_json_string().unwrap();
+    let rebuild = json!({"op":"parameters","values":{"cuts":"2"}});
+    assert!(op(&mut doc, rebuild.clone()).unwrap_err().message.contains("replaying"));
+    assert_eq!(doc.to_json_string().unwrap(), before);
+    op(&mut doc, json!({"op":"move","part":"Panel","verts":{"ids":[0]},"offset":[0,0.1,0]})).unwrap();
+    assert!(op(&mut doc, rebuild).unwrap_err().message.contains("direct edits"));
+}
+
 fn point(doc: &ModelDocument, id: &str, label: &str) -> Vec3 {
     let data = assembly::describe(doc).unwrap();
     let value = &data["mounts"][id][label];
@@ -209,6 +246,19 @@ fn plane_parallel_and_tangent_leave_free_directions_unconstrained() {
         .reduce(f32::min)
         .unwrap();
     assert!((min - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn surface_tangent_uses_the_evaluated_mesh_and_rejects_missed_targets() {
+    let mut doc = blocks();
+    op(&mut doc, json!({"op":"mount","name":"Axis","part":"Base","at":{"kind":"local","axis":"+Y"}})).unwrap();
+    let seat =
+        json!({"op":"mate","name":"Contact","target":"Axis","moving":"Bottom","kind":"surface_tangent","gap":"2 mm"});
+    op(&mut doc, seat.clone()).unwrap();
+    assert!((measure(&doc, json!({"kind":"gap","part":"Base","other":"Follower"})) - 0.002).abs() < 4e-6);
+    op(&mut doc, json!({"op":"unmate","name":"Contact"})).unwrap();
+    doc.part_mut("Follower").unwrap().position.x += 8.;
+    assert!(op(&mut doc, seat).unwrap_err().message.contains("misses"));
 }
 
 #[test]

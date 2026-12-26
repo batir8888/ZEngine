@@ -75,6 +75,15 @@ pub(crate) trait OwnSwapchain<B: OwnBackend + ?Sized>: 'static {
 
 pub(crate) trait OwnPipelineCache<B: OwnBackend + ?Sized>: Default + 'static {
     fn get(&mut self, device: &B::Device, program: &Program, key: &PipelineKey) -> Result<&B::Pipeline, String>;
+    fn main_pipeline(
+        &mut self,
+        device: &B::Device,
+        program: &Program,
+        key: &PipelineKey,
+        samples: u32,
+    ) -> Result<&B::Pipeline, String> {
+        self.get(device, program, &PipelineKey { msaa4: samples == 4, ..*key })
+    }
 }
 
 pub(crate) trait OwnDevice<B: OwnBackend + ?Sized>: 'static {

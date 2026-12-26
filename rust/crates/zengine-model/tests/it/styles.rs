@@ -194,6 +194,17 @@ fn studio_uses_actual_skinned_bounds_and_pose_controls_and_runs_cloth() {
     opts.sheet.time = 0.25;
     let blink = render(&mut renderer, &mut db, &guid, &opts).unwrap();
     assert_ne!(base, blink);
+    let original = zengine_anim::load_gltf(&_temp.path().join("Assets/Hero.glb"), "juniper").unwrap();
+    let editable = zengine_model::import::from_asset(&original, true).unwrap();
+    let loaded = ModelDocument::from_json_str(&editable.to_json_string().unwrap()).unwrap();
+    let (_roundtrip, mut imported_db, _, _) = scene(&loaded);
+    let imported_guid = imported_db.find_by_path("Assets/Hero.glb").unwrap().guid.to_string();
+    let replay = render(&mut renderer, &mut imported_db, &imported_guid, &opts).unwrap();
+    let differences = blink.as_raw().iter().zip(replay.as_raw()).map(|(&a, &b)| a.abs_diff(b));
+    let max = differences.clone().max().unwrap();
+    let mean = differences.map(f64::from).sum::<f64>() / blink.as_raw().len() as f64;
+    eprintln!("Juniper GLB roundtrip at 0.25 s: mean {mean:.6}, max {max}");
+    assert!(mean < 0.05, "Juniper changed after GLB round trip: mean {mean}, max {max}");
     opts.sheet.time = 0.;
     opts.sheet.controls.insert("Happy".into(), 1.);
     let smile = render(&mut renderer, &mut db, &guid, &opts).unwrap();

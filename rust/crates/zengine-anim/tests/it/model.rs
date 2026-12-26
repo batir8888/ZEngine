@@ -356,6 +356,25 @@ fn morph_gltf() -> String {
     j.to_string()
 }
 
+#[test]
+fn import_sparse_higher_uv_sets_and_select_material_chart() {
+    let mut source: Json = serde_json::from_str(&morph_gltf()).unwrap();
+    let attrs = &mut source["meshes"][0]["primitives"][0]["attributes"];
+    attrs["TEXCOORD_2"] = attrs["TEXCOORD_1"].clone();
+    attrs["TEXCOORD_7"] = attrs["TEXCOORD_0"].clone();
+    attrs["TEXCOORD_12"] = attrs["POSITION"].clone(); // wrong accessor shape
+    source["materials"][0]["normalTexture"]["texCoord"] = json!(7);
+    let model = zengine_anim::load_gltf_bytes(source.to_string().as_bytes(), "uv.gltf", Path::new("."), "uv").unwrap();
+    let mut mesh = model.meshes[0].primitives[0].mesh.as_deref().unwrap().clone();
+    assert_eq!(model.materials[0].as_ref().unwrap().uv1_maps, zengine_assets::Material::UV1_NORMAL);
+    assert_eq!(mesh.extra_uvs.len(), 2);
+    assert_eq!(mesh.material_uv_set, Some(7));
+    mesh.reorder_vertices(&[3, 0, 3, 2]);
+    assert_eq!(mesh.extra_uvs[&2], mesh.uv1);
+    assert_eq!(mesh.material_uvs(), mesh.vertices.iter().map(|v| v.uv).collect::<Vec<_>>());
+    assert_ne!(mesh.material_uvs(), mesh.uv1);
+}
+
 /// glTF morph targets (dense and sparse, names, weights of the mesh and the node), the second UV set and a map on it;
 /// the targets follow the vertices through the import settings' normals and scale.
 #[test]

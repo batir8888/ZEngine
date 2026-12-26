@@ -37,6 +37,10 @@ pub struct Mesh {
     /// Second texture coordinates (glTF `TEXCOORD_1`), one per vertex; empty = none (maps set to read them read
     /// `uv`). Skinned meshes carry them to the GPU ([`Material::uv1_maps`]).
     pub uv1: Vec<Vec2>,
+    /// Higher glTF TEXCOORD_n streams keyed by the original set number, including sparse numbering.
+    pub extra_uvs: std::collections::BTreeMap<u32, Vec<Vec2>>,
+    /// Source of the second material stream when a glTF primitive uses a set above TEXCOORD_1.
+    pub material_uv_set: Option<u32>,
     /// Morph targets: position and normal deltas added to the rest pose before skinning, by the weights of the
     /// renderer that draws the mesh (`SkinnedMeshRenderer::blend_shape_weights`).
     pub blend_shapes: Vec<BlendShape>,
@@ -58,6 +62,14 @@ pub struct BlendShape {
 }
 
 impl Mesh {
+    /// Standard materials may sample a second chart independently of the lightmap atlas.
+    pub fn material_uvs(&self) -> &[Vec2] {
+        match self.material_uv_set {
+            Some(id) => self.extra_uvs.get(&id).map_or(&[], Vec::as_slice),
+            None => &self.uv1,
+        }
+    }
+
     pub fn sub_mesh_count(&self) -> usize {
         self.sub_meshes.len().max(1)
     }
@@ -132,6 +144,11 @@ impl Mesh {
         }
         if self.uv1.len() == old_count {
             self.uv1 = order.iter().map(|&o| self.uv1[o as usize]).collect();
+        }
+        for uvs in self.extra_uvs.values_mut() {
+            if uvs.len() == old_count {
+                *uvs = order.iter().map(|&o| uvs[o as usize]).collect();
+            }
         }
         if self.tangents.len() == old_count {
             self.tangents = order.iter().map(|&o| self.tangents[o as usize]).collect();

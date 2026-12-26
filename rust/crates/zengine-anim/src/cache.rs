@@ -32,7 +32,7 @@ use crate::model::{
 /// File name inside `Library/Imported/<guid>/`.
 pub const MODEL_CACHE_FILE: &str = "model.pmdl";
 
-const MODEL_CACHE_VERSION: u32 = 1;
+const MODEL_CACHE_VERSION: u32 = 2;
 const MODEL_HEADER: usize = 4 + 4 + 8 + 8;
 
 const FLAG_HAS_SKIN: u32 = 1 << 0;
@@ -41,6 +41,7 @@ const FLAG_HAS_SUBMESHES: u32 = 1 << 2;
 const FLAG_HAS_BIND_POSES: u32 = 1 << 3;
 const FLAG_HAS_BLEND_SHAPES: u32 = 1 << 4;
 const FLAG_HAS_TANGENTS: u32 = 1 << 5;
+const FLAG_HAS_EXTRA_UVS: u32 = 1 << 6;
 
 fn fnv_u64(mut h: u64, v: u64) -> u64 {
     for b in v.to_le_bytes() {
@@ -373,6 +374,9 @@ fn write_mesh(out: &mut Vec<u8>, m: &Mesh) {
     if m.uv1.len() == nv && nv > 0 {
         flags |= FLAG_HAS_UV1;
     }
+    if !m.extra_uvs.is_empty() || m.material_uv_set.is_some() {
+        flags |= FLAG_HAS_EXTRA_UVS;
+    }
     if !m.sub_meshes.is_empty() {
         flags |= FLAG_HAS_SUBMESHES;
     }
@@ -407,6 +411,15 @@ fn write_mesh(out: &mut Vec<u8>, m: &Mesh) {
     }
     if flags & FLAG_HAS_UV1 != 0 {
         put_vec2_shuffled(out, &m.uv1);
+    }
+    if flags & FLAG_HAS_EXTRA_UVS != 0 {
+        put_u32(out, m.material_uv_set.unwrap_or(1));
+        let streams = m.extra_uvs.iter().filter(|(index, uvs)| **index >= 2 && uvs.len() == nv);
+        put_u32(out, streams.clone().count() as u32);
+        for (&index, uvs) in streams {
+            put_u32(out, index);
+            put_vec2_shuffled(out, uvs);
+        }
     }
     // Indices: zigzag + varint delta-coded.
     put_delta_u32s(out, &m.indices);
@@ -489,6 +502,18 @@ fn read_mesh(r: &mut Reader<'_>) -> Option<Mesh> {
         })
         .collect();
     let uv1 = if flags & FLAG_HAS_UV1 != 0 { r.vec2_shuffled(nv)? } else { Vec::new() };
+    let mut extra_uvs = std::collections::BTreeMap::new();
+    let mut material_uv_set = None;
+    if flags & FLAG_HAS_EXTRA_UVS != 0 {
+        let set = r.u32()?;
+        material_uv_set = (set >= 2).then_some(set);
+        for _ in 0..r.u32()? {
+            let index = r.u32()?;
+            if index < 2 || extra_uvs.insert(index, r.vec2_shuffled(nv)?).is_some() {
+                return None;
+            }
+        }
+    }
     let indices = r.delta_u32s(ni)?;
 
     let mut sub_meshes = Vec::new();
@@ -565,6 +590,8 @@ fn read_mesh(r: &mut Reader<'_>) -> Option<Mesh> {
         skin,
         bind_poses,
         uv1,
+        extra_uvs,
+        material_uv_set,
         blend_shapes,
         tangents,
     })
@@ -805,6 +832,12 @@ pub fn read_model_cache(file: &Path, stamp: u64, settings_hash: u64) -> Option<M
 
 /// Decodes a `PMDL`/`PMDZ` buffer into [`ModelData`].
 pub fn decode_model_cache(d: &[u8], stamp: u64, settings_hash: u64) -> Option<ModelData> {
+    decode_import(d, stamp, settings_hash, false)
+}
+
+// The player cannot regenerate an editable .zmodel. Its two UV channels fit the v1
+// format. Still require the exact stamp and settings when running a source project.
+pub(crate) fn decode_import(d: &[u8], stamp: u64, settings_hash: u64, player_zmodel: bool) -> Option<ModelData> {
     if d.len() < MODEL_HEADER || (&d[0..4] != b"PMDL" && &d[0..4] != b"PMDZ") {
         return None;
     }
@@ -812,7 +845,8 @@ pub fn decode_model_cache(d: &[u8], stamp: u64, settings_hash: u64) -> Option<Mo
     let version = u32::from_le_bytes(rd(d, 4));
     let st = u64::from_le_bytes(rd(d, 8));
     let sh = u64::from_le_bytes(rd(d, 16));
-    if version != MODEL_CACHE_VERSION || (stamp != 0 && (st != stamp || sh != settings_hash)) {
+    let legacy_player = version == 1 && (stamp == 0 || player_zmodel);
+    if (!legacy_player && version != MODEL_CACHE_VERSION) || (stamp != 0 && (st != stamp || sh != settings_hash)) {
         return None;
     }
     let inflated;
@@ -938,6 +972,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_project_zmodel_still_checks_the_stamp_and_import_settings() {
+        let model = ModelData { name: "Tree".into(), ..ModelData::default() };
+        // Without any extra UV streams the two payload formats are identical.
+        let mut v1 = model_cache_bytes(&model, 123, 456).unwrap();
+        v1[4..8].copy_from_slice(&1_u32.to_le_bytes());
+        assert_eq!(decode_import(&v1, 123, 456, true).unwrap().name, "Tree");
+        assert!(decode_import(&v1, 124, 456, true).is_none());
+        assert!(decode_import(&v1, 123, 457, true).is_none());
+        assert!(decode_model_cache(&v1, 123, 456).is_none());
+        assert!(decode_model_cache(&v1, 0, 0).is_some());
+    }
+
+    #[test]
     fn model_cache_roundtrip_with_skin_morphs_clips_and_compression() {
         // Build a synthetic skinned mesh with 400 vertices and 12 sparse morph targets.
         let mut vertices = Vec::new();
@@ -980,6 +1027,8 @@ mod tests {
             sub_meshes: vec![0..600, 600..1194],
             skin,
             bind_poses: vec![Mat4::IDENTITY; 4],
+            extra_uvs: [(3, uv1.clone()), (12, vec![Vec2::new(0.25, 0.75); uv1.len()])].into(),
+            material_uv_set: Some(12),
             uv1,
             blend_shapes,
             ..Default::default()
@@ -1065,6 +1114,9 @@ mod tests {
             assert_eq!(m1.skin, m0.skin);
             assert_eq!(m1.bind_poses, m0.bind_poses);
             assert_eq!(m1.uv1, m0.uv1);
+            assert_eq!(m1.extra_uvs, m0.extra_uvs);
+            assert_eq!(m1.material_uv_set, Some(12));
+            assert_eq!(m1.material_uvs(), m0.material_uvs());
             assert_eq!(m1.blend_shapes, m0.blend_shapes);
             assert_eq!(back.materials[0].as_ref().unwrap().albedo_map, "abcd#tex0");
             assert_eq!(back.textures[0].as_ref().unwrap().width, 8);

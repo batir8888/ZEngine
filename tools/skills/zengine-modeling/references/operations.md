@@ -139,7 +139,7 @@
 ]
 ```
 
-> **Известное ограничение (`uv_op`, `M-67`):** `RecipeStep::UvOp` оборачивает `uv_ops::UvOpStep` (внутренний enum `UvOpKind` также использует `#[serde(tag = "op")]`), поэтому в одном JSON-объекте шага возникает конфликт двух ключей `"op"`. Пока это не исправлено, расширенные операции UV (`stitch`, `straighten`, `relax`, `equalize_density`, `pack_islands`, `transfer_textures`) вызываются через Rust API `zengine_model::uv_ops::apply_uv_op`, а в рецептах и CLI используйте `uv_unwrap` / `zengine model uv`.
+В шаге `uv_op` поле `kind` выбирает операцию `stitch`, `straighten`, `relax`, `equalize_density`, `pack_islands` или `transfer_textures`. Например, `{"op":"uv_op","part":"Body","kind":"relax","iterations":4,"pinned_verts":[0,1]}` закрепит две вершины при сглаживании UV. Для переноса текстур укажи также `source_part`.
 
 ## 7. Упаковка, оптимизация, сокеты, pivot и импосторы (`M-84`, `M-90`, `M-91`, `M-94`, `M-111`)
 

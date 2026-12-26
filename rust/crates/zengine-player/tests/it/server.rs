@@ -228,3 +228,35 @@ fn server_reports_batch_mode() {
     );
     assert!(project.join("Logs").join("server.log").exists());
 }
+
+#[test]
+fn first_scene_observes_requested_screen_size_during_startup() {
+    if managed_dir().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("screen");
+    server_project(&project, &scene_json(r#", {"type": "Script", "props": {"scriptType": "ScreenProbe"}}"#));
+    write(
+        &project.join("Assets/Scripts/ScreenProbe.cs"),
+        r#"using ZEngine;
+
+public class ScreenProbe : MonoBehaviour
+{
+    void LogSize() => System.IO.File.AppendAllText("screen.txt", $"{Screen.width}x{Screen.height} ");
+    void Awake() => LogSize();
+    void Start() => LogSize();
+}
+"#,
+    );
+    let (out, text) = player(
+        &["--headless", "--no-audio", "--compile", "--frames", "2", "--width", "800", "--height", "600"],
+        &project,
+    );
+    if !out.status.success() && std::env::var_os("CI").is_some() && text.contains("Renderer initialization failed") {
+        eprintln!("skipped: {text}");
+        return;
+    }
+    assert!(out.status.success(), "{text}");
+    assert_eq!(std::fs::read_to_string(project.join("screen.txt")).unwrap_or_default(), "800x600 800x600 ", "{text}");
+}

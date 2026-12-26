@@ -18,14 +18,14 @@ use zengine_gi_data::rt::{ProbeStats, RtObject};
 pub(super) mod command_buffer;
 mod compute;
 mod custom;
-mod ddgi;
+pub(super) mod ddgi;
 mod effects;
 mod instance_cull;
 mod light_probes;
 mod mesh_pool;
 pub(super) mod occlusion;
 mod post;
-mod radiance_cascades;
+pub(super) mod radiance_cascades;
 mod raytracing;
 mod reflection_probes;
 mod scene;
@@ -1278,6 +1278,7 @@ impl<B: OwnBackend> Mipgen<B> {
                 topology: crate::rhi::Topology::TriangleList,
                 cull: crate::rhi::Cull::None,
                 wireframe: false,
+                msaa4: false,
                 alpha_to_coverage: false,
             })
         };

@@ -450,13 +450,45 @@ pub fn bmesh_from_render_meshes(primitives: &[(u16, &Mesh)], weld_eps: f32, reco
     let mut out = BMesh::new();
     let cell = weld_eps.max(1e-6);
     let mut buckets: FastMap<(i32, i32, i32), Vec<(VertId, Vec3)>> = FastMap::default();
+    let mut normals = Vec::new();
 
     for &(mat_slot, mesh) in primitives {
         let mut idx_to_vid: Vec<VertId> = Vec::with_capacity(mesh.vertices.len());
-        let mut orig_normals: Vec<Vec3> = Vec::with_capacity(mesh.vertices.len());
+        // Coincident vertices can belong to separately moving surfaces (e.g. the two eyelids).
+        // Welding those vertices would silently replace one set of displacements with the other.
+        let mut deltas = vec![Vec::new(); mesh.vertices.len()];
+        for bs in &mesh.blend_shapes {
+            let target = out.morphs.iter().position(|m| m.name == bs.name).unwrap_or_else(|| {
+                out.morphs.push(MorphTarget {
+                    name: bs.name.clone(),
+                    default_weight: bs.default_weight,
+                    deltas: BTreeMap::new(),
+                });
+                out.morphs.len() - 1
+            });
+            for (&vi, &dp) in bs.vertices.iter().zip(&bs.positions) {
+                if let Some(vertex) = deltas.get_mut(vi as usize)
+                    && dp.length() > 1e-7
+                {
+                    vertex.push((target, dp));
+                }
+            }
+        }
 
         for (i, v) in mesh.vertices.iter().enumerate() {
             let p = v.position;
+            let weights = mesh
+                .skin
+                .get(i)
+                .map(|sw| {
+                    sw.joints
+                        .iter()
+                        .zip(sw.weights.iter())
+                        .filter(|&(_, &w)| w > 1e-6)
+                        .map(|(&j, &w)| (j as u16, w))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let cx = (p.x / cell).floor() as i32;
             let cy = (p.y / cell).floor() as i32;
             let cz = (p.z / cell).floor() as i32;
@@ -465,9 +497,16 @@ pub fn bmesh_from_render_meshes(primitives: &[(u16, &Mesh)], weld_eps: f32, reco
             'search: for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
-                        if let Some(list) = buckets.get(&(cx + dx, cy + dy, cz + dz)) {
+                        if let Some(list) =
+                            buckets.get(&(cx.saturating_add(dx), cy.saturating_add(dy), cz.saturating_add(dz)))
+                        {
                             for &(cand, cp) in list {
-                                if (cp - p).length() <= weld_eps {
+                                if (cp - p).length() <= weld_eps
+                                    && out.vert(cand).unwrap().weights == weights
+                                    && out.morphs.iter().enumerate().all(|(m, shape)| {
+                                        shape.deltas.get(&cand) == deltas[i].iter().find(|d| d.0 == m).map(|d| &d.1)
+                                    })
+                                {
                                     found = Some(cand);
                                     break 'search;
                                 }
@@ -479,46 +518,14 @@ pub fn bmesh_from_render_meshes(primitives: &[(u16, &Mesh)], weld_eps: f32, reco
             let vid = if let Some(existing) = found {
                 existing
             } else {
-                let weights = mesh
-                    .skin
-                    .get(i)
-                    .map(|sw| {
-                        sw.joints
-                            .iter()
-                            .zip(sw.weights.iter())
-                            .filter(|&(_, &w)| w > 1e-6)
-                            .map(|(&j, &w)| (j as u16, w))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
                 let nid = out.add_vert_with_weights(p, weights);
+                for &(m, dp) in &deltas[i] {
+                    out.morphs[m].deltas.insert(nid, dp);
+                }
                 buckets.entry((cx, cy, cz)).or_default().push((nid, p));
                 nid
             };
             idx_to_vid.push(vid);
-            orig_normals.push(v.normal);
-        }
-
-        // Preserve blend shapes mapped onto welded VertIds!
-        for bs in &mesh.blend_shapes {
-            let target = if let Some(existing) = out.morphs.iter_mut().find(|m| m.name == bs.name) {
-                existing
-            } else {
-                out.morphs.push(MorphTarget {
-                    name: bs.name.clone(),
-                    default_weight: bs.default_weight,
-                    deltas: BTreeMap::new(),
-                });
-                out.morphs.last_mut().unwrap()
-            };
-            for (k, &vi) in bs.vertices.iter().enumerate() {
-                if let Some(&vid) = idx_to_vid.get(vi as usize)
-                    && let Some(&dp) = bs.positions.get(k)
-                    && dp.length() > 1e-7
-                {
-                    target.deltas.entry(vid).or_insert(dp);
-                }
-            }
         }
 
         // Add faces with original per-corner UV0/UV1.
@@ -536,33 +543,37 @@ pub fn bmesh_from_render_meshes(primitives: &[(u16, &Mesh)], weld_eps: f32, reco
                 LoopData { uv: mesh.vertices[ib].uv, uv1: mesh.uv1.get(ib).copied().unwrap_or(Vec2::default()) },
                 LoopData { uv: mesh.vertices[ic].uv, uv1: mesh.uv1.get(ic).copied().unwrap_or(Vec2::default()) },
             ];
-            let _ = out.add_face(&vs, Some(&ls), mat_slot, true);
+            if out.add_face(&vs, Some(&ls), mat_slot, true).is_ok() {
+                normals.push([
+                    mesh.vertices[ia].normal,
+                    mesh.vertices[ib].normal,
+                    mesh.vertices[ic].normal,
+                    Vec3::ZERO,
+                ]);
+            }
         }
     }
 
-    // Mark sharp edges where neighboring faces exceed 45° dihedral angle.
-    for eid in out.edge_ids().collect::<Vec<_>>() {
-        if let Some(ang) = out.edge_dihedral_deg(eid)
-            && ang >= 45.0
-        {
-            out.edge_mut(eid).unwrap().sharp = true;
-        }
-    }
-    // An imported UV chart discontinuity is a real seam. Dissolving the
-    // diagonal would discard one of the two per-corner frames.
+    // Both UV and normal discontinuities survive a weld. Retain the sharp flag after edits too.
     for e in out.edge_ids().collect::<Vec<_>>() {
         let [a, b] = out.edge_faces(e) else { continue };
         let corner = |f, i| {
             let face = out.face(f).unwrap();
-            face.loops[face.verts.iter().position(|&id| id == i).unwrap()]
+            let index = face.verts.iter().position(|&id| id == i).unwrap();
+            (face.loops[index], normals[f.0 as usize][index])
         };
-        if out.edge(e).unwrap().verts.iter().any(|&i| {
-            let (l, r) = (corner(*a, i), corner(*b, i));
-            l.uv != r.uv || l.uv1 != r.uv1
-        }) {
-            out.edge_mut(e).unwrap().seam = true;
+        let mut sharp = out.edge_dihedral_deg(e).is_some_and(|ang| ang >= 45.);
+        let mut seam = false;
+        for i in out.edge(e).unwrap().verts {
+            let ((l, ln), (r, rn)) = (corner(*a, i), corner(*b, i));
+            seam |= l != r;
+            sharp |= ln != rn;
         }
+        let edge = out.edge_mut(e).unwrap();
+        edge.seam = seam;
+        edge.sharp = sharp;
     }
+    out.set_imported_normals(normals).expect("one normal frame per imported triangle");
     if recover_quads {
         ops::quadrangulate_faces(&mut out, 10.0);
     }

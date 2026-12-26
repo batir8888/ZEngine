@@ -62,6 +62,7 @@ fn main() {
         "shaders/builtin.hlsl",
         "shaders/occlusion_test.hlsl",
         "shaders/hi_z.hlsl",
+        "shaders/instance_lod.hlsl",
         "shaders/instance_cull.hlsl",
         "shaders/occlusion_items.hlsl",
         "shaders/occlusion_instances.hlsl",
@@ -103,9 +104,11 @@ fn main() {
     let builtin_hash = fnv1a_source_hash(&format!("{}{}", read("shaders/zengine.hlsl"), read("shaders/builtin.hlsl")));
     let test = read("shaders/occlusion_test.hlsl");
     let culling_hi_z_hash = fnv1a_source_hash(&read("shaders/hi_z.hlsl"));
-    let culling_instance_hash = fnv1a_source_hash(&read("shaders/instance_cull.hlsl"));
+    let lod = read("shaders/instance_lod.hlsl");
+    let culling_instance_hash = fnv1a_source_hash(&format!("{lod}\n{}", read("shaders/instance_cull.hlsl")));
     let culling_items_hash = fnv1a_source_hash(&format!("{test}\n{}", read("shaders/occlusion_items.hlsl")));
-    let culling_instances_hash = fnv1a_source_hash(&format!("{test}\n{}", read("shaders/occlusion_instances.hlsl")));
+    let culling_instances_hash =
+        fnv1a_source_hash(&format!("{test}\n#define HI_Z_BATCH\n{lod}\n{}", read("shaders/occlusion_instances.hlsl")));
     let morph_hash = fnv1a_source_hash(&read("shaders/morph.hlsl"));
     let rc_src = format!(
         "#define CASCADES 5\n#define NX 32\n#define NY 16\n#define NZ 32\n#define PROBES 16384\n#define BOXES 8\n{}",
@@ -118,11 +121,7 @@ fn main() {
         read("shaders/ddgi.hlsl")
     );
     let ddgi_hash = fnv1a_source_hash(&ddgi_src);
-    let deferred_src = format!(
-        "#define ZENGINE_COMPUTE_LIGHTING 1\n{}{}",
-        read("shaders/zengine.hlsl"),
-        read("shaders/deferred_lighting.hlsl")
-    );
+    let deferred_src = format!("{}\n{}", read("shaders/zengine.hlsl"), read("shaders/deferred_lighting.hlsl"));
     let deferred_lighting_hash = fnv1a_source_hash(&deferred_src);
 
     let hashes_rs = format!(

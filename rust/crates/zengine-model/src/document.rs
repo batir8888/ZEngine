@@ -596,6 +596,9 @@ struct WireMesh {
 #[derive(Serialize, Deserialize)]
 struct WireFace {
     v: Vec<u32>,
+    /// Imported shading in triangle order, or in quad order with the original 0-2 diagonal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    normals: Vec<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     uv: Vec<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -651,6 +654,7 @@ impl WireMesh {
             let has_uv1 = f.loops.iter().any(|l| l.uv1 != Vec2::default());
             faces.push(WireFace {
                 v: f.verts.iter().map(|id| id.0).collect(),
+                normals: compacted.imported_normals(fid).unwrap_or_default().iter().map(|n| [n.x, n.y, n.z]).collect(),
                 uv: if has_uv { f.loops.iter().map(|l| [l.uv.x, l.uv.y]).collect() } else { Vec::new() },
                 uv1: if has_uv1 { f.loops.iter().map(|l| [l.uv1.x, l.uv1.y]).collect() } else { Vec::new() },
                 mat: f.material,
@@ -704,8 +708,19 @@ impl WireMesh {
             let w = self.weights.get(&(i as u32)).cloned().unwrap_or_default();
             m.add_vert_with_weights(Vec3::new(p[0], p[1], p[2]), w);
         }
+        let mut normals = Vec::new();
         for wf in self.faces {
             let vs: Vec<VertId> = wf.v.iter().map(|&id| VertId(id)).collect();
+            if !wf.normals.is_empty() {
+                if wf.normals.len() != vs.len() || wf.normals.len() > 4 {
+                    return Err(ModelError::invalid("invalid imported face normal count"));
+                }
+                let mut frame = [Vec3::ZERO; 4];
+                for (n, [x, y, z]) in frame.iter_mut().zip(wf.normals) {
+                    *n = Vec3::new(x, y, z);
+                }
+                normals.push(frame);
+            }
             let ls: Vec<LoopData> = (0..vs.len())
                 .map(|i| LoopData {
                     uv: wf.uv.get(i).map_or(Vec2::default(), |u| Vec2::new(u[0], u[1])),
@@ -738,6 +753,9 @@ impl WireMesh {
         for wm in self.morphs {
             let deltas = wm.deltas.into_iter().map(|(id, d)| (VertId(id), Vec3::new(d[0], d[1], d[2]))).collect();
             m.morphs.push(MorphTarget { name: wm.name, default_weight: wm.default_weight, deltas });
+        }
+        if !normals.is_empty() {
+            m.set_imported_normals(normals)?;
         }
         Ok(m)
     }

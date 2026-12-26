@@ -351,6 +351,28 @@ fn kept_caster_orders_follow_scene_edits() {
     }
     let id = quads[0];
     assert!(shade(&mut r, &mut db, &mut scene), "the opaque quad");
+    let mut cutout = (*db.load_mesh("builtin:Quad").unwrap()).clone();
+    for v in &mut cutout.vertices {
+        v.uv = Vec2::new(0.25, 0.5);
+    }
+    cutout.uv1 = vec![Vec2::new(0.75, 0.5); cutout.vertices.len()];
+    db.register_transient_mesh("mesh:cutout", Some(Arc::new(cutout)));
+    db.register_transient_material(
+        "test:cutout_uv1",
+        Some(Arc::new(Material {
+            blend_mode: 1,
+            cutoff: 0.5,
+            albedo_map: "test:half".into(),
+            uv1_maps: Material::UV1_ALBEDO,
+            ..Default::default()
+        })),
+    );
+    let mr = scene.get_as_mut::<MeshRenderer>(id).unwrap();
+    mr.mesh = "mesh:cutout".into();
+    mr.material = "test:cutout".into();
+    assert!(shade(&mut r, &mut db, &mut scene), "UV0 reads opaque texels");
+    scene.get_as_mut::<MeshRenderer>(id).unwrap().material = "test:cutout_uv1".into();
+    assert!(!shade(&mut r, &mut db, &mut scene), "UV1 reads transparent texels in the shadow pass too");
     scene.get_as_mut::<MeshRenderer>(id).unwrap().material = "test:glass".into();
     assert!(!shade(&mut r, &mut db, &mut scene), "the quad turned glass");
 }

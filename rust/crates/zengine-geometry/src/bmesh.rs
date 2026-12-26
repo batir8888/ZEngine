@@ -130,6 +130,9 @@ pub struct BMesh {
     verts: Vec<Option<Vert>>,
     edges: Vec<Option<Edge>>,
     faces: Vec<Option<Face>>,
+    // Imported triangle or recovered quad corners. This also records the original 0-2
+    // diagonal for recovered quads. Geometry edits revert to generated shading.
+    imported_normals: Vec<[Vec3; 4]>,
 
     /// Adjacency indices maintained automatically by mutation methods.
     edge_map: FastMap<(VertId, VertId), EdgeId>,
@@ -196,7 +199,28 @@ impl BMesh {
 
     #[inline]
     pub fn vert_mut(&mut self, id: VertId) -> Option<&mut Vert> {
+        self.imported_normals.clear();
         self.verts.get_mut(id.0 as usize)?.as_mut()
+    }
+
+    /// Joint remapping does not change the surface or invalidate imported normals.
+    pub fn skin_weights_mut(&mut self) -> impl Iterator<Item = &mut (u16, f32)> {
+        self.verts.iter_mut().flatten().flat_map(|v| &mut v.weights)
+    }
+
+    /// Retain the source corner normals and triangulation until the surface is edited.
+    /// Recovered quads must have the dissolved edge between corners 0 and 2.
+    pub fn set_imported_normals(&mut self, normals: Vec<[Vec3; 4]>) -> Result<()> {
+        if normals.len() != self.face_slots() || self.faces.iter().flatten().any(|f| f.verts.len() > 4) {
+            return Err(ModelError::invalid("expected imported normals for each triangle or quad"));
+        }
+        self.imported_normals = normals;
+        Ok(())
+    }
+
+    pub fn imported_normals(&self, fid: FaceId) -> Option<&[Vec3]> {
+        let normals = self.imported_normals.get(fid.0 as usize)?;
+        normals.get(..self.face(fid)?.verts.len())
     }
 
     #[inline]
@@ -206,6 +230,7 @@ impl BMesh {
 
     #[inline]
     pub fn edge_mut(&mut self, id: EdgeId) -> Option<&mut Edge> {
+        self.imported_normals.clear();
         self.edges.get_mut(id.0 as usize)?.as_mut()
     }
 
@@ -216,6 +241,7 @@ impl BMesh {
 
     #[inline]
     pub fn face_mut(&mut self, id: FaceId) -> Option<&mut Face> {
+        self.imported_normals.clear();
         self.faces.get_mut(id.0 as usize)?.as_mut()
     }
 
@@ -503,6 +529,7 @@ impl BMesh {
             self.edge_faces[eid.0 as usize].push(fid);
             self.vert_faces[a.0 as usize].push(fid);
         }
+        self.imported_normals.clear();
         self.faces.push(Some(Face { verts: vsmall, loops: loop_vec, material, smooth }));
         Ok(fid)
     }
@@ -511,6 +538,7 @@ impl BMesh {
         let Some(face) = self.faces.get_mut(fid.0 as usize).and_then(Option::take) else {
             return;
         };
+        self.imported_normals.clear();
         let n = face.verts.len();
         for i in 0..n {
             let a = face.verts[i];
@@ -663,6 +691,9 @@ impl BMesh {
         for morph in &self.morphs {
             let deltas = morph.deltas.iter().filter_map(|(id, &d)| v_map.get(id).map(|&nid| (nid, d))).collect();
             next.morphs.push(MorphTarget { name: morph.name.clone(), default_weight: morph.default_weight, deltas });
+        }
+        if !self.imported_normals.is_empty() {
+            next.imported_normals = self.face_ids().map(|f| self.imported_normals[f.0 as usize]).collect();
         }
         *self = next;
     }
@@ -930,13 +961,20 @@ impl BMesh {
                     continue;
                 }
                 let n = face.verts.len();
-                let tris = triangulate_polygon_indices(self, &face.verts, fn_);
+                let imported = self.imported_normals(fid);
+                let tris = if imported.is_some() && n == 4 {
+                    vec![[0, 1, 2], [0, 2, 3]]
+                } else {
+                    triangulate_polygon_indices(self, &face.verts, fn_)
+                };
                 let mut local_indices: SmallVec<[u32; 8]> = SmallVec::with_capacity(n);
 
                 for ci in 0..n {
                     let vid = face.verts[ci];
                     let loop_data = face.loops[ci];
-                    let corner_normal = if !face.smooth {
+                    let corner_normal = if let Some(normal) = imported.map(|ns| ns[ci]).filter(|n| n.length() > 1e-8) {
+                        normal
+                    } else if !face.smooth {
                         fn_
                     } else {
                         compute_smooth_corner_normal(self, vid, fid, fn_, cos_limit, &face_normals, &face_areas)

@@ -418,6 +418,7 @@ fn draws_indexed_vertices_with_depth_and_blending() {
         topology: Topology::TriangleList,
         cull: Cull::Back,
         wireframe: false,
+        msaa4: false,
         alpha_to_coverage: false,
     };
     let opaque = device.create_render_pipeline(&desc).unwrap();
@@ -509,6 +510,7 @@ fn masks_draws_with_stencil_and_instances() {
         topology: Topology::TriangleStrip,
         cull: Cull::None,
         wireframe: false,
+        msaa4: false,
         alpha_to_coverage: false,
     };
     let mark = device.create_render_pipeline(&desc).unwrap();
@@ -845,6 +847,7 @@ fn builtin_programs_make_vulkan_pipelines() {
             topology: Topology::TriangleList,
             cull: Cull::Back,
             wireframe: false,
+            msaa4: false,
             alpha_to_coverage: false,
         };
         match device.create_render_pipeline(&desc) {
@@ -1005,6 +1008,7 @@ fn pipeline_cache_builds_keyed_pipelines_and_persists_to_disk() {
         color_mask: 15,
         depth_only_fragment: false,
         stencil: None,
+        msaa4: false,
         alpha_to_coverage: false,
         reversed_z: false,
     };
@@ -1172,4 +1176,78 @@ void cs(uint3 tid : SV_DispatchThreadID) {
     assert!(bytemuck::cast_slice::<u8, u32>(&raw1).iter().all(|&v| v == 11));
     assert!(bytemuck::cast_slice::<u8, u32>(&raw2).iter().all(|&v| v == 22));
     assert!(device.debug_messages().is_empty(), "{:?}", device.debug_messages());
+}
+
+/// Every build and consumer belongs to a single list. No CPU wait or queue submit can substitute
+/// for the BLAS-to-TLAS and TLAS-to-shader dependencies inside that list.
+#[test]
+fn acceleration_builds_feed_compute_vertex_and_fragment_queries_in_one_submit() {
+    let Some(device) = device() else { return };
+    if !device.ray_queries() {
+        crate::common::skip_or_fail("Vulkan adapter has no inline ray queries");
+        return;
+    }
+    const TRACE: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<uint> hits : register(u0);
+
+uint trace(float x) {
+    RayDesc ray;
+    ray.Origin = float3(x, 0, 0);
+    ray.Direction = float3(0, 0, 1);
+    ray.TMin = 0.0;
+    ray.TMax = 32.0;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray);
+    while (q.Proceed()) {}
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) return q.CommittedInstanceID();
+    return 0u;
+}
+
+[numthreads(1, 1, 1)]
+void cs() {
+    hits[0] = trace(-2.0);
+    hits[1] = trace(0.0);
+    hits[2] = trace(2.0);
+}
+
+struct Varyings { float4 pos : SV_Position; nointerpolation uint hit : TEXCOORD0; };
+Varyings vs(uint index : SV_VertexID) {
+    Varyings v;
+    v.pos = float4(index == 1 ? 3.0 : -1.0, index == 2 ? 3.0 : -1.0, 0, 1);
+    v.hit = trace(-2.0);
+    return v;
+}
+float4 ps(Varyings v) : SV_Target {
+    return float4(v.hit, trace(0.0), trace(2.0), 255u) / 255.0;
+}
+"#;
+    let code = |entry, stage| spirv_bytes(&dxc::compile_ray_query_stage(TRACE, entry, stage, &[]).unwrap());
+    let compute = device.create_compute_pipeline(&code("cs", Stage::Compute)).unwrap();
+    let graphics = device.create_pipeline(&code("vs", Stage::Vertex), &code("ps", Stage::Fragment)).unwrap();
+    let target = device.create_render_texture(1, 1).unwrap();
+    let hits = device.create_buffer(12, BufferUsage::STORAGE).unwrap();
+    let readback = device.create_buffer(12, BufferUsage::MAP_READ).unwrap();
+    let mut list = device.command_list().unwrap();
+    let positions = [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]];
+    let transform = |x| [1., 0., 0., x, 0., 1., 0., 0., 0., 0., 1., 5.];
+    let blas = list.build_blas(&positions, &[0, 1, 2]).unwrap();
+    let first = list.build_tlas(&[(&blas, transform(-2.), 31, 255), (&blas, transform(2.), 65, 255)]).unwrap();
+    list.set_pipeline(&compute);
+    list.set_resources(&[Bind::Accel(&first)]).unwrap();
+    list.set_storage(&[Bind::Buffer(&hits, BufferRange { offset: 0, size: 12, stride: 4 })]).unwrap();
+    list.dispatch(1, 1, 1);
+
+    // Rebuild with distinct IDs so stale descriptors or stale acceleration data cannot pass.
+    list.set_target(&target);
+    let second = list.build_tlas(&[(&blas, transform(-2.), 89, 255), (&blas, transform(2.), 151, 255)]).unwrap();
+    list.set_pipeline(&graphics);
+    list.set_resources(&[Bind::Accel(&second)]).unwrap();
+    list.draw(3, 1);
+    list.copy_buffer(&hits, 0, &readback, 0, 12);
+    device.submit(list).unwrap();
+
+    assert_eq!(device.read_buffer(&readback).unwrap(), u32s(&[31, 0, 65]));
+    assert_eq!(device.read_back(&target).unwrap(), [89, 0, 151, 255]);
+    quiet(&device);
 }

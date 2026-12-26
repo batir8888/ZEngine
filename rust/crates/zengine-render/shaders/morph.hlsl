@@ -6,13 +6,13 @@
 cbuffer MorphParams : register(b0) {
     uint vertexCount;
     uint shapeCount;
-    uint _pad0;
+    uint deferNormals;
     uint _pad1;
     float4 weights[16];
 };
 
 cbuffer DeformParams : register(b1) {
-    // x = vertexCount, y = movesNormals (0/1), z = inPlace (0: read baseVerts, 1: read outVerts), w = reserved.
+    // x = vertexCount, y = movesNormals (0/1), z = inPlace (0: read baseVerts, 1: read outVerts), w = surface normals (0: off, 1: start, 2: continue).
     uint4 deformParams;
 };
 
@@ -50,7 +50,7 @@ void CSMorph(uint3 id : SV_DispatchThreadID) {
             movedNormal = true;
         }
     }
-    if (movedNormal) {
+    if (movedNormal && deferNormals == 0u) {
         float len2 = dot(nrm, nrm);
         if (len2 > 1e-12) {
             nrm *= rsqrt(len2);
@@ -90,21 +90,32 @@ void CSDeform(uint3 id : SV_DispatchThreadID) {
     uint from = defStarts[v];
     uint to = defStarts[v + 1u];
     bool movesNormals = deformParams.y != 0u;
-    bool movedNormal = false;
+    float3 dp = 0.0;
+    float3 dn = 0.0;
     for (uint k = from; k < to; ++k) {
         uint2 inf = defInfluences[k];
         uint node = inf.x;
         float w = asfloat(inf.y);
-        pos += defNodes[node * 2u].xyz * w;
-        if (movesNormals) {
-            float3 dn = defNodes[node * 2u + 1u].xyz;
-            if (dn.x != 0.0 || dn.y != 0.0 || dn.z != 0.0) {
-                nrm += dn * w;
-                movedNormal = true;
-            }
-        }
+        dp += defNodes[node * 2u].xyz * w;
+        if (movesNormals) dn += defNodes[node * 2u + 1u].xyz * w;
     }
-    if (movedNormal) {
+    pos += dp;
+    nrm += dn;
+    if (deformParams.w != 0u) {
+        // Snapshot positions *after morphing* and after all deformers in a disjoint tail of the UAV.
+        // Each thread writes only its own pair. The subsequent dispatch reads this tail without modifying it.
+        uint offset = deformParams.x * 3u + v * 2u;
+        float4 initial = float4(a.xyz, 0.0);
+        float explicitNormal = 0.0;
+        if (deformParams.w == 2u) {
+            initial = outVerts[offset];
+            explicitNormal = outVerts[offset + 1u].w;
+        }
+        if (!movesNormals && any(dp != 0.0)) initial.w = 1.0;
+        if (movesNormals && any(dn != 0.0)) explicitNormal = 1.0;
+        outVerts[offset] = initial;
+        outVerts[offset + 1u] = float4(pos, explicitNormal);
+    } else if (any(dn != 0.0)) {
         float len2 = dot(nrm, nrm);
         if (len2 > 1e-12) {
             nrm *= rsqrt(len2);
@@ -118,4 +129,59 @@ void CSDeform(uint3 id : SV_DispatchThreadID) {
     outVerts[v * 3u] = float4(pos, nrm.x);
     outVerts[v * 3u + 1u] = float4(nrm.yz, b.zw);
     outVerts[v * 3u + 2u] = float4(tan, c.w);
+}
+
+// Rotate the authored normal by the same shortest arc as Mesh::deformed_vertices, including a half-turn.
+float3 RotateSurfaceNormal(float3 n, float3 src, float3 dst) {
+    float cosine = dot(src, dst);
+    float4 rotation;
+    if (cosine < -0.999999) {
+        float3 orth = abs(src.x) < 0.9 ? float3(1, 0, 0) : float3(0, 1, 0);
+        rotation = float4(normalize(cross(src, orth)), 0.0);
+    } else {
+        rotation = normalize(float4(cross(src, dst), 1.0 + cosine));
+    }
+    float3 t = 2.0 * cross(rotation.xyz, n);
+    return n + rotation.w * t + cross(rotation.xyz, t);
+}
+
+[numthreads(64, 1, 1)]
+void CSDeformNormals(uint3 id : SV_DispatchThreadID) {
+    uint v = id.x;
+    if (v >= deformParams.x) return;
+    uint start = deformParams.x * 3u;
+    float4 a = outVerts[start + v * 2u];
+    float4 moved = outVerts[start + v * 2u + 1u];
+    float4 p = outVerts[v * 3u];
+    float4 b = outVerts[v * 3u + 1u];
+    float4 t = outVerts[v * 3u + 2u];
+    float3 n = float3(p.w, b.xy);
+    if (moved.w == 0.0) {
+        float3 before = 0.0;
+        float3 after = 0.0;
+        // t2 now holds a CSR of ordered opposite edges. Sum only triangles touched by a position-only node.
+        uint end = defStarts[v + 1u];
+        for (uint i = defStarts[v]; i < end; i += 2u) {
+            uint j = start + defStarts[i] * 2u;
+            uint k = start + defStarts[i + 1u] * 2u;
+            float4 u = outVerts[j];
+            float4 w = outVerts[k];
+            if (a.w + u.w + w.w == 0.0) continue;
+            before += cross(u.xyz - a.xyz, w.xyz - a.xyz);
+            after += cross(outVerts[j + 1u].xyz - moved.xyz, outVerts[k + 1u].xyz - moved.xyz);
+        }
+        if (dot(before, before) > 1e-16 && dot(after, after) > 1e-16) {
+            n = RotateSurfaceNormal(n, normalize(before), normalize(after));
+        }
+    }
+    if (dot(n, n) > 1e-24) n = normalize(n);
+    float3 ortho = t.xyz - n * dot(n, t.xyz);
+    if (dot(ortho, ortho) > 1e-12) {
+        t.xyz = normalize(ortho);
+    } else if (dot(n, n) > 0.0) {
+        t.xyz = normalize(cross(abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), n));
+    }
+    outVerts[v * 3u] = float4(p.xyz, n.x);
+    outVerts[v * 3u + 1u] = float4(n.yz, b.zw);
+    outVerts[v * 3u + 2u] = t;
 }

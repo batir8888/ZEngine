@@ -191,6 +191,7 @@ fn pipeline_cache_builds_keyed_pipelines_on_d3d12() {
         color_mask: 15,
         depth_only_fragment: false,
         stencil: None,
+        msaa4: false,
         alpha_to_coverage: false,
         reversed_z: false,
     };
@@ -648,6 +649,7 @@ fn draws_indexed_vertices_with_depth_and_blending() {
         topology: Topology::TriangleList,
         cull: Cull::Back,
         wireframe: false,
+        msaa4: false,
         alpha_to_coverage: false,
     };
     let opaque = device.create_render_pipeline(&desc).unwrap();
@@ -744,6 +746,7 @@ fn masks_draws_with_stencil_and_instances() {
         topology: Topology::TriangleStrip,
         cull: Cull::None,
         wireframe: false,
+        msaa4: false,
         alpha_to_coverage: false,
     };
     let mark = device.create_render_pipeline(&desc).unwrap();
@@ -1064,6 +1067,7 @@ fn builtin_programs_make_d3d12_pipelines() {
             topology: Topology::TriangleList,
             cull: Cull::Back,
             wireframe: false,
+            msaa4: false,
             alpha_to_coverage: false,
         };
         if let Err(e) = device.create_render_pipeline(&desc) {

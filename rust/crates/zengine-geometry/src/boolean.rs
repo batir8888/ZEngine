@@ -331,7 +331,7 @@ fn emit_fan(poly: &[(Vec3, LoopData)], source: FaceId, out: &mut Vec<SplitTri>) 
 /// Welding can leave a vertex almost exactly on an old fan diagonal. Rotate
 /// that diagonal into the neighbouring triangle instead of deleting a face
 /// (which opens a hole) or welding the third vertex to a distant endpoint.
-pub(crate) fn fix_slivers(mesh: &mut BMesh, selection: Option<&BTreeSet<FaceId>>) -> Result<usize> {
+pub fn fix_slivers(mesh: &mut BMesh, selection: Option<&BTreeSet<FaceId>>) -> Result<usize> {
     let mut count = 0;
     let small: Vec<_> =
         mesh.face_ids().filter(|&f| selection.is_none_or(|ids| ids.contains(&f)) && mesh.face_area(f) < 5e-9).collect();

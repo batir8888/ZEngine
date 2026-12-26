@@ -420,11 +420,9 @@ pub fn from_asset(model: &ModelData, recover_quads: bool) -> Result<ModelDocumen
         let name = unique(&mut names, seed, &format!("Part_{index}"));
         let mut bm = rig::bmesh_from_render_meshes(&primitives, 1e-6, recover_quads);
         if let Some(skin) = skin {
-            for id in bm.vert_ids().collect::<Vec<_>>() {
-                for (j, _) in &mut bm.vert_mut(id).unwrap().weights {
-                    let n = skin.joints.get(*j as usize).ok_or_else(|| ModelError::invalid("invalid vertex joint"))?;
-                    *j = hierarchy.remap[n] as u16;
-                }
+            for (j, _) in bm.skin_weights_mut() {
+                let n = skin.joints.get(*j as usize).ok_or_else(|| ModelError::invalid("invalid vertex joint"))?;
+                *j = hierarchy.remap[n] as u16;
             }
         }
         let mut part = ModelPart::new(name, bm);

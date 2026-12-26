@@ -6,14 +6,14 @@
 //! when viewed from outside (`(v1 - v0).cross(v2 - v0)` points outward).
 
 pub mod anatomy;
-pub mod anchor;
+pub use zengine_geometry::anchor;
 pub mod arch;
 pub mod assembly;
 pub mod atlas;
 pub mod bake;
-pub mod bmesh;
-pub mod bmesh_bvh;
-pub mod boolean;
+pub use zengine_geometry::bmesh;
+pub use zengine_geometry::bmesh_bvh;
+pub use zengine_geometry::boolean;
 pub mod brush;
 pub mod brush_builder;
 pub mod calibration;
@@ -49,7 +49,7 @@ pub mod measure;
 pub mod modifiers;
 pub mod motion;
 pub mod multires;
-pub mod ops;
+pub use zengine_geometry::ops;
 pub mod optimize;
 pub mod pack;
 pub mod paint;
@@ -80,67 +80,25 @@ pub mod scatter;
 pub mod schema;
 pub mod screen;
 pub mod sculpt;
-pub mod select;
+pub use zengine_geometry::select;
 pub mod sketch;
 pub mod smart_material;
 pub mod sockets;
 pub mod stroke;
 pub mod surface_tools;
-pub mod sweep;
+pub use zengine_geometry::sweep;
 pub mod symmetry;
 pub mod topology;
 pub mod trim;
 pub mod trim_sheet;
-pub mod uv;
+pub use zengine_geometry::uv;
 pub mod uv_ops;
 pub mod volume;
-pub mod warp;
+pub use zengine_geometry::warp;
 
-use std::fmt;
+pub use zengine_geometry::{ModelError, Result};
 
 pub use bmesh::{BMesh, EdgeId, FaceId, LoopData, MorphTarget, Snapshot, VertId};
 pub use document::{
     EmbeddedTexture, ModelDocument, ModelMaterial, ModelPart, Modifier, PartRole, Skeleton, SkeletonBone,
 };
-
-#[derive(Clone, Debug)]
-pub struct ModelError {
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl ModelError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
-    }
-
-    pub fn invalid(message: impl Into<String>) -> Self {
-        Self::new("INVALID_ARGUMENT", message)
-    }
-
-    pub fn selection(message: impl Into<String>) -> Self {
-        Self::new("SELECTION_MISMATCH", message)
-    }
-
-    pub fn topology(message: impl Into<String>) -> Self {
-        Self::new("TOPOLOGY_ERROR", message)
-    }
-
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new("NOT_FOUND", message)
-    }
-
-    pub fn io(message: impl Into<String>) -> Self {
-        Self::new("IO_ERROR", message)
-    }
-}
-
-impl fmt::Display for ModelError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[{}] {}", self.code, self.message)
-    }
-}
-
-impl std::error::Error for ModelError {}
-
-pub type Result<T> = std::result::Result<T, ModelError>;

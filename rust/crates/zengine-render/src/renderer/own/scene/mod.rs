@@ -16,6 +16,7 @@ mod deferred;
 mod forward;
 mod items;
 mod motion;
+mod msaa;
 mod overlays;
 mod resources;
 mod shadows;
@@ -198,6 +199,7 @@ pub(super) struct ScenePass<B: OwnBackend> {
     /// Persistent constant buffers and WebGPU render bundle cache for the main opaque pass.
     bundles: forward::BundleCache<B>,
     /// Lazy snapshots of opaque color (`t36`) & depth (`t35`) exposed to transparent custom shaders.
+    msaa: Option<msaa::Targets<B>>,
     opaque_color_copy: Option<(u32, u32, Format, B::View)>,
     opaque_depth_copy: Option<(u32, u32, B::View)>,
     /// Reusable GPU vertex buffer and CPU scratch for pre-packed per-instance matrices shared by ZPrepass and main pass.
@@ -315,6 +317,7 @@ impl<B: OwnBackend> ScenePass<B> {
             deformed_scratch: Vec::new(),
             sort_scratch: frame::SortScratch::default(),
             bundles: forward::BundleCache::default(),
+            msaa: None,
             opaque_color_copy: None,
             opaque_depth_copy: None,
             prepass_instance_buf: None,
@@ -1095,6 +1098,7 @@ impl<B: OwnBackend> State<B> {
         let shadows_cx = ShadowContext::<B> {
             shadow: &pass.shadow,
             shadow_cutout: &pass.shadow_cutout,
+            shadow_cutout_lm: &pass.shadow_cutout_lm,
             shadow_cutout_bindless: pass
                 .shadow_cutout_bindless
                 .as_ref()
@@ -1385,9 +1389,34 @@ impl<B: OwnBackend> State<B> {
             scene_color: None,
         };
         let opaque_snapshot = temporal_frame.as_ref().map(|(h, _, _)| h.opaque.clone());
+        // Resolve color and reversed depth before overlays and post-processing. Passes
+        // sampling opaque attachments mid-frame require a single-sample target.
+        let multisample = !cfg!(target_os = "emscripten")
+            && vp.antialiasing == Antialiasing::Msaa4
+            && !temporal
+            && !vp.keep_color
+            && !vp.keep_depth
+            && !use_deferred
+            && !gbuf_on
+            && hdr_out.is_none()
+            && !need_opaque_color
+            && !need_opaque_depth
+            && vp.command_buffers.is_empty()
+            && !capture.capturing;
+        let msaa = if multisample {
+            Some(msaa::Targets::prepare(&mut pass.msaa, device, rt.width, rt.height, main_format)?)
+        } else {
+            None
+        };
+        let spatial_aa = spatial_aa && msaa.is_none();
+        f.debug_params[1] = if multisample { 1.0 } else { 0.0 };
+        if let Some(m) = msaa {
+            list.clear(&m.color, [lin(cc.r), lin(cc.g), lin(cc.b), 1.0]);
+            list.clear_depth(&m.depth, 0.0, 0);
+        }
         let forward_targets = forward::ForwardTargets::<B> {
-            target,
-            depth: &depth,
+            target: msaa.map_or(target.as_ref(), |m| &m.color),
+            depth: msaa.map_or(depth.as_ref(), |m| &m.depth),
             depth_sampled: &depth_sampled,
             gbuffer: gbuffer.as_deref(),
             gi_targets: gi_targets.as_ref(),
@@ -1399,7 +1428,7 @@ impl<B: OwnBackend> State<B> {
             post_on,
             gi_on,
             draw_mode,
-            samples: 1,
+            samples: if multisample { 4 } else { 1 },
         };
         let forward_programs = forward::ForwardPrograms::<B> {
             single,
@@ -1501,6 +1530,11 @@ impl<B: OwnBackend> State<B> {
                 .zip(pass.deferred_progs.as_ref())
                 .map(|(gbuf, progs)| (&mut pass.deferred, progs, gbuf)),
         )?;
+
+        if let Some(m) = msaa {
+            m.resolve(device, &mut list, pipelines, target, &depth)?;
+            list.set_constants(0, bytemuck::bytes_of(&f))?;
+        }
 
         // ---- sprites, particles, visual effects, debug lines
         let ov_span = timers.begin(&mut list, "GPU.Sprites");
@@ -1833,14 +1867,14 @@ impl<B: OwnBackend> State<B> {
         // A temporal frame is already smooth; temporal anti-aliasing that could not run falls back to SMAA.
         if !temporal {
             let grain = if vp.post.enabled && keep_post { vp.post.grain } else { 0.0 };
-            if vp.antialiasing != Antialiasing::Off {
+            if spatial_aa {
                 let aa_span = timers.begin(&mut list, "GPU.Post.AA");
                 match vp.antialiasing {
                     Antialiasing::Off => {}
                     Antialiasing::Fxaa => {
                         post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt, grain, aa_src_ready)?
                     }
-                    Antialiasing::Smaa | Antialiasing::Taa { .. } => {
+                    Antialiasing::Smaa | Antialiasing::Taa { .. } | Antialiasing::Msaa4 => {
                         post.as_mut().expect("made").smaa(&mut list, device, pipelines, rt, grain, aa_src_ready)?
                     }
                     Antialiasing::FastTaa { sharpness } => post.as_mut().expect("made").fast_taa(

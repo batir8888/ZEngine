@@ -258,6 +258,62 @@ fn bounds(a: Tri, b: Tri, gap: f32) -> Aabb {
     bb.max += Vec3::ONE * gap;
     bb
 }
+/// Reject a move through an external surface even if both endpoints are
+/// clear. Existing contacts are allowed so a touching pair can separate.
+pub(crate) fn crosses_surface(source: &TriBvh, before: &BMesh, after: &BMesh, target: &TriBvh) -> bool {
+    for face in &source.tris {
+        let start = face.vertices.map(|id| before.pos(id));
+        let end = face.vertices.map(|id| after.pos(id));
+        if start == end {
+            continue;
+        }
+        let mut blocked = false;
+        target.query_aabb(&bounds(start, end, EPS), |index| {
+            if !blocked {
+                let t = &target.tris[index];
+                let other = [t.p0, t.p1, t.p2];
+                blocked = sweep(start, end, other, other, 0.).is_some_and(|hit| hit.t > 0.);
+            }
+        });
+        if blocked {
+            return true;
+        }
+    }
+    false
+}
+
+/// First contact of two evaluated meshes when the moving mesh approaches
+/// from +axis. Padding puts both endpoints strictly outside the other mesh,
+/// even if the original placement overlaps it. Return a signed translation.
+pub(crate) fn surface_offset(moving: &TriBvh, target: &TriBvh, axis: Vec3) -> Result<f32> {
+    let vertices = |t: &BvhTri| [t.p0, t.p1, t.p2];
+    let extent = |tree: &TriBvh| {
+        tree.tris
+            .iter()
+            .map(|t| span(vertices(t), axis))
+            .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+            .ok_or_else(|| ModelError::selection("surface mate needs two nonempty surfaces"))
+    };
+    let (a, b) = extent(moving)?;
+    let (c, d) = extent(target)?;
+    let margin = 16. * EPS * (b - a + d - c).max(1.);
+    let (from, to) = (d - a + margin, c - b - margin);
+    let mut first: Option<f32> = None;
+    for face in &moving.tris {
+        let start = vertices(face).map(|p| p + axis * from);
+        let end = vertices(face).map(|p| p + axis * to);
+        target.query_aabb(&bounds(start, end, EPS), |index| {
+            let other = vertices(&target.tris[index]);
+            if let Some(hit) = sweep(start, end, other, other, 0.) {
+                first = Some(hit.t.min(first.unwrap_or(1.)));
+            }
+        });
+    }
+    first
+        .map(|t| from + (to - from) * t)
+        .ok_or_else(|| ModelError::selection("surface mate misses the target along its axis"))
+}
+
 fn broadphase(template: &TriBvh, start: &[Vec3], end: &[Vec3]) -> TriBvh {
     let mut tris = template.tris.clone();
     for tri_ref in &mut tris {

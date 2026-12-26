@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+zengine-rhi.workspace = true
 zengine-core.workspace = true
 zengine-math.workspace = true
 zengine-platform.workspace = true
@@ -16,7 +17,6 @@ zengine-tilemap.workspace = true
 zengine-gi-data.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-flate2.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true
 bytemuck.workspace = true
@@ -25,15 +25,6 @@ bytemuck.workspace = true
 # winit uses.
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
-
-# The engine's own Vulkan backend (backlog G-1, stage 2): the API of Linux, and the second one of Windows.
-[target.'cfg(not(target_os = "emscripten"))'.dependencies]
-ash = "0.38"
-raw-window-handle = "0.6"
-
-# The engine's own WebGL 2 backend of web builds (webgl.rs; WebGPU goes through emdawnwebgpu, webgpu.rs).
-[target.'cfg(target_os = "emscripten")'.dependencies]
-glow = "0.17"
 
 [dev-dependencies]
 tempfile.workspace = true

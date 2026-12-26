@@ -167,6 +167,8 @@ impl Usage {
     pub const DEPTH: Usage = Usage(4);
     /// Written by shaders (`u` registers).
     pub const STORAGE: Usage = Usage(8);
+    /// Four samples on a single-mip 2D color or depth attachment.
+    pub const MSAA4: Usage = Usage(16);
 
     pub fn contains(self, other: Usage) -> bool {
         self.0 & other.0 == other.0
@@ -502,6 +504,8 @@ pub struct PipelineDesc<'a> {
     pub wireframe: bool,
     /// Enable hardware alpha-to-coverage for MSAA cutout foliage (ignored when sample count is 1).
     pub alpha_to_coverage: bool,
+    /// Four raster samples per pixel on the main forward attachments.
+    pub msaa4: bool,
 }
 
 /// A part of a buffer bound to a register: `stride` 0 is a `ByteAddressBuffer` (raw), any other a
@@ -540,3 +544,8 @@ impl<V, B, A> Clone for Bind<'_, V, B, A> {
 }
 
 impl<V, B, A> Copy for Bind<'_, V, B, A> {}
+
+/// Bytes per packed skin vertex in the renderer's vertex stream.
+pub const SKIN_STRIDE: u32 = 28;
+/// Reversed-Z format shared by view depth attachments and graphics pipelines.
+pub const DEPTH_FORMAT: Format = Format::Depth32FloatStencil8;

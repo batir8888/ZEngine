@@ -88,7 +88,7 @@ impl Guides {
         }
         self.reflect(dst, Some(src), transfer)?;
         if self.copy_uv {
-            transfer_corners(src, dst)?;
+            transfer_corners(src, &TriBvh::build(src), dst)?;
         }
         Ok(())
     }
@@ -123,8 +123,7 @@ impl Guides {
     }
 }
 
-fn transfer_corners(src: &BMesh, dst: &mut BMesh) -> Result<()> {
-    let bvh = TriBvh::build(src);
+pub(crate) fn transfer_corners(src: &BMesh, bvh: &TriBvh, dst: &mut BMesh) -> Result<()> {
     for f in dst.face_ids().collect::<Vec<_>>() {
         let face = dst.face(f).unwrap();
         let center = dst.face_center(f);

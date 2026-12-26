@@ -1194,3 +1194,19 @@ fn batched_clear_subtree_scroll_and_noop_schedule_no_repaint() {
     check!(c, !panel.needs_repaint());
     c.finish();
 }
+
+#[test]
+fn resizing_document_keeps_root_inline_declarations() {
+    let panel = Panel::new(false);
+    let root = panel.root();
+    root.set_inline_style("background-color: #0000ff; align-items: center; justify-content: center");
+    let child = root.add(VisualElement::new());
+    child.set_inline_style("width: 80px; height: 40px");
+    for (width, height) in [(960.0, 540.0), (800.0, 600.0)] {
+        panel.set_size(width, height);
+        panel.update(0.0);
+        assert!(root.inline_style_text().contains("background-color"));
+        assert_eq!(child.layout().x, (width - 80.0) / 2.0);
+        assert_eq!(child.layout().y, (height - 40.0) / 2.0);
+    }
+}

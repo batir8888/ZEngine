@@ -372,7 +372,11 @@ pub fn precompile_with(
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         for (kind, bytes) in writes {
             let file = dir.join(cache_file(source, entry, defines, kind));
-            std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
+            // The incremental packer keys entries by timestamp and size. Preserve
+            // both for unchanged RayQuery stages, including the reflection listing.
+            if std::fs::read(&file).as_deref().ok() != Some(bytes.as_slice()) {
+                std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
+            }
             files.push(file);
         }
     }

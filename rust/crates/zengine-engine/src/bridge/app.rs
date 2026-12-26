@@ -94,7 +94,7 @@ unsafe extern "C" fn runtime_state_op(op: i32, value: i32) -> i32 {
         }
         4 => e.settings().antialiasing,
         5 => {
-            e.settings_mut().antialiasing = value.clamp(0, 5);
+            e.settings_mut().antialiasing = value.clamp(0, 6);
             1
         }
         6 => {

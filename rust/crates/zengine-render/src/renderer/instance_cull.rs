@@ -47,5 +47,7 @@ pub(super) struct CullParams {
     pub max_dist: f32,
     /// Non-zero in compact multi-LOD mode: emit 4-byte indices to `lodIds` then pack into `count * 112 B` `visible`.
     pub compact_lod: u32,
-    pub _pad: [u32; 3],
+    /// 0 for frustum only, 1 for the early and 2 for the late Hi-Z records.
+    pub phase: u32,
+    pub _pad: [u32; 2],
 }

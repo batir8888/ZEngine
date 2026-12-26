@@ -1,4 +1,4 @@
-//! Camera calibration in the same left-handed, square film coordinates as
+//! Camera calibration in the same left-handed film coordinates as
 //! model sheets and projected paint. The input landmarks supply metric scale.
 use crate::{
     ModelDocument, ModelError, Result,
@@ -8,12 +8,82 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zengine_math::{Quat, Vec3};
+use zengine_math::{Quat, Vec2, Vec3};
+
+/// Optical centre in fractions of the original image, radial distances in
+/// half-heights. The square preview scales both axes to fit the tile exactly
+/// like the reference mask loader.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Lens {
+    aspect: f32,
+    principal: [f32; 2],
+    radial: [f32; 2],
+}
+
+impl Default for Lens {
+    fn default() -> Self {
+        Self { aspect: 1., principal: [0.5; 2], radial: [0.; 2] }
+    }
+}
+
+impl Lens {
+    pub(crate) fn standard(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn valid(self) -> bool {
+        (0.01..=100.).contains(&self.aspect)
+            && self.principal.iter().all(|v| v.is_finite())
+            && self.radial.iter().all(|v| v.is_finite())
+            && [0., 1.].into_iter().all(|x| [0., 1.].into_iter().all(|y| self.unproject(Vec2::new(x, y)).is_some()))
+    }
+
+    pub(crate) fn project(self, x: f32, y: f32) -> Vec2 {
+        let r2 = x * x + y * y;
+        let scale = 0.5 * (1. + r2 * (self.radial[0] + r2 * self.radial[1]));
+        Vec2::new(self.principal[0] + x * scale / self.aspect, self.principal[1] - y * scale)
+    }
+
+    pub(crate) fn unproject(self, pixel: Vec2) -> Option<Vec2> {
+        let p = Vec2::new((pixel.x - self.principal[0]) * 2. * self.aspect, (self.principal[1] - pixel.y) * 2.);
+        let r = f64::from(p.x.hypot(p.y));
+        if self.radial == [0.; 2] || r == 0. {
+            return Some(p);
+        }
+        let [a, b] = self.radial.map(f64::from);
+        let distorted = |d: f64| d * (1. + d * d * (a + b * d * d));
+        // The inverse is unique only up to the first positive root of
+        // 1 + 3*k1*r^2 + 5*k2*r^4. Refuse points on a folded image.
+        let disc = 9. * a * a - 20. * b;
+        let max =
+            if disc >= 0. && 3. * a - disc.sqrt() < 0. { (-2. / (3. * a - disc.sqrt())).sqrt() } else { f64::INFINITY };
+        let mut hi = r.min(max);
+        while distorted(hi) < r {
+            if hi >= max || hi > 1e6 {
+                return None;
+            }
+            hi = (hi * 2.).min(max);
+        }
+        let mut lo = 0.;
+        for _ in 0..32 {
+            let mid = (lo + hi) * 0.5;
+            if distorted(mid) < r {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(p * ((lo + hi) * 0.5 / r) as f32)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Settings {
     label: String,
+    #[serde(default, skip_serializing_if = "Lens::standard")]
+    lens: Lens,
     eye: [f32; 3],
     target: [f32; 3],
     up: [f32; 3],
@@ -36,7 +106,8 @@ impl<'de> Deserialize<'de> for FixedView {
 impl FixedView {
     fn checked(settings: Settings) -> Result<Self> {
         let forward = v(settings.target) - v(settings.eye);
-        if !forward.length().is_finite()
+        if !settings.lens.valid()
+            || !forward.length().is_finite()
             || forward.length() < 1e-6
             || !v(settings.up).length().is_finite()
             || v(settings.up).normalize().cross(forward.normalize()).length() < 1e-5
@@ -60,6 +131,7 @@ impl FixedView {
         let half_extent = opt.ortho_height_m.map_or((target - eye).length() * fov_tan, |h| h * 0.5);
         Camera {
             label: opt.label.to_uppercase(),
+            lens: opt.lens,
             eye,
             target,
             forward,
@@ -73,6 +145,7 @@ impl FixedView {
     pub(crate) fn from_camera(cam: &Camera) -> Self {
         Self(Settings {
             label: cam.label.clone(),
+            lens: cam.lens,
             eye: xyz(cam.eye),
             target: xyz(cam.target),
             up: xyz(cam.up),
@@ -114,6 +187,14 @@ fn robust() -> f64 {
 pub struct Calibration {
     #[serde(default = "size")]
     tile_size: u32,
+    #[serde(default)]
+    image_size: Option<[u32; 2]>,
+    #[serde(default)]
+    principal_px: Option<[f32; 2]>,
+    #[serde(default)]
+    radial: [f32; 2],
+    #[serde(default)]
+    planar: bool,
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
@@ -186,6 +267,63 @@ struct Pose {
 }
 
 impl Pose {
+    /// Recover a camera from a plane-to-image homography. Plane coordinates
+    /// are metric and centred, so its first two columns are orthogonal with
+    /// equal length after removing the focal scale. A fronto-parallel
+    /// perspective view cannot resolve focal length separately from depth.
+    fn planar(points: &[Match], sample: &[usize], ortho: bool) -> Option<Self> {
+        let longest = |a: &Vec3, b: &Vec3| a.dot(*a).total_cmp(&b.dot(*b));
+        let x = points.iter().map(|m| m.p).max_by(longest)?.normalize();
+        let n = points.iter().map(|m| x.cross(m.p)).max_by(longest)?.normalize();
+        if n.length() < 0.5 || points.iter().any(|m| n.dot(m.p).abs() > 1e-4) {
+            return None;
+        }
+        let y = n.cross(x);
+        let mut system = System::<8>::new();
+        for &idx in sample {
+            let item = &points[idx];
+            let (s, t) = (f64::from(item.p.dot(x)), f64::from(item.p.dot(y)));
+            let [u, v] = item.uv;
+            let [a, b] = if ortho { [0., 0.] } else { [u, v] };
+            system.add([s, t, 1., 0., 0., 0., -s * a, -t * a], u, item.weight);
+            system.add([0., 0., 0., s, t, 1., -s * b, -t * b], v, item.weight);
+        }
+        if ortho {
+            system.a[6][6] = 1.;
+            system.a[7][7] = 1.;
+        }
+        let [a, b, c, d, e, g, h, i] = system.solve(0.)?;
+        let (xx, yy, xy) = (a * a + d * d, b * b + e * e, a * b + d * e);
+        let (focal, depth, u, v) = if ortho {
+            // Complete the hidden row of a scaled orthonormal pair. Either
+            // sign is valid without depth observations. Pick one consistently.
+            let sq = 0.5 * (xx + yy + (xx - yy).hypot(2. * xy));
+            let (sx, sy) = ((sq - xx).max(0.).sqrt(), (sq - yy).max(0.).sqrt().copysign(-xy));
+            (sq.sqrt(), 4., sx, sy)
+        } else {
+            let (dot, diff) = (2. * h * i, h * h - i * i);
+            let sq = -(dot * 2. * xy + diff * (xx - yy)) / (dot * dot + diff * diff);
+            if !sq.is_finite() || sq <= 1e-8 || dot.hypot(diff) < 1e-10 {
+                return None;
+            }
+            let f = sq.sqrt();
+            (f, (2. / ((xx + yy) / sq + h * h + i * i)).sqrt(), f * h, f * i)
+        };
+        if !focal.is_finite() || focal <= 1e-6 {
+            return None;
+        }
+        let first = Vec3::new(a as f32, d as f32, u as f32).normalize();
+        let third = first.cross(Vec3::new(b as f32, e as f32, v as f32)).normalize();
+        if third.length() < 0.5 {
+            return None;
+        }
+        let second = third.cross(first);
+        let basis = [Vec3::RIGHT, Vec3::UP, Vec3::FORWARD]
+            .map(|dir| x * dir.dot(first) + y * dir.dot(second) + n * dir.dot(third));
+        let scale = if ortho { 1. / focal } else { depth / focal };
+        Some(Self { basis, translation: Vec3::new((c * scale) as f32, (g * scale) as f32, depth as f32), focal, ortho })
+    }
+
     fn estimate(points: &[Match], sample: &[usize], ortho: bool) -> Option<Self> {
         let mut sys = System::<11>::new();
         // DLT with the depth of the centroid fixed at one. For an
@@ -300,12 +438,13 @@ impl Pose {
         Some((self, cost))
     }
 
-    fn settings(self, center: Vec3, radius: f32, label: &str) -> Settings {
+    fn settings(self, center: Vec3, radius: f32, label: &str, lens: Lens) -> Settings {
         let [right, up, forward] = self.basis;
         let t = self.translation * radius;
         let target = center - right * t.x - up * t.y;
         Settings {
             label: label.into(),
+            lens,
             eye: xyz(target - forward * t.z),
             target: xyz(target),
             up: xyz(up),
@@ -320,18 +459,25 @@ impl Calibration {
     /// that will be consumed by the render and edit commands.
     pub fn solve(&self, doc: &ModelDocument) -> Result<Value> {
         let count = self.landmarks.len();
+        let [width, height] = self.image_size.unwrap_or([self.tile_size; 2]);
+        let [w, h] = [width as f32, height as f32];
+        let [x, y] = self.principal_px.unwrap_or([w * 0.5, h * 0.5]);
+        let lens = Lens { aspect: w / h, principal: [x / w, y / h], radial: self.radial };
+        if !lens.valid() || width == 0 || height == 0 {
+            return Err(ModelError::invalid("use positive image_size and an invertible lens over the whole image"));
+        }
         if !(128..=2048).contains(&self.tile_size)
             || !(0.01..=2048.).contains(&self.huber_px)
             || !(4..=8192).contains(&count)
-            || self.projection == Projection::Perspective && count < 6
+            || !self.planar && self.projection == Projection::Perspective && count < 6
         {
             return Err(ModelError::invalid(
-                "use 4..8192 landmarks (6+ for perspective), tile_size 128..2048 and positive huber_px",
+                "use 4..8192 landmarks (6+ for non-planar perspective), tile_size 128..2048 and positive huber_px",
             ));
         }
         let mut points = Vec::with_capacity(count);
         let mut center = Vec3::ZERO;
-        let half = self.tile_size as f64 * 0.5;
+        let half = height as f64 * 0.5;
         let threshold = self.huber_px / half;
         for mark in &self.landmarks {
             let p = mark.point.resolve(doc)?;
@@ -343,7 +489,10 @@ impl Calibration {
             }
             let [u, w] = mark.pixel;
             center += p / (count as f32);
-            points.push(Match { p, uv: [u as f64 / half - 1., 1. - w as f64 / half], weight: mark.weight as f64 });
+            let film = lens
+                .unproject(Vec2::new(u / width as f32, w / h))
+                .ok_or_else(|| ModelError::invalid("landmark outside the invertible lens"))?;
+            points.push(Match { p, uv: [f64::from(film.x), f64::from(film.y)], weight: mark.weight as f64 });
         }
         let radius = points.iter().map(|m| (m.p - center).length()).fold(0., f32::max);
         if !radius.is_finite() || radius < 1e-6 {
@@ -357,11 +506,11 @@ impl Calibration {
         let label = self.label.as_deref().unwrap_or("Calibrated");
         for ortho in [true, false] {
             if ortho && self.projection == Projection::Perspective
-                || !ortho && (count < 6 || self.projection == Projection::Orthographic)
+                || !ortho && (!self.planar && count < 6 || self.projection == Projection::Orthographic)
             {
                 continue;
             }
-            let n = if ortho { 4 } else { 6 };
+            let n = if ortho || self.planar { 4 } else { 6 };
             let mut candidates = Vec::new();
             for attempt in 0..=if count > n { 32 } else { 0 } {
                 let mut sample = Vec::new();
@@ -376,7 +525,12 @@ impl Calibration {
                         }
                     }
                 }
-                if let Some(pose) = Pose::estimate(&points, &sample, ortho)
+                let pose = if self.planar {
+                    Pose::planar(&points, &sample, ortho)
+                } else {
+                    Pose::estimate(&points, &sample, ortho)
+                };
+                if let Some(pose) = pose
                     && let Some((cost, _)) = pose.equations(&points, threshold)
                 {
                     candidates.push((cost, pose));
@@ -385,7 +539,7 @@ impl Calibration {
             candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
             for (_, pose) in candidates.into_iter().take(3) {
                 if let Some((solved, cost)) = pose.refine(&points, threshold)
-                    && let Ok(view) = FixedView::checked(solved.settings(center, radius, label))
+                    && let Ok(view) = FixedView::checked(solved.settings(center, radius, label, lens))
                 {
                     let score = cost + if ortho { 0. } else { (0.1 / half).powi(2) * count as f64 };
                     if best.as_ref().is_none_or(|(s, _)| score < *s) {
@@ -396,7 +550,7 @@ impl Calibration {
         }
         let (_, fixed) = best.ok_or_else(|| {
             ModelError::selection(
-                "calibration is underdetermined, use distinct non-coplanar landmarks in front of the camera",
+                "calibration is underdetermined, use distinct non-coplanar landmarks or planar=true for a tilted plane",
             )
         })?;
         let camera = fixed.camera();
@@ -409,6 +563,8 @@ impl Calibration {
             let [x, y, _] = camera
                 .project(mark.point.resolve(doc)?, self.tile_size as f32)
                 .ok_or_else(|| ModelError::selection("landmark behind calibrated camera"))?;
+            let x = x * w / self.tile_size as f32;
+            let y = y * h / self.tile_size as f32;
             let [u, w] = mark.pixel;
             let error = (u - x).hypot(w - y);
             let accepted = error as f64 <= self.huber_px;
@@ -418,8 +574,8 @@ impl Calibration {
             weights += mark.weight as f64;
             errors.push(json!({"projected":[x,y],"target":mark.pixel,"error_px":[u-x,w-y],"distance_px":error,"inlier":accepted}));
         }
-        let scale = 2. * camera.half_extent / self.tile_size as f32;
-        Ok(json!({"view":ViewSpec::Calibrated(fixed),"tile_size":self.tile_size,
+        let scale = 2. * camera.half_extent / h;
+        Ok(json!({"view":ViewSpec::Calibrated(fixed),"tile_size":self.tile_size,"image_size":[width,height],
             "projection":if camera.ortho{"orthographic"}else{"perspective"},
             "depth_observable":!camera.ortho,"meters_per_pixel_at_target":scale,
             "rms_px":(total/weights).sqrt(),"max_px":maximum,"inliers":inliers,

@@ -11,6 +11,8 @@ rust-version = "1.100.0"
 license = "MIT"
 
 [workspace.dependencies]
+zengine-geometry = { path = "crates/zengine-geometry" }
+zengine-rhi = { path = "crates/zengine-rhi" }
 schemars = "1.2.3"
 zengine-math = { path = "crates/zengine-math" }
 zengine-core = { path = "crates/zengine-core" }

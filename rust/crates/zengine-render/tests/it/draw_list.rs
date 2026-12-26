@@ -1098,3 +1098,85 @@ fn gpu_instance_cull_shadow_distance_and_lod_bias() {
     }
     assert!(max_shadow_diff > 100, "expected GPU shadow_distance cull (max_diff={max_shadow_diff}@{shadow_xy:?})");
 }
+
+#[test]
+fn octahedral_impostor_faces_each_view_and_uses_the_baked_tile() {
+    use std::sync::Arc;
+    use zengine_assets::{Material, Mesh, Texture, Vertex};
+    use zengine_math::Vec2;
+    use zengine_scene::{InstanceImpostorMode, InstanceLod};
+
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    // The baker emits the +Z tile with a half-texel inset, here in a rectangular 3x2 atlas.
+    let mut mesh = Mesh {
+        indices: vec![0, 1, 2, 0, 2, 3],
+        vertices: [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            .into_iter()
+            .map(|(x, y)| Vertex {
+                position: Vec3::new(x, y, 0.0),
+                normal: Vec3::FORWARD,
+                uv: Vec2::new((40.0 + 7.5 * x) / 48.0, (8.0 - 7.5 * y) / 32.0),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    mesh.recalculate_bounds();
+    db.register_transient_mesh("test:quad", Some(Arc::new(mesh)));
+    let rgba = (0..48 * 32)
+        .flat_map(|i| match (i % 48 / 16, i / (48 * 16)) {
+            (2, 0) => [255, 0, 0, 255],
+            (0, 1) => [0, 255, 0, 255],
+            (2, 1) => [0, 0, 255, 255],
+            _ => [0; 4],
+        })
+        .collect();
+    db.register_transient_texture(
+        "test:atlas",
+        Some(Arc::new(Texture { width: 48, height: 32, rgba, mipmaps: false, ..Default::default() })),
+    );
+    db.register_transient_material(
+        "test:leaf",
+        Some(Arc::new(Material {
+            shader: "Unlit".into(),
+            color: Color::WHITE,
+            albedo_map: "test:atlas".into(),
+            double_sided: true,
+            blend_mode: 1,
+            ..Default::default()
+        })),
+    );
+    for count in [1, 1024] {
+        let mut matrices = vec![Mat4::from_translation(Vec3::new(0.0, 200.0, 0.0)); count];
+        matrices[0] = Mat4::IDENTITY;
+        s.set_instances(vec![InstanceBatch {
+            mesh: "builtin:Cube".into(),
+            material: "builtin:Default".into(),
+            matrices,
+            lods: vec![
+                InstanceLod { max_distance: 2.0, ..Default::default() },
+                InstanceLod {
+                    mesh: "test:quad".into(),
+                    material: "test:leaf".into(),
+                    impostor: InstanceImpostorMode::Octahedral,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }]);
+        for (channel, eye) in
+            [Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -5.0), Vec3::new(5.0, 0.0, 0.0)].into_iter().enumerate()
+        {
+            let vp =
+                ViewParams { camera_pos: eye, view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP), ..view(None, -1) };
+            r.render_scene(&mut db, &mut s, &vp, &mut rt);
+            let px = pixel_at(&r.readback_rgba(&rt).unwrap(), SIZE / 2, SIZE / 2);
+            assert!(
+                px[channel] > 100 && px[(channel + 1) % 3] < 30 && px[(channel + 2) % 3] < 30,
+                "count={count} eye={eye:?} expected channel {channel}, got {px:?}"
+            );
+        }
+    }
+}

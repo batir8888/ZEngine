@@ -13,8 +13,8 @@ use crate::rhi::BufferUsage;
 
 /// Bytes of a vertex of a mesh's first stream (`resources::mesh_vertex_bytes`: pos, nrm, uv, tangent).
 pub(super) const VERTEX_BYTES: u64 = 48;
-/// Bytes of a lightmap UV per vertex (two `f32` coordinates).
-pub(super) const UV2_BYTES: u64 = 8;
+/// Atlas XY and independent material UV1 ZW, kept together across vertex splits.
+pub(super) const UV2_BYTES: u64 = 16;
 /// Bytes of an index (32-bit indices).
 pub(super) const INDEX_BYTES: u64 = 4;
 /// Vertices of the first page; each new page doubles it up to [`MAX_PAGE_VERTICES`], and a mesh bigger than that

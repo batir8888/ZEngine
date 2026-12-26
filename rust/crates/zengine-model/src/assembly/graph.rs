@@ -1,5 +1,9 @@
 use super::{Mate, generated, instantiate, mate, parameters::Environment};
-use crate::{ModelDocument, ModelError, Result, hardware::EditStack};
+use crate::{
+    ModelDocument, ModelError, Result,
+    hardware::EditStack,
+    recipe::{RecipeStep, execute_single},
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -148,7 +152,68 @@ impl Plan {
     }
 }
 
-pub(super) fn propagate(before: &ModelDocument, doc: &mut ModelDocument, edited: Option<&str>) -> Result<Vec<String>> {
+// Do not replay a raw index on different topology or permit a saved edit
+// to modify an unrelated part. Validate the same whitelist on file load.
+fn local_edit(doc: &ModelDocument, step: &RecipeStep, name: &str) -> bool {
+    use RecipeStep::*;
+    let (part, stable) = match step {
+        Move { part, verts, .. }
+        | Scale { part, verts, .. }
+        | Rotate { part, verts, .. }
+        | Align { part, verts, .. }
+        | TagVerts { part, query: verts, .. } => (part, verts.ids.is_none()),
+        Bevel { part, edges, .. }
+        | DissolveEdges { part, edges }
+        | LoopCut { part, edge: edges, .. }
+        | SetCrease { part, edges, .. }
+        | SetSeam { part, edges, .. }
+        | SetSharp { part, edges, .. }
+        | TagEdges { part, query: edges, .. } => (part, edges.ids.is_none()),
+        TagFaces { part, query: faces, .. }
+        | Extrude { part, faces, .. }
+        | ExtrudeAlong { part, faces, .. }
+        | Inset { part, faces, .. }
+        | Subdivide { part, faces, .. }
+        | DeleteFaces { part, faces }
+        | SetMaterial { part, faces, .. }
+        | SetSmooth { part, faces, .. } => (part, faces.ids.is_none()),
+        BridgeFaces { part, faces_a, faces_b, .. } => (part, faces_a.ids.is_none() && faces_b.ids.is_none()),
+        Slice { part, .. }
+        | CapHole { part, .. }
+        | CircleHole { part, .. }
+        | Spin { part, .. }
+        | Halve { part, .. }
+        | MergeByDistance { part, .. }
+        | RecalcNormals { part }
+        | Sculpt { part, .. }
+        | UvUnwrap { part, .. } => (part, true),
+        _ => return false,
+    };
+    stable && doc.part_or_default(part.as_deref()).is_ok_and(|p| p.name == name)
+}
+
+fn replay(doc: &mut ModelDocument, name: &str) -> Result<()> {
+    if doc.designs.assembly.edited.contains(name) {
+        return Err(ModelError::selection(format!("'{name}' has direct edits, detach it before rebuilding")));
+    }
+    if let Some(steps) = doc.designs.assembly.edits.get(name).cloned() {
+        for (i, step) in steps.iter().enumerate() {
+            if !local_edit(doc, step, name) {
+                return Err(ModelError::invalid(format!("invalid local edit {i} on '{name}'")));
+            }
+            execute_single(doc, i, step)
+                .map_err(|e| ModelError::new(e.code, format!("replaying edit {i} on '{name}': {}", e.message)))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn propagate(
+    before: &ModelDocument,
+    doc: &mut ModelDocument,
+    edited: Option<&str>,
+    step: Option<&RecipeStep>,
+) -> Result<Vec<String>> {
     let plan = Plan::build(doc)?;
     let previous = Plan::build(before)?;
     let mut dirty = BTreeSet::new();
@@ -161,7 +226,11 @@ pub(super) fn propagate(before: &ModelDocument, doc: &mut ModelDocument, edited:
         let direct = old.zip(doc.part(name)).is_some_and(|(a, b)| a.mesh != b.mesh);
         let linked = doc.designs.assembly.linked(name) || doc.designs.stacks.contains_key(name);
         if direct && linked && edited != Some(name.as_str()) {
-            doc.designs.assembly.edited.insert(name.clone());
+            if let Some(op) = step.filter(|s| local_edit(doc, s, name)) {
+                doc.designs.assembly.edits.entry(name.clone()).or_default().push(op.clone());
+            } else {
+                doc.designs.assembly.edited.insert(name.clone());
+            }
         }
         let source_dirty = plan.inputs[name].iter().any(|id| {
             if let Some(inst) = instance.as_ref()
@@ -177,9 +246,6 @@ pub(super) fn propagate(before: &ModelDocument, doc: &mut ModelDocument, edited:
             instance.as_ref().is_some_and(|new| before.designs.assembly.instances.get(name) != Some(new));
         let regenerate = linked && (instance_dirty || source_dirty || generator != previous.generators.get(name));
         if regenerate {
-            if doc.designs.assembly.edited.contains(name) {
-                return Err(ModelError::selection(format!("'{name}' has direct edits, detach it before rebuilding")));
-            }
             if let Some(inst) = instance.as_ref() {
                 instantiate(doc, inst, generator)?;
             } else if let Some(generator) = generator {
@@ -187,6 +253,10 @@ pub(super) fn propagate(before: &ModelDocument, doc: &mut ModelDocument, edited:
             } else {
                 EditStack { part: name.clone(), cutters: None, quadrangulate: None }.apply(doc)?;
             }
+        }
+
+        if regenerate || edited == Some(name.as_str()) {
+            replay(doc, name)?;
         }
 
         if let Some(mates) = plan.mates.get(name) {
