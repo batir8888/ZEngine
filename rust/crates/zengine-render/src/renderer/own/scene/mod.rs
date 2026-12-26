@@ -207,6 +207,7 @@ pub(super) struct ScenePass<B: OwnBackend> {
     prepass_instances: Vec<InstanceData>,
     /// Lazy Deferred+ G-buffer targets and `CSDeferredLighting` compute pass (zero VRAM on `Forward`).
     deferred: deferred::DeferredPass<B>,
+    cluster_pass: Option<meshlets::Pass<B>>,
     deferred_progs: Option<deferred::DeferredPrograms>,
 }
 
@@ -323,6 +324,7 @@ impl<B: OwnBackend> ScenePass<B> {
             prepass_instance_buf: None,
             prepass_instances: Vec::new(),
             deferred: deferred::DeferredPass::default(),
+            cluster_pass: meshlets::Pass::new(device),
             deferred_progs: None,
         })
     }
@@ -1267,14 +1269,20 @@ impl<B: OwnBackend> State<B> {
             && (vp.post.enabled || temporal)
             && !capture.stop_before_post(capture_view))
             || (use_deferred && hdr_out.is_none());
-        let ssrtgi_on = vp.post.enabled && post_on && shaded && vp.post.ssrtgi;
+        static NEAR_GI: std::sync::OnceLock<Option<crate::NearGi>> = std::sync::OnceLock::new();
+        let rtx = NEAR_GI
+            .get_or_init(|| std::env::var("ZENGINE_NEAR_GI").ok().as_deref().map(crate::NearGi::from_name))
+            .unwrap_or(vp.config.near_gi)
+            == crate::NearGi::RtxHigh
+            && !crate::renderer::passes_off::is_off("ssrtgi");
+        let gi_on = vp.post.enabled && post_on && shaded && (vp.post.ssrtgi || rtx);
+        if !gi_on || !rtx {
+            rt.restir = None;
+        }
         // Screen-space lighting (SSAO, SSR, contact shadows) only needs the 2-target HDR + G-buffer path (G-8.1);
-        // the 4-target GI layout (adding gi_indirect + gi_diffuse) is only allocated for SSRTGI.
-        let gbuf_on = vp.post.enabled
-            && post_on
-            && shaded
-            && (vp.post.ssrtgi || vp.post.ssao || vp.post.ssr || vp.post.contact_shadows);
-        let gi_on = ssrtgi_on;
+        // the 4-target GI layout (adding gi_indirect + gi_diffuse) is only allocated for near GI.
+        let gbuf_on =
+            vp.post.enabled && post_on && shaded && (gi_on || vp.post.ssao || vp.post.ssr || vp.post.contact_shadows);
         let (hdr, gbuffer, gi_targets) = match post.as_mut().filter(|_| post_on) {
             Some(p) => {
                 let (hdr, g, gi) = p.targets_with_storage(device, rt, gbuf_on, gi_on, use_deferred)?;
@@ -1431,6 +1439,7 @@ impl<B: OwnBackend> State<B> {
             samples: if multisample { 4 } else { 1 },
         };
         let forward_programs = forward::ForwardPrograms::<B> {
+            cluster_pass: pass.cluster_pass.as_ref(),
             single,
             inst,
             inst_bindless: inst_bindless.filter(|_| material_ids.is_some()),
@@ -1646,10 +1655,18 @@ impl<B: OwnBackend> State<B> {
         let mut after_post_target = cam_target_srgb;
         // ---- post-processing, temporal resolve, anti-aliasing and submit
         let mut keep_post = true;
+        let rays = if gi_on && rtx && vp.auto_lighting && vp.scene_lighting && world.settings.lighting_data.is_empty() {
+            pass.probes.ray_scene(world.scene_uid, vp.gi_view)
+        } else {
+            None
+        };
         if vp.post.enabled {
             // What the view asks for, not what this frame ran: a frame debugger stop before this event turns them off.
             let lit = draw_mode == DrawMode::Shaded;
-            let names = || frame::post_effect_names(&vp.post, lit, lit && vp.post.ssrtgi, vp.post.ssr);
+            let names = || {
+                let names = frame::post_effect_names(&vp.post, lit, lit && (vp.post.ssrtgi || rtx), vp.post.ssr);
+                if rays.is_some() { names.replace("SSRTGI", "ReSTIR GI") } else { names }
+            };
             let index = capture.next_index();
             keep_post = capture.record(|| crate::capture::post_event(&names()));
             if capture.capturing {
@@ -1666,7 +1683,8 @@ impl<B: OwnBackend> State<B> {
             && !vp.command_buffers.iter().any(|(e, _)| *e == CameraEvent::AfterImageEffects);
         if keep_post && let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
             let gi_indirect = gi_targets.as_ref().map(|[indirect, _]| indirect.as_ref());
-            let gi = gi_targets.as_ref().filter(|_| ssrtgi_on).map(|[indirect, diffuse]| super::post::GiInputs::<B> {
+            let gi = gi_targets.as_ref().map(|[indirect, diffuse]| super::post::GiInputs::<B> {
+                rays,
                 indirect: indirect.as_ref(),
                 diffuse: diffuse.as_ref(),
                 frame: &f,
@@ -1726,7 +1744,8 @@ impl<B: OwnBackend> State<B> {
                     gi_indirect,
                     gi.as_ref(),
                     primary_dir,
-                    true,
+                    Some(history),
+                    timers,
                 )?;
                 timers.end(&mut list, sl_span);
                 let tr_span = timers.begin(&mut list, "GPU.Post.TemporalResolve");
@@ -1802,7 +1821,8 @@ impl<B: OwnBackend> State<B> {
                     gi_indirect,
                     gi.as_ref(),
                     primary_dir,
-                    false,
+                    None,
+                    timers,
                 )?;
                 timers.end(&mut list, sl_span);
                 let fx_span = timers.begin(&mut list, "GPU.Post.Effects");

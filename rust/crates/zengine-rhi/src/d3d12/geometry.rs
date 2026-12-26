@@ -1,0 +1,206 @@
+//! Optional mesh shader and Work Graph paths for the opaque depth prepass.
+use super::*;
+
+pub struct Geometry(Program);
+
+enum Program {
+    Mesh(ID3D12PipelineState),
+    Graph { state: ID3D12StateObject, program: D3D12_PROGRAM_IDENTIFIER, memory: Option<ID3D12Resource> },
+}
+
+// Pipeline stream subobjects start on pointer boundaries, including the ones with a four-byte payload.
+#[repr(C, align(8))]
+struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+#[repr(C)]
+struct Stream {
+    root: Sub<ManuallyDrop<Option<ID3D12RootSignature>>>,
+    shader: Sub<D3D12_SHADER_BYTECODE>,
+    topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    format: Sub<DXGI_FORMAT>,
+    depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
+}
+
+impl Device {
+    pub fn meshlet_program(&self, source: &str, graph: bool) -> Result<Option<Geometry>, String> {
+        let d = &self.inner.device;
+        // SAFETY: all feature blocks have the corresponding ABI and size. Descriptors borrow locals
+        // through synchronous creation calls. The root signature stays alive with the device.
+        unsafe {
+            if !graph {
+                let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+                if d.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS7,
+                    (&raw mut caps).cast(),
+                    size_of_val(&caps) as u32,
+                )
+                .is_err()
+                    || caps.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+                {
+                    return Ok(None);
+                }
+                let device: ID3D12Device2 = check("mesh device", d.cast())?;
+                let (dxil, _) = crate::dxc::dxil(source, "MSDepth", "ms_6_5", &["MESH_STAGE=1".into()], &[])?;
+                let face = D3D12_DEPTH_STENCILOP_DESC {
+                    StencilFailOp: D3D12_STENCIL_OP_KEEP,
+                    StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+                    StencilPassOp: D3D12_STENCIL_OP_KEEP,
+                    StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+                };
+                let depth = D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: true.into(),
+                    DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                    DepthFunc: D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+                    FrontFace: face,
+                    BackFace: face,
+                    ..Default::default()
+                };
+                let mut stream = Stream {
+                    root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, borrowed(&self.inner.root)),
+                    shader: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, bytecode(&dxil)),
+                    topology: Sub(
+                        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                    ),
+                    format: Sub(
+                        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                        dxgi(crate::rhi::DEPTH_FORMAT),
+                    ),
+                    depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, depth),
+                };
+                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                    SizeInBytes: size_of_val(&stream),
+                    pPipelineStateSubobjectStream: (&raw mut stream).cast(),
+                };
+                return check("mesh shader pipeline", device.CreatePipelineState(&desc))
+                    .map(|p| Some(Geometry(Program::Mesh(p))));
+            }
+
+            let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS21::default();
+            if d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS21, (&raw mut caps).cast(), size_of_val(&caps) as u32)
+                .is_err()
+                || caps.WorkGraphsTier == D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED
+            {
+                return Ok(None);
+            }
+            let device: ID3D12Device5 = check("work graph device", d.cast())?;
+            let (dxil, _) = crate::dxc::dxil(source, "Cull", "lib_6_8", &["WORK_GRAPH=1".into()], &[])?;
+            let name = windows::core::w!("CullMeshlets");
+            let lib = D3D12_DXIL_LIBRARY_DESC { DXILLibrary: bytecode(&dxil), ..Default::default() };
+            let root = D3D12_GLOBAL_ROOT_SIGNATURE { pGlobalRootSignature: borrowed(&self.inner.root) };
+            let graph = D3D12_WORK_GRAPH_DESC {
+                ProgramName: name,
+                Flags: D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES,
+                ..Default::default()
+            };
+            let sub = [
+                D3D12_STATE_SUBOBJECT { Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, pDesc: (&raw const lib).cast() },
+                D3D12_STATE_SUBOBJECT {
+                    Type: D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE,
+                    pDesc: (&raw const root).cast(),
+                },
+                D3D12_STATE_SUBOBJECT { Type: D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH, pDesc: (&raw const graph).cast() },
+            ];
+            let state: ID3D12StateObject = check(
+                "work graph",
+                device.CreateStateObject(&D3D12_STATE_OBJECT_DESC {
+                    Type: D3D12_STATE_OBJECT_TYPE_EXECUTABLE,
+                    NumSubobjects: sub.len() as u32,
+                    pSubobjects: sub.as_ptr(),
+                }),
+            )?;
+            let ids: ID3D12StateObjectProperties1 = check("program identifiers", state.cast())?;
+            let props: ID3D12WorkGraphProperties = check("graph properties", state.cast())?;
+            let program = ids.GetProgramIdentifier(name);
+            let mut req = D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS::default();
+            props.GetWorkGraphMemoryRequirements(props.GetWorkGraphIndex(name), &mut req);
+            let memory = (req.MaxSizeInBytes > 0)
+                .then(|| {
+                    buffer_with_flags(
+                        d,
+                        D3D12_HEAP_TYPE_DEFAULT,
+                        req.MaxSizeInBytes,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    )
+                })
+                .transpose()?;
+            Ok(Some(Geometry(Program::Graph { state, program, memory })))
+        }
+    }
+}
+
+impl Geometry {
+    /// A mesh program draws immediately. A graph emits indexed arguments for the following ExecuteIndirect.
+    pub fn record(
+        &self,
+        list: &mut CommandList,
+        cb: &[u8],
+        resources: &[Bind],
+        output: Bind,
+        count: u32,
+    ) -> Result<(), String> {
+        list.compute = matches!(self.0, Program::Graph { .. });
+        list.set_constants(3, cb)?;
+        list.set_resources(resources)?;
+        if list.compute {
+            list.set_storage(&[output])?;
+        }
+        list.storage_barrier();
+        list.flush_barriers();
+        list.pipeline = None;
+        // SAFETY: the command list retains each program and backing store through its submission fence.
+        // The graph has one CPU entry with one uint3 record, copied at DispatchGraph time.
+        unsafe {
+            match &self.0 {
+                Program::Mesh(state) => {
+                    let cmd: ID3D12GraphicsCommandList6 = check("mesh command list", list.list.cast())?;
+                    list.keep.push(Keep::of(state.clone()));
+                    cmd.SetPipelineState(state);
+                    cmd.DispatchMesh(count, 1, 1);
+                }
+                Program::Graph { state, program, memory } => {
+                    let cmd: ID3D12GraphicsCommandList10 = check("graph command list", list.list.cast())?;
+                    list.keep.push(Keep::of(state.clone()));
+                    let mut desc = D3D12_SET_WORK_GRAPH_DESC {
+                        ProgramIdentifier: *program,
+                        Flags: D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE,
+                        ..Default::default()
+                    };
+                    if let Some(mem) = memory {
+                        list.keep.push(Keep::of(mem.clone()));
+                        // INITIALIZE writes the opaque backing store. It is not part of the bound UAV
+                        // table, so order it explicitly after any preceding dispatch on this queue.
+                        cmd.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrowed(mem) }),
+                            },
+                        }]);
+                        desc.BackingMemory = D3D12_GPU_VIRTUAL_ADDRESS_RANGE {
+                            StartAddress: mem.GetGPUVirtualAddress(),
+                            SizeInBytes: mem.GetDesc().Width,
+                        };
+                    }
+                    cmd.SetProgram(&D3D12_SET_PROGRAM_DESC {
+                        Type: D3D12_PROGRAM_TYPE_WORK_GRAPH,
+                        Anonymous: D3D12_SET_PROGRAM_DESC_0 { WorkGraph: desc },
+                    });
+                    let grid = [count.div_ceil(64), 1, 1];
+                    let input = D3D12_NODE_CPU_INPUT {
+                        EntrypointIndex: 0,
+                        NumRecords: 1,
+                        pRecords: grid.as_ptr().cast(),
+                        RecordStrideInBytes: 12,
+                    };
+                    cmd.DispatchGraph(&D3D12_DISPATCH_GRAPH_DESC {
+                        Mode: D3D12_DISPATCH_MODE_NODE_CPU_INPUT,
+                        Anonymous: D3D12_DISPATCH_GRAPH_DESC_0 { NodeCPUInput: input },
+                    });
+                    list.bind_for_draws();
+                }
+            }
+        }
+        Ok(())
+    }
+}

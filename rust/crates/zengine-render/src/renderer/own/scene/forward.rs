@@ -46,6 +46,7 @@ pub(super) struct ForwardTargets<'a, B: OwnBackend> {
 
 /// Built-in mesh & sky programs and shared samplers for the main forward pass.
 pub(super) struct ForwardPrograms<'a, B: OwnBackend> {
+    pub(super) cluster_pass: Option<&'a meshlets::Pass<B>>,
     pub(super) single: &'a Program,
     pub(super) inst: &'a Program,
     pub(super) inst_bindless: Option<&'a Program>,
@@ -809,6 +810,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         } else {
             "GPU.Opaque"
         };
+        let opaque_span = in_gbuf.then(|| timers.begin(list, "GPU.Opaque")).flatten();
         let (mut section, mut started) = (timers.begin(list, opaque_track), std::time::Instant::now());
         let mut blending = false;
         let mut alpha_started = false;
@@ -1209,6 +1211,43 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                             }
                             _ => list.draw_indexed(r.index_count, 1, r.first_index, 0, 0),
                         }
+                        prepassed[k] = true;
+                        continue;
+                    }
+
+                    // The meshlet stream refers to the complete, immutable vertex/index range. Preserve the
+                    // normal path for instance batches, submeshes, deformation and GPU object occlusion.
+                    if let (Some(pass), Some(clusters)) = (programs.cluster_pass, &mesh.clusters)
+                        && !is_cutout
+                        && !it.mat.double_sided
+                        && r.deformed_vertices.is_none()
+                        && r.skin.is_none()
+                        && it.shader.is_none()
+                        && run.len() == 1
+                        && !chunked
+                        && lightmap.is_none()
+                        && r.first_index == 0
+                        && r.index_count == mesh.indices
+                        && matches!(plan, None | Some(Culling::Plain))
+                    {
+                        if let Some(w) = waiting_z.take() {
+                            w.draw(list)?;
+                        }
+                        let span = timers.begin(list, pass.track());
+                        if !pass.draw(list, clusters, &mesh.vb, mesh.first_vertex, &r.world, view_proj)? {
+                            let program = programs.shadow;
+                            let mut key =
+                                PipelineKey::with_id(program.id, VertexKind::MeshInstanced, None, Some(DEPTH_FORMAT));
+                            key.depth_mode = DepthMode::TestWrite;
+                            key.cull = rhi::Cull::Back;
+                            list.set_pipeline(pipelines.main_pipeline(device, program, &key, 1)?);
+                            list.set_constants(1, bytemuck::bytes_of(&ObjectCb::zeroed()))?;
+                            list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+                            list.set_vertex_data(1, bytemuck::bytes_of(&InstanceData::new(&r.world, None)))?;
+                            list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                            list.draw_indexed_indirect_multi(&clusters.args, 0, clusters.count, 20);
+                        }
+                        timers.end(list, span);
                         prepassed[k] = true;
                         continue;
                     }
@@ -2496,6 +2535,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             )?;
         }
         timers.end(list, section);
+        timers.end(list, opaque_span);
         cpu_track(if blending { "CPU.Transparent" } else { "CPU.Opaque" }, started);
         if overlay {
             *stats = counted;

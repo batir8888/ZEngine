@@ -1100,6 +1100,81 @@ fn gpu_instance_cull_shadow_distance_and_lod_bias() {
 }
 
 #[test]
+fn partially_visible_meshlets_match_the_indexed_depth_pass() {
+    use crate::common::{ALONE, alone_with};
+    use zengine_assets::{Mesh, Vertex};
+    if std::env::var_os(ALONE).is_none() {
+        let name = "draw_list::partially_visible_meshlets_match_the_indexed_depth_pass";
+        for mode in ["compute", "mesh", "graph"] {
+            alone_with(name, &[("ZENGINE_MESHLETS", mode.as_ref()), ("ZENGINE_DGC", "1".as_ref())]);
+        }
+        return;
+    }
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut scene = scene();
+    // A continuous surface with most of its triangles outside the frustum. The winding faces the camera.
+    let mut mesh = Mesh::default();
+    let side = 256;
+    for y in 0..=side {
+        for x in 0..=side {
+            let p = Vec3::new(x as f32 / 8.0 - 16., y as f32 / 8.0 - 16., 0.);
+            mesh.vertices.push(Vertex { position: p, normal: -Vec3::FORWARD, ..Default::default() });
+            if x < side && y < side {
+                let i = y * (side + 1) + x;
+                let j = i + side + 1;
+                mesh.indices.extend([i, j, j + 1, i, j + 1, i + 1]);
+            }
+        }
+    }
+    mesh.recalculate_bounds();
+    db.register_transient_mesh("test:grid", Some(std::sync::Arc::new(mesh)));
+    let (_, id) = cube(&mut scene, 0.0, "builtin:Default");
+    scene.get_as_mut::<MeshRenderer>(id).unwrap().mesh = "test:grid".into();
+    let mut vp = view(None, -1);
+    vp.occlusion_culling = false;
+    let mut rt = r.create_render_target(256, 256);
+    r.set_frame_capture(true, -1);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let expected = r.readback_rgba(&rt).unwrap();
+    r.set_frame_capture(false, -1);
+    assert!(expected.as_chunks::<4>().0.iter().filter(|p| p[0] > 10).count() > 60000);
+    let mut samples = Vec::new();
+    let mut main = Vec::new();
+    let mut paths = Vec::new();
+    for i in 0..72 {
+        r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+        let times = r.collect_gpu_timings(true);
+        if i >= 8 {
+            for (name, ms) in times {
+                if name == "GPU.ZPrepass" {
+                    samples.push(ms);
+                }
+                if name == "GPU.Main" {
+                    main.push(ms);
+                }
+                if name.starts_with("GPU.Meshlets") && !paths.contains(&name) {
+                    paths.push(name);
+                }
+            }
+        }
+    }
+    let got = r.readback_rgba(&rt).unwrap();
+    assert_eq!(got.iter().zip(&expected).filter(|(a, b)| a != b).count(), 0, "lost or shifted triangles");
+    if r.gpu_timing_available() {
+        samples.sort_by(f64::total_cmp);
+        main.sort_by(f64::total_cmp);
+        assert!(!samples.is_empty() && !main.is_empty());
+        eprintln!("NOTE: {paths:?}, ZPrepass {} ms, GPU.Main {} ms", samples[samples.len() / 2], main[main.len() / 2]);
+        if std::env::var("ZENGINE_MESHLETS").is_ok_and(|v| v != "off") {
+            assert!(!paths.is_empty(), "meshlet path was not exercised");
+        }
+    }
+    let messages = r.debug_messages();
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+#[test]
 fn octahedral_impostor_faces_each_view_and_uses_the_baked_tile() {
     use std::sync::Arc;
     use zengine_assets::{Material, Mesh, Texture, Vertex};

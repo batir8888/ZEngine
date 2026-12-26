@@ -33,6 +33,7 @@ use crate::rhi::{
     SamplerDesc, StencilOp, TextureDesc, Topology, Usage, VertexFormat, ViewDesc, ViewDimension,
 };
 
+mod dgc;
 mod memory;
 pub mod spirv;
 
@@ -557,6 +558,7 @@ struct Inner {
     /// Draws one indirect draw may make (`maxDrawIndirectCount`); 1 without `multiDrawIndirect` and
     /// `drawIndirectFirstInstance`.
     max_draws: u32,
+    dgc: Option<dgc::Generated>,
     /// Nanoseconds per timestamp tick (0: the queue has no timestamps).
     timestamp_period: f32,
     /// Driver pipeline cache persisted to disk between runs.
@@ -682,6 +684,16 @@ impl Inner {
 
     /// A buffer of `size` bytes with its memory: in GPU memory, or (`host`) mapped.
     fn buffer(&self, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Result<(vk::Buffer, Allocation), String> {
+        self.buffer_matching(size, usage, host, u32::MAX)
+    }
+
+    fn buffer_matching(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        host: bool,
+        types: u32,
+    ) -> Result<(vk::Buffer, Allocation), String> {
         let info = vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: plain creation calls; on failure the buffer is destroyed before anything uses it.
         unsafe {
@@ -691,7 +703,8 @@ impl Inner {
             } else {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL
             };
-            let requirements = self.device.get_buffer_memory_requirements(buffer);
+            let mut requirements = self.device.get_buffer_memory_requirements(buffer);
+            requirements.memory_type_bits &= types;
             let bound = self.allocator.alloc(&self.device, requirements, flags, true).and_then(|a| {
                 match self.device.bind_buffer_memory(buffer, a.memory, a.offset) {
                     Ok(()) => Ok(a),
@@ -831,6 +844,9 @@ impl Drop for Inner {
             let _ = self.device.device_wait_idle();
             self.teardown.begin();
             self.retire();
+            if let Some(dgc) = self.dgc.take() {
+                dgc.destroy();
+            }
             let r = std::mem::take(&mut *self.recycled.lock().unwrap_or_else(|e| e.into_inner()));
             for (pool, _) in r.lists {
                 self.device.destroy_command_pool(pool, None);
@@ -1106,6 +1122,7 @@ impl Device {
                 layouts,
                 rays,
                 multi_draw,
+                dgc,
                 null_descriptors,
                 bindless_limit,
                 compact_storage,
@@ -1133,6 +1150,7 @@ impl Device {
                 if null_descriptors { None } else { Some(Fallbacks::new(&device, &allocator, queue, adapter.family)?) };
             let debug_labels = has_debug_utils.then(|| ash::ext::debug_utils::Device::new(&instance, &device));
             let inner = Inner {
+                dgc: dgc.then(|| dgc::Generated::new(&instance, &device, adapter.physical)).flatten(),
                 push: ash::khr::push_descriptor::Device::new(&instance, &device),
                 accel: rays.map(|_| ash::khr::acceleration_structure::Device::new(&instance, &device)),
                 scratch_align: rays.unwrap_or(1),
@@ -1255,10 +1273,12 @@ impl Device {
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut structures = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
             let mut queries = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+            let mut generated = vk::PhysicalDeviceDeviceGeneratedCommandsFeaturesNV::default();
             let mut robust_have = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
             let mut have = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut v12)
                 .push_next(&mut structures)
+                .push_next(&mut generated)
                 .push_next(&mut queries)
                 .push_next(&mut robust_have);
             instance.get_physical_device_features2(physical, &mut have);
@@ -1267,6 +1287,11 @@ impl Device {
             // Ray queries in compute kernels: the structures, the queries and what both need.
             let found = instance.enumerate_device_extension_properties(physical).unwrap_or_default();
             let has_ext = |name: &CStr| found.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
+            let dgc = multi_draw
+                && has_ext(ash::nv::device_generated_commands::NAME)
+                && generated.device_generated_commands == vk::TRUE
+                && v12.buffer_device_address == vk::TRUE
+                && std::env::var("ZENGINE_DGC").as_deref() == Ok("1");
             let null_descriptors = allow_null_descriptor
                 && has_ext(ash::ext::robustness2::NAME)
                 && robust_have.null_descriptor == vk::TRUE;
@@ -1319,7 +1344,7 @@ impl Device {
             let mut on12 = vk::PhysicalDeviceVulkan12Features::default()
                 .timeline_semaphore(true)
                 .scalar_block_layout(scalar)
-                .buffer_device_address(ray_queries)
+                .buffer_device_address(ray_queries || dgc)
                 .descriptor_indexing(bindless)
                 .shader_sampled_image_array_non_uniform_indexing(bindless)
                 .descriptor_binding_sampled_image_update_after_bind(bindless)
@@ -1342,6 +1367,12 @@ impl Device {
             let queues =
                 [vk::DeviceQueueCreateInfo::default().queue_family_index(adapter.family).queue_priorities(&priorities)];
             let mut extensions = vec![ash::khr::swapchain::NAME.as_ptr(), ash::khr::push_descriptor::NAME.as_ptr()];
+            let mut enable_generated =
+                vk::PhysicalDeviceDeviceGeneratedCommandsFeaturesNV::default().device_generated_commands(true);
+            if dgc {
+                extensions.push(ash::nv::device_generated_commands::NAME.as_ptr());
+                features = features.push_next(&mut enable_generated);
+            }
             if null_descriptors {
                 extensions.push(ash::ext::robustness2::NAME.as_ptr());
             }
@@ -1396,6 +1427,7 @@ impl Device {
                 layouts,
                 rays,
                 multi_draw,
+                dgc,
                 null_descriptors,
                 bindless_limit,
                 compact_storage,
@@ -2612,6 +2644,7 @@ struct DeviceParts {
     rays: Option<u64>,
     /// `multiDrawIndirect` and `drawIndirectFirstInstance` are on.
     multi_draw: bool,
+    dgc: bool,
     /// `VK_EXT_robustness2::nullDescriptor` is enabled.
     null_descriptors: bool,
     /// Persistent bindless sampled-image limit (0 when unsupported).
@@ -3587,16 +3620,31 @@ impl CommandList {
         if self.pending_buf_keys.contains(&b.inner.buffer) {
             self.flush_barriers();
         }
+        let generated = self.inner.dgc.is_some() && b.usage.contains(BufferUsage::INDIRECT);
+        let access = |state: BufferState| {
+            if generated && state == BufferState::Read {
+                state.access() | vk::AccessFlags::COMMAND_PREPROCESS_READ_NV
+            } else {
+                state.access()
+            }
+        };
+        let stages = |state: BufferState| {
+            if generated && state == BufferState::Read {
+                state.stages() | vk::PipelineStageFlags::COMMAND_PREPROCESS_NV
+            } else {
+                state.stages()
+            }
+        };
         let barrier = vk::BufferMemoryBarrier::default()
-            .src_access_mask(from.access())
-            .dst_access_mask(to.access())
+            .src_access_mask(access(from))
+            .dst_access_mask(access(to))
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .buffer(b.inner.buffer)
             .offset(0)
             .size(vk::WHOLE_SIZE);
-        self.pending_src_stages |= from.stages();
-        self.pending_dst_stages |= to.stages();
+        self.pending_src_stages |= stages(from);
+        self.pending_dst_stages |= stages(to);
         self.pending_buf_barriers.push(barrier);
         self.pending_buf_keys.push(b.inner.buffer);
         if from == BufferState::Storage && to != BufferState::Storage && !self.uav_dirty_bufs.is_empty() {
@@ -4746,6 +4794,9 @@ impl CommandList {
     /// `multiDrawIndirect`.
     pub fn draw_indexed_indirect_multi(&mut self, args: &Buffer, offset: u64, count: u32, stride: u32) {
         self.use_buffer(args, BufferState::Read);
+        if self.inner.dgc.is_some() && self.execute_generated(args, offset, count, stride) {
+            return;
+        }
         let most = self.inner.max_draws.max(1);
         let mut done = 0;
         while done < count && self.before_draw() {

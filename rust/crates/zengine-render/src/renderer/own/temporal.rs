@@ -108,7 +108,7 @@ pub(super) struct History<B: OwnBackend> {
     pub(super) frame: u32,
     pub(super) prev_vp: Mat4,
     pub(super) jitter: [f32; 2],
-    prev_jitter: [f32; 2],
+    pub(super) prev_jitter: [f32; 2],
     /// 0..1, of the view drawn.
     pub(super) sharpness: f32,
     last: std::time::Instant,
@@ -151,7 +151,7 @@ fn image<B: OwnBackend>(device: &B::Device, size: [u32; 2], format: Format) -> R
     Ok(Arc::new(device.create_view(&tex, &whole(&desc))?))
 }
 
-fn image_usage<B: OwnBackend>(
+pub(super) fn image_usage<B: OwnBackend>(
     device: &B::Device,
     size: [u32; 2],
     format: Format,

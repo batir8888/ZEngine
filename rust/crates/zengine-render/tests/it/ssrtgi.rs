@@ -116,6 +116,52 @@ fn mean(px: &[u8], xs: std::ops::Range<u32>, ys: std::ops::Range<u32>, channel: 
 }
 
 #[test]
+fn rtx_high_falls_back_without_a_ray_scene_then_reuses_only_its_camera() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let mut scene = dark_scene(Color::BLACK);
+    object(&mut scene, "builtin:Plane", "test:white", Vec3::ZERO, Vec3::new(2.0, 1.0, 2.0));
+    object(&mut scene, "builtin:Cube", "test:glow", Vec3::new(0.0, 1.0, 2.5), Vec3::new(5.0, 2.0, 0.2));
+    let mut vp = view();
+    vp.config.renderer_kind = zengine_render::PipelineRendererKind::Deferred;
+    vp.config.near_gi = zengine_render::NearGi::RtxHigh;
+    vp.auto_lighting = false;
+    let mut rt = r.create_render_target(W, H);
+    r.set_frame_capture(true, -1);
+    let fallback = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 8);
+    assert!(r.frame_events().iter().any(|e| e.name.contains("SSRTGI")));
+    assert!(mean(&fallback, 40..120, 46..98, 0) > 5.0);
+    vp.gi_view = 1;
+    vp.auto_lighting = true;
+    vp.history = 1;
+    r.set_frame_capture(true, -1);
+    let lit = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 16);
+    let effect = &r.frame_events().iter().rev().find(|e| e.pass == "PostProcess").unwrap().name;
+    eprintln!("RTX High resolved to {effect}");
+    let hardware = r.ray_tracing() && !std::env::var("ZENGINE_GI_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("bvh"));
+    assert!(effect.contains(if hardware { "ReSTIR GI" } else { "SSRTGI" }), "{effect}");
+    if r.gpu_timing_available() {
+        let timings = r.collect_gpu_timings(true);
+        assert_eq!(timings.iter().any(|(t, _)| *t == "GPU.Post.ReSTIR"), hardware, "{timings:?}");
+    }
+    let red = mean(&lit, 40..120, 46..98, 0);
+    let green = mean(&lit, 40..120, 46..98, 1);
+    assert!(red > green + 2.0, "red bounce: {red} vs {green}");
+    r.set_frame_capture(false, -1);
+    vp.antialiasing = zengine_render::Antialiasing::Taa { sharpness: 0.0 };
+    let moving = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 4);
+    assert!(mean(&moving, 40..120, 46..98, 0) > 1.0);
+    vp.history = 2;
+    vp.gi_view = 2;
+    vp.antialiasing = zengine_render::Antialiasing::Off;
+    let mut empty = dark_scene(Color::BLACK);
+    let clear = render(&mut r, &mut db, &mut empty, &vp, &mut rt, 1);
+    assert!(mean(&clear, 40..120, 46..98, 0) < 1.0, "stale reservoir after a camera cut");
+    let messages = r.debug_messages();
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+#[test]
 fn a_white_floor_picks_up_light_from_a_glowing_wall() {
     let Some(mut r) = renderer() else { return };
     let mut db = database();

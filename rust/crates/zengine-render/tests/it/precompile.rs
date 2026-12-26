@@ -17,6 +17,9 @@ use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
 
+// Two DDGI and three ReSTIR kernels each ship rtspv, dxil and dxil.txt.
+pub(crate) const RAY_KERNELS: usize = 2 + 3;
+
 const SHADER: &str = r#"Shader "Test/Variants" {
     SubShader {
         HLSLINCLUDE
@@ -223,10 +226,9 @@ fn builds_ship_the_variants_their_materials_use() {
         + zengine_render::vfx::VFX_STAGES.len()
         + culling_kernels().len()
         + cascade_kernels().count()
-        + 3 // Deferred lighting and two native MSAA stages
+        + 4 // Deferred lighting, meshlet culling and two native MSAA stages
         + zengine_render::renderer::fsr3_kernels().len();
-    // Two RayQuery kernels each ship rtspv, dxil and dxil.txt.
-    let ray_kernels = 2;
+    assert_eq!(report.files.iter().filter(|f| f.extension().is_some_and(|ext| ext == "rtspv")).count(), RAY_KERNELS);
     for entry in ["CSTrace", "CSRenew", "CSTexels", "CSRays"] {
         let hash = zengine_render::program::shader_hashes::DDGI_HASH;
         let (source, _) =
@@ -235,9 +237,9 @@ fn builds_ship_the_variants_their_materials_use() {
         assert!(cache.join(dxil.file_name().unwrap()).is_file(), "{entry}");
     }
     // +5 SPIR-V / +4 DXIL for the always-precompiled builtin:TerrainSplat forward pass (including g-buffer targets).
-    assert_eq!(report.files.len() - dxil(&report.files), stages + 2 * ray_kernels + 11 * 3 + 2 + 5 + 5 + 1 + 1);
+    assert_eq!(report.files.len() - dxil(&report.files), stages + 2 * RAY_KERNELS + 11 * 3 + 2 + 5 + 5 + 1 + 1);
     // The same stages as DXIL, but for the vertex stages with semantics (11 variants, lightmapped, and TerrainSplat).
-    assert_eq!(dxil(&report.files), stages + ray_kernels + 11 * 2 + 2 + 4 + 4 + 1);
+    assert_eq!(dxil(&report.files), stages + RAY_KERNELS + 11 * 2 + 2 + 4 + 4 + 1);
     assert!(report.files.iter().all(|f| f.starts_with(&cache) && f.is_file()));
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(cache.join("variants.json")).unwrap()).unwrap();

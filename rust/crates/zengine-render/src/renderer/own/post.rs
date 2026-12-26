@@ -101,6 +101,7 @@ impl<B: OwnBackend> Default for PostTextures<B> {
 /// What screen-space global illumination takes from the scene pass: its two targets, the frame's constants and the
 /// light probes of the frame (bent normals turn their light).
 pub(super) struct GiInputs<'a, B: OwnBackend> {
+    pub(super) rays: Option<restir::RayScene<'a, B>>,
     pub(super) indirect: &'a B::View,
     pub(super) diffuse: &'a B::View,
     pub(super) frame: &'a FrameCb,
@@ -142,6 +143,7 @@ pub(super) struct PostPass<B: OwnBackend> {
     gi_temporal: Program,
     gi_spatial: Program,
     gi_resolve: Program,
+    restir: std::sync::OnceLock<Option<restir::Kernels<B>>>,
     /// s2: linear, clamped.
     sampler: B::Sampler,
     pub(super) textures: PostTextures<B>,
@@ -286,6 +288,7 @@ impl<B: OwnBackend> PostPass<B> {
             gi_temporal: Program { outputs: 2, ..program("PSGiTemporal")? },
             gi_spatial: Program { outputs: 2, ..program("PSGiSpatial")? },
             gi_resolve: program("PSGiResolve")?,
+            restir: Default::default(),
             sampler: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
             textures: PostTextures::default(),
             time: 0.0,
@@ -468,7 +471,8 @@ impl<B: OwnBackend> PostPass<B> {
         indirect: Option<&B::View>,
         gi: Option<&GiInputs<'_, B>>,
         primary_dir: [f32; 4],
-        temporal: bool,
+        motion: Option<&temporal::History<B>>,
+        timers: &mut timers::Timers<B>,
     ) -> Result<Option<Arc<B::View>>, String> {
         if vp.time > 0.0 {
             self.time = vp.time;
@@ -478,9 +482,23 @@ impl<B: OwnBackend> PostPass<B> {
         if !vp.post.enabled {
             return Ok(None);
         }
-        let corrected = match gbuffer.zip(gi) {
-            Some((g, gi)) => Some(self.global_illumination(list, device, pipelines, vp, rt, hdr, g, gi)?),
-            None => None,
+        let temporal = motion.is_some();
+        let hardware = gi
+            .and_then(|g| g.rays.as_ref())
+            .and_then(|r| self.restir.get_or_init(|| restir::Kernels::new(device)).as_ref().map(|k| (r, k)));
+        if hardware.is_none() {
+            rt.restir = None;
+        }
+        let corrected = match (gbuffer.zip(gi), hardware) {
+            (Some((g, gi)), Some((rays, kernels))) => {
+                rt.gi_history = None;
+                let span = timers.begin(list, "GPU.Post.ReSTIR");
+                let image = kernels.draw(list, device, rt, vp, hdr, g, gi, rays, motion)?;
+                timers.end(list, span);
+                Some(image)
+            }
+            (Some((g, gi)), None) => Some(self.global_illumination(list, device, pipelines, vp, rt, hdr, g, gi)?),
+            (None, _) => None,
         };
         let hdr = corrected.as_deref().unwrap_or(hdr);
         let depth = rt.depth_view.as_own::<B>().ok_or("a target of another renderer")?.clone();

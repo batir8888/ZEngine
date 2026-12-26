@@ -32,6 +32,7 @@ pub struct BenchRecorder {
     started: bool,
     frame_ms: Vec<f32>,
     tracks: BTreeMap<String, Vec<f32>>,
+    pending_gpu: std::collections::VecDeque<u64>,
     long_frames: i32,
     slowest: Map<String, Json>,
     cpu_start_ms: f64,
@@ -60,6 +61,21 @@ fn summary(mut v: Vec<f32>) -> Map<String, Json> {
     j
 }
 
+// Timestamp queries patch the submitting frame's history after next_frame has already reset Track::last.
+// Retire slots in batches, well before the profiler ring wraps. Never count an outstanding query as zero.
+fn gpu_samples(prof: &Profiler, ids: impl Iterator<Item = u64>, tracks: &mut BTreeMap<String, Vec<f32>>) {
+    for frame in ids {
+        let Some(ago) = prof.frames().checked_sub(frame + 1) else { continue };
+        if ago >= prof.recorded() as u64 {
+            continue;
+        }
+        let slot = prof.slot(ago as usize);
+        for t in prof.tracks().iter().filter(|t| t.is_gpu && t.calls[slot] != 0) {
+            tracks.entry(t.name.to_owned()).or_default().push(t.history[slot]);
+        }
+    }
+}
+
 impl BenchRecorder {
     pub fn new(name: &str, warmup_frames: i32, measured_frames: i32) -> Self {
         let now = Instant::now();
@@ -73,6 +89,7 @@ impl BenchRecorder {
             started: false,
             frame_ms: Vec::with_capacity(measured as usize),
             tracks: BTreeMap::new(),
+            pending_gpu: Default::default(),
             long_frames: 0,
             slowest: Map::new(),
             cpu_start_ms: 0.0,
@@ -124,7 +141,11 @@ impl BenchRecorder {
                 self.measure_end = now;
             }
             let prof = Profiler::get();
-            for t in prof.tracks() {
+            self.pending_gpu.push_back(prof.frames().saturating_sub(1));
+            if self.pending_gpu.len() >= 32 {
+                gpu_samples(&prof, self.pending_gpu.drain(..16), &mut self.tracks);
+            }
+            for t in prof.tracks().iter().filter(|t| !t.is_gpu) {
                 self.tracks.entry(t.name.to_owned()).or_default().push(t.last);
             }
             if ms > LONG_FRAME_MS {
@@ -173,13 +194,17 @@ impl BenchRecorder {
             r.insert("slowestFrame".into(), Json::Object(self.slowest.clone()));
         }
         let mut tracks = Map::new();
-        for (name, values) in &self.tracks {
+        let mut measured = self.tracks.clone();
+        if !self.pending_gpu.is_empty() {
+            gpu_samples(&Profiler::get(), self.pending_gpu.iter().copied(), &mut measured);
+        }
+        for (name, values) in measured {
             if name == "Frame" {
                 continue; // the loop's own dt; "frame" above is measured here
             }
-            let t = summary(values.clone());
+            let t = summary(values);
             if let (Some(avg), Some(p95)) = (t.get("avg"), t.get("p95")) {
-                tracks.insert(name.clone(), json!({"avg": avg, "p95": p95}));
+                tracks.insert(name, json!({"avg": avg, "p95": p95}));
             }
         }
         r.insert("tracks".into(), Json::Object(tracks));
@@ -205,4 +230,18 @@ impl BenchRecorder {
         let j = engine.scripts().call(&json!({"cmd": "gcStats"}));
         if j.is_object() { j } else { Json::Object(Map::new()) }
     }
+}
+
+#[test]
+fn delayed_gpu_samples_exclude_warmup_and_pending_queries() {
+    let mut prof = Profiler::default();
+    for _ in 0..5 {
+        prof.next_frame();
+    }
+    for (frame, ms) in [(0, 50.0), (1, 2.0), (1, 1.0), (2, 4.0)] {
+        prof.add_in_frame(frame, "GPU.Opaque", Some("GPU.Main"), ms);
+    }
+    let mut tracks = BTreeMap::new();
+    gpu_samples(&prof, 1..5, &mut tracks);
+    assert_eq!(tracks["GPU.Opaque"], [3.0, 4.0]);
 }

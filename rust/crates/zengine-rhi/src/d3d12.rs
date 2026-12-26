@@ -11,6 +11,9 @@
 //! Resource states are tracked per subresource as the lists are recorded, so lists must be submitted in the order
 //! they were recorded and take descriptors from the ring in that order (one thread records at a time).
 
+mod geometry;
+pub use geometry::Geometry;
+
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;

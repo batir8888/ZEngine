@@ -353,7 +353,7 @@ fn dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Re
     Ok((code, listing))
 }
 
-fn dxil(
+pub(crate) fn dxil(
     source: &str,
     entry: &str,
     profile: &str,
@@ -372,7 +372,10 @@ fn dxil(
         (dir.join(format!("{stem}.hlsl")), dir.join(format!("{stem}.dxil")), dir.join(format!("{stem}.txt")));
     std::fs::write(&hlsl, source).map_err(|e| e.to_string())?;
     DXIL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut args: Vec<String> = ["-T", profile, "-E", entry].iter().map(|s| s.to_string()).collect();
+    let mut args = vec!["-T".to_owned(), profile.to_owned()];
+    if !profile.starts_with("lib_") {
+        args.extend(["-E".to_owned(), entry.to_owned()]);
+    }
     args.extend(DXIL_FLAGS.iter().chain(extra).map(|s| s.to_string()));
     args.extend(defines.iter().map(|d| format!("-D{d}")));
     args.extend([

@@ -643,6 +643,8 @@ pub fn fsr3_kernels() -> impl ExactSizeIterator<Item = (String, &'static str)> {
 
 #[cfg(not(target_os = "emscripten"))]
 pub(crate) use own::ddgi::ddgi_kernel_source;
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) use own::restir::restir_kernel_source;
 
 /// The compute kernels of real-time light probes and 2D cascades.
 #[cfg(not(target_os = "emscripten"))]

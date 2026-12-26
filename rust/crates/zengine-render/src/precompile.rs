@@ -233,6 +233,13 @@ pub fn precompile_with_translators(
         let msaa = Arc::new(include_str!("../shaders/msaa.hlsl").to_owned());
         jobs.push((msaa.clone(), "VSResolve4".into(), Stage::Vertex, Vec::new(), false));
         jobs.push((msaa, "PSResolve4".into(), Stage::Fragment, Vec::new(), false));
+        jobs.push((
+            Arc::new(include_str!("../shaders/meshlets.hlsl").to_owned()),
+            "CSCullClusters".into(),
+            Stage::Compute,
+            Vec::new(),
+            false,
+        ));
         // RayQuery uses shader model 6.5 and a distinct cache format. The other two
         // DDGI kernels and the complete proxy-BVH path use normal compute stages below.
         let source = crate::renderer::ddgi_kernel_source();
@@ -248,6 +255,21 @@ pub fn precompile_with_translators(
             ) {
                 Ok(files) => report.files.extend(files),
                 Err(e) => report.errors.push(format!("DDGI {entry}: {e}")),
+            }
+        }
+        let (source, defines) = crate::renderer::restir_kernel_source();
+        for entry in ["CSTemporalGI", "CSSpatialGI", "CSDenoiseGI"] {
+            match crate::passthrough::precompile_with(
+                dir,
+                &source,
+                entry,
+                &defines,
+                outputs.spirv,
+                outputs.dxil,
+                outputs.reflect,
+            ) {
+                Ok(files) => report.files.extend(files),
+                Err(e) => report.errors.push(format!("ReSTIR GI {entry}: {e}")),
             }
         }
         let bindless = vec!["ZENGINE_BINDLESS=1".to_owned()];

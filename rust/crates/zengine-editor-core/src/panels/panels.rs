@@ -958,6 +958,15 @@ impl EditorApp {
         }
         ui::begin_field("Auto Lighting");
         ui::checkbox("##rpauto", &mut doc.auto_lighting);
+        ui::begin_field("Near GI");
+        if ui::begin_combo("##rpneargi", doc.config.near_gi.name()) {
+            for mode in [zengine_render::NearGi::ScreenSpace, zengine_render::NearGi::RtxHigh] {
+                if ui::selectable(mode.name(), doc.config.near_gi == mode) {
+                    doc.config.near_gi = mode;
+                }
+            }
+            ui::end_combo();
+        }
 
         ui::separator_text("Passes");
         ui::begin_field("Shadows");

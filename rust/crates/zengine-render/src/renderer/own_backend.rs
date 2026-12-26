@@ -23,7 +23,7 @@ pub(crate) type OwnBind<'a, B> =
 pub(crate) type TlasInstance<'a, A> = (&'a Arc<A>, [f32; 12], u32, u8);
 
 /// Common interface of the engine's own graphics backends (`d3d12`, `vulkan`, `webgpu`, `webgl`).
-pub(crate) trait OwnBackend: Send + Sync + 'static {
+pub(crate) trait OwnBackend: Send + Sync + super::own::meshlets::Native + 'static {
     const NAME: &'static str;
     const SRV_SLOTS: u32;
     const UAV_SLOTS: u32;

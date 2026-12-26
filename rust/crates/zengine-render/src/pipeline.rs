@@ -43,6 +43,27 @@ impl PipelineRendererKind {
     }
 }
 
+/// Near-field diffuse GI. RtxHigh requests one hardware ray per shaded pixel, with SSRTGI as fallback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NearGi {
+    #[default]
+    ScreenSpace,
+    RtxHigh,
+}
+
+impl NearGi {
+    pub fn from_name(name: &str) -> Self {
+        if name.eq_ignore_ascii_case("RtxHigh") { Self::RtxHigh } else { Self::ScreenSpace }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ScreenSpace => "ScreenSpace",
+            Self::RtxHigh => "RtxHigh",
+        }
+    }
+}
+
 /// Allowed square shadow map resolutions for directional cascades and local shadow slices.
 pub const SHADOW_RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 pub const LOCAL_SHADOW_RESOLUTIONS: [u32; 4] = [256, 512, 1024, 2048];
@@ -309,6 +330,7 @@ pub struct RenderConfig {
     pub gi_brightest_clamp: f32,
     pub gi_max_rays_per_frame: u32,
     pub gi_target_ms: f32,
+    pub near_gi: NearGi,
     // ---- 2D Radiance Cascades (isolated from 3D DDGI, G-6.3) ----
     pub rc2d_enabled: bool,
     pub rc2d_cascades: u32,
@@ -344,6 +366,7 @@ impl Default for RenderConfig {
             gi_brightest_clamp: 4.0,
             gi_max_rays_per_frame: 1 << 18,
             gi_target_ms: 1.5,
+            near_gi: NearGi::ScreenSpace,
             rc2d_enabled: false,
             rc2d_cascades: 4,
             rc2d_ray_count: 4,
@@ -479,6 +502,7 @@ impl RenderPipelineAsset {
                 "giBrightestClamp": c.gi_brightest_clamp,
                 "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
                 "giTargetMs": c.gi_target_ms,
+                "nearGi": c.near_gi.name(),
             },
             "radianceCascades2d": {
                 "enabled": c.rc2d_enabled,
@@ -608,6 +632,9 @@ impl RenderPipelineAsset {
             }
             if let Some(v) = q.get("giTargetMs").and_then(Json::as_f64) {
                 a.config.gi_target_ms = v as f32;
+            }
+            if let Some(v) = q.get("nearGi").and_then(Json::as_str) {
+                a.config.near_gi = NearGi::from_name(v);
             }
         }
         if let Some(rc) = o.get("radianceCascades2d").and_then(Json::as_object) {
@@ -748,9 +775,13 @@ mod tests {
             ..Default::default()
         };
         asset.config.renderer_kind = PipelineRendererKind::Deferred;
+        asset.config.near_gi = NearGi::RtxHigh;
         let parsed = RenderPipelineAsset::from_json(&asset.to_json()).expect("parse deferred pipeline");
         assert_eq!(parsed.renderer_kind, PipelineRendererKind::Deferred);
         assert_eq!(parsed.config.renderer_kind, PipelineRendererKind::Deferred);
+        assert_eq!(parsed.config.near_gi, NearGi::RtxHigh);
+        assert_eq!(NearGi::from_name("Unknown"), NearGi::ScreenSpace);
+        assert_eq!(RenderConfig::default().near_gi, NearGi::ScreenSpace);
         assert_eq!(parsed.renderer_kind.effective(true), PipelineRendererKind::Deferred);
         assert_eq!(parsed.renderer_kind.effective(false), PipelineRendererKind::Forward);
         assert_eq!(PipelineRendererKind::from_name("deferred+"), PipelineRendererKind::Deferred);

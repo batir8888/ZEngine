@@ -13,10 +13,10 @@ Texture2D<float4> gBuf2 : register(t29);
 Texture2D<float4> gBuf3 : register(t30);
 Texture2D<float> gDepth : register(t31);
 
-RWTexture2D<float4> outHdr : register(u0);
-RWTexture2D<float4> outGbuf : register(u1);
-RWTexture2D<float4> outIndirect : register(u2);
-RWTexture2D<float4> outDiffuse : register(u3);
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> outHdr : register(u0);
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> outGbuf : register(u1);
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> outIndirect : register(u2);
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> outDiffuse : register(u3);
 
 [numthreads(8, 8, 1)]
 void CSDeferredLighting(uint3 tid : SV_DispatchThreadID) {

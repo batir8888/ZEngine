@@ -146,7 +146,7 @@ pub(crate) fn lights_significantly_changed(a: &[RtLight], b: &[RtLight]) -> bool
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Params {
+pub(super) struct Params {
     corner: [[i32; 4]; CASCADES],
     grid: [[f32; 4]; CASCADES],
     ambient: [[f32; 4]; 3],
@@ -835,6 +835,16 @@ impl<B: OwnBackend> Default for Ddgi<B> {
 }
 
 impl<B: OwnBackend> Ddgi<B> {
+    /// Only lend the TLAS and its matching primitive/material tables to the view updated this frame.
+    pub(super) fn ray_scene(&self, uid: u64, key: u64) -> Option<super::restir::RayScene<'_, B>> {
+        let view = self.views.get(&key)?;
+        let scene = self.scenes.get(&uid)?;
+        if view.scene != uid || view.last_used != self.frame || scene.tlas.is_none() || scene.top_nodes == 0 {
+            return None;
+        }
+        Some(super::restir::RayScene { uid, binds: scene.binds(true), params: view.params(scene) })
+    }
+
     pub(super) fn needs_scene_objects(&self, uid: u64, gi_view: u64, version: u64, draws_len: usize) -> bool {
         if self.unsupported || gi_view == 0 {
             return false;

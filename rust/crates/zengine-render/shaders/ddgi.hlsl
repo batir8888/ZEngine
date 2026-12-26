@@ -98,12 +98,14 @@ StructuredBuffer<float4> rays : register(t6);
 RaytracingAccelerationStructure rtScene : register(t7);
 #endif
 
+#ifndef ZENGINE_RESTIR
 RWStructuredBuffer<uint2> far : register(u0);
 RWStructuredBuffer<float4> light : register(u1);
 [[vk::image_format("rgba16f")]] RWTexture3D<float4> outR : register(u2);
 [[vk::image_format("rgba16f")]] RWTexture3D<float4> outG : register(u3);
 [[vk::image_format("rgba16f")]] RWTexture3D<float4> outB : register(u4);
 RWStructuredBuffer<float4> hits : register(u5);
+#endif
 
 static const float FAR_T = 1e30;
 static const float PI = 3.14159265;
@@ -625,6 +627,7 @@ float3 Towards(float4 r, float4 g, float4 b, float3 n) {
     return max(float3(r.x + dot(r.yzw, n), g.x + dot(g.yzw, n), b.x + dot(b.yzw, n)), 0.0);
 }
 
+#ifndef ZENGINE_RESTIR
 uint SlotOf(uint c, int3 w) {
     int3 n = int3(NX, NY, NZ);
     int3 s = ((w % n) + n) % n;
@@ -1199,3 +1202,4 @@ void CSRays(uint3 id : SV_DispatchThreadID) {
     hits[id.x * 3 + 1] = float4(h1.inst == NONE ? -1.0 : h1.t, asfloat(h1.inst), asfloat(h1.tri), 0.0);
     hits[id.x * 3 + 2] = float4(Occluded(a.xyz, b.xyz, a.w, false) ? 1.0 : 0.0, 0.0, 0.0, 0.0);
 }
+#endif

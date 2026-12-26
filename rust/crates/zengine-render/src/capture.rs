@@ -224,8 +224,18 @@ pub(crate) const QUERIES: u32 = 128;
 /// Canonical parent track for `GPU.*` passes so the Profiler call tree and GPU total never double-count.
 pub(crate) fn gpu_parent_of(track: &'static str) -> Option<&'static str> {
     match track {
-        "GPU.Opaque" | "GPU.Transparent" | "GPU.Sky" | "GPU.Sprites" | "GPU.Particles" | "GPU.VisualEffects"
-        | "GPU.Lines" | "GPU.Occlusion.Late" => Some("GPU.Main"),
+        "GPU.Opaque"
+        | "GPU.Transparent"
+        | "GPU.Sky"
+        | "GPU.Sprites"
+        | "GPU.Particles"
+        | "GPU.VisualEffects"
+        | "GPU.Lines"
+        | "GPU.Occlusion.Late"
+        | "GPU.DeferredLight"
+        | "GPU.ForwardFallback" => Some("GPU.Main"),
+        "GPU.GBuffer" | "GPU.ZPrepass" => Some("GPU.Opaque"),
+        t if t.starts_with("GPU.Meshlets.") => Some("GPU.ZPrepass"),
         t if t.starts_with("GPU.Post.") => Some("GPU.PostProcess"),
         "GPU.Occlusion.Early" => Some("GPU.Occlusion"),
         _ => None,
