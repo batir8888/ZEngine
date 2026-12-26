@@ -109,31 +109,31 @@ impl Grid {
         }
     }
 
-    /// Calls `found` once with the number of every box that overlaps `query`.
-    pub(crate) fn query(&self, query: &Bounds, mut found: impl FnMut(u32)) {
+    /// Reports each overlapping box numbered at least `first_index` once.
+    pub(crate) fn query(&self, query: &Bounds, first_index: u32, mut found: impl FnMut(u32)) {
         if self.boxes.is_empty() {
             return;
         }
         let (low, high, count) = cells_inv(query, self.inv_cell);
         if count > MOST_CELLS {
-            (0..self.boxes.len() as u32).filter(|&i| overlap(query, &self.boxes[i as usize])).for_each(found);
+            (first_index..self.boxes.len() as u32).filter(|&i| overlap(query, &self.boxes[i as usize])).for_each(found);
             return;
         }
         each_cell(low, high, |c| {
             let bucket = (hash(c) & self.mask) as usize;
             for &(cell, i) in &self.entries[self.starts[bucket] as usize..self.starts[bucket + 1] as usize] {
-                let b = &self.boxes[i as usize];
-                // A pair shares several cells: it is reported in the first of them.
-                if cell == c && overlap(query, b) {
-                    let first = self.firsts[i as usize];
-                    if (0..3).all(|k| c[k] == first[k].max(low[k])) {
-                        found(i);
-                    }
+                if i < first_index || cell != c {
+                    continue;
+                }
+                // A pair shares several cells: test it only in the first of them.
+                let first = self.firsts[i as usize];
+                if (0..3).all(|k| c[k] == first[k].max(low[k])) && overlap(query, &self.boxes[i as usize]) {
+                    found(i);
                 }
             }
         });
         for &i in &self.big {
-            if overlap(query, &self.boxes[i as usize]) {
+            if i >= first_index && overlap(query, &self.boxes[i as usize]) {
                 found(i);
             }
         }
@@ -167,14 +167,18 @@ mod tests {
             grid.build(cell, boxes.iter().copied());
             for query in scattered(60, 99).iter().chain([&(Vec3::new(-9.0, -9.0, -9.0), Vec3::new(9.0, 9.0, 9.0))]) {
                 let mut found = Vec::new();
-                grid.query(query, |i| found.push(i));
+                grid.query(query, 0, |i| found.push(i));
                 found.sort_unstable();
                 let expected: Vec<u32> =
                     (0..boxes.len() as u32).filter(|&i| overlap(query, &boxes[i as usize])).collect();
                 assert_eq!(found, expected, "cell {cell}");
+                found.clear();
+                grid.query(query, 137, |i| found.push(i));
+                found.sort_unstable();
+                assert!(found.into_iter().eq(expected.into_iter().filter(|&i| i >= 137)));
             }
         }
         grid.build(1.0, std::iter::empty());
-        grid.query(&boxes[0], |_| panic!("empty"));
+        grid.query(&boxes[0], 0, |_| panic!("empty"));
     }
 }

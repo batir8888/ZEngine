@@ -2,8 +2,11 @@
 //! surfaces of the cloths it lists as colliders, which do not yield to it: particles from triangles, and where chains
 //! span no surface, segments from segments. A contact keeps each side where it was when the step began.
 
+use std::sync::Mutex;
+
 use zengine_core::FastMap;
 use zengine_math::Vec3;
+use zengine_platform::JobSystem;
 
 use crate::collide::{Contact, closest_on_segments};
 use crate::grid::{Bounds, Grid, overlap};
@@ -395,6 +398,10 @@ fn segment_push(
     let [a, a_before, a_pose] = one;
     let [b, b_before, b_pose] = other;
     let (s, t) = closest_on_segments(a[0], a[1], b[0], b[1]);
+    let interior = s > 0.001 && s < 0.999 && t > 0.001 && t < 0.999;
+    if interior_only && !interior {
+        return None;
+    }
     let apart = a[0].lerp(a[1], s) - b[0].lerp(b[1], t);
     let distance = apart.length();
     let (s0, t0) = closest_on_segments(a_before[0], a_before[1], b_before[0], b_before[1]);
@@ -417,10 +424,6 @@ fn segment_push(
     let along = apart.dot(side);
     // The way round the segments wind about each other changes when they pass through one another.
     let winding = |a: [Vec3; 2], b: [Vec3; 2]| (a[1] - a[0]).cross(b[1] - b[0]).dot(b[0] - a[0]);
-    let interior = s > 0.001 && s < 0.999 && t > 0.001 && t < 0.999;
-    if interior_only && !interior {
-        return None;
-    }
     let passed = along < 0.0
         && interior
         && (winding(a_before, b_before) * winding(a, b) < 0.0 || ccd_edge_edge(a_before, a, b_before, b, thickness));
@@ -456,6 +459,7 @@ pub(crate) struct Contacts {
     active_body: Vec<bool>,
     pair_table: Vec<Option<(f32, bool)>>,
     pairs: Vec<Pair>,
+    batches: Vec<Mutex<Vec<Pair>>>,
 }
 
 /// What a contact pass works with besides the particles.
@@ -472,6 +476,39 @@ pub(crate) struct Pass<'a, 'b> {
     pub thickness: f32,
     pub resolve_rest: bool,
     pub dt: f32,
+}
+
+/// Run independent read-only grid queries concurrently. Each job owns a disjoint
+/// range and locks its own reusable buffer just once. Merge in query order:
+/// changing the order of the later in-place corrections changes the simulation.
+fn collect_pairs(
+    count: usize,
+    batches: &mut Vec<Mutex<Vec<Pair>>>,
+    pairs: &mut Vec<Pair>,
+    query: impl Fn(usize, &mut Vec<Pair>) + Sync,
+) {
+    if count < 512 || cfg!(target_os = "emscripten") || JobSystem::get().worker_count() == 0 {
+        for i in 0..count {
+            query(i, pairs);
+        }
+        return;
+    }
+    const CHUNK: usize = 128;
+    let jobs = count.div_ceil(CHUNK);
+    if batches.len() < jobs {
+        batches.resize_with(jobs, Mutex::default);
+    }
+    JobSystem::get().parallel_for(jobs, |job| {
+        let mut batch = batches[job].lock().unwrap_or_else(|e| e.into_inner());
+        batch.clear();
+        let start = job * CHUNK;
+        for i in start..(start + CHUNK).min(count) {
+            query(i, &mut batch);
+        }
+    });
+    for batch in &mut batches[..jobs] {
+        pairs.append(batch.get_mut().unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 impl Contacts {
@@ -540,9 +577,15 @@ impl Contacts {
         self.find(cluster, &world);
         let iters = iterations.clamp(1, 12);
         let relax = relaxation.clamp(0.1, 1.0);
-        for _ in 0..iters {
+        if self.pairs.is_empty() {
+            return;
+        }
+        for body in cluster.iter_mut() {
+            body.particles.contact_pass.fill(0);
+        }
+        for pass in 1..=iters as u8 {
             for &pair in &self.pairs {
-                resolve(cluster, &world, dt, pair, relax);
+                resolve(cluster, &world, dt, pair, relax, pass);
             }
         }
     }
@@ -690,12 +733,13 @@ impl Contacts {
             }
             let nb = if body < dyn_count { get_nb(body) } else { None };
             let row = body as usize * bodies_u;
-            let len = World::topology(cluster, world.surfaces, body).len() as u32;
-            for i in 0..len {
+            let len = World::topology(cluster, world.surfaces, body).len();
+            collect_pairs(len, &mut self.batches, pairs, |i, pairs| {
+                let i = i as u32;
                 let (low, high) = world.swept(cluster, body, [i]);
                 let at = (low - grow, high + grow);
                 let wi = World::weight(cluster, body, i);
-                self.triangles.query(&at, |found| {
+                self.triangles.query(&at, 0, |found| {
                     let t = self.triangle_list[found as usize];
                     let settings = if body < dyn_count {
                         pair_table[row + t.body as usize]
@@ -731,12 +775,13 @@ impl Contacts {
                         });
                     }
                 });
-            }
+            });
         }
         // Segments of dynamic bodies against segments.
         if self.segment_list.is_empty() {
             return;
         }
+        let mut offset = 0;
         for body in 0..dyn_count {
             if !self.active_body[body as usize] {
                 continue;
@@ -744,15 +789,14 @@ impl Contacts {
             let nb = get_nb(body);
             let row = body as usize * bodies_u;
             let topo = cluster[body as usize].topology;
-            for (e, &[i, j]) in topo.edges.iter().enumerate() {
+            collect_pairs(topo.edges.len(), &mut self.batches, pairs, |e, pairs| {
+                let [i, j] = topo.edges[e];
                 let (low, high) = world.swept(cluster, body, [i, j]);
                 let at = (low - grow, high + grow);
                 let wij = World::weight(cluster, body, i) + World::weight(cluster, body, j);
-                self.segments.query(&at, |found| {
+                // Segments are inserted in active body / edge order, then external bodies.
+                self.segments.query(&at, (offset + e + 1) as u32, |found| {
                     let s = self.segment_list[found as usize];
-                    if s.body < dyn_count && (s.body, s.index) <= (body, e as u32) {
-                        return;
-                    }
                     let Some((h, resolve_rest)) = pair_table[row + s.body as usize] else { return };
                     let other_topo = World::topology(cluster, world.surfaces, s.body);
                     let [k, l] = other_topo.edges[s.index as usize];
@@ -781,7 +825,8 @@ impl Contacts {
                         pairs.push(Pair { first, second: s, point: false, interior_only, keep });
                     }
                 });
-            }
+            });
+            offset += topo.edges.len();
         }
     }
 }
@@ -807,12 +852,21 @@ fn velocity(
     }
 }
 
-fn resolve(cluster: &mut [CoupledBody<'_>], world: &World, dt: f32, pair: Pair, relaxation: f32) {
+fn resolve(cluster: &mut [CoupledBody<'_>], world: &World, dt: f32, pair: Pair, relaxation: f32, pass: u8) {
+    // Start and pose are immutable within this solve. A pair that did nothing
+    // needs retesting only if one of its vertices moved in the previous pass
+    // or earlier in this pass. A successful correction marks its own vertices.
+    let moved = |body: u32, i: u32| {
+        cluster.get(body as usize).is_some_and(|b| b.particles.contact_pass[i as usize] >= pass - 1)
+    };
     let h = pair.keep;
     // The particles of the contact with their share of the push (negative: the other way).
     let (push, members) = match pair {
         Pair { first: point, second: t, point: true, .. } => {
             let c = World::topology(cluster, world.surfaces, t.body).triangles[t.index as usize];
+            if pass > 1 && !moved(point.body, point.index) && !c.iter().any(|&i| moved(t.body, i)) {
+                return;
+            }
             let at = |i: u32, body: u32| {
                 [
                     World::now(cluster, world.surfaces, body, i),
@@ -832,6 +886,9 @@ fn resolve(cluster: &mut [CoupledBody<'_>], world: &World, dt: f32, pair: Pair, 
                 World::topology(cluster, world.surfaces, a.body).edges[a.index as usize],
                 World::topology(cluster, world.surfaces, b.body).edges[b.index as usize],
             );
+            if pass > 1 && !moved(a.body, i) && !moved(a.body, j) && !moved(b.body, k) && !moved(b.body, l) {
+                return;
+            }
             let of = |s: Prim, [i, j]: [u32; 2]| {
                 [
                     [World::now(cluster, world.surfaces, s.body, i), World::now(cluster, world.surfaces, s.body, j)],
@@ -879,6 +936,7 @@ fn resolve(cluster: &mut [CoupledBody<'_>], world: &World, dt: f32, pair: Pair, 
         let moved = push.normal * (scale * weight * share);
         let p = &mut cluster[body as usize].particles;
         let idx = i as usize;
+        p.contact_pass[idx] = pass;
         p.positions[idx] += moved;
         p.old[idx] += moved;
         let normal = if share > 0.0 { push.normal } else { -push.normal };
@@ -895,6 +953,68 @@ mod tests {
     }
 
     const FLOOR: [Vec3; 3] = [Vec3::new(-1.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, -1.0)];
+
+    #[test]
+    fn parallel_contact_batches_preserve_order_and_drop_stale_pairs() {
+        let mut scratch = Vec::new();
+        let mut pairs = Vec::new();
+        for count in [4099, 512, 3, 0, 900] {
+            pairs.clear();
+            collect_pairs(count, &mut scratch, &mut pairs, |i, out| {
+                for j in 0..i % 5 {
+                    let first = Prim { body: 0, index: i as u32 };
+                    let second = Prim { body: 0, index: j as u32 };
+                    out.push(Pair { first, second, point: false, interior_only: true, keep: 0.01 });
+                }
+            });
+            let expected = (0..count as u32).flat_map(|i| (0..i % 5).map(move |j| (i, j)));
+            assert!(pairs.iter().map(|p| (p.first.index, p.second.index)).eq(expected));
+        }
+    }
+
+    #[test]
+    fn a_later_contact_can_activate_an_earlier_one_on_the_next_pass() {
+        let floors = [FLOOR, FLOOR.map(|v| v + Vec3::new(0.0, 0.14, 0.0))];
+        let face = Topology { triangles: vec![[0, 1, 2]], ..Default::default() };
+        let surfaces = floors.each_ref().map(|p| Surface { now: p, before: p, base: p, topology: &face });
+        let world = World { surfaces: &surfaces, drift: Vec3::ZERO };
+        let point = [v(0.0, 0.105, 0.0)];
+        let mut particles = Particles::new(1, Default::default());
+        particles.positions[0] = point[0];
+        particles.old[0] = point[0];
+        particles.start[0] = point[0];
+        particles.inv_masses.push(1.0);
+        let topology = Topology::default();
+        let mut cluster = [CoupledBody {
+            particles: &mut particles,
+            topology: &topology,
+            cache_id: 0,
+            neighbours: None,
+            base: &point,
+            thickness: 0.1,
+            self_collision: false,
+            resolve_rest: false,
+            peers: &[],
+            external_peers: &[0, 1],
+        }];
+        let pair = |body| Pair {
+            first: Prim { body: 0, index: 0 },
+            second: Prim { body, index: 0 },
+            point: true,
+            interior_only: false,
+            keep: 0.1,
+        };
+        let mut step = |body, pass| {
+            resolve(&mut cluster, &world, 1.0 / 60.0, pair(body), 0.5, pass);
+            cluster[0].particles.positions[0].y
+        };
+        assert_eq!(step(1, 1), point[0].y);
+        let below = step(2, 1);
+        assert!(below < 0.1);
+        let lifted = step(1, 2);
+        assert!(lifted > below);
+        assert!(step(2, 2) < lifted);
+    }
 
     #[test]
     fn nearest_points_of_a_triangle() {

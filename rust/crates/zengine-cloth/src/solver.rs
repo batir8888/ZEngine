@@ -292,6 +292,8 @@ pub(crate) struct Particles {
     // ---- scratch of a step
     /// Where the particles were when the step began: contacts keep them on the side they were then.
     pub start: Vec<Vec3>,
+    /// Last contact iteration that displaced each particle, reset per substep.
+    pub(crate) contact_pass: Vec<u8>,
     /// How far the object's own motion carried each particle in this step.
     pub carried: Vec<Vec3>,
     /// Where each particle would be had it not moved: velocities come from the difference.
@@ -328,6 +330,7 @@ impl Particles {
             earlier: zero.clone(),
             offsets: zero.clone(),
             start: zero.clone(),
+            contact_pass: vec![0; count],
             carried: zero.clone(),
             old: zero,
             turns: vec![Quat::IDENTITY; count],
