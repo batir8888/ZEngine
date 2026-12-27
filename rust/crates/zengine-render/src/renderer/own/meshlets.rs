@@ -1,5 +1,5 @@
 //! Experimental cluster depth pass. Clusters refer to the unmodified index stream. A local remap is
-//! uploaded only for mesh shaders. Compute and Work Graphs generate the same indexed commands.
+//! uploaded only for mesh shaders. Work Graphs emit counted streams shared with the colour pass.
 use super::super::own_backend;
 use super::*;
 use crate::rhi::{BufferRange, BufferUsage};
@@ -103,7 +103,11 @@ impl<B: OwnBackend> Clusters<B> {
         mesh: &Mesh,
     ) -> Result<Option<Box<Self>>, String> {
         let Some(mode) = requested() else { return Ok(None) };
-        if mesh.indices.len() < 3 * 1024 || !mesh.skin.is_empty() || mesh.sub_meshes.len() > 1 {
+        if mesh.indices.is_empty()
+            || (mode != "graph" && mesh.indices.len() < 3 * 1024)
+            || !mesh.skin.is_empty()
+            || mesh.sub_meshes.len() > 1
+        {
             return Ok(None);
         }
         let Some((headers, indices)) = build(mesh, mode == "mesh") else { return Ok(None) };
@@ -131,6 +135,18 @@ impl<B: OwnBackend> Clusters<B> {
     }
 }
 
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub(super) struct GraphParams {
+    pub batch: crate::renderer::occlusion::BatchParams,
+    pub counts: [u32; 4],
+    pub first: u32,
+    pub depth: u32,
+    pub materials: u32,
+    pub pad: u32,
+    pub bins: [[u32; 4]; 16],
+}
+
 type Record<B> = Box<
     dyn Fn(&mut <B as OwnBackend>::CommandList, &[u8], &[OwnBind<'_, B>], OwnBind<'_, B>, u32) -> Result<(), String>
         + Send
@@ -138,6 +154,13 @@ type Record<B> = Box<
 >;
 
 pub(crate) trait Native {
+    fn draw_counted(_list: &mut Self::CommandList, _args: &Self::Buffer, _offset: u64, _counter: u64, _capacity: u32)
+    where
+        Self: OwnBackend + Sized,
+    {
+        unreachable!("only a native graph produces counted draws")
+    }
+
     fn native_clusters(_device: &Self::Device, _graph: bool) -> Result<Option<Record<Self>>, String>
     where
         Self: OwnBackend + Sized,
@@ -148,8 +171,28 @@ pub(crate) trait Native {
 
 #[cfg(target_os = "windows")]
 impl Native for own_backend::D3d12 {
+    fn draw_counted(
+        list: &mut crate::d3d12::CommandList,
+        args: &crate::d3d12::Buffer,
+        offset: u64,
+        counter: u64,
+        capacity: u32,
+    ) {
+        list.draw_indexed_counted(args, offset, counter, capacity);
+    }
     fn native_clusters(device: &crate::d3d12::Device, graph: bool) -> Result<Option<Record<Self>>, String> {
-        Ok(device.meshlet_program(SOURCE, graph)?.map(|program| {
+        let source = if graph {
+            concat!(
+                include_str!("../../../shaders/instance_lod.hlsl"),
+                "\n",
+                include_str!("../../../shaders/occlusion_test.hlsl"),
+                "\n",
+                include_str!("../../../shaders/meshlet_graph.hlsl")
+            )
+        } else {
+            SOURCE
+        };
+        Ok(device.meshlet_program(source, graph)?.map(|program| {
             let record: Record<Self> =
                 Box::new(move |list, cb, resources, output, count| program.record(list, cb, resources, output, count));
             record
@@ -200,6 +243,31 @@ impl<B: OwnBackend> Pass<B> {
         None
     }
 
+    pub(super) fn graph(&self) -> bool {
+        matches!(self, Self::Native(_, false))
+    }
+    pub(super) fn dispatch_graph(
+        &self,
+        list: &mut B::CommandList,
+        params: &GraphParams,
+        meshes: &[&Clusters<B>],
+        instances: &B::Buffer,
+        depth: Option<&B::View>,
+        args: &B::Buffer,
+    ) -> Result<(), String> {
+        let Self::Native(record, false) = self else { unreachable!() };
+        fn buffer<B: OwnBackend>(b: &B::Buffer, stride: u32) -> OwnBind<'_, B> {
+            Bind::Buffer(b, BufferRange { offset: 0, size: b.size() / u64::from(stride) * u64::from(stride), stride })
+        }
+        let mut resources = [Bind::None; 6];
+        for (binding, m) in resources.iter_mut().zip(meshes) {
+            *binding = buffer::<B>(&m.headers, std::mem::size_of::<Cluster>() as u32);
+        }
+        resources[4] = buffer::<B>(instances, std::mem::size_of::<crate::cb::InstanceData>() as u32);
+        resources[5] = depth.map_or(Bind::None, Bind::Texture);
+        record(list, bytemuck::bytes_of(params), &resources, buffer::<B>(args, 4), params.batch.cull.count)
+    }
+
     /// True for mesh shaders. Otherwise the caller consumes the generated indexed draws.
     pub(super) fn draw(
         &self,
@@ -225,9 +293,9 @@ impl<B: OwnBackend> Pass<B> {
             Self::Native(record, true) => {
                 let indices = buffer::<B>(c.indices.as_ref().expect("mesh shader remap"), 4);
                 record(list, cb, &[head, indices, buffer::<B>(vb, 16)], output, c.count)?;
-                return Ok(true);
+                Ok(true)
             }
-            Self::Native(record, false) => record(list, cb, &[head], output, c.count)?,
+            Self::Native(_, false) => unreachable!("graph draws are dispatched per batch"),
             #[cfg(not(target_os = "emscripten"))]
             Self::Compute(pipeline) => {
                 list.set_pipeline(pipeline);
@@ -236,9 +304,9 @@ impl<B: OwnBackend> Pass<B> {
                 list.set_storage(&[output])?;
                 list.dispatch(c.count.div_ceil(64), 1, 1);
                 list.bind_for_draws();
+                Ok(false)
             }
         }
-        Ok(false)
     }
 }
 
@@ -271,27 +339,85 @@ mod tests {
         let view = Mat4::look_at_lh(Vec3::new(0., 0., -5.), Vec3::ZERO, Vec3::UP)
             * Mat4::perspective_fov_lh(60.0_f32.to_radians(), 1., 0.1, 100.).to_reversed_z();
         let (code, _) = D3d12::compile_stage(SOURCE, "CSCullClusters", Stage::Compute, &[]).unwrap();
-        let mut passes = vec![Pass::<D3d12>::Compute(device.create_compute_pipeline(&code).unwrap())];
-        if let Some(record) = D3d12::native_clusters(&device, true).unwrap() {
-            passes.push(Pass::Native(record, false));
+        let pass = Pass::<D3d12>::Compute(device.create_compute_pipeline(&code).unwrap());
+        pass.draw(&mut list, &clusters, &clusters.headers, 0, &Mat4::IDENTITY, &view).unwrap();
+        list.copy_buffer(&clusters.args, 0, &read, 0, bytes);
+        let fence = device.submit(list).unwrap();
+        device.wait(fence).unwrap();
+        let data = device.read_buffer(&read).unwrap();
+        let mut expected = Vec::new();
+        let limit = 5. * (30.0_f32.to_radians()).tan();
+        for (record, c) in data.as_chunks::<20>().0.iter().zip(&headers) {
+            let words: [u32; 5] = bytemuck::pod_read_unaligned(record);
+            let visible = (0..2).all(|axis| c.lo[axis] <= limit && c.hi[axis] >= -limit);
+            assert_eq!(words, [3 * c.triangles, u32::from(visible), c.first, 0, 0]);
+            if visible {
+                expected.push(words);
+            }
         }
-        for pass in passes {
-            pass.draw(&mut list, &clusters, &clusters.headers, 0, &Mat4::IDENTITY, &view).unwrap();
-            list.copy_buffer(&clusters.args, 0, &read, 0, bytes);
+        let triangles = expected.iter().map(|w| w[0] / 3).sum::<u32>();
+        assert!((1..131072).contains(&triangles));
+        eprintln!("{}: {triangles}/131072 triangles in {} clusters", pass.track(), headers.len());
+
+        let Some(record) = D3d12::native_clusters(&device, true).unwrap() else { return };
+        let graph = Pass::<D3d12>::Native(record, false);
+        use crate::cb::InstanceData;
+        let instances = [
+            InstanceData::with_material(&Mat4::IDENTITY, None, 23),
+            InstanceData::with_material(&Mat4::IDENTITY, None, 11),
+            InstanceData::with_material(&Mat4::from_translation(Vec3::new(500., 0., 0.)), None, 23),
+        ];
+        let stream = device.create_buffer(std::mem::size_of_val(&instances) as u64, BufferUsage::READ).unwrap();
+        let capacity = headers.len() as u32;
+        let size = 8 + 3 * bytes;
+        let args = device.create_buffer(size, BufferUsage::STORAGE | BufferUsage::INDIRECT).unwrap();
+        let read = device.create_buffer(size, BufferUsage::MAP_READ).unwrap();
+        let depth = device.create_texture(&TextureDesc::d2(2, 2, Format::R32Float, Usage::SAMPLED)).unwrap();
+        let mut params = GraphParams { counts: [capacity, 0, 0, 0], materials: 2, ..bytemuck::Zeroable::zeroed() };
+        params.batch.cull.count = 3;
+        params.batch.cull.lod_count = 1;
+        params.batch.cull.planes = crate::renderer::instance_cull::normalized_planes(&view);
+        params.batch.rows = crate::cb::mat(&view);
+        params.batch.half = [16., 16., 0., 0.];
+        params.bins[0] = [11, 0, 2, capacity];
+        params.bins[1] = [23, 1, 2 + 5 * capacity, 2 * capacity];
+        // An abandoned recording must not publish the initialization flag. Subsequent submissions
+        // change the depth SRV without resetting the program or retaining stale counters.
+        for (n, occluder) in [None, None, Some(1.0f32), Some(0.0)].into_iter().enumerate() {
+            let mut list = device.command_list().unwrap();
+            list.write_buffer(&stream, 0, bytemuck::cast_slice(&instances)).unwrap();
+            list.clear_buffer(&args, 0, 8).unwrap();
+            if let Some(z) = occluder {
+                list.write_texture(&depth, 0, 0, bytemuck::cast_slice(&[z; 4])).unwrap();
+            }
+            params.depth = u32::from(occluder.is_some());
+            graph.dispatch_graph(&mut list, &params, &[&clusters], &stream, occluder.map(|_| &*depth), &args).unwrap();
+            if n == 0 {
+                continue;
+            }
+            list.copy_buffer(&args, 0, &read, 0, size);
             let fence = device.submit(list).unwrap();
             device.wait(fence).unwrap();
             let data = device.read_buffer(&read).unwrap();
-            let mut triangles = 0;
-            let limit = 5. * (30.0_f32.to_radians()).tan();
-            for (record, c) in data.as_chunks::<20>().0.iter().zip(&headers) {
-                let words: [u32; 5] = bytemuck::pod_read_unaligned(record);
-                let visible = (0..2).all(|axis| c.lo[axis] <= limit && c.hi[axis] >= -limit);
-                assert_eq!(words, [3 * c.triangles, u32::from(visible), c.first, 0, 0]);
-                triangles += c.triangles * words[1];
+            let counts: [u32; 2] = bytemuck::pod_read_unaligned(&data[..8]);
+            let visible = if occluder == Some(1.) { 0 } else { expected.len() };
+            assert_eq!(counts, [visible as u32; 2]);
+            for (bucket, instance) in [1, 0].into_iter().enumerate() {
+                let at = 4 * params.bins[bucket][2] as usize;
+                let mut draws: Vec<[u32; 5]> = data[at..at + visible * 20]
+                    .as_chunks::<20>()
+                    .0
+                    .iter()
+                    .map(|record| bytemuck::pod_read_unaligned(record))
+                    .collect();
+                draws.sort_unstable_by_key(|cmd| cmd[2]);
+                for (got, reference) in draws.iter().zip(&expected) {
+                    let mut command = *reference;
+                    command[4] = instance;
+                    assert_eq!(*got, command);
+                }
             }
-            assert!((1..131072).contains(&triangles));
-            eprintln!("{}: {triangles}/131072 triangles in {} clusters", pass.track(), headers.len());
-            list = device.command_list().unwrap();
+            eprintln!("{}: {counts:?} compact commands with Hi-Z {occluder:?}", graph.track());
         }
     }
 

@@ -14,6 +14,7 @@
 
 mod deferred;
 mod forward;
+mod geometry;
 mod items;
 mod motion;
 mod msaa;
@@ -203,6 +204,7 @@ pub(super) struct ScenePass<B: OwnBackend> {
     opaque_color_copy: Option<(u32, u32, Format, B::View)>,
     opaque_depth_copy: Option<(u32, u32, B::View)>,
     /// Reusable GPU vertex buffer and CPU scratch for pre-packed per-instance matrices shared by ZPrepass and main pass.
+    graph_args: Option<B::Buffer>,
     prepass_instance_buf: Option<B::Buffer>,
     prepass_instances: Vec<InstanceData>,
     /// Lazy Deferred+ G-buffer targets and `CSDeferredLighting` compute pass (zero VRAM on `Forward`).
@@ -321,6 +323,7 @@ impl<B: OwnBackend> ScenePass<B> {
             msaa: None,
             opaque_color_copy: None,
             opaque_depth_copy: None,
+            graph_args: None,
             prepass_instance_buf: None,
             prepass_instances: Vec::new(),
             deferred: deferred::DeferredPass::default(),
@@ -1531,6 +1534,7 @@ impl<B: OwnBackend> State<B> {
             capture,
             stats,
             &mut pass.bundles,
+            &mut pass.graph_args,
             &mut pass.prepass_instance_buf,
             &mut pass.prepass_instances,
             forward_cmds,

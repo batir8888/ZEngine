@@ -342,6 +342,11 @@ impl<B: OwnBackend> Occlusion<B> {
 }
 
 impl<B: OwnBackend> ViewCulling<B> {
+    /// Valid only after the current view's late occlusion dispatch.
+    pub(super) fn pyramid(&self) -> &B::View {
+        &self.hi_z.all
+    }
+
     /// The buffer that instanced runs culled this frame read their instances from (vertex buffer 1, from instance 0).
     pub(super) fn output(&self) -> &B::Buffer {
         &self.output

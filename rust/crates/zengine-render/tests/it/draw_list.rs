@@ -1255,3 +1255,109 @@ fn octahedral_impostor_faces_each_view_and_uses_the_baked_tile() {
         }
     }
 }
+
+#[test]
+fn work_graph_lod_materials_and_current_depth() {
+    use zengine_scene::InstanceLod;
+    if !crate::common::alone_with(
+        "draw_list::work_graph_lod_materials_and_current_depth",
+        &[("ZENGINE_MESHLETS", "graph".as_ref())],
+    ) {
+        return;
+    }
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut scene = scene();
+    let mut vp = view(None, -1);
+    vp.history = 91;
+    vp.occlusion_culling = true;
+    vp.config.occlusion_min_triangles = 0;
+    let mut rt = r.create_render_target(256, 256);
+    // Two alternating LODs, 32 x 24 visible objects, the rest outside the frustum or past the last cutoff.
+    let mut matrices = Vec::new();
+    for y in 0..32 {
+        for x in 0..32 {
+            let d = if y >= 28 {
+                36.0
+            } else if (x + y) % 2 == 0 {
+                5.0
+            } else {
+                15.0
+            };
+            let px = if (24..28).contains(&y) { 5.0 } else { (x as f32 - 15.5) / 30.0 };
+            let pos = Vec3::new(px * d, (y as f32 - 11.5) * d / 30.0, d - 5.);
+            matrices.push(Mat4::trs(pos, zengine_math::Quat::IDENTITY, Vec3::ONE * (d / 38.0)));
+        }
+    }
+    scene.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Default".into(),
+        matrices,
+        lods: vec![
+            InstanceLod {
+                mesh: "builtin:Cube".into(),
+                material: "builtin:Red".into(),
+                max_distance: 10.,
+                ..Default::default()
+            },
+            InstanceLod {
+                mesh: "builtin:Cube".into(),
+                material: "builtin:Green".into(),
+                max_distance: 24.,
+                ..Default::default()
+            },
+        ],
+        cast_shadows: false,
+        receive_shadows: false,
+        ..Default::default()
+    }]);
+    // This small independent occluder follows the stock early path and covers half the field.
+    let (wall, _) = cube(&mut scene, -1.0, "builtin:Blue");
+    scene.transform_mut(wall).local_position.z = -2.;
+    scene.transform_mut(wall).local_scale = Vec3::new(1.95, 4., 0.15);
+    let mut render = |s: &mut Scene, vp: &ViewParams, frames: usize| {
+        let mut paths = Vec::new();
+        let mut samples = Vec::new();
+        let mut z = Vec::new();
+        for i in 0..frames {
+            r.render_scene(&mut db, s, vp, &mut rt);
+            for (name, ms) in r.collect_gpu_timings(true) {
+                if i < 8 {
+                    continue;
+                }
+                if name.starts_with("GPU.Meshlets.") && !paths.contains(&name) {
+                    paths.push(name);
+                }
+                if name == "GPU.Main" {
+                    samples.push(ms);
+                }
+                if name == "GPU.ZPrepass" {
+                    z.push(ms);
+                }
+            }
+        }
+        if !samples.is_empty() && !z.is_empty() {
+            samples.sort_by(f64::total_cmp);
+            z.sort_by(f64::total_cmp);
+            eprintln!("NOTE: {paths:?}, ZPrepass {} ms, GPU.Main {} ms", z[z.len() / 2], samples[samples.len() / 2]);
+        }
+        r.readback_rgba(&rt).unwrap()
+    };
+    let covered = render(&mut scene, &vp, 72);
+    scene.transform_mut(wall).local_position.x = -20.;
+    let clear = render(&mut scene, &vp, 1);
+    let stable = render(&mut scene, &vp, 2);
+    assert_eq!(clear.iter().zip(&stable).filter(|(a, b)| a != b).count(), 0, "stale Hi-Z after moving the wall");
+    let coloured = |pixels: &[u8], ch: usize| {
+        pixels.as_chunks::<4>().0.iter().filter(|p| p[ch] > 80 && p[ch] > p[(ch + 1) % 3].saturating_add(32)).count()
+    };
+    for channel in [0, 1] {
+        assert!(
+            coloured(&covered, channel) > 3000 && coloured(&clear, channel) > coloured(&covered, channel) * 3 / 2,
+            "LOD bucket {channel}"
+        );
+    }
+    assert!(coloured(&covered, 2) > 20000 && coloured(&clear, 2) < 100);
+    let messages = r.debug_messages();
+    assert!(messages.is_empty(), "{messages:?}");
+}

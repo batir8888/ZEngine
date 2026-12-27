@@ -60,30 +60,8 @@ void WriteDraw(uint id, bool visible) {
     Draw d = {c.triangles*3, visible ? 1u : 0u, c.first, 0, 0};
     commands[id] = d;
 }
-#ifdef WORK_GRAPH
-struct Grid { uint3 size : SV_DispatchGrid; };
-struct Surviving { uint id; };
-[Shader("node")]
-[NodeLaunch("broadcasting")]
-[NodeIsProgramEntry]
-[NodeMaxDispatchGrid(1024,1,1)]
-[NumThreads(64,1,1)]
-void Cull(DispatchNodeInputRecord<Grid> grid, uint i : SV_DispatchThreadID,
-          [MaxRecords(64)] NodeOutput<Surviving> Emit) {
-    bool visible = false;
-    if (i < clusterCount) visible = Visible(clusters[i]);
-    ThreadNodeOutputRecords<Surviving> outRecords = Emit.GetThreadNodeOutputRecords(visible ? 1 : 0);
-    if (visible) outRecords.Get().id = i;
-    else if (i < clusterCount) WriteDraw(i, false);
-    outRecords.OutputComplete();
-}
-[Shader("node")]
-[NodeLaunch("thread")]
-void Emit(ThreadNodeInputRecord<Surviving> input) { WriteDraw(input.Get().id,true); }
-#else
 [numthreads(64,1,1)]
 void CSCullClusters(uint i : SV_DispatchThreadID) {
     if (i < clusterCount) WriteDraw(i, Visible(clusters[i]));
 }
-#endif
 #endif

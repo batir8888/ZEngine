@@ -194,6 +194,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     capture: &mut Capture,
     stats: &mut RendererStats,
     bundles: &mut BundleCache<B>,
+    graph_args: &mut Option<B::Buffer>,
     prepass_instance_buf: &mut Option<B::Buffer>,
     prepass_instances: &mut Vec<InstanceData>,
     mut cmds: Option<ForwardCmds<'_, B>>,
@@ -481,6 +482,44 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     let mut culled: SmallVec<[(u32, instance_cull::Culled<B>, bool); 4]> = SmallVec::new();
     let first_instance = device.supports_indirect_first_instance();
     let camera = [vp.camera_pos.x, vp.camera_pos.y, vp.camera_pos.z, vp.proj.m[1][1]];
+    let graph = super::geometry::Plan::new(
+        device,
+        list,
+        cull,
+        graph_args,
+        draws,
+        &runs,
+        view_proj,
+        camera,
+        prepass_allowed && programs.cluster_pass.is_some_and(|p| p.graph()),
+        |k| {
+            let (run, transparent) = runs[k];
+            let it = &run[0];
+            let r = draws[it.rec].r;
+            !transparent
+                && k < unculled
+                && (!is_deferred || gbuf_eligible[k])
+                && r.gpu.clusters.is_some()
+                && (r.index_count >= 3 * 1024 || r.instances.is_some())
+                && !it.mat.double_sided
+                && it.mat.blend_mode == 0
+                && !uses_uv1(it)
+                && lightmapped[k].is_none()
+                && customs[k].is_none()
+                && r.mesh.bounds.is_valid()
+                && r.instances.as_ref().is_none_or(|c| c.octa_grid == 0)
+                && run.iter().all(|i| {
+                    let obj = draws[i.rec].r;
+                    i.shader.is_none()
+                        && obj.deformed_vertices.is_none()
+                        && obj.skin.is_none()
+                        && obj.first_index == 0
+                        && obj.index_count == obj.gpu.indices
+                        && !lod_fade.contains_key(&obj.go)
+                })
+        },
+        item_mat_id,
+    )?;
     let mut unsplit = SmallVec::<[u32; 4]>::new();
     if occluding.is_some() {
         for (k, &(run, transparent)) in runs.iter().enumerate() {
@@ -497,6 +536,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     for it in opaque.iter().filter(|_| !overdraw && !capturing) {
         let r = draws[it.rec].r;
         if let Some(c) = r.instances.as_ref().filter(|_| instance_cull::on_gpu(r))
+            && !graph.batch(c.batch)
             && !culled.iter().any(|x| x.0 == c.batch)
         {
             let view = occluding.as_mut().filter(|_| first_instance && !unsplit.contains(&c.batch));
@@ -525,7 +565,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             .enumerate()
             .map(|(k, ((&(run, transparent), lightmap), custom))| {
                 let r = draws[run[0].rec].r;
-                if batch_of(run).is_some() {
+                if graph.contains(k) || batch_of(run).is_some() {
                     return Culling::Plain; // drawn from the batch's buffers
                 }
                 // Not culled: what comes after a shader that ends the culling, and shaders whose order or depth
@@ -560,7 +600,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     };
     let span = timers.begin(list, "GPU.Occlusion.Early");
     let split = match occluding.as_mut() {
-        Some(v) => occlusion.early(v, list, view_proj)?,
+        Some(v) => occlusion.early(v, list, view_proj)? || graph.active(),
         None => false,
     };
     timers.end(list, span);
@@ -609,7 +649,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             }
             let pool = pooled.get(k).copied().unwrap_or(false)
                 && matches!(plans.get(k), None | Some(Culling::Plain | Culling::Indirect(_, Step::Both, true)));
-            let need_normals = pool || run.len() > 1;
+            let need_normals = pool || run.len() > 1 || graph.contains(k);
             let is_bindless_run = pool && mat_id_of(run).is_some();
             let is_lm_bindless_cutout = cutout
                 && lightmap.is_some()
@@ -641,7 +681,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             let bytes: &[u8] = bytemuck::cast_slice(prepass_instances);
             if prepass_instance_buf.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
                 let cap = (bytes.len() as u64).next_power_of_two().max(64 * 1024);
-                *prepass_instance_buf = Some(device.create_buffer(cap, rhi::BufferUsage::VERTEX)?);
+                *prepass_instance_buf =
+                    Some(device.create_buffer(cap, rhi::BufferUsage::VERTEX | rhi::BufferUsage::READ)?);
             }
             let buf = prepass_instance_buf.as_ref().expect("made");
             list.write_buffer(buf, 0, bytes)?;
@@ -926,6 +967,13 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         // fades drawn second, so overlapping surfaces shade each visible pixel once with Equal-Z + [earlydepthstencil].
         if prepass_allowed && !overlay && !in_fallback && opaque_end > start_k {
             let z_span = timers.begin(list, "GPU.ZPrepass");
+            if graph.active() && part != Part::Early {
+                let pass = programs.cluster_pass.expect("graph pass");
+                let span = timers.begin(list, pass.track());
+                let depth = if part == Part::Late { view.map(|v| v.pyramid()) } else { None };
+                graph.dispatch(list, pass, prepacked_vb, &prepacked, depth)?;
+                timers.end(list, span);
+            }
             let mut prepassed_batches: SmallVec<[(u32, u8); 4]> = SmallVec::new();
             let mut solid_fade_cb = crate::cb::MaterialCb::zeroed();
             solid_fade_cb.color = [1.0; 4];
@@ -968,6 +1016,27 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         prepassed_batches.push(key);
                     }
                     let plan = plans.get(k).filter(|_| !chunked || batch.is_some() || k < unculled);
+                    if graph.contains(k) {
+                        if part == Part::Early {
+                            continue;
+                        }
+                        if let Some(w) = waiting_z.take() {
+                            w.draw(list)?;
+                        }
+                        let mesh = &*r.gpu;
+                        let program = programs.shadow;
+                        let mut key =
+                            PipelineKey::with_id(program.id, VertexKind::MeshInstanced, None, Some(DEPTH_FORMAT));
+                        key.depth_mode = DepthMode::TestWrite;
+                        key.cull = rhi::Cull::Back;
+                        list.set_pipeline(pipelines.main_pipeline(device, program, &key, 1)?);
+                        list.set_constants(1, bytemuck::bytes_of(&ObjectCb::zeroed()))?;
+                        list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+                        list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                        graph.draw(list, k, prepacked_vb);
+                        prepassed[k] = true;
+                        continue;
+                    }
                     let drawn = match (plan, batch) {
                         (_, Some((_, _, _, _, split))) => !late || split,
                         (None, _) => true,
@@ -1218,6 +1287,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     // The meshlet stream refers to the complete, immutable vertex/index range. Preserve the
                     // normal path for instance batches, submeshes, deformation and GPU object occlusion.
                     if let (Some(pass), Some(clusters)) = (programs.cluster_pass, &mesh.clusters)
+                        && !pass.graph()
                         && !is_cutout
                         && !it.mat.double_sided
                         && r.deformed_vertices.is_none()
@@ -1716,7 +1786,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             } else {
                 customs.get(k).and_then(Option::as_ref).filter(|_| !overlay)
             };
-            let (it, instanced) = (&run[0], run.len() > 1 || chunked);
+            let graphed = graph.contains(k);
+            let (it, instanced) = (&run[0], run.len() > 1 || chunked || graphed);
             let d = &draws[it.rec];
             let lightmap = if overlay { None } else { lightmapped[k].as_ref() };
             let r = d.r;
@@ -1757,11 +1828,13 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 (Some(Culling::Indirect(_, step, _)), _) => late || *step != Step::Late,
                 (Some(Culling::Chunks(c)), _) => c.iter().any(|i| i.is_some() == late),
             };
+            let drawn = if graphed { part != Part::Early } else { drawn };
             if !drawn {
                 continue;
             }
             // A pooled run joins the ones waiting when it shares their state; else they are drawn first.
             let pool = !overlay
+                && !graphed
                 && pooled.get(k).copied().unwrap_or(false)
                 && matches!(plan, None | Some(Culling::Plain | Culling::Indirect(_, Step::Both, true)));
             // Built-in instanced runs carry packable per-instance tint in `InstanceData` so distinct tints merge.
@@ -1770,7 +1843,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 && lightmap.is_none()
                 && !chunked
                 && run.iter().all(|it| it.shader.is_none() && cb::tint_packable(draws[it.rec].r.tint));
-            let pool_tint = if pool && per_instance_tint { Color::WHITE } else { r.tint };
+            let pool_tint = if (pool || graphed) && per_instance_tint { Color::WHITE } else { r.tint };
             let pool_object =
                 frame::object_cb(true, &r.world, &r.normal, pool_tint, (1.0, false), r.receive_shadows, None);
             let pool_args = match plan {
@@ -1780,7 +1853,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 _ => None,
             };
             let mat_key = Arc::as_ptr(it.mat) as usize;
-            let bindless_id = if pool { mat_id_of(run) } else { None };
+            let bindless_id = if pool || (graphed && pooled[k]) { mat_id_of(run) } else { None };
             let pool_key = match bindless_id {
                 Some(_) => PoolKey::Bindless(
                     it.mat.double_sided,
@@ -2184,6 +2257,18 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 list.set_resources(&binds)?;
                 list.set_constants(1, bytemuck::bytes_of(&pool_object))?;
                 (bound_mat, bound_lm_atlas) = (None, None);
+                if graphed {
+                    list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+                    list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                    graph.draw(list, k, prepacked_vb);
+                    bound_mesh = None;
+                    if plan.is_none() {
+                        stats.draw_calls += 1;
+                        stats.objects += run.len() as i32;
+                        stats.triangles += tris * run.len() as i32;
+                    }
+                    continue;
+                }
                 let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args, pool_prepacked_vb);
                 if let Some((first, count)) = run_prepacked.filter(|_| pool_prepacked_vb.is_some()) {
                     w.add_prepacked(mesh, first, count, true);
@@ -2365,6 +2450,17 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 // Vertices skinned into world space: the bone palette and the joints and weights.
                 list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
                 list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
+            }
+            if graphed {
+                graph.draw(list, k, prepacked_vb);
+                if plan.is_none() {
+                    let count =
+                        r.instances.as_ref().map_or(run.len() as i32, |c| if c.lod == 0 { c.total as i32 } else { 0 });
+                    stats.draw_calls += 1;
+                    stats.objects += count;
+                    stats.triangles += tris * count;
+                }
+                continue;
             }
             if let Some((visible, args, vb_off, args_off, _)) = batch {
                 let args_off = args_off + if late { RECORD } else { 0 };

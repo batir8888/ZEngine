@@ -1,5 +1,9 @@
 // Shared by the frustum, Hi-Z and compact packing kernels. See CullParams and BatchParams in Rust.
+#ifdef WORK_GRAPH
+cbuffer CullParams : register(b3) {
+#else
 cbuffer CullParams : register(b0) {
+#endif
     // CPU-normalized frustum planes (length(p.xyz) == 1).
     float4 planes[6];
     // The mesh's bounding sphere in object space.
@@ -18,9 +22,17 @@ cbuffer CullParams : register(b0) {
     uint phase; // 0: frustum only, 1: early Hi-Z, 2: late Hi-Z
     uint _pad1;
     uint _pad2;
-#ifdef HI_Z_BATCH
+#if defined(HI_Z_BATCH) || defined(WORK_GRAPH)
     float4 rows[4];
     float4 extent;
+#endif
+#ifdef WORK_GRAPH
+    uint4 clusterCounts;
+    uint firstObject;
+    uint hasPyramid;
+    uint materialCount;
+    uint unused;
+    uint4 bins[16]; // material ID, counter and argument offsets in words, capacity
 #endif
 };
 

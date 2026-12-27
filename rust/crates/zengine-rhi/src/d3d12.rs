@@ -2073,6 +2073,7 @@ impl Device {
                 compute: false,
                 topology: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                 strides: SmallVec::new(),
+                graph_inits: Vec::new(),
                 ring_end: 0,
                 last_srvs: [SmallVec::new(), SmallVec::new()],
                 last_uavs: [SmallVec::new(), SmallVec::new()],
@@ -2101,6 +2102,9 @@ impl Device {
             check("closing a command list", list.list.Close())?;
             let lists = [Some(check("command list", list.list.cast::<ID3D12CommandList>())?)];
             i.queue.ExecuteCommandLists(&lists);
+            for ready in &list.graph_inits {
+                ready.store(true, Ordering::Release);
+            }
         }
         let value = i.signal()?;
         let submitted = Submitted {
@@ -2162,6 +2166,9 @@ impl Device {
                 raw.push(Some(check("command list", list.list.cast::<ID3D12CommandList>())?));
             }
             i.queue.ExecuteCommandLists(&raw);
+            for ready in lists.iter().flat_map(|l| &l.graph_inits) {
+                ready.store(true, Ordering::Release);
+            }
         }
         let value = i.signal()?;
         let ahead = {
@@ -2656,6 +2663,8 @@ pub struct CommandList {
     topology: D3D_PRIMITIVE_TOPOLOGY,
     /// Vertex buffer strides of the graphics pipeline.
     strides: SmallVec<[u32; 8]>,
+    /// Only publish graph initialization once this list actually enters the direct queue.
+    graph_inits: Vec<Arc<AtomicBool>>,
     /// See [`Submitted::ring_end`].
     ring_end: u64,
     /// The last texture table of draws and of dispatches, to reuse it.

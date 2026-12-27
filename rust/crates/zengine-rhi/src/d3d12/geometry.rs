@@ -5,7 +5,12 @@ pub struct Geometry(Program);
 
 enum Program {
     Mesh(ID3D12PipelineState),
-    Graph { state: ID3D12StateObject, program: D3D12_PROGRAM_IDENTIFIER, memory: Option<ID3D12Resource> },
+    Graph {
+        state: ID3D12StateObject,
+        program: D3D12_PROGRAM_IDENTIFIER,
+        memory: Option<ID3D12Resource>,
+        ready: Arc<AtomicBool>,
+    },
 }
 
 // Pipeline stream subobjects start on pointer boundaries, including the ones with a four-byte payload.
@@ -124,7 +129,8 @@ impl Device {
                     )
                 })
                 .transpose()?;
-            Ok(Some(Geometry(Program::Graph { state, program, memory })))
+            let ready = Arc::new(AtomicBool::new(false));
+            Ok(Some(Geometry(Program::Graph { state, program, memory, ready })))
         }
     }
 }
@@ -158,34 +164,31 @@ impl Geometry {
                     cmd.SetPipelineState(state);
                     cmd.DispatchMesh(count, 1, 1);
                 }
-                Program::Graph { state, program, memory } => {
+                Program::Graph { state, program, memory, ready } => {
                     let cmd: ID3D12GraphicsCommandList10 = check("graph command list", list.list.cast())?;
                     list.keep.push(Keep::of(state.clone()));
-                    let mut desc = D3D12_SET_WORK_GRAPH_DESC {
-                        ProgramIdentifier: *program,
-                        Flags: D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE,
-                        ..Default::default()
-                    };
                     if let Some(mem) = memory {
                         list.keep.push(Keep::of(mem.clone()));
-                        // INITIALIZE writes the opaque backing store. It is not part of the bound UAV
-                        // table, so order it explicitly after any preceding dispatch on this queue.
-                        cmd.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrowed(mem) }),
-                            },
-                        }]);
-                        desc.BackingMemory = D3D12_GPU_VIRTUAL_ADDRESS_RANGE {
-                            StartAddress: mem.GetGPUVirtualAddress(),
-                            SizeInBytes: mem.GetDesc().Width,
-                        };
                     }
-                    cmd.SetProgram(&D3D12_SET_PROGRAM_DESC {
-                        Type: D3D12_PROGRAM_TYPE_WORK_GRAPH,
-                        Anonymous: D3D12_SET_PROGRAM_DESC_0 { WorkGraph: desc },
-                    });
+                    // A discarded list must not leave the store marked ready. Concurrent first lists
+                    // can be submitted in either order, so order only their initialization writes.
+                    let flags =
+                        if ready.load(Ordering::Acquire) || list.graph_inits.iter().any(|r| Arc::ptr_eq(r, ready)) {
+                            D3D12_SET_WORK_GRAPH_FLAG_NONE
+                        } else {
+                            if let Some(mem) = memory {
+                                cmd.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrowed(mem) }),
+                                    },
+                                }]);
+                            }
+                            list.graph_inits.push(ready.clone());
+                            D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE
+                        };
+                    set_graph(&cmd, *program, memory.as_ref(), flags);
                     let grid = [count.div_ceil(64), 1, 1];
                     let input = D3D12_NODE_CPU_INPUT {
                         EntrypointIndex: 0,
@@ -202,5 +205,46 @@ impl Geometry {
             }
         }
         Ok(())
+    }
+}
+
+fn set_graph(
+    cmd: &ID3D12GraphicsCommandList10,
+    program: D3D12_PROGRAM_IDENTIFIER,
+    memory: Option<&ID3D12Resource>,
+    flags: D3D12_SET_WORK_GRAPH_FLAGS,
+) {
+    // SAFETY: the calling list retains both the graph state and its dedicated backing allocation.
+    unsafe {
+        let mut desc = D3D12_SET_WORK_GRAPH_DESC { ProgramIdentifier: program, Flags: flags, ..Default::default() };
+        if let Some(mem) = memory {
+            desc.BackingMemory = D3D12_GPU_VIRTUAL_ADDRESS_RANGE {
+                StartAddress: mem.GetGPUVirtualAddress(),
+                SizeInBytes: mem.GetDesc().Width,
+            };
+        }
+        cmd.SetProgram(&D3D12_SET_PROGRAM_DESC {
+            Type: D3D12_PROGRAM_TYPE_WORK_GRAPH,
+            Anonymous: D3D12_SET_PROGRAM_DESC_0 { WorkGraph: desc },
+        });
+    }
+}
+
+impl CommandList {
+    /// A compact stream and its GPU-produced count share one indirect buffer.
+    pub fn draw_indexed_counted(&mut self, args: &Buffer, offset: u64, count_offset: u64, capacity: u32) {
+        self.transition_buffer(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        self.before_draw();
+        // SAFETY: both offsets are word aligned. ExecuteIndirect clamps the count to the reserved range.
+        unsafe {
+            self.list.ExecuteIndirect(
+                &self.inner.draw_indexed_signature,
+                capacity,
+                &args.resource,
+                offset,
+                Some(&args.resource),
+                count_offset,
+            );
+        }
     }
 }

@@ -74,8 +74,8 @@ impl ItemParams {
 #[repr(C)]
 pub(super) struct BatchParams {
     pub cull: super::instance_cull::CullParams,
-    rows: [f32; 16],
-    half: [f32; 4],
+    pub rows: [f32; 16],
+    pub half: [f32; 4],
 }
 
 impl BatchParams {
@@ -91,7 +91,7 @@ impl BatchParams {
                 camera,
                 lod_max_dist: meta.map_or([0.0; 4], |m| m.max_dist),
                 lod_min_screen: meta.map_or([0.0; 4], |m| m.min_screen),
-                count: r.instances.as_ref().expect("a chunk").total,
+                count: r.instances.as_ref().map_or(1, |c| c.total),
                 lod_count: meta.map_or(1, |m| u32::from(m.count)),
                 compact_lod: u32::from(meta.is_some()),
                 ..Zeroable::zeroed()
