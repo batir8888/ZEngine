@@ -1,6 +1,6 @@
 ---
 name: zengine-graphics
-description: "Настраивай изображение игры в ZEngine. Применяй для материалов PBR, света, теней, GI, камеры, постобработки, HLSL, Shader Graph, VFX и диагностики графических артефактов."
+description: "Настраивай изображение игры в ZEngine. Применяй для материалов PBR, света, теней, GI, камеры, постобработки, HLSL, Shader Graph, VFX, выбора режима геометрии в .rpipeline, meshlets, Work Graphs и диагностики артефактов."
 ---
 
 # Изображение и шейдеры ZEngine
@@ -31,6 +31,21 @@ description: "Настраивай изображение игры в ZEngine. �
 | Пропали тени | Сверь `Light.shadows`, `lightmapping`, `castShadows`, `receiveShadows` и bias. При запекании проверь Contribute GI. WebGL 2 имеет отдельные ограничения. |
 
 Например, для камеры без PostProcess добавь `scene component add 'Main Camera' PostProcess --props '{"bloom":true,"bloomThreshold":1.2,"bloomIntensity":0.2}'` в PowerShell 7.3+. У существующего компонента меняй одно поле через `scene component set`. Запекание `lighting bake <сцена> --samples 2048` требует закрытого редактора и меняет ссылку сцены на LightingData.
+
+## Геометрия и активный Render Pipeline
+
+Для нового проекта и старых `.rpipeline` без поля `quality.geometryMode` действует **Auto**. Специальный запуск не нужен. Проверь привязку через `project settings get renderPipeline --json`. В игре активную ссылку показывает `ZEngine.Rendering.RenderPipelineManager.activePipelineAsset`. Пустая ссылка соответствует встроенным настройкам. Для ручной настройки подскажи пользователю выбрать ассет `.rpipeline`, поле **Geometry**, нажать **Apply** и при необходимости **Use As Active Pipeline**.
+
+| Geometry | Когда использовать |
+|---|---|
+| Auto | Обычная работа. У одиночного непрозрачного меша от 8192 треугольников, заметно выходящего за границу камеры, движок пробует Mesh Shaders на D3D12 или Compute + MDI. В остальных случаях сохраняет штатную отрисовку, включая инстансинг. |
+| Standard | Контрольное изображение и базовое время. Штатное отсечение объектов и инстансинг остаются включёнными. |
+| Compute + MDI | Проверка отсечения кластеров в проходе глубины на D3D12 и Vulkan. |
+| Mesh Shaders | Проверка прохода глубины на D3D12 с поддержкой DispatchMesh. |
+| Work Graphs | D3D12. Для поддерживаемой геометрии отбор объектов, LOD, Hi-Z и группировка команд по материалам. Общий список для глубины и окраски. Проверь мелкие экземпляры отдельно. |
+| Vulkan DGC | Сравнение генерации индексных команд через VK_NV_device_generated_commands с обычным MDI на Vulkan. |
+
+При отсутствии поддержки графа или mesh shaders возможен переход на compute, затем на штатную отрисовку. В вебе остаётся Standard. Для проверки включи обычный Shaded без захвата Frame Debugger. В Game с окклюзией проверь движение камеры и открытие ранее скрытых объектов. В Scene окклюзия отключена. Для сравнения режимов см. `zengine-build`.
 
 ## Новый шейдер и проверка проходов
 

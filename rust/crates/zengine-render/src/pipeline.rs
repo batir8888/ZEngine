@@ -43,6 +43,48 @@ impl PipelineRendererKind {
     }
 }
 
+/// Geometry submission preference. Auto is evaluated per opaque run in the current camera.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GeometryMode {
+    #[default]
+    Auto,
+    Standard,
+    Compute,
+    MeshShader,
+    WorkGraph,
+    VulkanDgc,
+}
+
+impl GeometryMode {
+    pub const ALL: [Self; 6] =
+        [Self::Auto, Self::Standard, Self::Compute, Self::MeshShader, Self::WorkGraph, Self::VulkanDgc];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Standard => "Standard",
+            Self::Compute => "Compute",
+            Self::MeshShader => "MeshShader",
+            Self::WorkGraph => "WorkGraph",
+            Self::VulkanDgc => "VulkanDgc",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        Self::ALL.into_iter().find(|mode| mode.name().eq_ignore_ascii_case(name)).unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compute => "Compute + MDI",
+            Self::MeshShader => "Mesh Shaders",
+            Self::WorkGraph => "Work Graphs",
+            Self::VulkanDgc => "Vulkan DGC",
+            _ => self.name(),
+        }
+    }
+}
+
 /// Near-field diffuse GI. RtxHigh requests one hardware ray per shaded pixel, with SSRTGI as fallback.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NearGi {
@@ -330,6 +372,7 @@ pub struct RenderConfig {
     pub gi_brightest_clamp: f32,
     pub gi_max_rays_per_frame: u32,
     pub gi_target_ms: f32,
+    pub geometry_mode: GeometryMode,
     pub near_gi: NearGi,
     // ---- 2D Radiance Cascades (isolated from 3D DDGI, G-6.3) ----
     pub rc2d_enabled: bool,
@@ -366,6 +409,7 @@ impl Default for RenderConfig {
             gi_brightest_clamp: 4.0,
             gi_max_rays_per_frame: 1 << 18,
             gi_target_ms: 1.5,
+            geometry_mode: GeometryMode::Auto,
             near_gi: NearGi::ScreenSpace,
             rc2d_enabled: false,
             rc2d_cascades: 4,
@@ -502,6 +546,7 @@ impl RenderPipelineAsset {
                 "giBrightestClamp": c.gi_brightest_clamp,
                 "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
                 "giTargetMs": c.gi_target_ms,
+                "geometryMode": c.geometry_mode.name(),
                 "nearGi": c.near_gi.name(),
             },
             "radianceCascades2d": {
@@ -632,6 +677,9 @@ impl RenderPipelineAsset {
             }
             if let Some(v) = q.get("giTargetMs").and_then(Json::as_f64) {
                 a.config.gi_target_ms = v as f32;
+            }
+            if let Some(v) = q.get("geometryMode").and_then(Json::as_str) {
+                a.config.geometry_mode = GeometryMode::from_name(v);
             }
             if let Some(v) = q.get("nearGi").and_then(Json::as_str) {
                 a.config.near_gi = NearGi::from_name(v);
@@ -765,6 +813,23 @@ mod tests {
         assert_eq!(cbs[0].1.commands.len(), 4);
         assert_eq!(cbs[1].0, CameraEvent::BeforeImageEffects);
         assert_eq!(cbs[1].1.commands.len(), 1);
+    }
+
+    #[test]
+    fn geometry_mode_defaults_and_roundtrips_all_modes() {
+        assert_eq!(RenderConfig::default().geometry_mode, GeometryMode::Auto);
+        let mut asset = RenderPipelineAsset::default();
+        for mode in GeometryMode::ALL {
+            asset.config.geometry_mode = mode;
+            let json = asset.to_json();
+            assert_eq!(json["quality"]["geometryMode"], mode.name());
+            assert_eq!(RenderPipelineAsset::from_json(&json).expect("pipeline").config.geometry_mode, mode);
+        }
+        let mut old = asset.to_json();
+        old["quality"].as_object_mut().expect("quality").remove("geometryMode");
+        assert_eq!(RenderPipelineAsset::from_json(&old).expect("legacy").config.geometry_mode, GeometryMode::Auto);
+        old["quality"]["geometryMode"] = json!("future");
+        assert_eq!(RenderPipelineAsset::from_json(&old).expect("unknown").config.geometry_mode, GeometryMode::Auto);
     }
 
     #[test]

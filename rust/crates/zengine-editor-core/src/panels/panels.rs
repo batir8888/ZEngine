@@ -956,6 +956,34 @@ impl EditorApp {
             }
             ui::end_combo();
         }
+        ui::begin_field("Geometry");
+        if ui::begin_combo("##rpgeometry", doc.config.geometry_mode.label()) {
+            for mode in zengine_render::GeometryMode::ALL {
+                if ui::selectable(mode.label(), doc.config.geometry_mode == mode) {
+                    doc.config.geometry_mode = mode;
+                }
+            }
+            ui::end_combo();
+        }
+        if ui::is_item_hovered() {
+            use zengine_render::GeometryMode;
+            ui::set_tooltip(match doc.config.geometry_mode {
+                GeometryMode::Auto => {
+                    "Large partially visible meshes use mesh shaders or compute. Small meshes and instances keep standard batching."
+                }
+                GeometryMode::Standard => "Use standard indexed draws, instancing and object culling.",
+                GeometryMode::Compute => "Cull clusters in the depth prepass and issue indexed indirect draws.",
+                GeometryMode::MeshShader => {
+                    "Use D3D12 mesh shaders for depth. Falls back to compute, then standard draws."
+                }
+                GeometryMode::WorkGraph => {
+                    "Use D3D12 Work Graphs for LOD, visibility and material grouping. Falls back to compute, then standard draws."
+                }
+                GeometryMode::VulkanDgc => {
+                    "Use compute and Vulkan NV generated commands. Falls back to ordinary indirect draws."
+                }
+            });
+        }
         ui::begin_field("Auto Lighting");
         ui::checkbox("##rpauto", &mut doc.auto_lighting);
         ui::begin_field("Near GI");

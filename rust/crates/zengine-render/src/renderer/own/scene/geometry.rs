@@ -39,7 +39,7 @@ impl<'a, B: OwnBackend> Plan<'a, B> {
         view: &Mat4,
         camera: [f32; 4],
         enabled: bool,
-        eligible: impl Fn(usize) -> bool,
+        clusters: &[Option<&'a Clusters<B>>],
         material: impl Fn(&Item) -> Option<u32>,
     ) -> Result<Self, String> {
         let mut plan = Self {
@@ -60,7 +60,7 @@ impl<'a, B: OwnBackend> Plan<'a, B> {
         }
         let mut total = 0u32;
         for (k, &(run, transparent)) in runs.iter().enumerate() {
-            if transparent || !eligible(k) {
+            if transparent || clusters[k].is_none() {
                 continue;
             }
             let r = draws[run[0].rec].r;
@@ -75,7 +75,7 @@ impl<'a, B: OwnBackend> Plan<'a, B> {
                     continue;
                 }
                 let group = &batches[&c.batch];
-                if group.len() != params.batch.cull.lod_count as usize || group.iter().any(|&i| !eligible(i)) {
+                if group.len() != params.batch.cull.lod_count as usize || group.iter().any(|&i| clusters[i].is_none()) {
                     continue;
                 }
                 slots.extend_from_slice(group);
@@ -87,7 +87,7 @@ impl<'a, B: OwnBackend> Plan<'a, B> {
                     if rec.instances.as_ref().expect("grouped instance batch").lod as usize != lod {
                         break;
                     }
-                    let mesh = rec.gpu.clusters.as_deref().expect("eligible cluster mesh");
+                    let mesh = clusters[i].expect("eligible cluster mesh");
                     meshes.push(mesh);
                     bins.push((material(&runs[i].0[0]).unwrap_or(0), c.total.saturating_mul(mesh.count)));
                 }
@@ -96,7 +96,7 @@ impl<'a, B: OwnBackend> Plan<'a, B> {
                 }
                 count = c.total;
             } else {
-                let mesh = r.gpu.clusters.as_deref().expect("eligible cluster mesh");
+                let mesh = clusters[k].expect("eligible cluster mesh");
                 // Bindless instances encode the same material ID in normal[3] as the colour pass.
                 for it in run {
                     let id = material(it).unwrap_or(0);

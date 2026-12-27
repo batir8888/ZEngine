@@ -1,4 +1,4 @@
 interface:
   display_name: "Сборка игр ZEngine"
-  short_description: "Сборки Windows, Linux и Web, тесты и замеры"
+  short_description: "Сборка игр, тесты и сравнение GPU-режимов"
   default_prompt: "Используй $zengine-build, чтобы собрать веб-версию игры и проверить её запуск."

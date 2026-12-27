@@ -1099,20 +1099,8 @@ fn gpu_instance_cull_shadow_distance_and_lod_bias() {
     assert!(max_shadow_diff > 100, "expected GPU shadow_distance cull (max_diff={max_shadow_diff}@{shadow_xy:?})");
 }
 
-#[test]
-fn partially_visible_meshlets_match_the_indexed_depth_pass() {
-    use crate::common::{ALONE, alone_with};
+fn cluster_grid() -> zengine_assets::Mesh {
     use zengine_assets::{Mesh, Vertex};
-    if std::env::var_os(ALONE).is_none() {
-        let name = "draw_list::partially_visible_meshlets_match_the_indexed_depth_pass";
-        for mode in ["compute", "mesh", "graph"] {
-            alone_with(name, &[("ZENGINE_MESHLETS", mode.as_ref()), ("ZENGINE_DGC", "1".as_ref())]);
-        }
-        return;
-    }
-    let Some(mut r) = renderer() else { return };
-    let mut db = AssetDatabase::new();
-    let mut scene = scene();
     // A continuous surface with most of its triangles outside the frustum. The winding faces the camera.
     let mut mesh = Mesh::default();
     let side = 256;
@@ -1128,6 +1116,69 @@ fn partially_visible_meshlets_match_the_indexed_depth_pass() {
         }
     }
     mesh.recalculate_bounds();
+    mesh
+}
+
+#[test]
+fn pipeline_geometry_switches_on_a_cached_mesh() {
+    use zengine_render::GeometryMode::{Auto, Compute, MeshShader, Standard, VulkanDgc, WorkGraph};
+    if !crate::common::alone_with(
+        "draw_list::pipeline_geometry_switches_on_a_cached_mesh",
+        &[("ZENGINE_MESHLETS", "auto".as_ref()), ("ZENGINE_DGC", "0".as_ref())],
+    ) {
+        return;
+    }
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    db.register_transient_mesh("test:grid", Some(std::sync::Arc::new(cluster_grid())));
+    let (_, id) = cube(&mut s, 0.0, "builtin:Default");
+    s.get_as_mut::<MeshRenderer>(id).unwrap().mesh = "test:grid".into();
+    let mut vp = view(None, -1);
+    vp.occlusion_culling = false;
+    let mut rt = r.create_render_target(128, 128);
+    let mut baseline = None;
+    // Compute first exercises the lazy mesh shader remap. Revisit Standard after the graph and DGC.
+    for mode in [Standard, Compute, MeshShader, WorkGraph, VulkanDgc, Standard, Auto] {
+        vp.config.geometry_mode = mode;
+        r.render_scene(&mut db, &mut s, &vp, &mut rt);
+        let stamps = r.collect_gpu_timings(true);
+        let tracks: Vec<_> = stamps.iter().filter(|(name, _)| name.starts_with("GPU.Meshlets.")).map(|x| x.0).collect();
+        eprintln!("NOTE: {mode:?} -> {tracks:?}");
+        if r.gpu_timing_available() && r.compute_shaders() {
+            match mode {
+                Standard => assert!(tracks.is_empty()),
+                Auto => assert!(tracks.iter().all(|t| *t == "GPU.Meshlets.Compute" || *t == "GPU.Meshlets.MeshShader")),
+                Compute | VulkanDgc => assert_eq!(tracks, ["GPU.Meshlets.Compute"]),
+                _ => assert_eq!(tracks.len(), 1),
+            }
+        }
+        let pixels = r.readback_rgba(&rt).unwrap();
+        let reference = baseline.get_or_insert_with(|| pixels.clone());
+        assert_eq!(pixels.iter().zip(reference.iter()).filter(|(a, b)| a != b).count(), 0, "{mode:?} changed pixels");
+    }
+    vp.camera_pos = Vec3::new(0., 0., -50.);
+    vp.view = Mat4::look_at_lh(vp.camera_pos, Vec3::ZERO, Vec3::UP);
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    assert!(!r.collect_gpu_timings(true).iter().any(|(t, _)| t.starts_with("GPU.Meshlets.")), "fully visible in Auto");
+    let messages = r.debug_messages();
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+#[test]
+fn partially_visible_meshlets_match_the_indexed_depth_pass() {
+    use crate::common::{ALONE, alone_with};
+    if std::env::var_os(ALONE).is_none() {
+        let name = "draw_list::partially_visible_meshlets_match_the_indexed_depth_pass";
+        for mode in ["compute", "mesh", "graph"] {
+            alone_with(name, &[("ZENGINE_MESHLETS", mode.as_ref()), ("ZENGINE_DGC", "1".as_ref())]);
+        }
+        return;
+    }
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut scene = scene();
+    let mesh = cluster_grid();
     db.register_transient_mesh("test:grid", Some(std::sync::Arc::new(mesh)));
     let (_, id) = cube(&mut scene, 0.0, "builtin:Default");
     scene.get_as_mut::<MeshRenderer>(id).unwrap().mesh = "test:grid".into();

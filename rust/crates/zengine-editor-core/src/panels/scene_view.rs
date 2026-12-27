@@ -3017,9 +3017,16 @@ impl EditorApp {
             || !self.engine.gizmo_lines().is_empty()
     }
 
+    // Scene view keeps its own visualization settings, but shares geometry with game cameras.
+    fn view_geometry_mode(&self) -> zengine_render::GeometryMode {
+        let asset = self.engine.active_pipeline_asset();
+        self.engine.settings().effective_render_config(asset.as_deref()).geometry_mode
+    }
+
     fn game_view_signature(&self, rt: &RenderTarget) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.edit_view_common_hash(&mut h);
+        self.view_geometry_mode().hash(&mut h);
         rt.width.hash(&mut h);
         rt.height.hash(&mut h);
         rt.unorm_view.id.hash(&mut h);
@@ -3033,6 +3040,7 @@ impl EditorApp {
     fn scene_view_signature(&self, rt: &RenderTarget, queued_lines: usize) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.edit_view_common_hash(&mut h);
+        self.view_geometry_mode().hash(&mut h);
         rt.width.hash(&mut h);
         rt.height.hash(&mut h);
         rt.unorm_view.id.hash(&mut h);
@@ -3245,8 +3253,10 @@ impl EditorApp {
 
     /// View parameters from the project settings (shadows, sorting layers, `_Time`).
     fn view_params_base(&self) -> ViewParams<'static> {
+        let geometry_mode = self.view_geometry_mode();
         let settings = self.engine.settings();
         ViewParams {
+            config: zengine_render::RenderConfig { geometry_mode, ..Default::default() },
             time: if self.editing() { gui::get_time() as f32 } else { self.engine.time.get() as f32 },
             shadow_cascades: settings.shadow_cascades,
             shadow_distance: settings.shadow_distance,

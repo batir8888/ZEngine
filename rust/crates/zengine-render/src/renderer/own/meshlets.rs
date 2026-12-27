@@ -2,21 +2,48 @@
 //! uploaded only for mesh shaders. Work Graphs emit counted streams shared with the colour pass.
 use super::super::own_backend;
 use super::*;
+use crate::GeometryMode;
 use crate::rhi::{BufferRange, BufferUsage};
+use std::sync::OnceLock;
 use zengine_assets::Mesh;
 
 #[cfg(not(target_os = "emscripten"))]
 const SOURCE: &str = include_str!("../../../shaders/meshlets.hlsl");
 
-fn requested() -> Option<&'static str> {
-    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+// Keep legacy launch switches for isolated benchmark processes. Explicit asset modes always win.
+pub(super) fn requested(config: GeometryMode) -> (GeometryMode, bool) {
     if cfg!(target_os = "emscripten") || crate::program::no_compute() {
-        return None;
+        return (GeometryMode::Standard, false);
     }
-    MODE.get_or_init(|| {
-        std::env::var("ZENGINE_MESHLETS").ok().filter(|s| matches!(s.as_str(), "compute" | "mesh" | "graph"))
+    if config != GeometryMode::Auto {
+        return (config, config == GeometryMode::VulkanDgc);
+    }
+    static OVERRIDE: OnceLock<(GeometryMode, bool)> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let mode = match std::env::var("ZENGINE_MESHLETS").as_deref() {
+            Ok("off") => GeometryMode::Standard,
+            Ok("compute") => GeometryMode::Compute,
+            Ok("mesh") => GeometryMode::MeshShader,
+            Ok("graph") => GeometryMode::WorkGraph,
+            _ => GeometryMode::Auto,
+        };
+        (mode, std::env::var("ZENGINE_DGC").as_deref() == Ok("1"))
     })
-    .as_deref()
+}
+
+/// Use a conservative size and overlap test. A shallow frustum clip rarely amortizes a dispatch.
+/// This is a performance hint only: the shader still performs all visibility tests.
+pub(super) fn auto_candidate(indices: u32, bounds: &Aabb, frustum: &Frustum) -> bool {
+    if indices < 3 * 8192 || !bounds.is_valid() {
+        return false;
+    }
+    let c = bounds.center();
+    let e = bounds.extents();
+    frustum.planes.iter().any(|p| {
+        let radius = p.x.abs() * e.x + p.y.abs() * e.y + p.z.abs() * e.z;
+        let distance = p.x * c.x + p.y * c.y + p.z * c.z + p.w;
+        radius > 0. && distance < 0.75 * radius && distance > -radius
+    })
 }
 
 #[repr(C)]
@@ -39,6 +66,8 @@ fn build(mesh: &Mesh, local: bool) -> Option<(Vec<Cluster>, Vec<u32>)> {
     let mut groups = Vec::new();
     let mut data = Vec::new();
     let mut first = 0;
+    // Keep headers identical when the local index stream is uploaded only on a later mode switch.
+    let mut remap = 0;
     while first < mesh.indices.len() {
         if groups.len() >= 65535 {
             return None;
@@ -78,8 +107,9 @@ fn build(mesh: &Mesh, local: bool) -> Option<(Vec<Cluster>, Vec<u32>)> {
             first: first as u32,
             triangles: triangles.len() as u32,
             vertices: vertices.len() as u32,
-            remap: data.len() as u32,
+            remap,
         });
+        remap += (vertices.len() + triangles.len()) as u32;
         first += triangles.len() * 3;
         if local {
             data.extend_from_slice(&vertices);
@@ -91,27 +121,39 @@ fn build(mesh: &Mesh, local: bool) -> Option<(Vec<Cluster>, Vec<u32>)> {
 
 pub(super) struct Clusters<B: OwnBackend> {
     headers: B::Buffer,
-    indices: Option<B::Buffer>,
+    indices: OnceLock<B::Buffer>,
     pub(super) args: B::Buffer,
     pub(super) count: u32,
 }
 
 impl<B: OwnBackend> Clusters<B> {
-    pub(super) fn upload(
+    /// The mode may change after the mesh was uploaded. Defer cluster allocation until first use
+    /// and add the local remap on demand when switching from compute or a graph to mesh shaders.
+    pub(super) fn prepare<'a>(
+        slot: &'a OnceLock<Option<Box<Self>>>,
         device: &B::Device,
         list: &mut B::CommandList,
         mesh: &Mesh,
-    ) -> Result<Option<Box<Self>>, String> {
-        let Some(mode) = requested() else { return Ok(None) };
-        if mesh.indices.is_empty()
-            || (mode != "graph" && mesh.indices.len() < 3 * 1024)
-            || !mesh.skin.is_empty()
-            || mesh.sub_meshes.len() > 1
-        {
-            return Ok(None);
+        local: bool,
+    ) -> Result<Option<&'a Self>, String> {
+        if slot.get().is_none() {
+            let data = match build(mesh, local) {
+                Some((headers, indices)) if !headers.is_empty() => {
+                    Some(Box::new(Self::from_data(device, list, &headers, &indices)?))
+                }
+                _ => None,
+            };
+            let _ = slot.set(data);
         }
-        let Some((headers, indices)) = build(mesh, mode == "mesh") else { return Ok(None) };
-        Ok(Some(Box::new(Self::from_data(device, list, &headers, &indices)?)))
+        let Some(Some(clusters)) = slot.get() else { return Ok(None) };
+        if local && clusters.indices.get().is_none() {
+            let Some((_, indices)) = build(mesh, true) else { return Ok(None) };
+            let bytes = bytemuck::cast_slice(&indices);
+            let buffer = device.create_buffer(bytes.len() as u64, BufferUsage::READ)?;
+            list.write_buffer(&buffer, 0, bytes)?;
+            let _ = clusters.indices.set(buffer);
+        }
+        Ok(Some(clusters))
     }
 
     fn from_data(
@@ -128,7 +170,11 @@ impl<B: OwnBackend> Clusters<B> {
         let count = headers.len() as u32;
         Ok(Self {
             headers: upload(bytemuck::cast_slice(headers))?,
-            indices: (!indices.is_empty()).then(|| upload(bytemuck::cast_slice(indices))).transpose()?,
+            indices: if indices.is_empty() {
+                OnceLock::new()
+            } else {
+                OnceLock::from(upload(bytemuck::cast_slice(indices))?)
+            },
             args: device.create_buffer(count as u64 * 20, BufferUsage::INDIRECT | BufferUsage::STORAGE)?,
             count,
         })
@@ -154,6 +200,12 @@ type Record<B> = Box<
 >;
 
 pub(crate) trait Native {
+    fn set_dgc(_list: &mut Self::CommandList, _enabled: bool)
+    where
+        Self: OwnBackend + Sized,
+    {
+    }
+
     fn draw_counted(_list: &mut Self::CommandList, _args: &Self::Buffer, _offset: u64, _counter: u64, _capacity: u32)
     where
         Self: OwnBackend + Sized,
@@ -200,11 +252,70 @@ impl Native for own_backend::D3d12 {
     }
 }
 #[cfg(not(target_os = "emscripten"))]
-impl Native for own_backend::Vulkan {}
+impl Native for own_backend::Vulkan {
+    fn set_dgc(list: &mut crate::vulkan::CommandList, enabled: bool) {
+        list.set_generated_commands(enabled);
+    }
+}
 #[cfg(target_os = "emscripten")]
 impl Native for own_backend::WebGpu {}
 #[cfg(target_os = "emscripten")]
 impl Native for own_backend::WebGl {}
+
+/// Native programs and failures are device-specific. A setting change reuses existing programs.
+pub(super) struct Passes<B: OwnBackend> {
+    mesh: OnceLock<Option<Pass<B>>>,
+    graph: OnceLock<Option<Pass<B>>>,
+    compute: OnceLock<Option<Pass<B>>>,
+}
+
+impl<B: OwnBackend> Default for Passes<B> {
+    fn default() -> Self {
+        Self { mesh: OnceLock::new(), graph: OnceLock::new(), compute: OnceLock::new() }
+    }
+}
+
+impl<B: OwnBackend> Passes<B> {
+    pub(super) fn select(&self, device: &B::Device, mode: GeometryMode) -> Option<&Pass<B>> {
+        let graph = mode == GeometryMode::WorkGraph;
+        if mode == GeometryMode::Standard {
+            return None;
+        }
+        if matches!(mode, GeometryMode::Auto | GeometryMode::MeshShader | GeometryMode::WorkGraph) {
+            let slot = if graph { &self.graph } else { &self.mesh };
+            let native = slot.get_or_init(|| match B::native_clusters(device, graph) {
+                Ok(Some(record)) => {
+                    let pass = Pass::Native(record, !graph);
+                    zengine_core::log_info!("Geometry pipeline: {}", pass.track());
+                    Some(pass)
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    zengine_core::log_warn!("Geometry pipeline unavailable ({e}), trying compute");
+                    None
+                }
+            });
+            if native.is_some() {
+                return native.as_ref();
+            }
+        }
+        if mode == GeometryMode::Auto && !device.supports_indirect_first_instance() {
+            return None;
+        }
+        self.compute
+            .get_or_init(|| {
+                #[cfg(not(target_os = "emscripten"))]
+                match B::compile_stage(SOURCE, "CSCullClusters", Stage::Compute, &[])
+                    .and_then(|(code, _)| device.create_compute_pipeline(&code))
+                {
+                    Ok(p) => return Some(Pass::Compute(p)),
+                    Err(e) => zengine_core::log_warn!("Meshlet culling disabled: {e}"),
+                }
+                None
+            })
+            .as_ref()
+    }
+}
 
 pub(super) enum Pass<B: OwnBackend> {
     Native(Record<B>, bool),
@@ -221,26 +332,8 @@ impl<B: OwnBackend> Pass<B> {
         }
     }
 
-    pub(super) fn new(device: &B::Device) -> Option<Self> {
-        let mode = requested()?;
-        if mode != "compute" {
-            match B::native_clusters(device, mode == "graph") {
-                Ok(Some(record)) => {
-                    zengine_core::log_info!("Meshlet depth pass: {mode}");
-                    return Some(Self::Native(record, mode == "mesh"));
-                }
-                Ok(None) => zengine_core::log_info!("Meshlet {mode} unavailable, using compute"),
-                Err(e) => zengine_core::log_warn!("Meshlet {mode}: {e}, using compute"),
-            }
-        }
-        #[cfg(not(target_os = "emscripten"))]
-        match B::compile_stage(SOURCE, "CSCullClusters", Stage::Compute, &[])
-            .and_then(|(code, _)| device.create_compute_pipeline(&code))
-        {
-            Ok(p) => return Some(Self::Compute(p)),
-            Err(e) => zengine_core::log_warn!("Meshlet culling disabled: {e}"),
-        }
-        None
+    pub(super) fn local(&self) -> bool {
+        matches!(self, Self::Native(_, true))
     }
 
     pub(super) fn graph(&self) -> bool {
@@ -291,7 +384,7 @@ impl<B: OwnBackend> Pass<B> {
         let output = buffer::<B>(&c.args, 20);
         match self {
             Self::Native(record, true) => {
-                let indices = buffer::<B>(c.indices.as_ref().expect("mesh shader remap"), 4);
+                let indices = buffer::<B>(c.indices.get().expect("mesh shader remap"), 4);
                 record(list, cb, &[head, indices, buffer::<B>(vb, 16)], output, c.count)?;
                 Ok(true)
             }
@@ -313,6 +406,16 @@ impl<B: OwnBackend> Pass<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_requires_a_large_mesh_and_significant_clipping() {
+        let f = Frustum::from_view_proj(&Mat4::IDENTITY);
+        let bounds = |max| Aabb::from_points([Vec3::new(0., 0., 0.2), Vec3::new(max, 0.5, 0.7)]);
+        assert!(!auto_candidate(3 * 8192 - 3, &bounds(2.), &f));
+        assert!(!auto_candidate(3 * 8192, &bounds(0.9), &f));
+        assert!(!auto_candidate(3 * 8192, &bounds(1.01), &f));
+        assert!(auto_candidate(3 * 8192, &bounds(2.), &f));
+    }
 
     #[test]
     #[cfg(target_os = "windows")]
@@ -430,6 +533,9 @@ mod tests {
         }
         mesh.indices.extend([2, 4, 0].repeat(90));
         let (groups, data) = build(&mesh, true).unwrap();
+        let (headers, absent) = build(&mesh, false).unwrap();
+        assert!(absent.is_empty());
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&headers), bytemuck::cast_slice::<_, u8>(&groups));
         let mut original = Vec::new();
         for c in groups {
             assert!(c.vertices <= 64 && c.triangles <= 64 && c.triangles > 0);

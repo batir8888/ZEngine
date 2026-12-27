@@ -1,4 +1,4 @@
 interface:
   display_name: "Графика в ZEngine"
-  short_description: "Свет, материалы, шейдеры и сравнение кадров"
+  short_description: "Геометрия .rpipeline, материалы, свет и шейдеры"
   default_prompt: "Используй $zengine-graphics, чтобы исправить пересвет в игровой камере и сравнить кадры."

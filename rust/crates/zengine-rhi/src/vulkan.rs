@@ -1290,8 +1290,7 @@ impl Device {
             let dgc = multi_draw
                 && has_ext(ash::nv::device_generated_commands::NAME)
                 && generated.device_generated_commands == vk::TRUE
-                && v12.buffer_device_address == vk::TRUE
-                && std::env::var("ZENGINE_DGC").as_deref() == Ok("1");
+                && v12.buffer_device_address == vk::TRUE;
             let null_descriptors = allow_null_descriptor
                 && has_ext(ash::ext::robustness2::NAME)
                 && robust_have.null_descriptor == vk::TRUE;
@@ -2314,6 +2313,7 @@ impl Device {
             // Pipelines leave the reference to the list.
             i.device.cmd_set_stencil_reference(buffer, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
             Ok(CommandList {
+                use_dgc: false,
                 inner: i.clone(),
                 id: i.id(),
                 pool,
@@ -3346,6 +3346,7 @@ struct UploadChunk {
 /// Commands recorded for [`Device::submit`]. Constants, tables and vertex buffers set apply to the draws (or, after a
 /// compute pipeline is set, the dispatches) that follow.
 pub struct CommandList {
+    use_dgc: bool,
     inner: Arc<Inner>,
     /// Of this list among the device's: what [`Kept`] things are marked with.
     id: u64,
@@ -4789,12 +4790,17 @@ impl CommandList {
         }
     }
 
+    /// The device extension is enabled at creation, but each view can opt into it independently.
+    pub fn set_generated_commands(&mut self, enabled: bool) {
+        self.use_dgc = enabled && self.inner.dgc.is_some();
+    }
+
     /// `count` indexed draws with their arguments read from `args` at `offset`, `stride` bytes apart: as few
     /// `vkCmdDrawIndexedIndirect` as `maxDrawIndirectCount` allows, or one per draw on devices without
     /// `multiDrawIndirect`.
     pub fn draw_indexed_indirect_multi(&mut self, args: &Buffer, offset: u64, count: u32, stride: u32) {
         self.use_buffer(args, BufferState::Read);
-        if self.inner.dgc.is_some() && self.execute_generated(args, offset, count, stride) {
+        if self.use_dgc && self.execute_generated(args, offset, count, stride) {
             return;
         }
         let most = self.inner.max_draws.max(1);

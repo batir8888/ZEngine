@@ -14,7 +14,7 @@ use super::items::Draw;
 /// A mesh on the GPU: 48-byte vertices (position, normal, UV, tangent) and 32-bit indices; a skinned one with its skin stream
 /// (joints and weights, the second vertex buffer) and the joints its vertices reference.
 pub(in crate::renderer) struct OwnMesh<B: OwnBackend> {
-    pub(super) clusters: Option<Box<super::super::meshlets::Clusters<B>>>,
+    pub(super) clusters: std::sync::OnceLock<Option<Box<super::super::meshlets::Clusters<B>>>>,
     pub(super) id: u64,
     /// The vertices and indices: a page of the mesh pool shared with other meshes ([`mesh_pool`]), or buffers of the
     /// mesh's own ([`NO_PAGE`]: lightmapped copies), from `first_vertex` and `first_index`.
@@ -1046,7 +1046,7 @@ impl<B: OwnBackend> OwnLightmaps<'_, B> {
         let placed = self.pool.place_uv2(self.device, self.list, vertices, index_bytes, uv2)?;
         let uv2_buf = placed.uv2.expect("lightmap pool has uv2");
         let mesh = OwnMesh {
-            clusters: None,
+            clusters: Default::default(),
             id: resources::next_id(),
             vb: placed.vb,
             ib: placed.ib,
@@ -1109,7 +1109,7 @@ pub(in super::super) fn upload_mesh<B: OwnBackend>(
         None
     };
     Ok(Some(OwnMesh {
-        clusters: super::super::meshlets::Clusters::upload(device, list, mesh)?,
+        clusters: Default::default(),
         id: resources::next_id(),
         vb: placed.vb,
         ib: placed.ib,

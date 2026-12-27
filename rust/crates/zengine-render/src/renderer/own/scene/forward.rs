@@ -46,7 +46,8 @@ pub(super) struct ForwardTargets<'a, B: OwnBackend> {
 
 /// Built-in mesh & sky programs and shared samplers for the main forward pass.
 pub(super) struct ForwardPrograms<'a, B: OwnBackend> {
-    pub(super) cluster_pass: Option<&'a meshlets::Pass<B>>,
+    pub(super) cluster_passes: &'a meshlets::Passes<B>,
+    pub(super) frustum: &'a Frustum,
     pub(super) single: &'a Program,
     pub(super) inst: &'a Program,
     pub(super) inst_bindless: Option<&'a Program>,
@@ -482,6 +483,56 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     let mut culled: SmallVec<[(u32, instance_cull::Culled<B>, bool); 4]> = SmallVec::new();
     let first_instance = device.supports_indirect_first_instance();
     let camera = [vp.camera_pos.x, vp.camera_pos.y, vp.camera_pos.z, vp.proj.m[1][1]];
+    // Decide per view, before binding the main targets. The same cached mesh can be rendered by
+    // different cameras and can switch between all six asset choices without a reimport.
+    let mode = meshlets::requested(vp.config.geometry_mode).0;
+    let mut cluster_pass = None;
+    let mut selected = Vec::new();
+    if prepass_allowed && mode != crate::GeometryMode::Standard {
+        for (k, &(run, transparent)) in runs.iter().enumerate().take(unculled) {
+            if transparent {
+                break;
+            }
+            let it = &run[0];
+            let r = draws[it.rec].r;
+            let single = run.len() == 1 && r.instances.is_none();
+            if (!single && mode != crate::GeometryMode::WorkGraph)
+                || (r.instances.is_none() && r.index_count < 3 * 1024)
+                || (is_deferred && !gbuf_eligible[k])
+                || it.mat.double_sided
+                || it.mat.blend_mode != 0
+                || uses_uv1(it)
+                || lightmapped[k].is_some()
+                || customs[k].is_some()
+                || !r.mesh.bounds.is_valid()
+                || !r.mesh.skin.is_empty()
+                || r.mesh.sub_meshes.len() > 1
+                || r.instances.as_ref().is_some_and(|c| c.octa_grid != 0 || !instance_cull::on_gpu(r))
+                || (mode == crate::GeometryMode::Auto
+                    && !meshlets::auto_candidate(r.index_count, &r.bounds, programs.frustum))
+                || !run.iter().all(|i| {
+                    let obj = draws[i.rec].r;
+                    i.shader.is_none()
+                        && obj.deformed_vertices.is_none()
+                        && obj.skin.is_none()
+                        && obj.first_index == 0
+                        && obj.index_count == obj.gpu.indices
+                        && !lod_fade.contains_key(&obj.go)
+                })
+            {
+                continue;
+            }
+            let Some(pass) = programs.cluster_passes.select(device, mode) else { break };
+            if !single && !pass.graph() {
+                continue;
+            }
+            if selected.is_empty() {
+                selected.resize(runs.len(), None);
+            }
+            cluster_pass = Some(pass);
+            selected[k] = meshlets::Clusters::<B>::prepare(&r.gpu.clusters, device, list, &r.mesh, pass.local())?;
+        }
+    }
     let graph = super::geometry::Plan::new(
         device,
         list,
@@ -491,33 +542,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         &runs,
         view_proj,
         camera,
-        prepass_allowed && programs.cluster_pass.is_some_and(|p| p.graph()),
-        |k| {
-            let (run, transparent) = runs[k];
-            let it = &run[0];
-            let r = draws[it.rec].r;
-            !transparent
-                && k < unculled
-                && (!is_deferred || gbuf_eligible[k])
-                && r.gpu.clusters.is_some()
-                && (r.index_count >= 3 * 1024 || r.instances.is_some())
-                && !it.mat.double_sided
-                && it.mat.blend_mode == 0
-                && !uses_uv1(it)
-                && lightmapped[k].is_none()
-                && customs[k].is_none()
-                && r.mesh.bounds.is_valid()
-                && r.instances.as_ref().is_none_or(|c| c.octa_grid == 0)
-                && run.iter().all(|i| {
-                    let obj = draws[i.rec].r;
-                    i.shader.is_none()
-                        && obj.deformed_vertices.is_none()
-                        && obj.skin.is_none()
-                        && obj.first_index == 0
-                        && obj.index_count == obj.gpu.indices
-                        && !lod_fade.contains_key(&obj.go)
-                })
-        },
+        cluster_pass.is_some_and(|p| p.graph()),
+        &selected,
         item_mat_id,
     )?;
     let mut unsplit = SmallVec::<[u32; 4]>::new();
@@ -968,7 +994,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         if prepass_allowed && !overlay && !in_fallback && opaque_end > start_k {
             let z_span = timers.begin(list, "GPU.ZPrepass");
             if graph.active() && part != Part::Early {
-                let pass = programs.cluster_pass.expect("graph pass");
+                let pass = cluster_pass.expect("graph pass");
                 let span = timers.begin(list, pass.track());
                 let depth = if part == Part::Late { view.map(|v| v.pyramid()) } else { None };
                 graph.dispatch(list, pass, prepacked_vb, &prepacked, depth)?;
@@ -1286,18 +1312,9 @@ pub(super) fn record_main_pass<B: OwnBackend>(
 
                     // The meshlet stream refers to the complete, immutable vertex/index range. Preserve the
                     // normal path for instance batches, submeshes, deformation and GPU object occlusion.
-                    if let (Some(pass), Some(clusters)) = (programs.cluster_pass, &mesh.clusters)
+                    if let (Some(pass), Some(Some(clusters))) = (cluster_pass, selected.get(k))
                         && !pass.graph()
                         && !is_cutout
-                        && !it.mat.double_sided
-                        && r.deformed_vertices.is_none()
-                        && r.skin.is_none()
-                        && it.shader.is_none()
-                        && run.len() == 1
-                        && !chunked
-                        && lightmap.is_none()
-                        && r.first_index == 0
-                        && r.index_count == mesh.indices
                         && matches!(plan, None | Some(Culling::Plain))
                     {
                         if let Some(w) = waiting_z.take() {

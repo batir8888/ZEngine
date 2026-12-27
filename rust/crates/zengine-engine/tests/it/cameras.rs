@@ -240,3 +240,28 @@ fn spatial_aa_resolves_once_per_stack_and_texture_cameras_own_their_history() {
     assert_eq!(passes[1].vp.antialiasing, Antialiasing::Off);
     assert_eq!(passes[2].vp.antialiasing, Antialiasing::Fxaa);
 }
+
+#[test]
+fn active_pipeline_controls_camera_geometry_across_asset_refreshes() {
+    use zengine_render::{GeometryMode, RenderPipelineAsset};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Geometry");
+    let e = engine(&root);
+    camera(&e, "Main", |_| {});
+    let mode = || camera_passes(&e, 64, 32, 0, &ViewParams::default())[0].vp.config.geometry_mode;
+    assert_eq!(mode(), GeometryMode::Auto);
+    let rel = "Assets/View.rpipeline";
+    let mut asset = RenderPipelineAsset::default();
+    asset.config.geometry_mode = GeometryMode::WorkGraph;
+    std::fs::write(root.join(rel), asset.to_json().to_string()).unwrap();
+    e.db().borrow_mut().refresh();
+    e.settings_mut().render_pipeline = rel.into();
+    assert_eq!(mode(), GeometryMode::WorkGraph);
+    std::fs::write(root.join("Assets/Other.txt"), "updated").unwrap();
+    e.db().borrow_mut().refresh();
+    assert_eq!(mode(), GeometryMode::WorkGraph);
+    asset.config.geometry_mode = GeometryMode::Standard;
+    std::fs::write(root.join(rel), asset.to_json().to_string()).unwrap();
+    *e.pipeline_asset_cache.borrow_mut() = None;
+    assert_eq!(mode(), GeometryMode::Standard);
+}

@@ -692,13 +692,14 @@ impl Engine {
             (rel, abs)
         };
         let stamp = zengine_core::files::file_stamp(&abs);
-        if let Some((_, cached_rel, _, cached_stamp, asset)) = self.pipeline_asset_cache.borrow().as_ref()
+        if let Some((cached_raw, cached_rel, cached_version, cached_stamp, asset)) =
+            self.pipeline_asset_cache.borrow_mut().as_mut()
             && *cached_rel == rel
             && *cached_stamp == stamp
         {
-            let cloned = asset.clone();
-            *self.pipeline_asset_cache.borrow_mut() = Some((r, rel, db_ver, stamp, cloned.clone()));
-            return cloned;
+            *cached_raw = r;
+            *cached_version = db_ver;
+            return asset.clone();
         }
         let parsed = zengine_core::files::read_text_file(&abs)
             .ok()

@@ -209,7 +209,7 @@ pub(super) struct ScenePass<B: OwnBackend> {
     prepass_instances: Vec<InstanceData>,
     /// Lazy Deferred+ G-buffer targets and `CSDeferredLighting` compute pass (zero VRAM on `Forward`).
     deferred: deferred::DeferredPass<B>,
-    cluster_pass: Option<meshlets::Pass<B>>,
+    cluster_passes: meshlets::Passes<B>,
     deferred_progs: Option<deferred::DeferredPrograms>,
 }
 
@@ -327,7 +327,7 @@ impl<B: OwnBackend> ScenePass<B> {
             prepass_instance_buf: None,
             prepass_instances: Vec::new(),
             deferred: deferred::DeferredPass::default(),
-            cluster_pass: meshlets::Pass::new(device),
+            cluster_passes: Default::default(),
             deferred_progs: None,
         })
     }
@@ -861,6 +861,7 @@ impl<B: OwnBackend> State<B> {
             Some(l) => l,
             None => device.command_list()?,
         };
+        B::set_dgc(&mut list, meshlets::requested(vp.config.geometry_mode).1);
         if let Some(c) = viewport_copy_in.take() {
             list.copy_texture_rect(&c.src, c.from, &c.dst, c.to, c.size);
         }
@@ -1442,7 +1443,8 @@ impl<B: OwnBackend> State<B> {
             samples: if multisample { 4 } else { 1 },
         };
         let forward_programs = forward::ForwardPrograms::<B> {
-            cluster_pass: pass.cluster_pass.as_ref(),
+            cluster_passes: &pass.cluster_passes,
+            frustum: &frustum,
             single,
             inst,
             inst_bindless: inst_bindless.filter(|_| material_ids.is_some()),

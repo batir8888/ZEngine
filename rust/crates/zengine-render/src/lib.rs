@@ -45,8 +45,8 @@ pub use zengine_rhi::wgsl;
 pub use capture::FrameEvent;
 pub use gpu::GraphicsApi;
 pub use pipeline::{
-    LOCAL_SHADOW_RESOLUTIONS, NearGi, PipelineRendererKind, RenderConfig, RenderPipelineAsset, RendererFeature,
-    RendererFeatureKind, SHADOW_RESOLUTIONS, clamp_resolution,
+    GeometryMode, LOCAL_SHADOW_RESOLUTIONS, NearGi, PipelineRendererKind, RenderConfig, RenderPipelineAsset,
+    RendererFeature, RendererFeatureKind, SHADOW_RESOLUTIONS, clamp_resolution,
 };
 pub use renderer::occlusion::OcclusionCounts;
 pub use renderer::{

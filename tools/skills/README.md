@@ -14,9 +14,9 @@
 | Проверить навигацию, настроить Terrain, тайлмап или подгрузку мира | [zengine-world](zengine-world/SKILL.md) |
 | Сделать или изменить модель по рецепту, проверить виды, подготовить GLB | [zengine-modeling](zengine-modeling/SKILL.md) |
 | Проверить позу, переходы Animator, морфы или Timeline | [zengine-animation](zengine-animation/SKILL.md) |
-| Настроить свет, материалы, шейдеры и постобработку | [zengine-graphics](zengine-graphics/SKILL.md) |
+| Настроить геометрию в `.rpipeline`, свет, материалы, шейдеры и постобработку | [zengine-graphics](zengine-graphics/SKILL.md) |
 | Привязать клип, настроить микшер, проверить пространственный звук и паузу | [zengine-audio](zengine-audio/SKILL.md) |
-| Собрать игру, запустить тесты, сравнить производительность | [zengine-build](zengine-build/SKILL.md) |
+| Собрать игру, запустить тесты, сравнить GPU-режимы и производительность | [zengine-build](zengine-build/SKILL.md) |
 
 ## Установка в Codex
 
