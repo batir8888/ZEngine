@@ -1,0 +1,5 @@
+{
+  "name": "Arena.Client",
+  "role": "client",
+  "references": ["Arena.Shared"]
+}

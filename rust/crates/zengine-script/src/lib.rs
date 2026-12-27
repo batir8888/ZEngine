@@ -39,3 +39,52 @@ pub use system::{
 pub use templates::{
     ScriptTemplate, create_from_template, create_script_asset, expand_script_template, script_templates,
 };
+
+/// Desktop scripts compiled directly from a project use the host OS, without editor-only assemblies.
+pub const HOST_SCRIPT_PLATFORM: &str = if cfg!(windows) { "WindowsStandalone64" } else { "LinuxStandalone64" };
+
+/// Keep source runs and standalone script builds separate from the editor and from the other network role.
+pub fn player_script_dir(project_root: &std::path::Path, server: bool) -> std::path::PathBuf {
+    project_root.join("Library").join(if server { "ServerScriptAssemblies" } else { "ClientScriptAssemblies" })
+}
+
+/// Project and profile defines must not select the opposite role or enable both at once.
+pub fn set_script_role(defines: &mut Vec<String>, server: bool) {
+    defines.retain(|d| !matches!(d.trim(), "ZENGINE_CLIENT" | "ZENGINE_SERVER"));
+    defines.push(if server { "ZENGINE_SERVER" } else { "ZENGINE_CLIENT" }.into());
+}
+
+/// Validate a disk cache before loading it or packing files from it. Only include DLLs this build produced.
+pub fn player_script_files(
+    dir: &std::path::Path,
+    platform: &str,
+    server: bool,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let path = dir.join("Assemblies.json");
+    let role = if server { "server" } else { "client" };
+    let invalid = || format!("Incomplete or mismatched {role} script build: {}", path.display());
+    let manifest: zengine_core::Json =
+        serde_json::from_slice(&std::fs::read(&path).map_err(|_| invalid())?).map_err(|_| invalid())?;
+    if manifest["ok"] != true || manifest["platform"] != platform || manifest["role"] != role {
+        return Err(invalid());
+    }
+    let mut files = Vec::new();
+    for entry in manifest["assemblies"].as_array().ok_or_else(invalid)? {
+        if entry["compiled"] != true {
+            continue;
+        }
+        let name = entry["dll"].as_str().ok_or_else(invalid)?;
+        if (entry["role"] != role && entry["role"] != "shared")
+            || !name.ends_with(".dll")
+            || name.contains(['/', '\\', ':'])
+            || !dir.join(name).is_file()
+        {
+            return Err(invalid());
+        }
+        files.push(dir.join(name));
+    }
+    if !files.contains(&dir.join("Assembly-CSharp.dll")) {
+        return Err(invalid());
+    }
+    Ok(files)
+}

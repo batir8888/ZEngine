@@ -6,7 +6,36 @@ use zengine_math::Color;
 use zengine_player::{Args, EXIT_OK, run_player};
 use zengine_render::Renderer;
 
-use crate::common::{camera_scene, write_project};
+use crate::common::{camera_scene, write, write_project};
+
+#[test]
+fn source_runs_do_not_share_script_caches() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let args = Args::parse(["game"], root);
+    let config = |server: bool| zengine_player::engine_config(&args, root, !server);
+    write(&root.join("Library/ScriptAssemblies/Assembly-CSharp.dll"), "editor");
+    let client = zengine_script::player_script_dir(root, false);
+    let server = zengine_script::player_script_dir(root, true);
+    let manifest = |role: &str, ok: bool| {
+        serde_json::json!({"ok": ok, "role": role, "platform": zengine_script::HOST_SCRIPT_PLATFORM,
+            "assemblies":[{"dll":"Assembly-CSharp.dll", "role":"shared", "compiled":true}]})
+        .to_string()
+    };
+    assert!(config(true).compile_scripts && config(false).compile_scripts);
+    write(&client.join("Assembly-CSharp.dll"), "client");
+    write(&client.join("Assemblies.json"), &manifest("client", true));
+    assert!(!config(false).compile_scripts && config(true).compile_scripts);
+    write(&server.join("Assembly-CSharp.dll"), "server");
+    write(&server.join("Assemblies.json"), &manifest("client", true));
+    assert!(config(true).compile_scripts);
+    write(&server.join("Assemblies.json"), &manifest("server", false));
+    assert!(config(true).compile_scripts);
+    write(&server.join("Assemblies.json"), &manifest("server", true));
+    assert!(!config(true).compile_scripts);
+    assert_eq!(config(true).prebuilt_assembly, server.join("Assembly-CSharp.dll"));
+    assert_eq!(config(false).prebuilt_assembly, client.join("Assembly-CSharp.dll"));
+}
 
 fn gpu_available() -> bool {
     match Renderer::headless() {

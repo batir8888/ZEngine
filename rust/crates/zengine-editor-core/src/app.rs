@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use zengine_assets::AssetDatabase;
 use zengine_core::{FastSet, Json, ObjectId, log, log_error, log_info, log_warn};
-use zengine_engine::{BenchRecorder, Engine, EngineConfig, PlayState};
+use zengine_engine::{BenchRecorder, Engine, EngineConfig, PlayState, ScriptTarget};
 use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_platform::{DirectoryWatcher, FrameLimiter, WakeSignal, Window};
 use zengine_project::ProjectLock;
@@ -1367,12 +1367,19 @@ impl EditorApp {
             let _ = log::set_file(Some(&root.join("Logs").join("editor.log")));
         }
         let managed = self.managed_dir();
+        // A batch server build must never compile or initialize the client when it opens the project.
+        let server_build = !self.args.build.as_os_str().is_empty()
+            && (self.args.server_build
+                || zengine_engine::ProjectSettings::read(root)
+                    .effective_build_profile((!self.args.build_profile.is_empty()).then_some(&self.args.build_profile))
+                    .is_ok_and(|p| p.server_build));
         // Before scripts load: [InitializeOnLoad] code may use the editor API.
         self.install_editor_hooks();
         let cfg = EngineConfig {
             project_root: root.to_path_buf(),
             managed_dir: managed.clone(),
             compile_scripts: true,
+            script_target: if server_build { ScriptTarget::ServerEditor } else { ScriptTarget::Editor },
             audio: !self.batch && !self.args.headless,
             graphics: !self.batch && !self.headless_daemon(),
             ..Default::default()
@@ -1383,7 +1390,7 @@ impl EditorApp {
         }
         self.has_project = true;
         // C# project files for external IDEs (files are only rewritten when their content changes).
-        if !managed.as_os_str().is_empty() {
+        if !server_build && !managed.as_os_str().is_empty() {
             let _ = zengine_script::solution::write_script_solution(root, &managed);
         }
         // Open the start scene, or the first scene found, or build a default one.

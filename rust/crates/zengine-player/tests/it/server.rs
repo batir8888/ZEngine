@@ -190,6 +190,92 @@ fn server_runs_scripts_until_quit() {
     assert!(project.join("Logs").join("server.log").exists());
 }
 
+/// Run a real network round trip through the native ECS bridge. Build just the server despite broken client code,
+/// then use its cached assemblies with no source compilation. No graphics device is needed.
+#[test]
+fn server_replicates_native_entities_from_an_independent_assembly() {
+    let Some(managed) = managed_dir() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    server_project(root, &scene_json(""));
+    write(&root.join("Assets/Client/View.asmdef"), r#"{"name":"View","role":"client"}"#);
+    write(&root.join("Assets/Client/View.cs"), "#error client must not compile");
+    write(&root.join("Assets/Server/Game.asmdef"), r#"{"name":"Game","role":"server"}"#);
+    write(
+        &root.join("Assets/Server/Game.cs"),
+        r#"
+#if !ZENGINE_SERVER || ZENGINE_CLIENT || ZENGINE_EDITOR
+#error wrong role
+#endif
+using System;
+using System.Net;
+using ZEngine;
+using ZEngine.Entities;
+using ZEngine.Transforms;
+using ZEngine.Networking;
+
+public sealed class Probe : SystemBase
+{
+    protected override void OnUpdate()
+    {
+        var key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        using var server = new NetworkServer(new IPEndPoint(IPAddress.Loopback, 0), key);
+        using var client = new NetworkClient(server.LocalEndPoint, key);
+        using var mirror = new World("Mirror");
+        var schema = new ReplicationSchema(1).RegisterTransform(1);
+        using var send = new ReplicationServer(server, World, schema);
+        using var receive = new ReplicationClient(client, mirror, schema);
+        var source = EntityManager.CreateEntity(typeof(LocalTransform));
+        EntityManager.SetComponentData(source, LocalTransform.FromPosition(1,2,3));
+        uint id = send.Spawn(source);
+        server.OnRpc(1, (peer, data) =>
+        {
+            if (send.IsOwner(peer, id) && data.Length == 1 && data.Span[0] == 4)
+                EntityManager.SetComponentData(source, LocalTransform.FromPosition(5,2,3));
+        }, 1);
+        server.Connected += peer => send.TransferOwnership(id, peer);
+        bool moved = false;
+        for (ulong tick = 1; tick < 2000; tick++)
+        {
+            server.Update();
+            send.Publish(tick);
+            client.Update();
+            if (!receive.TryGetEntity(id, out var copy)) continue;
+            float x = mirror.EntityManager.GetComponentData<LocalTransform>(copy).Position.x;
+            if (!moved && x == 1) moved = client.SendRpc(1, new byte[] { 4 });
+            else if (moved && x == 5)
+            {
+                System.IO.File.WriteAllText("result.txt", "replicated");
+                break;
+            }
+        }
+        Application.Quit();
+    }
+}
+"#,
+    );
+    for compile in [true, false] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zengine-player"));
+        cmd.current_dir(root)
+            .env("ZENGINE_MANAGED_DIR", &managed)
+            .args(["--server", "--frames", "3", "--project"])
+            .arg(root);
+        if compile {
+            cmd.arg("--compile");
+        } else {
+            write(&root.join("Assets/Server/Game.cs"), "#error must reuse the prebuilt DLL");
+        }
+        let output = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
+        let assemblies = zengine_script::player_script_dir(root, true);
+        assert!(assemblies.join("Game.dll").is_file() && !assemblies.join("View.dll").exists(), "{text}");
+        let result = root.join("result.txt");
+        assert_eq!(std::fs::read_to_string(&result).unwrap_or_default(), "replicated", "{text}");
+        std::fs::remove_file(result).unwrap();
+    }
+}
+
 const BATCH_PROBE: &str = r#"using ZEngine;
 
 public class ServerProbe : MonoBehaviour

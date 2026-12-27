@@ -220,6 +220,9 @@ pub enum ProjectCmd {
         /// No template scripts and no Physics scene: Main has a camera, a light and a few primitives
         #[arg(long)]
         empty: bool,
+        /// ECS multiplayer sample with separate client, dedicated server and shared assemblies
+        #[arg(long, conflicts_with = "empty")]
+        multiplayer: bool,
     },
     /// Name, versions, scenes, packages, whether an editor has it open
     Info,
@@ -413,6 +416,12 @@ pub enum ScriptsCmd {
         /// Temp/ScriptCheck (nothing of the editor changes)
         #[arg(long, value_enum, default_value = "editor")]
         platform: ScriptPlatform,
+        /// Compile only shared and dedicated server DLLs for this OS, without opening the editor or packing assets
+        #[arg(long, conflicts_with_all = ["platform", "client", "check_only"])]
+        server: bool,
+        /// Compile only shared and client DLLs for this OS, without opening the editor or packing assets
+        #[arg(long, conflicts_with_all = ["platform", "check_only"])]
+        client: bool,
         /// Warnings fail too (exit 5)
         #[arg(long)]
         strict: bool,
@@ -532,7 +541,7 @@ pub struct RunArgs {
     /// Server ticks per second
     #[arg(long, value_name = "N")]
     pub tickrate: Option<i32>,
-    /// Use the prebuilt Library/ScriptAssemblies instead of compiling the scripts first
+    /// Reuse a build of the matching role (scripts compile --server or --client) when available
     #[arg(long)]
     pub no_compile: bool,
     /// Keep the sound on in headless runs (they are silent by default)

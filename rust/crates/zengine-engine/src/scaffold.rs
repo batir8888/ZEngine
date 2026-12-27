@@ -111,6 +111,11 @@ fn script(s: &mut Scene, go: ObjectId, ty: &str) {
 /// Camera, light, ground, cube, sphere and capsule (C++ `BuildDefaultScene`); `scripts` attaches the template
 /// scripts of a new project (FlyCamera, Spinner, Bobbing).
 pub(crate) fn populate_default_scene(s: &mut Scene, scripts: bool) {
+    camera_and_light(s, scripts);
+    primitives(s, scripts);
+}
+
+fn camera_and_light(s: &mut Scene, scripts: bool) {
     let cam = object(s, "Main Camera", Vec3::new(0.0, 2.5, -7.0));
     if let Some(obj) = s.get_mut(cam) {
         obj.tag = "MainCamera".into();
@@ -124,7 +129,9 @@ pub(crate) fn populate_default_scene(s: &mut Scene, scripts: bool) {
     let sun = s.create("Directional Light", None);
     s.transform_mut(sun).local_rotation = euler(50.0, -30.0, 0.0);
     s.add_component(sun, "Light");
+}
 
+fn primitives(s: &mut Scene, scripts: bool) {
     let ground = s.create("Ground", None);
     s.transform_mut(ground).local_scale = Vec3::new(2.0, 1.0, 2.0);
     mesh(s, ground, Some("builtin:Plane"), "builtin:Checker");
@@ -213,6 +220,15 @@ pub fn create_project_on_disk(root: &Path, name: &str) -> bool {
 /// Creates a new project. `demo` adds the template scripts (attached in Main) and the Physics scene; without it the
 /// project has an empty Scripts folder and a Main scene with a camera, a light and a few primitives.
 pub fn create_project_from_template(root: &Path, name: &str, demo: bool) -> bool {
+    create_project(root, name, demo, false)
+}
+
+/// A dedicated server and client sharing the fixed-step simulation. Embed the tested sample in the CLI.
+pub fn create_multiplayer_project(root: &Path, name: &str) -> bool {
+    create_project(root, name, false, true)
+}
+
+fn create_project(root: &Path, name: &str, demo: bool, multiplayer: bool) -> bool {
     for d in [
         root.join("Assets").join("Scenes"),
         root.join("Assets").join("Scripts"),
@@ -242,7 +258,29 @@ pub fn create_project_from_template(root: &Path, name: &str, demo: bool) -> bool
     register_builtin_components();
     let mut scene = Scene::new();
     scene.name = "Main".into();
-    populate_default_scene(&mut scene, demo);
+    if multiplayer {
+        camera_and_light(&mut scene, false);
+        macro_rules! sample {
+            ($file:literal) => {
+                ($file, include_str!(concat!("../../../../tools/samples/Multiplayer/Assets/", $file)))
+            };
+        }
+        for (path, code) in [
+            sample!("Shared/Arena.Shared.asmdef"),
+            sample!("Shared/Runner.cs"),
+            sample!("Client/Arena.Client.asmdef"),
+            sample!("Client/ArenaClient.cs"),
+            sample!("Server/Arena.Server.asmdef"),
+            sample!("Server/ArenaServer.cs"),
+        ] {
+            let file = root.join("Assets").join(path);
+            if std::fs::create_dir_all(file.parent().unwrap_or(root)).is_err() || !write(&file, code) {
+                return false;
+            }
+        }
+    } else {
+        populate_default_scene(&mut scene, demo);
+    }
     if !save(&mut scene, &root.join("Assets").join("Scenes").join("Main.scene")) {
         return false;
     }

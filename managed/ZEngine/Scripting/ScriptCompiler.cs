@@ -182,11 +182,17 @@ namespace ZEngine
                 if (platform == AssemblyLayout.EditorPlatform) { baseDefines.Add("ZENGINE_EDITOR"); baseDefines.Add("ZENGINE_INCLUDE_TESTS"); }
                 foreach (string d in userDefines)
                     if (!string.IsNullOrWhiteSpace(d) && !baseDefines.Contains(d.Trim())) baseDefines.Add(d.Trim());
+                if (!baseDefines.Contains("ZENGINE_SERVER"))
+                {
+                    if (!baseDefines.Contains("ZENGINE_CLIENT")) baseDefines.Add("ZENGINE_CLIENT");
+                }
+                else if (baseDefines.Contains("ZENGINE_CLIENT") || platform == AssemblyLayout.WebPlayerPlatform)
+                    general.Add(CompileDiagnostic.Parse("Project: error ZENGINE0009: conflicting client and server targets", ""));
 
                 AssemblyLayout layout = AssemblyLayout.Build(projectRoot, platform, baseDefines);
                 Directory.CreateDirectory(outDir);
                 var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
-                if (layout.Errors.Count > 0)
+                if (layout.Errors.Count > 0 || general.Count > 0)
                 {
                     foreach (string e in layout.Errors) general.Add(CompileDiagnostic.Parse(e, ""));
                     AssemblyLayout.WriteManifest(outDir, platform, layout, hashes, false, general, perUnit);
@@ -262,7 +268,7 @@ namespace ZEngine
                 {
                     string ext = Path.GetExtension(f);
                     if ((ext == ".dll" || ext == ".pdb") && !keep.Contains(Path.GetFileNameWithoutExtension(f)))
-                        try { File.Delete(f); } catch (Exception) { }
+                        File.Delete(f); // A stale assembly must never be shipped in another role's build.
                 }
                 AssemblyLayout.WriteManifest(outDir, platform, layout, hashes, ok, general, perUnit);
                 diagnostics = CompileDiagnostic.Format(All());

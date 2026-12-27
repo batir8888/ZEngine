@@ -1087,6 +1087,13 @@ int offset;
     app.exe_dir = fake_exe;
     app.engine.settings_mut().build_target = -1;
     app.engine.settings_mut().scripting_backend = 0;
+    // The client package builds even with unfinished server code.
+    let server = root.join("Assets/Server");
+    let client = root.join("Assets/Client");
+    write(&server.join("Game.Server.asmdef"), r#"{"name":"Game.Server","role":"server"}"#);
+    write(&client.join("Game.Client.asmdef"), r#"{"name":"Game.Client","role":"client"}"#);
+    write(&client.join("View.cs"), "public class ViewProbe : ZEngine.MonoBehaviour {}");
+    write(&server.join("Rules.cs"), "#error unfinished server");
     let (ok, msg) = app.build_player(&desktop_out);
     assert!(ok, "{msg}");
     assert!(desktop_out.join("game.pak").is_file());
@@ -1095,7 +1102,23 @@ int offset;
         let pak = zengine_core::pak::PakArchive::open(&desktop_out.join("game.pak")).expect("desktop game.pak");
         assert!(pak.has_file("Library/ScriptAssemblies/Assembly-CSharp.dll"));
         assert!(pak.has_file("Library/ScriptAssemblies/Assemblies.json"));
+        assert!(pak.has_file("Library/ScriptAssemblies/Game.Client.dll"));
+        assert!(!pak.has_file("Library/ScriptAssemblies/Game.Server.dll"));
         assert!(!pak.has_file("Library/ScriptAssemblies/Assembly-CSharp-Editor.dll"));
+    }
+    {
+        // Building the server from the interactive editor must restore client assemblies afterwards.
+        write(&server.join("Rules.cs"), "public class RulesProbe : ZEngine.MonoBehaviour {}");
+        let server_out = dir.path().join("ServerOut");
+        app.engine.settings_mut().server_build = true;
+        let (ok, msg) = app.build_player(&server_out);
+        assert!(ok, "{msg}");
+        assert!(server_out.join("boot.json").is_file());
+        let pak = zengine_core::pak::PakArchive::open(&server_out.join("game.pak")).unwrap();
+        assert!(pak.has_file("Library/ScriptAssemblies/Game.Server.dll"));
+        assert!(!pak.has_file("Library/ScriptAssemblies/Game.Client.dll"));
+        assert!(app.engine.scripts().has_type("ViewProbe"));
+        assert!(!app.engine.scripts().has_type("RulesProbe"));
     }
     {
         let _guard = zengine_core::files::PakGuard::mount(&desktop_out, desktop_out.join("game.pak")).unwrap();

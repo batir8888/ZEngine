@@ -1,0 +1,44 @@
+using System;
+using System.Net;
+using ZEngine;
+using ZEngine.Entities;
+using ZEngine.Networking;
+using static System.Buffers.Binary.BinaryPrimitives;
+
+namespace Arena;
+
+public struct Runner : IComponentData
+{
+    public float2 Position;
+    public ulong Ack;
+
+    // Both sides use one fixed simulation step for each input. A diagonal move has the same speed.
+    public static Runner Step(Runner runner, byte buttons)
+    {
+        int right = (buttons & 1) - (buttons >> 1 & 1);
+        int up = (buttons >> 2 & 1) - (buttons >> 3 & 1);
+        float2 delta = 0.075f * math.normalizesafe(new float2(right, up));
+        runner.Position = math.clamp(runner.Position + delta, new float2(-6, -4), new float2(6, 4));
+        return runner;
+    }
+}
+
+public static class Protocol
+{
+    public const ushort Move = 1;
+    public const int CommandBytes = 11; // newest input tick followed by one to three button masks
+    public static IPEndPoint Address => new(IPAddress.Loopback, int.Parse(Environment.GetEnvironmentVariable("ZENGINE_SAMPLE_PORT") ?? "7777"));
+    public static byte[] Key => Convert.FromBase64String(Environment.GetEnvironmentVariable("ZENGINE_SAMPLE_KEY")
+        ?? throw new InvalidOperationException("Set ZENGINE_SAMPLE_KEY to 32 random bytes encoded in Base64."));
+
+    public static ReplicationSchema Schema() => new ReplicationSchema(1).Register<Runner>(1, 16, (data, runner) =>
+    {
+        WriteSingleLittleEndian(data, runner.Position.x);
+        WriteSingleLittleEndian(data[4..], runner.Position.y);
+        WriteUInt64LittleEndian(data[8..], runner.Ack);
+    }, data => new Runner
+    {
+        Position = new float2(ReadSingleLittleEndian(data), ReadSingleLittleEndian(data[4..])),
+        Ack = ReadUInt64LittleEndian(data[8..])
+    });
+}

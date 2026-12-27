@@ -106,6 +106,7 @@ impl Engine {
         if ready && self.script_sources_changed() {
             self.rebuild_scripts();
         } else if ready
+            && self.is_editor()
             && self.scripts_ok.get()
             && self.settings.borrow().reload_scripts_on_play
             && self.script_assembly_path().exists()

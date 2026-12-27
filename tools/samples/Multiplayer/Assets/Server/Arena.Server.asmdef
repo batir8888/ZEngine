@@ -1,0 +1,5 @@
+{
+  "name": "Arena.Server",
+  "role": "server",
+  "references": ["Arena.Shared"]
+}

@@ -14,7 +14,7 @@ namespace ZEngine
     //   unless a deeper folder has its own `.asmdef` or an `.asmref` (which adds the folder to another assembly).
     // * Everything else goes to `Assembly-CSharp`, which automatically references every `autoReferenced` assembly.
     // * asmdef fields: name, references, includePlatforms, excludePlatforms, defineConstraints, versionDefines,
-    //   allowUnsafeCode, autoReferenced.
+    //   allowUnsafeCode, autoReferenced, role (shared, client, server).
     internal sealed class AssemblyLayout
     {
         internal const string DefaultAssembly = "Assembly-CSharp";
@@ -38,6 +38,7 @@ namespace ZEngine
             public bool AllowUnsafe;
             public bool AutoReferenced = true;
             public bool EditorOnly;                        // includePlatforms == [Editor]
+            public string Role = "shared";
             public bool Excluded;                          // not compiled for the current target
             public string? ExcludedReason;
         }
@@ -50,6 +51,7 @@ namespace ZEngine
             public string Name = "";
             public string File = "";
             public string Folder = "";
+            public string Role = "shared";
             public List<string> References = new();
             public List<string> IncludePlatforms = new();
             public List<string> ExcludePlatforms = new();
@@ -162,14 +164,26 @@ namespace ZEngine
             }
 
             // ---- platforms, constraints and defines --------------------------------------------------------------
+            string role = baseDefines.Contains("ZENGINE_SERVER") ? "server" : "client";
             foreach (Definition d in defs.Values)
             {
                 Unit u = units[d.Name];
+                u.Role = d.Role;
                 if (d.IncludePlatforms.Count > 0 && !d.IncludePlatforms.Contains(platform)) { u.Excluded = true; u.ExcludedReason = "platform"; }
                 if (d.ExcludePlatforms.Contains(platform)) { u.Excluded = true; u.ExcludedReason = "platform"; }
                 var defines = new HashSet<string>(baseDefines, StringComparer.Ordinal);
+                if (d.Role != "shared" && d.Role != role)
+                {
+                    u.Excluded = true;
+                    u.ExcludedReason = "role";
+                    // The editor manifest also supplies IntelliSense for projects of the other role.
+                    defines.Remove(role == "server" ? "ZENGINE_SERVER" : "ZENGINE_CLIENT");
+                    defines.Add(d.Role == "server" ? "ZENGINE_SERVER" : "ZENGINE_CLIENT");
+                }
                 foreach (var (resource, expression, define) in d.VersionDefines)
-                    if (ResourceVersion(resource) is Version v && VersionMatches(v, expression)) defines.Add(define);
+                    if (define is "ZENGINE_SERVER" or "ZENGINE_CLIENT")
+                        layout.Errors.Add($"{d.File}: error ZENGINE0009: '{define}' is reserved for the build role");
+                    else if (ResourceVersion(resource) is Version v && VersionMatches(v, expression)) defines.Add(define);
                 if (!u.Excluded && !d.DefineConstraints.All(c => ConstraintHolds(c, defines))) { u.Excluded = true; u.ExcludedReason = "defineConstraints"; }
                 u.Defines.AddRange(defines.OrderBy(x => x, StringComparer.Ordinal));
             }
@@ -177,9 +191,14 @@ namespace ZEngine
 
             // References: validate, propagate exclusion, auto-reference into Assembly-CSharp.
             foreach (Unit u in units.Values)
+            {
+                if (u.ExcludedReason == "role") continue;
                 foreach (string r in u.References)
                     if (r == DefaultAssembly) layout.Errors.Add($"{u.DefinitionFile}: error ZENGINE0006: assemblies cannot reference {DefaultAssembly}");
-                    else if (!units.ContainsKey(r)) layout.Errors.Add($"{u.DefinitionFile}: error ZENGINE0005: assembly definition '{r}' was not found");
+                    else if (!units.TryGetValue(r, out Unit? t)) layout.Errors.Add($"{u.DefinitionFile}: error ZENGINE0005: assembly definition '{r}' was not found");
+                    else if (!u.Excluded && t.ExcludedReason == "role")
+                        layout.Errors.Add($"{u.DefinitionFile}: error ZENGINE0009: '{u.Name}' cannot reference {t.Role} assembly '{r}' in a {role} build");
+            }
             bool changed = true;
             while (changed)
             {
@@ -209,8 +228,9 @@ namespace ZEngine
                 }
                 state[u.Name] = 1;
                 path.Push(u.Name);
-                foreach (string r in u.References)
-                    if (units.TryGetValue(r, out Unit? t)) Visit(t, path);
+                if (u.ExcludedReason != "role")
+                    foreach (string r in u.References)
+                        if (units.TryGetValue(r, out Unit? t)) Visit(t, path);
                 path.Pop();
                 state[u.Name] = 2;
                 layout.Units.Add(u);
@@ -237,6 +257,15 @@ namespace ZEngine
                 using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(file), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
                 JsonElement root = doc.RootElement;
                 var d = new Definition { File = rel };
+                if (root.TryGetProperty("role", out JsonElement role))
+                {
+                    if (role.ValueKind != JsonValueKind.String || role.GetString() is not ("shared" or "client" or "server"))
+                    {
+                        errors.Add($"{rel}: error ZENGINE0009: 'role' must be 'shared', 'client' or 'server'");
+                        return null;
+                    }
+                    d.Role = role.GetString()!;
+                }
                 d.Name = root.TryGetProperty("name", out JsonElement n) && n.ValueKind == JsonValueKind.String ? n.GetString() ?? "" : "";
                 if (d.Name.Length == 0 || d.Name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || d.Name.Contains(' '))
                 {
@@ -315,6 +344,7 @@ namespace ZEngine
                 w.WriteStartObject();
                 w.WriteNumber("version", 1);
                 w.WriteString("platform", platform);
+                w.WriteString("role", layout.Units.Any(u => u.Name == DefaultAssembly && u.Defines.Contains("ZENGINE_SERVER")) ? "server" : "client");
                 w.WriteBoolean("ok", ok);
                 w.WriteStartArray("diagnostics");
                 foreach (CompileDiagnostic d in diagnostics) d.Write(w);
@@ -322,8 +352,10 @@ namespace ZEngine
                 w.WriteStartArray("assemblies");
                 foreach (Unit u in layout.Units)
                 {
+                    if (platform != EditorPlatform && u.ExcludedReason == "role") continue;
                     w.WriteStartObject();
                     w.WriteString("name", u.Name);
+                    w.WriteString("role", u.Role);
                     w.WriteString("dll", u.Name + ".dll");
                     if (u.DefinitionFile != null) w.WriteString("definition", u.DefinitionFile);
                     w.WriteBoolean("compiled", !u.Excluded);
@@ -350,7 +382,11 @@ namespace ZEngine
                 w.WriteEndArray();
                 w.WriteEndObject();
             }
-            File.WriteAllBytes(Path.Combine(outDir, ManifestName), ms.ToArray());
+            // Concurrent source players reuse the same DLLs. Avoid truncating the manifest a sibling is loading.
+            string path = Path.Combine(outDir, ManifestName);
+            byte[] bytes = ms.ToArray();
+            if (!File.Exists(path) || !bytes.AsSpan().SequenceEqual(File.ReadAllBytes(path)))
+                File.WriteAllBytes(path, bytes);
         }
 
         // Reads both hashes and per-assembly diagnostics from Assemblies.json in a single file read and JSON parse.

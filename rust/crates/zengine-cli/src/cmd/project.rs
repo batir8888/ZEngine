@@ -21,7 +21,7 @@ use crate::spawn::{self, Tool};
 
 pub fn run(g: &Global, cmd: &ProjectCmd, _out: &Out) -> CliResult<Report> {
     match cmd {
-        ProjectCmd::New { dir, name, empty } => new(dir, name.as_deref(), *empty),
+        ProjectCmd::New { dir, name, empty, multiplayer } => new(dir, name.as_deref(), *empty, *multiplayer),
         ProjectCmd::Info => run_method(g, "project.info", json!({})),
         ProjectCmd::Settings(SettingsCmd::Get { key }) => run_method(g, "project.settings.get", json!({"key": key})),
         ProjectCmd::Settings(SettingsCmd::Set { key, value, dry_run, force }) => run_method(
@@ -38,7 +38,7 @@ pub fn run(g: &Global, cmd: &ProjectCmd, _out: &Out) -> CliResult<Report> {
     }
 }
 
-fn new(dir: &Path, name: Option<&str>, empty: bool) -> CliResult<Report> {
+fn new(dir: &Path, name: Option<&str>, empty: bool, multiplayer: bool) -> CliResult<Report> {
     let root = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     if is_project_directory(&root) {
         return err(Kind::AlreadyExists, format!("'{}' already holds a project", root.display()));
@@ -47,13 +47,18 @@ fn new(dir: &Path, name: Option<&str>, empty: bool) -> CliResult<Report> {
         Some(n) => n.to_owned(),
         None => root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "New Project".into()),
     };
-    if !create_project_from_template(&root, &name, !empty) {
+    let created = if multiplayer {
+        zengine_engine::create_multiplayer_project(&root, &name)
+    } else {
+        create_project_from_template(&root, &name, !empty)
+    };
+    if !created {
         return err(Kind::Internal, format!("Could not create the project in '{}'", root.display()));
     }
     let data = json!({
         "root": root.display().to_string(),
         "name": name,
-        "template": if empty { "empty" } else { "demo" },
+        "template": if multiplayer { "multiplayer" } else if empty { "empty" } else { "demo" },
         "startScene": "Assets/Scenes/Main.scene",
     });
     Ok(Report::new(data).human(format!("Created project '{name}' at {}", root.display())))

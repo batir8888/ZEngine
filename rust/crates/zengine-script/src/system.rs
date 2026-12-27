@@ -396,6 +396,19 @@ pub fn compile_project_with(
     defines: &[String],
 ) -> Result<String, String> {
     let Some(f) = api.compile_project else { return Err("ZEngine.dll is too old (no CompileProject)".into()) };
+    // Several local players may start together. Serialize Roslyn writes only for their shared role cache.
+    let _writer = if out_dir == crate::player_script_dir(project_root, false)
+        || out_dir == crate::player_script_dir(project_root, true)
+    {
+        let lock = out_dir.with_extension("lock");
+        let error = |e| format!("Cannot lock {}: {e}", lock.display());
+        std::fs::create_dir_all(out_dir).map_err(error)?;
+        let file = std::fs::File::options().write(true).create(true).truncate(false).open(&lock).map_err(error)?;
+        file.lock().map_err(error)?;
+        Some(file)
+    } else {
+        None
+    };
     let opts = json!({"projectRoot": project_root.to_string_lossy(), "outDir": out_dir.to_string_lossy(),
         "platform": platform, "defines": defines});
     let input = cstring(&opts.to_string());
@@ -713,11 +726,22 @@ impl ScriptSystem {
     /// Compiles every script assembly of the project into the folder of `out_dll` (Assembly-CSharp.dll + one dll per
     /// assembly definition + Assemblies.json), then loads them.
     pub fn compile_and_load(&self, project_root: &Path, out_dll: &Path, defines: &[String]) -> Result<String, String> {
+        self.compile_and_load_for(project_root, out_dll, "Editor", defines)
+    }
+
+    /// Compile and load using the requested player or editor platform.
+    pub fn compile_and_load_for(
+        &self,
+        project_root: &Path,
+        out_dll: &Path,
+        platform: &str,
+        defines: &[String],
+    ) -> Result<String, String> {
         if self.playing() {
             return Err("cannot recompile scripts while playing".into());
         }
         let dir = out_dll.parent().unwrap_or(Path::new(""));
-        let diag = self.compile_project(project_root, dir, "Editor", defines)?;
+        let diag = self.compile_project(project_root, dir, platform, defines)?;
         if self.load_assembly(out_dll, true) { Ok(diag) } else { Err(self.with_load_error(diag)) }
     }
 
@@ -741,11 +765,23 @@ impl ScriptSystem {
         out_dll: &Path,
         defines: &[String],
     ) -> Result<String, String> {
+        self.hot_reload_for(scene, project_root, out_dll, "Editor", defines)
+    }
+
+    /// Reload without switching the platform or role of a source run.
+    pub fn hot_reload_for(
+        &self,
+        scene: &RefCell<Scene>,
+        project_root: &Path,
+        out_dll: &Path,
+        platform: &str,
+        defines: &[String],
+    ) -> Result<String, String> {
         if !self.playing() {
-            return self.compile_and_load(project_root, out_dll, defines);
+            return self.compile_and_load_for(project_root, out_dll, platform, defines);
         }
         let dir = out_dll.parent().unwrap_or(Path::new(""));
-        let diag = self.compile_project(project_root, dir, "Editor", defines)?;
+        let diag = self.compile_project(project_root, dir, platform, defines)?;
         let Some(api) = self.managed_api() else { return Err(diag) };
         self.process_removed();
 

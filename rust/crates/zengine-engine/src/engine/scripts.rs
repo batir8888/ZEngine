@@ -7,9 +7,30 @@ use std::time::Instant;
 use serde_json::json;
 use zengine_assets::{AssetDatabase, ImportHooks};
 use zengine_core::{Json, log_error, log_info, log_warn};
-use zengine_script::{call_managed, compile_project_with, write_script_solution};
+use zengine_script::{
+    HOST_SCRIPT_PLATFORM, call_managed, compile_project_with, player_script_dir, set_script_role, write_script_solution,
+};
 
 use super::{Engine, PlayState};
+
+/// Editor builds run their importers and callbacks with the target's role, while source runs use player symbols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptTarget {
+    Editor,
+    ServerEditor,
+    Client,
+    Server,
+}
+
+impl ScriptTarget {
+    pub(super) fn is_editor(self) -> bool {
+        matches!(self, Self::Editor | Self::ServerEditor)
+    }
+
+    fn is_server(self) -> bool {
+        matches!(self, Self::ServerEditor | Self::Server)
+    }
+}
 
 pub(super) struct AsyncCompile {
     thread: JoinHandle<Result<String, String>>,
@@ -85,7 +106,43 @@ fn or_no_diagnostics(diag: &str) -> &str {
 
 impl Engine {
     pub fn script_assembly_path(&self) -> PathBuf {
-        self.project_root().join("Library").join("ScriptAssemblies").join("Assembly-CSharp.dll")
+        let cfg = self.config.borrow();
+        if !cfg.compile_scripts {
+            return cfg.prebuilt_assembly.clone();
+        }
+        let root = &cfg.project_root;
+        let dir = match cfg.script_target {
+            ScriptTarget::Editor => root.join("Library/ScriptAssemblies"),
+            ScriptTarget::ServerEditor => root.join("Library/ServerEditorScriptAssemblies"),
+            target => player_script_dir(root, target.is_server()),
+        };
+        dir.join("Assembly-CSharp.dll")
+    }
+
+    fn script_options(&self) -> (&'static str, Vec<String>) {
+        let target = self.config.borrow().script_target;
+        let mut defines = self.settings.borrow().scripting_define_list();
+        set_script_role(&mut defines, target.is_server());
+        (if target.is_editor() { "Editor" } else { HOST_SCRIPT_PLATFORM }, defines)
+    }
+
+    /// Scope a build's editor code to its role. Restore Play mode's assemblies even if the build was cancelled.
+    pub fn build_script_scope(&self, server: bool) -> impl Drop + '_ {
+        struct Restore<'a>(&'a Engine, ScriptTarget);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let engine = self.0;
+                if engine.config.borrow().script_target != self.1 {
+                    engine.config.borrow_mut().script_target = self.1;
+                    engine.scripts.unload_assembly();
+                    engine.rebuild_scripts();
+                }
+            }
+        }
+        self.wait_script_rebuild();
+        let target = if server { ScriptTarget::ServerEditor } else { ScriptTarget::Editor };
+        let previous = std::mem::replace(&mut self.config.borrow_mut().script_target, target);
+        Restore(self, previous)
     }
     pub fn script_diagnostics(&self) -> String {
         self.script_diagnostics.borrow().clone()
@@ -129,6 +186,9 @@ impl Engine {
     fn write_solution(&self) {
         let (root, managed) = {
             let c = self.config.borrow();
+            if c.script_target != ScriptTarget::Editor {
+                return;
+            }
             (c.project_root.clone(), c.managed_dir.clone())
         };
         if !managed.as_os_str().is_empty() && managed.join("ZEngine.dll").exists() {
@@ -206,10 +266,10 @@ impl Engine {
         let Some(api) = self.scripts.managed_api() else { return false };
         let root = self.project_root();
         let out = self.script_assembly_path().parent().map(Path::to_path_buf).unwrap_or_default();
-        let defines = self.settings.borrow().scripting_define_list();
+        let (platform, defines) = self.script_options();
         let waker = self.compile_waker.borrow().clone();
         let thread = std::thread::spawn(move || {
-            let res = compile_project_with(&api, &root, &out, "Editor", &defines);
+            let res = compile_project_with(&api, &root, &out, platform, &defines);
             if let Some(w) = waker {
                 w();
             }
@@ -293,8 +353,9 @@ impl Engine {
             return true;
         }
         let t0 = Instant::now();
-        let defines = self.settings.borrow().scripting_define_list();
-        let result = self.scripts.compile_and_load(&self.project_root(), &self.script_assembly_path(), &defines);
+        let (platform, defines) = self.script_options();
+        let result =
+            self.scripts.compile_and_load_for(&self.project_root(), &self.script_assembly_path(), platform, &defines);
         // IDE projects follow the assembly layout (one .csproj per assembly definition).
         self.write_solution();
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -330,8 +391,14 @@ impl Engine {
         let (h, _) = self.script_hash();
         self.script_signature.set(h); // also on failure: wait for the next change instead of retrying every poll
         let t0 = Instant::now();
-        let defines = self.settings.borrow().scripting_define_list();
-        let result = self.scripts.hot_reload(&self.scene, &self.project_root(), &self.script_assembly_path(), &defines);
+        let (platform, defines) = self.script_options();
+        let result = self.scripts.hot_reload_for(
+            &self.scene,
+            &self.project_root(),
+            &self.script_assembly_path(),
+            platform,
+            &defines,
+        );
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let ok = result.is_ok();
         let diag = match result {

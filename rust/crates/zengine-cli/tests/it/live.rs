@@ -75,6 +75,32 @@ fn new_project(dir: &Path, empty: bool) -> PathBuf {
     root
 }
 
+#[test]
+fn compile_multiplayer_sample_without_opening_an_editor() {
+    if std::env::var_os("ZENGINE_MANAGED_DIR").is_none() {
+        skip_or_fail("ZENGINE_MANAGED_DIR is required for multiplayer compilation");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Arena");
+    let (code, response) = zengine(tmp.path(), &["project", "new", root.to_str().unwrap(), "--multiplayer"]);
+    assert_eq!(code, 0, "{response}");
+    assert_eq!(response["data"]["template"], "multiplayer");
+    for (flag, included, excluded) in [("--server", "Server", "Client"), ("--client", "Client", "Server")] {
+        let broken = root.join("Assets").join(excluded).join("Broken.cs");
+        std::fs::write(&broken, "#error wrong side").unwrap();
+        let (code, response) = zengine(&root, &["scripts", "compile", flag, "--strict"]);
+        assert_eq!(code, 0, "{response}");
+        let out = root.join(format!("Library/{included}ScriptAssemblies"));
+        assert_eq!(response["data"]["role"], included.to_ascii_lowercase());
+        assert!(out.join("Arena.Shared.dll").is_file());
+        assert!(out.join(format!("Arena.{included}.dll")).is_file());
+        assert!(!out.join(format!("Arena.{excluded}.dll")).exists());
+        assert!(!root.join("Library/ScriptAssemblies").exists());
+        std::fs::remove_file(broken).unwrap();
+    }
+}
+
 /// Kills the project's editor if a test ends without stopping it, and shows its log.
 struct Guard(PathBuf);
 

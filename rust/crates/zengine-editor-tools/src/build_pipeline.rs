@@ -1902,6 +1902,7 @@ impl BuildPipelineExt for EditorApp {
             Err(err) => return fail(r, err),
         };
         let development = development || profile.development_build || self.args.development_build;
+        let server = profile.server_build || self.args.server_build;
         r.development = development;
         r.profile = profile.name.clone();
         r.scenes = e.settings().scenes_for_profile(&profile);
@@ -1918,7 +1919,6 @@ impl BuildPipelineExt for EditorApp {
                 "coreclr" => false,
                 _ => profile.scripting_backend == 1,
             };
-            let server = profile.server_build || self.args.server_build;
             let title = if !profile.name.is_empty() {
                 format!("Building {} ({})", profile.name, target.name())
             } else {
@@ -1980,7 +1980,8 @@ impl BuildPipelineExt for EditorApp {
         let web = target == Target::Web;
         let web_mt = web && profile.web_multithreading;
         // Web builds with C# scripts run them on the player with the .NET runtime; others take the lighter player.
-        let web_scripts = web && e.script_assembly_path().exists() && e.scripts().ready();
+        let has_scripts = zengine_engine::hash_script_sources(&self.db()).1;
+        let web_scripts = web && has_scripts && e.scripts().ready();
         let web_player = if web {
             match if web_scripts { self.web_dotnet_dir(web_mt) } else { self.web_player_dir(web_mt) } {
                 Ok(d) => Some(d),
@@ -2020,7 +2021,7 @@ impl BuildPipelineExt for EditorApp {
             "CoreCLR"
         }
         .into();
-        if web && (profile.server_build || self.args.server_build) {
+        if web && server {
             return fail(r, "Dedicated servers are not built for the web: choose Windows or Linux.".into());
         }
         // Sync any build scene whose sharded `<scene>.d/` directory is newer than the flat `.scene` file.
@@ -2085,6 +2086,7 @@ impl BuildPipelineExt for EditorApp {
                 ),
             );
         }
+        let _scripts = e.build_script_scope(server);
         if !e.rebuild_scripts() && !e.scripts_ok() {
             let diag = e.script_diagnostics();
             return fail(r, format!("Script compilation failed:\n{diag}"));
@@ -2231,7 +2233,6 @@ impl BuildPipelineExt for EditorApp {
                 put!(&mut r, &support.exe, &exe_name);
             }
         }
-        let server = profile.server_build || self.args.server_build;
         if server {
             // The player starts as a dedicated server; graphics-only and audio content is left out.
             let boot = self.project_root.join("Library").join("ServerBoot.json");
@@ -2780,7 +2781,8 @@ impl BuildPipelineExt for EditorApp {
         // NativeAOT compiles them in Library/AotBuild; CoreCLR (desktop & web) compiles into Library/BuildScripts/<rid>
         // and packs straight into game.pak.
         let aot_dir = root.join("Library").join("AotBuild");
-        let desktop_scripts_dir = root.join("Library").join("BuildScripts").join(target.rid());
+        let desktop_scripts_dir =
+            root.join("Library").join("BuildScripts").join(target.rid()).join(if server { "server" } else { "client" });
         let web_scripts_dir = root.join("Library").join("BuildScripts").join("web");
         if aot && !e.scripts().ready() {
             return fail(
@@ -2789,14 +2791,14 @@ impl BuildPipelineExt for EditorApp {
             );
         }
         let mut aot_scripts = Vec::new();
-        if web && !web_scripts && e.script_assembly_path().exists() {
+        if web && !web_scripts && has_scripts {
             r.warnings.push(
                 "The editor's .NET runtime is not running: the web build takes the player without .NET and runs \
                  without its C# scripts"
                     .into(),
             );
         }
-        if e.script_assembly_path().exists() && e.scripts().ready() {
+        if has_scripts && e.scripts().ready() {
             let scripts_out = if aot {
                 aot_dir.join("ScriptAssemblies")
             } else if !web {
@@ -2812,35 +2814,29 @@ impl BuildPipelineExt for EditorApp {
             if development && !defines.iter().any(|d| d == "DEVELOPMENT_BUILD") {
                 defines.push("DEVELOPMENT_BUILD".into());
             }
-            if server && !defines.iter().any(|d| d == "ZENGINE_SERVER") {
-                defines.push("ZENGINE_SERVER".into());
-            }
+            zengine_script::set_script_role(&mut defines, server);
             match e.scripts().compile_project(&root, &scripts_out, &r.platform, &defines) {
                 Err(diag) => return fail(r, format!("Script compilation for the player failed:\n{diag}")),
                 Ok(diag) if !diag.is_empty() => r.warnings.push(diag),
                 Ok(_) => {}
             }
+            let files = match zengine_script::player_script_files(&scripts_out, &r.platform, server) {
+                Ok(files) => files,
+                Err(msg) => return fail(r, msg),
+            };
+            let manifest = "Library/ScriptAssemblies/Assemblies.json";
+            put_content!(&mut r, &scripts_out.join("Assemblies.json"), manifest);
             if aot {
-                aot_scripts = std::fs::read_dir(&scripts_out)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|x| x.ok().map(|x| x.path()))
-                    .filter(|f| f.extension().is_some_and(|x| x == "dll"))
-                    .collect();
+                aot_scripts = files;
                 aot_scripts.sort();
-                let manifest = "Library/ScriptAssemblies/Assemblies.json";
-                let manifest_src = scripts_out.join("Assemblies.json");
-                if manifest_src.is_file() {
-                    put_content!(&mut r, &manifest_src, manifest);
-                }
-            } else if let Ok(rd) = std::fs::read_dir(&scripts_out) {
-                for f in rd.filter_map(|x| x.ok().map(|x| x.path())) {
-                    if !development && f.extension().is_some_and(|x| x == "pdb") {
-                        let _ = std::fs::remove_file(&f);
-                        continue;
-                    }
+            } else {
+                for f in files {
                     let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let rel = format!("Library/ScriptAssemblies/{n}");
+                    let pdb = f.with_extension("pdb");
+                    if development && pdb.is_file() {
+                        pak_entries.insert(format!("{}.pdb", rel.trim_end_matches(".dll")), pdb);
+                    }
                     pak_entries.insert(rel, f);
                 }
             }

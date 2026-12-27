@@ -100,6 +100,7 @@ mode: offline · writes the project
 | `<DIR>` | required | Folder of the new project (created if needed; must not hold a project) |
 | `--name <NAME>` |  | Product name (default: the folder name) |
 | `--empty` |  | No template scripts and no Physics scene: Main has a camera, a light and a few primitives |
+| `--multiplayer` |  | ECS multiplayer sample with separate client, dedicated server and shared assemblies |
 
 Errors: `USAGE`, `INTERNAL`, `ALREADY_EXISTS`
 
@@ -275,6 +276,8 @@ mode: batch · control-server method `scripts.compile`
 | Argument | | Description |
 |---|---|---|
 | `--platform <PLATFORM>` | editor \| windows \| linux; default editor | editor: the editor's assemblies (what Play Mode runs); windows, linux: a player's defines, into Temp/ScriptCheck (nothing of the editor changes) |
+| `--server` |  | Compile only shared and dedicated server DLLs for this OS, without opening the editor or packing assets |
+| `--client` |  | Compile only shared and client DLLs for this OS, without opening the editor or packing assets |
 | `--strict` |  | Warnings fail too (exit 5) |
 | `--check-only` |  | Isolated multi-agent check: compile into Temp/ScriptCheck/<agent> without replacing live assemblies |
 
@@ -353,7 +356,7 @@ mode: batch
 | `--size <WxH>` |  | Resolution, e.g. 1280x720 |
 | `--server` |  | Dedicated server: no window, renderer or audio |
 | `--tickrate <N>` |  | Server ticks per second |
-| `--no-compile` |  | Use the prebuilt Library/ScriptAssemblies instead of compiling the scripts first |
+| `--no-compile` |  | Reuse a build of the matching role (scripts compile --server or --client) when available |
 | `--audio` |  | Keep the sound on in headless runs (they are silent by default) |
 | `--fps <N>` |  | Frame pacing: 0 VSync, N FPS cap, -1 unlimited |
 | `--env <KEY=VALUE> …` |  | Environment variable for the game, KEY=VALUE (repeatable) |

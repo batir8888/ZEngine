@@ -15,7 +15,10 @@ use super::{batch, live};
 
 pub fn run(g: &Global, s: &ScriptsCmd, out: &Out) -> CliResult<Report> {
     match s {
-        ScriptsCmd::Compile { platform, strict, check_only } => {
+        ScriptsCmd::Compile { platform, strict, check_only, server, client } => {
+            if *server || *client {
+                return compile_role(g, *server, *strict);
+            }
             let mut params = json!({"platform": platform.name(), "strict": strict});
             if *check_only {
                 params["checkOnly"] = json!(true);
@@ -39,6 +42,36 @@ pub fn run(g: &Global, s: &ScriptsCmd, out: &Out) -> CliResult<Report> {
         ScriptsCmd::Solution => solution(g),
         ScriptsCmd::Exec { method } => batch::scripts_exec(g, method, out),
     }
+}
+
+/// Run Roslyn alone: no editor compilation, import, scene load, or execution of the game's code.
+fn compile_role(g: &Global, server: bool, strict: bool) -> CliResult<Report> {
+    use zengine_script::{
+        HOST_SCRIPT_PLATFORM, ScriptSystem, compile_result_diagnostics, player_script_dir, set_script_role,
+    };
+
+    let root = project::find(g.project.as_deref())?;
+    let mut defines = project::settings(&root)?.scripting_define_list();
+    set_script_role(&mut defines, server);
+    let editor = spawn::find_tool(Tool::Editor, g.editor.as_deref()).ok();
+    let Some(managed) = super::meta::managed_dir(editor.as_deref()) else {
+        return err(Kind::ToolMissing, "Set ZENGINE_MANAGED_DIR to the directory of the editor's ZEngine.dll");
+    };
+    let scripts = ScriptSystem::new();
+    if !scripts.initialize(&managed, &zengine_engine::minimal_native_api()) {
+        return err(Kind::ToolMissing, format!("Could not start the script compiler in {}", managed.display()));
+    }
+    let dir = player_script_dir(&root, server);
+    let result = scripts.compile_project(&root, &dir, HOST_SCRIPT_PLATFORM, &defines);
+    scripts.shutdown();
+    let ok = result.is_ok();
+    let diagnostics = compile_result_diagnostics(&dir, ok, &result.unwrap_or_else(|e| e));
+    let role = if server { "server" } else { "client" };
+    let mut report = zengine_remote::scripts::compile_report(HOST_SCRIPT_PLATFORM, ok, diagnostics, strict)?;
+    report.data["role"] = json!(role);
+    report.data["output"] = json!(dir);
+    report.human.get_or_insert_default().push_str(&format!("\n{role} assemblies in {}", dir.display()));
+    Ok(report)
 }
 
 /// The log entries the code wrote while it ran (`data.logs`) go to stderr like a child's log.

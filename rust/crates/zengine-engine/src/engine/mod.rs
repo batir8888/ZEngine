@@ -7,7 +7,7 @@ mod scene_io;
 mod scripts;
 
 pub use scene_io::LoadedScene;
-pub use scripts::hash_script_sources;
+pub use scripts::{ScriptTarget, hash_script_sources};
 
 use scene_io::SceneOp;
 
@@ -41,8 +41,10 @@ pub struct EngineConfig {
     pub project_root: PathBuf,
     /// Folder with ZEngine.dll; empty = scripting disabled.
     pub managed_dir: PathBuf,
-    /// Editor: compile sources; player: load a prebuilt assembly.
+    /// Compile sources, or load a prebuilt assembly when false.
     pub compile_scripts: bool,
+    /// The editor, server build callbacks, a client, or a dedicated server.
+    pub script_target: ScriptTarget,
     /// Used when `compile_scripts` is false.
     pub prebuilt_assembly: PathBuf,
     /// False: dedicated servers (no audio device, AudioSources stay silent).
@@ -59,6 +61,7 @@ impl Default for EngineConfig {
             project_root: PathBuf::new(),
             managed_dir: PathBuf::new(),
             compile_scripts: true,
+            script_target: ScriptTarget::Editor,
             prebuilt_assembly: PathBuf::new(),
             audio: true,
             graphics: true,
@@ -436,7 +439,7 @@ impl Engine {
 
         if !cfg.managed_dir.as_os_str().is_empty() {
             let api = cfg.native_api.unwrap_or_else(crate::bridge::native_api);
-            self.scripts.set_editor(cfg.compile_scripts);
+            self.scripts.set_editor(self.is_editor());
             self.scripts.set_execution_order(&self.settings.borrow().execution_order);
             progress::report("Starting the .NET runtime", 0.35);
             if !self.scripts.initialize(&cfg.managed_dir, &api) {
@@ -545,7 +548,8 @@ impl Engine {
         self.config.borrow().project_root.clone()
     }
     pub fn is_editor(&self) -> bool {
-        self.config.borrow().compile_scripts
+        let c = self.config.borrow();
+        c.compile_scripts && c.script_target.is_editor()
     }
 
     // ------------------------------------------------------------------ prefs

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use zengine_core::{Json, log, log_error, log_info, log_warn};
-use zengine_engine::{BenchRecorder, Engine, EngineConfig, PlayState, camera_passes, draw_camera_passes};
+use zengine_engine::{BenchRecorder, Engine, EngineConfig, PlayState, ScriptTarget, camera_passes, draw_camera_passes};
 use zengine_math::{DEG2RAD, Mat4, Vec3};
 use zengine_platform::input::CursorLock;
 use zengine_platform::{FrameLimiter, Profiler, WakeSignal, Window, crash, input, os, profile, profiler};
@@ -153,19 +153,27 @@ pub fn managed_dir(exe_dir: &Path) -> PathBuf {
     PathBuf::new()
 }
 
-/// The engine configuration of a player (`graphics` true) or a dedicated server (false: no audio either). Scripts
-/// come from the prebuilt `Library/ScriptAssemblies/Assembly-CSharp.dll`; they are compiled when `--compile` is
-/// given or the assembly is missing. A NativeAOT build has them in its game library (and no compiler). The native
-/// API is left to the engine (the full C# bridge).
+/// Development runs reuse only a successful compilation of the matching role and host OS. The editor's
+/// Library/ScriptAssemblies is never a substitute. Built games use the assemblies inside game.pak.
 pub fn engine_config(args: &Args, exe_dir: &Path, graphics: bool) -> EngineConfig {
-    let prebuilt = args.project.join("Library").join("ScriptAssemblies").join("Assembly-CSharp.dll");
     let managed_dir = managed_dir(exe_dir);
     let aot = zengine_script::aot_library(&managed_dir).is_file();
-    let has_prebuilt = zengine_core::files::is_file(&prebuilt);
+    let server = !graphics;
+    let packaged = aot || cfg!(target_os = "emscripten") || args.project.join("game.pak").is_file();
+    let scripts = if packaged {
+        args.project.join("Library/ScriptAssemblies")
+    } else {
+        zengine_script::player_script_dir(&args.project, server)
+    };
+    let prebuilt = scripts.join("Assembly-CSharp.dll");
+    let compile_scripts = !packaged
+        && (args.compile
+            || zengine_script::player_script_files(&scripts, zengine_script::HOST_SCRIPT_PLATFORM, server).is_err());
     EngineConfig {
         project_root: args.project.clone(),
         managed_dir,
-        compile_scripts: !aot && !cfg!(target_os = "emscripten") && (args.compile || !has_prebuilt),
+        compile_scripts,
+        script_target: if server { ScriptTarget::Server } else { ScriptTarget::Client },
         prebuilt_assembly: prebuilt,
         audio: graphics && !args.no_audio,
         graphics,
