@@ -1,0 +1,4 @@
+interface:
+  display_name: "Мультиплеер ZEngine"
+  short_description: "Сервер, клиент, репликация ECS и сетевая проверка"
+  default_prompt: "Используй $zengine-multiplayer, чтобы разделить клиент и сервер и проверить синхронизацию двух игроков в ZEngine."
