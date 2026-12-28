@@ -745,6 +745,7 @@ struct Submitted {
     list: ID3D12GraphicsCommandList,
     uploads: Vec<UploadChunk>,
     _keep: Vec<Keep>,
+    _blas: Vec<Arc<[ID3D12Resource]>>,
     _textures: Vec<Arc<TextureResource>>,
     _bindless: Vec<Arc<BindlessSlot>>,
     /// The ring's head after the list's last table.
@@ -2067,6 +2068,7 @@ impl Device {
                 list,
                 uploads: Vec::new(),
                 keep: Vec::new(),
+                blas: Vec::new(),
                 textures: Vec::new(),
                 bindless_slots: Vec::new(),
                 pipeline: None,
@@ -2112,6 +2114,7 @@ impl Device {
             list: list.list,
             uploads: list.uploads,
             _keep: list.keep,
+            _blas: list.blas,
             _textures: list.textures,
             _bindless: list.bindless_slots,
             ring_end: list.ring_end,
@@ -2181,6 +2184,7 @@ impl Device {
                         list: list.list,
                         uploads: list.uploads,
                         _keep: list.keep,
+                        _blas: list.blas,
                         _textures: list.textures,
                         _bindless: list.bindless_slots,
                         ring_end: list.ring_end,
@@ -2611,7 +2615,8 @@ pub type Bind<'a> = crate::rhi::Bind<'a, View, Buffer, AccelStructure>;
 /// keeps the bottom level ones its instances point at.
 pub struct AccelStructure {
     resource: ID3D12Resource,
-    _blas: Vec<Arc<AccelStructure>>,
+    // Keep raw resources, not AccelStructures: Submitted lives inside Inner and must not own the device.
+    blas: Option<Arc<[ID3D12Resource]>>,
     _device: Arc<Inner>,
 }
 
@@ -2655,6 +2660,7 @@ pub struct CommandList {
     uploads: Vec<UploadChunk>,
     /// What the recorded commands use, alive until the GPU is done with the list.
     keep: Vec<Keep>,
+    blas: Vec<Arc<[ID3D12Resource]>>,
     textures: Vec<Arc<TextureResource>>,
     bindless_slots: Vec<Arc<BindlessSlot>>,
     pipeline: Option<ID3D12PipelineState>,
@@ -2963,6 +2969,10 @@ impl CommandList {
                 }
                 Bind::Accel(a) => {
                     self.keep.push(Keep::of(a.resource.clone()));
+                    // TLAS descriptors contain GPU addresses, not references to the BLASes.
+                    if let Some(blas) = &a.blas {
+                        self.blas.push(blas.clone());
+                    }
                     [a.address(), 0, 0, u64::MAX]
                 }
             });
@@ -3512,7 +3522,7 @@ impl CommandList {
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
         };
-        self.build_accel(&inputs, Vec::new())
+        self.build_accel(&inputs, None)
     }
 
     /// A top level acceleration structure of `instances`: bottom level structure, row-major 3x4 object-to-world
@@ -3538,13 +3548,13 @@ impl CommandList {
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: address },
         };
-        self.build_accel(&inputs, instances.iter().map(|i| i.0.clone()).collect())
+        self.build_accel(&inputs, Some(instances.iter().map(|i| i.0.resource.clone()).collect()))
     }
 
     fn build_accel(
         &mut self,
         inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
-        blas: Vec<Arc<AccelStructure>>,
+        blas: Option<Arc<[ID3D12Resource]>>,
     ) -> Result<Arc<AccelStructure>, String> {
         let i = self.inner.clone();
         let device: ID3D12Device5 = check("ray tracing device", i.device.cast())?;
@@ -3591,7 +3601,11 @@ impl CommandList {
         }
         self.keep.push(Keep::of(scratch));
         self.keep.push(Keep::of(result.clone()));
-        Ok(Arc::new(AccelStructure { resource: result, _blas: blas, _device: self.inner.clone() }))
+        // The build itself may still be in flight when the caller drops the TLAS.
+        if let Some(resources) = &blas {
+            self.blas.push(resources.clone());
+        }
+        Ok(Arc::new(AccelStructure { resource: result, blas, _device: self.inner.clone() }))
     }
 
     /// Copies `data` into the list's upload memory at an alignment of `align`; the copy's GPU address.

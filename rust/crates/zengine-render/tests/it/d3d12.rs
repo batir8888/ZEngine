@@ -1411,6 +1411,58 @@ fn instance_cull_shadow_distance_and_lod_bias_on_d3d12() {
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
 
+#[test]
+fn recorded_queries_keep_replaced_geometry_until_completion() {
+    if !alone("d3d12::recorded_queries_keep_replaced_geometry_until_completion") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    if !device.ray_queries() {
+        crate::common::skip_or_fail("D3D12 adapter has no inline ray queries");
+        return;
+    }
+    let shader = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<uint> hits : register(u0);
+[numthreads(1,1,1)]
+void cs() {
+    RayDesc ray;
+    ray.Origin = float3(0,0,0);
+    ray.Direction = float3(0,0,1);
+    ray.TMin = 0;
+    ray.TMax = 10;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray);
+    while (q.Proceed()) {}
+    hits[0] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedInstanceID() : 0;
+}
+"#;
+    let (cs, _) = d3d12::compile_ray_kernel(shader, "cs", &[]).unwrap();
+    let compute = device.create_compute_pipeline(&cs).unwrap();
+    let hit = device.create_buffer(4, BufferUsage::STORAGE).unwrap();
+    let readback = device.create_buffer(4, BufferUsage::MAP_READ).unwrap();
+    let mut build = device.command_list().unwrap();
+    let positions = [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]];
+    let blas = build.build_blas(&positions, &[0, 1, 2]).unwrap();
+    let transform = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 5.];
+    let tlas = build.build_tlas(&[(&blas, transform, 42, 255)]).unwrap();
+    device.wait(device.submit(build).unwrap()).unwrap();
+
+    // Evict the previous geometry while a later frame still references it by GPU address.
+    let mut list = device.command_list().unwrap();
+    list.set_pipeline(&compute);
+    list.set_resources(&[Bind::Accel(&tlas)]).unwrap();
+    list.set_storage(&[Bind::Buffer(&hit, BufferRange { offset: 0, size: 4, stride: 4 })]).unwrap();
+    list.dispatch(1, 1, 1);
+    list.copy_buffer(&hit, 0, &readback, 0, 4);
+    drop(tlas);
+    drop(blas);
+    device.submit(list).unwrap();
+    assert_eq!(device.read_buffer(&readback).unwrap(), 42u32.to_le_bytes());
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
 /// Acceleration structures and ray query kernels (inline and `.raytrace`) on the own backend: the ray tracing tests,
 /// which check the hits against the CPU, run there with the debug layer (each asserts no debug message came).
 #[test]

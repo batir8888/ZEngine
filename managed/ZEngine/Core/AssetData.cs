@@ -35,15 +35,43 @@ namespace ZEngine
 
     public sealed class Mesh : AssetObject
     {
-        public float3[] vertices = Array.Empty<float3>();
-        public float3[] normals = Array.Empty<float3>();
-        public float2[] uv = Array.Empty<float2>();
-        public float2[] uv2 = Array.Empty<float2>();
-        public int[] triangles = Array.Empty<int>();
+        // A list setter snapshots its input. Keep capacity across Clear, but never recycle
+        // arrays that scripts can hold or mutate. Materialize those only on direct access.
+        struct Channel<T> where T : unmanaged
+        {
+            T[]? buffer, exposed;
+            int count;
+
+            public readonly ReadOnlySpan<T> Data => exposed != null ? exposed : buffer.AsSpan(0, count);
+            public T[] Values
+            {
+                get => exposed ??= Data.ToArray();
+                set { exposed = value; count = 0; }
+            }
+
+            public void Set(List<T> source)
+            {
+                int n = source.Count;
+                if (n > (buffer?.Length ?? 0))
+                    buffer = new T[Math.Max(n, (buffer?.Length ?? 0) * 2)];
+                CollectionsMarshal.AsSpan(source).CopyTo(buffer);
+                count = n;
+                exposed = null;
+            }
+        }
+
+        Channel<float3> positions, normalData;
+        Channel<float2> uvData, uv2Data;
+        Channel<int> indices;
+        public float3[] vertices { get => positions.Values; set => positions.Values = value; }
+        public float3[] normals { get => normalData.Values; set => normalData.Values = value; }
+        public float2[] uv { get => uvData.Values; set => uvData.Values = value; }
+        public float2[] uv2 { get => uv2Data.Values; set => uv2Data.Values = value; }
+        public int[] triangles { get => indices.Values; set => indices.Values = value; }
         public Bounds bounds;
         internal string runtimeRef = "";
         public string reference => runtimeRef;
-        public int vertexCount => vertices.Length;
+        public int vertexCount => positions.Data.Length;
 
         public void Clear()
         {
@@ -59,6 +87,9 @@ namespace ZEngine
         /// directly to `MeshRenderer.sharedMesh` / `MeshRenderer.mesh` in Play Mode.
         public unsafe string UploadMeshData()
         {
+            ReadOnlySpan<float3> vertices = positions.Data, normals = normalData.Data;
+            ReadOnlySpan<float2> uv = uvData.Data, uv2 = uv2Data.Data;
+            ReadOnlySpan<int> triangles = indices.Data;
             int vc = vertices.Length;
             int ic = triangles.Length;
             if (vc == 0) return runtimeRef;
@@ -81,30 +112,30 @@ namespace ZEngine
                     BitConverter.TryWriteBytes(dst.Slice(8, 4), flags);
                     off = 12;
                 }
-                ReadOnlySpan<byte> vBytes = MemoryMarshal.AsBytes(vertices.AsSpan());
+                ReadOnlySpan<byte> vBytes = MemoryMarshal.AsBytes(vertices);
                 vBytes.CopyTo(dst.Slice(off));
                 off += vBytes.Length;
                 if (hasN)
                 {
-                    ReadOnlySpan<byte> nBytes = MemoryMarshal.AsBytes(normals.AsSpan());
+                    ReadOnlySpan<byte> nBytes = MemoryMarshal.AsBytes(normals);
                     nBytes.CopyTo(dst.Slice(off));
                     off += nBytes.Length;
                 }
                 if (hasUv)
                 {
-                    ReadOnlySpan<byte> uvBytes = MemoryMarshal.AsBytes(uv.AsSpan());
+                    ReadOnlySpan<byte> uvBytes = MemoryMarshal.AsBytes(uv);
                     uvBytes.CopyTo(dst.Slice(off));
                     off += uvBytes.Length;
                 }
                 if (hasUv2)
                 {
-                    ReadOnlySpan<byte> uv2Bytes = MemoryMarshal.AsBytes(uv2.AsSpan());
+                    ReadOnlySpan<byte> uv2Bytes = MemoryMarshal.AsBytes(uv2);
                     uv2Bytes.CopyTo(dst.Slice(off));
                     off += uv2Bytes.Length;
                 }
                 if (ic > 0)
                 {
-                    ReadOnlySpan<byte> iBytes = MemoryMarshal.AsBytes(triangles.AsSpan());
+                    ReadOnlySpan<byte> iBytes = MemoryMarshal.AsBytes(triangles);
                     iBytes.CopyTo(dst.Slice(off));
                 }
 
@@ -116,16 +147,22 @@ namespace ZEngine
                     byte* s2 = stackalloc byte[256];
                     string meshName = name ?? "";
                     int n;
+                    bool refFits = Native.TryUtf8(runtimeRef, new Span<byte>(s1, 128));
                     fixed (byte* inPtr = buf)
                     {
-                        if (Native.TryUtf8(runtimeRef, new Span<byte>(s1, 128)) && Native.TryUtf8(meshName, new Span<byte>(s2, 256)))
+                        if (refFits && Native.TryUtf8(meshName, new Span<byte>(s2, 256)))
                             n = Native.Api.BinaryOp(1, s1, s2, inPtr, totalBytes, outBuf, 128);
                         else
                             fixed (byte* p1 = Native.Utf8(runtimeRef))
                             fixed (byte* p2 = Native.Utf8(meshName))
                                 n = Native.Api.BinaryOp(1, p1, p2, inPtr, totalBytes, outBuf, 128);
                     }
-                    res = n > 0 ? System.Text.Encoding.UTF8.GetString(outBuf, Math.Min(n, 127)) : "";
+                    // Updates normally return the existing ASCII mesh:<id> unchanged.
+                    if (n <= 0 || (refFits && n < 128 && n == runtimeRef.Length &&
+                        new ReadOnlySpan<byte>(outBuf, n).SequenceEqual(new ReadOnlySpan<byte>(s1, n))))
+                        res = runtimeRef;
+                    else
+                        res = System.Text.Encoding.UTF8.GetString(outBuf, Math.Min(n, 127));
                 }
                 else
                 {
@@ -154,19 +191,21 @@ namespace ZEngine
             }
         }
 
-        public void SetVertices(List<float3> v) => vertices = v.ToArray();
-        public void SetNormals(List<float3> n) => normals = n.ToArray();
+        public void SetVertices(List<float3> v) => positions.Set(v);
+        public void SetNormals(List<float3> n) => normalData.Set(n);
         public void SetUVs(int channel, List<float2> u)
         {
-            if (channel == 0) uv = u.ToArray();
-            else if (channel == 1) uv2 = u.ToArray();
+            if (channel == 0) uvData.Set(u);
+            else if (channel == 1) uv2Data.Set(u);
         }
         public void SetTriangles(int[] t, int submesh) => triangles = t;
-        public void SetTriangles(List<int> t, int submesh) => triangles = t.ToArray();
+        public void SetTriangles(List<int> t, int submesh) => indices.Set(t);
 
         // Smooth normals: the face normals around each vertex, area weighted.
         public void RecalculateNormals()
         {
+            ReadOnlySpan<float3> vertices = positions.Data;
+            ReadOnlySpan<int> triangles = indices.Data;
             var n = new float3[vertices.Length];
             for (int i = 0; i + 2 < triangles.Length; i += 3)
             {
@@ -181,6 +220,7 @@ namespace ZEngine
 
         public void RecalculateBounds()
         {
+            ReadOnlySpan<float3> vertices = positions.Data;
             if (vertices.Length == 0)
             {
                 bounds = default;

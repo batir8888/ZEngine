@@ -3,6 +3,7 @@
 //! `radiance_cascades.hlsl`. Rays go through a tree per mesh, kept for as long as the mesh is used, under a tree over
 //! the instances, made again whenever objects change (split in the middle along the longest side, as on the CPU).
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -44,7 +45,7 @@ const INSTANCE_ID: u64 = 1 << 63;
 const CUSTOM_INSTANCE_ID: u64 = 1 << 62;
 /// Triangles of a mesh at most (larger ones are left out).
 const MAX_TRIANGLES: usize = 4_000_000;
-/// Triangles the pools keep for meshes no longer used before they are made again from those in use.
+/// Last resort for fragmentation when even coalesced holes cannot fit the incoming meshes.
 const SPARE_TRIANGLES: usize = 1_000_000;
 
 /// The entry points of [`kernel_source`].
@@ -155,12 +156,52 @@ struct PooledMesh {
     _mesh: Arc<Mesh>,
     /// Its root in the node pool.
     root: u32,
+    nodes: usize,
     /// Its first triangle in `tris`, and triangle indices reordered into BVH leaf order for compact BLAS builds.
     first_tri: u32,
     blas_indices: Vec<u32>,
     /// In its own space.
     bounds: Aabb,
     triangles: usize,
+}
+
+/// Absolute offsets in the BVHs must stay stable for all surviving meshes. Reuse holes
+/// independently in each pool, since node and triangle counts need not grow together.
+#[derive(Default)]
+pub(crate) struct MeshSlots {
+    free: Vec<Range<usize>>,
+    pub(crate) patches: Vec<Range<usize>>,
+}
+
+impl MeshSlots {
+    fn coalesce(&mut self) {
+        self.free.sort_unstable_by_key(|r| r.start);
+        self.free.dedup_by(|next, prev| {
+            if prev.end == next.start {
+                prev.end = next.end;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn allocate<T: Zeroable>(&mut self, pool: &mut Vec<T>, count: usize) -> usize {
+        let best = self.free.iter().enumerate().filter(|(_, r)| r.len() >= count).min_by_key(|(_, r)| r.len());
+        if let Some((i, r)) = best {
+            let start = r.start;
+            self.free[i].start += count;
+            if self.free[i].is_empty() {
+                self.free.swap_remove(i);
+            }
+            self.patches.push(start..start + count);
+            start
+        } else {
+            let start = pool.len();
+            pool.resize_with(start + count, T::zeroed);
+            start
+        }
+    }
 }
 
 /// A map in the pools: where its texels start and its average colour, or None when it has no pixels here.
@@ -171,9 +212,12 @@ type PooledTile = (Arc<Texture>, Option<(u32, Rgb)>);
 pub(crate) struct RcScene {
     meshes: FastMap<usize, PooledMesh>,
     tiles: FastMap<usize, PooledTile>,
-    /// Pools that only grow but when they are made again: the GPU copies what came since it looked last.
+    /// Upload appended data and patches to recycled ranges since the last GPU update.
     pub(crate) nodes: Vec<GpuNode>,
     pub(crate) tris: Vec<GpuTri>,
+    pub(crate) node_slots: MeshSlots,
+    pub(crate) tri_slots: MeshSlots,
+    pub(crate) retired_roots: Vec<u32>,
     /// Offset into `texels`, width, height.
     pub(crate) tile_info: Vec<[u32; 4]>,
     pub(crate) texels: Vec<[f32; 4]>,
@@ -242,12 +286,14 @@ impl RcScene {
         let mut dirty_existing: Vec<usize> = Vec::new();
         let mut kept = 0usize;
         let mut added = 0usize;
+        let mut mesh_replaced = false;
         for (new_idx, o) in objects.iter().enumerate() {
             if let Some(&old_idx) = self.obj_index.get(&o.id) {
                 self.seen_gen[old_idx] = stamp;
                 kept += 1;
                 let b = &self.objects[old_idx];
                 if !same(b, o) || self.proxy_ids.contains(&o.id) != proxy_ids.contains(&o.id) {
+                    mesh_replaced |= !Arc::ptr_eq(&b.mesh, &o.mesh);
                     changed.push(bounds_of(b));
                     changed.push(bounds_of(o));
                     dirty_existing.push(new_idx);
@@ -268,6 +314,9 @@ impl RcScene {
         changed.retain(|b| b.is_valid());
         if changed.is_empty() && added == 0 && removed == 0 && self.placed > 0 {
             return changed;
+        }
+        if removed > 0 || mesh_replaced {
+            self.retire_meshes(&objects);
         }
         // Incremental bottom-up TLAS BVH refit when the object set is unchanged and only a subset moved/edited.
         let refit_limit = (self.instances.len() / 4).max(64);
@@ -424,18 +473,20 @@ impl RcScene {
         let corners = mesh.indices.as_chunks::<3>().0;
         let bvh =
             Bvh::new(corners.iter().map(|t| Triangle { p: t.map(|i| mesh.vertices[i as usize].position) }).collect());
-        let (node_base, tri_base) = (self.nodes.len() as u32, self.tris.len() as u32);
-        for n in bvh.nodes() {
+        let nodes = bvh.nodes().len();
+        let node_base = self.node_slots.allocate(&mut self.nodes, nodes) as u32;
+        let tri_base = self.tri_slots.allocate(&mut self.tris, triangles) as u32;
+        for (dst, n) in self.nodes[node_base as usize..].iter_mut().zip(bvh.nodes()) {
             let first = if n.count > 0 { tri_base + n.first } else { node_base + n.first };
-            self.nodes.push(GpuNode { lo: v3(n.bounds.min), first, hi: v3(n.bounds.max), count: n.count });
+            *dst = GpuNode { lo: v3(n.bounds.min), first, hi: v3(n.bounds.max), count: n.count };
         }
         let mut blas_indices = Vec::with_capacity(triangles * 3);
-        for &i in bvh.order() {
+        for (dst, &i) in self.tris[tri_base as usize..].iter_mut().zip(bvh.order()) {
             let tri = corners[i as usize];
             blas_indices.extend_from_slice(&tri);
             let v = tri.map(|k| &mesh.vertices[k as usize]);
             let [p0, p1, p2] = [v[0].position, v[1].position, v[2].position];
-            self.tris.push(GpuTri {
+            *dst = GpuTri {
                 p0: v3(p0),
                 n0: pack_normal(v[0].normal),
                 e1: v3(p1 - p0),
@@ -445,12 +496,20 @@ impl RcScene {
                 uv01: [v[0].uv.x, v[0].uv.y, v[1].uv.x, v[1].uv.y],
                 uv2: [v[2].uv.x, v[2].uv.y],
                 pad: [0; 2],
-            });
+            };
         }
         let bounds = bvh.bounds();
         self.meshes.insert(
             key,
-            PooledMesh { _mesh: mesh.clone(), root: node_base, first_tri: tri_base, blas_indices, bounds, triangles },
+            PooledMesh {
+                _mesh: mesh.clone(),
+                root: node_base,
+                nodes,
+                first_tri: tri_base,
+                blas_indices,
+                bounds,
+                triangles,
+            },
         );
         Some((node_base, tri_base, bounds))
     }
@@ -472,17 +531,33 @@ impl RcScene {
         pooled
     }
 
-    /// Makes the pools again from the meshes and maps in use when the others take too much room.
+    fn retire_meshes(&mut self, objects: &[RtObject]) {
+        let live: FastSet<_> = objects.iter().map(|o| Arc::as_ptr(&o.mesh) as usize).collect();
+        self.meshes.retain(|key, m| {
+            if live.contains(key) {
+                return true;
+            }
+            let (n, t) = (m.root as usize, m.first_tri as usize);
+            self.node_slots.free.push(n..n + m.nodes);
+            self.tri_slots.free.push(t..t + m.triangles);
+            self.retired_roots.push(m.root);
+            false
+        });
+        self.node_slots.coalesce();
+        self.tri_slots.coalesce();
+    }
+
     fn compact(&mut self) {
-        let used: FastMap<usize, ()> = self.objects.iter().map(|o| (Arc::as_ptr(&o.mesh) as usize, ())).collect();
-        let used_tris: usize = self.meshes.iter().filter(|(k, _)| used.contains_key(k)).map(|(_, m)| m.triangles).sum();
-        if self.tris.len() <= used_tris + SPARE_TRIANGLES {
+        if self.tri_slots.free.iter().map(Range::len).sum::<usize>() <= SPARE_TRIANGLES {
             return;
         }
         self.meshes.clear();
         self.tiles.clear();
         self.nodes.clear();
         self.tris.clear();
+        self.node_slots = MeshSlots::default();
+        self.tri_slots = MeshSlots::default();
+        self.retired_roots.clear();
         self.tile_info.clear();
         self.texels.clear();
         self.pools += 1;
@@ -842,4 +917,73 @@ pub(crate) fn corner_around(camera: Vec3, spacing: f32) -> [i32; 3] {
 /// Whether `camera` has left the middle of a grid at `corner` by more than `slack` probes.
 pub(crate) fn left_centre(corner: [i32; 3], camera: Vec3, spacing: f32, slack: f32) -> bool {
     (0..3).any(|a| (camera[a] / spacing - (corner[a] + COUNTS[a] as i32 / 2) as f32).abs() > slack)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zengine_assets::create_builtin_mesh;
+    use zengine_math::Mat4;
+
+    fn object(id: u64, mesh: &Arc<Mesh>) -> RtObject {
+        RtObject {
+            id,
+            mesh: mesh.clone(),
+            material: None,
+            albedo_map: None,
+            emission_map: None,
+            tint: Color::WHITE,
+            world: Mat4::IDENTITY,
+        }
+    }
+
+    #[test]
+    fn replacements_patch_only_retired_geometry_across_refits_and_rebuilds() {
+        let mut scene = RcScene::default();
+        let mut quad = create_builtin_mesh("Quad").unwrap();
+        let shared = Arc::new(quad.clone());
+        scene.set_objects(vec![object(1, &shared), object(2, &shared)]);
+        let root = scene.instances[0].root;
+        for i in 1..=200 {
+            quad.vertices[0].position.x = -(i as f32);
+            quad.recalculate_bounds();
+            scene.set_objects(vec![object(1, &Arc::new(quad.clone())), object(2, &shared)]);
+            assert_eq!(scene.tris.len(), 4);
+            assert_eq!(scene.pools, 0);
+            assert_eq!(scene.instances[scene.inst_index[&2]].root, root);
+            let replaced = scene.instances[scene.inst_index[&1]].root;
+            assert_ne!(root, replaced);
+            assert_eq!(scene.mesh_blas_geometry(replaced).unwrap().0[0][0], -(i as f32));
+            if i > 1 {
+                assert_eq!(scene.retired_roots, [replaced]);
+                assert_eq!(scene.tri_slots.patches.len(), 1);
+                assert_eq!(scene.tri_slots.patches[0], 2..4);
+                assert_eq!(scene.node_slots.patches.len(), 1);
+            }
+            scene.retired_roots.clear();
+            scene.tri_slots.patches.clear();
+            scene.node_slots.patches.clear();
+        }
+    }
+
+    #[test]
+    fn adjacent_holes_accept_a_larger_mesh_without_moving_survivors() {
+        let mut scene = RcScene::default();
+        let quad = create_builtin_mesh("Quad").unwrap();
+        let keep = Arc::new(quad.clone());
+        scene.set_objects(vec![
+            object(1, &Arc::new(quad.clone())),
+            object(2, &Arc::new(quad.clone())),
+            object(3, &keep),
+        ]);
+        let root = scene.instances[scene.inst_index[&3]].root;
+        let mut larger = quad.clone();
+        larger.indices.extend_from_slice(&quad.indices);
+        scene.set_objects(vec![object(3, &keep), object(4, &Arc::new(larger))]);
+        assert_eq!(scene.instances[scene.inst_index[&3]].root, root);
+        assert_eq!(scene.tris.len(), 6);
+        assert_eq!(scene.tri_slots.patches.len(), 1);
+        assert_eq!(scene.tri_slots.patches[0], 0..4);
+        assert_eq!(scene.retired_roots.len(), 2);
+    }
 }

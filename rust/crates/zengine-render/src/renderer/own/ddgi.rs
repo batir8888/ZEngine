@@ -273,6 +273,22 @@ impl<B: OwnBackend> Grown<B> {
         )
     }
 
+    fn patch<T: bytemuck::Pod>(
+        &self,
+        list: &mut B::CommandList,
+        items: &[T],
+        patches: &mut Vec<std::ops::Range<usize>>,
+        written: usize,
+    ) -> Result<(), String> {
+        for r in patches.iter() {
+            if r.start < written {
+                self.write_at(list, r.start, &items[r.start..r.end.min(written)])?;
+            }
+        }
+        patches.clear();
+        Ok(())
+    }
+
     fn upload<T: bytemuck::Pod>(
         &mut self,
         device: &B::Device,
@@ -461,7 +477,7 @@ impl<B: OwnBackend> SceneRays<B> {
     }
 
     fn upload(&mut self, device: &B::Device, list: &mut B::CommandList, want_tlas: bool) -> Result<(), String> {
-        use crate::renderer::rc_scene::GpuNode;
+        use crate::renderer::rc_scene::{GpuNode, GpuTri};
         if self.pending.is_some() {
             if self.sky_dirty && self.texels.view.is_some() {
                 self.texels.upload_sky(list, &self.sky_texels)?;
@@ -469,7 +485,13 @@ impl<B: OwnBackend> SceneRays<B> {
             }
             return Ok(());
         }
-        let d = &self.data;
+        let d = &mut self.data;
+        // A recycled root can describe entirely different geometry, even with the same opacity.
+        // Submitted TLASes retain their own references until the GPU has finished with them.
+        for root in d.retired_roots.drain(..) {
+            self.blas_cache.remove(&(root, true));
+            self.blas_cache.remove(&(root, false));
+        }
         let rebuilt = self.pools != d.pools;
         if rebuilt {
             self.blas_cache.clear();
@@ -482,10 +504,16 @@ impl<B: OwnBackend> SceneRays<B> {
             (self.nodes.written, self.tris.written, self.tile_info.written, self.texels.written)
         };
         let top_changed = self.placed != d.placed || self.top_nodes != d.top.len() as u32;
-        if rebuilt || from_n < d.nodes.len() || top_changed || self.nodes.buffer.is_none() {
+        if rebuilt
+            || from_n < d.nodes.len()
+            || !d.node_slots.patches.is_empty()
+            || top_changed
+            || self.nodes.buffer.is_none()
+        {
             let need_nodes = d.nodes.len() + d.top.len();
             let grown = self.nodes.ensure_capacity::<GpuNode>(device, need_nodes, 64)?;
             let start_n = if grown || rebuilt { 0 } else { from_n };
+            self.nodes.patch(list, &d.nodes, &mut d.node_slots.patches, start_n)?;
             if start_n < d.nodes.len() {
                 self.nodes.write_at(list, start_n, &d.nodes[start_n..])?;
             }
@@ -496,7 +524,11 @@ impl<B: OwnBackend> SceneRays<B> {
             self.top_offset = d.nodes.len() as u32;
             self.top_nodes = d.top.len() as u32;
         }
-        self.tris.upload(device, list, &d.tris, from_t)?;
+        let grown = self.tris.ensure_capacity::<GpuTri>(device, d.tris.len(), 64)?;
+        let start_t = if grown { 0 } else { from_t };
+        self.tris.patch(list, &d.tris, &mut d.tri_slots.patches, start_t)?;
+        self.tris.write_at(list, start_t, &d.tris[start_t..])?;
+        self.tris.written = d.tris.len();
         self.tile_info.upload(device, list, &d.tile_info, from_ti)?;
 
         let total_texels = SKY_TEXELS + d.texels.len();
@@ -999,7 +1031,9 @@ impl<B: OwnBackend> Ddgi<B> {
         }
         let want_tlas = self.kernels.as_ref().is_some_and(|k| k.backend == Gi3dBackendKind::RayQuery);
         let (upload_lights, renew_light) = rays.set_light(rt_lights(lights), &sky);
+        let upload_start = std::time::Instant::now();
         rays.upload(device, list, want_tlas)?;
+        crate::capture::cpu_track("CPU.Probes.Upload", upload_start);
         if rays.tlas_failed && self.bvh_fallback.is_none() {
             self.bvh_fallback = Kernels::new(device, Gi3dBackendKind::ProxyBvh).ok();
         }
