@@ -1308,6 +1308,113 @@ fn octahedral_impostor_faces_each_view_and_uses_the_baked_tile() {
 }
 
 #[test]
+fn instanced_meshlets_preserve_lod_and_occlusion() {
+    use zengine_render::GeometryMode::{Auto, Compute, MeshShader, Standard, VulkanDgc};
+    use zengine_render::PipelineRendererKind::{Deferred, Forward};
+    use zengine_scene::InstanceLod;
+    if !crate::common::alone_with(
+        "draw_list::instanced_meshlets_preserve_lod_and_occlusion",
+        &[("ZENGINE_MESHLETS", "auto".as_ref()), ("ZENGINE_DGC", "0".as_ref())],
+    ) {
+        return;
+    }
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut vp = view(None, -1);
+    let mut rt = r.create_render_target(192, 192);
+    // Two nonempty LODs, a partial amplification group and many rejected instances.
+    let mut matrices = vec![Mat4::from_translation(Vec3::new(0., 500., 0.)); 1025];
+    for (i, world) in matrices.iter_mut().take(177).enumerate() {
+        let d = if i % 2 == 0 { 5. } else { 14. };
+        let pos = Vec3::new((i % 15) as f32 - 7., (i / 15) as f32 - 5.5, 0.) * (d / 12.);
+        *world = Mat4::trs(pos + Vec3::new(0., 0., d - 5.), zengine_math::Quat::IDENTITY, Vec3::ONE * (d / 16.));
+    }
+    s.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Default".into(),
+        matrices,
+        lods: vec![
+            InstanceLod {
+                mesh: "builtin:Cube".into(),
+                material: "builtin:Red".into(),
+                max_distance: 10.,
+                ..Default::default()
+            },
+            InstanceLod {
+                mesh: "builtin:Sphere".into(),
+                material: "builtin:Green".into(),
+                max_distance: 24.,
+                ..Default::default()
+            },
+        ],
+        cast_shadows: false,
+        receive_shadows: false,
+        ..Default::default()
+    }]);
+    let (wall, _) = cube(&mut s, -1., "builtin:Blue");
+    s.transform_mut(wall).local_position.z = -2.;
+    s.transform_mut(wall).local_scale = Vec3::new(1.95, 4., 0.15);
+    vp.config.occlusion_min_triangles = 0;
+    for (kind, split) in [(Forward, false), (Deferred, true)] {
+        vp.config.renderer_kind = kind;
+        vp.occlusion_culling = split;
+        let mut baseline = None;
+        for mode in [Standard, Compute, MeshShader, VulkanDgc, Auto] {
+            vp.history += 1;
+            vp.config.geometry_mode = mode;
+            let mut snapshots = Vec::new();
+            let mut tracks = FastSet::default();
+            let mut gbuffer = false;
+            for x in [-1., -1., -20.] {
+                s.transform_mut(wall).local_position.x = x;
+                r.render_scene(&mut db, &mut s, &vp, &mut rt);
+                for (name, _) in r.collect_gpu_timings(true) {
+                    gbuffer |= name == "GPU.GBuffer";
+                    if name.starts_with("GPU.Meshlets.") {
+                        tracks.insert(name);
+                    }
+                }
+                snapshots.push(r.readback_rgba(&rt).unwrap());
+            }
+            eprintln!("{kind:?} {mode:?} -> {tracks:?}");
+            if r.gpu_timing_available() && r.compute_shaders() {
+                assert_eq!(gbuffer, kind == Deferred);
+                match mode {
+                    Standard | Auto => assert!(tracks.is_empty()),
+                    Compute | VulkanDgc => assert!(tracks.contains("GPU.Meshlets.Compute")),
+                    MeshShader => {
+                        assert!(tracks.contains("GPU.Meshlets.MeshShader") || tracks.contains("GPU.Meshlets.Compute"))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            for channel in [0, 1] {
+                assert!(
+                    snapshots[2]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| p[channel] > 80 && p[channel] > p[1 - channel].saturating_add(32))
+                        .count()
+                        > 200
+                );
+            }
+            let reference = baseline.get_or_insert_with(|| snapshots.clone());
+            for (frame, (image, expected)) in snapshots.iter().zip(reference.iter()).enumerate() {
+                // Forward writes directly to sRGB. Deferred resolves through the HDR post pass,
+                // which varies by up to two output levels between frames even with Auto.
+                let tolerance = if kind == Deferred { 2 } else { 0 };
+                let max_err = image.iter().zip(expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(max_err <= tolerance, "{kind:?} {mode:?} frame {frame}: max error {max_err}");
+            }
+        }
+    }
+    let messages = r.debug_messages();
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+#[test]
 fn work_graph_lod_materials_and_current_depth() {
     use zengine_scene::InstanceLod;
     if !crate::common::alone_with(

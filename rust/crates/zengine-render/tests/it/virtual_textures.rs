@@ -164,13 +164,7 @@ fn builds_precompile_virtual_texture_shaders_both_ways() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     // One variant of Virtual.shader plus the always-precompiled builtin:TerrainSplat (1 variant: 5 SPIR-V + 4 DXIL).
     assert_eq!(report.variants, 2);
-    let builtin = zengine_render::renderer::BUILTIN_STAGES.len()
-        + zengine_render::renderer::BUILTIN_BINDLESS_STAGES.len()
-        + zengine_render::renderer::BUILTIN_NATIVE_STAGES.len()
-        + zengine_render::renderer::culling_kernels().len()
-        + zengine_render::renderer::cascade_kernels().count()
-        + 4 // Deferred lighting, meshlet culling and two native MSAA stages
-        + zengine_render::renderer::fsr3_kernels().len();
+    let builtin = crate::precompile::native_stages();
     // Both sets of native stages, plus DDGI and ReSTIR kernels in three formats.
     assert_eq!(report.files.len(), builtin + 2 * 3 + 5 + 1 + builtin + 2 * 2 + 4 + crate::precompile::RAY_KERNELS * 3);
 }

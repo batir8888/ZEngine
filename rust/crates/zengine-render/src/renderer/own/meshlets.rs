@@ -126,6 +126,17 @@ pub(super) struct Clusters<B: OwnBackend> {
     pub(super) count: u32,
 }
 
+// Split small meshes across several spans for parallelism and DGC. A large
+// mesh already has enough clusters. The dispatch never exceeds 65535 groups.
+fn slices(count: u32) -> u32 {
+    (64 / count).max(1)
+}
+
+pub(super) enum Input<'a, B: OwnBackend> {
+    Single(&'a Mat4),
+    Batch { visible: &'a B::Buffer, args: &'a B::Buffer, offset: u64, total: u32 },
+}
+
 impl<B: OwnBackend> Clusters<B> {
     /// The mode may change after the mesh was uploaded. Defer cluster allocation until first use
     /// and add the local remap on demand when switching from compute or a graph to mesh shaders.
@@ -175,7 +186,7 @@ impl<B: OwnBackend> Clusters<B> {
             } else {
                 OnceLock::from(upload(bytemuck::cast_slice(indices))?)
             },
-            args: device.create_buffer(count as u64 * 20, BufferUsage::INDIRECT | BufferUsage::STORAGE)?,
+            args: device.create_buffer(u64::from(count.max(64)) * 20, BufferUsage::INDIRECT | BufferUsage::STORAGE)?,
             count,
         })
     }
@@ -213,7 +224,7 @@ pub(crate) trait Native {
         unreachable!("only a native graph produces counted draws")
     }
 
-    fn native_clusters(_device: &Self::Device, _graph: bool) -> Result<Option<Record<Self>>, String>
+    fn native_clusters(_device: &Self::Device, _graph: bool, _batch: bool) -> Result<Option<Record<Self>>, String>
     where
         Self: OwnBackend + Sized,
     {
@@ -232,7 +243,11 @@ impl Native for own_backend::D3d12 {
     ) {
         list.draw_indexed_counted(args, offset, counter, capacity);
     }
-    fn native_clusters(device: &crate::d3d12::Device, graph: bool) -> Result<Option<Record<Self>>, String> {
+    fn native_clusters(
+        device: &crate::d3d12::Device,
+        graph: bool,
+        batch: bool,
+    ) -> Result<Option<Record<Self>>, String> {
         let source = if graph {
             concat!(
                 include_str!("../../../shaders/instance_lod.hlsl"),
@@ -244,7 +259,9 @@ impl Native for own_backend::D3d12 {
         } else {
             SOURCE
         };
-        Ok(device.meshlet_program(source, graph)?.map(|program| {
+        let program =
+            if batch { device.instanced_meshlet_program(source)? } else { device.meshlet_program(source, graph)? };
+        Ok(program.map(|program| {
             let record: Record<Self> =
                 Box::new(move |list, cb, resources, output, count| program.record(list, cb, resources, output, count));
             record
@@ -267,23 +284,37 @@ pub(super) struct Passes<B: OwnBackend> {
     mesh: OnceLock<Option<Pass<B>>>,
     graph: OnceLock<Option<Pass<B>>>,
     compute: OnceLock<Option<Pass<B>>>,
+    batch_mesh: OnceLock<Option<Pass<B>>>,
+    batch_compute: OnceLock<Option<Pass<B>>>,
 }
 
 impl<B: OwnBackend> Default for Passes<B> {
     fn default() -> Self {
-        Self { mesh: OnceLock::new(), graph: OnceLock::new(), compute: OnceLock::new() }
+        Self {
+            mesh: OnceLock::new(),
+            graph: OnceLock::new(),
+            compute: OnceLock::new(),
+            batch_mesh: OnceLock::new(),
+            batch_compute: OnceLock::new(),
+        }
     }
 }
 
 impl<B: OwnBackend> Passes<B> {
-    pub(super) fn select(&self, device: &B::Device, mode: GeometryMode) -> Option<&Pass<B>> {
+    pub(super) fn select(&self, device: &B::Device, mode: GeometryMode, batch: bool) -> Option<&Pass<B>> {
         let graph = mode == GeometryMode::WorkGraph;
         if mode == GeometryMode::Standard {
             return None;
         }
         if matches!(mode, GeometryMode::Auto | GeometryMode::MeshShader | GeometryMode::WorkGraph) {
-            let slot = if graph { &self.graph } else { &self.mesh };
-            let native = slot.get_or_init(|| match B::native_clusters(device, graph) {
+            let slot = if graph {
+                &self.graph
+            } else if batch {
+                &self.batch_mesh
+            } else {
+                &self.mesh
+            };
+            let native = slot.get_or_init(|| match B::native_clusters(device, graph, batch) {
                 Ok(Some(record)) => {
                     let pass = Pass::Native(record, !graph);
                     zengine_core::log_info!("Geometry pipeline: {}", pass.track());
@@ -302,10 +333,13 @@ impl<B: OwnBackend> Passes<B> {
         if mode == GeometryMode::Auto && !device.supports_indirect_first_instance() {
             return None;
         }
-        self.compute
+        let compute = if batch { &self.batch_compute } else { &self.compute };
+        compute
             .get_or_init(|| {
                 #[cfg(not(target_os = "emscripten"))]
-                match B::compile_stage(SOURCE, "CSCullClusters", Stage::Compute, &[])
+                let defines = if batch { vec!["INSTANCE_BATCH=1".to_string()] } else { Vec::new() };
+                #[cfg(not(target_os = "emscripten"))]
+                match B::compile_stage(SOURCE, "CSCullClusters", Stage::Compute, &defines)
                     .and_then(|(code, _)| device.create_compute_pipeline(&code))
                 {
                     Ok(p) => return Some(Pass::Compute(p)),
@@ -361,43 +395,62 @@ impl<B: OwnBackend> Pass<B> {
         record(list, bytemuck::bytes_of(params), &resources, buffer::<B>(args, 4), params.batch.cull.count)
     }
 
-    /// True for mesh shaders. Otherwise the caller consumes the generated indexed draws.
+    /// Returns the number of generated indexed draws. Mesh shaders draw immediately.
     pub(super) fn draw(
         &self,
         list: &mut B::CommandList,
         c: &Clusters<B>,
         vb: &B::Buffer,
         base: u32,
-        world: &Mat4,
+        input: Input<'_, B>,
         view: &Mat4,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<u32>, String> {
         let mut params = [0u32; 36];
-        params[..16].copy_from_slice(bytemuck::cast_slice(&crate::cb::mat(world)));
+        let mut batch = SmallVec::<[OwnBind<'_, B>; 2]>::new();
+        let mut groups = c.count;
+        match input {
+            Input::Single(world) => params[..16].copy_from_slice(bytemuck::cast_slice(&crate::cb::mat(world))),
+            Input::Batch { visible, args, offset, total } => {
+                let stride = std::mem::size_of::<crate::cb::InstanceData>() as u32;
+                batch.push(buffer::<B>(visible, stride));
+                batch.push(buffer::<B>(args, 4));
+                params[34] = (offset / 4) as u32;
+                params[35] = slices(c.count);
+                groups = if self.local() { total.div_ceil(32) } else { c.count * params[35] };
+            }
+        }
         params[16..32].copy_from_slice(bytemuck::cast_slice(&crate::cb::mat(view)));
         params[32] = c.count;
         params[33] = base;
         let cb = bytemuck::cast_slice(&params);
         fn buffer<B: OwnBackend>(b: &B::Buffer, stride: u32) -> OwnBind<'_, B> {
-            Bind::Buffer(b, BufferRange { offset: 0, size: b.size(), stride })
+            Bind::Buffer(b, BufferRange { offset: 0, size: b.size() / u64::from(stride) * u64::from(stride), stride })
         }
         let head = buffer::<B>(&c.headers, std::mem::size_of::<Cluster>() as u32);
         let output = buffer::<B>(&c.args, 20);
         match self {
             Self::Native(record, true) => {
                 let indices = buffer::<B>(c.indices.get().expect("mesh shader remap"), 4);
-                record(list, cb, &[head, indices, buffer::<B>(vb, 16)], output, c.count)?;
-                Ok(true)
+                let mut resources = SmallVec::<[OwnBind<'_, B>; 5]>::new();
+                resources.extend([head, indices, buffer::<B>(vb, 16)]);
+                resources.extend(batch);
+                record(list, cb, &resources, output, groups)?;
+                Ok(None)
             }
             Self::Native(_, false) => unreachable!("graph draws are dispatched per batch"),
             #[cfg(not(target_os = "emscripten"))]
             Self::Compute(pipeline) => {
                 list.set_pipeline(pipeline);
                 list.set_constants(3, cb)?;
-                list.set_resources(&[head])?;
+                let dispatch = if batch.is_empty() { groups.div_ceil(64) } else { groups };
+                let mut resources = SmallVec::<[OwnBind<'_, B>; 3]>::new();
+                resources.push(head);
+                resources.extend(batch);
+                list.set_resources(&resources)?;
                 list.set_storage(&[output])?;
-                list.dispatch(c.count.div_ceil(64), 1, 1);
+                list.dispatch(dispatch, 1, 1);
                 list.bind_for_draws();
-                Ok(false)
+                Ok(Some(groups))
             }
         }
     }
@@ -443,7 +496,7 @@ mod tests {
             * Mat4::perspective_fov_lh(60.0_f32.to_radians(), 1., 0.1, 100.).to_reversed_z();
         let (code, _) = D3d12::compile_stage(SOURCE, "CSCullClusters", Stage::Compute, &[]).unwrap();
         let pass = Pass::<D3d12>::Compute(device.create_compute_pipeline(&code).unwrap());
-        pass.draw(&mut list, &clusters, &clusters.headers, 0, &Mat4::IDENTITY, &view).unwrap();
+        pass.draw(&mut list, &clusters, &clusters.headers, 0, Input::Single(&Mat4::IDENTITY), &view).unwrap();
         list.copy_buffer(&clusters.args, 0, &read, 0, bytes);
         let fence = device.submit(list).unwrap();
         device.wait(fence).unwrap();
@@ -462,7 +515,7 @@ mod tests {
         assert!((1..131072).contains(&triangles));
         eprintln!("{}: {triangles}/131072 triangles in {} clusters", pass.track(), headers.len());
 
-        let Some(record) = D3d12::native_clusters(&device, true).unwrap() else { return };
+        let Some(record) = D3d12::native_clusters(&device, true, false).unwrap() else { return };
         let graph = Pass::<D3d12>::Native(record, false);
         use crate::cb::InstanceData;
         let instances = [

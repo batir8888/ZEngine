@@ -19,6 +19,7 @@ struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 #[repr(C)]
 struct Stream {
     root: Sub<ManuallyDrop<Option<ID3D12RootSignature>>>,
+    amplification: Sub<D3D12_SHADER_BYTECODE>,
     shader: Sub<D3D12_SHADER_BYTECODE>,
     topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     format: Sub<DXGI_FORMAT>,
@@ -27,6 +28,14 @@ struct Stream {
 
 impl Device {
     pub fn meshlet_program(&self, source: &str, graph: bool) -> Result<Option<Geometry>, String> {
+        self.geometry_program(source, graph, false)
+    }
+
+    pub fn instanced_meshlet_program(&self, source: &str) -> Result<Option<Geometry>, String> {
+        self.geometry_program(source, false, true)
+    }
+
+    fn geometry_program(&self, source: &str, graph: bool, batch: bool) -> Result<Option<Geometry>, String> {
         let d = &self.inner.device;
         // SAFETY: all feature blocks have the corresponding ABI and size. Descriptors borrow locals
         // through synchronous creation calls. The root signature stays alive with the device.
@@ -44,7 +53,14 @@ impl Device {
                     return Ok(None);
                 }
                 let device: ID3D12Device2 = check("mesh device", d.cast())?;
-                let (dxil, _) = crate::dxc::dxil(source, "MSDepth", "ms_6_5", &["MESH_STAGE=1".into()], &[])?;
+                let mut defines = vec!["MESH_STAGE=1".into()];
+                let amplification = if batch {
+                    defines.push("INSTANCE_BATCH=1".into());
+                    Some(crate::dxc::dxil(source, "ASDepth", "as_6_5", &defines, &[])?.0)
+                } else {
+                    None
+                };
+                let (dxil, _) = crate::dxc::dxil(source, "MSDepth", "ms_6_5", &defines, &[])?;
                 let face = D3D12_DEPTH_STENCILOP_DESC {
                     StencilFailOp: D3D12_STENCIL_OP_KEEP,
                     StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
@@ -61,6 +77,10 @@ impl Device {
                 };
                 let mut stream = Stream {
                     root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, borrowed(&self.inner.root)),
+                    amplification: Sub(
+                        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+                        amplification.as_ref().map(|code| bytecode(code)).unwrap_or_default(),
+                    ),
                     shader: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, bytecode(&dxil)),
                     topology: Sub(
                         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,

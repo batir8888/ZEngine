@@ -233,13 +233,10 @@ pub fn precompile_with_translators(
         let msaa = Arc::new(include_str!("../shaders/msaa.hlsl").to_owned());
         jobs.push((msaa.clone(), "VSResolve4".into(), Stage::Vertex, Vec::new(), false));
         jobs.push((msaa, "PSResolve4".into(), Stage::Fragment, Vec::new(), false));
-        jobs.push((
-            Arc::new(include_str!("../shaders/meshlets.hlsl").to_owned()),
-            "CSCullClusters".into(),
-            Stage::Compute,
-            Vec::new(),
-            false,
-        ));
+        let clusters = Arc::new(include_str!("../shaders/meshlets.hlsl").to_owned());
+        for defines in [Vec::new(), vec!["INSTANCE_BATCH=1".into()]] {
+            jobs.push((clusters.clone(), "CSCullClusters".into(), Stage::Compute, defines, false));
+        }
         // RayQuery uses shader model 6.5 and a distinct cache format. The other two
         // DDGI kernels and the complete proxy-BVH path use normal compute stages below.
         let source = crate::renderer::ddgi_kernel_source();

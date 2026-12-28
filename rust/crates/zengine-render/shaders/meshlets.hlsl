@@ -4,7 +4,8 @@ cbuffer Geometry : register(b3) {
     row_major float4x4 camera;
     uint clusterCount;
     uint baseVertex;
-    uint2 pad;
+    uint drawWord;
+    uint slices;
 };
 struct Cluster {
     float3 lo;
@@ -15,8 +16,24 @@ struct Cluster {
     uint vertices;
 };
 StructuredBuffer<Cluster> clusters : register(t0);
-bool Visible(Cluster c) {
-    float4x4 m = mul(objectToWorld, camera);
+// Read exactly the compact stream consumed by the colour pass. The GPU culler
+// has already resolved the LOD and the early/late Hi-Z partition for this draw.
+#ifdef INSTANCE_BATCH
+struct Instance {
+    row_major float4x4 world;
+    float4 normal[3];
+};
+#ifdef MESH_STAGE
+StructuredBuffer<Instance> instances : register(t3);
+StructuredBuffer<uint> draws : register(t4);
+#else
+StructuredBuffer<Instance> instances : register(t1);
+StructuredBuffer<uint> draws : register(t2);
+#endif
+#endif
+
+bool Visible(Cluster c, float4x4 world) {
+    float4x4 m = mul(world, camera);
     float4 center = mul(float4((c.lo + c.hi) * 0.5, 1), m);
     float3 halfSize = (c.hi - c.lo) * 0.5;
     float4 radius = mul(halfSize, abs((float3x4)m)) + 1e-5;
@@ -28,18 +45,39 @@ bool Visible(Cluster c) {
 StructuredBuffer<uint> localIndices : register(t1);
 StructuredBuffer<float4> positions : register(t2); // 3 float4 per vertex (position, normal, UV, tangent)
 struct Vertex { float4 position : SV_Position; };
+#ifdef INSTANCE_BATCH
+struct Payload { uint first; };
+// Launch mesh groups only for compacted instances. 32 * 65535 stays below
+// the mesh group limit, even for the largest accepted cluster table.
+[numthreads(1,1,1)]
+void ASDepth(uint group : SV_GroupID) {
+    uint start = group * 32;
+    uint count = draws[drawWord + 1];
+    Payload p;
+    p.first = draws[drawWord + 4] + start;
+    DispatchMesh(clusterCount, min(32u, count - min(count, start)), 1, p);
+}
+#endif
 [outputtopology("triangle")]
 [numthreads(64,1,1)]
-void MSDepth(uint g : SV_GroupID, uint t : SV_GroupIndex,
+void MSDepth(uint3 g : SV_GroupID, uint t : SV_GroupIndex,
+#ifdef INSTANCE_BATCH
+             in payload Payload batch,
+#endif
              out vertices Vertex verts[64], out indices uint3 tris[64]) {
-    Cluster c = clusters[g];
-    bool emit = Visible(c);
+    Cluster c = clusters[g.x];
+#ifdef INSTANCE_BATCH
+    float4x4 world = instances[batch.first + g.y].world;
+#else
+    float4x4 world = objectToWorld;
+#endif
+    bool emit = Visible(c, world);
     SetMeshOutputCounts(emit ? c.vertices : 0, emit ? c.triangles : 0);
     if (!emit) return;
     if (t < c.vertices) {
         uint index = baseVertex + localIndices[c.remap+t];
         float4 p = float4(positions[index*3].xyz, 1);
-        verts[t].position = mul(mul(p, objectToWorld), camera);
+        verts[t].position = mul(mul(p, world), camera);
     }
     if (t < c.triangles) {
         uint ids = localIndices[c.remap+c.vertices+t];
@@ -55,6 +93,45 @@ struct Draw {
     uint instance;
 };
 RWStructuredBuffer<Draw> commands : register(u0);
+#ifdef INSTANCE_BATCH
+// Bound the command stream by mesh size, not instances * clusters. Each
+// group trims both ends of a contiguous slice. Interior gaps are safe to
+// overdraw: the rasterizer clips those triangles exactly as in Standard.
+groupshared uint firstVisible;
+groupshared uint endVisible;
+[numthreads(64,1,1)]
+void CSCullClusters(uint group : SV_GroupID, uint lane : SV_GroupIndex) {
+    Cluster c = clusters[group / slices];
+    uint count = draws[drawWord + 1];
+    uint first = draws[drawWord + 4];
+    uint width = (count + slices - 1) / slices;
+    uint start = (group % slices) * width;
+    uint end = min(start + width, count);
+    if (lane == 0) {
+        firstVisible = end;
+        endVisible = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint lo = end;
+    uint hi = 0;
+    for (uint i = start + lane; i < end; i += 64) {
+        if (Visible(c, instances[first + i].world)) {
+            lo = min(lo, i);
+            hi = i + 1;
+        }
+    }
+    if (hi != 0) {
+        InterlockedMin(firstVisible, lo);
+        InterlockedMax(endVisible, hi);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0) {
+        uint n = endVisible == 0 ? 0 : endVisible - firstVisible;
+        Draw d = {c.triangles*3, n, c.first, 0, n == 0 ? 0 : first + firstVisible};
+        commands[group] = d;
+    }
+}
+#else
 void WriteDraw(uint id, bool visible) {
     Cluster c = clusters[id];
     Draw d = {c.triangles*3, visible ? 1u : 0u, c.first, 0, 0};
@@ -62,6 +139,7 @@ void WriteDraw(uint id, bool visible) {
 }
 [numthreads(64,1,1)]
 void CSCullClusters(uint i : SV_DispatchThreadID) {
-    if (i < clusterCount) WriteDraw(i, Visible(clusters[i]));
+    if (i < clusterCount) WriteDraw(i, Visible(clusters[i], objectToWorld));
 }
+#endif
 #endif

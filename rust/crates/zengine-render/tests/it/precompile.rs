@@ -20,6 +20,16 @@ use zengine_scene::components::{Light, MeshRenderer, register_builtin_components
 // Two DDGI and three ReSTIR kernels each ship rtspv, dxil and dxil.txt.
 pub(crate) const RAY_KERNELS: usize = 2 + 3;
 
+pub(crate) fn native_stages() -> usize {
+    BUILTIN_STAGES.len()
+        + BUILTIN_BINDLESS_STAGES.len()
+        + BUILTIN_NATIVE_STAGES.len()
+        + culling_kernels().len()
+        + cascade_kernels().count()
+        + 5 // Deferred lighting, two meshlet culling variants and two native MSAA stages
+        + zengine_render::renderer::fsr3_kernels().len()
+}
+
 const SHADER: &str = r#"Shader "Test/Variants" {
     SubShader {
         HLSLINCLUDE
@@ -220,15 +230,17 @@ fn builds_ship_the_variants_their_materials_use() {
     assert_eq!((report.variants, report.stripped), (12, 6));
     let dxil =
         |files: &[std::path::PathBuf]| files.iter().filter(|f| f.extension().is_some_and(|e| e == "dxil")).count();
-    let stages = BUILTIN_STAGES.len()
-        + BUILTIN_BINDLESS_STAGES.len()
-        + BUILTIN_NATIVE_STAGES.len()
-        + zengine_render::vfx::VFX_STAGES.len()
-        + culling_kernels().len()
-        + cascade_kernels().count()
-        + 4 // Deferred lighting, meshlet culling and two native MSAA stages
-        + zengine_render::renderer::fsr3_kernels().len();
+    let stages = native_stages() + zengine_render::vfx::VFX_STAGES.len();
     assert_eq!(report.files.iter().filter(|f| f.extension().is_some_and(|ext| ext == "rtspv")).count(), RAY_KERNELS);
+    for defines in [Vec::new(), vec!["INSTANCE_BATCH=1".into()]] {
+        let dxil = zengine_render::program::dxil_cache_file(
+            include_str!("../../shaders/meshlets.hlsl"),
+            "CSCullClusters",
+            zengine_render::dxc::Stage::Compute,
+            &defines,
+        );
+        assert!(cache.join(dxil.file_name().unwrap()).is_file(), "CSCullClusters {defines:?}");
+    }
     for entry in ["CSTrace", "CSRenew", "CSTexels", "CSRays"] {
         let hash = zengine_render::program::shader_hashes::DDGI_HASH;
         let (source, _) =

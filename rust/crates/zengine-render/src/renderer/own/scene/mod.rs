@@ -1287,6 +1287,10 @@ impl<B: OwnBackend> State<B> {
         // the 4-target GI layout (adding gi_indirect + gi_diffuse) is only allocated for near GI.
         let gbuf_on =
             vp.post.enabled && post_on && shaded && (gi_on || vp.post.ssao || vp.post.ssr || vp.post.contact_shadows);
+        // Deferred lighting writes an HDR storage image even on a camera with no post effects or AA.
+        if post_on && post.is_none() {
+            *post = Some(super::post::PostPass::new(device)?);
+        }
         let (hdr, gbuffer, gi_targets) = match post.as_mut().filter(|_| post_on) {
             Some(p) => {
                 let (hdr, g, gi) = p.targets_with_storage(device, rt, gbuf_on, gi_on, use_deferred)?;

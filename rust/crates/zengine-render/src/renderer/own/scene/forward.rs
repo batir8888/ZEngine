@@ -487,6 +487,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     // different cameras and can switch between all six asset choices without a reimport.
     let mode = meshlets::requested(vp.config.geometry_mode).0;
     let mut cluster_pass = None;
+    let mut instance_pass = None;
     let mut selected = Vec::new();
     if prepass_allowed && mode != crate::GeometryMode::Standard {
         for (k, &(run, transparent)) in runs.iter().enumerate().take(unculled) {
@@ -496,7 +497,17 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             let it = &run[0];
             let r = draws[it.rec].r;
             let single = run.len() == 1 && r.instances.is_none();
-            if (!single && mode != crate::GeometryMode::WorkGraph)
+            // Manual depth modes use the same compacted LOD stream as the colour pass.
+            // Keep Auto's single-object heuristic and the graph's whole-batch planner.
+            let instanced = r.instances.as_ref().is_some_and(|c| {
+                first_instance
+                    && c.total <= 65535 * 32
+                    && matches!(
+                        mode,
+                        crate::GeometryMode::Compute | crate::GeometryMode::MeshShader | crate::GeometryMode::VulkanDgc
+                    )
+            });
+            if (!single && !instanced && mode != crate::GeometryMode::WorkGraph)
                 || (r.instances.is_none() && r.index_count < 3 * 1024)
                 || (is_deferred && !gbuf_eligible[k])
                 || it.mat.double_sided
@@ -522,14 +533,18 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             {
                 continue;
             }
-            let Some(pass) = programs.cluster_passes.select(device, mode) else { break };
-            if !single && !pass.graph() {
+            let Some(pass) = programs.cluster_passes.select(device, mode, instanced) else { continue };
+            if !single && !instanced && !pass.graph() {
                 continue;
             }
             if selected.is_empty() {
                 selected.resize(runs.len(), None);
             }
-            cluster_pass = Some(pass);
+            if instanced {
+                instance_pass = Some(pass);
+            } else {
+                cluster_pass = Some(pass);
+            }
             selected[k] = meshlets::Clusters::<B>::prepare(&r.gpu.clusters, device, list, &r.mesh, pass.local())?;
         }
     }
@@ -1310,9 +1325,10 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         continue;
                     }
 
-                    // The meshlet stream refers to the complete, immutable vertex/index range. Preserve the
-                    // normal path for instance batches, submeshes, deformation and GPU object occlusion.
-                    if let (Some(pass), Some(Some(clusters))) = (cluster_pass, selected.get(k))
+                    // Batch visibility is GPU-owned. Use the same indirect record as the colour draw,
+                    // including the late record when an occlusion pass splits this LOD.
+                    let pass = if chunked { instance_pass.filter(|_| batch.is_some()) } else { cluster_pass };
+                    if let (Some(pass), Some(Some(clusters))) = (pass, selected.get(k))
                         && !pass.graph()
                         && !is_cutout
                         && matches!(plan, None | Some(Culling::Plain))
@@ -1321,7 +1337,16 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                             w.draw(list)?;
                         }
                         let span = timers.begin(list, pass.track());
-                        if !pass.draw(list, clusters, &mesh.vb, mesh.first_vertex, &r.world, view_proj)? {
+                        let input = match (batch, &r.instances) {
+                            (Some((visible, args, _, offset, _)), Some(c)) => meshlets::Input::Batch {
+                                visible: visible.as_ref(),
+                                args: args.as_ref(),
+                                offset: offset + if late { RECORD } else { 0 },
+                                total: c.total,
+                            },
+                            _ => meshlets::Input::Single(&r.world),
+                        };
+                        if let Some(count) = pass.draw(list, clusters, &mesh.vb, mesh.first_vertex, input, view_proj)? {
                             let program = programs.shadow;
                             let mut key =
                                 PipelineKey::with_id(program.id, VertexKind::MeshInstanced, None, Some(DEPTH_FORMAT));
@@ -1330,9 +1355,13 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                             list.set_pipeline(pipelines.main_pipeline(device, program, &key, 1)?);
                             list.set_constants(1, bytemuck::bytes_of(&ObjectCb::zeroed()))?;
                             list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
-                            list.set_vertex_data(1, bytemuck::bytes_of(&InstanceData::new(&r.world, None)))?;
+                            if let Some((visible, _, _, _, _)) = batch {
+                                list.set_vertex_buffer(1, visible, 0);
+                            } else {
+                                list.set_vertex_data(1, bytemuck::bytes_of(&InstanceData::new(&r.world, None)))?;
+                            }
                             list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
-                            list.draw_indexed_indirect_multi(&clusters.args, 0, clusters.count, 20);
+                            list.draw_indexed_indirect_multi(&clusters.args, 0, count, 20);
                         }
                         timers.end(list, span);
                         prepassed[k] = true;
