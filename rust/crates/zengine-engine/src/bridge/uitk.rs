@@ -22,6 +22,23 @@ use super::id_of;
 use super::services::{Reply, dump};
 use crate::Engine;
 
+/// BinaryOp 20. Return 0 for an unsupported operation, 1 for success, 2 for a positive class test.
+/// Text reads return the full byte count including the terminator, like other large replies.
+pub(super) fn fast(handle: u32, action: u32, a: &str, b: &str, reply: &Reply) -> i32 {
+    let Some(el) = Element::from_handle(handle) else { return 0 };
+    match action {
+        0 => return el.with_label_text(|text| reply.large(text)).unwrap_or(0),
+        1 if el.is_text_element() => el.set_text(a),
+        2 => el.add_class(a),
+        3 => el.remove_class(a),
+        4 => el.toggle_class(a),
+        5 => return 1 + i32::from(el.has_class(a)),
+        6 => el.set_style(a, b),
+        _ => return 0,
+    }
+    1
+}
+
 /// Elements created by scripts and not (yet) in a tree.
 #[derive(Default)]
 struct Orphans(HashMap<u32, Owned>);

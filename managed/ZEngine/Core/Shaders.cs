@@ -123,15 +123,14 @@ namespace ZEngine
             public PropVal(string s) { Kind = PropKind.Texture; X = Y = Z = W = 0f; Str = s; }
         }
 
-        [ThreadStatic] static ArrayBufferWriter<byte>? t_buf;
+        ArrayBufferWriter<byte>? _buffer;
         [ThreadStatic] static Utf8JsonWriter? t_writer;
 
         readonly Dictionary<string, PropVal> _values = new(StringComparer.Ordinal);
         bool _dirty = true;
-        string _cachedJson = "{}";
 
         public bool isEmpty => _values.Count == 0;
-        public void Clear() { _values.Clear(); _dirty = true; _cachedJson = "{}"; }
+        public void Clear() { _values.Clear(); _dirty = true; }
         public void SetFloat(string name, float value) { _values[name] = new PropVal(value); _dirty = true; }
         public void SetInt(string name, int value) { _values[name] = new PropVal((float)value); _dirty = true; }
         public void SetVector(string name, float4 value) { _values[name] = new PropVal(value.x, value.y, value.z, value.w); _dirty = true; }
@@ -168,25 +167,25 @@ namespace ZEngine
         }
 
         // Written by hand: serializing the values through JsonSerializer needs dynamic code (NativeAOT players).
-        internal string ToJson()
+        internal ReadOnlySpan<byte> Utf8Block()
         {
-            if (!_dirty) return _cachedJson;
-            if (_values.Count == 0)
-            {
-                _dirty = false;
-                return _cachedJson = "{}";
-            }
-            ArrayBufferWriter<byte> buf = t_buf ??= new ArrayBufferWriter<byte>(256);
-            buf.Clear();
+            if (_values.Count == 0) return "{}\0"u8;
+            ArrayBufferWriter<byte> buf = _buffer ??= new ArrayBufferWriter<byte>(128);
+            if (!_dirty) return buf.WrittenSpan;
+            buf.ResetWrittenCount();
             Utf8JsonWriter w = t_writer ??= new Utf8JsonWriter(buf);
             w.Reset(buf);
             w.WriteStartObject();
             foreach (KeyValuePair<string, PropVal> kv in _values) WriteEntry(w, kv.Key, kv.Value);
             w.WriteEndObject();
             w.Flush();
+            buf.GetSpan(1)[0] = 0;
+            buf.Advance(1);
             _dirty = false;
-            return _cachedJson = Encoding.UTF8.GetString(buf.WrittenSpan);
+            return buf.WrittenSpan;
         }
+
+        internal string ToJson() => Encoding.UTF8.GetString(Utf8Block()[..^1]);
 
         internal void FromJson(string json)
         {

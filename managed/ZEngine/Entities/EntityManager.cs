@@ -179,6 +179,7 @@ namespace ZEngine.Entities
             NativeMemory.Free(_store);
             _sharedHandle.Free();
             _queries.Clear();
+            _singletons.Clear();
             _queryCache.Clear();
         }
 

@@ -107,7 +107,7 @@ namespace ZEngine.Entities
             if (bytes <= 0) return ReadOnlySpan<T>.Empty;
             if (bytes > buf.Length)
             {
-                buf = t_eventBuf = new byte[(int)bytes];
+                buf = t_eventBuf = new byte[Math.Max(checked((int)bytes), buf.Length * 2)];
                 fixed (byte* dst = buf)
                     bytes = Native.Api.EcsOp(OpEventRead, worldId, typeIndex, previousFrame ? 1 : 0, null, null, 0, dst, buf.Length);
             }
@@ -133,10 +133,8 @@ namespace ZEngine.Entities
     {
         sealed class Channel
         {
-            public readonly List<byte> Current = new();
-            public readonly List<byte> Previous = new();
-            public readonly int ElemSize;
-            public Channel(int elemSize) => ElemSize = elemSize;
+            public List<byte> Current = new();
+            public List<byte> Previous = new();
         }
 
         readonly Dictionary<int, Channel> _channels = new();
@@ -144,34 +142,24 @@ namespace ZEngine.Entities
         public void Send<T>(int typeIndex, in T evt) where T : unmanaged
         {
             if (!_channels.TryGetValue(typeIndex, out Channel? ch))
-                _channels[typeIndex] = ch = new Channel(sizeof(T));
-            fixed (T* p = &evt)
-            {
-                var span = new ReadOnlySpan<byte>(p, sizeof(T));
-                for (int i = 0; i < span.Length; i++) ch.Current.Add(span[i]);
-            }
+                _channels[typeIndex] = ch = new Channel();
+            ch.Current.AddRange(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in evt)));
+        }
+
+        public ReadOnlySpan<T> ReadSpan<T>(int typeIndex, bool previous) where T : unmanaged
+        {
+            if (!_channels.TryGetValue(typeIndex, out Channel? ch)) return default;
+            return MemoryMarshal.Cast<byte, T>(CollectionsMarshal.AsSpan(previous ? ch.Previous : ch.Current));
         }
 
         public T[] Read<T>(int typeIndex, bool previous) where T : unmanaged
-        {
-            if (!_channels.TryGetValue(typeIndex, out Channel? ch)) return Array.Empty<T>();
-            List<byte> src = previous ? ch.Previous : ch.Current;
-            int count = src.Count / sizeof(T);
-            if (count <= 0) return Array.Empty<T>();
-            var arr = new T[count];
-            var raw = CollectionsMarshal.AsSpan(src);
-            fixed (byte* sp = raw)
-            fixed (T* dp = arr)
-                Buffer.MemoryCopy(sp, dp, (long)count * sizeof(T), (long)count * sizeof(T));
-            return arr;
-        }
+            => ReadSpan<T>(typeIndex, previous).ToArray();
 
         public void StepFrame()
         {
             foreach (Channel ch in _channels.Values)
             {
-                ch.Previous.Clear();
-                ch.Previous.AddRange(ch.Current);
+                (ch.Current, ch.Previous) = (ch.Previous, ch.Current);
                 ch.Current.Clear();
             }
         }

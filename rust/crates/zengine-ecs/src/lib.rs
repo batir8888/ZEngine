@@ -112,6 +112,42 @@ mod tests {
     struct FrozenTag;
 
     #[test]
+    fn render_rebuild_reuses_matrices_and_tracks_the_target_scene() {
+        let mut world = EcsWorld::new("Batches");
+        let mut scene = Scene::default();
+        let mut entities = Vec::new();
+        for i in 0..64 {
+            let e = world.create_entity(&[]);
+            let mesh = if i % 2 == 0 { "builtin:Cube" } else { "builtin:Quad" };
+            assert!(world.set_render_mesh_ref(e, mesh, "builtin:Default", 0, true, true));
+            entities.push(e);
+        }
+        world.sync_render_batches(&mut scene);
+        assert_eq!(scene.instances().len(), 2);
+        let first = scene.instances()[0].matrices.as_ptr();
+        let second = scene.instances()[1].matrices.as_ptr();
+        world.destroy_entity(entities[0]);
+        world.sync_render_batches(&mut scene);
+        assert_eq!(scene.instances()[0].matrices.len(), 31);
+        assert_eq!(scene.instances()[0].matrices.as_ptr(), first);
+        assert_eq!(scene.instances()[1].matrices.as_ptr(), second);
+        let mut other = Scene::default();
+        world.sync_render_batches(&mut other);
+        assert_eq!(other.instances().len(), 2);
+        assert_eq!(other.instances()[1].matrices.len(), 32);
+        for e in entities.into_iter().skip(1) {
+            world.destroy_entity(e);
+        }
+        world.sync_render_batches(&mut other);
+        assert!(other.instances().is_empty());
+        let version = other.instances_version();
+        world.sync_render_batches(&mut other);
+        assert_eq!(other.instances_version(), version);
+        world.sync_render_batches(&mut scene);
+        assert_eq!(scene.instances().len(), 2);
+    }
+
+    #[test]
     fn entity_lifecycle_archetype_migration_and_version_reuse() {
         let mut world = EcsWorld::new("Test");
         let lt_t = world.builtin().local_transform;

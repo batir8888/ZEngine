@@ -1924,6 +1924,20 @@ unsafe extern "C" fn binary_op(
                 _ => 0,
             }
         }
+        // 20: UI Toolkit hot operations. A zero result tells scripts to use the service path.
+        20 if !in_ptr.is_null() && in_len == 8 => {
+            // SAFETY: two u32s, optional NUL-terminated strings and the caller's output buffer.
+            let (args, a, b) = unsafe { (std::slice::from_raw_parts(in_ptr, 8), cstr_cow(s1), cstr_cow(s2)) };
+            let handle = u32::from_le_bytes([args[0], args[1], args[2], args[3]]);
+            let action = u32::from_le_bytes([args[4], args[5], args[6], args[7]]);
+            uitk::fast(
+                handle,
+                action,
+                &a,
+                &b,
+                &Reply { result: std::ptr::null_mut(), sbuf: out_ptr.cast(), scap: out_cap },
+            )
+        }
         _ => fallback,
     })
 }

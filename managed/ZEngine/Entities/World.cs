@@ -68,10 +68,11 @@ namespace ZEngine.Entities
             return _nativeWorldId >= 0 ? NativeEcsBridge.ReadEvents<T>(_nativeWorldId, ti, false) : _managedEvents.Read<T>(ti, false);
         }
 
+        /// The view is temporary. Consume it before the next event operation on this thread.
         public ReadOnlySpan<T> ReadEventsSpan<T>() where T : unmanaged
         {
             int ti = TypeManager.GetTypeIndex<T>();
-            return _nativeWorldId >= 0 ? NativeEcsBridge.ReadEventsSpan<T>(_nativeWorldId, ti, false) : _managedEvents.Read<T>(ti, false);
+            return _nativeWorldId >= 0 ? NativeEcsBridge.ReadEventsSpan<T>(_nativeWorldId, ti, false) : _managedEvents.ReadSpan<T>(ti, false);
         }
 
         public T[] ReadPreviousEvents<T>() where T : unmanaged
@@ -80,10 +81,11 @@ namespace ZEngine.Entities
             return _nativeWorldId >= 0 ? NativeEcsBridge.ReadEvents<T>(_nativeWorldId, ti, true) : _managedEvents.Read<T>(ti, true);
         }
 
+        /// The view is temporary. Consume it before the next event operation on this thread.
         public ReadOnlySpan<T> ReadPreviousEventsSpan<T>() where T : unmanaged
         {
             int ti = TypeManager.GetTypeIndex<T>();
-            return _nativeWorldId >= 0 ? NativeEcsBridge.ReadEventsSpan<T>(_nativeWorldId, ti, true) : _managedEvents.Read<T>(ti, true);
+            return _nativeWorldId >= 0 ? NativeEcsBridge.ReadEventsSpan<T>(_nativeWorldId, ti, true) : _managedEvents.ReadSpan<T>(ti, true);
         }
 
         public void StepEvents()

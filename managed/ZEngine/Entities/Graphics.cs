@@ -57,6 +57,7 @@ namespace ZEngine.Rendering
         readonly Dictionary<int, int> _batchOf = new();     // shared value index -> batch
         readonly List<int> _values = new();                 // batch -> shared value index
         int[] _counts = new int[16];
+        int[] _offsets = new int[16];
         int[] _infos = new int[64];
         float4x4[] _matrices = new float4x4[1024];
         byte[] _refs = new byte[1024];
@@ -103,7 +104,8 @@ namespace ZEngine.Rendering
             }
             if (_matrices.Length < total) _matrices = new float4x4[Math.Max(total, _matrices.Length * 2)];
             if (_infos.Length < _values.Count * 4) _infos = new int[_values.Count * 8];
-            Span<int> at = _values.Count <= 256 ? stackalloc int[_values.Count] : new int[_values.Count];
+            if (_offsets.Length < _values.Count) Array.Resize(ref _offsets, _counts.Length);
+            Span<int> at = _offsets.AsSpan(0, _values.Count);
             for (int b = 0, start = 0; b < _values.Count; b++)
             {
                 at[b] = start;
@@ -144,7 +146,8 @@ namespace ZEngine.Rendering
         // when the renderer no longer has those batches (another scene).
         bool Move(int l2w, int shared, uint since)
         {
-            Span<int> at = _values.Count <= 256 ? stackalloc int[_values.Count] : new int[_values.Count];
+            Span<int> at = _offsets.AsSpan(0, _values.Count);
+            at.Clear();
             int ranges = 0, total = 0;
             ChunkIterator it = _query.Chunks();
             while (it.Next(out Chunk* c))

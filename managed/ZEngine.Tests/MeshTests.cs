@@ -14,6 +14,50 @@ public sealed class MeshUploadCollection { }
 public sealed class MeshTests
 {
     [Fact]
+    public void FirstSmallTerrainEditFitsTheReservedChannelSpace()
+    {
+        var m = new Mesh();
+        var points = new List<float3>(8192);
+        for (int i = 0; i < 2048; i++) points.Add(new float3(i, 0, 0));
+        m.SetVertices(points);
+        points.Add(new float3(0, 10, 0));
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        m.Clear();
+        m.SetVertices(points);
+        m.RecalculateBounds();
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+        Assert.Equal(0, bytes);
+        Assert.Equal(2049, m.vertexCount);
+        Assert.Equal(10, m.bounds.size.y);
+    }
+
+    [Fact]
+    public void PropertyBlockBytesRemainIndependentAndReuseCapacity()
+    {
+        var a = new MaterialPropertyBlock();
+        var b = new MaterialPropertyBlock();
+        a.SetFloat("_Flow", 1);
+        a.SetTexture("_Tex", "камень");
+        var first = a.Utf8Block().ToArray();
+        b.SetFloat("_Flow", 2);
+        Assert.Equal(0, b.Utf8Block()[^1]);
+        Assert.True(a.Utf8Block().SequenceEqual(first));
+        using var doc = System.Text.Json.JsonDocument.Parse(a.ToJson());
+        Assert.Equal("камень", doc.RootElement.GetProperty("_Tex").GetString());
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 64; i++)
+        {
+            b.SetFloat("_Flow", i);
+            _ = b.Utf8Block();
+        }
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+        Assert.Equal(0, bytes);
+        Assert.Equal("{\"_Flow\":63}", b.ToJson());
+        b.Clear();
+        Assert.True(b.Utf8Block().SequenceEqual("{}\0"u8));
+    }
+
+    [Fact]
     public void ListUpdatesSnapshotInputsAndKeepExposedArraysIndependent()
     {
         var m = new Mesh();

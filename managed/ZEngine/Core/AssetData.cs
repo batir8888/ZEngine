@@ -53,7 +53,12 @@ namespace ZEngine
             {
                 int n = source.Count;
                 if (n > (buffer?.Length ?? 0))
-                    buffer = new T[Math.Max(n, (buffer?.Length ?? 0) * 2)];
+                {
+                    // A small edit to a populated terrain tile should not double all four buffers.
+                    // Never mirror a potentially huge list capacity for a small active slice.
+                    int spare = Math.Min(source.Capacity - n, Math.Min(n / 8, 1024));
+                    buffer = GC.AllocateUninitializedArray<T>(Math.Max(n + spare, (buffer?.Length ?? 0) * 2));
+                }
                 CollectionsMarshal.AsSpan(source).CopyTo(buffer);
                 count = n;
                 exposed = null;

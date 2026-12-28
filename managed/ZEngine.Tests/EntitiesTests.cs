@@ -22,6 +22,116 @@ public sealed class EntitiesTests
     struct FrozenTag : IComponentData { }
 
     [Fact]
+    public void RepeatedDescriptorsCanonicalizeWithoutAllocatingOrSharingFilters()
+    {
+        using var world = new World("Descriptors");
+        var em = world.EntityManager;
+        var all = new ComponentType[200];
+        Array.Fill(all, ComponentType.ReadOnly<Position>());
+        all[0] = ComponentType.Exclude<FrozenTag>();
+        all[1] = ComponentType.ReadWrite<Position>();
+        var desc = new EntityQueryDesc { All = all, Any = [ComponentType.ReadOnly<Velocity>()] };
+        var first = em.CreateEntityQuery(desc);
+        first.SetChangedVersionFilter(ComponentType.ReadOnly<Position>());
+        var second = em.CreateEntityQuery(new EntityQueryDesc {
+            All = [ComponentType.ReadWrite<Position>()], None = [typeof(FrozenTag)], Any = desc.Any
+        });
+        Assert.False(second.HasFilter());
+        Assert.Same(first._data, second._data);
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 128; i++) _ = em.QueryData(desc);
+        long used = GC.GetAllocatedBytesForCurrentThread() - start;
+        Assert.Equal(0, used);
+    }
+
+    [DisableAutoCreation]
+    sealed class FrameSystem : SystemBase
+    {
+        public int Sum;
+
+        protected override void OnUpdate()
+        {
+            var value = SystemAPI.GetSingleton<Position>();
+            value.X++;
+            SystemAPI.SetSingleton(value);
+            foreach (var (position, entity) in SystemAPI.Query<RefRO<Position>>().WithEntityAccess())
+                if (SystemAPI.GetSingletonEntity<Position>() == entity)
+                    Sum += (int)position.ValueRO.X;
+        }
+    }
+
+    [Fact]
+    public void SteadyFramesReuseSingletonQueriesEventsAndCommandPlayback()
+    {
+        using var world = new World("Frames");
+        var em = world.EntityManager;
+        var e = em.CreateEntity(typeof(Position));
+        var system = world.CreateSystemManaged<FrameSystem>();
+        long start = 0;
+        int sum = 0;
+        for (int i = 0; i < 128; i++)
+        {
+            if (i == 32) start = GC.GetAllocatedBytesForCurrentThread();
+            using var ecb = new EntityCommandBuffer(Allocator.Temp, em);
+            ecb.SetComponent(e, new Position { X = i });
+            ecb.Playback(em);
+            system.Update();
+            world.SendEvent(new DamageEvent { TargetId = i });
+            sum += world.ReadEventsSpan<DamageEvent>()[0].TargetId;
+            world.StepEvents();
+            sum += world.ReadPreviousEventsSpan<DamageEvent>()[0].TargetId;
+        }
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+        Assert.Equal(0, allocated);
+        Assert.Equal(128 * 129 / 2, system.Sum);
+        Assert.Equal(128 * 127, sum);
+        var snapshot = world.ReadPreviousEvents<DamageEvent>();
+        world.StepEvents();
+        world.SendEvent(new DamageEvent { TargetId = 777 });
+        Assert.Equal(127, snapshot[0].TargetId);
+        Assert.True(world.ReadPreviousEventsSpan<DamageEvent>().IsEmpty);
+    }
+
+    [Fact]
+    public void ParallelCommandsKeepPayloadsAcrossReallocationAndRespectSortKeys()
+    {
+        using var world = new World("Concurrent recording");
+        var em = world.EntityManager;
+        var a = em.CreateArchetype(typeof(Position));
+        var entities = new Entity[4096];
+        for (int i = 0; i < entities.Length; i++) entities[i] = em.CreateEntity(a);
+        using var ecb = new EntityCommandBuffer(Allocator.TempJob, em);
+        var writer = ecb.AsParallelWriter();
+        System.Threading.Tasks.Parallel.For(0, entities.Length, i =>
+        {
+            writer.SetComponent(2, entities[i], new Position { X = i, Y = -i });
+            writer.SetComponent(1, entities[i], new Position { X = -1 });
+        });
+        ecb.Playback(em);
+        for (int i = 0; i < entities.Length; i++)
+        {
+            var v = em.GetComponentData<Position>(entities[i]);
+            Assert.Equal(i, v.X);
+            Assert.Equal(-i, v.Y);
+        }
+    }
+
+    [Fact]
+    public void SingletonCacheTracksMembershipAndIsScopedToTheWorld()
+    {
+        using var a = new World("A");
+        using var b = new World("B");
+        var first = a.EntityManager.CreateEntity(typeof(Position));
+        var query = a.EntityManager.SingletonQuery(TypeManager.GetTypeIndex<Position>());
+        Assert.False(b.EntityManager.SingletonQuery(TypeManager.GetTypeIndex<Position>()).TryGetSingleton<Position>(out _));
+        var second = a.EntityManager.CreateEntity(typeof(Position));
+        Assert.False(query.TryGetSingleton<Position>(out _));
+        Assert.Throws<InvalidOperationException>(() => query.GetSingleton<Position>());
+        a.EntityManager.DestroyEntity(first);
+        Assert.Equal(second, query.GetSingletonEntity());
+    }
+
+    [Fact]
     public void CreateSetAddRemoveAndDestroyEntities()
     {
         using var world = new World("UnitTestWorld");

@@ -472,6 +472,14 @@ impl Scene {
         }
         std::mem::replace(&mut self.instances, batches)
     }
+    /// Rebuild the batches in place, retaining matrix storage and resetting the stamps exactly as
+    /// with `set_instances`. Use `move_instances` instead for a transform-only update.
+    pub fn rebuild_instances(&mut self, rebuild: impl FnOnce(&mut Vec<InstanceBatch>)) {
+        let mut batches = std::mem::take(&mut self.instances);
+        rebuild(&mut batches);
+        self.set_instances(batches);
+    }
+
     /// Writes `matrices` over the instances of batch `batch` from `first` on, keeping the batches' version: the
     /// chunks of [`INSTANCE_CHUNK`] instances whose matrices differ get a new stamp. Returns whether any did; nothing
     /// is written past the batch's instances (false).

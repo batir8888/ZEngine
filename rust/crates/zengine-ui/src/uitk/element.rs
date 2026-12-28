@@ -1576,6 +1576,13 @@ impl<T: ?Sized> Handle<T> {
         d.measure_cache.push((w, wm, h, hm, r));
         r
     }
+    /// Read a label's current UTF-8 bytes without cloning its string. The callback must not mutate the label.
+    pub fn with_label_text<R>(self, read: impl FnOnce(&str) -> R) -> Option<R> {
+        let node = self.node();
+        let data = node.kind.text_data()?;
+        Some(read(&data.text.borrow()))
+    }
+
     /// Text of text elements and text inputs ("" for others).
     pub fn text(self) -> String {
         let node = self.node();

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
@@ -218,7 +219,18 @@ namespace ZEngine.Entities
         internal readonly List<EntityQueryData> _queries = new();
         internal readonly Dictionary<int, List<EntityQueryData>> _queryCache = new();
 
-        public EntityQuery CreateEntityQuery(params ComponentType[] all) => CreateEntityQuery(new EntityQueryDesc { All = all });
+        // Private wrappers have no user filters. Cache per world, never the entity or its chunk.
+        readonly Dictionary<int, EntityQuery> _singletons = new();
+
+        internal EntityQuery SingletonQuery(int type)
+        {
+            CheckAlive();
+            if (_singletons.TryGetValue(type, out var query)) return query;
+            var data = GetOrCreateQueryData(new ReadOnlySpan<int>(in type), default, default, default, EntityQueryOptions.Default);
+            return _singletons[type] = new EntityQuery(this, data, null);
+        }
+
+        public EntityQuery CreateEntityQuery(params ComponentType[] all) => new(this, QueryData(all), null);
 
         public EntityQuery CreateEntityQuery(params EntityQueryDesc[] desc)
         {
@@ -229,56 +241,59 @@ namespace ZEngine.Entities
         public EntityQuery UniversalQuery => CreateEntityQuery(new EntityQueryDesc { Options = EntityQueryOptions.IncludeDisabledEntities | EntityQueryOptions.IncludePrefab });
 
         internal EntityQueryData QueryData(EntityQueryDesc desc)
-        {
-            var all = new List<(int, bool)>();
-            foreach (ComponentType t in desc.All)
-                if (t.AccessModeType != ComponentType.AccessMode.Exclude) all.Add((t.TypeIndex, t.AccessModeType == ComponentType.AccessMode.ReadOnly));
-            var any = new List<(int, bool)>();
-            foreach (ComponentType t in desc.Any) any.Add((t.TypeIndex, t.AccessModeType == ComponentType.AccessMode.ReadOnly));
-            var none = new List<int>();
-            foreach (ComponentType t in desc.None) none.Add(t.TypeIndex);
-            foreach (ComponentType t in desc.All)
-                if (t.AccessModeType == ComponentType.AccessMode.Exclude) none.Add(t.TypeIndex);
-            var present = new List<(int, bool)>();
-            foreach (ComponentType t in desc.Present) present.Add((t.TypeIndex, t.AccessModeType == ComponentType.AccessMode.ReadOnly));
-            var disabled = new List<(int, bool)>();
-            foreach (ComponentType t in desc.Disabled) disabled.Add((t.TypeIndex, t.AccessModeType == ComponentType.AccessMode.ReadOnly));
-            var absent = new List<int>();
-            foreach (ComponentType t in desc.Absent) absent.Add(t.TypeIndex);
-            return GetOrCreateQueryData(all, any, none, desc.Options, present, disabled, absent);
-        }
+            => QueryData(desc.All, desc.Any, desc.None, desc.Present, desc.Disabled, desc.Absent, desc.Options);
 
-        // (type, readOnly) pairs; a type both read and written counts as written.
-        internal EntityQueryData GetOrCreateQueryData(List<(int type, bool readOnly)> all, List<(int type, bool readOnly)> any, List<int> none, EntityQueryOptions options,
-                                                      List<(int type, bool readOnly)> present, List<(int type, bool readOnly)> disabled, List<int> absent)
+        // Canonicalize descriptors in one scratch buffer. Only a cache miss needs owned arrays.
+        internal EntityQueryData QueryData(ReadOnlySpan<ComponentType> all, ReadOnlySpan<ComponentType> any = default,
+            ReadOnlySpan<ComponentType> none = default, ReadOnlySpan<ComponentType> present = default,
+            ReadOnlySpan<ComponentType> disabled = default, ReadOnlySpan<ComponentType> absent = default,
+            EntityQueryOptions options = default)
         {
-            CheckAlive();
-            static int[] Types(List<(int type, bool readOnly)> l)
+            int readable = checked(all.Length + any.Length + present.Length + disabled.Length);
+            int size = checked(2 * readable + none.Length + absent.Length);
+            int[]? rented = null;
+            Span<int> scratch = size <= 256 ? stackalloc int[size] : (rented = ArrayPool<int>.Shared.Rent(size));
+            try
             {
-                var r = new int[l.Count];
-                for (int i = 0; i < r.Length; i++) r[i] = l[i].type;
-                Array.Sort(r);
-                return Dedup(r);
+                Span<int> writes = scratch[..readable];
+                Span<int> types = scratch[readable..];
+                int n = 0, w = 0;
+                foreach (var t in all)
+                    if (t.AccessModeType != ComponentType.AccessMode.Exclude) Add(t, types, ref n, writes, ref w);
+                int a = n;
+                foreach (var t in any) Add(t, types, ref n, writes, ref w);
+                int b = n;
+                foreach (var t in none) types[n++] = t.TypeIndex;
+                foreach (var t in all)
+                    if (t.AccessModeType == ComponentType.AccessMode.Exclude) types[n++] = t.TypeIndex;
+                int c = n;
+                foreach (var t in present) Add(t, types, ref n, writes, ref w);
+                int d = n;
+                foreach (var t in disabled) Add(t, types, ref n, writes, ref w);
+                int e = n;
+                foreach (var t in absent) types[n++] = t.TypeIndex;
+                return GetOrCreateQueryData(Unique(types[..a]), Unique(types[a..b]), Unique(types[b..c]),
+                    Unique(writes[..w]), options, Unique(types[c..d]), Unique(types[d..e]), Unique(types[e..n]));
             }
-            static int[] Dedup(int[] sorted)
+            finally
             {
+                if (rented != null) ArrayPool<int>.Shared.Return(rented);
+            }
+
+            static void Add(ComponentType t, Span<int> types, ref int n, Span<int> writes, ref int w)
+            {
+                types[n++] = t.TypeIndex;
+                if (t.AccessModeType != ComponentType.AccessMode.ReadOnly) writes[w++] = t.TypeIndex;
+            }
+
+            static ReadOnlySpan<int> Unique(Span<int> values)
+            {
+                values.Sort();
                 int n = 0;
-                for (int i = 0; i < sorted.Length; i++)
-                    if (n == 0 || sorted[n - 1] != sorted[i]) sorted[n++] = sorted[i];
-                return n == sorted.Length ? sorted : sorted[..n];
+                foreach (int v in values)
+                    if (n == 0 || values[n - 1] != v) values[n++] = v;
+                return values[..n];
             }
-            static int[] Sorted(List<int> l)
-            {
-                int[] r = l.ToArray();
-                Array.Sort(r);
-                return Dedup(r);
-            }
-            var writes = new List<int>();
-            foreach (var (t, ro) in all) if (!ro) writes.Add(t);
-            foreach (var (t, ro) in any) if (!ro) writes.Add(t);
-            foreach (var (t, ro) in present) if (!ro) writes.Add(t);
-            foreach (var (t, ro) in disabled) if (!ro) writes.Add(t);
-            return GetOrCreateQueryData(Types(all), Types(any), Sorted(none), Sorted(writes), options, Types(present), Types(disabled), Sorted(absent));
         }
 
         internal EntityQueryData GetOrCreateQueryData(ReadOnlySpan<int> all, ReadOnlySpan<int> any, ReadOnlySpan<int> none, ReadOnlySpan<int> writes, EntityQueryOptions options,
@@ -552,32 +567,39 @@ namespace ZEngine.Entities
 
         // ---- singletons ------------------------------------------------------------------------------------------------
 
-        Entity Single(string what)
+        bool FindSingle(out Entity found, out bool multiple)
         {
-            Entity found = Entity.Null;
+            found = Entity.Null;
+            multiple = false;
             ChunkIterator it = Chunks();
             while (it.Next(out Chunk* c))
             {
                 if (it.EntityCount == 0) continue;
-                if (found != Entity.Null || it.EntityCount > 1) throw new InvalidOperationException($"{what}: the query matches more than one entity");
+                if (found != Entity.Null || it.EntityCount > 1) { multiple = true; return false; }
                 for (int r = 0; r < c->Count; r++)
                     if (it.Passes(r)) { found = Chunk.Entities(c)[r]; break; }
             }
-            if (found == Entity.Null) throw new InvalidOperationException($"{what}: the query matches no entity");
-            return found;
+            return found != Entity.Null;
+        }
+
+        Entity Single(string what, Type? type = null)
+        {
+            if (FindSingle(out Entity entity, out bool multiple)) return entity;
+            if (type != null) what += "<" + type.Name + ">";
+            throw new InvalidOperationException($"{what}: the query matches {(multiple ? "more than one entity" : "no entity")}");
         }
 
         public Entity GetSingletonEntity() => Single("GetSingletonEntity");
-        public T GetSingleton<T>() where T : unmanaged, IComponentData => _manager.GetComponentData<T>(Single("GetSingleton<" + typeof(T).Name + ">"));
-        public void SetSingleton<T>(T value) where T : unmanaged, IComponentData => _manager.SetComponentData(Single("SetSingleton<" + typeof(T).Name + ">"), value);
-        public RefRW<T> GetSingletonRW<T>() where T : unmanaged, IComponentData => new RefRW<T>(ref _manager.GetComponentDataRW<T>(Single("GetSingletonRW<" + typeof(T).Name + ">")));
+        public T GetSingleton<T>() where T : unmanaged, IComponentData => _manager.GetComponentData<T>(Single("GetSingleton", typeof(T)));
+        public void SetSingleton<T>(T value) where T : unmanaged, IComponentData => _manager.SetComponentData(Single("SetSingleton", typeof(T)), value);
+        public RefRW<T> GetSingletonRW<T>() where T : unmanaged, IComponentData => new RefRW<T>(ref _manager.GetComponentDataRW<T>(Single("GetSingletonRW", typeof(T))));
         public DynamicBuffer<T> GetSingletonBuffer<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => _manager.GetBuffer<T>(Single("GetSingletonBuffer"), isReadOnly);
 
         public bool TryGetSingletonEntity<T>(out Entity entity)
         {
-            if (CalculateEntityCount() != 1) { entity = default; return false; }
-            entity = Single("TryGetSingletonEntity");
-            return true;
+            if (FindSingle(out entity, out _)) return true;
+            entity = default;
+            return false;
         }
 
         public bool TryGetSingleton<T>(out T value) where T : unmanaged, IComponentData

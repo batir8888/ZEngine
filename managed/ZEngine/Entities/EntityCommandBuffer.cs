@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -90,7 +91,7 @@ namespace ZEngine.Entities
             if (Volatile.Read(ref _data->PlayedBack) != 0) throw new InvalidOperationException("The command buffer was already played back");
         }
 
-        byte* Record(Op op, int sortKey, Entity entity, int typeIndex, int dataSize)
+        void Record(Op op, int sortKey, Entity entity, int typeIndex, int dataSize, void* payload = null)
         {
             Check();
             int size = (sizeof(Header) + dataSize + 7) & ~7;
@@ -113,8 +114,9 @@ namespace ZEngine.Entities
                 h->Entity = entity;
                 h->TypeIndex = typeIndex;
                 h->DataSize = dataSize;
+                // Copy under the lock: another writer can move the stream on its very next append.
+                if (dataSize > 0) Buffer.MemoryCopy(payload, h + 1, dataSize, dataSize);
                 d->Length += size;
-                return (byte*)(h + 1);
             }
             finally
             {
@@ -146,7 +148,7 @@ namespace ZEngine.Entities
         {
             CheckRecording();
             Entity e = NewEntity();
-            *(Entity*)Record(Op.Instantiate, sortKey, e, 0, sizeof(Entity)) = prefab;
+            Record(Op.Instantiate, sortKey, e, 0, sizeof(Entity), &prefab);
             return e;
         }
 
@@ -185,29 +187,28 @@ namespace ZEngine.Entities
                 at = list.Count;
                 list.Add(value);
             }
-            *(int*)Record(op, 0, entity, typeIndex, sizeof(int)) = at;
+            Record(op, 0, entity, typeIndex, sizeof(int), &at);
         }
 
         void Add<T>(int sortKey, Entity entity, T component) where T : unmanaged
         {
             int t = TypeManager.GetTypeIndex<T>();
             int size = TypeManager.GetSizeInChunk(t);
-            byte* p = Record(Op.Add, sortKey, entity, t, size);
-            if (size > 0) *(T*)p = component;
+            if (size != 0 && size != sizeof(T)) throw new ArgumentException("Invalid component payload size");
+            Record(Op.Add, sortKey, entity, t, size, &component);
         }
 
         void Set<T>(int sortKey, Entity entity, T component) where T : unmanaged
         {
             int t = TypeManager.GetTypeIndex<T>();
             int size = TypeManager.GetSizeInChunk(t);
-            byte* p = Record(Op.Set, sortKey, entity, t, size);
-            if (size > 0) *(T*)p = component;
+            if (size != 0 && size != sizeof(T)) throw new ArgumentException("Invalid component payload size");
+            Record(Op.Set, sortKey, entity, t, size, &component);
         }
 
         void Append<T>(int sortKey, Entity entity, T element) where T : unmanaged
         {
-            byte* p = Record(Op.Append, sortKey, entity, TypeManager.GetTypeIndex<T>(), sizeof(T));
-            *(T*)p = element;
+            Record(Op.Append, sortKey, entity, TypeManager.GetTypeIndex<T>(), sizeof(T), &element);
         }
 
         // ---- parallel writer --------------------------------------------------------------------------------------------
@@ -246,56 +247,113 @@ namespace ZEngine.Entities
             Data* d = _data;
             if (d->PlayedBack != 0) throw new InvalidOperationException("The command buffer was already played back");
             d->PlayedBack = 1;
-            var records = new List<nint>();
-            for (long at = 0; at < d->Length; at += ((Header*)(d->Buffer + at))->Size) records.Add((nint)(d->Buffer + at));
-            if (d->Parallel != 0)
-                records.Sort((a, b) =>
-                {
-                    var ha = (Header*)a;
-                    var hb = (Header*)b;
-                    return ha->SortKey != hb->SortKey ? ha->SortKey.CompareTo(hb->SortKey) : ha->Sequence.CompareTo(hb->Sequence);
-                });
-            // Reserved entities are created as themselves in their own world; in another world they are remapped.
+            if (d->Length == 0) return;
             bool own = d->Store == manager._store;
-            var map = new Remap(d->Created, d->Store != null && !own);
             List<object>? objects;
             lock (s_objects) s_objects.TryGetValue((nint)d, out objects);
+
+            // Serial records already have playback order. Only parallel playback needs an index.
+            nint[]? rented = null;
+            int count = d->Parallel != 0 ? d->Sequence : 0;
+            Span<nint> records = count <= 128 ? stackalloc nint[count]
+                : (rented = ArrayPool<nint>.Shared.Rent(count)).AsSpan(0, count);
+            long cursor = 0;
             int next = 0;
+            var map = new Remap(d->Created, d->Store != null && !own);
             try
             {
-                for (; next < records.Count; next++) PlayOne(manager, (Header*)records[next], own, map, objects);
+                if (!records.IsEmpty)
+                {
+                    long at = 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        Header* h = (Header*)(d->Buffer + at);
+                        records[i] = (nint)h;
+                        at += h->Size;
+                    }
+                    records.Sort(static (a, b) =>
+                    {
+                        var ha = (Header*)a;
+                        var hb = (Header*)b;
+                        return ha->SortKey != hb->SortKey ? ha->SortKey.CompareTo(hb->SortKey) : ha->Sequence.CompareTo(hb->Sequence);
+                    });
+                    for (; next < count; next++) PlayOne(manager, (Header*)records[next], own, map, objects);
+                }
+                else
+                {
+                    while (cursor < d->Length)
+                    {
+                        Header* h = (Header*)(d->Buffer + cursor);
+                        PlayOne(manager, h, own, map, objects);
+                        cursor += h->Size;
+                    }
+                }
             }
             finally
             {
-                // Entities reserved by the commands that did not run (the one that failed included) go back.
+                // In another world every reservation must be returned. In our own world only
+                // the failing record and those after it still own reservations.
                 if (d->Store != null && EntityManager.IsLive(d->Store))
-                    for (int i = own ? next : 0; i < records.Count; i++)
+                {
+                    if (own && count > 0)
                     {
-                        var h = (Header*)records[i];
-                        if (h->Op is Op.Create or Op.Instantiate) EntityManager.ReleaseReserved(d->Store, h->Entity);
+                        for (; next < count; next++) Release(d, (Header*)records[next]);
                     }
+                    else
+                    {
+                        for (long at = own ? cursor : 0; at < d->Length;)
+                        {
+                            Header* h = (Header*)(d->Buffer + at);
+                            Release(d, h);
+                            at += h->Size;
+                        }
+                    }
+                }
+                map.Dispose();
+                if (rented != null) ArrayPool<nint>.Shared.Return(rented);
+            }
+
+            static void Release(Data* data, Header* h)
+            {
+                if (h->Op is Op.Create or Op.Instantiate) EntityManager.ReleaseReserved(data->Store, h->Entity);
             }
         }
 
-        // The entities created for placeholders (and for reserved entities played back into another world).
-        sealed class Remap
+        // No mapping is needed when a buffer plays back into its original world.
+        readonly struct Remap
         {
-            readonly Entity[] _created;
+            readonly Entity[]? _created;
+            readonly int _count;
             readonly Dictionary<Entity, Entity>? _reserved;
 
             public Remap(int placeholders, bool reserved)
             {
-                _created = new Entity[placeholders + 1];
-                if (reserved) _reserved = new Dictionary<Entity, Entity>();
+                _count = placeholders;
+                _created = placeholders == 0 ? null : ArrayPool<Entity>.Shared.Rent(placeholders);
+                _created.AsSpan(0, placeholders).Clear();
+                _reserved = reserved ? new Dictionary<Entity, Entity>() : null;
             }
 
             public void Created(Entity recorded, Entity real)
             {
-                if (recorded.Index < 0) _created[-recorded.Index] = real;
+                if (recorded.Index < 0) _created![~recorded.Index] = real;
                 else _reserved![recorded] = real;
             }
 
-            public Entity Resolve(Entity e) => e.Index < 0 ? _created[-e.Index] : _reserved != null && _reserved.TryGetValue(e, out Entity r) ? r : e;
+            public Entity Resolve(Entity e)
+            {
+                if (e.Index < 0)
+                {
+                    if ((uint)~e.Index >= (uint)_count) throw new ArgumentException("Invalid command buffer placeholder");
+                    return _created![~e.Index];
+                }
+                return _reserved != null && _reserved.TryGetValue(e, out Entity r) ? r : e;
+            }
+
+            public void Dispose()
+            {
+                if (_created != null) ArrayPool<Entity>.Shared.Return(_created);
+            }
         }
 
         static void PlayOne(EntityManager manager, Header* h, bool own, Remap map, List<object>? objects)
@@ -392,14 +450,14 @@ namespace ZEngine.Entities
     public abstract class EntityCommandBufferSystem : SystemBase
     {
         static readonly List<EntityCommandBufferSystem?> s_registry = new();
-        readonly List<EntityCommandBuffer> _pending = new();
+        readonly Queue<EntityCommandBuffer> _pending = new();
         JobHandle _producers;
         int _id = -1;
 
         public EntityCommandBuffer CreateCommandBuffer()
         {
             var ecb = new EntityCommandBuffer(Allocator.TempJob, EntityManager);
-            _pending.Add(ecb);
+            _pending.Enqueue(ecb);
             if (SystemState.Current is { } s && s != _state)
             {
                 s._commandBufferSystems ??= new List<EntityCommandBufferSystem>();
@@ -438,11 +496,10 @@ namespace ZEngine.Entities
             _producers.Complete();
             _producers = default;
             // Playback can create more buffers (rare): they wait for the next update.
-            var buffers = _pending.ToArray();
-            _pending.Clear();
-            foreach (EntityCommandBuffer ecb in buffers)
+            int count = _pending.Count;
+            for (int i = 0; i < count; i++)
             {
-                EntityCommandBuffer b = ecb;
+                EntityCommandBuffer b = _pending.Dequeue();
                 try { b.Playback(EntityManager); }
                 catch (Exception e) { Debug.LogException(e); }
                 finally { b.Dispose(); }

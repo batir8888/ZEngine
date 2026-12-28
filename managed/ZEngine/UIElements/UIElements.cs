@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ZEngine.Interop;
@@ -19,6 +20,35 @@ namespace ZEngine.UIElements
         static readonly Dictionary<uint, VisualElement> s_wrappers = new();
 
         internal static uint Create(string type) => (uint)Native.ServiceValue("uitk.create", type, "");
+        // BinaryOp 20 reads live native state. Long arguments and older hosts use the JSON service.
+        internal static unsafe int Fast(uint h, uint action, string? a, string? b = null)
+        {
+            if (Native.Api.BinaryOp == null || a == null || a.Contains('\0') || b?.Contains('\0') == true) return 0;
+            byte* x = stackalloc byte[256];
+            byte* y = stackalloc byte[256];
+            if (!Native.TryUtf8(a, new Span<byte>(x, 256)) || !Native.TryUtf8(b, new Span<byte>(y, 256))) return 0;
+            uint* request = stackalloc uint[2] { h, action };
+            return Native.Api.BinaryOp(20, x, y, (byte*)request, 8, null, 0);
+        }
+
+        internal static unsafe string LabelText(uint h, string previous)
+        {
+            if (Native.Api.BinaryOp != null)
+            {
+                uint* request = stackalloc uint[2] { h, 0 };
+                byte* bytes = stackalloc byte[512];
+                int n = Native.Api.BinaryOp(20, null, null, (byte*)request, 8, bytes, 512);
+                if (n == 1) return "";
+                if (n > 1 && n <= 512)
+                {
+                    Span<char> chars = stackalloc char[n - 1];
+                    int count = Encoding.UTF8.GetChars(new ReadOnlySpan<byte>(bytes, n - 1), chars);
+                    return chars[..count].SequenceEqual(previous) ? previous : new string(chars[..count]);
+                }
+            }
+            return GetString(h, "text");
+        }
+
         internal static JsonElement Get(uint h, string key)
         {
             string s = Native.ServiceStringLarge("uitk.get", H(h), key);
@@ -355,7 +385,11 @@ namespace ZEngine.UIElements
     {
         readonly VisualElement m_el;
         internal Style(VisualElement el) { m_el = el; }
-        void S(string uss, string value) => UITK.Set(m_el.handle, "style." + uss, value);
+        void S(string uss, string value)
+        {
+            if (value == null || UITK.Fast(m_el.handle, 6, uss, value) == 0)
+                UITK.Set(m_el.handle, "style." + uss, value);
+        }
         public void Set(string ussProperty, string value) => S(ussProperty, value);   // any USS property, e.g. "transition"
 
         internal static string EnumUss<T>(T v) where T : struct, Enum
@@ -552,7 +586,8 @@ namespace ZEngine.UIElements
         public PickingMode pickingMode { get => (PickingMode)UITK.GetInt(handle, "pickingMode"); set => UITK.Set(handle, "pickingMode", (int)value); }
         public string bindingPath { get => UITK.GetString(handle, "bindingPath"); set => UITK.Set(handle, "bindingPath", value); }
 
-        public Style style => new(this);
+        Style? m_style;
+        public Style style => m_style ??= new(this);
         public ResolvedStyle resolvedStyle => new(this);
         public Rect layout => UITK.GetRect(handle, "layout");
         public Rect worldBound => UITK.GetRect(handle, "worldBound");
@@ -582,11 +617,16 @@ namespace ZEngine.UIElements
         public bool Contains(VisualElement e) { for (var p = e.parent; p != null; p = p.parent) if (p == this) return true; return false; }
 
         // Classes.
-        public void AddToClassList(string c) => Native.ServiceValue("uitk.class", UITK.H(handle), "+" + c);
-        public void RemoveFromClassList(string c) => Native.ServiceValue("uitk.class", UITK.H(handle), "-" + c);
-        public void ToggleInClassList(string c) => Native.ServiceValue("uitk.class", UITK.H(handle), "~" + c);
+        bool ClassOp(uint action, string c, string prefix)
+        {
+            int result = UITK.Fast(handle, action, c);
+            return result == 0 ? Native.ServiceValue("uitk.class", UITK.H(handle), prefix + c) != 0 : result == 2;
+        }
+        public void AddToClassList(string c) => ClassOp(2, c, "+");
+        public void RemoveFromClassList(string c) => ClassOp(3, c, "-");
+        public void ToggleInClassList(string c) => ClassOp(4, c, "~");
         public void EnableInClassList(string c, bool enable) { if (enable) AddToClassList(c); else RemoveFromClassList(c); }
-        public bool ClassListContains(string c) => Native.ServiceValue("uitk.class", UITK.H(handle), "?" + c) != 0;
+        public bool ClassListContains(string c) => ClassOp(5, c, "?");
         public IEnumerable<string> GetClasses() => UITK.Get(handle, "classes").EnumerateArray().Select(x => x.GetString() ?? "").ToList();
         public void ClearClassList() { foreach (string c in GetClasses()) RemoveFromClassList(c); }
 
@@ -678,7 +718,16 @@ namespace ZEngine.UIElements
         internal override string NativeType => "TextElement";
         public TextElement() { }
         internal TextElement(uint h) : base(h) { }
-        public string text { get => UITK.GetString(handle, "text"); set => UITK.Set(handle, "text", value); }
+        string m_lastText = "";
+        public string text
+        {
+            get => m_lastText = UITK.LabelText(handle, m_lastText);
+            set
+            {
+                if (UITK.Fast(handle, 1, value) == 0) UITK.Set(handle, "text", value);
+                m_lastText = value ?? "";
+            }
+        }
     }
 
     public class Label : TextElement

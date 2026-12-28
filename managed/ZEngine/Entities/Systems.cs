@@ -133,14 +133,8 @@ namespace ZEngine.Entities
 
         public TimeData WorldTime => World.Time;
 
-        public EntityQuery GetEntityQuery(params ComponentType[] all) => GetEntityQuery(new EntityQueryDesc { All = all });
-
-        public EntityQuery GetEntityQuery(EntityQueryDesc desc)
-        {
-            var q = new EntityQuery(EntityManager, EntityManager.QueryData(desc), this);
-            _queries.Add(q);
-            return q;
-        }
+        public EntityQuery GetEntityQuery(params ComponentType[] all) => GetEntityQuery(EntityManager.QueryData(all));
+        public EntityQuery GetEntityQuery(EntityQueryDesc desc) => GetEntityQuery(EntityManager.QueryData(desc));
 
         internal EntityQuery GetEntityQuery(EntityQueryData data)
         {

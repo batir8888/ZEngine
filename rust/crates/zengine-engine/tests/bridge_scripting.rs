@@ -1161,6 +1161,23 @@ public class UIProbe : MonoBehaviour
         root.Q<TextField>("player").RegisterValueChangedCallback(e => changed = e.newValue);
         var box = new VisualElement { name = "box" };
         box.AddToClassList("card");
+        var title = root.Q<Label>("title");
+        string original = title.text;
+        title.text = new string('я', 600);
+        if (title.text != new string('я', 600)) throw new System.Exception("long label was truncated");
+        title.text = "Привет 🌍";
+        if (title.text != "Привет 🌍") throw new System.Exception("UTF-8 label did not round-trip");
+        title.text = original;
+        box.EnableInClassList("card", true);
+        _ = box.ClassListContains("card");
+        long start = System.GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 128; i++) {
+            box.EnableInClassList("card", true);
+            if (!box.ClassListContains("card") || !object.ReferenceEquals(original, title.text))
+                throw new System.Exception("unchanged label or class was lost");
+        }
+        if (System.GC.GetAllocatedBytesForCurrentThread() != start)
+            throw new System.Exception("repeated HUD reads allocated");
         box.style.width = 120;
         box.style.height = 40;
         box.style.backgroundColor = Color.red;
@@ -1203,6 +1220,7 @@ public class UIProbe : MonoBehaviour
     assert!(e.enter_play());
     tick(e, 3, DT);
     let root_el = zengine_ui::document_root(doc).expect("document panel");
+    root_el.q_name("title").unwrap().set_text("Native change");
     let panel = root_el.panel().expect("panel");
     let play = root_el.q_name("play").expect("play");
     let player = root_el.q_name("player").expect("player");
@@ -1225,7 +1243,7 @@ public class UIProbe : MonoBehaviour
     println!("{ui}");
     // The button click stops at the button; the root sees only the click on the text field. 2 presses trickled
     // through the root, typed text, the C#-built box and list.
-    assert_eq!(ui, "UI:1:1:2:Ada:120:item alpha:Main menu:True:Ada");
+    assert_eq!(ui, "UI:1:1:2:Ada:120:item alpha:Native change:True:Ada");
     e.exit_play();
     let mut s = e.scene().borrow_mut();
     for n in ["UIProbeHost", "UI"] {

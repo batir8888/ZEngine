@@ -115,7 +115,8 @@ pub struct EcsWorld {
     /// Last submitted render batch structural version (for incremental `Scene::move_instances`).
     render_submitted_version: u64,
     render_last_version: u32,
-    render_batch_values: Vec<i32>,
+    render_scene_version: u64,
+    render_batches: FxHashMap<i32, usize>,
     /// Cached `(arch_idx, l2w_col, batch_idx)` entries for O(1) incremental `sync_render_batches`.
     render_arch_batches: Vec<(usize, usize, usize)>,
     render_offsets_scratch: Vec<usize>,
@@ -166,7 +167,8 @@ impl EcsWorld {
             events: EventBus::new(),
             render_submitted_version: 0,
             render_last_version: 0,
-            render_batch_values: Vec::new(),
+            render_scene_version: 0,
+            render_batches: FxHashMap::default(),
             render_arch_batches: Vec::new(),
             render_offsets_scratch: Vec::new(),
             transform_scratch: TransformScratch::default(),
@@ -1066,9 +1068,13 @@ impl EcsWorld {
         let l2w_t = self.registry.builtin.local_to_world;
 
         // Fast path: renderable membership unchanged — push only chunks whose LocalToWorld changed since last render.
-        if self.render_submitted_version == self.render_structural_version && !self.render_batch_values.is_empty() {
+        let owns_batches = !self.render_batches.is_empty() && self.render_scene_version == scene.instances_version();
+        if self.render_submitted_version == self.render_structural_version && self.render_batches.is_empty() {
+            return;
+        }
+        if owns_batches && self.render_submitted_version == self.render_structural_version {
             self.render_offsets_scratch.clear();
-            self.render_offsets_scratch.resize(self.render_batch_values.len(), 0);
+            self.render_offsets_scratch.resize(self.render_batches.len(), 0);
             let mut any_moved = false;
             for &(arch_idx, l2w_col, batch_idx) in &self.render_arch_batches {
                 let arch = &self.archetypes[arch_idx];
@@ -1095,84 +1101,66 @@ impl EcsWorld {
             return;
         }
 
-        // Full rebuild of instance batches grouped by RenderMesh shared value.
-        let mut batch_of: FxHashMap<i32, usize> = FxHashMap::default();
-        let mut values: Vec<i32> = Vec::new();
-        let mut matrices_per_batch: Vec<Vec<Mat4>> = Vec::new();
-        let mut raw_arch_batches: Vec<(usize, usize, usize)> = Vec::new();
-
+        // A structural change only needs a new mapping. Fill the existing scene vectors directly
+        // instead of collecting one matrix vector per mesh and then compacting and remapping it.
+        self.render_batches.clear();
+        self.render_arch_batches.clear();
+        self.render_offsets_scratch.clear();
         for (arch_idx, arch) in self.archetypes.iter().enumerate() {
-            if !arch.is_renderable {
+            if !arch.is_renderable || arch.entity_count == 0 {
                 continue;
             }
             let (Some(rm_col), Some(l2w_col)) = (arch.index_of(rm_t), arch.index_of(l2w_t)) else {
                 continue;
             };
-            let val_idx = arch.key.shared_values[rm_col];
-            let Some(desc) = self.render_meshes.get(val_idx as usize) else {
-                continue;
-            };
-            if desc.mesh.is_empty() {
+            let value = arch.key.shared_values[rm_col];
+            if self.render_meshes.get(value as usize).is_none_or(|d| d.mesh.is_empty()) {
                 continue;
             }
-            let b_idx = *batch_of.entry(val_idx).or_insert_with(|| {
-                let id = values.len();
-                values.push(val_idx);
-                matrices_per_batch.push(Vec::new());
-                id
+            let batch = *self.render_batches.entry(value).or_insert_with(|| {
+                self.render_offsets_scratch.push(0);
+                self.render_offsets_scratch.len() - 1
             });
-            raw_arch_batches.push((arch_idx, l2w_col, b_idx));
-            for &c in &arch.chunks {
-                unsafe {
-                    let count = (*c).count as usize;
-                    if count == 0 {
-                        continue;
-                    }
-                    let mats = std::slice::from_raw_parts(Chunk::column(c, l2w_col) as *const Mat4, count);
-                    matrices_per_batch[b_idx].extend_from_slice(mats);
-                }
-            }
+            self.render_offsets_scratch[batch] += arch.entity_count;
+            self.render_arch_batches.push((arch_idx, l2w_col, batch));
         }
-
-        let mut batches = Vec::with_capacity(values.len());
-        let mut compact_values = Vec::with_capacity(values.len());
-        let mut remap = vec![usize::MAX; values.len()];
-        for (i, &val_idx) in values.iter().enumerate() {
-            if matrices_per_batch[i].is_empty() {
-                continue;
-            }
-            let desc = &self.render_meshes[val_idx as usize];
-            let new_idx = batches.len();
-            remap[i] = new_idx;
-            compact_values.push(val_idx);
-            batches.push(InstanceBatch {
-                mesh: desc.mesh.clone(),
-                material: desc.material.clone(),
-                layer: desc.layer,
-                cast_shadows: desc.cast_shadows,
-                receive_shadows: desc.receive_shadows,
-                matrices: std::mem::take(&mut matrices_per_batch[i]),
-                tints: Vec::new(),
-                lods: Vec::new(),
-                shadow_distance: 0.0,
-                shadow_lod_bias: 0,
-                shadow_proxy_mesh: String::new(),
-            });
-        }
-        if batches.is_empty() && self.render_batch_values.is_empty() {
-            self.render_submitted_version = self.render_structural_version;
+        self.render_submitted_version = self.render_structural_version;
+        if self.render_batches.is_empty() && !owns_batches {
             return;
         }
-        self.render_arch_batches.clear();
-        for (arch_idx, l2w_col, old_b) in raw_arch_batches {
-            let new_b = remap[old_b];
-            if new_b != usize::MAX {
-                self.render_arch_batches.push((arch_idx, l2w_col, new_b));
+        scene.rebuild_instances(|batches| {
+            batches.resize_with(self.render_batches.len(), InstanceBatch::default);
+            for (&value, &batch) in &self.render_batches {
+                let desc = &self.render_meshes[value as usize];
+                let out = &mut batches[batch];
+                desc.mesh.clone_into(&mut out.mesh);
+                desc.material.clone_into(&mut out.material);
+                out.layer = desc.layer;
+                out.cast_shadows = desc.cast_shadows;
+                out.receive_shadows = desc.receive_shadows;
+                out.tints.clear();
+                out.lods.clear();
+                out.shadow_distance = 0.0;
+                out.shadow_lod_bias = 0;
+                out.shadow_proxy_mesh.clear();
+                out.matrices.clear();
+                out.matrices.reserve(self.render_offsets_scratch[batch]);
             }
-        }
-        scene.set_instances(batches);
-        self.render_batch_values = compact_values;
-        self.render_submitted_version = self.render_structural_version;
+            for &(arch_idx, col, batch) in &self.render_arch_batches {
+                let out = &mut batches[batch].matrices;
+                for &chunk in &self.archetypes[arch_idx].chunks {
+                    // SAFETY: this archetype has LocalToWorld (a Mat4) and owns the live rows.
+                    unsafe {
+                        let count = (*chunk).count as usize;
+                        out.extend_from_slice(std::slice::from_raw_parts(
+                            Chunk::column(chunk, col).cast::<Mat4>(),
+                            count,
+                        ));
+                    }
+                }
+            }
+        });
+        self.render_scene_version = scene.instances_version();
         self.render_last_version = self.global_version;
         self.bump_version();
     }

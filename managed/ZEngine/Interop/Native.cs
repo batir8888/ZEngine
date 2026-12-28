@@ -181,6 +181,16 @@ namespace ZEngine.Interop
             fixed (byte* y = Utf8(a2)) Api.ServiceK(key, x, y, f, &r, null, 0);
             return r;
         }
+        // The block is already UTF-8. Pass it straight to the synchronous service.
+        internal static void SetPropertyBlock(uint id, ReadOnlySpan<byte> block)
+        {
+            if (block.IsEmpty || block[^1] != 0) throw new ArgumentException("Expected terminated JSON", nameof(block));
+            byte* key = stackalloc byte[11];
+            id.TryFormat(new Span<byte>(key, 10), out int n, provider: System.Globalization.CultureInfo.InvariantCulture);
+            key[n] = 0;
+            fixed (byte* data = block) CallService("render.setBlock", key, data, 0, null, null, 0);
+        }
+
         internal static bool Service(string service, string a1 = "", string a2 = "", float f = 0f)
         {
             byte* sx = stackalloc byte[256];

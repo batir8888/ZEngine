@@ -38,7 +38,7 @@ namespace ZEngine.Entities
         {
             EntityManager m = CurrentManager;
             int t = TypeManager.GetTypeIndex<T>();
-            return new EntityQuery(m, m.GetOrCreateQueryData(new ReadOnlySpan<int>(in t), default, default, default, EntityQueryOptions.Default), null);
+            return m.SingletonQuery(t);
         }
 
         public static T GetSingleton<T>() where T : unmanaged, IComponentData => SingletonQuery<T>().GetSingleton<T>();

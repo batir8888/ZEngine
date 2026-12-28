@@ -469,7 +469,7 @@ namespace ZEngine
         public float scaleInLightmap { get => Native.GetFloat(id, "scaleInLightmap", 1f); set => Native.SetFloat(id, "scaleInLightmap", value); }
         // Per-renderer values for custom shader properties (they win over the material and global values).
         public void SetPropertyBlock(MaterialPropertyBlock? block)
-            => Native.Service("render.setBlock", id.ToString(System.Globalization.CultureInfo.InvariantCulture), block?.ToJson() ?? "{}");
+            => Native.SetPropertyBlock(id, block == null ? "{}\0"u8 : block.Utf8Block());
         public void GetPropertyBlock(MaterialPropertyBlock block)
             => block.FromJson(Native.ServiceStringLarge("render.getBlock", id.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         public unsafe bool HasPropertyBlock()
