@@ -24,7 +24,7 @@
 mod exe_info;
 
 fn main() {
-    exe_info::embed(exe_info::Exe { icon: None, description: "", file_name: "zengine-player.exe" });
+    exe_info::embed(exe_info::PLAYER);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("emscripten") {
         return;
     }

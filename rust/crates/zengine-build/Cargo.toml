@@ -1,7 +1,21 @@
 [package]
 name = "zengine-build"
-description = "Git build identifier for ZEngine executables, kept in a tiny crate so commits do not recompile heavy crates."
+description = "Git build identifier and Windows distribution stamping for ZEngine executables."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[features]
+dist-stamp = ["dep:windows-sys"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "zengine-stamp"
+path = "src/stamp.rs"
+required-features = ["dist-stamp"]

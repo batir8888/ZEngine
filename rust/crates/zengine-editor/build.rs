@@ -5,11 +5,7 @@
 mod exe_info;
 
 fn main() {
-    exe_info::embed(exe_info::Exe {
-        icon: Some("../../../assets/branding/zengine-editor.ico"),
-        description: "ZEngine Editor",
-        file_name: "zengine-editor.exe",
-    });
+    exe_info::embed(exe_info::EDITOR);
     let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     if windows && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         for name in ["NvOptimusEnablement", "AmdPowerXpressRequestHighPerformance"] {

@@ -6,7 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+dist-stamp = ["zengine-build/dist-stamp"]
+
 [dependencies]
+zengine-build = { workspace = true, optional = true }
 mimalloc.workspace = true
 zengine-core.workspace = true
 zengine-editor-ui.workspace = true
@@ -36,7 +40,6 @@ zengine-audio.workspace = true
 zengine-nav.workspace = true
 zengine-cloth.workspace = true
 zengine-model.workspace = true
-zengine-build.workspace = true
 image.workspace = true
 flate2.workspace = true
 tar.workspace = true

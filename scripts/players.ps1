@@ -219,9 +219,12 @@ try {
     # ---- the player ----
     $cargoArgs = @("-p", "zengine-player")
     if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
+    $stamp = $isWin -and $Rid -eq "win-x64" -and $Config -eq "Release"
+    if ($stamp) { $cargoArgs += "--features", "dist-stamp" }
     Push-Location (Join-Path $root "rust")
     try {
-        $env:ZENGINE_BUILD_DIRTY = & (Join-Path $PSScriptRoot "build-dirty.ps1")
+        $dirty = & (Join-Path $PSScriptRoot "build-dirty.ps1")
+        if (-not $stamp) { $env:ZENGINE_BUILD_DIRTY = $dirty }
         if ($Rid -eq $hostRid) {
             Write-Host "=== Player for $Rid (this machine)"
             & cargo build @cargoArgs
@@ -279,7 +282,15 @@ try {
             $built = Join-Path $root "rust/target/$triple/$targetDir/$exe"
         }
     } finally { $env:ZENGINE_BUILD_DIRTY = $null; Pop-Location }
-    Copy-Item -Force $built (Join-Path $out $exe)
+    $copy = Copy-Item -Force $built (Join-Path $out $exe) -PassThru
+    if ($stamp) {
+        Push-Location (Join-Path $root "rust")
+        try {
+            $env:ZENGINE_BUILD_DIRTY = $dirty
+            & cargo run --release -p zengine-build --features dist-stamp -- $copy.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Stamping Windows player failed" }
+        } finally { $env:ZENGINE_BUILD_DIRTY = $null; Pop-Location }
+    }
 
     # ---- ZEngine.dll, plain IL (Roslyn stays with the editor) ----
     Need "dotnet" "Install the .NET 11 SDK."

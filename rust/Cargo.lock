@@ -4137,6 +4137,10 @@ dependencies = [
 [[package]]
 name = "zengine-build"
 version = "0.6.0"
+dependencies = [
+ "tempfile",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "zengine-cli"

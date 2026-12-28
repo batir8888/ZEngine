@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+dist-stamp = ["zengine-build/dist-stamp"]
+
 [dependencies]
 zengine-core.workspace = true
 zengine-build.workspace = true

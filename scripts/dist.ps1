@@ -41,10 +41,16 @@ $builds = if ($Config -eq "Debug") {
 } else {
     @{ "dist" = @("zengine-player"); "release" = @("zengine-editor", "zengine-cli") }
 }
-# Uncommitted sources mark the build id "+dirty"; the variable is only for the cargo runs started here.
-$env:ZENGINE_BUILD_DIRTY = & (Join-Path $PSScriptRoot "build-dirty.ps1")
+# For Windows releases, git changes should only update the distribution copies, never invalidate player LTO.
+$stamp = $isWin -and $Config -eq "Release"
+$dirty = & (Join-Path $PSScriptRoot "build-dirty.ps1")
+if (-not $stamp) { $env:ZENGINE_BUILD_DIRTY = $dirty }
 $procs = foreach ($prof in $builds.Keys) {
     $cargoArgs = @("build") + ($builds[$prof] | ForEach-Object { "-p", $_ })
+    if ($stamp) {
+        $cargoArgs += "--features", "dist-stamp"
+        if ($prof -eq "release") { $cargoArgs += "-p", "zengine-build" }
+    }
     if ($prof -ne "debug") { $cargoArgs += "--profile", $prof }
     $p = Start-Process cargo -ArgumentList $cargoArgs -WorkingDirectory $rust -NoNewWindow -PassThru
     $null = $p.Handle # keeps ExitCode readable after the process exits
@@ -55,11 +61,19 @@ $procs | ForEach-Object { $_.WaitForExit() }
 if ($procs | Where-Object { $_.ExitCode -ne 0 }) { throw "cargo build failed" }
 
 New-Item -ItemType Directory -Force $Prefix | Out-Null
-foreach ($prof in $builds.Keys) {
+$copies = foreach ($prof in $builds.Keys) {
     foreach ($package in $builds[$prof]) {
         $name = if ($package -eq "zengine-cli") { "zengine" } else { $package }
-        Copy-Item -Force (Join-Path $rust "target/$prof/$name$exe") $Prefix
+        Copy-Item -Force (Join-Path $rust "target/$prof/$name$exe") $Prefix -PassThru
     }
+}
+if ($stamp) {
+    Push-Location $rust
+    try {
+        $env:ZENGINE_BUILD_DIRTY = $dirty
+        & (Join-Path $rust "target/release/zengine-stamp.exe") $copies.FullName
+        if ($LASTEXITCODE -ne 0) { throw "Stamping Windows executables failed" }
+    } finally { $env:ZENGINE_BUILD_DIRTY = $null; Pop-Location }
 }
 
 Write-Host "=== Managed runtime (C# 15 / .NET 11)"

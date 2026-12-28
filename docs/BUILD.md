@@ -34,7 +34,7 @@ cargo build --release
 
 ```bat
 scripts\build-release.cmd    rem → dist\ для выпуска игр: плеер с fat LTO
-scripts\build-fast.cmd       rem → dist\ быстрее: всё с thin LTO
+scripts\build-fast.cmd       rem → dist\ быстрее: плеер с thin LTO
 ```
 
 Оба — обёртки над `scripts\dist.ps1` (без `-Fast` и с ним) и передают ему свои аргументы (`-Config Debug`,
@@ -52,6 +52,13 @@ scripts\player-web.cmd       rem players\web\ и players\web-mt\ (WebGPU и WebG
 плеер — с fat LTO (профиль `dist`), редактор и `zengine` — обычным `release` без LTO. `-Fast` собирает плеер с thin LTO (`dist-thin`, плеер на 1–9% медленнее) — чтобы
 попробовать dist, а не выпускать игры. При запуске из
 `rust\target` без `dist` путь к управляемому слою задаёт переменная `ZENGINE_MANAGED_DIR`.
+
+На Windows обе команды и `player-windows.cmd` в Release используют фичу `dist-stamp`.
+Номер коммита и пометку `+dirty` утилита `zengine-stamp` записывает в ресурсы копий exe при упаковке.
+Смена этих данных сама по себе больше не запускает LTO. При изменении кода плеера или его зависимостей
+Cargo по-прежнему пересобирает плеер с выбранным уровнем оптимизации. Для выпуска берите файлы из
+`dist\` или заданного `-Prefix`. Промежуточные exe в `rust\target` у такой сборки показывают `unstamped`.
+Обычная команда `cargo build --release` по-прежнему встраивает номер сборки при компиляции.
 
 ## Сборка на Linux
 

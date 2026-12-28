@@ -1,4 +1,4 @@
-//! Emits `ZENGINE_BUILD` from git (only this tiny crate rebuilds when `HEAD` moves).
+//! Ordinary builds get their git id here. Windows distributions stamp the final copies instead.
 
 #[allow(dead_code)]
 #[path = "../../build-support/exe_info.rs"]
