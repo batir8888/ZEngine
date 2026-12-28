@@ -1,6 +1,9 @@
 //! Native window (winit) with the C++ engine's pump-style API: create, then call
 //! [`Window::pump_messages`] once per frame.
 
+#[cfg(windows)]
+mod display;
+
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -63,6 +66,8 @@ struct State {
 }
 
 pub struct Window {
+    #[cfg(windows)]
+    display: Option<display::Display>,
     event_loop: EventLoop<()>,
     state: State,
 }
@@ -77,6 +82,8 @@ impl Window {
             .with_visible(visible);
         let attrs = with_program_icon(attrs);
         let mut w = Window {
+            #[cfg(windows)]
+            display: None,
             event_loop,
             state: State {
                 attrs: Some(attrs),
@@ -105,6 +112,10 @@ impl Window {
                 return Err(WindowError::Create(e));
             }
             if w.state.window.is_some() {
+                #[cfg(windows)]
+                {
+                    w.display = display::Display::watch(w.native());
+                }
                 return Ok(w);
             }
         }
@@ -158,6 +169,27 @@ impl Window {
     pub fn is_minimized(&self) -> bool {
         self.state.minimized
     }
+    /// False for an active or dimmed display and when the system has reported no state.
+    pub fn is_display_off(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.display.as_ref().is_some_and(display::Display::off)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// A synchronized present needs a display clock. While the session display is off, render
+    /// into the usual offscreen targets and pace the loop without enqueuing a swapchain blit.
+    pub fn suspended_present_rate(&self, target_fps: f64) -> Option<f64> {
+        self.is_display_off().then(|| {
+            let hz = self.current_resolution().refresh_rate as f64;
+            if target_fps > 0.0 { target_fps.min(hz) } else { hz }
+        })
+    }
+
     pub fn consume_resize(&mut self) -> bool {
         std::mem::take(&mut self.state.resized)
     }

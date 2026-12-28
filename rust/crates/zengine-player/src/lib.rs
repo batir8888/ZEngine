@@ -897,13 +897,19 @@ impl Game {
         let readback_now = self.recorder.is_some() || screenshot_end || remote_shot;
         let (sync_shots, async_shots) = if readback_now { (shots, Vec::new()) } else { (Vec::new(), shots) };
 
+        let target_fps = self.engine.target_frame_rate.get() as f64;
+        let suspended_rate = self.window.as_ref().and_then(|w| w.suspended_present_rate(target_fps));
         let job = RenderFrameJob {
             views,
             fallback,
             upscale,
             ui: std::mem::take(&mut self.ui),
             use_backbuffer: self.window.is_some(),
-            present_vsync: self.window.as_ref().map(|_| self.engine.v_sync_count.get() > 0 && !self.benchmark),
+            present_vsync: self
+                .window
+                .as_ref()
+                .filter(|_| suspended_rate.is_none())
+                .map(|_| self.engine.v_sync_count.get() > 0 && !self.benchmark),
             readback_now,
             async_shots,
         };
@@ -950,7 +956,7 @@ impl Game {
         // Application.targetFrameRate: precise cap. Browsers pace the frames themselves.
         if self.window.is_some() && !self.benchmark && !cfg!(target_os = "emscripten") {
             let _p = profile!("Wait.FrameLimiter");
-            self.limiter.wait(self.engine.target_frame_rate.get() as f64);
+            self.limiter.wait(suspended_rate.unwrap_or(target_fps));
         }
         {
             // Read counters from the most recently completed frame (N-1) so the render thread stays overlapped

@@ -248,6 +248,8 @@ pub(crate) fn cpu_parent_of(track: &'static str) -> Option<&'static str> {
         Some("CPU.Items")
     } else if track.starts_with("CPU.Shadows.") {
         Some("CPU.Shadows")
+    } else if track.starts_with("CPU.Submit.") {
+        Some("CPU.Submit")
     } else if track.starts_with("CPU.") {
         Some("Render.Scene")
     } else {

@@ -1653,7 +1653,9 @@ impl EditorApp {
             if daemon {
                 self.publish_remote_status();
             }
-            if need_render {
+            let suspended_rate =
+                self.window.as_ref().and_then(|w| w.suspended_present_rate(self.engine.target_frame_rate.get() as f64));
+            if need_render && suspended_rate.is_none() {
                 let _s = zengine_platform::profiler::Scope::new("Present");
                 // Benchmarks run unpaced unless --paced is passed; Play Mode respects v_sync_count;
                 // interactive Edit Mode and the Start Screen keep VSync enabled to avoid spinning at 1000+ FPS.
@@ -1675,7 +1677,7 @@ impl EditorApp {
             if daemon {
                 self.pace_headless_daemon();
             } else if self.bench.is_none() || self.args.paced {
-                self.pace_frame();
+                self.pace_frame(suspended_rate);
             }
             if !daemon || self.remote_wants_profile() {
                 let mut p = zengine_platform::Profiler::get();
@@ -2280,7 +2282,7 @@ impl EditorApp {
 
     /// Frame pacing: low rate in the background and when idle (both Edit Mode and Start Screen),
     /// respects `target_frame_rate` in Play Mode, and caps active interactive Edit Mode if VSync is unavailable.
-    fn pace_frame(&mut self) {
+    fn pace_frame(&mut self, suspended_rate: Option<f64>) {
         if self.remote_busy() || self.auto.active {
             self.frame_limiter.reset();
             return;
@@ -2299,8 +2301,8 @@ impl EditorApp {
             }
             return;
         }
-        // Play Mode: honor Application.targetFrameRate when positive; otherwise VSync paces the loop.
-        let tfr = self.engine.target_frame_rate.get() as f64;
+        // Play Mode: keep the script settings intact across display off/on transitions.
+        let tfr = suspended_rate.unwrap_or_else(|| self.engine.target_frame_rate.get() as f64);
         if tfr > 0.0 {
             self.frame_limiter.wait(tfr.clamp(1.0, 1000.0));
         } else {

@@ -336,7 +336,7 @@ impl ProgressScreen {
         if window.consume_resize() {
             renderer.resize_backbuffer(window.width(), window.height());
         }
-        if window.is_minimized() {
+        if window.is_minimized() || window.is_display_off() {
             return;
         }
         // Labels.

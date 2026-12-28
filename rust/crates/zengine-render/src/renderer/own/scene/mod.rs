@@ -1963,10 +1963,12 @@ impl<B: OwnBackend> State<B> {
         }
         let submit_start = std::time::Instant::now();
         timers.resolve(&mut list);
+        let queue_start = std::time::Instant::now();
         let fence = match textures.take_pending() {
             Some(tex_list) => device.submit_many(vec![tex_list, list])?,
             None => device.submit(list)?,
         };
+        cpu_track("CPU.Submit.Queue", queue_start);
         virtual_textures.submitted(fence);
         timers.submitted(fence);
         #[cfg(not(target_os = "emscripten"))]
@@ -1975,7 +1977,9 @@ impl<B: OwnBackend> State<B> {
             if scene_fences.len() > 2
                 && let Some(old) = scene_fences.pop_front()
             {
+                let wait_start = std::time::Instant::now();
                 device.wait(old)?;
+                cpu_track("CPU.Submit.Wait", wait_start);
             }
         }
         cpu_track("CPU.Submit", submit_start);

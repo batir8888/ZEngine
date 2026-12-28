@@ -30,7 +30,7 @@ libloading.workspace = true
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_System_Power"] }
 windows-sys.workspace = true
 windows-core.workspace = true
 

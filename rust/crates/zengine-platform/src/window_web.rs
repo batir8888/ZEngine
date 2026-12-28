@@ -147,6 +147,14 @@ impl Window {
         false
     }
 
+    pub fn is_display_off(&self) -> bool {
+        false
+    }
+
+    pub fn suspended_present_rate(&self, _target_fps: f64) -> Option<f64> {
+        None
+    }
+
     pub fn consume_resize(&mut self) -> bool {
         std::mem::take(&mut self.resized)
     }
