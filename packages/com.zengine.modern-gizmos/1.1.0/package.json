@@ -1,0 +1,18 @@
+{
+  "name": "com.zengine.modern-gizmos",
+  "version": "1.1.0",
+  "displayName": "Modern Gizmos",
+  "description": "Pickable Scene icons and component guides for cameras, lights, sound, probes, volumes, particles and colliders. Includes optional transform tools.",
+  "author": "ZEngine",
+  "license": "MIT",
+  "zengine": "0.6.0",
+  "category": "Tools",
+  "keywords": ["editor", "scene", "gizmos", "icons", "handles"],
+  "samples": [
+    {
+      "displayName": "Icon Gallery",
+      "description": "An editor command that creates camera, light, audio, effects and collider examples.",
+      "path": "Samples~/Icon Gallery"
+    }
+  ]
+}

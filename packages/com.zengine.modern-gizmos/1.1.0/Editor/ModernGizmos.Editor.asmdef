@@ -1,0 +1,5 @@
+{
+  "name": "ModernGizmos.Editor",
+  "includePlatforms": ["Editor"],
+  "autoReferenced": false
+}
