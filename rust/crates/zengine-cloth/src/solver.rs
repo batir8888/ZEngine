@@ -9,6 +9,7 @@ use zengine_scene::components::{
 use crate::collide::{Contact, Shape, Sweep};
 use crate::contact::{Contacts, Neighbours, Pass, Surface};
 use crate::math::{Spring, angle_between, angle_of, finite, from_to, part_of, per_step, spring_step, turn_toward};
+use crate::parallel::Plan;
 use crate::volume::Volumes;
 
 /// Lightweight snapshot of the simulation parameters of a [`Cloth`] component, omitting large setup-only arrays
@@ -309,6 +310,10 @@ pub(crate) struct Particles {
     link_weights: Vec<(f32, f32, f32)>,
     /// Rest lengths of links computed once per substep and reused across both `distances()` passes.
     link_rest_lens: Vec<f32>,
+    stretch_plan: Plan<2>,
+    bend_plan: Plan<4>,
+    #[cfg(target_arch = "x86_64")]
+    moving_runs: Vec<std::ops::Range<usize>>,
     /// Cached per-particle collision radii (`radius * radius_curve(depth)`).
     radii: Vec<f32>,
     radii_key: (u32, u32, u64),
@@ -339,6 +344,10 @@ impl Particles {
             inv_masses: Vec::new(),
             link_weights: Vec::new(),
             link_rest_lens: Vec::new(),
+            stretch_plan: Plan::default(),
+            bend_plan: Plan::default(),
+            #[cfg(target_arch = "x86_64")]
+            moving_runs: Vec::new(),
             radii: Vec::new(),
             radii_key: (u32::MAX, u32::MAX, u64::MAX),
             max_radius: 0.0,
@@ -352,6 +361,27 @@ impl Particles {
 
     fn ensure_topo_cache(&mut self, topology: &Topology) {
         if self.inv_masses.len() != topology.len() {
+            self.stretch_plan = Plan::build(topology.len(), topology.links.len(), 768, |i| {
+                let link = topology.links[i];
+                [link.a, link.b]
+            });
+            self.bend_plan = Plan::build(topology.len(), topology.bends.len(), 256, |i| topology.bends[i].corners);
+            #[cfg(target_arch = "x86_64")]
+            {
+                self.moving_runs.clear();
+                let mut start = 0;
+                for (i, &attr) in topology.attributes.iter().enumerate() {
+                    if attr == Attribute::Fixed {
+                        if start < i {
+                            self.moving_runs.push(start..i);
+                        }
+                        start = i + 1;
+                    }
+                }
+                if start < topology.len() {
+                    self.moving_runs.push(start..topology.len());
+                }
+            }
             self.inv_masses.clear();
             self.inv_masses.extend((0..topology.len()).map(|i| topology.inverse_mass(i)));
         }
@@ -563,6 +593,29 @@ impl Particles {
         let spring = (s.cloth_type == CLOTH_SPRING && s.spring_stiffness > 0.0)
             .then(|| Spring::new(s.spring_stiffness, base_damp * s.damping_curve.evaluate(0.0, 1.0, 1.0), h));
         let windy = s.wind != 0.0 && !step.wind.is_empty();
+        #[cfg(target_arch = "x86_64")]
+        if !windy && !has_damping_curve && spring.is_none() && topology.len() >= 32 {
+            let mut first = 0;
+            for run in &self.moving_runs {
+                let fixed = first..run.start;
+                self.positions[fixed.clone()].copy_from_slice(&step.base.positions[fixed.clone()]);
+                self.old[fixed.clone()].copy_from_slice(&step.base.positions[fixed.clone()]);
+                self.velocities[fixed].fill(Vec3::ZERO);
+                crate::simd::integrate(
+                    &mut self.positions[run.clone()],
+                    &self.velocities[run.clone()],
+                    &mut self.old[run.clone()],
+                    scalar_keep,
+                    gravity * h,
+                    h,
+                );
+                first = run.end;
+            }
+            self.positions[first..].copy_from_slice(&step.base.positions[first..]);
+            self.old[first..].copy_from_slice(&step.base.positions[first..]);
+            self.velocities[first..].fill(Vec3::ZERO);
+            return;
+        }
         let pressure = windy && !topology.triangles.is_empty();
         if pressure {
             crate::mesh::surface_normals(&topology.triangles, &self.positions, &mut self.wind_normals);
@@ -644,25 +697,33 @@ impl Particles {
     fn distances(&mut self, topology: &Topology, s: &SimCloth, h: f32) {
         let structural = per_step(s.stiffness, h);
         let lateral = per_step(s.lateral_stiffness, h);
-        for ((link, &(wa, wb, inv_sum)), &rest_len) in
-            topology.links.iter().zip(&self.link_weights).zip(&self.link_rest_lens)
-        {
+        let weights = &self.link_weights;
+        let lengths = &self.link_rest_lens;
+        let project = |i: usize, _: [u32; 2], p: &mut [Vec3; 2]| {
+            let (wa, wb, inv_sum) = weights[i];
             if inv_sum <= 0.0 {
-                continue;
+                return;
             }
-            let (a, b) = (link.a as usize, link.b as usize);
-            let d = self.positions[b] - self.positions[a];
+            let d = p[1] - p[0];
             let len = d.length();
             if len <= 1e-6 {
-                continue;
+                return;
             }
-            let k = match link.kind {
+            let k = match topology.links[i].kind {
                 LinkKind::Structural => structural,
                 LinkKind::Lateral => lateral,
             };
-            let correction = d * ((len - rest_len) / len * k * inv_sum);
-            self.positions[a] += correction * wa;
-            self.positions[b] -= correction * wb;
+            let correction = d * ((len - lengths[i]) / len * k * inv_sum);
+            p[0] += correction * wa;
+            p[1] -= correction * wb;
+        };
+        if !self.stretch_plan.project(&mut self.positions, project) {
+            for (i, link) in topology.links.iter().enumerate() {
+                let (a, b) = (link.a as usize, link.b as usize);
+                let mut p = [self.positions[a], self.positions[b]];
+                project(i, [link.a, link.b], &mut p);
+                [self.positions[a], self.positions[b]] = p;
+            }
         }
     }
 
@@ -715,6 +776,12 @@ impl Particles {
     fn bending(&mut self, topology: &Topology, s: &SimCloth, h: f32) {
         let k = per_step(s.bend_stiffness, h);
         if k <= 0.0 {
+            return;
+        }
+        let masses = &self.inv_masses;
+        if self.bend_plan.project(&mut self.positions, |i, corners, p| {
+            unfold(p, corners.map(|j| masses[j as usize]), topology.bends[i].rest, k);
+        }) {
             return;
         }
         for bend in &topology.bends {
@@ -845,18 +912,36 @@ impl Particles {
             let (lo, hi) = if fast.is_some() { bounds } else { (lo, hi) };
             let (lo, hi) = (lo - pad, hi + pad);
             if !edges && fast.is_none() {
-                // In point mode most particles miss a limb on the first or second axis.
-                for i in 0..self.positions.len() {
+                let visit = |this: &mut Self, i: usize| {
+                    if this.inv_masses[i] > 0.0
+                        && let Some(hit) = shape.touch_point(this.positions[i], this.radii[i])
+                    {
+                        let velocity = shape.velocity_at(before, hit.at, step.dt);
+                        this.collider_push(i, hit.normal * hit.depth, &hit, velocity, step.dt);
+                    }
+                };
+                #[cfg(target_arch = "x86_64")]
+                let tail = {
+                    let test = crate::simd::BoxTest::new(lo, hi);
+                    let mut first = 0;
+                    while let Some(points) = self.positions[first..].first_chunk() {
+                        let mut mask = test.candidates(points);
+                        while mask != 0 {
+                            visit(self, first + mask.trailing_zeros() as usize / 3);
+                            mask &= mask - 1;
+                        }
+                        first += 4;
+                    }
+                    first
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let tail = 0;
+                for i in tail..self.positions.len() {
                     let p = self.positions[i];
                     if p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z {
                         continue;
                     }
-                    if self.inv_masses[i] > 0.0
-                        && let Some(hit) = shape.touch_point(p, self.radii[i])
-                    {
-                        let velocity = shape.velocity_at(before, hit.at, step.dt);
-                        self.collider_push(i, hit.normal * hit.depth, &hit, velocity, step.dt);
-                    }
+                    visit(self, i);
                 }
                 continue;
             }
@@ -1121,6 +1206,66 @@ mod tests {
             unfold(&mut q, weights, angle(&p) - 0.01, 1.0);
             // One corner alone removes the whole of a small error.
             assert!((angle(&q) - (angle(&p) - 0.01)).abs() < 2e-3, "corner {corner}: {} {}", angle(&p), angle(&q));
+        }
+    }
+    #[test]
+    #[cfg(not(target_os = "emscripten"))]
+    fn parallel_stretch_and_folds_keep_the_serial_trajectory() {
+        // Four strips joined by crossing constraints, with downstream rows
+        // sharing the boundary. All other rows can run in parallel.
+        let mut topo = Topology::default();
+        let mut base = Vec::new();
+        for i in 0..2048 {
+            let x = i % 64;
+            let y = i / 64;
+            base.push(v(x as f32 * 0.02, y as f32 * 0.02, (i as f32).sin() * 0.0007));
+            topo.depths.push(x as f32 / 64.0);
+            topo.attributes.push(if x == 0 { Attribute::Fixed } else { Attribute::Move });
+        }
+        for band in 0..4 {
+            for j in 0..512 {
+                let i = band * 512 + j;
+                let b = band * 512 + (j + 1) % 512;
+                topo.links.push(Link { a: i, b, kind: LinkKind::Structural });
+                topo.links.push(Link { a: i, b: band * 512 + (j + 64) % 512, kind: LinkKind::Lateral });
+                let k = band * 512 + j % 447;
+                topo.bends.push(Bend { corners: [k, k + 65, k + 1, k + 64], rest: 0.03 });
+            }
+        }
+        for i in 0..3 {
+            let k = (i + 1) * 512;
+            topo.links.push(Link { a: k - 57, b: k + 7, kind: LinkKind::Structural });
+            topo.links.push(Link { a: k + 7, b: k + 8, kind: LinkKind::Structural });
+            topo.bends.push(Bend { corners: [k - 57, k + 8, k - 56, k + 7], rest: 0.02 });
+            topo.bends.push(Bend { corners: [k + 7, k + 72, k + 8, k + 71], rest: 0.01 });
+        }
+        let mut p = Particles::new(topo.len(), Default::default());
+        p.ensure_topo_cache(&topo);
+        if zengine_platform::JobSystem::get().worker_count() == 0 {
+            return;
+        }
+        assert!(p.stretch_plan.project(&mut p.positions, |_, _, _| {}));
+        assert!(p.bend_plan.project(&mut p.positions, |_, _, _| {}));
+        p.positions.clone_from(&base);
+        p.compute_link_rest_lens(&topo, &base);
+        let mut serial = p.clone();
+        serial.stretch_plan = Default::default();
+        serial.bend_plan = Default::default();
+        let mut cloth = SimCloth::from_cloth(&Cloth::default());
+        cloth.stiffness = 0.63;
+        cloth.lateral_stiffness = 0.72;
+        cloth.bend_stiffness = 0.37;
+        for frame in 0..32 {
+            for state in [&mut p, &mut serial] {
+                state.positions[519].z += (frame as f32).cos() * 0.003;
+                state.distances(&topo, &cloth, 1.0 / 90.0);
+                state.bending(&topo, &cloth, 1.0 / 90.0);
+                state.distances(&topo, &cloth, 1.0 / 90.0);
+            }
+            for (a, b) in p.positions.iter().zip(&serial.positions) {
+                let bits = |p: &Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+                assert_eq!(bits(a), bits(b), "frame {frame}");
+            }
         }
     }
 }

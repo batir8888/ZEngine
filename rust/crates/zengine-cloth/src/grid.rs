@@ -22,6 +22,7 @@ pub(crate) struct Grid {
     cell: f32,
     inv_cell: f32,
     mask: u32,
+    strides: [u32; 2],
     /// Where each bucket's entries start in `entries` (one more than there are buckets).
     starts: Vec<u32>,
     /// A box in a cell.
@@ -32,9 +33,11 @@ pub(crate) struct Grid {
 /// The first and last cell of a box, and how many cells that is.
 #[inline]
 fn cells_inv(b: &Bounds, inv_cell: f32) -> ([i32; 3], [i32; 3], i64) {
-    let at = |v: f32| (v * inv_cell).floor().clamp(-1.0e9, 1.0e9) as i32;
-    let low = [at(b.0.x), at(b.0.y), at(b.0.z)];
-    let high = [at(b.1.x), at(b.1.y), at(b.1.z)];
+    #[cfg(target_arch = "x86_64")]
+    let at = |v| crate::simd::cell(v, inv_cell);
+    #[cfg(not(target_arch = "x86_64"))]
+    let at = |v: Vec3| [v.x, v.y, v.z].map(|x| (x * inv_cell).floor().clamp(-1.0e9, 1.0e9) as i32);
+    let (low, high) = (at(b.0), at(b.1));
     let count = (0..3).map(|i| i64::from(high[i]) - i64::from(low[i]) + 1).fold(1i64, i64::saturating_mul);
     (low, high, count)
 }
@@ -50,10 +53,15 @@ fn each_cell(low: [i32; 3], high: [i32; 3], mut f: impl FnMut([i32; 3])) {
 }
 
 #[inline]
-fn hash(c: [i32; 3]) -> u32 {
-    (c[0] as u32).wrapping_mul(73_856_093)
-        ^ (c[1] as u32).wrapping_mul(19_349_663)
-        ^ (c[2] as u32).wrapping_mul(83_492_791)
+fn bucket(c: [i32; 3], strides: [u32; 2], mask: u32) -> usize {
+    // Linear addressing keeps spatial neighbours close in cache. Taking
+    // the low bits handles negative origins and sparse or unbounded worlds.
+    // The full cell key is still checked in query.
+    let index = (c[0] as u32)
+        .wrapping_mul(strides[0])
+        .wrapping_add((c[1] as u32).wrapping_mul(strides[1]))
+        .wrapping_add(c[2] as u32);
+    (index & mask) as usize
 }
 
 impl Grid {
@@ -69,6 +77,8 @@ impl Grid {
         self.firsts.reserve(self.boxes.len());
         self.ranges.reserve(self.boxes.len());
         let mut wanted = 0i64;
+        let mut min_yz = [i32::MAX; 2];
+        let mut max_yz = [i32::MIN; 2];
         for (i, b) in self.boxes.iter().enumerate() {
             let (low, high, count) = cells_inv(b, self.inv_cell);
             self.firsts.push(low);
@@ -77,10 +87,18 @@ impl Grid {
                 self.big.push(i as u32);
             } else {
                 wanted += count;
+                for k in 0..2 {
+                    min_yz[k] = min_yz[k].min(low[k + 1]);
+                    max_yz[k] = max_yz[k].max(high[k + 1]);
+                }
             }
         }
         let buckets = (wanted.max(1) as usize).next_power_of_two().max(64);
         self.mask = buckets as u32 - 1;
+        // Very sparse grids can exceed the bucket count. Use odd
+        // multipliers there to avoid mapping entire columns to one bucket.
+        let stride = |k: usize| (max_yz[k].saturating_sub(min_yz[k]).max(0) as u32 + 1) | 1;
+        self.strides = [stride(0).wrapping_mul(stride(1)), stride(1)];
         self.starts.clear();
         self.starts.resize(buckets + 1, 0);
         // Count each bucket from precomputed ranges, turn counts into ends, then fill backwards.
@@ -88,7 +106,7 @@ impl Grid {
             if count > MOST_CELLS {
                 continue;
             }
-            each_cell(low, high, |c| self.starts[(hash(c) & self.mask) as usize] += 1);
+            each_cell(low, high, |c| self.starts[bucket(c, self.strides, self.mask)] += 1);
         }
         let mut sum = 0;
         for s in &mut self.starts {
@@ -102,7 +120,7 @@ impl Grid {
                 continue;
             }
             each_cell(low, high, |c| {
-                let slot = &mut self.starts[(hash(c) & self.mask) as usize];
+                let slot = &mut self.starts[bucket(c, self.strides, self.mask)];
                 *slot -= 1;
                 self.entries[*slot as usize] = (c, i as u32);
             });
@@ -120,7 +138,7 @@ impl Grid {
             return;
         }
         each_cell(low, high, |c| {
-            let bucket = (hash(c) & self.mask) as usize;
+            let bucket = bucket(c, self.strides, self.mask);
             for &(cell, i) in &self.entries[self.starts[bucket] as usize..self.starts[bucket + 1] as usize] {
                 if i < first_index || cell != c {
                     continue;

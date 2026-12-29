@@ -16,6 +16,9 @@ mod contact;
 mod grid;
 mod math;
 mod mesh;
+mod parallel;
+#[cfg(target_arch = "x86_64")]
+mod simd;
 mod solver;
 mod system;
 mod volume;
