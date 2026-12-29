@@ -40,6 +40,7 @@
   const canvas = document.getElementById('canvas');
 
   function fail(message) {
+    console.error(message);
     statusBox.style.display = '';
     statusBox.className = 'error';
     statusText.textContent = message;
@@ -209,7 +210,7 @@
       if (!adapter) return null;
       webGpuInfo = adapter.info ?? null;
       const wanted = ['float32-filterable', 'indirect-first-instance', 'texture-compression-bc',
-        'texture-compression-etc2', 'texture-compression-astc', 'shader-f16', 'timestamp-query'];
+        'texture-compression-etc2', 'texture-compression-astc', 'depth32float-stencil8', 'shader-f16', 'timestamp-query'];
       const requiredLimits = {};
       for (const name in adapter.limits) requiredLimits[name] = adapter.limits[name];
       const device = await adapter.requestDevice({

@@ -18,6 +18,9 @@ pub fn translate(code: &[u8], stage: Stage) -> Result<GlslStage, String> {
         .parse()
         .map_err(|e| format!("{entry}: SPIR-V not understood by naga: {e}"))?;
     crate::fix_non_constructible_locals(&mut module);
+    for (_, function) in module.functions.iter_mut() {
+        flatten_early_exits(&mut function.body);
+    }
     parallel_loop_phis(&mut module);
     let caps = naga::valid::Capabilities::all() - naga::valid::Capabilities::CUBE_ARRAY_TEXTURES;
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
@@ -90,6 +93,58 @@ pub fn translate(code: &[u8], stage: Stage) -> Result<GlslStage, String> {
         return Err(format!("{entry}: {} texture units (WebGL 2 has {TEXTURE_UNITS})", samplers.len()));
     }
     Ok(GlslStage { entry, glsl: out, blocks, samplers })
+}
+
+/// DXC wraps early exits in a default-only switch. Naga emits a one-trip loop for it,
+/// which makes ANGLE/D3D11 spend seconds compiling the nested lighting loops. Turn
+/// `if (c) { ...; break; } rest` into `if (c) { ... } else { rest }` before validation.
+/// Only handle straight chains at function scope. Breaks in real loops and switches
+/// belong to those constructs, and other control flow keeps the original wrapper.
+fn flatten_early_exits(body: &mut naga::Block) {
+    use naga::Statement;
+
+    fn exits(stmt: &Statement) -> bool {
+        match stmt {
+            Statement::Break => true,
+            Statement::Block(b) => b.iter().any(exits),
+            Statement::If { accept, reject, .. } => accept.iter().chain(reject).any(exits),
+            _ => false,
+        }
+    }
+
+    for (stmt, _) in body.span_iter_mut() {
+        let Statement::Switch { cases, .. } = stmt else { continue };
+        let [case] = cases.as_mut_slice() else { continue };
+        let [prefix @ .., Statement::Break] = &case.body[..] else { continue };
+        let mut branches = Vec::new();
+        for (i, s) in prefix.iter().enumerate() {
+            if let Statement::If { accept, reject, .. } = s
+                && reject.is_empty()
+                && let [then @ .., Statement::Break] = &accept[..]
+                && !then.iter().any(exits)
+            {
+                branches.push(i);
+            } else if exits(s) {
+                branches.clear();
+                break;
+            }
+        }
+        if branches.is_empty() || branches.len() > 16 {
+            continue;
+        }
+        let n = prefix.len();
+        let mut block = naga::Block::new();
+        let mut dest = &mut block;
+        for (i, (s, span)) in std::mem::take(&mut case.body).span_into_iter().take(n).enumerate() {
+            dest.push(s, span);
+            if branches.contains(&i) {
+                let Some(Statement::If { accept, reject, .. }) = dest.last_mut() else { unreachable!() };
+                accept.cull(accept.len() - 1..);
+                dest = reject;
+            }
+        }
+        *stmt = Statement::Block(block);
+    }
 }
 
 /// Whether naga places the members of uniform blocks as DXC does: naga writes a block's members without offsets,

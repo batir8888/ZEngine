@@ -35,19 +35,22 @@ pub fn alone_with(test: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
         .stderr(out)
         .spawn()
         .unwrap();
+    let pid = child.id();
     let deadline = Instant::now() + Duration::from_secs(300);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
         if Instant::now() > deadline {
-            child.kill().unwrap();
-            panic!("{test} froze");
+            let _ = child.kill();
+            let _ = child.wait();
+            let output = std::fs::read_to_string(log.path()).unwrap_or_default();
+            panic!("{test} froze (PID {pid}):\n{output}");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     let output = std::fs::read_to_string(log.path()).unwrap_or_default();
-    assert!(status.success(), "{test} failed in its own process:\n{output}");
+    assert!(status.success(), "{test} failed in its own process (PID {pid}, {status}):\n{output}");
     // A wrong name runs no test and passes too.
     assert!(output.contains("test result: ok. 1 passed"), "{test} did not run in its own process:\n{output}");
     output.lines().filter(|l| l.starts_with("SKIP") || l.starts_with("NOTE")).for_each(|l| eprintln!("{l}"));

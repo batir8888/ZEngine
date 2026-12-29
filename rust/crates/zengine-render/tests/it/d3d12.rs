@@ -1157,6 +1157,7 @@ fn a_window_renders_on_the_first_api_of_the_list() {
     assert_eq!(GraphicsApi::supported(), [GraphicsApi::D3D12, GraphicsApi::Vulkan]);
     let vulkan = zengine_render::vulkan::Device::new(false).is_ok();
     for order in [&[][..], &[GraphicsApi::D3D12], &[GraphicsApi::Vulkan, GraphicsApi::D3D12], &[GraphicsApi::OpenGL]] {
+        eprintln!("Opening renderer for {order:?}");
         let mut r = Renderer::for_window(order, &window).expect("the own backend");
         if order.first() == Some(&GraphicsApi::Vulkan) && vulkan {
             assert!(r.is_own_vulkan() && r.description().starts_with("Vulkan on "), "{}", r.description());
@@ -1167,6 +1168,9 @@ fn a_window_renders_on_the_first_api_of_the_list() {
             r.begin_backbuffer([0.2, 0.3, 0.4, 1.0]);
             r.present(false);
         }
+        eprintln!("Releasing {}", r.description());
+        drop(r);
+        eprintln!("Renderer released");
     }
 }
 

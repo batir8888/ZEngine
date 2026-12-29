@@ -357,16 +357,21 @@ fn background_load_i16_lru_and_mixer_get() {
     audio.set_headless(true);
     assert!(audio.ensure_started());
 
-    // Play with `load_in_background` (DecompressOnLoad): wait briefly until worker finishes, then verify sound.
-    assert!(audio.play(&scene, &db, src));
-    for _ in 0..100 {
-        if !audio.has_pending_background_loads() {
-            break;
+    // A worker can take several scheduler slices to start on a saturated nextest run.
+    let wait_for_clip = |audio: &mut AudioSystem| {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            audio.poll_background_loads();
+            if !audio.has_pending_background_loads() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "background audio load did not finish in 10 s");
+            std::thread::sleep(Duration::from_millis(2));
         }
-        audio.poll_background_loads();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert!(!audio.has_pending_background_loads());
+    };
+    assert!(audio.play(&scene, &db, src));
+    wait_for_clip(&mut audio);
     assert!(render(&mut audio, &scene, 4800) > 0.1, "background PCM clip produced sound");
 
     // 0.5 s @ 48 kHz mono in i16 is 48_000 bytes (half of f32's 96_000 bytes).
@@ -382,14 +387,7 @@ fn background_load_i16_lru_and_mixer_get() {
     // Streaming with `load_in_background`.
     src_mut(&mut scene, src).clip = db.ref_from_path("Assets/b.wav");
     assert!(audio.play(&scene, &db, src));
-    for _ in 0..100 {
-        if !audio.has_pending_background_loads() {
-            break;
-        }
-        audio.poll_background_loads();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert!(!audio.has_pending_background_loads());
+    wait_for_clip(&mut audio);
     assert!(render(&mut audio, &scene, 4800) > 0.1, "background streaming clip produced sound");
 
     // `AudioMixerAsset::get` matches `AudioMixerAsset::values()` without building a BTreeMap.

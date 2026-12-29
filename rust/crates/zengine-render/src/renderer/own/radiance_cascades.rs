@@ -302,7 +302,6 @@ impl<B: OwnBackend> RadianceCascades2d<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cb::{LIGHT2D_POLY_TEX_WIDTH, LIGHT2D_TEXELS_PER_LIGHT};
 
     #[test]
     fn rc2d_parameters_and_atlas_alignment() {
@@ -332,6 +331,7 @@ mod tests {
     #[cfg(all(target_os = "windows", not(target_os = "emscripten")))]
     #[test]
     fn rc2d_runs_over_120_lights_on_gpu() {
+        use crate::cb::{LIGHT2D_POLY_TEX_WIDTH, LIGHT2D_TEXELS_PER_LIGHT};
         use crate::renderer::own_backend::D3d12;
         let device = <D3d12 as OwnBackend>::Device::new(false).expect("d3d12 device");
         let sampler = device

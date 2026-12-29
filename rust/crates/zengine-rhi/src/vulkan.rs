@@ -980,6 +980,9 @@ impl Device {
         cache_path: Option<std::path::PathBuf>,
         allow_null_descriptor: bool,
     ) -> Result<Device, String> {
+        // The loader filter is process-wide. A second opener must not observe our temporary
+        // value, wait for the lock and then enumerate drivers after we removed it.
+        let _driver = crate::driver::lock();
         // Dozen (Vulkan over D3D12) is the last resort, and listing it loads the D3D12 drivers of every adapter into
         // the process (about 40 MB here): the loader leaves it out unless nothing else works or the user chose.
         #[cfg(windows)]
@@ -1019,7 +1022,6 @@ impl Device {
         cache_path: Option<std::path::PathBuf>,
         allow_null_descriptor: bool,
     ) -> Result<Device, String> {
-        let _driver = crate::driver::lock();
         // SAFETY: plain Vulkan calls; every description points at locals that outlive the call, and what is created
         // before a failure is destroyed.
         unsafe {
@@ -2663,15 +2665,7 @@ unsafe fn save_vk_pipeline_cache(
     if data.is_empty() {
         return Ok(0);
     }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, &data).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::write(path, &data);
-        let _ = std::fs::remove_file(&tmp);
-    }
+    crate::program::write_cache_file(path, &data).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(data.len())
 }
 

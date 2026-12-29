@@ -45,6 +45,13 @@ filter = 'package(zengine-cli) & test(/^live::/)'
 test-group = 'live-editor'
 priority = 90
 
+# On busy Windows hosts, editor helpers can still be closing inherited pipes
+# when the test exits. Allow them to finish, but fail on a persistent leak.
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(zengine-editor) | (package(zengine-cli) & test(/^live::/))'
+leak-timeout = { period = "2s", result = "fail" }
+
 # The longest tests start first: the run lasts as long as the last of them. CoreCLR starts, Roslyn compiles and the
 # JIT warms up in each of these processes, which slow down most when they share the CPU.
 [[profile.default.overrides]]

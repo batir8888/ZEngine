@@ -510,6 +510,7 @@ struct Inner {
     /// Zeroes for constant buffers nothing was set for.
     zero_constants: WGPUBuffer,
     float32_filterable: bool,
+    depth32_float_stencil8: bool,
     /// The device's storage buffers, storage textures and sampled textures per shader stage.
     stage_limits: [u32; 3],
     /// How long the GPU worked on each presented frame ([`Device::take_gpu_time`]).
@@ -543,6 +544,16 @@ unsafe impl Send for Inner {}
 unsafe impl Sync for Inner {}
 
 impl Inner {
+    /// Keep attachments, sampled views, pipelines and bundles on the same physical format,
+    /// including when the page or adapter did not enable the optional 32-bit depth feature.
+    fn texture_format(&self, f: Format) -> WGPUTextureFormat {
+        if f == Format::Depth32FloatStencil8 && !self.depth32_float_stencil8 {
+            WGPUTextureFormat_Depth24PlusStencil8
+        } else {
+            format(f)
+        }
+    }
+
     fn id(&self) -> u64 {
         self.ids.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -908,6 +919,7 @@ impl Device {
                 dummies: Mutex::new(HashMap::new()),
                 zero_constants: std::ptr::null_mut(),
                 float32_filterable,
+                depth32_float_stencil8: has(WGPUFeatureName_Depth32FloatStencil8),
                 stage_limits: [
                     limits.maxStorageBuffersPerShaderStage,
                     limits.maxStorageTexturesPerShaderStage,
@@ -1001,7 +1013,8 @@ impl Device {
         if desc.usage.contains(Usage::STORAGE) && storage_capable(f) {
             usage |= WGPUTextureUsage_StorageBinding;
         }
-        let twin = [format(if f.is_srgb() { f.linear() } else { f.srgb() })];
+        let physical = self.inner.texture_format(f);
+        let twin = [self.inner.texture_format(if f.is_srgb() { f.linear() } else { f.srgb() })];
         let d3 = desc.dimension == Dimension::D3;
         let raw = WGPUTextureDescriptor {
             usage,
@@ -1011,10 +1024,10 @@ impl Device {
                 Dimension::D3 => WGPUTextureDimension_3D,
             },
             size: WGPUExtent3D { width: desc.width, height: desc.height, depthOrArrayLayers: desc.layers },
-            format: format(f),
+            format: physical,
             mipLevelCount: desc.mips,
             sampleCount: 1,
-            viewFormatCount: (desc.other_format && twin[0] != format(f)) as usize,
+            viewFormatCount: (desc.other_format && twin[0] != physical) as usize,
             viewFormats: twin.as_ptr(),
             ..zeroed()
         };
@@ -1056,13 +1069,13 @@ impl Device {
                 // A view of the depth of a depth-stencil texture has the depth's format.
                 let depth_of_stencil = aspect == WGPUTextureAspect_DepthOnly && f.has_stencil();
                 let view_format = if depth_of_stencil {
-                    if f == Format::Depth32FloatStencil8 {
+                    if self.inner.texture_format(f) == WGPUTextureFormat_Depth32FloatStencil8 {
                         WGPUTextureFormat_Depth32Float
                     } else {
                         WGPUTextureFormat_Depth24Plus
                     }
                 } else {
-                    format(f)
+                    self.inner.texture_format(f)
                 };
                 let desc = WGPUTextureViewDescriptor {
                     format: view_format,
@@ -1442,7 +1455,7 @@ impl Device {
             };
             WGPUDepthStencilState {
                 nextInChain: std::ptr::null_mut(),
-                format: format(z.format),
+                format: self.inner.texture_format(z.format),
                 depthWriteEnabled: if z.write { WGPUOptionalBool_True } else { WGPUOptionalBool_False },
                 depthCompare: compare(z.compare),
                 stencilFront: face,
@@ -2521,7 +2534,7 @@ impl CommandList {
         let desc = WGPURenderBundleEncoderDescriptor {
             colorFormatCount: color_formats.len(),
             colorFormats: color_formats.as_ptr(),
-            depthStencilFormat: depth.map_or(WGPUTextureFormat_Undefined, format),
+            depthStencilFormat: depth.map_or(WGPUTextureFormat_Undefined, |f| self.inner.texture_format(f)),
             sampleCount: 1,
             depthReadOnly: 0,
             stencilReadOnly: 0,

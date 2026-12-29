@@ -265,6 +265,21 @@ pub(crate) fn read_cache_file(file: &Path) -> Option<Vec<u8>> {
     }
 }
 
+/// Publish only complete files. Devices and compiler workers share this directory both within a
+/// process and across processes. If replacement fails, keep the old file intact for other readers.
+pub(crate) fn write_cache_file(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let part = file.with_extension(format!("{}-{}.part", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
+    let result = std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, file));
+    if result.is_err() {
+        let _ = std::fs::remove_file(part);
+    }
+    result
+}
+
 /// Raw-deflate compresses a shader cache file with [`SHADER_ZLIB_MAGIC`] when it saves at least 10%.
 pub fn compress_shader_cache_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     use std::io::Write;
@@ -428,10 +443,7 @@ fn cached(source: &str, entry: &str, stage: Stage, defines: &[String], reflect: 
         dxc::compile(source, entry, stage, defines)?
     };
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(&file, bytes);
+    let _ = write_cache_file(&file, &bytes);
     Ok(words)
 }
 
@@ -488,17 +500,7 @@ pub fn compile_dxil_cached(
     }
     let (code, listing) = dxc::compile_dxil_stage_listed(source, entry, stage, defines)?;
     let bytes = dxil_file(&code, &listing);
-    // Written aside and renamed: another thread or process never reads half a file.
-    static WRITES: AtomicU64 = AtomicU64::new(0);
-    let file = cache_dir().join(&name);
-    let part = file.with_extension(format!("{}-{}.part", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
-    if let Some(dir) = file.parent()
-        && std::fs::create_dir_all(dir).is_ok()
-        && std::fs::write(&part, &bytes).is_ok()
-        && std::fs::rename(&part, &file).is_err()
-    {
-        let _ = std::fs::remove_file(&part);
-    }
+    let _ = write_cache_file(&cache_dir().join(&name), &bytes);
     Ok((code, listing))
 }
 
@@ -708,7 +710,7 @@ fn glsl_cache_name(source: &str, entry: &str, stage: Stage, defines: &[String]) 
 fn glsl_cache_name_hashed(source_hash: u64, entry: &str, stage: Stage, defines: &[String]) -> String {
     let key = hash_from(
         source_hash,
-        &[entry, &format!("{stage:?}"), &defines.join(";"), &dxc::dxil_stage_flavour(), "naga-glsl-es300-1"],
+        &[entry, &format!("{stage:?}"), &defines.join(";"), &dxc::dxil_stage_flavour(), "naga-glsl-es300-2"],
     );
     format!("{key:016x}.{}", crate::glsl::EXTENSION)
 }
@@ -1201,6 +1203,38 @@ impl RenderStates {
                 && key.color.is_some()
                 && !key.deferred_gbuffer,
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_publication_keeps_complete_cache_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pipelines.bin");
+        const SIZE: usize = 128 * 1024;
+        write_cache_file(&file, &vec![0; SIZE]).unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for id in 1..=4 {
+                let (start, file) = (&start, &file);
+                scope.spawn(move || {
+                    let blob = vec![id; SIZE];
+                    start.wait();
+                    for _ in 0..8 {
+                        // A busy destination may reject a replacement. Readers must still see a whole entry.
+                        let _ = write_cache_file(file, &blob);
+                        let data = std::fs::read(file).unwrap();
+                        assert_eq!(data.len(), SIZE);
+                        assert!(data.iter().all(|&b| b == data[0]));
+                    }
+                });
+            }
+        });
+        assert_ne!(std::fs::read(&file).unwrap()[0], 0);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 }
 

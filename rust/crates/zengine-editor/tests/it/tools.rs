@@ -1209,14 +1209,13 @@ fn version_control_with_git() {
         }
         panic!("version control operation did not finish");
     };
+    // TEMP may be inside an ignored directory of a parent checkout. Always give the
+    // fresh project its own repository before checking status or asking for a revert.
+    assert!(app.run_test_command("vcs-init"));
     wait_op(&mut app);
-    if !app.version_control.is_repo {
-        assert!(app.run_test_command("vcs-init"));
-        wait_op(&mut app);
-        assert!(app.version_control.output.starts_with("Init"), "{}", app.version_control.output);
-        app.vcs_refresh();
-        wait_op(&mut app);
-    }
+    assert!(app.version_control.output.starts_with("Init"), "{}", app.version_control.output);
+    app.vcs_refresh();
+    wait_op(&mut app);
     assert!(app.version_control.is_repo);
     let scene = app.engine.settings().start_scene.clone();
     assert!(!app.version_control.files.is_empty());

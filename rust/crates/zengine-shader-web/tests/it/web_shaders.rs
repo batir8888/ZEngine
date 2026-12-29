@@ -42,6 +42,9 @@ fn builtin_shaders_translate_to_webgl2() {
                 if matches!(entry, "PSMesh" | "PSMeshG" | "PSMeshGI") && out.glsl.len() > 96 * 1024 {
                     failures.push(format!("{entry}: expanded WebGL lighting shader ({} bytes)", out.glsl.len()));
                 }
+                if matches!(entry, "PSMesh" | "PSMeshG" | "PSMeshGI") && out.glsl.contains("\n    do {") {
+                    failures.push(format!("{entry}: WebGL lighting inside a one-trip loop"));
+                }
                 let back = GlslStage::from_bytes(&out.to_bytes()).expect("read back");
                 assert_eq!(back.glsl, out.glsl);
                 assert_eq!(back.samplers.len(), out.samplers.len());

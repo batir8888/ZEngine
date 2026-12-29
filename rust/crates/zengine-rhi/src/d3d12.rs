@@ -831,15 +831,7 @@ fn save_d3d12_pipeline_cache(cache: &D3d12PipelineCache, path: &std::path::Path)
     }
     // SAFETY: `out[header_bytes..]` has exact length `lib_size`.
     unsafe { check("serialize pipeline library", cache.library.Serialize(&mut out[header_bytes..]))? };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, &out).map_err(|e| format!("D3D12: pipeline cache write: {e}"))?;
-    let _ = std::fs::rename(&tmp, path).or_else(|_| {
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp, path)
-    });
+    crate::program::write_cache_file(path, &out).map_err(|e| format!("D3D12: pipeline cache write: {e}"))?;
     Ok(out.len())
 }
 
@@ -1040,11 +1032,13 @@ impl Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         let _ = self.wait(self.signalled.load(Ordering::SeqCst));
-        if let Ok(mut guard) = self.pipeline_lib.lock()
-            && let Some(cache) = guard.take()
+        // Do not take the library out here. Its COM object and backing bytes must survive
+        // until the driver lock is held and the queue and recycled lists have been released.
+        if let Ok(guard) = self.pipeline_lib.get_mut()
+            && let Some(cache) = guard.as_ref()
             && cache.dirty
         {
-            let _ = save_d3d12_pipeline_cache(&cache, &cache.path);
+            let _ = save_d3d12_pipeline_cache(cache, &cache.path);
         }
         self.teardown.begin();
         // SAFETY: the event was created by `Device::new` and nothing waits on it any more.

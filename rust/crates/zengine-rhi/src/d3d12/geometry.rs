@@ -1,7 +1,11 @@
 //! Optional mesh shader and Work Graph paths for the opaque depth prepass.
 use super::*;
 
-pub struct Geometry(Program);
+pub struct Geometry {
+    program: Program,
+    // Drop the COM objects before releasing the driver teardown guard's owner.
+    _device: Arc<Inner>,
+}
 
 enum Program {
     Mesh(ID3D12PipelineState),
@@ -97,7 +101,7 @@ impl Device {
                     pPipelineStateSubobjectStream: (&raw mut stream).cast(),
                 };
                 return check("mesh shader pipeline", device.CreatePipelineState(&desc))
-                    .map(|p| Some(Geometry(Program::Mesh(p))));
+                    .map(|p| Some(Geometry { program: Program::Mesh(p), _device: self.inner.clone() }));
             }
 
             let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS21::default();
@@ -150,7 +154,10 @@ impl Device {
                 })
                 .transpose()?;
             let ready = Arc::new(AtomicBool::new(false));
-            Ok(Some(Geometry(Program::Graph { state, program, memory, ready })))
+            Ok(Some(Geometry {
+                program: Program::Graph { state, program, memory, ready },
+                _device: self.inner.clone(),
+            }))
         }
     }
 }
@@ -165,7 +172,7 @@ impl Geometry {
         output: Bind,
         count: u32,
     ) -> Result<(), String> {
-        list.compute = matches!(self.0, Program::Graph { .. });
+        list.compute = matches!(self.program, Program::Graph { .. });
         list.set_constants(3, cb)?;
         list.set_resources(resources)?;
         if list.compute {
@@ -177,7 +184,7 @@ impl Geometry {
         // SAFETY: the command list retains each program and backing store through its submission fence.
         // The graph has one CPU entry with one uint3 record, copied at DispatchGraph time.
         unsafe {
-            match &self.0 {
+            match &self.program {
                 Program::Mesh(state) => {
                     let cmd: ID3D12GraphicsCommandList6 = check("mesh command list", list.list.cast())?;
                     list.keep.push(Keep::of(state.clone()));
