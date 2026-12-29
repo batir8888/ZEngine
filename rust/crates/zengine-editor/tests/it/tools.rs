@@ -511,6 +511,14 @@ fn player_build_copies_the_game_incrementally() {
         );
         assert!(linux_shaders.iter().any(|n| n.ends_with(".spv")), "Linux build must ship SPIR-V");
         assert!(linux_shaders.iter().any(|n| n.ends_with(".refl")), "Linux build must ship .refl");
+        {
+            let _mount = zengine_core::pak::PakGuard::mount(&other_out, other_out.join("game.pak")).unwrap();
+            let cache = other_out.join("Library/ShaderCache");
+            assert!(zengine_core::files::is_dir(&cache));
+            zengine_render::program::add_shipped_cache(cache.clone());
+            assert!(zengine_render::program::shipped_has_spirv());
+            zengine_render::program::remove_shipped_cache(&cache);
+        }
         // Built on Windows: a tar.gz keeps the executable bit of the player and packs game.pak.
         let archive = dir.path().join("OtherOut.tar.gz");
         let gz = flate2::read::GzDecoder::new(std::fs::File::open(&archive).unwrap());

@@ -132,19 +132,29 @@ namespace ZEngine
         public WaitWhile(Func<bool> predicate) { this.predicate = predicate; }
     }
 
+    internal enum CoroutinePhase { Update, Fixed, EndOfFrame }
+
     public sealed class Coroutine : YieldInstruction
     {
         internal readonly IEnumerator Routine;
         internal bool Stopped;
         internal bool Finished;
         object? _wait;
+        internal bool WaitingForRender => _wait is WaitForEndOfFrame;
 
         internal Coroutine(IEnumerator routine) { Routine = routine; }
 
         // Advances the routine by one frame. Returns false when finished.
-        internal bool Step(float dt, float unscaledDt = -1f)
+        internal bool Step(float dt, float unscaledDt = -1f, CoroutinePhase phase = CoroutinePhase.Update)
         {
             if (Stopped || Finished) return false;
+            CoroutinePhase wanted = _wait switch
+            {
+                WaitForFixedUpdate => CoroutinePhase.Fixed,
+                WaitForEndOfFrame => CoroutinePhase.EndOfFrame,
+                _ => CoroutinePhase.Update
+            };
+            if (phase != wanted) return true;
             float udt = unscaledDt >= 0f ? unscaledDt : dt;
             switch (_wait)
             {

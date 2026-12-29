@@ -21,6 +21,7 @@ mod custom;
 pub(super) mod ddgi;
 mod effects;
 mod instance_cull;
+mod light_grid;
 mod light_probes;
 mod mesh_pool;
 pub(super) mod meshlets;

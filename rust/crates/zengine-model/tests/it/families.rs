@@ -156,6 +156,7 @@ fn profile_measures_emitted_vertices_per_pass_and_duplicate_storage() {
 #[cfg(feature = "gpu-profile")]
 #[test]
 fn frame_debugger_profiles_each_level_with_measured_passes() {
+    zengine_model_gpu::install();
     let mut doc = rig();
     options().generate(&mut doc).unwrap();
     let img = image::RgbImage::from_pixel(32, 32, image::Rgb([120, 140, 160]));

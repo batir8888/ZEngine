@@ -42,6 +42,7 @@ zengine-basisu-encode = { path = "crates/zengine-basisu-encode" }
 zengine-build = { path = "crates/zengine-build" }
 zengine-cloth = { path = "crates/zengine-cloth" }
 zengine-model = { path = "crates/zengine-model" }
+zengine-model-gpu = { path = "crates/zengine-model-gpu" }
 zengine-editor-ui = { path = "crates/zengine-editor-ui" }
 zengine-editor-core = { path = "crates/zengine-editor-core" }
 zengine-editor-graphs = { path = "crates/zengine-editor-graphs" }

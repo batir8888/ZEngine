@@ -150,6 +150,7 @@ impl EditorApp {
                         b.btn(
                             "Save",
                             |a| {
+                                a.exit_play();
                                 a.save_current_scene(false);
                                 if !a.engine.scene_dirty() {
                                     a.proceed_after_unsaved();
@@ -160,6 +161,7 @@ impl EditorApp {
                         b.btn(
                             "Don't Save",
                             |a| {
+                                a.clear_scene_backup();
                                 a.engine.clear_scene_dirty();
                                 a.proceed_after_unsaved();
                             },

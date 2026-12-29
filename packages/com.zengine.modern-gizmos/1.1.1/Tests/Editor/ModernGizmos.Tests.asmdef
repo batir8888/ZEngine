@@ -1,0 +1,7 @@
+{
+  "name": "ModernGizmos.Tests",
+  "references": ["ModernGizmos.Editor"],
+  "includePlatforms": ["Editor"],
+  "defineConstraints": ["ZENGINE_INCLUDE_TESTS"],
+  "autoReferenced": false
+}

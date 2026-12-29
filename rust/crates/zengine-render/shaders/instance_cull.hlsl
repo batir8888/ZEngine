@@ -46,7 +46,8 @@ void CSExpandInstances(uint3 id : SV_DispatchThreadID) {
     if (id.x >= count) {
         return;
     }
-    visible[id.x] = ToInstance(input[id.x]);
+    uint index = expandFirst + id.x;
+    visible[index] = ToInstance(input[index]);
 }
 
 [numthreads(64, 1, 1)]

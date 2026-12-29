@@ -716,7 +716,8 @@ pub struct EditorApp {
     last_script_poll: f64,
     last_backup: f64,
     pub(crate) last_backup_version: u64,
-    pub(crate) backup_in_flight: Arc<AtomicBool>,
+    pub(crate) backup_task: Option<std::thread::JoinHandle<bool>>,
+    pub(crate) owns_backup: bool,
     asset_scan_in_flight: Arc<AtomicBool>,
     asset_scan_result: Arc<Mutex<Option<(u64, u64)>>>,
     last_asset_fingerprint: Option<(u64, u64)>,
@@ -941,7 +942,8 @@ impl EditorApp {
             last_script_poll: 0.0,
             last_backup: 0.0,
             last_backup_version: u64::MAX,
-            backup_in_flight: Arc::new(AtomicBool::new(false)),
+            backup_task: None,
+            owns_backup: false,
             asset_scan_in_flight: Arc::new(AtomicBool::new(false)),
             asset_scan_result: Arc::new(Mutex::new(None)),
             last_asset_fingerprint: None,
@@ -1578,7 +1580,7 @@ impl EditorApp {
                 let _s = zengine_platform::profiler::Scope::new("Window.Messages");
                 if let Some(w) = self.window.as_mut()
                     && !w.pump_messages()
-                    && !(self.has_project && self.engine.scene_dirty() && !self.exit_requested)
+                    && !(self.has_project && self.engine.edit_scene_dirty() && !self.exit_requested)
                 {
                     break;
                 }
@@ -1639,6 +1641,9 @@ impl EditorApp {
             } else {
                 gui::advance_time(real_dt);
                 self.headless_tick(dt);
+            }
+            if self.has_project && self.engine.needs_end_of_frame() {
+                self.with_scripts_renderer(|app| app.engine.finish_frame());
             }
             self.frame_counter += 1;
             let final_frame = self.auto.frames > 0 && self.frame_counter >= self.auto.frames;
@@ -1788,7 +1793,7 @@ impl EditorApp {
             }
             // Closing the window with unsaved changes asks first.
             let closed = self.window.as_ref().is_some_and(|w| w.is_closed());
-            if closed && self.has_project && self.engine.scene_dirty() && !self.exit_requested && self.editing() {
+            if closed && self.has_project && self.engine.edit_scene_dirty() && !self.exit_requested {
                 if let Some(w) = self.window.as_mut() {
                     w.cancel_close();
                 }
@@ -2067,7 +2072,7 @@ impl EditorApp {
             let _s = zengine_platform::profiler::Scope::new("Engine.Tick");
             let dt = self.delta_time;
             let tick = || {
-                e.tick(dt);
+                e.tick_before_render(dt);
                 if e.state() == PlayState::Edit {
                     // [ExecuteAlways]
                     e.editor_update(dt);

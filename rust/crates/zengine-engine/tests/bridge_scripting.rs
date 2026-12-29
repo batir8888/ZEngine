@@ -31,6 +31,7 @@ fn scripts_through_the_bridge() {
     compile_errors_and_doc_sample(&engine, &root);
     physics_3d(&engine, &root);
     physics_2d(&engine, &root);
+    scene_lifecycle_regressions(&engine, &root);
     tilemaps(&engine, &root);
     scriptable_objects(&engine, &root);
     ui_toolkit(&engine, &root);
@@ -1256,7 +1257,8 @@ public class UIProbe : MonoBehaviour
 
 fn animation(e: &Engine, root: &Path) {
     let clip = |y: f32| {
-        json!({"format": "zengine.animation", "version": 1, "loop": true, "curves": [
+        json!({"format": "zengine.animation", "version": 1, "loop": true,
+            "events": [{"time": 0.3, "function": "OnMarker"}], "curves": [
             {"path": "", "component": "Transform", "property": "localPosition.y", "keys": [[0, y, 2], [1, y, 2]]}]})
         .to_string()
     };
@@ -1283,6 +1285,13 @@ public class AnimProbe : MonoBehaviour
 {
     Animator anim;
     bool reported;
+    void OnMarker()
+    {
+        var world = ZEngine.Entities.World.DefaultGameObjectInjectionWorld;
+        world.SendEvent(712);
+        if (System.Array.IndexOf(world.ReadEvents<int>(), 712) >= 0)
+            new GameObject("AnimEventReachedEcs");
+    }
     void Start()
     {
         anim = GetComponent<Animator>();
@@ -1310,7 +1319,15 @@ public class AnimProbe : MonoBehaviour
         add_script(&mut s, hero, "AnimProbe");
     }
     assert!(e.enter_play());
+    {
+        let mut ecs = e.ecs().borrow_mut();
+        ecs.ensure_default_world();
+        let world = ecs.default_world_mut().unwrap();
+        let b = world.builtin();
+        world.create_entity(&[b.local_transform, b.local_to_world]);
+    }
     tick(e, 40, DT);
+    assert!(has(e, "AnimEventReachedEcs"), "{:?}", names(e));
     assert!(!named(e, "AnimState:Walk").is_empty(), "{:?}", names(e));
     let y = e.scene().borrow().transform(find(e, "AnimHero")).local_position.y;
     assert!(near(y, 3.0, 0.01), "{y}");
@@ -1799,5 +1816,104 @@ public class LookupOther : MonoBehaviour { }
     for n in ["Lookup1:True:True:True:True:True", "Lookup3:True:True"] {
         assert!(has(e, n), "{n} missing: {:?}", names(e));
     }
+    e.exit_play();
+}
+
+fn scene_lifecycle_regressions(e: &Engine, root: &Path) {
+    write(
+        &root.join("Assets/Scripts/TransitionProbe.cs"),
+        r#"using ZEngine;
+using System.Collections;
+
+public class TransitionProbe : MonoBehaviour
+{
+    void Awake()
+    {
+        if (Physics2D.Raycast(new float2(0, 3), new float2(0, -1), 6))
+            new GameObject("AwakeHit");
+    }
+    void Start()
+    {
+        var rb = GetComponent<Rigidbody2D>();
+        rb.AddForce(new float2(2, 0), ForceMode2D.Impulse);
+        StartCoroutine(Phases());
+        StartCoroutine(Parent());
+        Destroy(gameObject, 0.3f);
+    }
+    IEnumerator Phases()
+    {
+        yield return new WaitForFixedUpdate();
+        new GameObject("AfterFixed");
+        yield return new WaitForEndOfFrame();
+        new GameObject("AfterRender");
+    }
+    IEnumerator Parent()
+    {
+        yield return StartCoroutine(Child());
+        new GameObject("ParentResumed");
+    }
+    IEnumerator Child()
+    {
+        yield return null;
+        throw new System.Exception("Expected coroutine test failure");
+    }
+}
+public class UnloadProbe : MonoBehaviour
+{
+    int frame;
+    SceneLoadOperation pending;
+    void Update()
+    {
+        if (++frame == 1) {
+            SceneManager.LoadScene("Assets/Scenes/Shared.scene", LoadSceneMode.Additive);
+            SceneManager.LoadScene("Assets/Scenes/Shared.scene", LoadSceneMode.Additive);
+        }
+        if (frame == 2) pending = SceneManager.UnloadSceneAsync(SceneManager.GetSceneAt(1));
+        if (frame == 3 && pending.isDone && SceneManager.sceneCount == 2)
+            new GameObject("OneRemaining");
+    }
+}
+"#,
+    );
+    rebuild(e);
+    e.new_scene("Shared");
+    e.scene().borrow_mut().create("SharedTarget", None);
+    assert!(e.save_scene("Assets/Scenes/Shared.scene"));
+    e.new_scene("Before");
+    let probe = host(e, "Probe", "TransitionProbe");
+    {
+        let mut scene = e.scene().borrow_mut();
+        scene.add_component(probe, "BoxCollider2D").unwrap();
+        scene.add_component(probe, "Rigidbody2D").unwrap();
+    }
+    // Both files contain the same object ID. Only the first script schedules its destruction.
+    let set_probe = |name: &str, ty: &str| {
+        let mut scene = e.scene().borrow_mut();
+        scene.get_mut(probe).unwrap().name = name.into();
+        let id = scene.find_component::<ScriptComponent>(probe).unwrap();
+        scene.get_as_mut::<ScriptComponent>(id).unwrap().script_type = ty.into();
+    };
+    set_probe("Survivor", "UnloadProbe");
+    assert!(e.save_scene("Assets/Scenes/After.scene"));
+    set_probe("Probe", "TransitionProbe");
+    assert!(e.save_scene("Assets/Scenes/Before.scene"));
+    assert!(e.enter_play());
+    assert!(has(e, "AwakeHit"));
+    assert!(e.physics_2d().borrow().velocity(probe).unwrap().0.x > 0.);
+    e.tick(0.001);
+    e.tick(0.001);
+    assert!(!has(e, "AfterFixed"));
+    e.tick_before_render(0.02);
+    assert!(has(e, "AfterFixed") && !has(e, "AfterRender"));
+    e.finish_frame();
+    assert!(has(e, "AfterRender"));
+    tick(e, 2, DT);
+    assert!(has(e, "ParentResumed"));
+    e.request_scene_load("Assets/Scenes/After.scene");
+    tick(e, 1, DT);
+    assert_eq!(find(e, "Survivor"), probe);
+    tick(e, 30, DT);
+    assert!(has(e, "Survivor"));
+    assert!(has(e, "OneRemaining"));
     e.exit_play();
 }

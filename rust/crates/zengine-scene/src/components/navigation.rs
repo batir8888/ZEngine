@@ -281,6 +281,8 @@ pub struct NavMeshAgent {
     pub velocity: Vec3,
     pub next_position: Vec3,
     pub corners: Vec<Vec3>,
+    /// Remaining length from each corner (spatial, XZ, XY), built only when replacing a route.
+    pub path_lengths: Vec<Vec3>,
     /// Per corner: index of an off-mesh link that starts there (-1 otherwise).
     pub link_at: Vec<i32>,
     pub corner: i32,
@@ -317,6 +319,7 @@ impl Default for NavMeshAgent {
             velocity: Vec3::ZERO,
             next_position: Vec3::ZERO,
             corners: Vec::new(),
+            path_lengths: Vec::new(),
             link_at: Vec::new(),
             corner: 0,
             path_status: NavPathStatus::Invalid,
@@ -326,6 +329,31 @@ impl Default for NavMeshAgent {
             link_t: 0.0,
             initialized: false,
         }
+    }
+}
+
+impl NavMeshAgent {
+    pub fn replace_corners(&mut self, corners: Vec<Vec3>) {
+        self.corners = corners;
+        self.path_lengths.clear();
+        let mut tail = Vec3::ZERO;
+        self.path_lengths.resize(self.corners.len(), tail);
+        for i in (0..self.corners.len().saturating_sub(1)).rev() {
+            let v = self.corners[i + 1] - self.corners[i];
+            tail += Vec3::new(v.length(), (v.x * v.x + v.z * v.z).sqrt(), (v.x * v.x + v.y * v.y).sqrt());
+            self.path_lengths[i] = tail;
+        }
+    }
+
+    pub fn remaining_distance(&self) -> f32 {
+        if !self.has_destination {
+            return 1e30;
+        }
+        let i = self.corner as usize;
+        let Some(&next) = self.corners.get(i) else {
+            return 0.;
+        };
+        (next - self.next_position).length() + self.path_lengths.get(i).map_or(0., |l| l.x)
     }
 }
 
@@ -360,4 +388,21 @@ pub(crate) fn register_navigation_components() {
     R::register_type::<OffMeshLink>("OffMeshLink", true);
     R::register_type::<NavMeshObstacle>("NavMeshObstacle", true);
     R::register_type::<NavMeshAgent>("NavMeshAgent", true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_lengths_follow_replacement_and_distinguish_movement_planes() {
+        let mut a = NavMeshAgent { has_destination: true, corner: 1, ..NavMeshAgent::default() };
+        a.replace_corners(vec![Vec3::ZERO, Vec3::new(1., 0., 0.), Vec3::new(1., 3., 4.)]);
+        assert_eq!(a.remaining_distance(), 6.);
+        assert_eq!(a.path_lengths[1], Vec3::new(5., 4., 3.));
+        a.replace_corners(vec![Vec3::ZERO, Vec3::new(0., 3., 0.), Vec3::new(0., 4., 0.)]);
+        assert_eq!(a.remaining_distance(), 4.);
+        a.replace_corners(Vec::new());
+        assert_eq!(a.remaining_distance(), 0.);
+    }
 }

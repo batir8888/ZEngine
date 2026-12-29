@@ -74,17 +74,24 @@ impl Engine {
         self.scene.borrow_mut().flush_destroyed();
     }
 
-    fn for_each_particle_system(&self, mut f: impl FnMut(&mut ParticleSystem, &EmitterTransform)) {
+    pub(super) fn start_particles(&self, handle: Option<i32>) {
         let mut scene = self.scene.borrow_mut();
-        let ids: Vec<ObjectId> = scene.view::<ParticleSystem>().to_vec();
+        let ids = scene.view::<ParticleSystem>().to_vec();
         for id in ids {
             let Some(e) = scene.component(id) else { continue };
-            if !e.enabled || !scene.active_in_hierarchy(e.owner) {
+            if !e.enabled
+                || !scene.active_in_hierarchy(e.owner)
+                || handle.is_some_and(|h| !scene.get(e.owner).is_some_and(|g| g.scene_handle == h))
+            {
                 continue;
             }
             let emitter = EmitterTransform::of(&scene, e.owner);
             if let Some(ps) = scene.get_as_mut::<ParticleSystem>(id) {
-                f(ps, &emitter);
+                ps.particles.clear();
+                ps.playing = false;
+                if ps.play_on_awake {
+                    ps.play(Some(&emitter));
+                }
             }
         }
     }
@@ -120,6 +127,7 @@ impl Engine {
         if self.is_editor() {
             let mut s = self.scene.borrow_mut();
             s.begin_recording();
+            self.snapshot_scene_dirty.set(self.scene_dirty());
             *self.snapshot_scene_path.borrow_mut() = s.path.clone();
             self.play_recording.set(true);
         }
@@ -145,20 +153,7 @@ impl Engine {
         self.animation.borrow_mut().begin_play(); // before scripts: Awake/Start may already drive animators
         self.cloth.borrow_mut().clear(); // simulations start from the pose of the first frame
         self.ui.borrow_mut().reset();
-        self.for_each_particle_system(|ps, emitter| {
-            ps.particles.clear();
-            ps.playing = false;
-            if ps.play_on_awake {
-                ps.play(Some(emitter));
-            }
-        });
-        if self.scripts.ready() {
-            self.sync_managed_frame_state(true);
-            if self.is_editor() {
-                self.scripts.lifecycle("enteringPlayMode");
-            }
-            self.scripts.begin_play(&self.scene);
-        }
+        self.start_particles(None);
         self.navigation.borrow_mut().attach(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());
         {
             let mut p2 = self.physics_2d.borrow_mut();
@@ -171,7 +166,22 @@ impl Engine {
             audio.set_config(settings.audio_config);
             audio.set_max_real_voices(settings.max_real_voices.max(1) as usize);
             audio.set_mixer(&zengine_audio::load_mixer(&db, &settings.audio_mixer));
-            audio.begin_play(&self.scene.borrow(), &db);
+            let scene = self.scene.borrow();
+            // Move device startup out of the first Update for scenes with script-driven audio.
+            if scene.iter::<zengine_scene::components::AudioSource>().any(|(id, source)| {
+                !source.clip.is_empty()
+                    && scene.component(id).is_some_and(|c| c.enabled && scene.active_in_hierarchy(c.owner))
+            }) {
+                audio.ensure_started();
+            }
+            audio.begin_play(&scene, &db);
+        }
+        if self.scripts.ready() {
+            self.sync_managed_frame_state(true);
+            if self.is_editor() {
+                self.scripts.lifecycle("enteringPlayMode");
+            }
+            self.scripts.begin_play(&self.scene);
         }
         zengine_tilemap::library::set_play_mode(true);
         true
@@ -211,11 +221,13 @@ impl Engine {
         self.ecs.borrow_mut().clear();
         self.state.set(PlayState::Edit);
         self.step_requested.set(false);
+        self.end_of_frame_requested.set(false);
         self.pending_scene_ops.borrow_mut().clear();
         self.scene.borrow_mut().set_instances(Vec::new()); // entities drawn during play
         if self.play_recording.replace(false) {
             let mut s = self.scene.borrow_mut();
             s.end_recording_and_restore(true);
+            self.scene_dirty.set(self.snapshot_scene_dirty.get());
             s.path = self.snapshot_scene_path.borrow().clone();
             let h = self.alloc_scene_handle();
             let roots = s.roots().to_vec();
@@ -311,21 +323,45 @@ impl Engine {
 
     /// Advances the simulation (no-op unless playing). `real_dt` in seconds.
     pub fn tick(&self, real_dt: f32) {
+        self.tick_before_render(real_dt);
+        self.finish_frame();
+    }
+
+    pub(crate) fn request_end_of_frame(&self) {
+        self.end_of_frame_requested.set(true);
+    }
+
+    pub fn needs_end_of_frame(&self) -> bool {
+        self.simulation_advanced.get() && self.end_of_frame_requested.get()
+    }
+
+    /// Rendering hosts call this after the current view has been drawn. Headless ticks use the same ordering.
+    pub fn finish_frame(&self) {
+        if self.simulation_advanced.replace(false) && self.end_of_frame_requested.replace(false) && self.scripts.ready()
+        {
+            self.scripts.frame_update(6, self.delta_time.get());
+        }
+    }
+
+    pub fn tick_before_render(&self, real_dt: f32) {
+        self.simulation_advanced.set(false);
         self.db.borrow_mut().poll_background_loads();
         let capture = self.capture_delta_time.get();
-        let mut real_dt = if capture > 0.0 { capture } else { real_dt };
+        let stepping = self.state.get() == PlayState::Paused && self.step_requested.replace(false);
+        let real_dt = if stepping {
+            self.fixed_delta_time.get()
+        } else if capture > 0.0 {
+            capture
+        } else {
+            real_dt
+        };
         self.last_real_delta.set(real_dt);
-        let mut run = self.state.get() == PlayState::Playing;
-        if self.state.get() == PlayState::Paused && self.step_requested.get() {
-            run = true;
-            real_dt = self.fixed_delta_time.get();
-            self.step_requested.set(false);
-        }
-        if !run {
+        if !stepping && self.state.get() != PlayState::Playing {
             return;
         }
+        self.simulation_advanced.set(true);
         self.unscaled_time.set(self.unscaled_time.get() + real_dt as f64);
-        let dt = real_dt.min(0.1) * self.time_scale.get();
+        let dt = if stepping { real_dt } else { real_dt.min(0.1) * self.time_scale.get() };
         self.delta_time.set(dt);
         self.time.set(self.time.get() + dt as f64);
 
@@ -345,7 +381,7 @@ impl Engine {
             self.scripts.prepare(&self.scene);
         }
         self.update_ui_input(ready);
-        self.run_fixed_steps(dt, ready);
+        self.run_fixed_steps(dt, ready, stepping);
         if ready {
             let _p = profile!("Scripts.Update");
             self.scripts.frame_update(0, dt); // input actions: events fire before Update
@@ -361,40 +397,24 @@ impl Engine {
             let _p = profile!("Entities");
             self.scripts.frame_update(3, dt); // ECS SimulationSystemGroup
         }
-        // When ECS has no Scene companions, its transform hierarchy is independent of Playables / Navigation /
-        // Animation / Particles and can run concurrently on a worker thread.
-        let overlap_ecs = {
-            let ecs = self.ecs.borrow();
-            !cfg!(target_os = "emscripten")
-                && ecs.default_world().is_some_and(|w| !w.has_companions() && w.entity_count() > 0)
-        };
-        if overlap_ecs {
-            let mut ecs_guard = self.ecs.borrow_mut();
-            let world_opt = ecs_guard.default_world_mut();
-            std::thread::scope(|s| {
-                if let Some(w) = world_opt {
-                    s.spawn(move || w.update_transforms_incremental());
-                }
-                if ready {
-                    let _p = profile!("Playables");
-                    self.scripts.frame_update(1, dt);
-                }
-                self.update_world_systems(dt, ready);
-            });
-        } else {
-            {
-                let mut ecs = self.ecs.borrow_mut();
-                if let Some(w) = ecs.default_world_mut() {
-                    w.update_transforms_incremental();
-                    w.sync_companions_to_scene(&mut self.scene.borrow_mut());
-                }
-            }
-            if ready {
-                let _p = profile!("Playables");
-                self.scripts.frame_update(1, dt);
-            }
-            self.update_world_systems(dt, ready);
+        if let Some(w) = self.ecs.borrow_mut().default_world_mut().filter(|w| w.has_companions()) {
+            w.update_transforms_incremental();
+            w.sync_companions_to_scene(&mut self.scene.borrow_mut());
         }
+        // Both Playables and animation events can call back into ecs_op. Keep the mutable world
+        // borrow and any concurrent transform writes strictly between these script callbacks.
+        if ready {
+            let _p = profile!("Playables");
+            self.scripts.frame_update(1, dt);
+        }
+        if let Some(w) =
+            self.ecs.borrow_mut().default_world_mut().filter(|w| !w.has_companions() && w.entity_count() > 0)
+        {
+            w.update_transforms_overlapping(|| self.update_navigation_and_animation(dt));
+        } else {
+            self.update_navigation_and_animation(dt);
+        }
+        self.deliver_animation_events_and_update_particles(dt, ready);
         if ready {
             let _p = profile!("Scripts.LateUpdate");
             self.scripts.frame_update(4, dt); // ECS PresentationSystemGroup
@@ -419,16 +439,13 @@ impl Engine {
         if ready {
             self.sync_managed_frame_state(true);
         }
-        let anchor = {
-            let scene = self.scene.borrow();
-            scene
-                .first_of_each::<zengine_scene::components::Camera>()
-                .into_iter()
-                .next()
-                .map(|(go, _)| scene.world_at_slot(scene.get(go).map_or(0, |g| g.transform_slot())).translation())
-                .unwrap_or(zengine_math::Vec3::ZERO)
-        };
-        self.update_world_streaming(anchor);
+        if !self.scene.borrow().view::<zengine_scene::components::WorldStreamer>().is_empty() {
+            let anchor = {
+                let scene = self.scene.borrow();
+                super::find_main_camera(&scene).map_or(zengine_math::Vec3::ZERO, |go| scene.position(go))
+            };
+            self.update_world_streaming(anchor);
+        }
         self.process_pending_scene_load();
         self.publish_subsystem_counters();
     }
@@ -608,18 +625,26 @@ impl Engine {
         }
     }
 
-    fn run_fixed_steps(&self, dt: f32, ready: bool) {
+    fn run_fixed_steps(&self, dt: f32, ready: bool, stepping: bool) {
         let fixed = self.fixed_delta_time.get();
-        self.fixed_accumulator.set(self.fixed_accumulator.get() + dt as f64);
+        if !stepping {
+            self.fixed_accumulator.set(self.fixed_accumulator.get() + dt as f64);
+        }
         let mut steps = 0;
-        while self.fixed_accumulator.get() >= fixed as f64 && steps < 8 {
+        let step_limit = if stepping { 1 } else { 8 };
+        while steps < step_limit && (stepping || self.fixed_accumulator.get() >= fixed as f64) {
             if ready {
                 let _p = profile!("Scripts.FixedUpdate");
                 self.scripts.fixed_update(&self.scene);
                 self.scripts.frame_update(2, fixed); // ECS FixedStepSimulationSystemGroup
             }
             self.physics_step(fixed);
-            self.fixed_accumulator.set(self.fixed_accumulator.get() - fixed as f64);
+            if ready {
+                self.scripts.frame_update(5, fixed);
+            }
+            if !stepping {
+                self.fixed_accumulator.set(self.fixed_accumulator.get() - fixed as f64);
+            }
             self.fixed_time.set(self.fixed_time.get() + fixed as f64);
             if ready {
                 self.sync_managed_frame_state(true);
@@ -634,7 +659,7 @@ impl Engine {
     }
 
     /// Navigation, animation (plus animation events) and CPU particles for the current frame.
-    fn update_world_systems(&self, dt: f32, ready: bool) {
+    fn update_navigation_and_animation(&self, dt: f32) {
         {
             let _p = profile!("Navigation");
             let settings = self.settings.borrow();
@@ -642,11 +667,13 @@ impl Engine {
         }
         {
             let _p = profile!("Animation");
-            let events = {
-                let mut a = self.animation.borrow_mut();
-                a.update(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut(), dt);
-                a.take_events()
-            };
+            self.animation.borrow_mut().update(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut(), dt);
+        }
+    }
+
+    fn deliver_animation_events_and_update_particles(&self, dt: f32, ready: bool) {
+        {
+            let events = self.animation.borrow_mut().take_events();
             if ready {
                 for f in &events {
                     let e = &f.event;
@@ -732,7 +759,7 @@ impl Engine {
             let mut db = self.db.borrow_mut();
             let mut scene = self.scene.borrow_mut();
             if a3 {
-                self.physics.borrow_mut().step(&mut db, &mut scene, fixed, &mut events);
+                self.physics.borrow_mut().step_for_scripts(&mut db, &mut scene, fixed, &mut events);
             }
             if a2 {
                 zengine_tilemap::update_tilemap_colliders(&db, &mut scene);

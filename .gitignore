@@ -1,4 +1,5 @@
 /build/
+/Temp/
 /dist/
 **/bin/
 **/obj/

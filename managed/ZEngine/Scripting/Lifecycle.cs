@@ -110,6 +110,12 @@ namespace ZEngine
                     Timeline.TimelineRuntime.Update(dt);
                     Playables.PlayableGraphRegistry.Update(dt);
                     break;
+                case 5:
+                    ScriptHost.StepAllCoroutinesAndScheduled(CoroutinePhase.Fixed);
+                    break;
+                case 6:
+                    ScriptHost.StepAllCoroutinesAndScheduled(CoroutinePhase.EndOfFrame);
+                    break;
                 case 3:
                     ScriptHost.StepAllCoroutinesAndScheduled();
                     Entities.EntitiesRuntime.Update(phase, dt);
@@ -127,6 +133,7 @@ namespace ZEngine
             string cmd = root.TryGetProperty("cmd", out JsonElement c) ? c.GetString() ?? "" : "";
             switch (cmd)
             {
+                case "clearScheduledDestroy": ScriptHost.ClearScheduledDestroy(); return "{}";
                 case "typeInfo": return TypeInfo();
                 case "assemblyMeta": return AssemblyMeta();
                 case "scriptableTypes": return ScriptHost.ScriptableTypesJson();

@@ -141,8 +141,11 @@ pub struct Engine {
     scene_dirty: Cell<bool>,
     state: Cell<PlayState>,
     step_requested: Cell<bool>,
+    end_of_frame_requested: Cell<bool>,
+    simulation_advanced: Cell<bool>,
     play_recording: Cell<bool>,
     snapshot_scene_path: RefCell<String>,
+    snapshot_scene_dirty: Cell<bool>,
     fixed_accumulator: Cell<f64>,
     pending_scene_ops: RefCell<Vec<SceneOp>>,
     loaded_scenes: RefCell<Vec<LoadedScene>>,
@@ -265,8 +268,11 @@ impl Engine {
             scene_dirty: Cell::new(false),
             state: Cell::new(PlayState::Edit),
             step_requested: Cell::new(false),
+            end_of_frame_requested: Cell::new(false),
+            simulation_advanced: Cell::new(false),
             play_recording: Cell::new(false),
             snapshot_scene_path: RefCell::new(String::new()),
+            snapshot_scene_dirty: Cell::new(false),
             fixed_accumulator: Cell::new(0.0),
             pending_scene_ops: RefCell::new(Vec::new()),
             loaded_scenes: RefCell::new(Vec::new()),
@@ -436,6 +442,7 @@ impl Engine {
         }
         install_asset_font_resolver();
         *self.config.borrow_mut() = cfg.clone();
+        self.audio.borrow_mut().set_enabled(cfg.audio);
 
         if !cfg.managed_dir.as_os_str().is_empty() {
             let api = cfg.native_api.unwrap_or_else(crate::bridge::native_api);

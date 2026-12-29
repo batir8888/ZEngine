@@ -1,10 +1,5 @@
 //! PBR preview of an isolated player instance. Share the camera framing and
 //! coordinates of the modelling sheets, and keep the open scene untouched.
-use crate::{
-    ModelError, Result,
-    render_sheet::{SheetOpts, ViewSpec, resolve_view},
-    surface_tools::v,
-};
 use image::RgbaImage;
 use serde::Deserialize;
 use zengine_anim::{character::Binding, instantiate_model, load_model, resolve_animation_path};
@@ -12,6 +7,11 @@ use zengine_assets::AssetDatabase;
 use zengine_cloth::{ClothSystem, Environment};
 use zengine_core::{FastMap, ObjectId};
 use zengine_math::{Aabb, Color, Mat4, Quat, Vec3};
+use zengine_model::{
+    ModelError, Result,
+    render_sheet::{SheetOpts, ViewSpec, resolve_view},
+    surface_tools::v,
+};
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::{
     Scene,

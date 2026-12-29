@@ -20,7 +20,7 @@ cbuffer CullParams : register(b0) {
     float maxDist;
     uint compactLod;
     uint phase; // 0: frustum only, 1: early Hi-Z, 2: late Hi-Z
-    uint _pad1;
+    uint expandFirst;
     uint _pad2;
 #if defined(HI_Z_BATCH) || defined(WORK_GRAPH)
     float4 rows[4];

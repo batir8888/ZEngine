@@ -74,8 +74,6 @@ pub mod review;
 pub mod rig;
 pub mod rig_tools;
 pub mod routing;
-#[cfg(feature = "gpu-profile")]
-pub mod runtime_sheet;
 pub mod scatter;
 pub mod schema;
 pub mod screen;

@@ -415,7 +415,7 @@ impl ModelDocument {
         (world, orientation)
     }
 
-    pub(crate) fn world_mesh(&self, part: &ModelPart, evaluated: bool) -> BMesh {
+    pub fn world_mesh(&self, part: &ModelPart, evaluated: bool) -> BMesh {
         let mesh = if evaluated { self.evaluate_part_mesh(part) } else { part.mesh.clone() };
         self.mesh_in_model_space(part, mesh)
     }

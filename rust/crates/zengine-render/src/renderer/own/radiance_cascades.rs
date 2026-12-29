@@ -134,16 +134,96 @@ impl<B: OwnBackend> Rc2dTargets<B> {
     }
 }
 
+const TILE: u32 = 16;
+
+fn pixel([x, y]: [f32; 2], [w, h]: [u32; 2], [ox, oy, sx, sy]: [f32; 4]) -> [f32; 2] {
+    [(x - ox) / sx * w as f32, (1. - (y - oy) / sy) * h as f32]
+}
+
+// Scan the strip covered by each segment instead of testing every segment at every pixel.
+// Keep the shader's 0.85-pixel capsule, including both round end caps and point segments.
+fn raster_mask(size: [u32; 2], rect: [f32; 4], segments: &[[f32; 4]]) -> Vec<u32> {
+    let [w, h] = size;
+    let mut mask = vec![0; (w * h).div_ceil(32) as usize];
+    const R: f32 = 0.85;
+    for &[ax, ay, bx, by] in segments {
+        let [x0, y0] = pixel([ax, ay], size, rect);
+        let [x1, y1] = pixel([bx, by], size, rect);
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let inv = 1. / (dx * dx + dy * dy).max(1e-8);
+        for y in (y0.min(y1) - R).floor() as u32..((y0.max(y1) + R).ceil() as u32).min(h) {
+            let py = y as f32 + 0.5;
+            let (a, b) = if dy.abs() > 1e-6 {
+                let at = |v: f32| x0 + dx * ((v - y0) / dy).clamp(0., 1.);
+                (at(py - R), at(py + R))
+            } else {
+                (x0, x1)
+            };
+            for x in (a.min(b) - R).floor() as u32..((a.max(b) + R).ceil() as u32).min(w) {
+                let px = x as f32 + 0.5;
+                let t = (((px - x0) * dx + (py - y0) * dy) * inv).clamp(0., 1.);
+                let (u, v) = (px - (x0 + dx * t), py - (y0 + dy * t));
+                if u * u + v * v <= R * R {
+                    let i = y * w + x;
+                    mask[(i / 32) as usize] |= 1 << (i % 32);
+                }
+            }
+        }
+    }
+    mask
+}
+
+fn light_tiles(size: [u32; 2], rect: [f32; 4], lights: &[[f32; 4]]) -> Vec<u32> {
+    use super::light_grid::{LightRange, pack};
+    let [w, h] = size;
+    let dims = [w.div_ceil(TILE) as usize, h.div_ceil(TILE) as usize, 1];
+    let mut ranges = Vec::new();
+    let px = (rect[2] / w as f32).max(rect[3] / h as f32);
+    for (i, l) in lights.as_chunks::<6>().0.iter().enumerate() {
+        let [x, y, _, kind] = l[0];
+        if kind > 3.5 || (1.5..=2.5).contains(&kind) {
+            continue;
+        }
+        let mut r = l[5][2];
+        if kind > 2.5 {
+            let core = l[2][0].max(l[2][1] * 0.14).max(px * 2.5);
+            r = if r > 0. { r.min(core) } else { core };
+        }
+        let global = r <= 0. || !r.is_finite();
+        let tile = |x, y| {
+            let [u, v] = pixel([x, y], size, rect);
+            [((u as usize) / TILE as usize).min(dims[0] - 1), ((v as usize) / TILE as usize).min(dims[1] - 1), 0]
+        };
+        let lo = tile(x - r, y + r);
+        let hi = tile(x + r, y - r);
+        ranges.push(LightRange {
+            id: i as u32,
+            lo,
+            hi,
+            global: global || (lo == [0; 3] && hi == [dims[0] - 1, dims[1] - 1, 0]),
+        });
+    }
+    pack(dims, &ranges)
+}
+
+#[derive(Default)]
+struct OccluderCache {
+    rect: [f32; 4],
+    segments: Vec<[f32; 4]>,
+    mask: Vec<u32>,
+}
+
 /// Lazy GPU state for screen-space 2D Radiance Cascades. Zero VRAM allocated unless enabled in a 2D-lit view.
 pub(super) struct RadianceCascades2d<B: OwnBackend> {
     pipelines: Option<Rc2dPipelines<B>>,
     targets: Option<Rc2dTargets<B>>,
-    segs_buf: Option<(B::Buffer, usize)>,
+    seed_buf: Option<(B::Buffer, usize)>,
+    occluders: OccluderCache,
 }
 
 impl<B: OwnBackend> Default for RadianceCascades2d<B> {
     fn default() -> Self {
-        Self { pipelines: None, targets: None, segs_buf: None }
+        Self { pipelines: None, targets: None, seed_buf: None, occluders: OccluderCache::default() }
     }
 }
 
@@ -159,7 +239,7 @@ impl<B: OwnBackend> RadianceCascades2d<B> {
         inv_view_proj: &Mat4,
         light_data: &Arc<B::View>,
         poly_view: &Arc<B::View>,
-        light_count: u32,
+        lights: &[[f32; 4]],
         segments: &[[f32; 4]],
         cascades: u32,
         ray_count: u32,
@@ -176,36 +256,34 @@ impl<B: OwnBackend> RadianceCascades2d<B> {
         }
         if self.targets.as_ref().is_none_or(|t| t.gw != gw || t.gh != gh) {
             self.targets = Some(Rc2dTargets::new(device, gw, gh)?);
+            self.occluders.mask.clear();
         }
 
-        // Upload 2D occluder segments (always at least 1 dummy entry so SRV binding is valid).
-        let need_segs = segments.len().max(1);
-        if self.segs_buf.as_ref().is_none_or(|(_, cap)| *cap < need_segs) {
-            let cap = need_segs.next_power_of_two().max(16);
-            let bytes = (cap * 16) as u64;
-            let buf = device.create_buffer(bytes, BufferUsage::STORAGE)?;
-            self.segs_buf = Some((buf, cap));
+        let ortho = world_xy_bounds(inv_view_proj);
+        let rebuild =
+            self.occluders.mask.is_empty() || self.occluders.rect != ortho || self.occluders.segments != segments;
+        let mask = if rebuild { raster_mask([gw, gh], ortho, segments) } else { Vec::new() };
+        let mut words = light_tiles([gw, gh], ortho, lights);
+        let mask_offset = words.len() as u32;
+        words.extend_from_slice(if rebuild { &mask } else { &self.occluders.mask });
+        if self.seed_buf.as_ref().is_none_or(|(_, cap)| *cap < words.len()) {
+            let cap = words.len().next_power_of_two();
+            self.seed_buf = Some((device.create_buffer((cap * 4) as u64, BufferUsage::STORAGE)?, cap));
         }
-        let (seg_buf, seg_cap) = self.segs_buf.as_ref().expect("made");
-        if !segments.is_empty() {
-            list.write_buffer(seg_buf, 0, bytemuck::cast_slice(segments))?;
-        } else {
-            let dummy = [0.0f32; 4];
-            list.write_buffer(seg_buf, 0, bytemuck::cast_slice(&dummy))?;
-        }
+        let (seed_buf, _) = self.seed_buf.as_ref().expect("made");
+        list.write_buffer(seed_buf, 0, bytemuck::cast_slice(&words))?;
 
         let pipes = self.pipelines.as_ref().expect("made");
         let tgt = self.targets.as_ref().expect("made");
         let atlas_w = gw * 2;
         let atlas_h = gh * 2;
-        let ortho = world_xy_bounds(inv_view_proj);
         let mut p = Rc2dParams {
-            grid: [gw, gh, cascades, light_count],
-            misc: [segments.len() as u32, ray_count, 0, 0],
+            grid: [gw, gh, cascades, (lights.len() / 6) as u32],
+            misc: [mask_offset, ray_count, 0, 0],
             ortho,
             params: [BASE_INTERVAL_PX, RC2D_INTENSITY, atlas_w as f32, atlas_h as f32],
         };
-        let seg_bind = Bind::Buffer(seg_buf, BufferRange { offset: 0, size: (*seg_cap * 16) as u64, stride: 16 });
+        let seg_bind = Bind::Buffer(seed_buf, BufferRange { offset: 0, size: (words.len() * 4) as u64, stride: 4 });
         let (gx, gy) = (gw.div_ceil(GROUP), gh.div_ceil(GROUP));
         let (ax, ay) = (atlas_w.div_ceil(GROUP), atlas_h.div_ceil(GROUP));
 
@@ -227,40 +305,47 @@ impl<B: OwnBackend> RadianceCascades2d<B> {
         list.set_storage(&[Bind::Texture(&tgt.emit)])?;
         list.dispatch(gx, gy, 1);
 
-        // 2. Jump Flooding (seed copy step=0, then halving steps down to 1)
-        list.set_pipeline(&pipes.jfa);
-        p.misc[2] = 0;
-        list.set_constants(0, bytemuck::bytes_of(&p))?;
-        let jfa_seed_srvs: [OwnBind<'_, B>; 7] =
-            [Bind::Texture(&tgt.emit), Bind::None, Bind::None, Bind::None, Bind::None, Bind::None, Bind::None];
-        list.set_resources(&jfa_seed_srvs)?;
-        list.set_storage(&[Bind::Texture(&tgt.jfa_a)])?;
-        list.dispatch(gx, gy, 1);
-
-        let mut step = gw.max(gh).next_power_of_two() / 2;
-        let mut src_is_a = true;
-        while step >= 1 {
-            p.misc[2] = step;
+        if rebuild {
+            // 2. Jump Flooding (seed copy step=0, then halving steps down to 1)
+            list.set_pipeline(&pipes.jfa);
+            p.misc[2] = 0;
             list.set_constants(0, bytemuck::bytes_of(&p))?;
-            let (src, dst) = if src_is_a { (&tgt.jfa_a, &tgt.jfa_b) } else { (&tgt.jfa_b, &tgt.jfa_a) };
-            let srvs: [OwnBind<'_, B>; 7] =
-                [Bind::None, Bind::None, Bind::None, Bind::None, Bind::Texture(src), Bind::None, Bind::None];
-            list.set_resources(&srvs)?;
-            list.set_storage(&[Bind::Texture(dst)])?;
+            let jfa_seed_srvs: [OwnBind<'_, B>; 7] =
+                [Bind::Texture(&tgt.emit), Bind::None, Bind::None, Bind::None, Bind::None, Bind::None, Bind::None];
+            list.set_resources(&jfa_seed_srvs)?;
+            list.set_storage(&[Bind::Texture(&tgt.jfa_a)])?;
             list.dispatch(gx, gy, 1);
-            src_is_a = !src_is_a;
-            step /= 2;
-        }
-        let jfa_final = if src_is_a { &tgt.jfa_a } else { &tgt.jfa_b };
 
-        // 3. Euclidean SDF
-        list.set_pipeline(&pipes.sdf);
-        list.set_constants(0, bytemuck::bytes_of(&p))?;
-        let sdf_srvs: [OwnBind<'_, B>; 7] =
-            [Bind::None, Bind::None, Bind::None, Bind::None, Bind::Texture(jfa_final), Bind::None, Bind::None];
-        list.set_resources(&sdf_srvs)?;
-        list.set_storage(&[Bind::Texture(&tgt.sdf)])?;
-        list.dispatch(gx, gy, 1);
+            let mut step = gw.max(gh).next_power_of_two() / 2;
+            let mut src_is_a = true;
+            while step >= 1 {
+                p.misc[2] = step;
+                list.set_constants(0, bytemuck::bytes_of(&p))?;
+                let (src, dst) = if src_is_a { (&tgt.jfa_a, &tgt.jfa_b) } else { (&tgt.jfa_b, &tgt.jfa_a) };
+                let srvs: [OwnBind<'_, B>; 7] =
+                    [Bind::None, Bind::None, Bind::None, Bind::None, Bind::Texture(src), Bind::None, Bind::None];
+                list.set_resources(&srvs)?;
+                list.set_storage(&[Bind::Texture(dst)])?;
+                list.dispatch(gx, gy, 1);
+                src_is_a = !src_is_a;
+                step /= 2;
+            }
+            let jfa_final = if src_is_a { &tgt.jfa_a } else { &tgt.jfa_b };
+
+            // 3. Euclidean SDF
+            list.set_pipeline(&pipes.sdf);
+            list.set_constants(0, bytemuck::bytes_of(&p))?;
+            let sdf_srvs: [OwnBind<'_, B>; 7] =
+                [Bind::None, Bind::None, Bind::None, Bind::None, Bind::Texture(jfa_final), Bind::None, Bind::None];
+            list.set_resources(&sdf_srvs)?;
+            list.set_storage(&[Bind::Texture(&tgt.sdf)])?;
+            list.dispatch(gx, gy, 1);
+
+            self.occluders.rect = ortho;
+            self.occluders.segments.clear();
+            self.occluders.segments.extend_from_slice(segments);
+            self.occluders.mask = mask;
+        }
 
         // 4. Top-down 2D Radiance Cascades
         list.set_pipeline(&pipes.cascade);
@@ -304,6 +389,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn raster_mask_matches_pixel_distance_for_clipped_segments_and_caps() {
+        let size = [96, 64];
+        let rect = [-2., -3., 8., 12.];
+        let segments = [[-8., 1., 7., 6.], [3., -5., 3., 5.], [-1., 4., 8., 4.], [1., 0., 1., 0.]];
+        let mask = raster_mask(size, rect, &segments);
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let covered = segments.iter().any(|&[a, b, c, d]| {
+                    let [u, v] = pixel([a, b], size, rect);
+                    let [s, t] = pixel([c, d], size, rect);
+                    let (dx, dy) = (s - u, t - v);
+                    let f = (((px - u) * dx + (py - v) * dy) / (dx * dx + dy * dy).max(1e-8)).clamp(0., 1.);
+                    (px - (u + f * dx)).hypot(py - (v + f * dy)) <= 0.85
+                });
+                let bit = y * size[0] + x;
+                assert_eq!(mask[(bit / 32) as usize] & (1 << (bit % 32)) != 0, covered, "{x},{y}");
+            }
+        }
+    }
+
+    #[test]
     fn rc2d_parameters_and_atlas_alignment() {
         let (gw, gh) = aligned_grid(1920, 1080, 4);
         assert_eq!(gw % 8, 0);
@@ -331,6 +439,18 @@ mod tests {
     #[cfg(all(target_os = "windows", not(target_os = "emscripten")))]
     #[test]
     fn rc2d_runs_over_120_lights_on_gpu() {
+        exercise_rc2d(false);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "GPU timing probe, run without other GPU workloads"]
+    fn rc2d_seed_times() {
+        exercise_rc2d(true);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn exercise_rc2d(benchmark: bool) {
         use crate::cb::{LIGHT2D_POLY_TEX_WIDTH, LIGHT2D_TEXELS_PER_LIGHT};
         use crate::renderer::own_backend::D3d12;
         let device = <D3d12 as OwnBackend>::Device::new(false).expect("d3d12 device");
@@ -379,11 +499,56 @@ mod tests {
         let view = Mat4::look_at_lh(Vec3::new(0.0, 0.0, -10.0), Vec3::ZERO, Vec3::UP);
         let proj = Mat4::ortho_lh(16.0, 9.0, 0.1, 100.0);
         let inv_vp = (view * proj).inverse();
-        let segs = [[-2.0f32, -1.5, -2.0, 1.5], [2.0, -1.5, 2.0, 1.5]];
+        let mut segs = vec![[-2.0f32, -1.5, -2.0, 1.5], [2.0, -1.5, 2.0, 1.5]];
+        let (w, h) = if benchmark {
+            segs.extend((2..1000).map(|i| {
+                let x = (i % 40) as f32 * 0.4 - 8.;
+                let y = (i / 40) as f32 * 0.35 - 4.5;
+                [x, y, x + 0.25, y + 0.18]
+            }));
+            (1920, 1080)
+        } else {
+            (640, 360)
+        };
         let gi = rc
-            .render(&device, &mut list, sampler, 640, 360, &inv_vp, &ld_view, &poly_view, light_count, &segs, 4, 4)
+            .render(&device, &mut list, sampler, w, h, &inv_vp, &ld_view, &poly_view, &light_data, &segs, 4, 4)
             .expect("rc2d render");
         device.submit(list).expect("submit");
+        device.wait_idle().unwrap();
         assert!(gi.as_own::<D3d12>().is_some());
+        // Moving only the light must keep the original mask. Moving a wall must replace it.
+        let mut timings = [Vec::new(), Vec::new()];
+        for frame in 0..if benchmark { 42 } else { 2 } {
+            let rebuild = frame % 2;
+            if rebuild == 1 {
+                segs[0][0] = -segs[0][0];
+            }
+            light_data[0][0] = -light_data[0][0];
+            let mask = rc.occluders.mask.as_ptr();
+            let start = std::time::Instant::now();
+            let mut list = device.command_list().unwrap();
+            list.write_texture_box(
+                &ld_view,
+                [0; 3],
+                [LIGHT2D_TEXELS_PER_LIGHT, light_count, 1],
+                bytemuck::cast_slice(&light_data),
+            )
+            .unwrap();
+            rc.render(&device, &mut list, sampler, w, h, &inv_vp, &ld_view, &poly_view, &light_data, &segs, 4, 4)
+                .unwrap();
+            device.submit(list).unwrap();
+            device.wait_idle().unwrap();
+            if frame >= 2 {
+                timings[rebuild].push(start.elapsed().as_secs_f64() * 1000.);
+            }
+            assert_eq!(mask == rc.occluders.mask.as_ptr(), rebuild == 0);
+            assert_eq!(rc.occluders.segments, segs);
+        }
+        if benchmark {
+            for (rebuild, mut times) in timings.into_iter().enumerate() {
+                times.sort_by(f64::total_cmp);
+                println!("RC2D 1000 walls, 128 lights, rebuild={rebuild}, median={:.3} ms", times[times.len() / 2]);
+            }
+        }
     }
 }

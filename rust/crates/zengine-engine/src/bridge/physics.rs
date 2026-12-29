@@ -319,17 +319,14 @@ unsafe extern "C" fn phys2d_query(
     cap: i32,
 ) -> i32 {
     bridge("phys2d_query", 0, |e| {
+        // Managed callers drain an oversized hit list immediately on the same thread.
+        thread_local! {
+            static OVERFLOW: std::cell::RefCell<Vec<RaycastHit2D>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         // The number of floats in `args` per kind:
         // 0 raycast, 1 circle_cast, 2 box_cast, 3 raycast_all, 4 overlap_circle, 5 overlap_box, 6 overlap_point,
         // 7 circle_cast_all, 8 box_cast_all, 9 collider_cast (args: [collider_id_bits, dx, dy, dist, ignore_siblings]).
         const ARGS: [usize; 10] = [5, 6, 8, 5, 3, 5, 2, 6, 8, 5];
-        let Some(&n) = usize::try_from(kind).ok().and_then(|k| ARGS.get(k)) else { return 0 };
-        if args.is_null() {
-            return 0;
-        }
-        // SAFETY: `n` floats for this kind.
-        let a = unsafe { std::slice::from_raw_parts(args, n) };
-        let v = |i: usize| Vec2::new(a[i], a[i + 1]);
         let (mask, triggers, cap) = (layer_mask as u32, triggers != 0, cap.max(0) as usize);
         let hit_list = |list: &[RaycastHit2D]| {
             for (i, h) in list.iter().enumerate().take(cap) {
@@ -346,6 +343,23 @@ unsafe extern "C" fn phys2d_query(
             }
             list.len() as i32
         };
+        if kind == 10 {
+            return OVERFLOW.with(|slot| hit_list(&slot.take()));
+        }
+        let all_hits = |list: Vec<RaycastHit2D>| {
+            let count = hit_list(&list);
+            if list.len() > cap {
+                OVERFLOW.with(|slot| slot.replace(list));
+            }
+            count
+        };
+        let Some(&n) = usize::try_from(kind).ok().and_then(|k| ARGS.get(k)) else { return 0 };
+        if args.is_null() {
+            return 0;
+        }
+        // SAFETY: `n` floats for this kind.
+        let a = unsafe { std::slice::from_raw_parts(args, n) };
+        let v = |i: usize| Vec2::new(a[i], a[i + 1]);
         let one = |h: RaycastHit2D| if h.hit { hit_list(std::slice::from_ref(&h)) } else { 0 };
         let objects = |list: Vec<ObjectId>| {
             if !ids.is_null() {
@@ -364,17 +378,17 @@ unsafe extern "C" fn phys2d_query(
             3 => {
                 let mut all = w.raycast_all(v(0), v(2), a[4], mask, triggers);
                 all.retain(|h| h.hit);
-                hit_list(&all)
+                all_hits(all)
             }
             4 => objects(w.overlap_circle(v(0), a[2], mask, triggers)),
             5 => objects(w.overlap_box(v(0), v(2), a[4], mask, triggers)),
             6 => objects(w.overlap_point(v(0), mask, triggers)),
-            7 => hit_list(&w.circle_cast_all(v(0), a[2], v(3), a[5], mask, triggers)),
-            8 => hit_list(&w.box_cast_all(v(0), v(2), a[4], v(5), a[7], mask, triggers)),
+            7 => all_hits(w.circle_cast_all(v(0), a[2], v(3), a[5], mask, triggers)),
+            8 => all_hits(w.box_cast_all(v(0), v(2), a[4], v(5), a[7], mask, triggers)),
             _ => {
                 let cid = a[0].to_bits();
                 let ignore_siblings = a[4] != 0.0;
-                hit_list(&w.collider_cast(cid, v(1), a[3], mask, triggers, ignore_siblings))
+                all_hits(w.collider_cast(cid, v(1), a[3], mask, triggers, ignore_siblings))
             }
         }
     })

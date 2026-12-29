@@ -596,6 +596,7 @@ fn from_json<T: serde::de::DeserializeOwned>(v: &Json, label: &str) -> CliResult
 
 /// Dispatches all `model.*` methods (`Scope::Assets`).
 pub fn run(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
+    zengine_model_gpu::install();
     let dry = p.bool("dryRun");
     match method {
         "model.new" => op_new(ws, p, dry),

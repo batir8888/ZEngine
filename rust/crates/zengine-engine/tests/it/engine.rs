@@ -71,6 +71,10 @@ fn new_project_open_and_save_scene() {
     assert!(e.save_scene("Assets/Scenes/Copy.scene"));
     assert!(!e.scene_dirty());
     assert_eq!(e.scene().borrow().name, "Copy");
+    let file: Json = serde_json::from_slice(&std::fs::read(root.join("Assets/Scenes/Copy.scene")).unwrap()).unwrap();
+    assert_eq!(file["name"], "Copy");
+    let active = e.loaded_scenes().into_iter().find(|s| s.handle == e.active_scene_handle()).unwrap();
+    assert_eq!((active.name.as_str(), active.path.as_str()), ("Copy", "Assets/Scenes/Copy.scene"));
     assert!(!e.db().borrow().ref_from_path("Assets/Scenes/Copy.scene").is_empty());
     e.new_scene("Empty");
     assert!(e.scene().borrow().objects().is_empty() && e.scene().borrow().path.is_empty());
@@ -118,6 +122,15 @@ fn play_mode_physics_and_restore() {
     e.request_step();
     e.tick(1.0 / 60.0);
     assert!((e.fixed_time.get() - ft - 0.02).abs() < 1e-6);
+    for scale in [0., 0.5, 1., 2.] {
+        let before = e.fixed_time.get();
+        e.time_scale.set(scale);
+        e.request_step();
+        e.tick(0.004);
+        assert_eq!(e.fixed_time.get() - before, e.fixed_delta_time.get() as f64);
+        assert_eq!(e.last_real_delta.get(), e.fixed_delta_time.get());
+        assert_eq!(e.delta_time.get(), e.fixed_delta_time.get());
+    }
     e.set_paused(false);
 
     // Time scale and the 0.1 s frame clamp.
@@ -232,6 +245,7 @@ fn pending_scene_loads() {
     let root = project(tmp.path(), "EngineLoad");
     let e = engine(&root);
     assert!(e.open_scene("Assets/Scenes/Physics.scene"));
+    e.mark_scene_dirty();
 
     assert!(e.enter_play());
     e.tick(1.0 / 60.0);
@@ -252,7 +266,11 @@ fn pending_scene_loads() {
     e.tick(1.0 / 60.0);
 
     // Stop returns to the scene that was edited.
+    assert!(e.edit_scene_dirty());
+    e.set_paused(true);
+    assert!(e.edit_scene_dirty());
     e.exit_play();
+    assert!(e.scene_dirty());
     assert_eq!(e.scene().borrow().path, "Assets/Scenes/Physics.scene");
     assert!(e.scene().borrow().find_by_name("Crate 1").is_some());
 
@@ -568,6 +586,10 @@ fn world_streamer_loads_and_unloads_chunk_scenes_by_distance() {
     e.new_scene("World");
     let cam_go = {
         let mut s = e.scene().borrow_mut();
+        let disabled = s.create("Disabled Camera", None);
+        let id = s.add_component(disabled, "Camera").unwrap();
+        s.component_mut(id).unwrap().enabled = false;
+        s.set_position(disabled, Vec3::new(200., 0., 0.));
         let cam = s.create("Main Camera", None);
         s.add(cam, Camera::default());
         let st_go = s.create("Streamer", None);
@@ -598,6 +620,14 @@ fn world_streamer_loads_and_unloads_chunk_scenes_by_distance() {
     assert!(e.save_scene("Assets/Scenes/World.scene"));
 
     assert!(e.enter_play());
+    // A failed attempt must be retried without moving the camera.
+    let path = root.join("Assets/Scenes/ChunkA.scene");
+    let temp = root.join("Temp/ChunkA.scene");
+    std::fs::create_dir_all(temp.parent().unwrap()).unwrap();
+    std::fs::rename(&path, &temp).unwrap();
+    e.tick(1.0 / 60.0);
+    assert_eq!(e.loaded_scenes().len(), 1);
+    std::fs::rename(&temp, &path).unwrap();
     // Camera at origin: ChunkA loads, ChunkB stays unloaded.
     e.tick(1.0 / 60.0);
     {
@@ -622,5 +652,137 @@ fn world_streamer_loads_and_unloads_chunk_scenes_by_distance() {
         assert!(s.find_by_name("ChunkBObj").is_some(), "ChunkB should load when near");
     }
 
+    e.exit_play();
+}
+
+#[test]
+fn play_on_awake_only_starts_new_particle_systems() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = project(tmp.path(), "RuntimeEffects");
+    let e = engine(&root);
+    for name in ["Old", "New"] {
+        e.new_scene(name);
+        let mut scene = e.scene().borrow_mut();
+        let host = scene.create(name, None);
+        scene.add(host, ParticleSystem { play_on_awake: true, rate: 100., ..Default::default() });
+        drop(scene);
+        assert!(e.save_scene(&format!("Assets/Scenes/{name}.scene")));
+    }
+    assert!(e.open_scene("Assets/Scenes/Old.scene"));
+    assert!(e.enter_play());
+    e.tick(0.1);
+    let old = e.scene().borrow().iter::<ParticleSystem>().next().unwrap().0;
+    let before = e.scene().borrow().get_as::<ParticleSystem>(old).unwrap().particles.len();
+    assert!(before > 0);
+    e.request_scene_load_additive("Assets/Scenes/New.scene");
+    e.tick(0.01);
+    {
+        let scene = e.scene().borrow();
+        assert_eq!(scene.iter::<ParticleSystem>().filter(|(_, ps)| ps.playing).count(), 2);
+        assert!(scene.get_as::<ParticleSystem>(old).unwrap().particles.len() >= before);
+    }
+    e.request_scene_load("Assets/Scenes/New.scene");
+    e.tick(0.01);
+    assert_eq!(e.scene().borrow().iter::<ParticleSystem>().filter(|(_, ps)| ps.playing).count(), 1);
+    e.exit_play();
+}
+
+/// Compare steady-state ECS dispatch choices on the same thread, world and input.
+#[test]
+#[ignore = "timing probe, run without other builds"]
+fn ecs_transform_dispatch_times() {
+    use zengine_ecs::{EcsWorld, LocalTransform};
+    for n in [64, 1024, 10_000] {
+        let mut world = EcsWorld::new("Dispatch");
+        let b = world.builtin();
+        let entities: Vec<_> = (0..n).map(|_| world.create_entity(&[b.local_transform, b.local_to_world])).collect();
+        world.update_transforms_incremental();
+        for moving in [false, true] {
+            let mut timings: [Vec<u128>; 3] = std::array::from_fn(|_| Vec::new());
+            for i in 0..330 {
+                for j in 0..3 {
+                    let k = (i + j) % 3;
+                    if moving {
+                        for &e in &entities {
+                            world.set_component(
+                                e,
+                                b.local_transform,
+                                LocalTransform::from_position(Vec3::new(i as f32, j as f32, 0.)),
+                            );
+                        }
+                    }
+                    let start = std::time::Instant::now();
+                    match k {
+                        0 => world.update_transforms_incremental(),
+                        1 => std::thread::scope(|s| {
+                            s.spawn(|| world.update_transforms_incremental());
+                        }),
+                        _ => world.update_transforms_overlapping(|| {}),
+                    }
+                    if i >= 30 {
+                        timings[k].push(start.elapsed().as_nanos());
+                    }
+                }
+            }
+            for (method, mut samples) in ["inline", "spawn", "auto"].into_iter().zip(timings) {
+                samples.sort_unstable();
+                println!("ecs n={n}, moving={moving}, {method} ns median={} p99={}", samples[150], samples[296]);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "timing probe, run without other builds"]
+fn nav_agent_path_length_times() {
+    use zengine_scene::components::NavMeshAgent;
+    let mut agents = vec![NavMeshAgent { has_destination: true, corner: 1, ..Default::default() }; 10_000];
+    for a in &mut agents {
+        a.replace_corners((0..64).map(|i| Vec3::new(i as f32, (i % 3) as f32, 0.)).collect());
+    }
+    for cached in [false, true] {
+        let mut samples = Vec::new();
+        for _ in 0..101 {
+            let start = std::time::Instant::now();
+            let total: f32 = std::hint::black_box(&agents)
+                .iter()
+                .map(|a| {
+                    if cached {
+                        a.remaining_distance()
+                    } else {
+                        let c = &a.corners[a.corner as usize..];
+                        c.windows(2).fold((c[0] - a.next_position).length(), |s, w| s + (w[1] - w[0]).length())
+                    }
+                })
+                .sum();
+            std::hint::black_box(total);
+            samples.push(start.elapsed().as_nanos());
+        }
+        samples.sort_unstable();
+        println!("nav 10000 x 64 cached={cached} ns median={} p99={}", samples[50], samples[99]);
+    }
+}
+
+#[test]
+fn no_audio_cannot_start_output_via_script_playback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(&project(tmp.path(), "NoAudio"));
+    e.new_scene("Silent");
+    let id = {
+        let mut s = e.scene().borrow_mut();
+        let go = s.create("Speaker", None);
+        let id = s.add_component(go, "AudioSource").unwrap();
+        s.get_as_mut::<zengine_scene::components::AudioSource>(id).unwrap().clip = "Assets/tone.wav".into();
+        id
+    };
+    // A headless output is always available, even on CI without a sound card.
+    e.audio().borrow_mut().set_headless(true);
+    assert!(e.enter_play());
+    {
+        let mut audio = e.audio().borrow_mut();
+        assert!(!audio.play(&e.scene().borrow(), &e.db().borrow(), id));
+        assert!(!audio.ensure_started());
+        assert_eq!(audio.sample_rate(), 0);
+    }
     e.exit_play();
 }

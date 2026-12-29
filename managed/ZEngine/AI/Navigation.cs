@@ -138,16 +138,16 @@ namespace ZEngine.AI
             public bool Flag(int i) => f[i] != 0f;
             public float3 Vec(int i) => new float3(f[i], f[i + 1], f[i + 2]);
         }
-        unsafe State Read()
+        unsafe State Read(int field = -1)
         {
             State s = default;
-            Native.Api.NavAgentState(id, s.f);
+            Native.Api.NavAgentOp(id, 9, field, null, s.f, 18, null);
             return s;
         }
 
         public bool hasPath => Read().Flag(0);
         public bool pathPending => false;   // paths are computed immediately
-        public float remainingDistance { get { float r = Read().At(1); return r >= 1e29f ? float.PositiveInfinity : r; } }
+        public float remainingDistance { get { float r = Read(1).At(1); return r >= 1e29f ? float.PositiveInfinity : r; } }
         public bool isStopped
         {
             get => Read().Flag(2);
@@ -157,7 +157,7 @@ namespace ZEngine.AI
         public float3 velocity => Read().Vec(4);
         public float3 desiredVelocity => velocity;
         public bool isOnOffMeshLink => Read().Flag(7);
-        public bool isOnNavMesh => Read().Flag(8);
+        public bool isOnNavMesh => Read(8).Flag(8);
         public float3 destination
         {
             get => Read().Vec(9);

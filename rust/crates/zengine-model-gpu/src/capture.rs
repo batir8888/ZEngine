@@ -1,11 +1,11 @@
 //! Independent, isolated renderer per LOD. Record timings with normal batching,
 //! and a separate frame-debugger pass for the draw list (without instancing).
-use super::{Duplicate, GpuCapture, Level, Profile};
-use crate::{ModelDocument, ModelError, PartRole, Result, glb};
 use std::collections::BTreeMap;
 use zengine_anim::{AnimationSystem, install, instantiate_model, load_model};
 use zengine_assets::AssetDatabase;
 use zengine_math::{Aabb, Mat4, Vec3};
+use zengine_model::profile::{Duplicate, GpuCapture, Level, Profile};
+use zengine_model::{ModelDocument, ModelError, PartRole, Result, glb};
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::{
     Scene,

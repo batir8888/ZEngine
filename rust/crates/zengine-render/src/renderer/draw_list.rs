@@ -78,6 +78,7 @@ pub(super) struct Rec<G: DrawGpu> {
 /// GPU-facing multi-LOD descriptor shared across records of one [`InstanceBatch`].
 #[derive(Clone, Debug)]
 pub(super) struct BatchLodMeta {
+    chunks: std::ops::Range<usize>,
     pub(super) count: u8,
     pub(super) index_counts: [u32; zengine_scene::MAX_INSTANCE_LODS],
     pub(super) max_dist: [f32; zengine_scene::MAX_INSTANCE_LODS],
@@ -1570,6 +1571,7 @@ impl<G: DrawGpu> List<G> {
                 let mut resolved = Vec::with_capacity(lod_count);
                 let mut grids = [0; zengine_scene::MAX_INSTANCE_LODS];
                 let mut meta = BatchLodMeta {
+                    chunks: self.recs.len()..self.recs.len() + b.matrices.len().div_ceil(CHUNK_INSTANCES),
                     count: lod_count as u8,
                     index_counts: [0; zengine_scene::MAX_INSTANCE_LODS],
                     max_dist: [0.0; zengine_scene::MAX_INSTANCE_LODS],
@@ -1948,6 +1950,7 @@ impl<G: DrawGpu> List<G> {
     /// (and the instance data, see [`List::moved_instances`]) of chunk records, the world of per-instance records.
     fn move_tail(&mut self, scene: &Scene) {
         let since = std::mem::replace(&mut self.tail_moved, scene.instances_moved());
+        self.version += 1;
         self.moved_data.clear();
         self.moved_world_data.clear();
         let batches = scene.instances();
@@ -1964,7 +1967,11 @@ impl<G: DrawGpu> List<G> {
             if stamp <= since {
                 continue;
             }
-            let item = (i, c.source, c.batch, c.first, c.count, stamp, r.mesh.bounds);
+            let mesh_bounds = r.batch_lods.as_ref().map_or(r.mesh.bounds, |meta| {
+                let center = meta.base_bounds.center();
+                Aabb { min: center - meta.half, max: center + meta.half }
+            });
+            let item = (i, c.source, c.batch, c.first, c.count, stamp, mesh_bounds);
             if c.raw_world {
                 dirty_world.push(item);
             } else {
@@ -2018,11 +2025,7 @@ impl<G: DrawGpu> List<G> {
                 });
                 let mut offset = 0usize;
                 for (&(i, _, batch, first, count, stamp, _), bounds) in dirty_world.iter().zip(out_bounds) {
-                    let r = self.recs[i].as_mut().expect("live");
-                    r.instances.as_mut().expect("chunk").stamp = stamp;
-                    r.bounds = bounds;
-                    r.world = Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO });
-                    self.bounds.set(i, &bounds);
+                    self.move_chunk(i, stamp, bounds);
                     let end = offset + count as usize;
                     self.moved_world.push((batch as usize, first, offset..end));
                     offset = end;
@@ -2037,11 +2040,7 @@ impl<G: DrawGpu> List<G> {
                         self.moved_world_data.push(cb::mat_with_tint(w, tint));
                     }
                     let bounds = chunk_bounds_fast(ws, &mesh_b);
-                    let r = self.recs[i].as_mut().expect("live");
-                    r.instances.as_mut().expect("chunk").stamp = stamp;
-                    r.bounds = bounds;
-                    r.world = Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO });
-                    self.bounds.set(i, &bounds);
+                    self.move_chunk(i, stamp, bounds);
                     self.moved_world.push((batch as usize, first, at..self.moved_world_data.len()));
                 }
             }
@@ -2096,11 +2095,7 @@ impl<G: DrawGpu> List<G> {
             });
             let mut offset = 0usize;
             for (&(i, _, batch, first, count, stamp, _), bounds) in dirty.iter().zip(out_bounds) {
-                let r = self.recs[i].as_mut().expect("live");
-                r.instances.as_mut().expect("chunk").stamp = stamp;
-                r.bounds = bounds;
-                r.world = Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO });
-                self.bounds.set(i, &bounds);
+                self.move_chunk(i, stamp, bounds);
                 let end = offset + count as usize;
                 self.moved.push((batch as usize, first, offset..end));
                 offset = end;
@@ -2117,15 +2112,12 @@ impl<G: DrawGpu> List<G> {
                         bounds.encapsulate(&mesh_b.transformed(w));
                     }
                 }
-                let r = self.recs[i].as_mut().expect("live");
-                r.instances.as_mut().expect("chunk").stamp = stamp;
-                r.bounds = bounds;
-                r.world = Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO });
-                self.bounds.set(i, &bounds);
+                self.move_chunk(i, stamp, bounds);
                 self.moved.push((batch as usize, first, at..self.moved_data.len()));
             }
         }
-        for &(source, slot) in &self.tail_plain {
+        for index in 0..self.tail_plain.len() {
+            let (source, slot) = self.tail_plain[index];
             let matrices = &batches[source].matrices;
             for (k, _) in scene.instance_stamps(source).iter().enumerate().filter(|(_, s)| **s > since) {
                 for j in k * CHUNK_INSTANCES..((k + 1) * CHUNK_INSTANCES).min(matrices.len()) {
@@ -2133,8 +2125,12 @@ impl<G: DrawGpu> List<G> {
                     let w = &matrices[j];
                     r.world = *w;
                     r.normal = w.inverse().transposed();
+                    let old = r.bounds;
                     r.bounds = mesh_bounds(&r.mesh, w);
-                    self.bounds.set(slot + j, &r.bounds);
+                    let new = r.bounds;
+                    self.bounds.set(slot + j, &new);
+                    self.record_dirty_bounds(self.version, old);
+                    self.record_dirty_bounds(self.version, new);
                 }
             }
         }
@@ -2153,40 +2149,45 @@ impl<G: DrawGpu> List<G> {
                 }
             }
         }
-        self.version += 1;
-        self.mark_full_invalidation();
-        // Refresh union bounds of multi-LOD summary records (`lod > 0`) when any chunk of their batch moved.
-        if !dirty_world.is_empty() {
-            let mut moved_batches: SmallVec<[u32; 4]> = SmallVec::new();
-            for &(_, _, batch, _, _, _, _) in &dirty_world {
-                if !moved_batches.contains(&batch) {
-                    moved_batches.push(batch);
-                }
+        // Chunks are emitted in batch order. Only multi-LOD batches have summary records.
+        let mut last = None;
+        for &(slot, _, batch, ..) in &dirty_world {
+            if last == Some(batch) {
+                continue;
             }
-            for batch in moved_batches {
-                let mut union = Aabb::default();
-                for slot in self.recs.iter().skip(self.tail).flatten() {
-                    if let Some(c) = slot.instances.as_ref()
-                        && c.batch == batch
-                        && c.lod == 0
-                    {
-                        union.encapsulate(&slot.bounds);
-                    }
-                }
-                for i in self.tail..self.recs.len() {
-                    let is_summary = self.recs[i]
-                        .as_ref()
-                        .and_then(|r| r.instances.as_ref())
-                        .is_some_and(|c| c.batch == batch && c.lod > 0);
-                    if is_summary {
-                        let r = self.recs[i].as_mut().expect("live");
-                        r.bounds = union;
-                        r.world = Mat4::from_translation(if union.is_valid() { union.center() } else { Vec3::ZERO });
-                        self.bounds.set(i, &union);
-                    }
-                }
+            last = Some(batch);
+            let Some(meta) = self[slot].batch_lods.as_ref().filter(|m| m.count > 1) else { continue };
+            let summaries = meta.chunks.end..meta.chunks.end + meta.count as usize - 1;
+            let mut union = Aabb::default();
+            for index in meta.chunks.clone() {
+                union.encapsulate(&self[index].bounds);
+            }
+            for i in summaries {
+                let r = self.recs[i].as_mut().expect("live");
+                r.bounds = union;
+                r.world = Mat4::from_translation(if union.is_valid() { union.center() } else { Vec3::ZERO });
+                self.bounds.set(i, &union);
             }
         }
+    }
+
+    fn move_chunk(&mut self, i: usize, stamp: u64, bounds: Aabb) {
+        let r = self.recs[i].as_mut().expect("live");
+        let old = r.bounds;
+        let chunk = r.instances.as_mut().expect("chunk");
+        chunk.stamp = stamp;
+        if let Some(cached) = self
+            .tail_cached_bounds
+            .get_mut(chunk.batch as usize)
+            .and_then(|b| b.get_mut(chunk.first as usize / CHUNK_INSTANCES))
+        {
+            *cached = bounds;
+        }
+        r.bounds = bounds;
+        r.world = Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO });
+        self.bounds.set(i, &bounds);
+        self.record_dirty_bounds(self.version, old);
+        self.record_dirty_bounds(self.version, bounds);
     }
 }
 

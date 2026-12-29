@@ -1,7 +1,5 @@
 //! Scene creation, loading, saving, asset prefetching and deferred runtime scene switches.
 
-use std::path::Path;
-
 use serde_json::json;
 use zengine_assets::AssetDatabase;
 use zengine_core::{Json, ObjectId, files, log_error, log_warn};
@@ -23,6 +21,7 @@ pub struct LoadedScene {
 pub(super) enum SceneOp {
     LoadSingle(String),
     LoadAdditive(String),
+    StreamChunk(ObjectId, usize, String),
     Unload(String),
 }
 
@@ -84,6 +83,10 @@ impl Engine {
                 return false;
             }
         };
+        self.open_scene_doc(rel, &doc)
+    }
+
+    fn open_scene_doc(&self, rel: &str, doc: &Json) -> bool {
         if self.state.get() == PlayState::Edit && self.scripts.ready() {
             self.scripts.stop_edit_mode(&self.scene); // OnDisable/OnDestroy before the scene goes
         }
@@ -95,7 +98,7 @@ impl Engine {
             if self.state.get() == PlayState::Edit {
                 s.clear_recordings();
             }
-            if !SceneSerializer::load(&mut s, &doc) {
+            if !SceneSerializer::load(&mut s, doc) {
                 log_error!("Scene '{rel}' has an unsupported format");
                 return false;
             }
@@ -178,12 +181,14 @@ impl Engine {
         if rel.is_empty() {
             return false;
         }
-        let doc = {
+        let name = scene_display_name(&rel, "");
+        let mut doc = {
             let mut db = self.db.borrow_mut();
             let mut s = self.scene.borrow_mut();
             zengine_assets::prefab::check_for_changes(&mut db, &mut s);
             SceneSerializer::save(&mut s)
         };
+        doc["name"] = Json::String(name.clone());
         let abs = self.db.borrow().absolute_path(&rel);
         if let Some(dir) = abs.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -194,12 +199,23 @@ impl Engine {
         }
         {
             let mut s = self.scene.borrow_mut();
-            s.name = Path::new(&rel).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Some(entry) =
+                self.loaded_scenes.borrow_mut().iter_mut().find(|l| l.handle == self.active_scene_handle.get())
+            {
+                entry.name.clone_from(&name);
+                entry.path.clone_from(&rel);
+            }
+            s.name = name;
             s.path = rel;
         }
         self.scene_dirty.set(false);
         self.db.borrow_mut().refresh();
         true
+    }
+
+    /// Unsaved edits that will still exist after leaving Play Mode.
+    pub fn edit_scene_dirty(&self) -> bool {
+        if self.play_recording.get() { self.snapshot_scene_dirty.get() } else { self.scene_dirty() }
     }
 
     pub fn scene_dirty(&self) -> bool {
@@ -246,7 +262,7 @@ impl Engine {
             return 0;
         }
         let norm = |p: &str| p.replace('\\', "/").to_ascii_lowercase();
-        let loaded_paths: Vec<String> = self.loaded_scenes.borrow().iter().map(|s| norm(&s.path)).collect();
+        let mut loaded_paths: Vec<String> = self.loaded_scenes.borrow().iter().map(|s| norm(&s.path)).collect();
         let mut to_queue: Vec<SceneOp> = Vec::new();
         {
             let mut scene = self.scene.borrow_mut();
@@ -263,7 +279,8 @@ impl Engine {
                         ChunkOp::Load(idx) => {
                             let path = streamer.chunks[idx].scene_path.clone();
                             if !loaded_paths.contains(&norm(&path)) {
-                                to_queue.push(SceneOp::LoadAdditive(path));
+                                loaded_paths.push(norm(&path));
+                                to_queue.push(SceneOp::StreamChunk(cid, idx, path));
                             }
                         }
                         ChunkOp::Unload(idx) => {
@@ -292,6 +309,10 @@ impl Engine {
 
     pub fn loaded_scenes(&self) -> Vec<LoadedScene> {
         self.loaded_scenes.borrow().clone()
+    }
+
+    pub fn is_scene_loaded(&self, handle: i32) -> bool {
+        self.loaded_scenes.borrow().iter().any(|s| s.handle == handle)
     }
 
     pub fn active_scene_handle(&self) -> i32 {
@@ -363,7 +384,7 @@ impl Engine {
         let path = raw_path.replace('\\', "/");
         let abs = self.db.borrow().absolute_path(&path);
         if abs.as_os_str().is_empty()
-            || (!abs.is_file() && !zengine_scene::sharded::shard_dir(&abs).join("manifest.json").is_file())
+            || (!files::is_file(&abs) && !files::is_file(zengine_scene::sharded::shard_dir(&abs).join("manifest.json")))
         {
             log_error!("{op_name}: scene '{path}' does not exist");
             return None;
@@ -394,7 +415,18 @@ impl Engine {
         for op in ops {
             match op {
                 SceneOp::LoadSingle(raw) => self.exec_load_single(&raw),
-                SceneOp::LoadAdditive(raw) => self.exec_load_additive(&raw),
+                SceneOp::LoadAdditive(raw) => {
+                    self.exec_load_additive(&raw);
+                }
+                SceneOp::StreamChunk(cid, index, path) => {
+                    if !self.exec_load_additive(&path)
+                        && let Some(streamer) =
+                            self.scene.borrow_mut().get_as_mut::<zengine_scene::components::WorldStreamer>(cid)
+                        && streamer.chunks.get(index).is_some_and(|chunk| chunk.scene_path == path)
+                    {
+                        streamer.mark_loaded(index, false);
+                    }
+                }
                 SceneOp::Unload(target) => self.exec_unload(&target),
             }
         }
@@ -416,7 +448,7 @@ impl Engine {
             self.physics.borrow_mut().shutdown();
             self.physics_2d.borrow_mut().shutdown();
             self.cloth.borrow_mut().clear();
-            self.open_scene(&path);
+            self.open_scene_doc(&path, &doc);
             let settings = self.settings.borrow().clone();
             self.physics.borrow_mut().initialize(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());
             self.physics_2d.borrow_mut().begin_play(
@@ -426,11 +458,12 @@ impl Engine {
             );
             self.navigation.borrow_mut().attach(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());
             self.animation.borrow_mut().begin_play();
-            if ready {
-                self.scripts.begin_play(&self.scene);
-            }
+            self.start_particles(None);
             if self.config.borrow().audio {
                 self.audio.borrow_mut().begin_play(&self.scene.borrow(), &self.db.borrow());
+            }
+            if ready {
+                self.scripts.begin_play(&self.scene);
             }
             let next_active = self.loaded_scenes.borrow().first().cloned();
             if let Some(loaded) = &next_active {
@@ -469,25 +502,30 @@ impl Engine {
         self.physics.borrow_mut().initialize(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());
         self.physics_2d.borrow_mut().begin_play(&self.scene.borrow(), settings.gravity_2d, &settings.collision_matrix);
         self.navigation.borrow_mut().attach(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());
-        if self.scripts.ready() {
-            self.scripts.prepare(&self.scene);
-        }
-        if self.config.borrow().audio {
-            self.audio.borrow_mut().begin_play(&self.scene.borrow(), &self.db.borrow());
-        }
+        self.start_loaded_scene(h);
         self.notify_active_scene_changed(prev_active.as_ref(), Some(&loaded));
         self.notify_scene_loaded(&loaded, 0);
     }
 
-    fn exec_load_additive(&self, raw: &str) {
-        let Some((path, doc)) = self.read_scene_doc(raw, "LoadScene(Additive)") else { return };
+    fn start_loaded_scene(&self, handle: i32) {
+        self.start_particles(Some(handle));
+        if self.config.borrow().audio {
+            self.audio.borrow_mut().play_on_awake(&self.scene.borrow(), &self.db.borrow(), Some(handle));
+        }
+        if self.scripts.ready() {
+            self.scripts.prepare(&self.scene);
+        }
+    }
+
+    fn exec_load_additive(&self, raw: &str) -> bool {
+        let Some((path, doc)) = self.read_scene_doc(raw, "LoadScene(Additive)") else { return false };
         let h = self.alloc_scene_handle();
         let strip_editor_only = !self.is_editor();
         let doc_name = {
             let mut s = self.scene.borrow_mut();
             let Some((name, roots)) = SceneSerializer::load_additive(&mut s, &doc, h) else {
                 log_error!("LoadScene(Additive): failed to parse scene '{path}'");
-                return;
+                return false;
             };
             strip_editor_only_roots(&mut s, &roots, strip_editor_only);
             name
@@ -497,10 +535,9 @@ impl Engine {
         self.loaded_scenes.borrow_mut().push(loaded.clone());
         self.prefetch_scene_assets();
         self.navigation.borrow_mut().attach(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());
-        if self.scripts.ready() {
-            self.scripts.prepare(&self.scene);
-        }
+        self.start_loaded_scene(h);
         self.notify_scene_loaded(&loaded, 1);
+        true
     }
 
     fn exec_unload(&self, target: &str) {
@@ -518,6 +555,7 @@ impl Engine {
 
         let mut s = self.scene.borrow_mut();
         s.destroy_scene_objects(removed.handle);
+        self.navigation.borrow_mut().attach(&mut self.db.borrow_mut(), &mut s);
         let active_changed = self.active_scene_handle.get() == removed.handle;
         if active_changed {
             match &fallback {

@@ -76,13 +76,6 @@ pub(crate) fn d3d12_debug() -> bool {
         || zengine_platform::profiler::diag_switches().d3d12_debug
 }
 
-/// Whether the own backends can get their shaders: from DXC or from the DXIL of a build (Vulkan reads its listings
-/// next to the build's SPIR-V). Without them a renderer would start and then fail at the first pipeline.
-#[cfg(not(target_os = "emscripten"))]
-fn own_has_shaders() -> bool {
-    crate::dxc::found() || crate::program::shipped_has_dxil()
-}
-
 impl Renderer {
     /// A renderer without a window on the platform's backend (`ZENGINE_D3D12_DEBUG=1` adds the debug layer to the
     /// engine's own D3D12 one).
@@ -166,7 +159,7 @@ impl Renderer {
     /// or DXC's.
     #[cfg(not(target_os = "emscripten"))]
     fn own_vulkan(state: Result<VulkanState, String>) -> Result<Renderer, String> {
-        if !own_has_shaders() {
+        if !crate::program::shipped_has_spirv() && !crate::dxc::found() {
             return Err("Vulkan has no shaders: the build carries none and DXC was not found \
                         (scripts/fetch-dxc.ps1 fetches it, ZENGINE_DXC names another)"
                 .to_owned());
@@ -446,7 +439,7 @@ impl Renderer {
         if std::env::var_os("WGPU_BACKEND").is_some() {
             log_warn!("WGPU_BACKEND is ignored: Windows renders on the engine's own Direct3D 12");
         }
-        if !own_has_shaders() {
+        if !crate::program::shipped_has_dxil() && !crate::dxc::found() {
             return Err("Direct3D 12 has no shaders: the build carries no DXIL and DXC was not found \
                         (scripts\\fetch-dxc.ps1 fetches it, ZENGINE_DXC names another)"
                 .to_owned());

@@ -167,7 +167,7 @@ fn flat_pattern_frame_predicts_fold_directions_before_and_after_regeneration() {
 #[cfg(feature = "gpu-profile")]
 #[test]
 fn studio_uses_actual_skinned_bounds_and_pose_controls_and_runs_cloth() {
-    use zengine_model::runtime_sheet::{Options, render};
+    use zengine_model_gpu::runtime_sheet::{Options, render};
     let mut renderer = Renderer::headless().unwrap();
     let mut recipe: serde_json::Value =
         serde_json::from_str(include_str!("../../../../../docs/modeling/portrait.json")).unwrap();

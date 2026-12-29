@@ -790,7 +790,7 @@ impl Game {
             let engine = &self.engine;
             zengine_engine::bridge::lend_renderer_lazy(
                 || Some(std::ptr::NonNull::from(render.sync_state().0)),
-                || engine.tick(dt),
+                || engine.tick_before_render(dt),
             );
         }
         if self.engine.quit_requested.get() {
@@ -951,6 +951,13 @@ impl Game {
             self.apply_finished_frame(done);
         }
 
+        // Keep rendering asynchronous unless a coroutine actually waits for this frame.
+        if self.engine.needs_end_of_frame() {
+            if let Some(done) = self.render.join() {
+                self.apply_finished_frame(done);
+            }
+            zengine_engine::bridge::lend_renderer(self.render.sync_state().0, || self.engine.finish_frame());
+        }
         self.frame = next_frame;
         let frame = self.frame;
         // Application.targetFrameRate: precise cap. Browsers pace the frames themselves.

@@ -14,6 +14,48 @@ public sealed class MeshUploadCollection { }
 public sealed class MeshTests
 {
     [Fact]
+    public void ReservedMeshChannelsPreserveContentsAndGrowWithoutAllocationsDuringEmission()
+    {
+        const int max = 600;
+        var mesh = new Mesh();
+        var vertices = new List<float3>(24 * max) { new(1, 0, 0) };
+        var normals = new List<float3>(24 * max);
+        var uv = new List<float2>(24 * max);
+        var triangles = new List<int>(36 * max);
+        mesh.SetVertices(vertices);
+        mesh.Reserve(24 * max, 36 * max);
+        Assert.Equal(1, mesh.vertexCount);
+        Assert.Equal(1, mesh.vertices[0].x);
+        vertices.Clear();
+        mesh.Clear();
+        mesh.SetVertices(vertices);
+        mesh.SetNormals(normals);
+        mesh.SetUVs(0, uv);
+        mesh.SetTriangles(triangles, 0);
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        for (int n = 0; n < max; n += 20)
+        {
+            for (int i = 0; i < 24 * 20; i++)
+            {
+                vertices.Add(new float3(i, 0, 0));
+                normals.Add(new float3(0, 1, 0));
+                uv.Add(default);
+            }
+            for (int i = 0; i < 36 * 20; i++) triangles.Add(i % 24);
+            mesh.Clear();
+            mesh.SetVertices(vertices);
+            mesh.SetNormals(normals);
+            mesh.SetUVs(0, uv);
+            mesh.SetTriangles(triangles, 0);
+        }
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+        Assert.Equal(0, bytes);
+        Assert.Equal(24 * max, mesh.vertexCount);
+        Assert.Equal(36 * max, mesh.triangles.Length);
+        Assert.Throws<ArgumentOutOfRangeException>(() => mesh.Reserve(-1, 1));
+    }
+
+    [Fact]
     public void FirstSmallTerrainEditFitsTheReservedChannelSpace()
     {
         var m = new Mesh();

@@ -7,14 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-gpu-profile = ["dep:zengine-render", "dep:zengine-scene", "dep:zengine-cloth", "dep:tempfile"]
+gpu-profile = []  # Enables GPU integration tests only.
 
 [dependencies]
 zengine-geometry.workspace = true
-zengine-render = { workspace = true, optional = true }
-zengine-scene = { workspace = true, optional = true }
-zengine-cloth = { workspace = true, optional = true }
-tempfile = { workspace = true, optional = true }
 zengine-core.workspace = true
 zengine-math.workspace = true
 zengine-assets = { workspace = true, features = ["recipe-schema"] }
@@ -30,6 +26,7 @@ flate2.workspace = true
 spade = "2.15.1"
 
 [dev-dependencies]
+zengine-model-gpu.workspace = true
 zengine-cloth.workspace = true
 zengine-render.workspace = true
 zengine-scene.workspace = true

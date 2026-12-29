@@ -8,8 +8,12 @@ use std::time::Instant;
 use zengine_assets::Mesh;
 use zengine_math::{Mat4, Vec3};
 
-#[cfg(feature = "gpu-profile")]
-mod capture;
+type Capture = fn(&ModelDocument, &Profile, &Level, &[Duplicate]) -> Result<GpuCapture>;
+static CAPTURE: std::sync::OnceLock<Capture> = std::sync::OnceLock::new();
+
+pub fn register_capture(capture: Capture) {
+    let _ = CAPTURE.set(capture);
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GpuCapture {
@@ -249,12 +253,11 @@ impl Profile {
             .map(|slots| Duplicate { bytes_per_copy: maps[&slots[0]], slots })
             .collect();
         if self.gpu {
-            #[cfg(feature = "gpu-profile")]
+            let capture =
+                CAPTURE.get().ok_or_else(|| ModelError::invalid("GPU profiling requires zengine-model-gpu"))?;
             for level in &mut report.levels {
-                level.capture = Some(capture::run(doc, self, level, &report.duplicate_textures)?);
+                level.capture = Some(capture(doc, self, level, &report.duplicate_textures)?);
             }
-            #[cfg(not(feature = "gpu-profile"))]
-            return Err(ModelError::invalid("enable zengine-model/gpu-profile to capture runtime draw calls"));
         }
         Ok(report)
     }

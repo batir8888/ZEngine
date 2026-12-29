@@ -223,11 +223,22 @@ pub(crate) fn shipped_caches() -> Vec<PathBuf> {
 /// Whether a build's cache in use holds DXIL (builds made before the own D3D12 backend have SPIR-V only).
 #[cfg(not(target_os = "emscripten"))]
 pub fn shipped_has_dxil() -> bool {
+    shipped_has_extension("dxil")
+}
+
+/// A Vulkan-only player ships SPIR-V and reflection, without D3D12 bytecode.
+#[cfg(not(target_os = "emscripten"))]
+pub fn shipped_has_spirv() -> bool {
+    shipped_has_extension("spv")
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn shipped_has_extension(ext: &str) -> bool {
     shipped_caches()
         .iter()
         .filter_map(|d| zengine_core::files::read_dir(d).ok())
         .flatten()
-        .any(|f| !f.is_dir && f.path.extension().is_some_and(|x| x == "dxil"))
+        .any(|f| !f.is_dir && f.path.extension().is_some_and(|x| x == ext))
 }
 
 /// How many stages this thread compiled (or took from the user's cache) while shipped caches were set: the

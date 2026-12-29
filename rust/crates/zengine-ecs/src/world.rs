@@ -836,6 +836,15 @@ impl EcsWorld {
     /// skipping unchanged chunks via `change_versions`, running Pass 1 in parallel over independent chunks, and
     /// resolving arbitrary-depth child chains in a single O(N) topological DFS pass.
     pub fn update_transforms(&mut self, since_version: u32) {
+        self.update_transforms_with(since_version, None::<fn()>);
+    }
+
+    /// Keep small and clean worlds inline. Only overlap substantial, independent work with the main thread.
+    pub fn update_transforms_overlapping(&mut self, main_thread: impl FnOnce()) {
+        self.update_transforms_with(self.last_transform_version, Some(main_thread));
+    }
+
+    fn update_transforms_with(&mut self, since_version: u32, main_thread: Option<impl FnOnce()>) {
         let lt_t = self.registry.builtin.local_transform;
         let l2w_t = self.registry.builtin.local_to_world;
         let par_t = self.registry.builtin.parent;
@@ -903,11 +912,42 @@ impl EcsWorld {
             }
         }
 
-        let any_root_dirty = !self.transform_scratch.root_chunks.is_empty();
-        if !any_root_dirty && (!has_any_children || !any_hierarchy_dirty) {
+        let hierarchy = has_any_children && any_hierarchy_dirty;
+        let roots = &self.transform_scratch.root_chunks;
+        if roots.is_empty() && !hierarchy {
+            if let Some(run) = main_thread {
+                run();
+            }
             return;
         }
+        #[cfg(not(target_os = "emscripten"))]
+        if let Some(run) = main_thread {
+            let count = if hierarchy { self.entity_count() } else { roots.iter().map(|r| r.3).sum() };
+            if count >= 4096 {
+                rayon::in_place_scope(|scope| {
+                    scope.spawn(move |_| self.apply_transforms(hierarchy));
+                    run();
+                });
+            } else {
+                self.apply_transforms(hierarchy);
+                run();
+            }
+            return;
+        }
+        self.apply_transforms(hierarchy);
+        #[cfg(target_os = "emscripten")]
+        if let Some(run) = main_thread {
+            run();
+        }
+    }
 
+    fn apply_transforms(&mut self, hierarchy: bool) {
+        let lt_t = self.registry.builtin.local_transform;
+        let l2w_t = self.registry.builtin.local_to_world;
+        let par_t = self.registry.builtin.parent;
+        let dis_t = self.registry.builtin.disabled;
+        let pre_t = self.registry.builtin.prefab;
+        let any_root_dirty = !self.transform_scratch.root_chunks.is_empty();
         let write_gv = self.bump_version();
 
         if any_root_dirty {
@@ -932,7 +972,7 @@ impl EcsWorld {
 
         // Pass 2: arbitrary-depth child entities resolved in one topological iterative DFS pass with pre-cached
         // per-archetype column indices (zero binary searches, zero heap allocations).
-        if has_any_children && any_hierarchy_dirty {
+        if hierarchy {
             let scratch = &mut self.transform_scratch;
             scratch.arch_cols.clear();
             scratch.arch_cols.reserve(self.archetypes.len());

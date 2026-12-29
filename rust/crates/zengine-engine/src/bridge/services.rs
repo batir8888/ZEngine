@@ -271,6 +271,11 @@ unsafe extern "C" fn scene_op(op: i32, index: i32, path: *const c_char, buf: *mu
             // SAFETY: `cap` bytes (or null).
             unsafe { copy_str(&scene.path, buf, cap) }
         }
+        14 => i32::from(e.is_scene_loaded(index)),
+        15 => {
+            e.request_end_of_frame();
+            1
+        }
         13 => {
             let scene = e.scene().borrow();
             // SAFETY: `cap` bytes (or null).

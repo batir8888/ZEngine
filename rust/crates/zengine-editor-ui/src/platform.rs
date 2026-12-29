@@ -24,6 +24,10 @@ pub fn set_dialog_owner(window: Option<&std::sync::Arc<NativeWindow>>) {
     DIALOG_OWNER.with_borrow_mut(|o| *o = window.map(std::sync::Arc::downgrade));
 }
 
+pub fn has_dialog_owner() -> bool {
+    dialog_owner().is_some()
+}
+
 fn dialog_owner() -> Option<std::sync::Arc<NativeWindow>> {
     DIALOG_OWNER.with_borrow(|o| o.as_ref().and_then(Weak::upgrade))
 }

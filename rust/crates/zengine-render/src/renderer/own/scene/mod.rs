@@ -725,7 +725,7 @@ impl<B: OwnBackend> State<B> {
         }
         for (buffer, mut worlds) in written_worlds {
             list.write_buffer(&buffer, 0, bytemuck::cast_slice(&worlds))?;
-            pass.cull.mark_buffer_dirty(&buffer);
+            pass.cull.mark_buffer_dirty(&buffer, 0..worlds.len() as u32);
             worlds.clear();
             pass.spare_worlds.push(worlds);
         }
@@ -736,7 +736,7 @@ impl<B: OwnBackend> State<B> {
         for (buffer, first, worlds) in draw_list.moved_world_instances() {
             let at = first as u64 * std::mem::size_of::<[f32; 16]>() as u64;
             list.write_buffer(buffer, at, bytemuck::cast_slice(worlds))?;
-            pass.cull.mark_buffer_dirty(buffer);
+            pass.cull.mark_buffer_dirty(buffer, first..first + worlds.len() as u32);
         }
         pass.morphs.flush(device, list)?;
         if let Some(e) = upload_failed {

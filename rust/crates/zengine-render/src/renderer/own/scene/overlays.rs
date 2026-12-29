@@ -279,7 +279,7 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
                 &inv_vp,
                 ld,
                 pv,
-                l.light_count,
+                &l.light_data,
                 &l.occluder_segments,
                 vp.config.rc2d_cascades,
                 vp.config.rc2d_ray_count,

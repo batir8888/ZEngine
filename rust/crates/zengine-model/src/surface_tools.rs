@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use zengine_math::{Vec2, Vec3};
 
-pub(crate) fn v([x, y, z]: [f32; 3]) -> Vec3 {
+pub fn v([x, y, z]: [f32; 3]) -> Vec3 {
     Vec3::new(x, y, z)
 }
 pub(crate) fn xyz(p: Vec3) -> [f32; 3] {

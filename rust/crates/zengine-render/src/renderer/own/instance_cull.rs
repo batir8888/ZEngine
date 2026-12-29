@@ -29,7 +29,7 @@ struct CullBatch<B: OwnBackend> {
     input: Arc<B::Buffer>,
     /// Pre-expanded 112-byte `InstanceData` computed once per batch update (`CSExpandInstances`, G-11.2).
     expanded: Arc<B::Buffer>,
-    expanded_dirty: bool,
+    dirty: Vec<std::ops::Range<u32>>,
     /// Compact `total * 112 B` when `compact_lod` is supported, else `lod_count * total * 112 B`.
     visible: Arc<B::Buffer>,
     /// Temporary 4-byte visible indices per LOD bucket (`lod_count * total * 4 B`) for `CSInstancePack`.
@@ -80,12 +80,27 @@ pub(super) fn big_in_view<B: OwnBackend>(
     big
 }
 
+// Uploads can accumulate for several frames while a batch is offscreen.
+fn merge_dirty(ranges: &mut Vec<std::ops::Range<u32>>, mut next: std::ops::Range<u32>) {
+    if next.is_empty() {
+        return;
+    }
+    let i = ranges.partition_point(|r| r.end < next.start);
+    let mut end = i;
+    while end < ranges.len() && ranges[end].start <= next.end {
+        next.start = next.start.min(ranges[end].start);
+        next.end = next.end.max(ranges[end].end);
+        end += 1;
+    }
+    ranges.splice(i..end, [next]);
+}
+
 impl<B: OwnBackend> InstanceCull<B> {
     /// Marks any cached expanded buffer backed by `input` dirty after raw world matrices were updated in place.
-    pub(super) fn mark_buffer_dirty(&mut self, input: &Arc<B::Buffer>) {
+    pub(super) fn mark_buffer_dirty(&mut self, input: &Arc<B::Buffer>, range: std::ops::Range<u32>) {
         for slot in self.batches.iter_mut().flatten() {
             if Arc::ptr_eq(&slot.input, input) {
-                slot.expanded_dirty = true;
+                merge_dirty(&mut slot.dirty, range.clone());
             }
         }
     }
@@ -163,15 +178,15 @@ impl<B: OwnBackend> InstanceCull<B> {
             self.batches[batch] = Some(CullBatch {
                 input: input.clone(),
                 expanded: Arc::new(expanded),
-                expanded_dirty: true,
+                dirty: std::iter::once(0..range.total).collect(),
                 visible: Arc::new(visible),
                 lod_ids,
                 args: Arc::new(args),
             });
         }
         let c = self.batches[batch].as_mut().expect("just made");
-        if c.expanded_dirty {
-            let params = CullParams {
+        if !c.dirty.is_empty() {
+            let mut params = CullParams {
                 planes: [[0.0; 4]; 6],
                 sphere: [0.0; 4],
                 camera: [0.0; 4],
@@ -183,7 +198,8 @@ impl<B: OwnBackend> InstanceCull<B> {
                 max_dist: 0.0,
                 compact_lod: 0,
                 phase: 0,
-                _pad: [0; 2],
+                expand_first: 0,
+                _pad: 0,
             };
             let world_stride = std::mem::size_of::<[f32; 16]>();
             let world_range = BufferRange {
@@ -193,12 +209,19 @@ impl<B: OwnBackend> InstanceCull<B> {
             };
             let exp_range = BufferRange { offset: 0, size: expanded_size, stride: stride as u32 };
             list.set_pipeline(&self.pipelines.as_ref().expect("made").expand);
-            list.set_constants(0, bytemuck::bytes_of(&params))?;
             list.set_resources(&[Bind::Buffer(&c.input, world_range)])?;
             // Each batch writes its own `c.expanded` buffer; independent batches need no UAV barrier between them (G-12.1).
             list.set_unordered_storage(&[Bind::Buffer(&c.expanded, exp_range)])?;
-            list.dispatch(range.total.div_ceil(WORKGROUP), 1, 1);
-            c.expanded_dirty = false;
+            for dirty in &c.dirty {
+                params.expand_first = dirty.start;
+                params.count = dirty.end.min(range.total).saturating_sub(dirty.start);
+                if params.count == 0 {
+                    continue;
+                }
+                list.set_constants(0, bytemuck::bytes_of(&params))?;
+                list.dispatch(params.count.div_ceil(WORKGROUP), 1, 1);
+            }
+            c.dirty.clear();
         }
         Ok(ExpandedBatch {
             expanded: c.expanded.clone(),
@@ -344,7 +367,8 @@ impl<B: OwnBackend> InstanceCull<B> {
             max_dist,
             compact_lod: u32::from(compact_lod),
             phase: 0,
-            _pad: [0; 2],
+            expand_first: 0,
+            _pad: 0,
         };
         // Reset every LOD bucket's indirect arguments (instance count starts from zero, view after view).
         let mut init_args = [0u32; MAX_LODS * 5];
@@ -391,5 +415,24 @@ impl<B: OwnBackend> InstanceCull<B> {
             list.dispatch(range.total.div_ceil(WORKGROUP), 1, 1);
         }
         Ok((visible, args))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dirty_ranges_merge_across_frames_without_expanding_untouched_instances() {
+        let mut ranges = Vec::new();
+        merge_dirty(&mut ranges, 256..512);
+        assert_eq!(ranges.iter().map(|r| r.len()).sum::<usize>(), 256);
+        merge_dirty(&mut ranges, 768..1024);
+        merge_dirty(&mut ranges, 512..768);
+        merge_dirty(&mut ranges, 256..512);
+        merge_dirty(&mut ranges, 99840..100000);
+        assert_eq!(ranges, [256..1024, 99840..100000]);
+        merge_dirty(&mut ranges, 0..100000);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], 0..100000);
     }
 }

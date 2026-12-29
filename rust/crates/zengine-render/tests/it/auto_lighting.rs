@@ -301,7 +301,7 @@ fn bounced_light_comes_from_lights_out_of_view_and_beyond_many_others() {
         (l.light_type, l.range, l.intensity, l.spot_angle) = (ty, range, intensity, 40.0);
     };
     let mut room = closed_room();
-    for i in 0..12 {
+    for i in 0..100 {
         lamp(&mut room, 1, Vec3::new(500.0 + i as f32 * 10.0, 2.0, 0.0), 2.0, 1.0);
     }
     let dark = settled_mean(&mut r, &mut db, &mut room, &vp, &mut rt);
@@ -543,4 +543,47 @@ fn radiance_cascades_reference_scene_matches_baked_gi() {
     let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     let ratio = luma(rt_mean) / luma(baked_mean).max(1e-3);
     assert!((0.35..=2.8).contains(&ratio), "L-3 vs baked GI brightness diverged: rt={rt_mean:?}, baked={baked_mean:?}");
+}
+
+/// Compare the same early trace work with a fixed ray budget and a growing world-space light list.
+#[test]
+#[ignore = "GPU timing probe, run without other GPU workloads"]
+fn ddgi_local_light_times() {
+    let _alone = alone();
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let mut vp = view(true);
+    vp.config.gi_max_rays_per_frame = 32768;
+    vp.config.gi_target_ms = 1000.;
+    for count in [10, 100, 500] {
+        let mut room = closed_room();
+        for i in 0..count {
+            let go = room.create("Local", None);
+            room.set_position(go, Vec3::new((i % 25) as f32 * 4., 2., (i / 25) as f32 * 4.));
+            let id = room.add_component(go, "Light").unwrap();
+            let l = room.get_as_mut::<Light>(id).unwrap();
+            (l.light_type, l.range, l.intensity, l.shadows) = (1, 3., 0.4, false);
+        }
+        let mut samples = Vec::new();
+        for i in 0..18 {
+            r.render_scene(&mut db, &mut room, &vp, &mut rt);
+            let times = r.collect_gpu_timings(true);
+            if i >= 3 {
+                for (pass, ms) in times {
+                    if pass == "GPU.Probes" && ms > 0. {
+                        samples.push(ms);
+                    }
+                }
+            }
+        }
+        if !samples.is_empty() {
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "ddgi lights={count} samples={} GPU.Probes median={:.4} ms",
+                samples.len(),
+                samples[samples.len() / 2]
+            );
+        }
+    }
 }

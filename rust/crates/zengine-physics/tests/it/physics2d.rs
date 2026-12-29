@@ -670,3 +670,46 @@ fn collider_exclude_and_include_layers() {
     run(&mut w, &mut s, 60, None);
     assert!(pos(&s, hull_b).y < -0.5, "HullB must fall after runtime exclude_layers update: {:?}", pos(&s, hull_b));
 }
+
+#[test]
+fn swept_casts_are_sorted_and_not_limited_by_stack_or_iteration_count() {
+    register_builtin_components();
+    for count in [32, 33, 100, 300] {
+        let mut scene = Scene::new();
+        for i in (0..count).rev() {
+            let go = object(&mut scene, "Target", Vec3::new(2. + i as f32 * 2., 0., 0.));
+            add::<BoxCollider2D>(&mut scene, go, "BoxCollider2D");
+        }
+        let mut w = Physics2DWorld::new();
+        w.begin_play(&scene, Vec2::new(0., 0.), &all_layers());
+        let dir = Vec2::new(1., 0.);
+        let first = w.circle_cast(Vec2::new(0., 0.), 0.2, dir, 1000., ALL, false);
+        let all = w.circle_cast_all(Vec2::new(0., 0.), 0.2, dir, 1000., ALL, false);
+        assert_eq!(all.len(), count);
+        assert_eq!(first.collider, all[0].collider);
+        assert!((first.distance - all[0].distance).abs() < 0.001);
+        assert!(all.windows(2).all(|p| p[0].distance < p[1].distance));
+        assert!(w.circle_cast_all(Vec2::new(0., 0.), 0.2, dir, 1000., 0, false).is_empty());
+    }
+}
+
+#[test]
+fn stats_follow_sleep_wake_and_removal_even_when_polled_twice() {
+    register_builtin_components();
+    let mut scene = Scene::new();
+    let go = object(&mut scene, "Body", Vec3::ZERO);
+    add::<Rigidbody2D>(&mut scene, go, "Rigidbody2D");
+    add::<BoxCollider2D>(&mut scene, go, "BoxCollider2D");
+    let mut world = Physics2DWorld::new();
+    world.begin_play(&scene, Vec2::new(0., 0.), &all_layers());
+    for awake in [false, true] {
+        world.set_awake(go, awake);
+        for _ in 0..2 {
+            assert_eq!(world.stats().active_bodies, u32::from(awake));
+            assert_eq!(world.stats().sleeping_bodies, u32::from(!awake));
+        }
+    }
+    scene.destroy_immediate(go);
+    world.step(&mut scene, 0.02, &mut Vec::new());
+    assert_eq!(world.stats().colliders, 0);
+}

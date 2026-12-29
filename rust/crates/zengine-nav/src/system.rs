@@ -792,12 +792,12 @@ impl NavigationSystem {
         a.destination = target;
         a.has_destination = true;
         let Some(path) = self.calculate_path(pos, target, a.area_mask, areas) else {
-            a.corners.clear();
+            a.replace_corners(Vec::new());
             a.link_at.clear();
             a.path_status = NavPathStatus::Invalid;
             return false;
         };
-        a.corners = path.corners;
+        a.replace_corners(path.corners);
         a.link_at = path.link_at;
         a.corner = 1;
         a.path_status = path.status;
@@ -820,7 +820,7 @@ impl NavigationSystem {
         let offset = a.base_offset;
         a.next_position = p;
         a.velocity = Vec3::ZERO;
-        a.corners.clear();
+        a.replace_corners(Vec::new());
         a.link_at.clear();
         a.has_destination = false;
         a.on_link = false;
@@ -1267,7 +1267,8 @@ impl NavigationSystem {
                 to = target - pos;
                 dist = d.planar_len(to);
             }
-            let remaining = a.corners[a.corner as usize..].windows(2).fold(dist, |r, w| r + d.planar_len(w[1] - w[0]));
+            let tail = a.path_lengths.get(a.corner as usize).copied().unwrap_or_default();
+            let remaining = dist + if d.is_2d() { tail.z } else { tail.y };
             let mut want_speed = a.speed;
             if remaining <= a.stopping_distance + 1e-3 {
                 want_speed = 0.0;

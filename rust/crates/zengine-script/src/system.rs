@@ -624,7 +624,7 @@ impl ScriptSystem {
 
     /// Per-frame managed work (`ManagedApi::frame_update`): 0 = input actions and the ECS initialization group (before
     /// Update), 1 = timelines / playables, 2 = the ECS fixed step group (after FixedUpdate), 3 = the ECS simulation group
-    /// (after Update), 4 = the ECS presentation group (before LateUpdate).
+    /// (after Update), 4 = the ECS presentation group (before LateUpdate), 5/6 = fixed/end-of-frame coroutines.
     pub fn frame_update(&self, phase: i32, dt: f32) {
         let Some(api) = self.managed_api() else { return };
         match api.frame_update {
@@ -1456,6 +1456,8 @@ impl ScriptSystem {
         }
         self.process_removed();
         self.st.borrow_mut().playing = false;
+        // A replacement scene can reuse serialized object IDs. Include timers scheduled by OnDestroy.
+        self.call(&json!({"cmd": "clearScheduledDestroy"}));
         self.shared.pending.borrow_mut().clear();
         let previous = self.st.borrow_mut().previous_listener.take();
         scene.borrow_mut().set_listener(previous);

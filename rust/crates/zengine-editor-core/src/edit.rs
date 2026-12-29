@@ -986,7 +986,26 @@ impl EditorApp {
         self.project_root.join("Temp").join("Recovery").join("scene.json")
     }
 
+    // A previous session's file belongs to the user until they answer the recovery prompt.
+    fn can_write_backup(&self) -> bool {
+        self.owns_backup || matches!(self.recovery_file().try_exists(), Ok(false))
+    }
+
+    fn finish_backup(&mut self) {
+        if let Some(task) = self.backup_task.take() {
+            if task.join().unwrap_or(false) {
+                self.owns_backup = true;
+            } else {
+                self.last_backup_version = u64::MAX;
+            }
+        }
+    }
+
     pub fn backup_scene(&mut self) {
+        self.finish_backup();
+        if !self.can_write_backup() {
+            return;
+        }
         let (path, name, ver) = {
             let s = self.scene();
             (s.path.clone(), s.name.clone(), s.content_version())
@@ -994,17 +1013,24 @@ impl EditorApp {
         let time =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let doc = serde_json::json!({"path": path, "name": name, "time": time, "scene": self.scene_snapshot()});
-        let _ = zengine_core::files::write_text_file(
-            self.recovery_file(),
-            &serde_json::to_string(&doc).unwrap_or_default(),
-        );
-        self.last_backup_version = ver;
+        if let Ok(text) = serde_json::to_string(&doc)
+            && zengine_core::files::write_text_file(self.recovery_file(), &text).is_ok()
+        {
+            self.last_backup_version = ver;
+            self.owns_backup = true;
+        }
     }
 
     /// Periodic 30-second crash-recovery backup: skips unchanged dirty scenes and performs JSON stringification
     /// and disk write on a worker thread so large scenes never stall the main thread.
     pub fn backup_scene_async(&mut self) {
-        use std::sync::atomic::Ordering;
+        if self.backup_task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        self.finish_backup();
+        if !self.can_write_backup() {
+            return;
+        }
         let (path, name, ver) = {
             let s = self.scene();
             (s.path.clone(), s.name.clone(), s.content_version())
@@ -1012,40 +1038,33 @@ impl EditorApp {
         if ver == self.last_backup_version {
             return;
         }
-        if self.backup_in_flight.swap(true, Ordering::AcqRel) {
-            return;
-        }
         let time =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let snapshot = self.scene_snapshot();
         let recovery_path = self.recovery_file();
-        let in_flight = self.backup_in_flight.clone();
         self.last_backup_version = ver;
-        std::thread::spawn(move || {
-            struct Reset(std::sync::Arc<std::sync::atomic::AtomicBool>);
-            impl Drop for Reset {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::Release);
-                }
-            }
-            let _guard = Reset(in_flight);
+        self.backup_task = Some(std::thread::spawn(move || {
             let doc = serde_json::json!({"path": path, "name": name, "time": time, "scene": snapshot});
-            if let Ok(text) = serde_json::to_string(&doc) {
-                let _ = zengine_core::files::write_text_file(recovery_path, &text);
-            }
-        });
+            serde_json::to_string(&doc)
+                .is_ok_and(|text| zengine_core::files::write_text_file(recovery_path, &text).is_ok())
+        }));
     }
 
-    pub fn clear_scene_backup(&self) {
-        let _ = std::fs::remove_file(self.recovery_file());
+    pub fn clear_scene_backup(&mut self) {
+        self.finish_backup();
+        if std::mem::take(&mut self.owns_backup) {
+            let _ = std::fs::remove_file(self.recovery_file());
+            self.last_backup_version = u64::MAX;
+        }
     }
 
-    /// A backup left by a crash: offered back (and deleted either way).
     pub fn offer_scene_recovery(&mut self) {
+        if self.batch || self.args.headless || self.window.is_none() || !platform::has_dialog_owner() {
+            return;
+        }
         let Ok(text) = zengine_core::files::read_text_file(self.recovery_file()) else { return };
-        self.clear_scene_backup();
         let Ok(doc) = serde_json::from_str::<Json>(&text) else { return };
-        if !doc.is_object() || doc.get("scene").is_none() || self.window.is_none() {
+        if !doc["scene"].is_object() {
             return;
         }
         let mut name = doc.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1057,10 +1076,17 @@ impl EditorApp {
         let msg = format!(
             "ZEngine Editor did not close properly last time.\n\nRecover the unsaved changes to scene '{name}' (backed up {when})?"
         );
-        if platform::message_box("Recover scene", &msg, platform::Buttons::YesNo) != platform::Answer::Yes {
-            return;
+        match platform::message_box("Recover scene", &msg, platform::Buttons::YesNo) {
+            platform::Answer::Yes => {}
+            platform::Answer::No => {
+                self.owns_backup = true;
+                self.clear_scene_backup();
+                return;
+            }
+            _ => return,
         }
         if self.restore_scene(&doc["scene"]) {
+            self.owns_backup = true;
             self.scene_mut().path = doc.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
             self.engine.mark_scene_dirty();
             self.reset_undo();

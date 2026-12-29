@@ -134,6 +134,22 @@ fn enabled(scene: &Scene, cid: ObjectId) -> bool {
 
 // ---- signatures: anything that requires rebuilding a body ------------------------------------------
 
+/// Mutable access to these columns can change the body, character or joint configuration.
+fn physics_versions(scene: &Scene) -> [u64; 10] {
+    [
+        scene.component_type_version::<BoxCollider>(),
+        scene.component_type_version::<SphereCollider>(),
+        scene.component_type_version::<CapsuleCollider>(),
+        scene.component_type_version::<MeshCollider>(),
+        scene.component_type_version::<Terrain>(),
+        scene.component_type_version::<Rigidbody>(),
+        scene.component_type_version::<CharacterController>(),
+        scene.component_type_version::<FixedJoint>(),
+        scene.component_type_version::<HingeJoint>(),
+        scene.component_type_version::<SpringJoint>(),
+    ]
+}
+
 /// Everything a body is built from except world scale (borrows components directly — no String clones).
 fn body_signature(scene: &Scene, go: ObjectId) -> u64 {
     let Some(obj) = scene.get(go) else { return 0 };
@@ -160,6 +176,7 @@ fn body_signature(scene: &Scene, go: ObjectId) -> u64 {
             }
         } else if let Some(rb) = data.downcast_ref::<Rigidbody>() {
             h = hash_u(h, cid as u64);
+            h = hash_u(h, entry.enabled as u64);
             h = hash_f(h, rb.mass);
             for b in [rb.is_kinematic, rb.freeze_rotation, rb.continuous] {
                 h = hash_f(h, if b { 1.0 } else { 0.0 });
@@ -298,7 +315,12 @@ struct JointInfo {
     signature: u64,
 }
 
-/// A contact or overlap that started or stopped during a step (collected from Rapier's event callback).
+/// Reference count across compound shapes and Stay suppression for this step.
+struct ActivePair {
+    count: i32,
+    reported: bool,
+}
+
 struct ContactRecord {
     added: bool,
     sensor: bool,
@@ -400,10 +422,11 @@ struct Sim {
     /// Keyed by joint component id.
     joints: HashMap<ObjectId, JointInfo>,
     structure_version: u64,
+    property_versions: [u64; 10],
     change_stamp: u64,
     /// Linear/angular velocity of bodies being rebuilt.
     carried: HashMap<ObjectId, (Vec3, Vec3)>,
-    active_pairs: FastMap<(ObjectId, ObjectId, bool), i32>,
+    active_pairs: FastMap<(ObjectId, ObjectId, bool), ActivePair>,
     /// Cache of built TriMesh / convex_hull SharedShapes keyed by live Mesh Arc pointer + quantized scale/offset.
     mesh_shape_cache: FastMap<MeshShapeKey, (Weak<Mesh>, SharedShape)>,
     /// Scratch buffer reused across `move_character` calls.
@@ -489,6 +512,7 @@ impl Sim {
             characters: HashMap::new(),
             joints: HashMap::new(),
             structure_version: u64::MAX,
+            property_versions: [0; 10],
             change_stamp: 0,
             carried: HashMap::new(),
             active_pairs: FastMap::default(),
@@ -667,7 +691,11 @@ impl Sim {
     }
 
     fn create_body(&mut self, db: &mut AssetDatabase, scene: &mut Scene, matrix: &CollisionMatrix, go: ObjectId) {
-        let rb = scene.get_component::<Rigidbody>(go).cloned();
+        let rb = scene
+            .find_component::<Rigidbody>(go)
+            .filter(|&id| enabled(scene, id))
+            .and_then(|id| scene.get_as::<Rigidbody>(id))
+            .cloned();
         let Some(obj) = scene.get(go) else { return };
         let layer = obj.layer;
         let mut colliders = Vec::new();
@@ -1121,6 +1149,7 @@ pub struct PhysicsWorld {
     pub gravity: Vec3,
     tuning: crate::PhysicsTuning,
     stats: crate::PhysicsStats,
+    cached_stats: OnceLock<crate::PhysicsStats>,
 }
 
 impl Default for PhysicsWorld {
@@ -1171,6 +1200,7 @@ impl PhysicsWorld {
             gravity: Vec3::new(0.0, -9.81, 0.0),
             tuning: crate::PhysicsTuning::default(),
             stats: crate::PhysicsStats::default(),
+            cached_stats: OnceLock::new(),
         }
     }
 
@@ -1209,6 +1239,10 @@ impl PhysicsWorld {
 
     /// Returns live 3D physics counts and the latest step phase breakdown (also updates `MemTag::Physics`).
     pub fn stats(&self) -> crate::PhysicsStats {
+        *self.cached_stats.get_or_init(|| self.count_stats())
+    }
+
+    fn count_stats(&self) -> crate::PhysicsStats {
         let mut st = self.stats;
         if let Some(sim) = &self.sim {
             let mut active = 0u32;
@@ -1247,10 +1281,12 @@ impl PhysicsWorld {
 
     pub fn initialize(&mut self, db: &mut AssetDatabase, scene: &mut Scene) {
         self.shutdown();
+        scene.track_changes::<zengine_scene::Transform>();
         scene.track_changes::<StructureChange>();
         scene.track_changes::<SubtreeChange>();
         let mut sim = Box::new(Sim::new(self.gravity, self.tuning));
         sim.sync_bodies(db, scene, &self.matrix);
+        sim.property_versions = physics_versions(scene);
         sim.structure_version = scene.active_version();
         sim.change_stamp = scene.change_stamp();
         // Queries see the bodies before the first step (Box3D creates its proxies immediately): the colliders go
@@ -1269,6 +1305,8 @@ impl PhysicsWorld {
     }
 
     pub fn shutdown(&mut self) {
+        self.cached_stats.take();
+        self.stats = crate::PhysicsStats::default();
         self.sim = None;
         self.pending.clear();
     }
@@ -1307,16 +1345,50 @@ impl PhysicsWorld {
 
     /// Syncs transforms into the simulation, advances it, and writes results back.
     pub fn step(&mut self, db: &mut AssetDatabase, scene: &mut Scene, dt: f32, events: &mut Vec<PhysicsEvent>) {
+        self.step_impl(db, scene, dt, events, false);
+    }
+
+    pub fn step_for_scripts(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        dt: f32,
+        events: &mut Vec<PhysicsEvent>,
+    ) {
+        self.step_impl(db, scene, dt, events, true);
+    }
+
+    fn step_impl(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        dt: f32,
+        events: &mut Vec<PhysicsEvent>,
+        scripts: bool,
+    ) {
         let Some(sim) = &mut self.sim else { return };
-        // Bodies follow structure changes and (de)activation, skipping full sync when non-physics objects changed.
-        let active_ver = scene.active_version();
-        if sim.structure_version != active_ver {
-            if sim.needs_sync(scene) {
-                sim.sync_bodies(db, scene, &self.matrix);
-            }
-            sim.structure_version = active_ver;
-            sim.change_stamp = scene.change_stamp();
+        let versions = physics_versions(scene);
+        let scale_changed_since_step = || {
+            scene.changes_since::<zengine_scene::Transform>(sim.change_stamp).is_none_or(|changes| {
+                changes.iter().any(|&(_, go)| {
+                    let Some(info) = sim.bodies.get(&go) else { return false };
+                    if !scene.is_alive(go) || scene.transform(go).version() == info.seen_version {
+                        return false;
+                    }
+                    let (a, b) = (info.scale, scene.lossy_scale(go));
+                    scale_changed(a.x, b.x) || scale_changed(a.y, b.y) || scale_changed(a.z, b.z)
+                })
+            })
+        };
+        if versions != sim.property_versions
+            || scale_changed_since_step()
+            || (sim.structure_version != scene.active_version() && sim.needs_sync(scene))
+        {
+            sim.sync_bodies(db, scene, &self.matrix);
+            sim.property_versions = physics_versions(scene);
         }
+        sim.structure_version = scene.active_version();
+        sim.change_stamp = scene.change_stamp();
         self.flush_pending();
         let Some(sim) = self.sim.as_mut() else { return };
         sim.w.gravity = tv(self.gravity);
@@ -1435,6 +1507,7 @@ impl PhysicsWorld {
 
         // Contact/overlap events -> enter/exit with per-pair reference counting.
         let t3 = std::time::Instant::now();
+        self.cached_stats.take();
         self.stats.sync_in_ms = (t1 - t0).as_secs_f32() * 1000.0;
         self.stats.solver_ms = (t2 - t1).as_secs_f32() * 1000.0;
         self.stats.write_back_ms = (t3 - t2).as_secs_f32() * 1000.0;
@@ -1454,9 +1527,9 @@ impl PhysicsWorld {
             }
             let key = (r.a.min(r.b), r.a.max(r.b), r.sensor);
             if r.added {
-                let n = sim.active_pairs.entry(key).or_insert(0);
-                *n += 1;
-                if *n == 1 {
+                let pair = sim.active_pairs.entry(key).or_insert(ActivePair { count: 0, reported: true });
+                pair.count += 1;
+                if pair.count == 1 {
                     let kind = if r.sensor { PhysicsEventKind::TriggerEnter } else { PhysicsEventKind::CollisionEnter };
                     let mut e = PhysicsEvent::new(kind, r.a, r.b);
                     e.collider_a = r.collider_a;
@@ -1468,9 +1541,9 @@ impl PhysicsWorld {
                     }
                     events.push(e);
                 }
-            } else if let Some(n) = sim.active_pairs.get_mut(&key) {
-                *n -= 1;
-                if *n <= 0 {
+            } else if let Some(pair) = sim.active_pairs.get_mut(&key) {
+                pair.count -= 1;
+                if pair.count <= 0 {
                     sim.active_pairs.remove(&key);
                     let kind = if r.sensor { PhysicsEventKind::TriggerExit } else { PhysicsEventKind::CollisionExit };
                     let mut e = PhysicsEvent::new(kind, r.a, r.b);
@@ -1479,6 +1552,60 @@ impl PhysicsWorld {
                     events.push(e);
                 }
             }
+        }
+        // Read the current manifold, not the point at which the objects first touched.
+        if !sim.active_pairs.is_empty()
+            && (!scripts || !scene.view::<zengine_scene::components::ScriptComponent>().is_empty())
+        {
+            let mut stay = |h1, h2, contact: Option<&ContactPair>| {
+                let (Some(mut c1), Some(mut c2)) = (sim.w.colliders.get(h1), sim.w.colliders.get(h2)) else { return };
+                let sensor = contact.is_none();
+                if sensor {
+                    if is_trigger_shape(c1) == is_trigger_shape(c2) {
+                        return;
+                    }
+                    if is_trigger_shape(c2) {
+                        std::mem::swap(&mut c1, &mut c2);
+                    }
+                }
+                let (a, b) = (go_of(c1), go_of(c2));
+                let Some(pair) = sim.active_pairs.get_mut(&(a.min(b), a.max(b), sensor)) else { return };
+                if pair.reported {
+                    return;
+                }
+                pair.reported = true;
+                if scripts && !crate::pair_listens_stay(scene, a, b, if sensor { 1 << 17 } else { 1 << 16 }) {
+                    return;
+                }
+                let mut e = PhysicsEvent::new(
+                    if sensor { PhysicsEventKind::TriggerStay } else { PhysicsEventKind::CollisionStay },
+                    a,
+                    b,
+                );
+                e.collider_a = collider_id_of(c1);
+                e.collider_b = collider_id_of(c2);
+                if let Some(contact) = contact {
+                    e.relative_velocity = velocity(c1.parent(), a) - velocity(c2.parent(), b);
+                    if let Some(m) = contact.manifolds().first() {
+                        e.normal = fv(m.data.normal);
+                        if let Some(pt) = m.points.first() {
+                            e.point = fv(c1.position().transform_point(pt.local_p1));
+                        }
+                    }
+                }
+                events.push(e);
+            };
+            for p in sim.w.narrow_phase.contact_pairs().filter(|p| p.has_any_active_contact()) {
+                stay(p.collider1, p.collider2, Some(p));
+            }
+            for (a, b, intersecting) in sim.w.narrow_phase.intersection_pairs() {
+                if intersecting {
+                    stay(a, b, None);
+                }
+            }
+        }
+        for pair in sim.active_pairs.values_mut() {
+            pair.reported = false;
         }
     }
 
@@ -1672,6 +1799,7 @@ impl PhysicsWorld {
     }
 
     pub fn set_velocity(&mut self, go: ObjectId, v: Vec3) -> bool {
+        self.cached_stats.take();
         let Some(sim) = &mut self.sim else { return false };
         match sim.bodies.get(&go) {
             // The body is created at the next sync.
@@ -1688,6 +1816,7 @@ impl PhysicsWorld {
     }
 
     pub fn set_angular_velocity(&mut self, go: ObjectId, v: Vec3) -> bool {
+        self.cached_stats.take();
         let Some(sim) = &mut self.sim else { return false };
         match sim.bodies.get(&go) {
             None => self.pending.entry(go).or_default().push(PendingOp::AngularVelocity(v)),
@@ -1698,6 +1827,7 @@ impl PhysicsWorld {
     }
 
     pub fn add_force(&mut self, go: ObjectId, f: Vec3, mode: ForceMode) -> bool {
+        self.cached_stats.take();
         let Some(sim) = &mut self.sim else { return false };
         let Some(info) = sim.bodies.get(&go) else {
             self.pending.entry(go).or_default().push(PendingOp::Force(f, mode));
@@ -1719,6 +1849,7 @@ impl PhysicsWorld {
     }
 
     pub fn add_torque(&mut self, go: ObjectId, t: Vec3, mode: ForceMode) -> bool {
+        self.cached_stats.take();
         let Some(sim) = &mut self.sim else { return false };
         let Some(info) = sim.bodies.get(&go) else {
             self.pending.entry(go).or_default().push(PendingOp::Torque(t, mode));
@@ -1742,6 +1873,7 @@ impl PhysicsWorld {
     /// Moves the character by `motion` (collide and slide, steps). Returns `COLLISION_*` flags, or -1 when the
     /// object has no character controller.
     pub fn move_character(&mut self, scene: &mut Scene, go: ObjectId, motion: Vec3) -> i32 {
+        self.cached_stats.take();
         let Some(sim) = &mut self.sim else { return -1 };
         if !scene.is_alive(go) {
             return -1;

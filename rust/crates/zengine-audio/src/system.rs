@@ -235,6 +235,7 @@ struct Transition {
 pub struct AudioSystem {
     output: Option<Output>,
     failed: bool,
+    enabled: bool,
     headless: bool,
     master: f32,
     muted: bool,
@@ -579,6 +580,7 @@ impl AudioSystem {
         Self {
             output: None,
             failed: false,
+            enabled: true,
             headless: false,
             master: 1.0,
             muted: false,
@@ -788,6 +790,20 @@ impl AudioSystem {
         !self.pending_bg.is_empty()
     }
 
+    /// Disabled engines must not open a device on a script's first Play or mixer transition.
+    /// This differs from headless audio, where the mixer is still pulled by read_frames.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled == enabled {
+            return;
+        }
+        self.enabled = enabled;
+        if !enabled {
+            self.shutdown();
+        } else {
+            self.failed = false;
+        }
+    }
+
     /// Without an output device the graph still runs; [`read_frames`](Self::read_frames) pulls interleaved stereo
     /// samples (tests). Takes effect at the next start.
     pub fn set_headless(&mut self, headless: bool) {
@@ -807,6 +823,9 @@ impl AudioSystem {
     /// Starts the audio engine (lazily, on first play). False when no device is available (logged once; sound
     /// stays off).
     pub fn ensure_started(&mut self) -> bool {
+        if !self.enabled {
+            return false;
+        }
         if self.output.is_some() {
             return true;
         }
@@ -1062,10 +1081,19 @@ impl AudioSystem {
 
     /// Plays the "playOnAwake" sources.
     pub fn begin_play(&mut self, scene: &Scene, db: &AssetDatabase) {
-        let ids: Vec<ObjectId> = scene.view::<AudioSource>().to_vec();
-        for id in ids {
+        self.play_on_awake(scene, db, None);
+    }
+
+    /// Starts only sources belonging to the newly loaded scene, preserving live voices in other scenes.
+    pub fn play_on_awake(&mut self, scene: &Scene, db: &AssetDatabase, handle: Option<i32>) {
+        for &id in scene.view::<AudioSource>().iter() {
             let (Some(entry), Some(src)) = (scene.component(id), scene.get_as::<AudioSource>(id)) else { continue };
-            if src.play_on_awake && entry.enabled && scene.active_in_hierarchy(entry.owner) && !src.clip.is_empty() {
+            if src.play_on_awake
+                && entry.enabled
+                && scene.active_in_hierarchy(entry.owner)
+                && !src.clip.is_empty()
+                && handle.is_none_or(|h| scene.get(entry.owner).is_some_and(|g| g.scene_handle == h))
+            {
                 self.play(scene, db, id);
             }
         }

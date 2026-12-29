@@ -758,14 +758,33 @@ const ZERO_BUFFER_SIZE: u64 = 256 * 1024;
 const PSO_CACHE_MAGIC: &[u8; 8] = b"ZED12PSO";
 
 /// Persistent D3D12 driver PSO cache backed by `ID3D12PipelineLibrary`.
-/// Field order matters: `library` is dropped before `_backing_blob` because D3D12 requires the initial serialized
-/// blob passed to `CreatePipelineLibrary` to stay alive for the lifetime of the library.
 struct D3d12PipelineCache {
     library: ID3D12PipelineLibrary,
     known: FxHashSet<u64>,
     dirty: bool,
     path: PathBuf,
-    _backing_blob: Vec<u8>,
+}
+
+/// CreatePipelineLibrary borrows the serialized data. The last native reference to the library
+/// can outlive our wrapper, so let the library itself own the bytes via SetPrivateDataInterface.
+#[windows_core::implement()]
+struct PipelineBlob {
+    bytes: Vec<u8>,
+}
+
+fn load_pipeline_library(dev: &ID3D12Device1, bytes: Vec<u8>) -> Option<ID3D12PipelineLibrary> {
+    if bytes.is_empty() {
+        return None;
+    }
+    const BLOB_ID: windows_core::GUID = windows_core::GUID::from_u128(0x270c2411_1649_4ef4_9d2a_e54dcb244ef6);
+    let owner = windows_core::ComObject::new(PipelineBlob { bytes });
+    // SAFETY: the blob never moves or changes. On failure the library drops before owner,
+    // on success the library holds its own COM reference until its final release.
+    unsafe {
+        let library = dev.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&owner.bytes).ok()?;
+        library.SetPrivateDataInterface(&BLOB_ID, &owner.to_interface::<IUnknown>()).ok()?;
+        Some(library)
+    }
 }
 
 /// Formats a fixed-width null-terminated UTF-16 PSO name (`"G_<16 hex>"` or `"C_<16 hex>"`) on the stack.
@@ -799,20 +818,15 @@ fn open_pipeline_cache(device: &ID3D12Device, path: PathBuf) -> Option<D3d12Pipe
             blob = raw[header_end..].to_vec();
         }
     }
-    // SAFETY: `blob` stays owned inside `D3d12PipelineCache._backing_blob` and outlives `library`.
-    let loaded = unsafe {
-        if !blob.is_empty() { dev1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&blob).ok() } else { None }
-    };
-    let (library, backing_blob) = match loaded {
-        Some(lib) => (lib, blob),
+    let library = match load_pipeline_library(&dev1, blob) {
+        Some(lib) => lib,
         None => {
             known.clear();
             // SAFETY: empty slice creates an empty pipeline library.
-            let fresh = unsafe { dev1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[]).ok()? };
-            (fresh, Vec::new())
+            unsafe { dev1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[]).ok()? }
         }
     };
-    Some(D3d12PipelineCache { library, known, dirty: false, path, _backing_blob: backing_blob })
+    Some(D3d12PipelineCache { library, known, dirty: false, path })
 }
 
 fn save_d3d12_pipeline_cache(cache: &D3d12PipelineCache, path: &std::path::Path) -> Result<usize, String> {
@@ -874,7 +888,6 @@ fn hash_compute_pso(cs: &[u8]) -> u64 {
 
 /// The device's state shared with its lists and views.
 struct Inner {
-    device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value the queue was asked to signal.
@@ -909,6 +922,8 @@ struct Inner {
     /// The same every second record ([`crate::rhi::DRAW_INDEXED_STRIDES`]).
     draw_indexed_pairs_signature: ID3D12CommandSignature,
     dispatch_signature: ID3D12CommandSignature,
+    /// Keep an explicit device reference until after its queue, caches and command signatures.
+    device: ID3D12Device,
     /// Last: the driver objects go with the driver lock held. A D3D12 device goes with the last reference to any of
     /// its objects, so every object that outlives its call holds the `Inner` (as its last field, too).
     teardown: crate::driver::Teardown,

@@ -159,6 +159,7 @@ pub(super) struct Params {
     boxes: u32,
     top_offset: u32,
     pad_top: [u32; 3],
+    light_grid: [f32; 4],
     box_lo: [[f32; 4]; BOXES],
     box_hi: [[f32; 4]; BOXES],
 }
@@ -396,6 +397,8 @@ struct SceneRays<B: OwnBackend> {
     texels: TexelAtlas<B>,
     instances: Grown<B>,
     lights: Grown<B>,
+    light_cells: Grown<B>,
+    light_grid: [f32; 4],
     /// Cached per-mesh hardware BLASes keyed by `(mesh_root, opaque)`.
     blas_cache: FastMap<(u32, bool), Arc<B::AccelStructure>>,
     tlas: Option<Arc<B::AccelStructure>>,
@@ -427,6 +430,8 @@ impl<B: OwnBackend> Default for SceneRays<B> {
             texels: TexelAtlas::default(),
             instances: Grown::default(),
             lights: Grown::default(),
+            light_cells: Grown::default(),
+            light_grid: [0.; 4],
             blas_cache: FastMap::default(),
             tlas: None,
             tlas_placed: 0,
@@ -591,6 +596,9 @@ impl<B: OwnBackend> SceneRays<B> {
     }
 
     fn upload_light(&mut self, device: &B::Device, list: &mut B::CommandList) -> Result<(), String> {
+        let (grid, cells) = light_grid(&self.light_list);
+        self.light_cells.upload(device, list, &cells, 0)?;
+        self.light_grid = grid;
         self.lights.upload(device, list, &gpu_lights(&self.light_list), 0)?;
         Ok(())
     }
@@ -608,6 +616,47 @@ impl<B: OwnBackend> SceneRays<B> {
             if include_tlas { self.tlas.as_deref().map_or(Bind::None, Bind::Accel) } else { Bind::None },
         ]
     }
+}
+
+// World-space, independent of the camera frustum. Clamp edge cells on both CPU and
+// GPU so a ray outside the grid can still see the falloff of an edge light.
+fn light_grid(lights: &[RtLight]) -> ([f32; 4], Vec<u32>) {
+    use super::light_grid::{LightRange, pack};
+    const SIDE: usize = 12;
+    let fallback = || ([0.; 4], vec![0]);
+    if lights.len() < 16 {
+        return fallback();
+    }
+    let mut bounds = zengine_math::Aabb::default();
+    for l in lights.iter().filter(|l| l.kind != 0) {
+        bounds.encapsulate_point(l.position);
+    }
+    if !bounds.is_valid() {
+        return fallback();
+    }
+    let span = bounds.max - bounds.min;
+    let size = span.x.max(span.y).max(span.z);
+    if !size.is_finite() || size < 0.001 {
+        return fallback();
+    }
+    let inv = SIDE as f32 / size;
+    let origin = bounds.center() - Vec3::ONE * (size * 0.5);
+    let cell = |p: Vec3| {
+        let v = (p - origin) * inv;
+        [v.x, v.y, v.z].map(|x| (x.floor() as usize).min(SIDE - 1))
+    };
+    let mut ranges = Vec::with_capacity(lights.len());
+    for (i, l) in lights.iter().enumerate() {
+        let delta = Vec3::ONE * (l.range.max(0.001) + size * 1e-5);
+        let (lo, hi) = (cell(l.position - delta), cell(l.position + delta));
+        let volume: usize = (0..3).map(|k| hi[k] + 1 - lo[k]).product();
+        let global = l.kind == 0 || !l.range.is_finite() || volume > SIDE * SIDE * SIDE / 4;
+        ranges.push(LightRange { id: i as u32, lo, hi, global });
+    }
+    if ranges.iter().all(|l| l.global) {
+        return fallback();
+    }
+    ([origin.x, origin.y, origin.z, inv], pack([SIDE; 3], &ranges))
 }
 
 fn far_offset(c: usize) -> u32 {
@@ -737,6 +786,7 @@ impl<B: OwnBackend> ViewProbes<B> {
             boxes: 0,
             top_offset: scene.top_offset,
             pad_top: [0; 3],
+            light_grid: scene.light_grid,
             box_lo: [[0.0; 4]; BOXES],
             box_hi: [[0.0; 4]; BOXES],
         }
@@ -800,7 +850,18 @@ impl<B: OwnBackend> ViewProbes<B> {
         let traced = budget > 0;
         if traced {
             list.set_pipeline(&active_kernels.trace);
-            list.set_resources(&scene.binds(use_rq))?;
+            let [nodes, tris, instances, tiles, texels, lights, rays, accel] = scene.binds(use_rq);
+            list.set_resources(&[
+                nodes,
+                tris,
+                instances,
+                tiles,
+                texels,
+                lights,
+                rays,
+                accel,
+                scene.light_cells.bind::<u32>(),
+            ])?;
         }
         // Per-resource storage barriers synchronize only `far`/`light` (`COMPUTE -> COMPUTE`, backlog G-12.1),
         // satisfying Vulkan sync validation without stalling unrelated buffers or graphics stages.
@@ -1145,6 +1206,46 @@ impl<B: OwnBackend> Ddgi<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_grid_covers_offscreen_and_directional_lights_without_duplicates() {
+        let sun = RtLight {
+            kind: 0,
+            position: Vec3::ZERO,
+            direction: Vec3::new(0., -1., 0.),
+            color: [1.; 3],
+            range: 3.,
+            cos_half: 0.,
+            cos_inner: 0.,
+            inverse_square: false,
+            shadows: false,
+        };
+        for n in [10, 100, 500] {
+            let mut lights = vec![sun];
+            for i in 1..n {
+                lights.push(RtLight { kind: 1, position: Vec3::new(i as f32 * 4., -12., 0.), ..sun });
+            }
+            let ([x, y, z, inv], cells) = light_grid(&lights);
+            if n == 10 {
+                assert_eq!(inv, 0.);
+                continue;
+            }
+            assert!(inv > 0.);
+            let mut checks = 0;
+            for (i, l) in lights.iter().enumerate().skip(1) {
+                for p in [l.position - Vec3::new(2.99, 0., 0.), l.position + Vec3::new(2.99, 0., 0.)] {
+                    let offset = (p - Vec3::new(x, y, z)) * inv;
+                    let [a, b, c] = [offset.x, offset.y, offset.z].map(|v| (v.floor() as usize).min(11));
+                    let index = 1 + a + 12 * (b + 12 * c);
+                    let list = |j: usize| &cells[cells[j] as usize..cells[j + 1] as usize];
+                    assert_eq!(list(0), [0]);
+                    assert!(list(index).contains(&(i as u32)));
+                    checks += list(index).len() + 1;
+                }
+            }
+            assert!(checks < n * (n - 1));
+        }
+    }
 
     #[test]
     fn ddgi_backend_selection_and_budgets() {

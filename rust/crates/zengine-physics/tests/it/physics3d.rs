@@ -391,6 +391,7 @@ fn events_falling_ball() {
     w.initialize(&mut db, &mut s);
     let all = run(&mut w, &mut db, &mut s, 120);
     assert_eq!(count(&all, PhysicsEventKind::CollisionEnter, b, g), 1, "{all:?}");
+    assert!(count(&all, PhysicsEventKind::CollisionStay, b, g) > 1);
     let speed = all.iter().find(|e| e.kind == PhysicsEventKind::CollisionEnter).unwrap().relative_velocity.length();
     assert!(speed > 5.0 && speed < 9.5, "impact speed: {speed}"); // free fall from 2.5 m: ~7 m/s
     assert!(all.iter().all(|e| !matches!(e.kind, PhysicsEventKind::TriggerEnter | PhysicsEventKind::TriggerExit)));
@@ -408,6 +409,13 @@ fn events_trigger_zone() {
     let all = run(&mut w, &mut db, &mut s, 180);
     assert_eq!(count(&all, PhysicsEventKind::TriggerEnter, b, zone), 1);
     assert_eq!(count(&all, PhysicsEventKind::TriggerExit, b, zone), 1);
+    let zone_events: Vec<_> = all.iter().filter(|e| e.a == zone || e.b == zone).map(|e| e.kind).collect();
+    assert_eq!(zone_events.first(), Some(&PhysicsEventKind::TriggerEnter));
+    assert_eq!(zone_events.last(), Some(&PhysicsEventKind::TriggerExit));
+    assert!(
+        zone_events.len() > 2
+            && zone_events[1..zone_events.len() - 1].iter().all(|k| *k == PhysicsEventKind::TriggerStay)
+    );
     assert_eq!(count(&all, PhysicsEventKind::CollisionEnter, b, zone), 0);
 }
 
@@ -659,4 +667,40 @@ fn structure_changes_keep_bodies() {
     s.bump_structure();
     run(&mut w, &mut db, &mut s, 60);
     assert!(near(s.position(c).y, 0.5, 0.05), "{:?}", s.position(c));
+}
+
+#[test]
+fn live_properties_and_scale_rebuild_shapes_without_structure_edits() {
+    let (mut s, mut db) = setup();
+    let go = boxed(&mut s, "Box", Vec3::ZERO, Vec3::ONE, false);
+    let id = s.find_component::<BoxCollider>(go).unwrap();
+    let rb = s.add_component(go, "Rigidbody").unwrap();
+    let mut w = PhysicsWorld::new();
+    w.gravity = Vec3::ZERO;
+    w.initialize(&mut db, &mut s);
+    let hit = |w: &PhysicsWorld| w.raycast(Vec3::new(-5., 0., 0.), Vec3::new(1., 0., 0.), 10., -1, false);
+    assert_eq!(w.stats().colliders, 1);
+    s.component_mut(id).unwrap().enabled = false;
+    run(&mut w, &mut db, &mut s, 1);
+    assert!(hit(&w).is_none());
+    assert_eq!(w.stats().colliders, 0);
+    s.component_mut(id).unwrap().enabled = true;
+    s.get_as_mut::<BoxCollider>(id).unwrap().base.is_trigger = true;
+    run(&mut w, &mut db, &mut s, 1);
+    assert!(hit(&w).is_none());
+    assert_eq!(w.stats().colliders, 1);
+    s.get_as_mut::<BoxCollider>(id).unwrap().base.is_trigger = false;
+    s.get_as_mut::<BoxCollider>(id).unwrap().size.x = 2.;
+    run(&mut w, &mut db, &mut s, 1);
+    assert!(near(hit(&w).unwrap().distance, 4., 1e-4));
+    s.transform_mut(go).local_scale.x = 2.;
+    run(&mut w, &mut db, &mut s, 1);
+    assert!(near(hit(&w).unwrap().distance, 3., 1e-4));
+    s.get_as_mut::<Rigidbody>(rb).unwrap().mass = 2.;
+    run(&mut w, &mut db, &mut s, 1);
+    w.add_force(go, Vec3::new(4., 0., 0.), ForceMode::Impulse);
+    assert!(near(w.velocity(go).unwrap().x, 2., 0.001));
+    s.get_as_mut::<Rigidbody>(rb).unwrap().is_kinematic = true;
+    run(&mut w, &mut db, &mut s, 1);
+    assert!(!w.set_velocity(go, Vec3::ONE));
 }

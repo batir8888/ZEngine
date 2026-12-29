@@ -4198,6 +4198,7 @@ dependencies = [
 name = "zengine-ecs"
 version = "0.6.0"
 dependencies = [
+ "rayon",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -4272,6 +4273,7 @@ dependencies = [
  "zengine-gi-gpu",
  "zengine-math",
  "zengine-model",
+ "zengine-model-gpu",
  "zengine-nav",
  "zengine-physics",
  "zengine-platform",
@@ -4486,6 +4488,24 @@ dependencies = [
  "zengine-core",
  "zengine-geometry",
  "zengine-math",
+ "zengine-model-gpu",
+ "zengine-render",
+ "zengine-scene",
+]
+
+[[package]]
+name = "zengine-model-gpu"
+version = "0.6.0"
+dependencies = [
+ "image",
+ "serde",
+ "tempfile",
+ "zengine-anim",
+ "zengine-assets",
+ "zengine-cloth",
+ "zengine-core",
+ "zengine-math",
+ "zengine-model",
  "zengine-render",
  "zengine-scene",
 ]
@@ -4594,6 +4614,7 @@ dependencies = [
  "zengine-engine",
  "zengine-math",
  "zengine-model",
+ "zengine-model-gpu",
  "zengine-project",
  "zengine-render",
  "zengine-scene",
@@ -4641,6 +4662,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "windows",
+ "windows-core",
  "zengine-assets",
  "zengine-core",
  "zengine-platform",

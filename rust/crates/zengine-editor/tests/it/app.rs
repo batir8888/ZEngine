@@ -418,3 +418,35 @@ fn ray_tracing_shader_template_compiles() {
     let rts = db.ref_from_path(&path);
     assert_eq!(r.compute_find_kernel(&mut db, &rts, "RayGen_RayGen"), 0, "{}", r.shader_error(&path));
 }
+
+#[test]
+fn headless_session_does_not_consume_or_overwrite_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    let file = app.recovery_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    for text in [r#"{"scene":{"format":"zengine.scene"},"path":"Lost.scene"}"#, "{invalid"] {
+        std::fs::write(&file, text).unwrap();
+        app.offer_scene_recovery();
+        app.backup_scene_async();
+        app.backup_scene();
+        app.clear_scene_backup();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+    app.shutdown();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{invalid");
+}
+
+#[test]
+fn normal_cleanup_waits_for_editor_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    let file = app.recovery_file();
+    app.backup_scene_async();
+    app.clear_scene_backup();
+    assert!(!file.exists());
+    app.backup_scene();
+    assert!(file.is_file());
+    app.shutdown();
+    assert!(!file.exists());
+}

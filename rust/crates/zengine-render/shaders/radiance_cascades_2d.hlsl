@@ -4,13 +4,13 @@
 
 cbuffer Rc2dCB : register(b0) {
     uint4 rcGrid;     // x: gw, y: gh, z: cascades, w: lightCount
-    uint4 rcMisc;     // x: segCount, y: rayCount (4|8|16), z: jfaStep, w: cascadeIdx
+    uint4 rcMisc;     // x: mask word offset, y: rayCount (4|8|16), z: jfaStep, w: cascadeIdx
     float4 rcOrtho;   // x: minX, y: minY, z: worldWidth, w: worldHeight (view-space XY bounds on z=0 plane)
     float4 rcParams;  // x: baseIntervalPx, y: intensity, z: atlasW, w: atlasH
 };
 
 Texture2D<float4> srcEmit : register(t0);
-StructuredBuffer<float4> segs : register(t1);     // (ax, ay, bx, by) in world XY
+StructuredBuffer<uint> seedData : register(t1); // tile offsets and light indices followed by occluder bits
 Texture2D<float4> l2dData : register(t2);
 Texture2D<float2> l2dPolyTex : register(t3);
 Texture2D<float4> srcJfa : register(t4);
@@ -23,14 +23,6 @@ RWTexture2D<float4> outTex : register(u0);
 float2 Rc2dPixelToWorld(float2 px) {
     float2 uv = px / max(float2(rcGrid.x, rcGrid.y), 1.0);
     return float2(rcOrtho.x + uv.x * rcOrtho.z, rcOrtho.y + (1.0 - uv.y) * rcOrtho.w);
-}
-
-float2 Rc2dWorldToPixel(float2 w) {
-    float2 uv = float2(
-        (w.x - rcOrtho.x) / max(rcOrtho.z, 1e-4),
-        1.0 - (w.y - rcOrtho.y) / max(rcOrtho.w, 1e-4)
-    );
-    return uv * float2(rcGrid.x, rcGrid.y);
 }
 
 float Rc2dSegDist(float2 p, float2 a, float2 b) {
@@ -70,22 +62,19 @@ void CSRc2dSeed(uint3 id : SV_DispatchThreadID) {
     float2 px = float2(id.xy) + 0.5;
     float2 wp = Rc2dPixelToWorld(px);
 
-    float occ = 0.0;
-    for (uint s = 0u; s < rcMisc.x; s++) {
-        float4 seg = segs[s];
-        float2 a = Rc2dWorldToPixel(seg.xy);
-        float2 b = Rc2dWorldToPixel(seg.zw);
-        if (Rc2dSegDist(px, a, b) <= 0.85) {
-            occ = 1.0;
-            break;
-        }
-    }
+    uint bit = id.y * rcGrid.x + id.x;
+    float occ = float((seedData[rcMisc.x + bit / 32u] >> (bit % 32u)) & 1u);
 
     float3 emit = float3(0.0, 0.0, 0.0);
     if (occ < 0.5) {
-        uint nLights = rcGrid.w;
+        uint tile = 1u + (id.y / 16u) * ((rcGrid.x + 15u) / 16u) + id.x / 16u;
+        uint first = seedData[0];
+        uint common = seedData[1] - first;
+        uint localStart = seedData[tile];
+        uint nLights = common + seedData[tile + 1u] - localStart;
         float pxWorld = max(rcOrtho.z / max((float)rcGrid.x, 1.0), rcOrtho.w / max((float)rcGrid.y, 1.0));
-        for (uint k = 0u; k < nLights; k++) {
+        for (uint i = 0u; i < nLights; i++) {
+            uint k = seedData[i < common ? first + i : localStart + i - common];
             float4 pos = l2dData.Load(int3(0, (int)k, 0));
             float type = pos.w;
             if (type > 3.5) continue; // global light is applied directly in PSSprite

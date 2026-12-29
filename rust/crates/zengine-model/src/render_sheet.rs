@@ -726,17 +726,17 @@ fn pick_n(vn: Vec3, fn_: Vec3) -> Vec3 {
     if vn.length() > 1e-6 { vn } else { fn_ }
 }
 
-pub(crate) struct Camera {
+pub struct Camera {
     pub(crate) lens: crate::calibration::Lens,
-    pub(crate) label: String,
-    pub(crate) eye: Vec3,
-    pub(crate) target: Vec3,
-    pub(crate) right: Vec3,
-    pub(crate) up: Vec3,
-    pub(crate) forward: Vec3,
-    pub(crate) ortho: bool,
-    pub(crate) half_extent: f32,
-    pub(crate) fov_tan: f32,
+    pub label: String,
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub forward: Vec3,
+    pub ortho: bool,
+    pub half_extent: f32,
+    pub fov_tan: f32,
 }
 
 impl Camera {
@@ -825,7 +825,7 @@ impl Camera {
     }
 }
 
-pub(crate) fn resolve_view(spec: &ViewSpec, bb: &Aabb) -> Camera {
+pub fn resolve_view(spec: &ViewSpec, bb: &Aabb) -> Camera {
     let (label, az_deg, el_deg, ortho) = match spec {
         ViewSpec::Calibrated(view) => return view.camera(),
         ViewSpec::Named(name) => match name.to_ascii_lowercase().as_str() {

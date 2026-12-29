@@ -35,11 +35,13 @@ namespace ZEngine
 
     public sealed class SphereCollider : Collider
     {
+        public float3 center { get => Native.GetVec3(id, "center"); set => Native.SetVec3(id, "center", value); }
         public float radius { get => Native.GetFloat(id, "radius", 0.5f); set => Native.SetFloat(id, "radius", value); }
     }
 
     public sealed class CapsuleCollider : Collider
     {
+        public float3 center { get => Native.GetVec3(id, "center"); set => Native.SetVec3(id, "center", value); }
         public float radius { get => Native.GetFloat(id, "radius", 0.5f); set => Native.SetFloat(id, "radius", value); }
         public float height { get => Native.GetFloat(id, "height", 2f); set => Native.SetFloat(id, "height", value); }
     }

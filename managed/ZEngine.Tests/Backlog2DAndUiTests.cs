@@ -14,6 +14,35 @@ namespace ZEngine.Tests;
 public sealed class Backlog2DAndUiTests
 {
     [Fact]
+    public void CoroutineWaitsOnlyResumeInTheRequestedPhase()
+    {
+        int stage = 0;
+        IEnumerator Routine()
+        {
+            stage++;
+            yield return new WaitForFixedUpdate();
+            stage++;
+            yield return new WaitForEndOfFrame();
+            stage++;
+            yield return null;
+            stage++;
+        }
+        var co = new Coroutine(Routine());
+        Assert.True(co.Step(0));
+        Assert.True(co.Step(0));
+        Assert.True(co.Step(0, phase: CoroutinePhase.EndOfFrame));
+        Assert.Equal(1, stage);
+        Assert.True(co.Step(0, phase: CoroutinePhase.Fixed));
+        Assert.True(co.Step(0));
+        Assert.Equal(2, stage);
+        Assert.True(co.Step(0, phase: CoroutinePhase.EndOfFrame));
+        Assert.True(co.Step(0, phase: CoroutinePhase.Fixed));
+        Assert.Equal(3, stage);
+        Assert.False(co.Step(0));
+        Assert.Equal(4, stage);
+    }
+
+    [Fact]
     public void WaitForSecondsRealtimeUsesUnscaledDeltaTime()
     {
         int stage = 0;

@@ -49,6 +49,14 @@ namespace ZEngine
                 set { exposed = value; count = 0; }
             }
 
+            public void Reserve(int capacity)
+            {
+                if (capacity <= (buffer?.Length ?? 0)) return;
+                var next = GC.AllocateUninitializedArray<T>(capacity);
+                if (count > 0) buffer.AsSpan(0, count).CopyTo(next);
+                buffer = next;
+            }
+
             public void Set(List<T> source)
             {
                 int n = source.Count;
@@ -77,6 +85,19 @@ namespace ZEngine
         internal string runtimeRef = "";
         public string reference => runtimeRef;
         public int vertexCount => positions.Data.Length;
+
+        /// Preallocates CPU snapshot buffers for repeatedly updated geometry. Existing vertex and index
+        /// counts stay unchanged. Setters can still grow beyond these hints.
+        public void Reserve(int vertexCapacity, int indexCapacity, bool normals = true, bool uv = true, bool uv2 = false)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(vertexCapacity);
+            ArgumentOutOfRangeException.ThrowIfNegative(indexCapacity);
+            positions.Reserve(vertexCapacity);
+            if (normals) normalData.Reserve(vertexCapacity);
+            if (uv) uvData.Reserve(vertexCapacity);
+            if (uv2) uv2Data.Reserve(vertexCapacity);
+            indices.Reserve(indexCapacity);
+        }
 
         public void Clear()
         {

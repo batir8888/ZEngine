@@ -199,6 +199,26 @@ fn scale_changed(built: f32, now: f32) -> bool {
     (built - now).abs() > 1e-4 * built.abs().max(now.abs()).max(1e-3)
 }
 
+/// Returns whether either object of a pair has an active script listening to `phys_bit`.
+fn pair_listens_stay(scene: &zengine_scene::Scene, a: ObjectId, b: ObjectId, phys_bit: i32) -> bool {
+    for go_id in [a, b] {
+        let Some(go) = scene.get(go_id) else { continue };
+        for &c in go.components() {
+            if let Some(entry) = scene.component(c)
+                && entry.enabled
+                && let Some(sc) = entry.data.downcast_ref::<zengine_scene::components::ScriptComponent>()
+                && sc.created
+                && sc.awoken
+                && sc.managed_handle != 0
+                && (sc.message_mask & phys_bit != 0)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

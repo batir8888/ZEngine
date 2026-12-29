@@ -929,26 +929,22 @@ unsafe fn write_corners(st: NavPathStatus, corners: &[Vec3], out: *mut f32, cap:
 }
 
 /// What `NativeApi::nav_agent_state` returns for a NavMeshAgent component.
-fn agent_state(e: &Engine, id: ObjectId) -> Option<[f32; 18]> {
+fn agent_state(e: &Engine, id: ObjectId, field: Option<i32>) -> Option<[f32; 18]> {
     let scene = e.scene().borrow();
     let a = scene.get_as::<NavMeshAgent>(id)?;
-    let owner = scene.component_owner(id).unwrap_or(0);
     let corner = a.corner.max(0) as usize;
-    let mut remaining = 0.0f32;
-    if a.has_destination && (a.corner as i64) < a.corners.len() as i64 && a.corner >= 0 {
-        let first = (a.corners[corner] - a.next_position).length();
-        remaining = a.corners[corner..].windows(2).fold(first, |r, w| r + (w[1] - w[0]).length());
-    } else if !a.has_destination {
-        remaining = 1e30;
-    }
-    let raw_pos = scene.position(owner);
-    let nav = e.navigation().borrow();
-    let pos = if nav.is_2d_at(raw_pos) {
-        raw_pos - Vec3::new(0.0, 0.0, a.base_offset)
-    } else {
-        raw_pos - Vec3::new(0.0, a.base_offset, 0.0)
+    let remaining = if field.is_none_or(|f| f == 1) { a.remaining_distance() } else { 0. };
+    let on_mesh = field.is_none_or(|f| f == 8) && {
+        let owner = scene.component_owner(id)?;
+        let raw_pos = scene.position(owner);
+        let nav = e.navigation().borrow();
+        let pos = if nav.is_2d_at(raw_pos) {
+            raw_pos - Vec3::new(0.0, 0.0, a.base_offset)
+        } else {
+            raw_pos - Vec3::new(0.0, a.base_offset, 0.0)
+        };
+        nav.sample_position(pos, a.height * 0.5, -1).is_some()
     };
-    let on_mesh = nav.sample_position(pos, a.height * 0.5, -1).is_some();
     let steer = if a.corner >= 0 && corner < a.corners.len() { a.corners[corner] } else { a.next_position };
     let b = |x: bool| if x { 1.0 } else { 0.0 };
     let (v, d, n) = (a.velocity, a.destination, a.next_position);
@@ -976,7 +972,7 @@ fn agent_state(e: &Engine, id: ObjectId) -> Option<[f32; 18]> {
 
 unsafe extern "C" fn nav_agent_state(comp: u32, out: *mut f32) -> i32 {
     bridge("nav_agent_state", 0, |e| {
-        let Some(state) = agent_state(e, comp) else { return 0 };
+        let Some(state) = agent_state(e, comp, None) else { return 0 };
         // SAFETY: 18 floats.
         unsafe { write(out, &state) };
         1
@@ -1052,7 +1048,7 @@ unsafe extern "C" fn nav_agent_op(
         1 => {
             if let Some(a) = e.scene().borrow_mut().get_as_mut::<NavMeshAgent>(comp) {
                 a.has_destination = false;
-                a.corners.clear();
+                a.replace_corners(Vec::new());
                 a.link_at.clear();
                 a.path_status = NavPathStatus::Invalid;
             }
@@ -1118,6 +1114,12 @@ unsafe extern "C" fn nav_agent_op(
             let Some(a) = scene.get_as::<NavMeshAgent>(comp) else { return -1 };
             // SAFETY: caller provides `cap * 3` floats in `out` and one i32 in `status`.
             unsafe { write_corners(a.path_status, &a.corners, out, cap, status) }
+        }
+        9 if cap >= 18 && !out.is_null() => {
+            let Some(state) = agent_state(e, comp, Some(flag)) else { return 0 };
+            // SAFETY: the managed State holds 18 floats.
+            unsafe { write(out, &state) };
+            1
         }
         7 | 8 => {
             if e.scene().borrow().get_as::<NavMeshSurface>(comp).is_none() {

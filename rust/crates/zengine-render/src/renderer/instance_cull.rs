@@ -49,5 +49,6 @@ pub(super) struct CullParams {
     pub compact_lod: u32,
     /// 0 for frustum only, 1 for the early and 2 for the late Hi-Z records.
     pub phase: u32,
-    pub _pad: [u32; 2],
+    pub expand_first: u32,
+    pub _pad: u32,
 }

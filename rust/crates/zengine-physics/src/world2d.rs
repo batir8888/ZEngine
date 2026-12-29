@@ -517,6 +517,7 @@ pub struct Physics2DWorld {
     gravity: Vec2,
     tuning: crate::PhysicsTuning,
     stats: crate::PhysicsStats,
+    cached_stats: OnceLock<crate::PhysicsStats>,
 }
 
 impl Default for Physics2DWorld {
@@ -526,6 +527,7 @@ impl Default for Physics2DWorld {
             gravity: Vec2::new(0.0, -9.81),
             tuning: crate::PhysicsTuning::default(),
             stats: crate::PhysicsStats::default(),
+            cached_stats: OnceLock::new(),
         }
     }
 }
@@ -533,6 +535,10 @@ impl Default for Physics2DWorld {
 impl Physics2DWorld {
     /// Returns live 2D physics counts and the latest step breakdown.
     pub fn stats(&self) -> crate::PhysicsStats {
+        *self.cached_stats.get_or_init(|| self.count_stats())
+    }
+
+    fn count_stats(&self) -> crate::PhysicsStats {
         let mut st = self.stats;
         if let Some(imp) = &self.imp {
             let mut active = 0u32;
@@ -1294,26 +1300,6 @@ impl Impl {
         }
     }
 
-    /// Returns whether either object of a pair has an active script listening to `phys_bit`.
-    fn pair_listens_stay(scene: &Scene, a: ObjectId, b: ObjectId, phys_bit: i32) -> bool {
-        for go_id in [a, b] {
-            let Some(go) = scene.get(go_id) else { continue };
-            for &c in go.components() {
-                if let Some(entry) = scene.component(c)
-                    && entry.enabled
-                    && let Some(sc) = entry.data.downcast_ref::<ScriptComponent>()
-                    && sc.created
-                    && sc.awoken
-                    && sc.managed_handle != 0
-                    && (sc.message_mask & phys_bit != 0)
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     /// Enter / exit events: the touching collider pairs after this step against the ones after the last.
     /// `before`: the bodies' velocities before the step (a new contact reports the approach speed, not what is left
     /// after the solver resolved it). When `filter_stay_by_scripts` is true, `CollisionStay`/`TriggerStay` events are
@@ -1401,7 +1387,7 @@ impl Impl {
             if !self.contacts.contains_key(k) {
                 events.push(ev(PhysicsEventKind::CollisionEnter, k, t));
             } else if !filter_stay_by_scripts
-                || (has_any_scripts && Self::pair_listens_stay(scene, t.a, t.b, COL_STAY_2D_BIT))
+                || (has_any_scripts && crate::pair_listens_stay(scene, t.a, t.b, COL_STAY_2D_BIT))
             {
                 events.push(ev(PhysicsEventKind::CollisionStay, k, t));
             }
@@ -1419,7 +1405,7 @@ impl Impl {
             if !self.sensor_overlaps.contains_key(k) {
                 events.push(ev(PhysicsEventKind::TriggerEnter, k, t));
             } else if !filter_stay_by_scripts
-                || (has_any_scripts && Self::pair_listens_stay(scene, t.a, t.b, TRIG_STAY_2D_BIT))
+                || (has_any_scripts && crate::pair_listens_stay(scene, t.a, t.b, TRIG_STAY_2D_BIT))
             {
                 events.push(ev(PhysicsEventKind::TriggerStay, k, t));
             }
@@ -1496,6 +1482,8 @@ impl Physics2DWorld {
     }
 
     pub fn shutdown(&mut self) {
+        self.cached_stats.take();
+        self.stats = crate::PhysicsStats::default();
         self.imp = None;
     }
 
@@ -1609,6 +1597,7 @@ impl Physics2DWorld {
         imp.collect_events(scene, events, &before, filter_stay);
         imp.before_vel = before;
         let t3 = std::time::Instant::now();
+        self.cached_stats.take();
         self.stats.sync_in_ms = (t1 - t0).as_secs_f32() * 1000.0;
         self.stats.solver_ms = (t2 - t1).as_secs_f32() * 1000.0;
         self.stats.write_back_ms = (t3 - t2).as_secs_f32() * 1000.0;
@@ -1925,40 +1914,47 @@ impl Physics2DWorld {
         let dir = v(direction * (1.0 / l));
         let max_d = distance.min(1e6);
         let options = ShapeCastOptions { max_time_of_impact: max_d, ..ShapeCastOptions::default() };
-        let mut skipped: HashSet<ColliderHandle> = HashSet::new();
-        let mut seen_comp: HashSet<ObjectId> = HashSet::new();
-        let mut out = Vec::new();
-        for _ in 0..256 {
-            let pred = |h: ColliderHandle, c: &Collider| {
-                if skipped.contains(&h) {
-                    return false;
-                }
-                if exclude_collider.is_some_and(|ex| c.user_data as ObjectId == ex) {
-                    return false;
-                }
-                if exclude_body.is_some_and(|eb| c.parent() == Some(eb)) {
-                    return false;
-                }
-                Impl::query_predicate(mask, triggers)(h, c)
+        let pred = |h: ColliderHandle, c: &Collider| {
+            exclude_collider != Some(c.user_data as ObjectId)
+                && exclude_body.is_none_or(|body| c.parent() != Some(body))
+                && Impl::query_predicate(mask, triggers)(h, c)
+        };
+        let dispatcher = imp.world.narrow_phase.query_dispatcher();
+        let qp = imp.world.broad_phase.as_query_pipeline(
+            dispatcher,
+            &imp.world.bodies,
+            &imp.world.colliders,
+            QueryFilter::default().predicate(&pred),
+        );
+        let end = Pose::from_parts(pose.translation + dir * max_d, pose.rotation);
+        let swept = shape.compute_aabb(&pose).merged(&shape.compute_aabb(&end));
+        let mut nearest = FastMap::<ObjectId, RaycastHit2D>::default();
+        for (h, c) in qp.intersect_aabb_conservative(swept) {
+            let at = c.position();
+            let Ok(Some(hit)) =
+                dispatcher.cast_shapes(&at.inv_mul(&pose), at.rotation.inverse() * dir, c.shape(), shape, options)
+            else {
+                continue;
             };
-            let filter = QueryFilter::default().predicate(&pred);
-            let Some((h, hit)) = imp.world.cast_shape(&pose, dir, shape, options, filter) else { break };
-            skipped.insert(h);
             let Some((collider, game_object)) = imp.hit_of(h) else { continue };
-            if !seen_comp.insert(collider) {
+            if nearest.get(&collider).is_some_and(|prev| prev.distance <= hit.time_of_impact) {
                 continue;
             }
-            out.push(RaycastHit2D {
-                hit: true,
-                game_object,
+            nearest.insert(
                 collider,
-                point: f(hit.witness1),
-                normal: f(hit.normal1),
-                distance: hit.time_of_impact,
-                fraction: if distance > 0.0 { hit.time_of_impact / distance } else { 0.0 },
-            });
+                RaycastHit2D {
+                    hit: true,
+                    game_object,
+                    collider,
+                    point: f(at.transform_point(hit.witness1)),
+                    normal: f(at.rotation * hit.normal1),
+                    distance: hit.time_of_impact,
+                    fraction: if distance > 0.0 { hit.time_of_impact / distance } else { 0.0 },
+                },
+            );
         }
-        out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        let mut out: Vec<_> = nearest.into_values().collect();
+        out.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.collider.cmp(&b.collider)));
         out
     }
 
@@ -2177,6 +2173,7 @@ impl Physics2DWorld {
     }
 
     fn body_mut(&mut self, go: ObjectId) -> Option<&mut rapier2d::dynamics::RigidBody> {
+        self.cached_stats.take();
         let imp = self.imp.as_mut()?;
         let h = imp.body_of(go)?;
         imp.world.bodies.get_mut(h)
@@ -2209,6 +2206,7 @@ impl Physics2DWorld {
 
     /// Force (lasts one step) or impulse; VelocityChange / Acceleration scale by the mass.
     pub fn add_force(&mut self, go: ObjectId, force: Vec2, mode: ForceMode) {
+        self.cached_stats.take();
         let Some(imp) = self.imp.as_mut() else { return };
         let Some(h) = imp.body_of(go) else { return };
         let Some(b) = imp.world.bodies.get_mut(h) else { return };
@@ -2228,6 +2226,7 @@ impl Physics2DWorld {
     }
 
     pub fn add_force_at_position(&mut self, go: ObjectId, force: Vec2, point: Vec2, mode: ForceMode) {
+        self.cached_stats.take();
         let Some(imp) = self.imp.as_mut() else { return };
         let Some(h) = imp.body_of(go) else { return };
         let Some(b) = imp.world.bodies.get_mut(h) else { return };
@@ -2247,6 +2246,7 @@ impl Physics2DWorld {
     }
 
     pub fn add_torque(&mut self, go: ObjectId, torque: f32, mode: ForceMode) {
+        self.cached_stats.take();
         let Some(imp) = self.imp.as_mut() else { return };
         let Some(h) = imp.body_of(go) else { return };
         let Some(b) = imp.world.bodies.get_mut(h) else { return };
@@ -2285,6 +2285,7 @@ impl Physics2DWorld {
 
     /// Teleports a body to `p` immediately (updating interpolation state, without altering velocity).
     pub fn set_position(&mut self, go: ObjectId, p: Vec2) {
+        self.cached_stats.take();
         let Some(imp) = self.imp.as_mut() else { return };
         let Some(br) = imp.bodies.get_mut(&go) else { return };
         let body = &mut imp.world.bodies[br.handle];
@@ -2297,6 +2298,7 @@ impl Physics2DWorld {
 
     /// Rotates a body to `deg` immediately (works even when `FreezeRotation` is set, updating interpolation state).
     pub fn set_rotation(&mut self, go: ObjectId, deg: f32) {
+        self.cached_stats.take();
         let Some(imp) = self.imp.as_mut() else { return };
         let Some(br) = imp.bodies.get_mut(&go) else { return };
         let body = &mut imp.world.bodies[br.handle];
@@ -2317,6 +2319,7 @@ impl Physics2DWorld {
     }
 
     pub fn set_awake(&mut self, go: ObjectId, awake: bool) {
+        self.cached_stats.take();
         let Some(imp) = self.imp.as_mut() else { return };
         let Some(h) = imp.body_of(go) else { return };
         if awake {

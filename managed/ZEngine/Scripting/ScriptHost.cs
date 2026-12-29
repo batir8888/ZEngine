@@ -157,9 +157,11 @@ namespace ZEngine
             if (s_coroutineHostSet.Add(inst)) s_coroutineHosts.Add(inst);
         }
 
-        internal static void StepAllCoroutinesAndScheduled()
+        internal static void ClearScheduledDestroy() => s_scheduled.Clear();
+
+        internal static void StepAllCoroutinesAndScheduled(CoroutinePhase phase = CoroutinePhase.Update)
         {
-            if (s_pendingRefs.Count > 0) ResolvePendingRefs();
+            if (phase == CoroutinePhase.Update && s_pendingRefs.Count > 0) ResolvePendingRefs();
             if (s_coroutineHosts.Count > 0)
             {
                 float dt = Time.deltaTime;
@@ -173,7 +175,7 @@ namespace ZEngine
                         s_coroutineHosts.RemoveAt(i);
                         continue;
                     }
-                    try { StepCoroutines(inst, dt, udt); }
+                    try { StepCoroutines(inst, dt, udt, phase); }
                     catch (Exception e) { Debug.ReportException(e); }
                     if (inst.Destroyed || inst.Coroutines is not { Count: > 0 })
                     {
@@ -182,7 +184,7 @@ namespace ZEngine
                     }
                 }
             }
-            if (s_scheduled.Count > 0) ProcessScheduled();
+            if (phase == CoroutinePhase.Update && s_scheduled.Count > 0) ProcessScheduled();
         }
 
         [ThreadStatic] static UI.PointerEventData? t_pointerData;
@@ -985,7 +987,7 @@ namespace ZEngine
             }
         }
 
-        static void StepCoroutines(ScriptInstance inst, float dt, float udt)
+        internal static void StepCoroutines(ScriptInstance inst, float dt, float udt, CoroutinePhase phase)
         {
             List<Coroutine>? list = inst.Coroutines;
             if (list == null) return;
@@ -993,13 +995,16 @@ namespace ZEngine
             {
                 Coroutine co = list[i];
                 bool alive;
-                try { alive = co.Step(dt, udt); }
+                try { alive = co.Step(dt, udt, phase); }
                 catch (Exception e)
                 {
+                    co.Finished = true;
                     Debug.ReportException(e);
                     alive = false;
                 }
+                if (inst.Destroyed) return;
                 if (!alive) list.RemoveAt(i);
+                else if (co.WaitingForRender) SceneManager.RequestEndOfFrame();
             }
         }
 
@@ -1022,6 +1027,7 @@ namespace ZEngine
             {
                 inst.Destroyed = true;
                 inst.ActiveInPlay = false;
+                inst.Target.StopAllCoroutines();
                 inst.Coroutines?.Clear();
                 if (s_byComp.TryGetValue(inst.Target.id, out ScriptInstance? current) && current == inst) s_byComp.Remove(inst.Target.id);
                 UnindexByObject(inst);

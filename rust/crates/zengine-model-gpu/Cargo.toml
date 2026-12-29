@@ -1,0 +1,20 @@
+[package]
+name = "zengine-model-gpu"
+description = "Runtime previews and GPU profiling for ZEngine models."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-model.workspace = true
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-anim.workspace = true
+zengine-assets.workspace = true
+zengine-cloth.workspace = true
+zengine-scene.workspace = true
+zengine-render.workspace = true
+image.workspace = true
+serde.workspace = true
+tempfile.workspace = true

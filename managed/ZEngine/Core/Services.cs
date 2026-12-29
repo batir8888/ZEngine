@@ -603,7 +603,7 @@ namespace ZEngine
         public string name;
         public string path;
         public int buildIndex;   // position in Build Settings, -1 when the scene is not part of the build
-        public bool isLoaded => handle > 0;
+        public bool isLoaded => handle > 0 && SceneManager.HasLoadedHandle(handle);
         public bool IsValid() => handle > 0 || !string.IsNullOrEmpty(path);
     }
 
@@ -624,6 +624,8 @@ namespace ZEngine
         {
             fixed (byte* p = Native.Utf8(path ?? "")) return Native.Api.SceneOp(4, 0, p, null, 0);
         }
+        internal static bool HasLoadedHandle(int handle) => Native.Api.SceneOp(14, handle, null, null, 0) != 0;
+        internal static void RequestEndOfFrame() => Native.Api.SceneOp(15, 0, null, null, 0);
         internal static int PendingCount() => Native.Api.SceneOp(5, 0, null, null, 0);
 
         // Number of enabled scenes in Build Settings.
@@ -712,24 +714,24 @@ namespace ZEngine
 
         public static SceneLoadOperation UnloadSceneAsync(Scene scene)
         {
-            if (!scene.isLoaded) return new SceneLoadOperation(null, unload: true);
+            if (!scene.isLoaded) return new SceneLoadOperation(null);
             fixed (byte* s = Native.Utf8(scene.handle.ToString(System.Globalization.CultureInfo.InvariantCulture)))
                 Native.Api.SceneOp(7, 0, s, null, 0);
-            return new SceneLoadOperation(scene.path, unload: true);
+            return new SceneLoadOperation(scene.path, scene.handle);
         }
         public static SceneLoadOperation UnloadSceneAsync(string sceneNameOrPath)
         {
             string? resolved = ResolvePath(sceneNameOrPath);
             Scene found = !string.IsNullOrEmpty(resolved) ? GetSceneByPath(resolved!) : GetSceneByName(sceneNameOrPath);
-            if (!found.isLoaded) return new SceneLoadOperation(null, unload: true);
+            if (!found.isLoaded) return new SceneLoadOperation(null);
             fixed (byte* s = Native.Utf8(found.handle.ToString(System.Globalization.CultureInfo.InvariantCulture)))
                 Native.Api.SceneOp(7, 0, s, null, 0);
-            return new SceneLoadOperation(found.path, unload: true);
+            return new SceneLoadOperation(found.path, found.handle);
         }
         public static SceneLoadOperation UnloadSceneAsync(int sceneBuildIndex)
         {
             string p = GetScenePathByBuildIndex(sceneBuildIndex);
-            return string.IsNullOrEmpty(p) ? new SceneLoadOperation(null, unload: true) : UnloadSceneAsync(p);
+            return string.IsNullOrEmpty(p) ? new SceneLoadOperation(null) : UnloadSceneAsync(p);
         }
 
         // The scene by file name or path among loaded scenes.
@@ -834,8 +836,8 @@ namespace ZEngine
     public class SceneLoadOperation
     {
         readonly string? _path;
-        readonly bool _unload;
-        internal SceneLoadOperation(string? path, bool unload = false) { _path = path; _unload = unload; }
+        readonly int _unloadHandle;
+        internal SceneLoadOperation(string? path, int unloadHandle = 0) { _path = path; _unloadHandle = unloadHandle; }
         // False when the scene was not found (the load/unload was never requested).
         public bool isValid => _path != null;
         public bool isDone
@@ -843,9 +845,8 @@ namespace ZEngine
             get
             {
                 if (_path == null) return true;
-                bool loaded = SceneManager.HasLoadedPath(_path);
-                bool settled = _unload ? !loaded : loaded;
-                return settled && SceneManager.PendingCount() == 0;
+                if (_unloadHandle > 0) return !SceneManager.HasLoadedHandle(_unloadHandle);
+                return SceneManager.HasLoadedPath(_path) && SceneManager.PendingCount() == 0;
             }
         }
         public float progress => isDone ? 1f : 0f;

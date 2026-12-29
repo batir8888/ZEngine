@@ -2,6 +2,7 @@ using System;
 using Xunit;
 using ZEngine.Collections;
 using ZEngine.Entities;
+using ZEngine.Transforms;
 
 namespace ZEngine.Tests;
 
@@ -20,6 +21,42 @@ public sealed class EntitiesTests
     }
 
     struct FrozenTag : IComponentData { }
+
+    [Fact]
+    public void DeepHierarchySkipsIdleWritesAndFollowsParentChanges()
+    {
+        using var world = new World("Hierarchy");
+        var em = world.EntityManager;
+        var state = world.GetSystemState(world.CreateSystem<LocalToWorldSystem>());
+        Entity root = em.CreateEntity(typeof(LocalTransform), typeof(LocalToWorld));
+        em.SetComponentData(root, LocalTransform.FromPosition(1, 0, 0));
+        Entity tip = root;
+        for (int i = 1; i < 300; i++)
+        {
+            Entity child = em.CreateEntity(typeof(LocalTransform), typeof(LocalToWorld), typeof(Parent));
+            em.SetComponentData(child, LocalTransform.FromPosition(1, 0, 0));
+            em.SetComponentData(child, new Parent { Value = tip });
+            tip = child;
+        }
+        void Step()
+        {
+            world.UpdateSystem(state);
+            state.CompleteDependency();
+        }
+        Step();
+        Assert.Equal(300, em.GetComponentData<LocalToWorld>(tip).Position.x);
+        uint first = state.LastSystemVersion;
+        Step();
+        Assert.False(state.GetComponentLookup<LocalToWorld>(true).DidChange(tip, first));
+        em.BumpGlobalSystemVersion();
+        em.SetComponentData(root, LocalTransform.FromPosition(10, 0, 0));
+        Step();
+        Assert.Equal(309, em.GetComponentData<LocalToWorld>(tip).Position.x);
+        em.BumpGlobalSystemVersion();
+        em.SetComponentData(tip, new Parent { Value = root });
+        Step();
+        Assert.Equal(11, em.GetComponentData<LocalToWorld>(tip).Position.x);
+    }
 
     [Fact]
     public void RepeatedDescriptorsCanonicalizeWithoutAllocatingOrSharingFilters()

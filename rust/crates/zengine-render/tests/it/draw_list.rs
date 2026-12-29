@@ -451,6 +451,24 @@ fn instance_frame_times() {
     s.set_instances(vec![grid(0.0)]);
     let still = median((0..FRAMES).map(|_| frame(&mut r, &mut s)).collect());
     let draws = r.stats().draw_calls;
+    // Alternate identical input poses to compare one changed chunk with the entire moved batch.
+    let poses = [grid(1.), grid(2.)];
+    let mut moved = |count: usize| {
+        use zengine_platform::profiler::Profiler;
+        let mut times = Vec::new();
+        let mut tails = Vec::new();
+        for k in 0..FRAMES {
+            s.move_instances(0, 0, &poses[k % 2].matrices[..count]);
+            Profiler::get().next_frame();
+            times.push(frame(&mut r, &mut s));
+            tails.push(Profiler::get().track("CPU.Items.Tail").unwrap().accum);
+        }
+        println!("move_instances: {count} matrices, CPU.Items.Tail {:.4} ms", median(tails));
+        median(times)
+    };
+    let chunk = moved(256);
+    let all = moved(100_000);
+    println!("move_instances: one chunk {chunk:.2} ms, all {all:.2} ms");
     let moving = median(
         (0..FRAMES)
             .map(|k| {

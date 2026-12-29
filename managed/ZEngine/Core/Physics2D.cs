@@ -445,8 +445,8 @@ namespace ZEngine
 
         // Phys2dQuery kinds: casts (one hit), every hit of a raycast/shape/collider cast, overlaps (game objects).
         const int RaycastKind = 0, CircleCastKind = 1, BoxCastKind = 2, RaycastAllKind = 3, CircleKind = 4, BoxKind = 5, PointKind = 6,
-            CircleCastAllKind = 7, BoxCastAllKind = 8, ColliderCastKind = 9;
-        // Results that fit on the stack; more are fetched again into arrays.
+            CircleCastAllKind = 7, BoxCastAllKind = 8, ColliderCastKind = 9, DrainHits = 10;
+        // Oversized cast results stay on the calling thread until copied into arrays.
         const int StackResults = 32;
 
         static float Far(float distance) => float.IsInfinity(distance) ? 1e6f : distance;
@@ -471,7 +471,7 @@ namespace ZEngine
             var ib = new uint[2 * n];
             fixed (float* hp = hb)
             fixed (uint* ip = ib)
-                return Hits(hp, ip, Math.Min(Native.Api.Phys2dQuery(kind, args, layerMask, triggers, hp, ip, n), n));
+                return Hits(hp, ip, Math.Min(Native.Api.Phys2dQuery(DrainHits, null, 0, 0, hp, ip, n), n));
         }
         static unsafe RaycastHit2D[] Hits(float* h, uint* ids, int n)
         {
@@ -592,7 +592,7 @@ namespace ZEngine
                 fixed (float* hp = hb)
                 fixed (uint* ip = ib)
                 {
-                    int n = Math.Min(Native.Api.Phys2dQuery(ColliderCastKind, a, mask, trig, hp, ip, total), total);
+                    int n = Math.Min(Native.Api.Phys2dQuery(DrainHits, null, 0, 0, hp, ip, total), total);
                     return CollectCastHits(hp, ip, n, needFilter, in filter, arrayOut, listOut);
                 }
             }

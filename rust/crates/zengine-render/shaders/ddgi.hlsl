@@ -23,6 +23,7 @@ cbuffer RcParams : register(b0) {
     uint cbPad0;
     uint cbPad1;
     uint cbPad2;
+    float4 cbLightGrid; // world origin and inverse cell size, zero for linear traversal
     float4 cbBoxLo[BOXES];
     float4 cbBoxHi[BOXES];
 };
@@ -99,6 +100,7 @@ RaytracingAccelerationStructure rtScene : register(t7);
 #endif
 
 #ifndef ZENGINE_RESTIR
+StructuredBuffer<uint> lightCells : register(t8);
 RWStructuredBuffer<uint2> far : register(u0);
 RWStructuredBuffer<float4> light : register(u1);
 [[vk::image_format("rgba16f")]] RWTexture3D<float4> outR : register(u2);
@@ -711,8 +713,21 @@ float3 Shade(Seen s) {
         return s.emission;
     }
     float3 sum = Bounced(s.position, s.normal);
-    for (uint i = 0; i < cbLights; i++) {
-        sum += LightAt(lights[i], s.position, s.normal);
+    if (cbLightGrid.w > 0.0) {
+        uint3 c = (uint3)clamp(floor((s.position - cbLightGrid.xyz) * cbLightGrid.w), 0.0, 11.0);
+        uint cell = 1u + c.x + 12u * (c.y + 12u * c.z);
+        uint globalEnd = lightCells[1];
+        for (uint i = lightCells[0]; i < globalEnd; i++) {
+            sum += LightAt(lights[lightCells[i]], s.position, s.normal);
+        }
+        uint localEnd = lightCells[cell + 1u];
+        for (uint j = lightCells[cell]; j < localEnd; j++) {
+            sum += LightAt(lights[lightCells[j]], s.position, s.normal);
+        }
+    } else {
+        for (uint i = 0; i < cbLights; i++) {
+            sum += LightAt(lights[i], s.position, s.normal);
+        }
     }
     return s.emission + s.albedo * sum;
 }

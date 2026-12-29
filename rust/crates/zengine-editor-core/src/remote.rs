@@ -1275,15 +1275,16 @@ impl EditorApp {
             rec.guid
         };
 
-        let mut opts: zengine_model::runtime_sheet::Options = match p.get("opts") {
+        let mut opts: zengine_model_gpu::runtime_sheet::Options = match p.get("opts") {
             Some(v) if !v.is_null() => serde_json::from_value(v.clone())
                 .map_err(|e| CliError::new(Kind::Usage, format!("invalid PBR sheet settings: {e}")))?,
             _ => Default::default(),
         };
         opts.sheet.tile_size = tile;
         let renderer = self.renderer.as_mut().expect("renderer");
-        let sheet = zengine_model::runtime_sheet::render(renderer, &mut self.engine.db().borrow_mut(), &guid, &opts)
-            .map_err(|e| CliError::new(Kind::ValidationFailed, e.to_string()))?;
+        let sheet =
+            zengine_model_gpu::runtime_sheet::render(renderer, &mut self.engine.db().borrow_mut(), &guid, &opts)
+                .map_err(|e| CliError::new(Kind::ValidationFailed, e.to_string()))?;
         let (width, height) = sheet.dimensions();
         let out_path = self.project_root.join(out_raw);
         if let Some(parent) = out_path.parent() {
