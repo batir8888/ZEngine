@@ -191,12 +191,15 @@ impl Frustum {
         if n == 0 {
             return;
         }
-        let mut offset = 0usize;
+        #[cfg(not(target_arch = "x86_64"))]
+        let offset = 0;
         #[cfg(target_arch = "x86_64")]
-        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        let offset = if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability was checked just above.
-            offset = unsafe { self.cull_avx2(boxes, visible) };
-        }
+            unsafe { self.cull_avx2(boxes, visible) }
+        } else {
+            0
+        };
         // Pre-splat all 6 planes once outside the box loop.
         let splat_planes: [(F4, F4, F4, F4, bool, bool, bool); 6] = self.planes.map(|p| {
             (F4::splat(p.x), F4::splat(p.y), F4::splat(p.z), F4::splat(p.w), p.x >= 0.0, p.y >= 0.0, p.z >= 0.0)
