@@ -58,7 +58,7 @@ mod imp {
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, HWND, LPARAM};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
@@ -69,27 +69,39 @@ mod imp {
 
     pub fn acquire(path: &Path) -> Result<File, u32> {
         // Readers may peek at the owner's pid; nobody else may open the file for writing.
-        let opened = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        options
             .write(true)
             .create(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-            .open(path);
-        let mut f = match opened {
-            Ok(f) => f,
-            Err(_) => {
-                let mut owner = 0;
-                if let Ok(mut r) = OpenOptions::new()
-                    .read(true)
-                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-                    .open(path)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        let mut retries = [1, 4, 16].into_iter();
+        let mut f = loop {
+            let error = match options.open(path) {
+                Ok(f) => break f,
+                Err(e) => e.raw_os_error().unwrap_or_default() as u32,
+            };
+            if let Ok(mut r) = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(path)
+            {
+                let mut buf = [0u8; 31];
+                if let Ok(n) = r.read(&mut buf)
+                    && let owner = super::parse_pid(&buf[..n])
+                    && owner != 0
                 {
-                    let mut buf = [0u8; 31];
-                    if let Ok(n) = r.read(&mut buf) {
-                        owner = super::parse_pid(&buf[..n]);
-                    }
+                    return Err(owner);
                 }
-                return Err(owner);
+            }
+            // An immediately preceding probe can still be delete-pending on Windows, e.g.
+            // between CLI routing and the offline write. Never proceed without the exclusive handle.
+            if matches!(error, ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                && let Some(ms) = retries.next()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            } else {
+                return Err(0);
             }
         };
         let _ = f.set_len(0);

@@ -27,7 +27,11 @@ fn project_lock() {
     #[cfg(windows)]
     assert!(!root.join("Temp").join("EditorLock").exists());
     let mut c = ProjectLock::new();
-    assert!(c.acquire(root).is_ok());
+    // The CLI probes for a running editor and immediately reopens the lock for offline writes.
+    for _ in 0..100 {
+        assert!(c.acquire(root).is_ok());
+        c.release();
+    }
 }
 
 #[test]
