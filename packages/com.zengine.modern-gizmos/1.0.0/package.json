@@ -1,0 +1,18 @@
+{
+  "name": "com.zengine.modern-gizmos",
+  "version": "1.0.0",
+  "displayName": "Modern Gizmos",
+  "description": "Scene tools for moving, rotating and scaling selections, with editable colours, snap steps and component guides.",
+  "author": "ZEngine",
+  "license": "MIT",
+  "zengine": "0.6.0",
+  "category": "Tools",
+  "keywords": ["editor", "scene", "gizmos", "handles"],
+  "samples": [
+    {
+      "displayName": "Gizmo Playground",
+      "description": "An editor command that creates a small group of objects with colliders, a light and a camera.",
+      "path": "Samples~/Gizmo Playground"
+    }
+  ]
+}
