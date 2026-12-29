@@ -76,7 +76,8 @@ public sealed class MatchService : IDisposable
         key = Handshake.CopyKey(accessKey);
         web = new WebSocketPort(new NetworkOptions { MaxPeers = settings.MaxConnections, TimeoutSeconds = settings.TimeoutSeconds }, MaxMessage);
         udp = new UdpPort(local);
-        try { WebSocketUri = web.Listen(webSocketPort ?? udp.Local.Port); }
+        // Port zero asks the OS for a free port per transport. A free UDP port can be reserved for TCP.
+        try { WebSocketUri = web.Listen(webSocketPort ?? local.Port); }
         catch { udp.Dispose(); web.Dispose(); throw; }
     }
 
