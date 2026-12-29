@@ -55,10 +55,18 @@ unit-тесты `managed/ZEngine.Tests`). Движок переименован 
 
 ## Сборка и проверка
 
-Из `rust/`:
+Для разработки движка на Windows по умолчанию собирать его из корня репозитория командой
 
 ```bat
-cargo build --release
+scripts\build-fast.cmd -Config Debug -NoReadyToRun -Prefix .\Temp\Dev
+```
+
+Редактор, плеер и CLI запускать из `Temp\Dev\`. Для проверки релизной конфигурации использовать
+`cargo build --release` из `rust/`.
+
+Проверки запускать из `rust/`.
+
+```bat
 cargo nextest run --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p zengine-render --test it shaders::
