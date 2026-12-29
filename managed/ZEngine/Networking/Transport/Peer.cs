@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Net;
 using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace ZEngine.Networking;
@@ -10,10 +9,10 @@ internal sealed class Peer : IDisposable
 {
     const int Window = 64, FragmentSize = 1100, FragmentHeader = 11;
     internal const int MaxPayload = 60000;
-    readonly Session session;
-    readonly UdpPort port;
+    readonly Session? session;
+    readonly PacketPort port;
     readonly Action<uint, ReadOnlyMemory<byte>> dispatch;
-    internal readonly IPEndPoint Address;
+    internal readonly PacketAddress Address;
     internal readonly ulong Credential;
     internal readonly byte[] ClientNonce;
     internal uint Id;
@@ -37,7 +36,7 @@ internal sealed class Peer : IDisposable
         internal int Cursor, Attempts;
     }
 
-    internal Peer(UdpPort port, IPEndPoint address, ReadOnlySpan<byte> key, ReadOnlySpan<byte> transcript,
+    internal Peer(PacketPort port, PacketAddress address, ReadOnlySpan<byte> key, ReadOnlySpan<byte> transcript,
                   uint id, Action<uint, ReadOnlyMemory<byte>> dispatch)
     {
         this.port = port;
@@ -46,7 +45,8 @@ internal sealed class Peer : IDisposable
         ClientNonce = transcript[13..29].ToArray();
         Id = id;
         this.dispatch = dispatch;
-        session = new Session(key, transcript, server: id != 0);
+        // WSS authenticates and protects the stream. UDP requires per-datagram AEAD.
+        if (!address.Transport.IsStream) session = new Session(key, transcript, server: id != 0);
         LastReceived = lastBudgetTime = port.Now;
     }
 
@@ -62,7 +62,15 @@ internal sealed class Peer : IDisposable
     {
         if (Closed) return;
         Span<byte> packet = stackalloc byte[1200];
-        int size = session.Seal(type, data, packet);
+        int size;
+        if (session != null) size = session.Seal(type, data, packet);
+        else
+        {
+            Address.Magic.CopyTo(packet);
+            packet[4] = (byte)type;
+            data.CopyTo(packet[5..]);
+            size = 5 + data.Length;
+        }
         port.Send(Address, packet[..size]);
     }
 
@@ -117,7 +125,7 @@ internal sealed class Peer : IDisposable
 
     internal bool Tick()
     {
-        if (Closed || port.Now - LastReceived >= port.Options.TimeoutSeconds) return false;
+        if (Closed || Address.Transport.IsClosed(Address.Id) || port.Now - LastReceived >= port.Options.TimeoutSeconds) return false;
         budget = Math.Min(65536, budget + (port.Now - lastBudgetTime) * port.Options.BytesPerSecondPerPeer);
         lastBudgetTime = port.Now;
         waitingForBudget = false;
@@ -145,7 +153,13 @@ internal sealed class Peer : IDisposable
     internal bool Receive(ReadOnlySpan<byte> packet)
     {
         Span<byte> decoded = stackalloc byte[1200];
-        if (!session.Open(packet, decoded, out int size)) { port.Stats.DroppedPackets++; return true; }
+        int size;
+        if (session == null)
+        {
+            packet[5..].CopyTo(decoded);
+            size = packet.Length - 5;
+        }
+        else if (!session.Open(packet, decoded, out size)) { port.Stats.DroppedPackets++; return true; }
         var type = (Packet)packet[4];
         var data = decoded[..size];
         if (Id == 0)
@@ -240,7 +254,7 @@ internal sealed class Peer : IDisposable
     public void Dispose()
     {
         Closed = true;
-        session.Dispose();
+        session?.Dispose();
         pending.Clear();
         ordered.Clear();
         partial.Clear();

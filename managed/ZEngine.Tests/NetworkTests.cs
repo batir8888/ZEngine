@@ -108,6 +108,59 @@ public sealed class NetworkTests
     }
 
     [Fact]
+    public void WebSocketAdmissionUsesTheSharedCredentialTableAndPeerLimit()
+    {
+        var options = new NetworkOptions { MaxPeers = 1 };
+        using var server = new NetworkServer(Local, id => id is 1 or 2 ? Key : null, options);
+        var address = server.ListenWebSocket();
+        Assert.Throws<InvalidOperationException>(() => server.ListenWebSocket());
+        Assert.Throws<ArgumentException>(() => new NetworkClient(new Uri("ws://example.org/"), Key));
+        using var udp = new NetworkClient(server.LocalEndPoint, Key, credentialId: 1);
+        var clock = new Clock(server, udp);
+        clock.Until(() => udp.IsConnected);
+        uint oldId = udp.PeerId;
+        using var other = new NetworkClient(address, Key, credentialId: 2);
+        using var wrong = new NetworkClient(address, new byte[32], credentialId: 1);
+        void Until(Func<bool> done, params NetworkClient[] clients)
+        {
+            long start = Environment.TickCount64;
+            while (!done() && Environment.TickCount64 - start < 15000)
+            {
+                server.Update(clock.Now);
+                udp.Update(clock.Now);
+                foreach (var client in clients) client.Update(clock.Now);
+                clock.Now += 0.01;
+                Thread.Sleep(1);
+            }
+            Assert.True(done());
+        }
+        Until(() => !other.IsConnecting && wrong.Statistics.SentPackets > 0, wrong, other);
+        Assert.True(other.Statistics.ReceivedPackets > 0);
+        Assert.Equal(oldId, Assert.Single(server.Peers));
+        Assert.False(other.IsConnected || wrong.IsConnected);
+        other.Disconnect();
+        wrong.Disconnect();
+        using var web = new NetworkClient(address, Key, credentialId: 1);
+        Until(() => web.IsConnected && !udp.IsConnected, web);
+        Assert.Equal(web.PeerId, Assert.Single(server.Peers));
+        Assert.Equal(1UL, server.CredentialId(web.PeerId));
+        Assert.NotEqual(oldId, web.PeerId);
+        var data = RandomNumberGenerator.GetBytes(60000);
+        bool received = false;
+        server.OnRpc(9, (id, payload) =>
+        {
+            Assert.Equal(web.PeerId, id);
+            Assert.True(data.AsSpan().SequenceEqual(payload.Span));
+            received = true;
+        }, data.Length);
+        Assert.True(web.SendRpc(9, data));
+        Until(() => received, web);
+        server.Disconnect(web.PeerId);
+        Until(() => !web.IsConnected, web);
+        Assert.Empty(server.Peers);
+    }
+
+    [Fact]
     public void ReplayTamperingAndCrossDirectionAreRejected()
     {
         var challenge = Handshake.Sign(Packet.Challenge, Handshake.Hello(7, Key), Key);

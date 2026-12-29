@@ -10,7 +10,7 @@ namespace Arena;
 [UpdateInGroup(typeof(FixedStepSimulationSystemGroup))]
 public sealed class ArenaClient : SystemBase
 {
-    readonly bool _auto = Environment.GetEnvironmentVariable("ZENGINE_SAMPLE_AUTO") == "1";
+    readonly bool _auto = Protocol.Setting("ZENGINE_SAMPLE_AUTO") == "1";
     readonly PredictionBuffer<Runner, byte> _prediction = new(default, Runner.Step);
     readonly Dictionary<Entity, (GameObject Body, InterpolationBuffer<Runner> Buffer)> _views = new();
     NetworkClient _client = null!;
@@ -21,7 +21,12 @@ public sealed class ArenaClient : SystemBase
 
     protected override void OnCreate()
     {
-        _client = new NetworkClient(Protocol.Address, Protocol.Key);
+        _client = OperatingSystem.IsBrowser()
+            ? new NetworkClient(new Uri(Protocol.Setting("ZENGINE_SAMPLE_WS") ?? "ws://127.0.0.1:7777/"), Protocol.Key,
+                new NetworkOptions { TimeoutSeconds = Protocol.BrowserTimeout })
+            : new NetworkClient(Protocol.Address, Protocol.Key);
+        _client.ConnectionFailed += () => Debug.LogError("Arena connection failed");
+        _client.Disconnected += () => Debug.Log("Arena disconnected");
         _replicas = new ReplicationClient(_client, World, Protocol.Schema());
         _replicas.OnSnapshot<Runner>(Snapshot);
         _replicas.Despawned += entity =>

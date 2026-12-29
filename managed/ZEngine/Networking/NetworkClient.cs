@@ -9,8 +9,9 @@ namespace ZEngine.Networking;
 /// <summary>One remote server. Events and RPC handlers run synchronously on the caller's simulation thread.</summary>
 public sealed class NetworkClient : IDisposable
 {
-    readonly UdpPort port;
-    readonly IPEndPoint remote;
+    readonly PacketPort port;
+    PacketAddress remote;
+    readonly Uri? webUri;
     readonly byte[] key;
     readonly ulong credential;
     readonly Dictionary<ushort, (int Limit, Action<ReadOnlyMemory<byte>> Handler)> handlers = new();
@@ -34,12 +35,27 @@ public sealed class NetworkClient : IDisposable
     public NetworkClient(IPEndPoint remote, ReadOnlySpan<byte> key, NetworkOptions? options = null, ulong credentialId = 0)
     {
         if (remote.Port == 0) throw new ArgumentOutOfRangeException(nameof(remote));
-        this.remote = new IPEndPoint(remote.Address, remote.Port);
         this.key = Handshake.CopyKey(key);
         credential = credentialId;
         hello = Handshake.Hello(credential, this.key);
-        port = new UdpPort(new IPEndPoint(remote.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
+        port = new PacketPort(new IPEndPoint(remote.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
             ? IPAddress.Any : IPAddress.IPv6Any, 0), options);
+        this.remote = port.Remote(new IPEndPoint(remote.Address, remote.Port));
+    }
+
+    /// <summary>Connect asynchronously with WSS. Plain WS is only available on loopback.</summary>
+    public NetworkClient(Uri remote, ReadOnlySpan<byte> key, NetworkOptions? options = null, ulong credentialId = 0)
+    {
+        ArgumentNullException.ThrowIfNull(remote);
+        if (!remote.IsAbsoluteUri || !(remote.Scheme == "wss" || remote.Scheme == "ws" && remote.IsLoopback)
+            || remote.UserInfo.Length != 0 || remote.Fragment.Length != 0 || remote.Port == 0)
+            throw new ArgumentException("Expected a wss:// URL or a loopback ws:// URL.", nameof(remote));
+        webUri = remote;
+        this.key = Handshake.CopyKey(key);
+        credential = credentialId;
+        hello = Handshake.Hello(credential, this.key, web: true);
+        port = new PacketPort(null, options);
+        this.remote = port.Connect(remote);
     }
 
     public void OnRpc(ushort method, Action<ReadOnlyMemory<byte>> handler, int maxBytes)
@@ -93,7 +109,7 @@ public sealed class NetworkClient : IDisposable
         if (connecting)
         {
             if (started < 0) started = port.Now;
-            if (port.Now - started >= port.Options.TimeoutSeconds)
+            if (remote.Transport.IsClosed(remote.Id) || port.Now - started >= port.Options.TimeoutSeconds)
             {
                 Close(false);
                 ConnectionFailed?.Invoke();
@@ -107,7 +123,7 @@ public sealed class NetworkClient : IDisposable
         else if (link != null && !link.Tick()) Disconnect();
     }
 
-    void Receive(IPEndPoint address, ReadOnlySpan<byte> data)
+    void Receive(PacketAddress address, ReadOnlySpan<byte> data)
     {
         if (!address.Equals(remote)) return;
         if ((Packet)data[4] == Packet.Challenge)
@@ -122,6 +138,7 @@ public sealed class NetworkClient : IDisposable
         if (!link.Receive(data)) Close(false);
         else if (connecting && IsConnected)
         {
+            remote.Transport.Admit(remote.Id);
             connecting = false;
             Connected?.Invoke();
         }
@@ -131,7 +148,8 @@ public sealed class NetworkClient : IDisposable
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         Disconnect();
-        hello = Handshake.Hello(credential, key);
+        hello = Handshake.Hello(credential, key, webUri != null);
+        if (webUri != null) remote = port.Connect(webUri);
         started = -1;
         nextHello = 0;
         connecting = true;
@@ -144,6 +162,7 @@ public sealed class NetworkClient : IDisposable
         connecting = false;
         bool active = IsConnected;
         if (active && notify) link!.Send(Packet.Close, default);
+        remote.Transport.Close(remote.Id);
         link?.Dispose();
         link = null;
         sceneRevision = 0;

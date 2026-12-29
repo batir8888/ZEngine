@@ -6,14 +6,14 @@ using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace ZEngine.Networking;
 
-/// <summary>Single-threaded UDP endpoint. Call Update on the simulation thread, then step the world and publish.</summary>
+/// <summary>One simulation for native UDP and optional WebSocket connections. Call Update on the simulation thread, then step the world and publish.</summary>
 public sealed class NetworkServer : IDisposable
 {
-    readonly UdpPort port;
+    readonly PacketPort port;
     readonly byte[]? groupKey;
     readonly Func<ulong, byte[]?>? resolve;
-    readonly Dictionary<IPEndPoint, (byte[] Challenge, double Expires)> challenges = new();
-    readonly Dictionary<IPEndPoint, Peer> endpoints = new();
+    readonly Dictionary<PacketAddress, (byte[] Challenge, double Expires)> challenges = new();
+    readonly Dictionary<PacketAddress, Peer> endpoints = new();
     readonly Dictionary<uint, Peer> peers = new();
     readonly Dictionary<ushort, (int Limit, Action<uint, ReadOnlyMemory<byte>> Handler)> handlers = new();
     readonly List<uint> expired = new();
@@ -35,15 +35,18 @@ public sealed class NetworkServer : IDisposable
     public NetworkServer(IPEndPoint local, ReadOnlySpan<byte> key, NetworkOptions? options = null)
     {
         groupKey = Handshake.CopyKey(key);
-        port = new UdpPort(local, options);
+        port = new PacketPort(local ?? throw new ArgumentNullException(nameof(local)), options);
     }
 
     /// <summary>Resolve a credential id from a local cache to a unique 32-byte key, or null to deny admission.</summary>
     public NetworkServer(IPEndPoint local, Func<ulong, byte[]?> resolveCredential, NetworkOptions? options = null)
     {
         resolve = resolveCredential ?? throw new ArgumentNullException(nameof(resolveCredential));
-        port = new UdpPort(local, options);
+        port = new PacketPort(local ?? throw new ArgumentNullException(nameof(local)), options);
     }
+
+    /// <summary>Listen on loopback TCP (0 selects a free port). Terminate public WSS at a local TLS proxy.</summary>
+    public Uri ListenWebSocket(int port = 0) => this.port.ListenWebSocket(port);
 
     public ulong CredentialId(uint peer) => peers[peer].Credential;
     public double RoundTripSeconds(uint peer) => peers[peer].Rtt;
@@ -118,7 +121,7 @@ public sealed class NetworkServer : IDisposable
         port.Pump(nowSeconds, Receive);
         if (disposed) return;
         foreach (var (address, entry) in challenges)
-            if (entry.Expires <= port.Now) challenges.Remove(address);
+            if (entry.Expires <= port.Now || address.Transport.IsClosed(address.Id)) challenges.Remove(address);
         foreach (var peer in peers.Values)
         {
             if (pendingScene.Contains(peer.Id)) SendScene(peer);
@@ -128,7 +131,7 @@ public sealed class NetworkServer : IDisposable
         expired.Clear();
     }
 
-    void Receive(IPEndPoint address, ReadOnlySpan<byte> data)
+    void Receive(PacketAddress address, ReadOnlySpan<byte> data)
     {
         var type = (Packet)data[4];
         endpoints.TryGetValue(address, out var current);
@@ -147,6 +150,8 @@ public sealed class NetworkServer : IDisposable
             current.Welcome();
             return;
         }
+        // A stream has one handshake. A new login must open a new socket.
+        if (current != null && address.Transport.IsStream) return;
         bool pending = challenges.TryGetValue(address, out var entry) && entry.Expires > port.Now;
         if (type == Packet.Hello)
         {
@@ -166,8 +171,13 @@ public sealed class NetworkServer : IDisposable
         if (resolve != null)
             foreach (var peer in peers.Values)
                 if (peer.Credential == credential) { Disconnect(peer.Id); break; }
-        if (disposed || peers.Count >= port.Options.MaxPeers) return;
+        if (disposed || peers.Count >= port.Options.MaxPeers)
+        {
+            address.Transport.Close(address.Id);
+            return;
+        }
         var link = new Peer(port, address, key, data, checked(++nextId), Dispatch);
+        address.Transport.Admit(address.Id);
         peers.Add(link.Id, link);
         endpoints.Add(address, link);
         link.Welcome();
@@ -184,6 +194,7 @@ public sealed class NetworkServer : IDisposable
         ready.Remove(id);
         pendingScene.Remove(id);
         if (notify) link.Send(Packet.Close, default);
+        link.Address.Transport.Close(link.Address.Id);
         link.Dispose();
         Disconnected?.Invoke(id);
     }

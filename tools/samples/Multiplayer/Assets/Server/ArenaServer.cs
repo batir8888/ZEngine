@@ -17,7 +17,12 @@ public sealed class ArenaServer : SystemBase
 
     protected override void OnCreate()
     {
-        _server = new NetworkServer(Protocol.Address, Protocol.Key, new NetworkOptions { MaxPeers = 8 });
+        var port = Protocol.Setting("ZENGINE_SAMPLE_WS_PORT");
+        var options = new NetworkOptions { MaxPeers = 8 };
+        if (port != null) options = options with { TimeoutSeconds = Protocol.BrowserTimeout };
+        _server = new NetworkServer(Protocol.Address, Protocol.Key, options);
+        if (port != null)
+            Debug.Log($"Arena WebSocket listening on {_server.ListenWebSocket(int.Parse(port))}");
         _replicas = new ReplicationServer(_server, World, Protocol.Schema());
         _server.Connected += Join;
         _server.Disconnected += peer =>

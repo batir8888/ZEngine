@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Net;
 using ZEngine;
@@ -27,8 +28,21 @@ public static class Protocol
 {
     public const ushort Move = 1;
     public const int CommandBytes = 11; // newest input tick followed by one to three button masks
+    // The browser's first frame with meshes can block network polling during shader compilation.
+    public const double BrowserTimeout = 90;
     public static IPEndPoint Address => new(IPAddress.Loopback, int.Parse(Environment.GetEnvironmentVariable("ZENGINE_SAMPLE_PORT") ?? "7777"));
-    public static byte[] Key => Convert.FromBase64String(Environment.GetEnvironmentVariable("ZENGINE_SAMPLE_KEY")
+    // Keep temporary credentials out of build artifacts, HTTP requests and browser history.
+    public static string? Setting(string name)
+    {
+#if ZENGINE_WEBGL
+        using var storage = System.Runtime.InteropServices.JavaScript.JSHost.GlobalThis.GetPropertyAsJSObject("sessionStorage");
+        return storage?.GetPropertyAsString(name);
+#else
+        return Environment.GetEnvironmentVariable(name);
+#endif
+    }
+
+    public static byte[] Key => Convert.FromBase64String(Setting("ZENGINE_SAMPLE_KEY")
         ?? throw new InvalidOperationException("Set ZENGINE_SAMPLE_KEY to 32 random bytes encoded in Base64."));
 
     public static ReplicationSchema Schema() => new ReplicationSchema(1).Register<Runner>(1, 16, (data, runner) =>

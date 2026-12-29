@@ -14,10 +14,10 @@ internal static class Handshake
     internal static byte[] CopyKey(ReadOnlySpan<byte> key) => key.Length == 32 ? key.ToArray() :
         throw new ArgumentException("Supply a random 32-byte session credential.", nameof(key));
 
-    internal static byte[] Hello(ulong credential, ReadOnlySpan<byte> key)
+    internal static byte[] Hello(ulong credential, ReadOnlySpan<byte> key, bool web = false)
     {
         byte[] data = new byte[Length];
-        "ZNE1"u8.CopyTo(data);
+        (web ? "ZNW1"u8 : "ZNE1"u8).CopyTo(data);
         WriteUInt64LittleEndian(data.AsSpan(5), credential);
         RandomNumberGenerator.Fill(data.AsSpan(13, 16));
         return Sign(Packet.Hello, data, key);

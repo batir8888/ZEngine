@@ -191,6 +191,77 @@ public sealed class ReplicationTests
     }
 
     [Fact]
+    public void WebSocketAndUdpShareAuthoritativeTicksOwnershipScenesAndReconnect()
+    {
+        using var g = new Game(new NetworkOptions { MaxPeers = 2 });
+        using var web = new NetworkClient(g.Server.ListenWebSocket(), new byte[32]);
+        using var world = new World("WebSocket");
+        using var replica = new ReplicationClient(web, world, Schema());
+        var em = world.EntityManager;
+
+        void Until(Func<bool> done)
+        {
+            long start = Environment.TickCount64;
+            while (!done() && Environment.TickCount64 - start < 15000)
+            {
+                g.Server.Update();
+                g.Client.Update();
+                web.Update();
+                g.Source.Publish(++g.Tick);
+                Thread.Sleep(1);
+            }
+            Assert.True(done(), $"Timeout at tick {g.Tick}, peers={g.Server.Peers.Count}, web={web.PeerId}");
+        }
+
+        Until(() => g.Client.IsConnected && web.IsConnected);
+        Assert.NotEqual(g.Client.PeerId, web.PeerId);
+        Assert.Equal(2, g.Server.Peers.Count);
+        var player = g.Host.CreateEntity(typeof(Health));
+        uint id = g.Source.Spawn(player, web.PeerId);
+        Until(() => g.Target.Count == 1 && replica.Count == 1);
+        Assert.Equal(g.Target.LastTick, replica.LastTick);
+        Assert.True(g.Target.TryGetEntity(id, out var native));
+        Assert.True(replica.TryGetEntity(id, out var browser));
+        Assert.Equal(web.PeerId, g.Local.GetComponentData<NetworkIdentity>(native).Owner);
+
+        int calls = 0;
+        g.Server.OnRpc(1, (peer, bytes) =>
+        {
+            calls++;
+            if (g.Source.IsOwner(peer, id)) g.Host.SetComponentData(player, new Health { Value = bytes.Span[0] });
+        }, 1);
+        Assert.True(web.SendRpc(1, [9], Delivery.Unreliable));
+        Assert.True(g.Client.SendRpc(1, [7]));
+        Until(() => calls == 2 && g.Local.GetComponentData<Health>(native).Value == 9 &&
+            em.GetComponentData<Health>(browser).Value == 9);
+        Assert.True(g.Source.TransferOwnership(id, g.Client.PeerId));
+        Until(() => em.GetComponentData<NetworkIdentity>(browser).Owner == g.Client.PeerId);
+
+        uint revision = 0;
+        web.SceneRequested += (scene, token) => { Assert.Equal(3, scene); revision = token; };
+        g.Client.SceneRequested += (_, token) => Assert.True(g.Client.ConfirmScene(token));
+        g.Server.ChangeScene(3);
+        Until(() => revision != 0 && g.Server.IsSceneReady(g.Client.PeerId) && g.Target.Count == 1);
+        Assert.False(g.Server.IsSceneReady(web.PeerId));
+        Assert.Equal(0, replica.Count);
+        Assert.True(web.ConfirmScene(revision));
+        Until(() => replica.Count == 1);
+        uint oldId = web.PeerId;
+        revision = 0;
+        web.Reconnect();
+        Assert.Equal(0, replica.Count);
+        Until(() => revision != 0);
+        Assert.NotEqual(oldId, web.PeerId);
+        Assert.True(web.ConfirmScene(revision));
+        Until(() => g.Server.Peers.Count == 2 && replica.Count == 1);
+        Assert.DoesNotContain(oldId, g.Server.Peers);
+        Assert.True(replica.TryGetEntity(id, out var fresh));
+        Assert.Equal(9, em.GetComponentData<Health>(fresh).Value);
+        Assert.True(g.Client.SendRpc(1, [6]));
+        Until(() => em.GetComponentData<Health>(fresh).Value == 6);
+    }
+
+    [Fact]
     public void FullReliableWindowResumesSpawnsAndVisibilityReentry()
     {
         const int count = 1300; // 19 transforms per packet, more than one 64-packet reliable window

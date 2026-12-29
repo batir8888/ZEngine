@@ -1,8 +1,10 @@
-"""Create a fresh Arena project and verify two native clients against a dedicated server."""
+"""Verify Arena with two native clients or a native player and a real browser (--web)."""
 
 import argparse
 import base64
 from contextlib import ExitStack
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
@@ -12,6 +14,7 @@ import secrets
 import socket
 import subprocess
 import sys
+from threading import Thread
 import time
 
 
@@ -45,10 +48,47 @@ def compare(server, clients):
     return result
 
 
+def browser_client(cleanup, directory, env, channel):
+    from playwright.sync_api import sync_playwright
+
+    class Handler(SimpleHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+    http = cleanup.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=directory)))
+    Thread(target=http.serve_forever, daemon=True).start()
+    cleanup.callback(http.shutdown)
+    playwright = cleanup.enter_context(sync_playwright())
+    browser = playwright.chromium.launch(channel=channel)
+    cleanup.callback(browser.close)
+    page = browser.new_page(viewport={"width": 640, "height": 360})
+    lines = []
+    page.on("console", lambda msg: lines.append(msg.text))
+    page.on("pageerror", lambda error: lines.append(str(error)))
+    # Initialize the origin without putting credentials in a URL or the published files.
+    origin = f"http://127.0.0.1:{http.server_port}"
+    page.route(origin + "/setup", lambda route: route.fulfill(content_type="text/html", body="<html></html>"))
+    page.goto(origin + "/setup")
+    page.evaluate("settings => Object.assign(sessionStorage, settings) && true", {
+        "ZENGINE_SAMPLE_WS": f"ws://127.0.0.1:{env['ZENGINE_SAMPLE_WS_PORT']}/",
+        "ZENGINE_SAMPLE_KEY": env["ZENGINE_SAMPLE_KEY"],
+        "ZENGINE_SAMPLE_AUTO": "1",
+    })
+    # Keep the network check independent of WebGPU availability in headless browsers.
+    page.goto(origin + "/?webgl", wait_until="domcontentloaded")
+
+    def logs():
+        page.wait_for_timeout(100)
+        return "\n".join(lines)
+    return logs
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path, help="New directory for the sample and its logs")
     parser.add_argument("--cli", default="zengine", help="Path to the ZEngine CLI")
+    parser.add_argument("--web", action="store_true", help="Build Web and use Playwright for the second client")
+    parser.add_argument("--channel", help="Playwright Chromium channel, e.g. msedge")
     parser.add_argument("--startup-timeout", type=int, default=300, help="Seconds per player, including the first frame")
     args = parser.parse_args()
     if args.startup_timeout <= 0:
@@ -80,6 +120,13 @@ def main():
         env["ZENGINE_SAMPLE_PORT"] = str(probe.getsockname()[1])
     env["ZENGINE_SAMPLE_KEY"] = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
     env["ZENGINE_SAMPLE_AUTO"] = "1"
+    env.pop("ZENGINE_SAMPLE_WS_PORT", None)
+    if args.web:
+        web_dir = project / "Temp" / "Web"
+        run("-p", str(project), "build", "--target", "web", "--out", str(web_dir))
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            env["ZENGINE_SAMPLE_WS_PORT"] = str(probe.getsockname()[1])
     prefix = "arena-" + secrets.token_hex(4)
 
     def session(role, *command):
@@ -98,21 +145,26 @@ def main():
                 raise RuntimeError(f"{role}: {entry['message']}")
         return "\n".join(entry["message"] for entry in data["entries"])
 
-    print(f"Sessions: {prefix}-server, {prefix}-one, {prefix}-two. Logs: {project / 'Logs'}", flush=True)
+    roles = ("server", "one") if args.web else ("server", "one", "two")
+    sessions = ", ".join(f"{prefix}-{role}" for role in roles)
+    print(f"Sessions: {sessions}. Logs: {project / 'Logs'}", flush=True)
     with ExitStack() as cleanup:
-        for role in ("server", "one", "two"):
+        for role in roles:
             flags = ("--server", "--tickrate", "60") if role == "server" else ("--headless", "--size", "640x360")
             # A startup timeout can leave the player running under the requested session name.
             cleanup.callback(stop, role)
             session(role, "--timeout", str(args.startup_timeout), "run", "--remote", "--no-compile", *flags)
-        deadline = time.monotonic() + 15
+        second = browser_client(cleanup, web_dir, env, args.channel) if args.web else lambda: logs("two")
+        deadline = time.monotonic() + (args.startup_timeout if args.web else 15)
         while time.monotonic() < deadline:
-            matches = compare(logs("server"), [logs("one"), logs("two")])
+            matches = compare(logs("server"), [logs("one"), second()])
             if matches:
                 print(*matches, sep="\n")
                 return
             time.sleep(0.25)
-        raise RuntimeError("Missing joins, mutual visibility or matching movement. Check the three session logs.")
+        if args.web:
+            print(second()[-3000:], file=sys.stderr)
+        raise RuntimeError("Missing joins, mutual visibility or matching movement. Check the session logs.")
 
 
 if __name__ == "__main__":
