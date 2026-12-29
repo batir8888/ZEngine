@@ -27,6 +27,7 @@ const fn u(key: &'static str, title: &'static str, flag: fn(&mut EditorApp) -> &
 pub const WINDOWS: &[WindowEntry] = &[
     w("Scene", "Scene", |a| &mut a.show.scene),
     w("Game", "Game", |a| &mut a.show.game),
+    w("Multiplayer Play Mode", "Multiplayer Play Mode", |a| &mut a.multiplayer.open),
     w("Hierarchy", "Hierarchy", |a| &mut a.show.hierarchy),
     w("Inspector", "Inspector", |a| &mut a.show.inspector),
     w("Project", "Project", |a| &mut a.show.project),

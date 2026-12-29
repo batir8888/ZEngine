@@ -9,7 +9,7 @@ namespace ZEngine.Networking;
 // Publish once per snapshot, after the simulation. Lifecycle is ordered and reliable. Each delta contains
 // absolute values for all changes since the recipient's last ACK, including removals and reversions. This
 // needs one timestamp per visible (peer, entity) pair, regardless of RTT, loss or time spent disconnected.
-public sealed class ReplicationServer : IDisposable
+public sealed partial class ReplicationServer : IDisposable
 {
     sealed class Replica(Entity entity, NetworkIdentity identity, ReplicationSchema schema)
     {

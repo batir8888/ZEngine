@@ -69,11 +69,14 @@ def browser_client(cleanup, directory, env, channel):
     origin = f"http://127.0.0.1:{http.server_port}"
     page.route(origin + "/setup", lambda route: route.fulfill(content_type="text/html", body="<html></html>"))
     page.goto(origin + "/setup")
-    page.evaluate("settings => Object.assign(sessionStorage, settings) && true", {
+    settings = {
         "ZENGINE_SAMPLE_WS": f"ws://127.0.0.1:{env['ZENGINE_SAMPLE_WS_PORT']}/",
         "ZENGINE_SAMPLE_KEY": env["ZENGINE_SAMPLE_KEY"],
         "ZENGINE_SAMPLE_AUTO": "1",
-    })
+    }
+    if env.get("ZENGINE_SAMPLE_MODE") == "peer":
+        settings["ZENGINE_SAMPLE_MODE"] = "peer"
+    page.evaluate("settings => Object.assign(sessionStorage, settings) && true", settings)
     # Keep the network check independent of WebGPU availability in headless browsers.
     page.goto(origin + "/?webgl", wait_until="domcontentloaded")
 
@@ -88,6 +91,7 @@ def main():
     parser.add_argument("project", type=Path, help="New directory for the sample and its logs")
     parser.add_argument("--cli", default="zengine", help="Path to the ZEngine CLI")
     parser.add_argument("--web", action="store_true", help="Build Web and use Playwright for the second client")
+    parser.add_argument("--peer-hosted", action="store_true", help="Use matchmaking and a player-hosted simulation")
     parser.add_argument("--channel", help="Playwright Chromium channel, e.g. msedge")
     parser.add_argument("--startup-timeout", type=int, default=300, help="Seconds per player, including the first frame")
     args = parser.parse_args()
@@ -96,7 +100,8 @@ def main():
     project = args.project.absolute()
     project.mkdir(parents=True, exist_ok=False)
     env = os.environ.copy()
-    for name in ("ZENGINE_PROJECT", "ZENGINE_SESSION"):
+    for name in ("ZENGINE_PROJECT", "ZENGINE_SESSION", "ZENGINE_MULTIPLAYER_MODE", "ZENGINE_SAMPLE_MODE",
+                 "ZENGINE_SAMPLE_WS", "ZENGINE_SAMPLE_IP", "ZENGINE_SAMPLE_RELAY"):
         env.pop(name, None)
 
     def run(*command):
@@ -121,12 +126,19 @@ def main():
     env["ZENGINE_SAMPLE_KEY"] = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
     env["ZENGINE_SAMPLE_AUTO"] = "1"
     env.pop("ZENGINE_SAMPLE_WS_PORT", None)
+    if args.peer_hosted:
+        env["ZENGINE_SAMPLE_MODE"] = "peer"
+        with socket.socket() as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            tcp.bind(("127.0.0.1", 0))
+            udp.bind(tcp.getsockname())
+            env["ZENGINE_SAMPLE_PORT"] = env["ZENGINE_SAMPLE_WS_PORT"] = str(tcp.getsockname()[1])
     if args.web:
         web_dir = project / "Temp" / "Web"
         run("-p", str(project), "build", "--target", "web", "--out", str(web_dir))
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            env["ZENGINE_SAMPLE_WS_PORT"] = str(probe.getsockname()[1])
+        if not args.peer_hosted:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                env["ZENGINE_SAMPLE_WS_PORT"] = str(probe.getsockname()[1])
     prefix = "arena-" + secrets.token_hex(4)
 
     def session(role, *command):
@@ -157,8 +169,16 @@ def main():
         second = browser_client(cleanup, web_dir, env, args.channel) if args.web else lambda: logs("two")
         deadline = time.monotonic() + (args.startup_timeout if args.web else 15)
         while time.monotonic() < deadline:
-            matches = compare(logs("server"), [logs("one"), second()])
+            clients = [logs("one"), second()]
+            authority = logs("server")
+            if args.peer_hosted:
+                authority = next((log for log in clients if "Arena host peer=" in log), "")
+            matches = compare(authority, clients)
             if matches:
+                if args.peer_hosted:
+                    if args.web and "route=Relay" not in clients[1]:
+                        raise RuntimeError("The browser did not use the relay")
+                    print("Matched by the coordinator. Authority runs on a player.")
                 print(*matches, sep="\n")
                 return
             time.sleep(0.25)

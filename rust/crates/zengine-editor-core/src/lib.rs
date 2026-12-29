@@ -104,6 +104,7 @@ pub mod edit;
 pub mod hooks;
 pub mod layouts;
 pub mod menus;
+mod multiplayer;
 pub mod panels;
 pub mod progress;
 pub mod remote;

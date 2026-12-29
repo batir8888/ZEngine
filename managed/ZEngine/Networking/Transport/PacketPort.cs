@@ -65,7 +65,7 @@ internal sealed class PacketPort : IDisposable
     internal double Elapsed => Stopwatch.GetElapsedTime(start).TotalSeconds;
     internal IPEndPoint Local => ((UdpPort)primary).Local;
 
-    internal PacketPort(IPEndPoint? local, NetworkOptions? options)
+    internal PacketPort(IPEndPoint? local, NetworkOptions? options, PacketTransport? transport = null)
     {
         Options = options ?? new();
         if (Options.MaxPeers is < 1 or > 4096 || Options.MaxDatagramsPerUpdate is < 1 or > 65536 ||
@@ -74,11 +74,13 @@ internal sealed class PacketPort : IDisposable
             !(Options.PacketLoss is >= 0 and <= 1))
             throw new ArgumentOutOfRangeException(nameof(options));
         random = new System.Random(Options.RandomSeed);
-        primary = local == null ? new WebSocketPort(Options) : new UdpPort(local);
+        primary = transport ?? (local == null ? new WebSocketPort(Options) : new UdpPort(local));
     }
 
     internal PacketAddress Remote(IPEndPoint endpoint) => new(primary, endpoint);
     internal PacketAddress Connect(Uri uri) => ((WebSocketPort)primary).Connect(uri);
+    internal void AttachRelay(RelayPort relay) => secondary = relay;
+    internal UdpPort Udp => (UdpPort)primary;
 
     internal Uri ListenWebSocket(int port)
     {

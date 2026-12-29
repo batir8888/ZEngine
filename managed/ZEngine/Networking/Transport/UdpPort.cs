@@ -10,6 +10,7 @@ internal sealed class UdpPort : PacketTransport
     EndPoint sender;
     readonly byte[] receive = new byte[1201];
     internal IPEndPoint Local => (IPEndPoint)socket.LocalEndPoint!;
+    internal Action<IPEndPoint, ReadOnlySpan<byte>>? OnProbe;
 
     internal UdpPort(IPEndPoint local)
     {
@@ -41,6 +42,8 @@ internal sealed class UdpPort : PacketTransport
         try
         {
             int size = socket.ReceiveFrom(receive, SocketFlags.None, ref sender);
+            if (size == 20 && OnProbe != null && receive.AsSpan(0, 4).SequenceEqual("ZNP1"u8))
+                OnProbe((IPEndPoint)sender, receive.AsSpan(4, 16));
             source = new PacketAddress(this, sender);
             packet = receive.AsMemory(0, size);
             return true;

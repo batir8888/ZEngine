@@ -485,6 +485,82 @@ fn script_commands_in_a_running_editor() {
 // ------------------------------------------------------------------------------------------------ a running game
 
 #[test]
+fn multiplayer_group_owns_only_its_virtual_players() {
+    if !available("multiplayer_group") {
+        return;
+    }
+    if !editor_exe().with_file_name(format!("zengine-player{}", std::env::consts::EXE_SUFFIX)).is_file() {
+        skip_or_fail("multiplayer_group: build zengine-player first");
+        return;
+    }
+    let _one = EDITOR.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Arena");
+    let (code, env) = zengine(tmp.path(), &["project", "new", root.to_str().unwrap(), "--multiplayer"]);
+    assert_eq!(code, 0, "{env}");
+    let _guard = Guard(root.clone());
+    let run = |args: &[&str]| {
+        let (code, env) = zengine(&root, args);
+        assert_eq!(code, 0, "{args:?} {env}");
+        env["data"].clone()
+    };
+    run(&["editor", "start", "--headless", "--wait", "--timeout", "300"]);
+    struct Group<'a>(&'a Path);
+    impl Drop for Group<'_> {
+        fn drop(&mut self) {
+            let _ = zengine(self.0, &["multiplayer", "stop"]);
+        }
+    }
+    let guard = Group(&root);
+    run(&["editor", "command", "window:Multiplayer Play Mode"]);
+    assert_eq!(run(&["multiplayer", "status"])["running"], false);
+    let data =
+        run(&["multiplayer", "start", "--players", "2", "--headless", "--peer-hosted", "--wait", "--timeout", "300"]);
+    let group = data["instances"].as_array().unwrap();
+    assert_eq!(group.len(), 3);
+    assert_eq!(group[0]["role"], "coordinator");
+    assert_ne!(group[1]["session"], group[2]["session"]);
+    assert!(data["port"].as_u64().unwrap() > 0);
+    assert!(group.iter().all(|i| i["running"] == true));
+    assert_ne!(zengine(&root, &["multiplayer", "start"]).0, 0);
+    // The player that connected first is the host, irrespective of process launch order.
+    let log = |i: usize| std::fs::read_to_string(group[i]["log"].as_str().unwrap()).unwrap_or_default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let host = loop {
+        let both = [log(1), log(2)];
+        if both.iter().all(|l| l.contains("Arena local peer=") && l.contains("Arena remote peer="))
+            && let Some(i) = both.iter().position(|l| l.contains("Arena host peer="))
+        {
+            break i + 1;
+        }
+        assert!(std::time::Instant::now() < deadline, "No shared world: {both:?}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let survivor = 3 - host;
+    let data = run(&["multiplayer", "stop", "--index", &host.to_string()]);
+    assert_eq!(data["instances"][host]["running"], false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let text = log(survivor);
+        if text.contains("Arena restored peer=")
+            && text.contains("Arena host peer=")
+            && text.matches("Arena local peer=").count() >= 2
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "No host migration: {text}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    for i in [0, survivor] {
+        let status = run(&["--session", group[i]["session"].as_str().unwrap(), "player", "status"]);
+        assert_eq!(status["pid"], group[i]["pid"]);
+    }
+    assert_eq!(run(&["multiplayer", "stop"])["running"], false);
+    drop(guard);
+    run(&["editor", "stop"]);
+}
+
+#[test]
 fn game_control_server() {
     if !available("game_control_server") {
         return;

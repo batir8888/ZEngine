@@ -33,23 +33,40 @@ public sealed class NetworkClient : IDisposable
     internal event Action<ReadOnlyMemory<byte>>? ReplicaReceived;
 
     public NetworkClient(IPEndPoint remote, ReadOnlySpan<byte> key, NetworkOptions? options = null, ulong credentialId = 0)
+        : this(remote, key, options, credentialId, null) { }
+
+    internal NetworkClient(IPEndPoint remote, ReadOnlySpan<byte> key, NetworkOptions? options, ulong credentialId, UdpPort? udp)
     {
         if (remote.Port == 0) throw new ArgumentOutOfRangeException(nameof(remote));
         this.key = Handshake.CopyKey(key);
         credential = credentialId;
         hello = Handshake.Hello(credential, this.key);
         port = new PacketPort(new IPEndPoint(remote.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
-            ? IPAddress.Any : IPAddress.IPv6Any, 0), options);
+            ? IPAddress.Any : IPAddress.IPv6Any, 0), options, udp);
         this.remote = port.Remote(new IPEndPoint(remote.Address, remote.Port));
     }
 
-    /// <summary>Connect asynchronously with WSS. Plain WS is only available on loopback.</summary>
-    public NetworkClient(Uri remote, ReadOnlySpan<byte> key, NetworkOptions? options = null, ulong credentialId = 0)
+    internal NetworkClient(RelayPort relay, uint host, byte[] key, NetworkOptions options, uint id)
+    {
+        this.key = Handshake.CopyKey(key);
+        credential = id;
+        hello = Handshake.Hello(id, this.key, web: true);
+        port = new PacketPort(null, options, relay);
+        remote = new PacketAddress(relay, host);
+    }
+
+    internal static void ValidateUri(Uri remote)
     {
         ArgumentNullException.ThrowIfNull(remote);
         if (!remote.IsAbsoluteUri || !(remote.Scheme == "wss" || remote.Scheme == "ws" && remote.IsLoopback)
             || remote.UserInfo.Length != 0 || remote.Fragment.Length != 0 || remote.Port == 0)
             throw new ArgumentException("Expected a wss:// URL or a loopback ws:// URL.", nameof(remote));
+    }
+
+    /// <summary>Connect asynchronously with WSS. Plain WS is only available on loopback.</summary>
+    public NetworkClient(Uri remote, ReadOnlySpan<byte> key, NetworkOptions? options = null, ulong credentialId = 0)
+    {
+        ValidateUri(remote);
         webUri = remote;
         this.key = Handshake.CopyKey(key);
         credential = credentialId;
@@ -148,7 +165,7 @@ public sealed class NetworkClient : IDisposable
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         Disconnect();
-        hello = Handshake.Hello(credential, key, webUri != null);
+        hello = Handshake.Hello(credential, key, remote.Transport.IsStream);
         if (webUri != null) remote = port.Connect(webUri);
         started = -1;
         nextHello = 0;

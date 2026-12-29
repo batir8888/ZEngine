@@ -104,6 +104,7 @@ impl EditorApp {
         let arg = |p: &str| c.strip_prefix(p).map(str::to_string);
         match c {
             "play" => self.enter_play(),
+            "window:Multiplayer Play Mode" => return self.open_window("Multiplayer Play Mode"),
             "stop" => self.exit_play(),
             "undo" => self.do_undo(),
             "redo" => self.do_redo(),

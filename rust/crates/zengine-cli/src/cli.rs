@@ -124,6 +124,9 @@ pub enum Cmd {
     /// Play Mode of the running editor
     #[command(subcommand)]
     Play(PlayCmd),
+    /// Multiplayer Play Mode of the running editor
+    #[command(subcommand)]
+    Multiplayer(MultiplayerCmd),
     /// The game started with `zengine run --remote`: status, log, screenshots, pause, step, stop
     #[command(subcommand)]
     Player(PlayerCmd),
@@ -184,6 +187,7 @@ impl Cmd {
             Cmd::Run(_) => ("run", None),
             Cmd::Editor(e) => ("editor", Some(e.name())),
             Cmd::Play(c) => ("play", Some(c.name())),
+            Cmd::Multiplayer(c) => ("multiplayer", Some(c.name())),
             Cmd::Player(c) => ("player", Some(c.name())),
             Cmd::Profile(c) => ("profile", Some(c.name())),
             Cmd::Agent(c) => ("agent", Some(c.name())),
@@ -713,6 +717,44 @@ impl PlayCmd {
             PlayCmd::Resume => "resume",
             PlayCmd::Step { .. } => "step",
             PlayCmd::Status => "status",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MultiplayerCmd {
+    /// Compile both roles and start a local server and 1-8 virtual players
+    Start {
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
+        players: u8,
+        /// Run clients without windows
+        #[arg(long)]
+        headless: bool,
+        /// Use the server as a match service and elect a player host (requires game support)
+        #[arg(long)]
+        peer_hosted: bool,
+        /// Game port (0 selects a free port)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Wait until every process has completed its first frame
+        #[arg(long)]
+        wait: bool,
+    },
+    /// List the group's roles, session names, processes and logs
+    Status,
+    /// Stop the whole group or just one virtual player (1-based)
+    Stop {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
+        index: Option<u8>,
+    },
+}
+
+impl MultiplayerCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Start { .. } => "start",
+            Self::Status => "status",
+            Self::Stop { .. } => "stop",
         }
     }
 }

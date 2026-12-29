@@ -78,6 +78,7 @@ fn dispatch(cli: &Cli, out: &Out) -> CliResult<Report> {
         Cmd::Run(r) => batch::run_player(g, r, out),
         Cmd::Editor(e) => live::editor(g, e, out),
         Cmd::Play(c) => live::play(g, c),
+        Cmd::Multiplayer(c) => live::multiplayer(g, c),
         Cmd::Player(c) => live::player(g, c, out),
         Cmd::Profile(c) => live::profile(g, c),
         Cmd::Agent(c) => live::agent(g, c),

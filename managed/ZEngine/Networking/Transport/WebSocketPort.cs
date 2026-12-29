@@ -13,7 +13,7 @@ namespace ZEngine.Networking;
 
 // Each binary WebSocket message carries one complete game packet. I/O never calls game code.
 // Only Poll/TryRead touch the routing table and dispatch messages on the simulation thread.
-internal sealed class WebSocketPort(NetworkOptions options) : PacketTransport
+internal sealed class WebSocketPort(NetworkOptions options, int maxBytes = 1200) : PacketTransport
 {
     readonly Queue<Connection> connections = new();
     TcpListener? listener;
@@ -31,7 +31,7 @@ internal sealed class WebSocketPort(NetworkOptions options) : PacketTransport
 
     internal PacketAddress Connect(Uri uri)
     {
-        var connection = new Connection();
+        var connection = new Connection(maxBytes);
         connections.Enqueue(connection);
         connection.Start(uri, null, previousClose);
         return new PacketAddress(this, connection);
@@ -42,7 +42,8 @@ internal sealed class WebSocketPort(NetworkOptions options) : PacketTransport
         for (int i = connections.Count; i > 0; i--)
         {
             var link = connections.Dequeue();
-            if (link.Closed || (!link.Admitted && Stopwatch.GetElapsedTime(link.Started).TotalSeconds >= options.TimeoutSeconds))
+            if ((link.Closed && (link.Closing || !link.Incoming.Reader.TryPeek(out _))) ||
+                (!link.Admitted && Stopwatch.GetElapsedTime(link.Started).TotalSeconds >= options.TimeoutSeconds))
                 link.Dispose();
             else connections.Enqueue(link);
         }
@@ -53,7 +54,7 @@ internal sealed class WebSocketPort(NetworkOptions options) : PacketTransport
             TcpClient client;
             try { client = listener.AcceptTcpClient(); }
             catch (SocketException e) when (e.SocketErrorCode is SocketError.WouldBlock or SocketError.ConnectionReset) { break; }
-            var link = new Connection();
+            var link = new Connection(maxBytes);
             connections.Enqueue(link);
             link.Start(null, client, Task.CompletedTask);
         }
@@ -65,7 +66,7 @@ internal sealed class WebSocketPort(NetworkOptions options) : PacketTransport
         {
             var link = connections.Dequeue();
             connections.Enqueue(link);
-            if (link.Closed || link.Closing || !link.Incoming.Reader.TryRead(out var bytes)) continue;
+            if (link.Closing || !link.Incoming.Reader.TryRead(out var bytes)) continue;
             source = new PacketAddress(this, link);
             packet = bytes;
             return true;
@@ -97,7 +98,7 @@ internal sealed class WebSocketPort(NetworkOptions options) : PacketTransport
         while (connections.TryDequeue(out var link)) link.Dispose();
     }
 
-    sealed class Connection : IDisposable
+    sealed class Connection(int limit) : IDisposable
     {
         internal readonly long Started = Stopwatch.GetTimestamp();
         internal bool Admitted;
@@ -163,13 +164,13 @@ internal sealed class WebSocketPort(NetworkOptions options) : PacketTransport
 
         async Task Receive(WebSocket socket)
         {
-            var buffer = new byte[1201];
+            var buffer = new byte[limit + 1];
             int used = 0;
             while (!Closed)
             {
                 var part = await socket.ReceiveAsync(buffer.AsMemory(used), stop.Token).ConfigureAwait(false);
                 used += part.Count;
-                if (part.MessageType != WebSocketMessageType.Binary || used > 1200) return;
+                if (part.MessageType != WebSocketMessageType.Binary || used > limit) return;
                 if (!part.EndOfMessage) continue;
                 await Incoming.Writer.WriteAsync(buffer[..used], stop.Token).ConfigureAwait(false);
                 used = 0;

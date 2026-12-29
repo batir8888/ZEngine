@@ -156,6 +156,26 @@ pub const METHODS: &[Method] = &[
     ),
     m!("play.status", Editor, false, "Whether the editor plays, is paused, and since when", []),
     m!(
+        "multiplayer.start",
+        Editor,
+        false,
+        "Start a Multiplayer Play Mode group",
+        [
+            opt("players", "integer", "Number of clients (1-8, default 2)"),
+            opt("headless", "boolean", "Run clients without windows"),
+            opt("peerHosted", "boolean", "Use a player as host"),
+            opt("port", "integer", "Game port (0 selects a free port)")
+        ]
+    ),
+    m!("multiplayer.status", Editor, false, "List Multiplayer Play Mode instances", []),
+    m!(
+        "multiplayer.stop",
+        Editor,
+        false,
+        "Stop one virtual player or the whole group",
+        [opt("player", "integer", "Virtual player number (1-based)")]
+    ),
+    m!(
         "profile.capture",
         Editor,
         false,

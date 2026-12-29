@@ -399,6 +399,7 @@ impl EditorApp {
             menu::menu_item_toggle("Scene", s.as_deref(), &mut self.show.scene, true);
             let s = st(self, "Window/Game");
             menu::menu_item_toggle("Game", s.as_deref(), &mut self.show.game, true);
+            menu::menu_item_toggle("Multiplayer Play Mode", None, &mut self.multiplayer.open, true);
             let s = st(self, "Window/Animation");
             menu::menu_item_toggle("Animation", s.as_deref(), &mut self.show.animation, true);
             menu::menu_item_toggle("Animator", None, &mut self.show.animator, true);

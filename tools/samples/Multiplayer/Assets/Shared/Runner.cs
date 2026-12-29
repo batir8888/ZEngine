@@ -12,6 +12,7 @@ public struct Runner : IComponentData
 {
     public float2 Position;
     public ulong Ack;
+    public int Score;
 
     // Both sides use one fixed simulation step for each input. A diagonal move has the same speed.
     public static Runner Step(Runner runner, byte buttons)
@@ -30,7 +31,11 @@ public static class Protocol
     public const int CommandBytes = 11; // newest input tick followed by one to three button masks
     // The browser's first frame with meshes can block network polling during shader compilation.
     public const double BrowserTimeout = 90;
-    public static IPEndPoint Address => new(IPAddress.Loopback, int.Parse(Environment.GetEnvironmentVariable("ZENGINE_SAMPLE_PORT") ?? "7777"));
+    public const uint Version = 2;
+    public static bool PeerHosted => MultiplayerPlayMode.Active ? MultiplayerPlayMode.PeerHosted :
+        Setting("ZENGINE_SAMPLE_MODE") == "peer";
+    public static IPEndPoint Address => MultiplayerPlayMode.Active ? MultiplayerPlayMode.Address :
+        new(IPAddress.Parse(Setting("ZENGINE_SAMPLE_IP") ?? "127.0.0.1"), int.Parse(Setting("ZENGINE_SAMPLE_PORT") ?? "7777"));
     // Keep temporary credentials out of build artifacts, HTTP requests and browser history.
     public static string? Setting(string name)
     {
@@ -42,17 +47,19 @@ public static class Protocol
 #endif
     }
 
-    public static byte[] Key => Convert.FromBase64String(Setting("ZENGINE_SAMPLE_KEY")
+    public static byte[] Key => MultiplayerPlayMode.Active ? MultiplayerPlayMode.Key : Convert.FromBase64String(Setting("ZENGINE_SAMPLE_KEY")
         ?? throw new InvalidOperationException("Set ZENGINE_SAMPLE_KEY to 32 random bytes encoded in Base64."));
 
-    public static ReplicationSchema Schema() => new ReplicationSchema(1).Register<Runner>(1, 16, (data, runner) =>
+    public static ReplicationSchema Schema() => new ReplicationSchema(Version).Register<Runner>(1, 20, (data, runner) =>
     {
         WriteSingleLittleEndian(data, runner.Position.x);
         WriteSingleLittleEndian(data[4..], runner.Position.y);
         WriteUInt64LittleEndian(data[8..], runner.Ack);
+        WriteInt32LittleEndian(data[16..], runner.Score);
     }, data => new Runner
     {
         Position = new float2(ReadSingleLittleEndian(data), ReadSingleLittleEndian(data[4..])),
-        Ack = ReadUInt64LittleEndian(data[8..])
+        Ack = ReadUInt64LittleEndian(data[8..]),
+        Score = ReadInt32LittleEndian(data[16..])
     });
 }

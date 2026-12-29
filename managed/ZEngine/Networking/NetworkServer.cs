@@ -10,6 +10,7 @@ namespace ZEngine.Networking;
 public sealed class NetworkServer : IDisposable
 {
     readonly PacketPort port;
+    readonly bool lobbyIds;
     readonly byte[]? groupKey;
     readonly Func<ulong, byte[]?>? resolve;
     readonly Dictionary<PacketAddress, (byte[] Challenge, double Expires)> challenges = new();
@@ -47,6 +48,17 @@ public sealed class NetworkServer : IDisposable
 
     /// <summary>Listen on loopback TCP (0 selects a free port). Terminate public WSS at a local TLS proxy.</summary>
     public Uri ListenWebSocket(int port = 0) => this.port.ListenWebSocket(port);
+
+    internal NetworkServer(RelayPort relay, IPEndPoint local, Func<ulong, byte[]?> resolveCredential, NetworkOptions options)
+        : this(local, resolveCredential, options)
+    {
+        lobbyIds = true;
+        port.AttachRelay(relay);
+    }
+
+    internal UdpPort Udp => port.Udp;
+    internal (uint Revision, int Index) Scene => (sceneRevision, sceneIndex);
+    internal void RestoreScene(uint revision, int index) => (sceneRevision, sceneIndex) = (revision, index);
 
     public ulong CredentialId(uint peer) => peers[peer].Credential;
     public double RoundTripSeconds(uint peer) => peers[peer].Rtt;
@@ -142,6 +154,8 @@ public sealed class NetworkServer : IDisposable
         }
         if (data.Length != Handshake.Length) return;
         ulong credential = ReadUInt64LittleEndian(data[5..]);
+        if (lobbyIds && (credential is 0 or > uint.MaxValue ||
+            (address.Transport is RelayPort && (uint)address.Id != credential))) return;
         if (groupKey != null && credential != 0) return;
         byte[]? key = groupKey ?? resolve!(credential);
         if (key == null || !Handshake.Verify(data, key)) return;
@@ -151,7 +165,7 @@ public sealed class NetworkServer : IDisposable
             return;
         }
         // A stream has one handshake. A new login must open a new socket.
-        if (current != null && address.Transport.IsStream) return;
+        if (current != null && address.Transport is WebSocketPort) return;
         bool pending = challenges.TryGetValue(address, out var entry) && entry.Expires > port.Now;
         if (type == Packet.Hello)
         {
@@ -176,7 +190,7 @@ public sealed class NetworkServer : IDisposable
             address.Transport.Close(address.Id);
             return;
         }
-        var link = new Peer(port, address, key, data, checked(++nextId), Dispatch);
+        var link = new Peer(port, address, key, data, lobbyIds ? (uint)credential : checked(++nextId), Dispatch);
         address.Transport.Admit(address.Id);
         peers.Add(link.Id, link);
         endpoints.Add(address, link);

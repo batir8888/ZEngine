@@ -268,6 +268,7 @@ fn create_project(root: &Path, name: &str, demo: bool, multiplayer: bool) -> boo
         for (path, code) in [
             sample!("Shared/Arena.Shared.asmdef"),
             sample!("Shared/Runner.cs"),
+            sample!("Shared/ArenaSimulation.cs"),
             sample!("Client/Arena.Client.asmdef"),
             sample!("Client/ArenaClient.cs"),
             sample!("Server/Arena.Server.asmdef"),

@@ -712,6 +712,7 @@ impl EditorApp {
                 Ok(Report::new(json!({"selection": self.selected_objects()}))
                     .human(format!("{} object(s) selected", ids.len())))
             }
+            "multiplayer.start" | "multiplayer.stop" | "multiplayer.status" => self.multiplayer_command(name, p),
             "play.start" => {
                 if !self.editing() {
                     return Ok(

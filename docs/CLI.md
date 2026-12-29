@@ -250,6 +250,8 @@ zengine cmd run level.spawn --arg count=3 --arg start=1,0,0
 | `scene shard [--scene S] [--no-prune]` / `scene merge-shards [--scene S] [--no-save] [--dry-run]` | `scene.shard` / `scene.merge_shards` | разделить сцену на шарды подкорней (`<scene>.d/`) или собрать обратно с проверкой уникальности ID |
 | `agent register/heartbeat/unregister/list/events` | `agent.*` / `events.poll` | реестр активных агентов и поток событий изменений рабочей области (работает вне главного потока) |
 | `lease acquire/renew/release/list` | `lease.*` | TTL-блокировки областей (`scene:<path>[#<obj>]`, `asset:<path>`, `settings[:<key>]`, `scripts`) |
+| `multiplayer start [--players 1..8] [--headless] [--peer-hosted] [--port N] [--wait]` | `multiplayer.start` | [Группа виртуальных игроков](MULTIPLAYER.md) с отдельным сервером или координатором. Сцена должна быть сохранена. |
+| `multiplayer status` / `stop [--index N]` | `multiplayer.status` / `multiplayer.stop` | Процессы и сессии группы. Остановка по номеру игрока от 1 или всей группы без флага. |
 | `play start` / `stop` / `pause` / `resume` / `step [N]` / `status` | `play.*` | Play Mode; `play start` при ошибках компиляции — `COMPILE_ERRORS` |
 | `profile capture [--frames N] [--out CSV]` | `profile.capture` | выборки профайлера (CSV); работает в редакторе и с `--game` в плеере (плеер возвращает текущие выборки сразу) |
 | `profile trace --out JSON` | `profile.trace` | экспорт последних CPU- и GPU-пролётов в формат Chrome Trace / Perfetto JSON (редактор и `--game`) |

@@ -733,6 +733,51 @@ pub fn player(g: &Global, c: &PlayerCmd, out: &Out) -> CliResult<Report> {
 
 // ------------------------------------------------------------------------------------------------ play, profile
 
+pub fn multiplayer(g: &Global, c: &crate::cli::MultiplayerCmd) -> CliResult<Report> {
+    use crate::cli::MultiplayerCmd::*;
+    let root = project::find(g.project.as_deref())?;
+    let cl = client(g, &root)?;
+    match c {
+        Status => cl.call("multiplayer.status", json!({})),
+        Stop { index } => cl.call("multiplayer.stop", json!({"player":index})),
+        Start { players, headless, peer_hosted, port, wait } => {
+            let result = cl.call(
+                "multiplayer.start",
+                json!({
+                    "players": players, "headless": headless, "peerHosted": peer_hosted, "port":port
+                }),
+            )?;
+            if !wait {
+                return Ok(result);
+            }
+            let deadline = Instant::now() + wait_timeout(g, 120);
+            for entry in result.data["instances"].as_array().into_iter().flatten() {
+                let session = entry["session"].as_str().unwrap_or_default();
+                let pid = entry["pid"].as_u64().unwrap_or_default() as u32;
+                loop {
+                    if !discovery::process_alive(pid) {
+                        return err(Kind::RunFailed, format!("{session} exited during startup. See {}", entry["log"]));
+                    }
+                    if let Some(client) = Client::find_session(&root, "player", Some(session), Duration::from_secs(2))
+                        && client.discovery.pid == pid
+                        && client.call("player.status", json!({})).is_ok_and(|s| s.data["ready"] == true)
+                    {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return err(
+                            Kind::Timeout,
+                            format!("Still waiting for {session}. Check multiplayer status or use multiplayer stop"),
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            cl.call("multiplayer.status", json!({}))
+        }
+    }
+}
+
 pub fn play(g: &Global, c: &PlayCmd) -> CliResult<Report> {
     let cl = client(g, &project::find(g.project.as_deref())?)?;
     match c {

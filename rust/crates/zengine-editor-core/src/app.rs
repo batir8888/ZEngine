@@ -545,6 +545,7 @@ pub fn defer(f: impl FnOnce(&mut EditorApp) + 'static) {
 
 /// The editor (C++ `EditorApp`). See the crate docs for the panel API.
 pub struct EditorApp {
+    pub(crate) multiplayer: crate::multiplayer::State,
     pub engine: Rc<Engine>,
     pub window: Option<Window>,
     pub renderer: Option<Renderer>,
@@ -827,6 +828,7 @@ impl EditorApp {
             progress: None,
             exe_dir,
             project_root: PathBuf::new(),
+            multiplayer: Default::default(),
             has_project: false,
             project_lock: ProjectLock::new(),
             recent_projects: Vec::new(),
@@ -1195,6 +1197,7 @@ impl EditorApp {
 
     /// Clean exit: nothing to recover, windows and the dock layout saved, the engine shut down.
     pub fn shutdown(&mut self) {
+        self.multiplayer.shutdown();
         // Agents see the editor go away (discovery file deleted) before the project lock is released.
         self.stop_remote();
         if self.has_project {
@@ -2240,6 +2243,9 @@ impl EditorApp {
         }
         if self.show.import_package {
             self.draw_import_package();
+        }
+        if self.multiplayer.open {
+            self.draw_multiplayer();
         }
         if self.show.tasks {
             self.draw_background_tasks();

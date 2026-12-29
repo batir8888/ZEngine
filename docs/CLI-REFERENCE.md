@@ -1980,6 +1980,42 @@ mode: live · control-server method `play.status`
 
 Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
 
+### `zengine multiplayer start`
+
+Compile both roles and start a local server and 1-8 virtual players
+
+mode: live · control-server method `multiplayer.start`
+
+| Argument | | Description |
+|---|---|---|
+| `--players <PLAYERS>` | default 2 |  |
+| `--headless` |  | Run clients without windows |
+| `--peer-hosted` |  | Use the server as a match service and elect a player host (requires game support) |
+| `--port <PORT>` | default 0 | Game port (0 selects a free port) |
+| `--wait` |  | Wait until every process has completed its first frame |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `COMPILE_ERRORS`, `ALREADY_EXISTS`, `TOOL_MISSING`, `UNSAVED_CHANGES`, `RUN_FAILED`, `TIMEOUT`
+
+### `zengine multiplayer status`
+
+List the group's roles, session names, processes and logs
+
+mode: live · control-server method `multiplayer.status`
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine multiplayer stop`
+
+Stop the whole group or just one virtual player (1-based)
+
+mode: live · control-server method `multiplayer.stop`
+
+| Argument | | Description |
+|---|---|---|
+| `--index <INDEX>` |  |  |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `NOT_FOUND`, `RUN_FAILED`, `TIMEOUT`
+
 ### `zengine profile capture`
 
 Profiler samples of the recent frames as CSV (supports --game)
