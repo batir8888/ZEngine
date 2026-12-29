@@ -30,7 +30,7 @@ impl Keyframe {
 
 /// Slope at key `i` for smooth keys: weighted harmonic mean of the adjacent slopes, zero at extrema so the curve
 /// never overshoots its keys.
-fn auto_tangent(k: &[Keyframe], i: usize) -> f32 {
+pub(crate) fn auto_tangent(k: &[Keyframe], i: usize) -> f32 {
     if k.len() < 2 {
         return 0.0;
     }
@@ -68,8 +68,8 @@ impl AnimationCurve {
     /// Precomputes smooth Hermite tangents for every key so evaluation avoids recomputing `auto_tangent`.
     pub(crate) fn precompute_tangents(&self) -> Vec<f32> {
         let keys = &self.keys;
-        if keys.len() < 2 {
-            return vec![0.0; keys.len()];
+        if keys.len() < 2 || !keys.iter().any(|k| k.mode == KeyMode::Smooth as i32) {
+            return Vec::new();
         }
         (0..keys.len())
             .map(|i| if keys[i].mode == KeyMode::Smooth as i32 { auto_tangent(keys, i) } else { 0.0 })
@@ -88,26 +88,7 @@ impl AnimationCurve {
             *cursor = keys.len().saturating_sub(2);
             return last.value;
         }
-        let last_seg = keys.len() - 2;
-        let mut lo = (*cursor).min(last_seg);
-        if !(keys[lo].time <= t && t <= keys[lo + 1].time) {
-            if lo < last_seg && keys[lo + 1].time <= t && t <= keys[lo + 2].time {
-                lo += 1;
-            } else if lo > 0 && keys[lo - 1].time <= t && t <= keys[lo].time {
-                lo -= 1;
-            } else {
-                let (mut l, mut r) = (0, keys.len() - 1);
-                while r - l > 1 {
-                    let mid = (l + r) >> 1;
-                    if keys[mid].time <= t {
-                        l = mid;
-                    } else {
-                        r = mid;
-                    }
-                }
-                lo = l;
-            }
-        }
+        let lo = self.segment(t, *cursor);
         *cursor = lo;
         let hi = lo + 1;
         let (a, b) = (keys[lo], keys[hi]);
@@ -138,6 +119,34 @@ impl AnimationCurve {
             + (u3 - 2.0 * u2 + u) * h * m0
             + (-2.0 * u3 + 3.0 * u2) * b.value
             + (u3 - u2) * h * m1
+    }
+
+    /// Segment for an interior sample. Match the binary search in evaluate at an exact key,
+    /// especially for step curves where the two sides have different values.
+    #[inline]
+    pub(crate) fn segment(&self, t: f32, cursor: usize) -> usize {
+        let keys = &self.keys;
+        let last_seg = keys.len() - 2;
+        let mut lo = cursor.min(last_seg);
+        if !(keys[lo].time <= t && t < keys[lo + 1].time) {
+            if lo < last_seg && keys[lo + 1].time <= t && t < keys[lo + 2].time {
+                lo += 1;
+            } else if lo > 0 && keys[lo - 1].time <= t && t < keys[lo].time {
+                lo -= 1;
+            } else {
+                let (mut l, mut r) = (0, keys.len() - 1);
+                while r - l > 1 {
+                    let mid = (l + r) >> 1;
+                    if keys[mid].time <= t {
+                        l = mid;
+                    } else {
+                        r = mid;
+                    }
+                }
+                lo = l;
+            }
+        }
+        lo
     }
 
     pub fn evaluate(&self, t: f32) -> f32 {

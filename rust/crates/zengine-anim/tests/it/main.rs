@@ -2,6 +2,7 @@
 //! are linked once rather than once per file (cargo makes every top-level file of `tests/` its own binary).
 
 mod animation;
+mod batches;
 mod common;
 mod fbx;
 mod model;

@@ -21,6 +21,9 @@ use crate::controller::{
 
 type ClipPtr = Option<Arc<AnimationClip>>;
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 /// A weighted clip sample of a playable layer.
 #[derive(Clone)]
 pub struct PlayableSample {
@@ -189,11 +192,14 @@ impl TransformMap {
         self.index.get(&go).map(|&i| &self.entries[i])
     }
     fn entry(&mut self, go: ObjectId, path: u32) -> &mut TransformAcc {
-        let i = *self.index.entry(go).or_insert_with(|| {
+        let i = self.entry_index(go, path);
+        &mut self.entries[i]
+    }
+    fn entry_index(&mut self, go: ObjectId, path: u32) -> usize {
+        *self.index.entry(go).or_insert_with(|| {
             self.entries.push(TransformAcc::new(go, path));
             self.entries.len() - 1
-        });
-        &mut self.entries[i]
+        })
     }
 }
 
@@ -268,6 +274,8 @@ struct ClipBinds {
     last_used: u64,
     resolved_gos: Vec<ObjectId>,
     packed_bones: Vec<PackedBone>,
+    #[cfg(target_arch = "x86_64")]
+    batches: Option<Arc<avx2::Batches>>,
     other_tracks: Vec<CompiledOtherTrack>,
     object_tracks: Vec<CompiledObjectTrack>,
 }
@@ -280,6 +288,9 @@ struct Evaluator {
     paths: Vec<String>,
     path_ids: FastMap<String, u32>,
     binds: FastMap<(ObjectId, usize), ClipBinds>,
+    // Key data belongs to the clip, not to the individual rig playing it.
+    #[cfg(target_arch = "x86_64")]
+    batches: FastMap<usize, Weak<avx2::Batches>>,
     scene_uid: u64,
     last_struct_ver: u64,
     last_meta_ver: u64,
@@ -346,6 +357,8 @@ impl Evaluator {
     fn invalidate_all(&mut self) {
         self.global_epoch = self.global_epoch.wrapping_add(1).max(1);
         self.binds.clear();
+        #[cfg(target_arch = "x86_64")]
+        self.batches.clear();
         self.root_epochs.clear();
         self.go_to_roots.clear();
     }
@@ -471,6 +484,10 @@ impl Evaluator {
     /// Incrementally evicts dead clips/roots and oldest unused entries instead of wiping the whole cache.
     fn trim(&mut self, scene: &Scene) {
         const CAP: usize = 16384;
+        #[cfg(target_arch = "x86_64")]
+        if self.batches.len() > self.binds.len() + 64 {
+            self.batches.retain(|_, v| v.strong_count() > 0);
+        }
         if self.binds.len() <= CAP {
             return;
         }
@@ -523,14 +540,18 @@ impl Evaluator {
                 }
                 resolved
             });
-            let tangents = b.curve.precompute_tangents();
             if let Some(slot) = transform_slot(&b.component, &b.property) {
                 let bi = *bone_slot_of.entry(path).or_insert_with(|| {
                     packed_bones.push(PackedBone { go, path, tracks: Vec::new() });
                     packed_bones.len() - 1
                 });
-                packed_bones[bi].tracks.push(PackedTransformTrack { binding_idx: i as u32, slot, tangents });
+                packed_bones[bi].tracks.push(PackedTransformTrack {
+                    binding_idx: i as u32,
+                    slot,
+                    tangents: Vec::new(),
+                });
             } else {
+                let tangents = b.curve.precompute_tangents();
                 let channel = self.channel_of(&b.component, &b.property) as u32;
                 other_tracks.push(CompiledOtherTrack { binding_idx: i as u32, go, path, channel, tangents });
             }
@@ -555,12 +576,38 @@ impl Evaluator {
             object_tracks.push(CompiledObjectTrack { binding_idx: i as u32, go, path, channel });
         }
 
+        #[cfg(target_arch = "x86_64")]
+        let batches = if packed_bones.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            let cached = self.batches.entry(Arc::as_ptr(clip) as usize).or_default();
+            Some(cached.upgrade().unwrap_or_else(|| {
+                let plan = Arc::new(avx2::Batches::compile(clip, &packed_bones));
+                *cached = Arc::downgrade(&plan);
+                plan
+            }))
+        } else {
+            None
+        };
+        // A synchronized group already shares its Hermite slopes across every rig. Allocate
+        // per-track tangents only for groups which will take the scalar path.
+        for (_group, bones) in packed_bones.chunks_mut(8).enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            if batches.as_ref().and_then(|b| b.get(_group)).is_some() && bones.iter().all(|b| b.go.is_some()) {
+                continue;
+            }
+            for bone in bones {
+                for track in &mut bone.tracks {
+                    track.tangents = clip.bindings[track.binding_idx as usize].curve.precompute_tangents();
+                }
+            }
+        }
         ClipBinds {
             _clip: Arc::downgrade(clip),
             epoch,
             last_used: self.frame_counter,
             resolved_gos,
             packed_bones,
+            #[cfg(target_arch = "x86_64")]
+            batches,
             other_tracks,
             object_tracks,
         }
@@ -608,19 +655,30 @@ impl Evaluator {
             let key = (root, Arc::as_ptr(clip) as usize);
             let Some(cb) = self.binds.get(&key) else { continue };
             let mut cursor = s.cursor_hint;
-            for bone in &cb.packed_bones {
-                let Some(go) = bone.go else { continue };
-                let acc = out_tf.entry(go, bone.path);
-                for tr in &bone.tracks {
-                    let val = clip.bindings[tr.binding_idx as usize].curve.evaluate_with_tangents(
-                        &tr.tangents,
-                        time,
-                        &mut cursor,
-                    );
-                    let slot = tr.slot as usize;
-                    acc.sum[slot] += val * s.weight;
-                    acc.weight[slot] += s.weight;
-                    acc.mask |= 1u16 << slot;
+            for (_group, bones) in cb.packed_bones.chunks(8).enumerate() {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(batch) = cb.batches.as_ref().and_then(|b| b.get(_group))
+                    && let Some(lanes) = bones.first_chunk::<8>()
+                    && lanes.iter().all(|b| b.go.is_some())
+                {
+                    // SAFETY: resolve only installs batches when AVX2 is available.
+                    unsafe { batch.sample(clip, lanes, time, s.weight, out_tf, &mut cursor) };
+                    continue;
+                }
+                for bone in bones {
+                    let Some(go) = bone.go else { continue };
+                    let acc = out_tf.entry(go, bone.path);
+                    for tr in &bone.tracks {
+                        let val = clip.bindings[tr.binding_idx as usize].curve.evaluate_with_tangents(
+                            &tr.tangents,
+                            time,
+                            &mut cursor,
+                        );
+                        let slot = tr.slot as usize;
+                        acc.sum[slot] += val * s.weight;
+                        acc.weight[slot] += s.weight;
+                        acc.mask |= 1u16 << slot;
+                    }
                 }
             }
             for tr in &cb.other_tracks {

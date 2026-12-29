@@ -8,6 +8,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod archive;
+#[cfg(target_arch = "x86_64")]
+mod avx2;
 mod component;
 pub mod components;
 pub mod delta;

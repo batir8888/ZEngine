@@ -6,6 +6,9 @@ use zengine_math::{Mat4, Quat, Vec3};
 
 use crate::{Archive, p};
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 /// The local values of a GameObject's Transform (a copy: the scene stores transforms as structure-of-arrays).
 ///
 /// Change them through [`crate::Scene::transform_mut`]: the guard writes them back and marks the subtree dirty.
@@ -110,6 +113,8 @@ pub(crate) struct Transforms {
     pub any_dirty: Cell<bool>,
     pub version: Vec<u32>,
     free: Vec<u32>,
+    #[cfg(target_arch = "x86_64")]
+    batches: std::cell::RefCell<avx2::Batches>,
 }
 
 impl Transforms {
@@ -207,13 +212,20 @@ impl Transforms {
         self.world[i].get()
     }
 
-    /// Brings every stale world matrix up to date in one pass over the arrays: O(1) when clean, and parallelizes
-    /// root `Mat4::trs` computation for large batches of dirty roots (backlog C-2.3).
+    /// O(1) when clean. AVX2 processes independent roots and joints eight at a time; the portable
+    /// path splits large sets of dirty roots between workers.
     pub fn update_all(&self) {
         if !self.any_dirty.get() {
             return;
         }
         let n = self.dirty.len();
+        #[cfg(target_arch = "x86_64")]
+        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports AVX2. Only the scene thread accesses these caches.
+            unsafe { self.batches.borrow_mut().update(self) };
+            self.any_dirty.set(false);
+            return;
+        }
         if n >= 512 {
             let mut dirty_roots: Vec<u32> = Vec::new();
             let mut dirty_children: Vec<u32> = Vec::new();

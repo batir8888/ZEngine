@@ -7,6 +7,9 @@ use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
 
 use crate::{Archive, Component, Scene, p, p_asset, p_range};
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 /// Wind for particles (and anything that asks [`WindZone::wind_at`]): directional (along the object's forward
 /// axis, everywhere) or spherical (blowing outwards inside `radius`, fading towards the edge), with turbulence
 /// and pulses.
@@ -157,14 +160,15 @@ impl EmitterTransform {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
 pub struct Particle {
     pub position: Vec3,
+    pub rotation: f32,
     pub velocity: Vec3,
+    pub angular_velocity: f32,
     pub age: f32,
     pub lifetime: f32,
     pub size: f32,
-    pub rotation: f32,
-    pub angular_velocity: f32,
     pub color0: Color,
     pub color1: Color,
 }
@@ -462,6 +466,12 @@ impl ParticleSystem {
         }
         let g = world_gravity * self.gravity;
         let wind = wind.filter(|w| !w.is_empty() && self.external_forces != 0.0);
+        #[cfg(target_arch = "x86_64")]
+        if wind.is_none() && self.particles.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: checked above. Wind uses the general path for its position/time-dependent forces.
+            unsafe { avx2::integrate(&mut self.particles, dt, g * dt) };
+            return;
+        }
         let inv_rot = if !self.world_space && wind.is_some() { emitter.map(|tr| tr.rotation.inverse()) } else { None };
         let mut i = 0;
         while i < self.particles.len() {
