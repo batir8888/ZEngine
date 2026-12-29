@@ -28,6 +28,23 @@ $isWin = [System.Environment]::OSVersion.Platform -eq "Win32NT"
 $exe = if ($isWin) { ".exe" } else { "" }
 $rid = if ($isWin) { "win-x64" } elseif ($IsMacOS) { "osx-arm64" } else { "linux-x64" }
 
+# A running editor can block a late copy after the player was already replaced but before stamping.
+# Probe the actual destinations without truncating them, including when -Prefix is relative.
+function Assert-DistributionExecutablesWritable {
+    if (-not $isWin) { return }
+    foreach ($name in "zengine-editor.exe", "zengine-player.exe", "zengine.exe") {
+        $path = Join-Path $Prefix $name
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        $file = Get-Item -LiteralPath $path -Force
+        try {
+            [IO.File]::Open($file.FullName, "Open", "Write", "ReadWrite, Delete").Dispose()
+        } catch {
+            throw "Cannot replace '$($file.FullName)'. Close the program using it or choose another -Prefix. $($_.Exception.GetBaseException().Message)"
+        }
+    }
+}
+
+Assert-DistributionExecutablesWritable
 Write-Host "=== Rust: zengine-editor, zengine-player, zengine ($Config$(if ($Fast) { ', fast' }))"
 $rust = Join-Path $root "rust"
 # Release: the player that ships in games gets fat LTO (profile dist), the editor and the command line plain release
@@ -60,6 +77,8 @@ $env:ZENGINE_BUILD_DIRTY = $null
 $procs | ForEach-Object { $_.WaitForExit() }
 if ($procs | Where-Object { $_.ExitCode -ne 0 }) { throw "cargo build failed" }
 
+# The editor may have started while Cargo was running. Check all three before copying the first.
+Assert-DistributionExecutablesWritable
 New-Item -ItemType Directory -Force $Prefix | Out-Null
 $copies = foreach ($prof in $builds.Keys) {
     foreach ($package in $builds[$prof]) {
