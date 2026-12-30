@@ -218,13 +218,13 @@ fn m89_colliders_box_capsule_hull_compound_and_decomposition() {
     doc.parts.push(ModelPart::new("ArmB", primitives::cube(Vec3::new(0.5, 2.0, 0.5), Vec3::new(0.75, 1.0, 0.0), 2)));
 
     let b = generate_colliders(&doc, &ColliderGenOpts { part: None, kind: ColliderGenKind::Box }).unwrap();
-    assert!(matches!(b.colliders[0], GeneratedCollider::Box { .. }));
+    std::assert_matches!(b.colliders[0], GeneratedCollider::Box { .. });
 
     let cap = generate_colliders(&doc, &ColliderGenOpts { part: None, kind: ColliderGenKind::Capsule }).unwrap();
-    assert!(matches!(cap.colliders[0], GeneratedCollider::Capsule { .. }));
+    std::assert_matches!(cap.colliders[0], GeneratedCollider::Capsule { .. });
 
     let hull = generate_colliders(&doc, &ColliderGenOpts { part: None, kind: ColliderGenKind::ConvexHull }).unwrap();
-    assert!(matches!(hull.colliders[0], GeneratedCollider::ConvexHull { ref triangles, .. } if triangles.len() >= 4));
+    std::assert_matches!(hull.colliders[0], GeneratedCollider::ConvexHull { ref triangles, .. } if triangles.len() >= 4);
 
     let comp = generate_colliders(&doc, &ColliderGenOpts { part: None, kind: ColliderGenKind::Compound }).unwrap();
     assert_eq!(comp.colliders.len(), 2);

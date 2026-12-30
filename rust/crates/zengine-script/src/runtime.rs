@@ -342,7 +342,7 @@ fn bundle_from(root: &Path, name: &str, min: [i32; 3], lib: &str) -> Result<Opti
     let mut files = vec![fxr];
     files_below(&fw, &mut files)?;
     files.extend(["LICENSE.txt", "ThirdPartyNotices.txt"].map(|n| root.join(n)).into_iter().filter(|p| p.is_file()));
-    let rel = |f: &Path| f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace('\\', "/");
+    let rel = |f: &Path| f.trim_prefix(root).to_string_lossy().replace('\\', "/");
     Ok(Some(files.into_iter().map(|f| (f.clone(), rel(&f))).collect()))
 }
 

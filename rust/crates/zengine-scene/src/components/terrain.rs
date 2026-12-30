@@ -570,9 +570,7 @@ impl Terrain {
         let len = tiles.len();
         for a in 0..len {
             for b in (a + 1)..len {
-                let (left, right) = tiles.split_at_mut(b);
-                let ta = &mut *left[a];
-                let tb = &mut *right[0];
+                let Ok([ta, tb]) = tiles.get_disjoint_mut([a, b]) else { continue };
                 if ta.tile_group != tb.tile_group {
                     continue;
                 }

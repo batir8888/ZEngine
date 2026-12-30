@@ -270,7 +270,7 @@ pub(super) fn discover(root: &Path, dir: &Path, suffix: &str, result: &mut Vec<S
         if ty.is_dir() {
             discover(root, &p, suffix, result)?;
         } else if ty.is_file() && p.to_string_lossy().to_ascii_lowercase().ends_with(suffix) {
-            result.push(p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/"));
+            result.push(p.trim_prefix(root).to_string_lossy().replace('\\', "/"));
         }
     }
     Ok(())

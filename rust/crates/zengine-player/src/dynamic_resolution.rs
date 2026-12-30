@@ -144,7 +144,7 @@ mod tests {
         let last = *scales.last().unwrap();
         assert!(1.5 + 17.0 * last * last <= TARGET_MS * 1.05, "{last}");
         assert!(last >= 0.85, "{last}");
-        let changes = scales.windows(2).filter(|w| w[0] != w[1]).count();
+        let changes = scales.array_windows().filter(|&[a, b]| a != b).count();
         assert!(changes <= 3, "{changes} changes: {scales:?}");
     }
 

@@ -154,13 +154,13 @@ impl Rail {
             // Trace before measuring arc length. Projecting two endpoints
             // alone would underestimate distance over a curved garment.
             let mut projected = Vec::new();
-            for pair in points.windows(2) {
-                let steps = (((pair[1] - pair[0]).length() / op.pitch * 4.).ceil() as usize).clamp(1, 1024);
+            for &[a, b] in points.array_windows() {
+                let steps = (((b - a).length() / op.pitch * 4.).ceil() as usize).clamp(1, 1024);
                 if projected.len() + steps > 100_000 {
                     return Err(ModelError::invalid("projection rail too long"));
                 }
                 for j in 0..steps {
-                    projected.push(pair[0].lerp(pair[1], j as f32 / steps as f32));
+                    projected.push(a.lerp(b, j as f32 / steps as f32));
                 }
             }
             projected.push(*points.last().unwrap());
@@ -174,8 +174,8 @@ impl Rail {
         }
         let mut distances = vec![0.];
         let mut length = 0.;
-        for ab in points.windows(2) {
-            let d = (ab[1] - ab[0]).length();
+        for &[a, b] in points.array_windows() {
+            let d = (b - a).length();
             if !d.is_finite() || d < 1e-7 {
                 return Err(ModelError::invalid("repeated or invalid rail positions"));
             }
@@ -349,11 +349,9 @@ impl Trim {
                 let start = (rail.length - count as f32 * step) * 0.5;
                 for i in 0..count {
                     let mut path = Vec::new();
-                    for pair in pattern.windows(2) {
+                    for &[[u, x], [v, y]] in pattern.array_windows() {
                         for k in 0..4 {
                             let t = k as f32 / 4.;
-                            let [u, x] = pair[0];
-                            let [v, y] = pair[1];
                             let s = start + step * (i as f32 + u + (v - u) * t);
                             path.push(rail.offset(s, x + (y - x) * t, *radius));
                         }

@@ -211,7 +211,7 @@ impl EditorApp {
         }
         menu::separator();
         if menu::menu_item("Collapse", None, o.collapsed, true) {
-            o.collapsed = !o.collapsed;
+            o.collapsed.toggle();
             changed = true;
         }
         if menu::menu_item("Hide", None, false, true) {

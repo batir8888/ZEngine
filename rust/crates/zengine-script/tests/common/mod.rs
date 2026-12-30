@@ -76,7 +76,7 @@ unsafe extern "C" fn go_exists(id: u32) -> i32 {
 pub fn stub_api() -> NativeApi {
     let mut api = NativeApi::new();
     let words = size_of::<NativeApi>() / size_of::<usize>();
-    let p = (&mut api as *mut NativeApi).cast::<usize>();
+    let p = (&raw mut api).cast::<usize>();
     for i in 1..words {
         // SAFETY: every member after `size` is an `Option<fn>` slot; a non-null function address is a valid value.
         unsafe { *p.add(i) = zero as *const () as usize };

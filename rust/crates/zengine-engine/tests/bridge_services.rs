@@ -56,7 +56,7 @@ fn serve(listener: TcpListener, stop: Arc<AtomicBool>) {
             }
             req.extend_from_slice(&buf[..n]);
             if header_end.is_none()
-                && let Some(he) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                && let Some(he) = req.array_windows().position(|w| w == b"\r\n\r\n")
             {
                 header_end = Some(he);
                 let head = String::from_utf8_lossy(&req[..he]).to_string();

@@ -1313,7 +1313,7 @@ impl ProjectSettings {
                 }
                 let bytes = files::read_pak_entry(&pak, "ProjectSettings/ProjectSettings.json").ok()?;
                 let s = String::from_utf8_lossy(&bytes);
-                Some(s.strip_prefix('\u{FEFF}').unwrap_or(&s).to_owned())
+                Some(s.trim_prefix('\u{FEFF}').to_owned())
             });
         text.and_then(|t| serde_json::from_str::<Json>(&t).ok()).map_or_else(Self::default, |j| Self::from_json(&j))
     }

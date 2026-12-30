@@ -72,7 +72,7 @@ fn identifier(source: &str) -> bool {
 fn tokenize(expression: &Expression) -> Result<Vec<Token<'_>>> {
     let source = match expression {
         Expression::Number(v) => return Ok(vec![Token::Number(Quantity::new(*v, SCALAR)?)]),
-        Expression::Formula(s) => s.strip_prefix('=').unwrap_or(s).trim(),
+        Expression::Formula(s) => s.trim_prefix('=').trim(),
     };
     if !source.is_ascii() || source.is_empty() || source.len() > 2048 {
         return Err(ModelError::invalid("use an ASCII expression of 1..2048 characters"));

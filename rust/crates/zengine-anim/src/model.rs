@@ -1109,7 +1109,7 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
             for group in &groups {
                 if !(2..=17).contains(&group.nodes.len())
                     || group.heights.len() != group.nodes.len()
-                    || group.heights.windows(2).any(|h| h[0] <= h[1])
+                    || group.heights.array_windows().any(|&[a, b]| a <= b)
                     || group.heights.iter().any(|h| !(0.0..=1.).contains(h))
                     || group
                         .nodes
@@ -1354,7 +1354,7 @@ fn load_primitive(r: &GltfReader, pj: &Json, mj: &Json, name: &str) -> Option<Me
     }
     if let Some(t) = &tan {
         // Mirroring X flips both tangent X and bitangent handedness W.
-        mesh.tangents = (0..count).map(|i| [-t[i * 4], t[i * 4 + 1], t[i * 4 + 2], -t[i * 4 + 3]]).collect();
+        mesh.tangents = Vec::from_fn(count, |i| [-t[i * 4], t[i * 4 + 1], t[i * 4 + 2], -t[i * 4 + 3]]);
     }
     // Morph targets: only the vertices a target moves are kept.
     let names = mj.get("extras").map_or(&[][..], |x| array(x, "targetNames"));

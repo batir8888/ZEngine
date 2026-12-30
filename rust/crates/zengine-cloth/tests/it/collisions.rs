@@ -57,8 +57,8 @@ fn edges_collide_between_particles() {
         for _ in 0..120 {
             rig.frame(1.0 / 60.0);
             let p = rig.particles();
-            for pair in p.windows(2) {
-                nearest = nearest.min(distance_to(v(0.3, 1.85, 0.0), pair[0], pair[1]));
+            for &[a, b] in p.array_windows() {
+                nearest = nearest.min(distance_to(v(0.3, 1.85, 0.0), a, b));
             }
         }
         nearest
@@ -224,8 +224,8 @@ fn a_root_inside_a_collider_does_not_throw_the_chain() {
         for &q in &p[2..] {
             assert!((q - v(0.02, 1.9, 0.0)).length() > 0.145 - 0.01, "mode {mode}: {q:?}");
         }
-        for pair in p.windows(2) {
-            assert!((pair[1] - pair[0]).length() < SEGMENT * 1.15, "mode {mode}: {p:?}");
+        for &[a, b] in p.array_windows() {
+            assert!((b - a).length() < SEGMENT * 1.15, "mode {mode}: {p:?}");
         }
     }
 }

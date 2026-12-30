@@ -247,8 +247,8 @@ impl Detail {
         let mut centers = vec![v(path.points[0])];
         if let Some(step) = self.spacing {
             let mut carry = step;
-            for pair in path.points.windows(2) {
-                let (a, b) = (v(pair[0]), v(pair[1]));
+            for &[p0, p1] in path.points.array_windows() {
+                let (a, b) = (v(p0), v(p1));
                 let length = (b - a).length();
                 while carry <= length && length > 0. {
                     centers.push(a.lerp(b, carry / length));

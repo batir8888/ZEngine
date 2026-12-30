@@ -54,7 +54,7 @@ impl fmt::Display for Guid {
 }
 
 impl FromStr for Guid {
-    type Err = std::convert::Infallible;
+    type Err = !;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(Guid::parse(s))
     }

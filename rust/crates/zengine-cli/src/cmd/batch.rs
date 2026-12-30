@@ -337,7 +337,7 @@ pub fn test(g: &Global, t: &TestCmd, out: &Out) -> CliResult<Report> {
                 Some(r) => {
                     let r = abs(r);
                     let stem = r.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    let ext = r.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+                    let ext = r.extension().map(|s| format!(".{}", s.display())).unwrap_or_default();
                     r.with_file_name(format!("{stem}-{m}{ext}"))
                 }
             };
@@ -439,7 +439,7 @@ fn xml_text(xml: &str, name: &str) -> Option<String> {
     let start = xml.find(&format!("<{name}>"))? + name.len() + 2;
     let end = xml[start..].find(&format!("</{name}>"))? + start;
     let body = xml[start..end].trim();
-    Some(match body.strip_prefix("<![CDATA[").and_then(|b| b.strip_suffix("]]>")) {
+    Some(match body.strip_circumfix("<![CDATA[", "]]>") {
         Some(c) => c.to_owned(),
         None => xml_unescape(body),
     })

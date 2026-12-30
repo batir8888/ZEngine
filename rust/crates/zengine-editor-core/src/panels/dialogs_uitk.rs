@@ -508,7 +508,7 @@ impl EditorApp {
     // ------------------------------------------------------------------ Content Drawer
 
     pub fn toggle_content_drawer(&mut self) {
-        self.dialogs_uitk.drawer_open = !self.dialogs_uitk.drawer_open;
+        self.dialogs_uitk.drawer_open.toggle();
         if self.dialogs_uitk.drawer_open {
             self.dialogs_uitk.drawer_open_frame = gui::frame_count();
         }

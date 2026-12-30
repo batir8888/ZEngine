@@ -774,10 +774,11 @@ impl EditorApp {
             "Remove Selected",
             move |a| {
                 let sv = &mut a.scene_view;
-                if sv.game_size_index < sv.builtin_game_sizes || sv.game_size_index >= sv.game_sizes.len() as i32 {
+                if sv.game_size_index < sv.builtin_game_sizes
+                    || sv.game_sizes.try_remove(sv.game_size_index as usize).is_none()
+                {
                     return;
                 }
-                sv.game_sizes.remove(sv.game_size_index as usize);
                 if sv.game_size_index >= sv.game_sizes.len() as i32 {
                     sv.game_size_index = 0;
                 }

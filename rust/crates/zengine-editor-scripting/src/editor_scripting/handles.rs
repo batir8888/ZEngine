@@ -192,15 +192,15 @@ impl SceneCtx {
     }
 
     fn polyline(&mut self, pts: &[Vec3], col: Col32, thickness: f32) {
-        for w in pts.windows(2) {
-            self.segment(w[0], w[1], col, thickness);
+        for &[p0, p1] in pts.array_windows() {
+            self.segment(p0, p1, col, thickness);
         }
     }
 
     fn filled_fan(&mut self, c: Vec3, rim: &[Vec3], col: Col32) {
         let Some(sc) = self.to_screen(c) else { return };
-        for w in rim.windows(2) {
-            if let (Some(a), Some(b)) = (self.to_screen(w[0]), self.to_screen(w[1])) {
+        for &[p0, p1] in rim.array_windows() {
+            if let (Some(a), Some(b)) = (self.to_screen(p0), self.to_screen(p1)) {
                 self.draws.push(HandleDraw::Triangle(sc, a, b, col));
             }
         }
@@ -208,8 +208,8 @@ impl SceneCtx {
 
     fn dist_to_polyline(&self, m: Vec2, pts: &[Vec3]) -> f32 {
         let mut best = 1e9f32;
-        for w in pts.windows(2) {
-            if let (Some(a), Some(b)) = (self.to_screen(w[0]), self.to_screen(w[1])) {
+        for &[p0, p1] in pts.array_windows() {
+            if let (Some(a), Some(b)) = (self.to_screen(p0), self.to_screen(p1)) {
                 best = best.min(dist_to_segment(m, a, b));
             }
         }

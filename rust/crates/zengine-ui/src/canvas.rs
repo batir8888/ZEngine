@@ -1926,7 +1926,7 @@ impl UiSystem {
             } else if let Some(tid) = scene.find_component::<UIToggle>(go)
                 && let Some(t) = scene.get_as_mut::<UIToggle>(tid)
             {
-                t.is_on = !t.is_on;
+                t.is_on.toggle();
                 let value = if t.is_on { 1.0 } else { 0.0 };
                 self.events.push(UiEvent { component: tid, kind: UiEventKind::ValueChanged, value });
             }
@@ -2117,7 +2117,7 @@ impl UiSystem {
                     } else if let Some(tid) = scene.find_component::<UIToggle>(go)
                         && let Some(t) = scene.get_as_mut::<UIToggle>(tid)
                     {
-                        t.is_on = !t.is_on;
+                        t.is_on.toggle();
                         let value = if t.is_on { 1.0 } else { 0.0 };
                         self.events.push(UiEvent { component: tid, kind: UiEventKind::ValueChanged, value });
                     }
@@ -2780,7 +2780,7 @@ mod tests {
         let Some(RichToken::Sprite { name, .. }) = tokens.next() else { panic!() };
         assert_eq!(name, "луна");
         assert!(input.as_bytes().as_ptr_range().contains(&name.as_ptr()));
-        assert!(matches!(tokens.next(), Some(RichToken::Newline)));
+        std::assert_matches!(tokens.next(), Some(RichToken::Newline));
         let Some(RichToken::Glyph { color, size_scale, bold, .. }) = tokens.next() else { panic!() };
         assert_eq!(color, base);
         assert!(!bold && size_scale == 1.);

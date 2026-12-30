@@ -148,7 +148,7 @@ fn parent(path: &str) -> &str {
 
 /// ".ext" (as written), empty when none.
 fn extension(path: &str) -> String {
-    Path::new(file_name(path)).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default()
+    Path::new(file_name(path)).extension().map(|e| format!(".{}", e.display())).unwrap_or_default()
 }
 
 fn stem(path: &str) -> String {

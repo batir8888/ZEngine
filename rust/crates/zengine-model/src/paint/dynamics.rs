@@ -98,7 +98,7 @@ impl Dynamics {
             }
         }
         if self.time_s.first().is_some_and(|&t| t < 0.)
-            || self.time_s.windows(2).any(|p| p[1] <= p[0])
+            || self.time_s.array_windows().any(|&[a, b]| b <= a)
             || timed && self.time_s.is_empty()
         {
             return Err(ModelError::invalid("use increasing nonnegative time_s values, required with step_s"));
@@ -133,7 +133,7 @@ impl Dynamics {
             };
             if !(1..=256).contains(&curve.points.len())
                 || curve.points.iter().any(|[x, y]| !x.is_finite() || !range.contains(y))
-                || curve.points.windows(2).any(|p| p[0][0] >= p[1][0])
+                || curve.points.array_windows().any(|&[a, b]| a[0] >= b[0])
             {
                 return Err(ModelError::invalid(format!(
                     "invalid {:?} curve: use 1..256 ascending samples and outputs in {range:?}",

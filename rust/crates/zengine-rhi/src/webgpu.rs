@@ -1214,7 +1214,7 @@ impl Device {
             },
             selector: WGPUStringView { data: selector.as_ptr(), length: selector.count_bytes() },
         };
-        let desc = WGPUSurfaceDescriptor { nextInChain: &source.chain as *const _ as *mut _, ..zeroed() };
+        let desc = WGPUSurfaceDescriptor { nextInChain: (&raw const source.chain).cast_mut(), ..zeroed() };
         // SAFETY: the description chains a local alive for the call.
         let surface = unsafe { wgpuInstanceCreateSurface(self.inner.instance, &desc) };
         if surface.is_null() {
@@ -1336,7 +1336,7 @@ impl Device {
             code: label(&t.wgsl),
         };
         let desc =
-            WGPUShaderModuleDescriptor { nextInChain: &source.chain as *const _ as *mut _, label: label(&t.entry) };
+            WGPUShaderModuleDescriptor { nextInChain: (&raw const source.chain).cast_mut(), label: label(&t.entry) };
         // SAFETY: the description chains a local alive for the call.
         unsafe { wgpuDeviceCreateShaderModule(self.inner.device, &desc) }
     }
@@ -1876,8 +1876,8 @@ unsafe extern "C" fn timestamp_mapped(
                 wgpuBufferUnmap(slot.readback_buf);
             }
             let mut total_ns: u64 = 0;
-            for pair in vals[..n].chunks_exact(2) {
-                total_ns = total_ns.saturating_add(pair[1].saturating_sub(pair[0]));
+            for &[start, end] in vals[..n].as_chunks::<2>().0 {
+                total_ns = total_ns.saturating_add(end.saturating_sub(start));
             }
             gpu_ms = Some((total_ns as f64 * 1e-6) as f32);
         }
@@ -2227,7 +2227,7 @@ impl PipelineCache {
 
 /// Timestamp queries: browsers have none between commands ([`Device::create_timestamps`] fails).
 pub struct TimestampHeap {
-    _never: std::convert::Infallible,
+    _never: !,
 }
 
 struct BufferInner {
@@ -2267,7 +2267,7 @@ pub type Bind<'a> = crate::rhi::Bind<'a, View, Buffer, AccelStructure>;
 
 /// A ray tracing acceleration structure: browsers have none ([`CommandList::build_blas`] fails).
 pub struct AccelStructure {
-    _never: std::convert::Infallible,
+    _never: !,
 }
 
 struct RenderBundleInner {

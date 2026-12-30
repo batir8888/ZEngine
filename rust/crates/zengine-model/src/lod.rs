@@ -143,11 +143,11 @@ impl Family {
         let n = self.ratios.len();
         if !(1..=16).contains(&n)
             || self.ratios.iter().any(|r| !(0.001..1.).contains(r))
-            || self.ratios.windows(2).any(|p| p[0] <= p[1])
+            || self.ratios.array_windows().any(|&[a, b]| a <= b)
             || !self.heights.is_empty()
                 && (self.heights.len() != n + 1
                     || self.heights.iter().any(|v| !(0.0..=1.).contains(v))
-                    || self.heights.windows(2).any(|p| p[0] <= p[1]))
+                    || self.heights.array_windows().any(|&[a, b]| a <= b))
             || self.max_error.is_some_and(|x| x < 0. || !x.is_finite())
             || !matches!(src.role, PartRole::Main | PartRole::Lowpoly)
         {

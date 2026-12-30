@@ -523,7 +523,7 @@ impl LightingData {
             let header = serde_json::from_slice(header).ok()?;
             return Self::from_json_with(&header, &mut Area::Bytes(&raw[4 + len..]), Texels::Keep);
         }
-        let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        let text = bytes.trim_prefix(b"\xEF\xBB\xBF");
         Self::from_json(&serde_json::from_slice(text).ok()?)
     }
 
@@ -1056,7 +1056,7 @@ struct ChainReader<'a, R> {
 
 impl<'a, R: Read> ChainReader<'a, R> {
     fn new(magic: &'a [u8; 8], tail: &'a mut R) -> Self {
-        let head = magic.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(magic);
+        let head = magic.trim_prefix(b"\xEF\xBB\xBF");
         Self { head, pos: 0, tail }
     }
 }

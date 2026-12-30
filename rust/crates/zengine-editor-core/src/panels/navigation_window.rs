@@ -286,7 +286,7 @@ impl EditorApp {
             let scene = self.scene();
             let up = Vec3::new(0.0, 0.1, 0.0);
             lines.extend(scene.iter::<NavMeshAgent>().flat_map(|(_, a)| {
-                a.corners.windows(2).map(move |w| (w[0] + up, w[1] + up, Color::rgba(1.0, 0.85, 0.2, 1.0), false))
+                a.corners.array_windows().map(move |&[p, q]| (p + up, q + up, Color::rgba(1.0, 0.85, 0.2, 1.0), false))
             }));
         }
         if let Some(r) = self.renderer.as_mut() {

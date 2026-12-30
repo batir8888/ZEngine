@@ -101,7 +101,7 @@ fn atoi(s: &str) -> i32 {
     let s = s.trim_start();
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1, r),
-        None => (1, s.strip_prefix('+').unwrap_or(s)),
+        None => (1, s.trim_prefix('+')),
     };
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<i64>().map_or(0, |v| (v * sign) as i32)
@@ -2613,7 +2613,7 @@ impl EditorApp {
         if let [f] = files.as_slice()
             && let Some(name) = f.file_name()
         {
-            let path = format!("{}/{}", self.current_folder, name.to_string_lossy());
+            let path = format!("{}/{}", self.current_folder, name.display());
             if self.db().find_by_path(&path).is_some() {
                 self.select_new_asset(path);
             }
@@ -2735,7 +2735,7 @@ impl EditorApp {
     pub fn create_scriptable_asset(&mut self, class: &str, file_name: &str) -> Option<String> {
         let json = self.engine.scripts().new_scriptable_json(class)?;
         let folder = self.current_folder.clone();
-        let name = file_name.strip_suffix(".asset").unwrap_or(file_name);
+        let name = file_name.trim_suffix(".asset");
         let name = if name.is_empty() { "New Asset" } else { name };
         Some(self.db().create_text_asset(&folder, name, ".asset", &(json + "\n")))
     }
@@ -3041,14 +3041,14 @@ impl EditorApp {
         let ext = if from.is_dir() {
             String::new()
         } else {
-            from.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default()
+            from.extension().map(|e| format!(".{}", e.display())).unwrap_or_default()
         };
         let Some(parent) = from.parent() else { return false };
         let to = parent.join(format!("{new_name}{ext}"));
         if to == from || to.exists() || std::fs::rename(&from, &to).is_err() {
             return false;
         }
-        let meta = |p: &Path| PathBuf::from(format!("{}.meta", p.to_string_lossy()));
+        let meta = |p: &Path| PathBuf::from(format!("{}.meta", p.display()));
         if meta(&from).exists() {
             let _ = std::fs::rename(meta(&from), meta(&to));
         }
@@ -3068,7 +3068,7 @@ impl EditorApp {
         if std::fs::rename(&from, &to).is_err() {
             return false;
         }
-        let meta = |p: &Path| PathBuf::from(format!("{}.meta", p.to_string_lossy()));
+        let meta = |p: &Path| PathBuf::from(format!("{}.meta", p.display()));
         if meta(&from).exists() {
             let _ = std::fs::rename(meta(&from), meta(&to));
         }

@@ -870,7 +870,7 @@ fn parse_selector(text: &str) -> Result<ComplexSelector, String> {
             } else if n == "not" && e < b.len() && b[e] == b'(' {
                 let close = find_from(text, e, ")");
                 let inner = &text[e + 1..close.unwrap_or(b.len())];
-                let inner = inner.strip_prefix(':').unwrap_or(inner);
+                let inner = inner.trim_prefix(':');
                 let ps = pseudo_from_name(inner).unwrap_or(0);
                 if inner == "enabled" {
                     cur.pseudo |= pseudo::DISABLED; // :not(:enabled)

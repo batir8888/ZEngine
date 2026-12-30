@@ -714,7 +714,7 @@ pub fn profile_bevel(mesh: &mut BMesh, edges: &[EdgeId], width: f32, samples: &[
         || samples[0] != [1., 0.]
         || samples[samples.len() - 1] != [0., 1.]
         || samples.iter().flatten().any(|a| !(0.0..=1.).contains(a))
-        || samples.windows(2).any(|p| p[0][0] - p[0][1] <= p[1][0] - p[1][1])
+        || samples.array_windows().any(|&[a, b]| a[0] - a[1] <= b[0] - b[1])
     {
         return Err(ModelError::invalid("use a positive width and 2..129 ordered section samples from [1,0] to [0,1]"));
     }

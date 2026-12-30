@@ -358,13 +358,9 @@ impl<T> VirtualTexturing<T> {
         }
         self.tick += 1;
         // Textures that are gone free their slots.
-        let dead: Vec<usize> = self.vts.iter().filter(|(_, v)| v.asset.strong_count() == 0).map(|(k, _)| *k).collect();
-        for k in &dead {
-            self.vts.remove(k);
-        }
-        if !dead.is_empty() {
+        for (k, _) in self.vts.extract_if(|_, v| v.asset.strong_count() == 0) {
             for s in &mut self.slots {
-                if s.owner.is_some_and(|(k, _)| dead.contains(&k)) {
+                if s.owner.is_some_and(|(owner, _)| owner == k) {
                     *s = SlotUse::default();
                 }
             }

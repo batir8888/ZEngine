@@ -560,7 +560,7 @@ fn build_illink_args(
         args.extend(["-a".into(), base.into(), "all".into()]);
     }
     for asm in script_assemblies {
-        let stem = asm.strip_suffix(".dll").unwrap_or(asm);
+        let stem = asm.trim_suffix(".dll");
         if rooted.insert(stem.to_owned()) {
             args.extend(["-a".into(), stem.to_owned(), "all".into()]);
         }
@@ -1616,7 +1616,7 @@ fn collect_build_assets(
 }
 
 fn rel_path(p: &Path, base: &Path) -> String {
-    p.strip_prefix(base).unwrap_or(p).to_string_lossy().replace('\\', "/")
+    p.trim_prefix(base).to_string_lossy().replace('\\', "/")
 }
 
 /// The extension of a file, or of the asset a .meta file belongs to (lowercase, with the dot).
@@ -3929,15 +3929,15 @@ mod link_xml_tests {
             &[("System.Globalization.Invariant".into(), "true".into())],
             &out_dir,
         );
-        assert!(args.windows(3).any(|w| w == ["-a", "ZEngine.Web", "all"]));
-        assert!(args.windows(3).any(|w| w == ["-a", "ZEngine", "all"]));
-        assert!(args.windows(3).any(|w| w == ["-a", "GameScripts", "all"]));
-        assert!(args.windows(3).any(|w| w == ["-a", "System.Xml", "all"]));
-        assert!(args.windows(3).any(|w| w == ["--action", "copy", "System.Private.CoreLib"]));
-        assert!(args.windows(2).any(|w| w[0] == "-x" && w[1].ends_with("link.xml")));
-        assert!(args.windows(2).any(|w| w[0] == "--substitutions" && w[1].ends_with("WasmIntrinsics.xml")));
-        assert!(args.windows(3).any(|w| w == ["--feature", "System.Globalization.Invariant", "true"]));
-        assert!(args.windows(2).any(|w| w == ["--trim-mode", "link"]));
+        assert!(args.array_windows().any(|w| w == &["-a", "ZEngine.Web", "all"]));
+        assert!(args.array_windows().any(|w| w == &["-a", "ZEngine", "all"]));
+        assert!(args.array_windows().any(|w| w == &["-a", "GameScripts", "all"]));
+        assert!(args.array_windows().any(|w| w == &["-a", "System.Xml", "all"]));
+        assert!(args.array_windows().any(|w| w == &["--action", "copy", "System.Private.CoreLib"]));
+        assert!(args.array_windows().any(|[a, b]| a == "-x" && b.ends_with("link.xml")));
+        assert!(args.array_windows().any(|[a, b]| a == "--substitutions" && b.ends_with("WasmIntrinsics.xml")));
+        assert!(args.array_windows().any(|w| w == &["--feature", "System.Globalization.Invariant", "true"]));
+        assert!(args.array_windows().any(|w| w == &["--trim-mode", "link"]));
     }
 
     #[test]

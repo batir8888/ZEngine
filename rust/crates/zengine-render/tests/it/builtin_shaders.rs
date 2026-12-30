@@ -58,7 +58,7 @@ fn builtin_shaders_pass_naga() {
             // The shadow maps are sampled with comparisons: naga must see depth textures and comparison samplers.
             let b = super::dxil_reflect::naga_reflect(&module);
             let kind = |name: &str| b.iter().find(|x| x.1 == name).map(|x| x.2.clone());
-            assert!(matches!(kind("shadowMap"), Some(BindKind::Texture { sample: SampleType::Depth, .. })), "{b:?}");
+            std::assert_matches!(kind("shadowMap"), Some(BindKind::Texture { sample: SampleType::Depth, .. }), "{b:?}");
             assert_eq!(kind("samShadow"), Some(BindKind::Sampler { comparison: true }));
             assert_eq!(b.iter().find(|x| x.1 == "albedoTex").map(|x| x.0), Some(dxc::SRV_BASE));
         }

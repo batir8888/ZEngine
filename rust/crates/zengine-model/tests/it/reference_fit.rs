@@ -181,7 +181,7 @@ fn fits_separate_color_regions_in_two_views_replays_without_images_and_detects_s
     assert_eq!(output.report["targets"][0]["before"][0]["ignored_pixels"], 51 * 38);
     for target in output.report["targets"].as_array().unwrap() {
         let trace = target["loss_px"].as_array().unwrap();
-        assert!(trace.windows(2).all(|p| p[1].as_f64() < p[0].as_f64()));
+        assert!(trace.array_windows().all(|[a, b]| b.as_f64() < a.as_f64()));
         let before = target["before"].as_array().unwrap();
         let after = target["after"].as_array().unwrap();
         for (start, end) in before.iter().zip(after) {

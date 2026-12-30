@@ -75,7 +75,7 @@ fn hex_string(c: Color, alpha: bool) -> String {
 
 fn parse_hex(text: &str, alpha: bool, old_alpha: f32) -> Option<Color> {
     let text = text.trim();
-    let digits = text.strip_prefix('#').unwrap_or(text);
+    let digits = text.trim_prefix('#');
     if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }

@@ -247,8 +247,8 @@ pub fn cylinder(
         }
     }
 
-    for pair in rings.windows(2) {
-        let edge = m.edge_between(pair[0][0], pair[1][0]).unwrap();
+    for [a, b] in rings.array_windows() {
+        let edge = m.edge_between(a[0], b[0]).unwrap();
         m.edge_mut(edge).unwrap().seam = true;
     }
     if cap_bottom != CapMode::Open || cap_top != CapMode::Open {

@@ -176,7 +176,7 @@ fn frame_debugger_profiles_each_level_with_measured_passes() {
         triangles.push(c.pass_triangles["Opaque"]);
         assert_eq!(level.indices / 3, c.pass_triangles["Opaque"]);
     }
-    assert!(triangles.windows(2).all(|p| p[0] > p[1]));
+    assert!(triangles.array_windows().all(|&[a, b]| a > b));
     if let Some(dir) = std::env::var_os("ZENGINE_MODEL_PREVIEWS") {
         std::fs::write(std::path::Path::new(&dir).join("profile.json"), serde_json::to_string_pretty(&report).unwrap())
             .unwrap();

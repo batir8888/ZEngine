@@ -570,7 +570,7 @@ impl PackageManager {
                 return out;
             }
             // Folder registry: every folder (up to three levels deep) with a package.json is one package version.
-            let dir = PathBuf::from(reg.url.strip_prefix("file:").unwrap_or(&reg.url));
+            let dir = PathBuf::from(reg.url.trim_prefix("file:"));
             if !dir.is_dir() {
                 return out;
             }
@@ -734,7 +734,7 @@ impl PackageManager {
 
     /// `url[?path=sub/folder][#revision]`; returns the package folder and the commit hash.
     fn fetch_git(&self, spec: &str, name: &str, locked_hash: &str) -> Result<(PathBuf, String), String> {
-        let mut url = spec.strip_prefix("git+").unwrap_or(spec).to_owned();
+        let mut url = spec.trim_prefix("git+").to_owned();
         let mut rev = String::new();
         let mut sub = String::new();
         if let Some(h) = url.find('#') {

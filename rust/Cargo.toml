@@ -317,6 +317,7 @@ inherits = "release"
 lto = "fat"
 strip = "symbols"
 panic = "abort"
+trim-paths = "object"
 
 # Fast player LTO for dist.ps1 -Fast (editor and zengine-cli use plain `release`: A/B on 2026-12-11 showed +0.5..3.2%
 # within run-to-run noise while cutting editor link from ~5m15s to 2.1s).
@@ -325,3 +326,4 @@ inherits = "release"
 lto = "thin"
 strip = "symbols"
 panic = "abort"
+trim-paths = "object"

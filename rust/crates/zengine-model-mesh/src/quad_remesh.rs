@@ -540,11 +540,11 @@ struct GuideSegment {
 fn flatten_guide_segments(polylines: &[Vec<Vec3>]) -> Vec<GuideSegment> {
     let mut out = Vec::new();
     for poly in polylines {
-        for win in poly.windows(2) {
-            let ab = win[1] - win[0];
+        for &[a, b] in poly.array_windows() {
+            let ab = b - a;
             let len = ab.length();
             if len >= 1e-6 {
-                out.push(GuideSegment { a: win[0], b: win[1], dir: ab / len });
+                out.push(GuideSegment { a, b, dir: ab / len });
             }
         }
     }
@@ -994,7 +994,7 @@ fn dominant_guide_frame(polylines: &[Vec<Vec3>], bvh: &TriBvh) -> Option<(Vec3, 
         if poly.len() < 2 {
             continue;
         }
-        let len: f32 = poly.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+        let len: f32 = poly.array_windows().map(|&[a, b]| (b - a).length()).sum();
         if len > 1e-5 && best_poly.is_none_or(|(_, bl)| len > bl) {
             best_poly = Some((poly.as_slice(), len));
         }
@@ -1003,13 +1003,13 @@ fn dominant_guide_frame(polylines: &[Vec<Vec3>], bvh: &TriBvh) -> Option<(Vec3, 
     let mut origin = Vec3::ZERO;
     let mut tangent = Vec3::ZERO;
     let mut normal = Vec3::ZERO;
-    for win in poly.windows(2) {
-        let ab = win[1] - win[0];
+    for &[a, b] in poly.array_windows() {
+        let ab = b - a;
         let l = ab.length();
         if l < 1e-6 {
             continue;
         }
-        let mid = (win[0] + win[1]) * 0.5;
+        let mid = (a + b) * 0.5;
         origin += mid * l;
         tangent += ab;
         if let Some(hit) = bvh.closest_point(mid) {

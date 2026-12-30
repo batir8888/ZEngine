@@ -57,7 +57,7 @@ fn private_bytes() -> u64 {
     unsafe {
         let mut pmc: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
         let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        if GetProcessMemoryInfo(GetCurrentProcess(), (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast(), size) == 0 {
+        if GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut pmc).cast(), size) == 0 {
             return 0;
         }
         pmc.PrivateUsage as u64

@@ -132,7 +132,7 @@ fn rust_members(src: &str, name: &str, aliases: &HashMap<String, Vec<String>>) -
         }
         let ty_str = after_colon[..end].trim();
         let pascal: String = field_name.trim().split('_').map(|w| w[..1].to_uppercase() + &w[1..]).collect();
-        let sig = if let Some(inner) = ty_str.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')) {
+        let sig = if let Some(inner) = ty_str.strip_circumfix("Option<", '>') {
             let inner = inner.trim();
             if let Some(a) = aliases.get(inner) { a.clone() } else { parse_rust_fn_sig(inner) }
         } else {

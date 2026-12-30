@@ -298,8 +298,8 @@ fn a_finer_grid_blends_into_the_coarser_one_at_its_edge() {
     assert!(row[0][0] as i32 > 4 * row[0][1] as i32, "the large one at the side: {:?}", row[0]);
     // In linear light: the fade takes about 13 pixels.
     let linear = |v: u8| (v as f32 / 255.0).powf(2.2);
-    for w in row.windows(2) {
-        assert!((linear(w[0][1]) - linear(w[1][1])).abs() < 0.12, "no seam: {:?} next to {:?}", w[0], w[1]);
+    for &[a, b] in row.array_windows() {
+        assert!((linear(a[1]) - linear(b[1])).abs() < 0.12, "no seam: {a:?} next to {b:?}");
     }
 }
 

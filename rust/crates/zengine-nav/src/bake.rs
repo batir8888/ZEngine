@@ -641,7 +641,7 @@ fn point_in_poly_2d(p: Vec2, poly: &[Vec2]) -> bool {
     for i in 0..poly.len() {
         let (a, b) = (poly[i], poly[j]);
         if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
-            inside = !inside;
+            inside.toggle();
         }
         j = i;
     }
@@ -857,8 +857,8 @@ fn bake_2d(
             let (sx, sy) = scale_xy();
             let r = (e.edge_radius * sx.max(sy)).max(0.01);
             let pts: Vec<Vec2> = points2d(&e.points).into_iter().map(|p| to_world(p + e.base.offset)).collect();
-            for w in pts.windows(2) {
-                push_shape(Shape2d::Capsule(w[0], w[1], r));
+            for &[a, b] in pts.array_windows() {
+                push_shape(Shape2d::Capsule(a, b, r));
             }
         }
         if let Some((_, tc)) = enabled_component::<TilemapCollider2D>(scene, go)

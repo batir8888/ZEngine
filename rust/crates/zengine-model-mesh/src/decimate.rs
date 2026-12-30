@@ -398,8 +398,7 @@ pub fn reduce(
         // Collapse `b` into `a`.
         let new_q = verts[c.a].quadric.add(verts[c.b].quadric);
         let new_weights = blend_weights(&verts[c.a].weights, &verts[c.b].weights, c.t);
-        let (left, right) = verts.split_at_mut(c.b);
-        let (a, b) = (&mut left[c.a], &right[0]);
+        let Ok([a, b]) = verts.get_disjoint_mut([c.a, c.b]) else { continue };
         for (x, y) in a.shapes.iter_mut().zip(&b.shapes) {
             *x = x.lerp(*y, c.t);
         }

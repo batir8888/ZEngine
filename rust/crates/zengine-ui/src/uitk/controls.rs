@@ -1122,17 +1122,9 @@ impl Kind for TextInput {
             return;
         }
         *self.text.borrow_mut() = t.to_string();
-        let len = t.len();
         // (Clamped to the text and to a code point boundary.)
-        let fix = |i: usize| {
-            let mut i = i.min(len);
-            while !t.is_char_boundary(i) {
-                i -= 1;
-            }
-            i
-        };
-        self.caret.set(fix(self.caret.get()));
-        self.anchor.set(fix(self.anchor.get()));
+        self.caret.set(t.floor_char_boundary(self.caret.get()));
+        self.anchor.set(t.floor_char_boundary(self.anchor.get()));
         e.mark_dirty_text();
         e.mark_dirty_repaint();
     }

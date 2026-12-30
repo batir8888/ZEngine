@@ -477,7 +477,7 @@ pub fn export_glb_bytes(doc: &ModelDocument) -> Result<Vec<u8>> {
             continue;
         }
         if !(2..=17).contains(&heights.len())
-            || heights.windows(2).any(|p| p[0] <= p[1])
+            || heights.array_windows().any(|&[a, b]| a <= b)
             || heights.iter().any(|h| !(0.0..=1.).contains(h))
         {
             return Err(ModelError::invalid("invalid LOD thresholds"));

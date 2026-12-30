@@ -322,11 +322,10 @@ impl VcsProvider for GitProvider {
         if !r.ok {
             return None;
         }
-        let s = r.output.as_bytes();
+        let mut rest = r.output.as_bytes();
         let mut branch_head = String::new();
         let mut initial_branch = false;
         let mut files = Vec::new();
-        let mut i = 0;
         let nth_space_after = |rec: &[u8], spaces: usize| -> Option<usize> {
             let mut count = 0;
             for (idx, &b) in rec.iter().enumerate() {
@@ -339,10 +338,9 @@ impl VcsProvider for GitProvider {
             }
             None
         };
-        while i < s.len() {
-            let end = s[i..].iter().position(|&c| c == 0).map_or(s.len(), |p| i + p);
-            let rec = &s[i..end];
-            i = (end + 1).min(s.len());
+        while !rest.is_empty() {
+            let (rec, next) = rest.split_once(|&c| c == 0).unwrap_or((rest, &[]));
+            rest = next;
             if rec.is_empty() {
                 continue;
             }
@@ -373,7 +371,7 @@ impl VcsProvider for GitProvider {
                         b'1' => nth_space_after(rec, 8),
                         b'2' => {
                             // Renamed/copied entry: a second NUL-terminated origPath follows this record.
-                            i = s[i..].iter().position(|&c| c == 0).map_or(s.len(), |p| i + p + 1);
+                            rest = rest.split_once(|&c| c == 0).map_or(&[], |(_, next)| next);
                             nth_space_after(rec, 9)
                         }
                         _ => nth_space_after(rec, 10),

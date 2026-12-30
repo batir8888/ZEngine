@@ -696,7 +696,7 @@ fn solve_pcg(mat: &CsrMatrix, b: &[f64], max_iters: usize, tol: f64) -> Vec<f64>
     let inv_diag = &mat.inv_diag;
 
     let mut r = b.to_vec();
-    let mut z: Vec<f64> = (0..n).map(|i| r[i] * inv_diag[i]).collect();
+    let mut z = Vec::from_fn(n, |i| r[i] * inv_diag[i]);
     let mut p = z.clone();
     let mut rz: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
     let b_norm_sq = b.iter().map(|v| v * v).sum::<f64>().max(1.0);

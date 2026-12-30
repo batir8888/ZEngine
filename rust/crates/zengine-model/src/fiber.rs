@@ -70,9 +70,9 @@ impl Fibers {
                 } else {
                     coords.extend(face.loops.iter().map(|l| l.uv));
                 }
-                if coords[1..].windows(2).all(|p| {
-                    let a = p[0] - coords[0];
-                    let b = p[1] - coords[0];
+                if coords[1..].array_windows().all(|&[p0, p1]| {
+                    let a = p0 - coords[0];
+                    let b = p1 - coords[0];
                     (a.x * b.y - a.y * b.x).abs() < 1e-14
                 }) {
                     return Err(ModelError::invalid("degenerate grain chart, specify an axis"));

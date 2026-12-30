@@ -659,8 +659,8 @@ pub(super) fn sort_items_with_scratch(opaque: &mut Vec<Item>, transparent: &mut 
         s.order[*at as usize] = (order_bits(it.dist) as u64) << 32 | k as u64;
         *at += 1;
     }
-    for run in s.start.windows(2) {
-        s.order[run[0] as usize..run[1] as usize].sort_unstable();
+    for &[start, end] in s.start.array_windows() {
+        s.order[start as usize..end as usize].sort_unstable();
     }
     permute(opaque, s.order.iter().map(|&k| k as u32 as usize), &mut s.opaque_spare);
 }
@@ -1092,8 +1092,8 @@ mod tests {
         let far = cascade_split_fractions(4, 0.1, 1000.0, 0.0);
         assert_eq!(far.len(), 4);
         assert!((far[3] - 1.0).abs() < 1e-6);
-        for w in far.windows(2) {
-            assert!(w[0] > 0.0 && w[0] < w[1], "non-monotonic splits: {far:?}");
+        for &[a, b] in far.array_windows() {
+            assert!(a > 0.0 && a < b, "non-monotonic splits: {far:?}");
         }
         let c0_meters = 0.1 + (1000.0 - 0.1) * far[0];
         assert!(c0_meters < 50.0, "expected crisp near cascade (< 50 m), got {c0_meters:.2} m ({far:?})");

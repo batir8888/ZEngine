@@ -339,7 +339,7 @@ fn point_in_quad(p: Vec2, q: &[Vec2; 4]) -> bool {
     for i in 0..4 {
         if ((q[i].y > p.y) != (q[j].y > p.y)) && (p.x < (q[j].x - q[i].x) * (p.y - q[i].y) / (q[j].y - q[i].y) + q[i].x)
         {
-            inside = !inside;
+            inside.toggle();
         }
         j = i;
     }
@@ -2388,7 +2388,7 @@ impl EditorApp {
             if let Some(k) = hovered {
                 self.align_scene_view(-axes[k].dir); // look from the clicked axis towards the pivot
             } else if over_center || over_label {
-                self.cam.ortho = !self.cam.ortho;
+                self.cam.ortho.toggle();
             }
         }
         if over && let Some(k) = hovered {

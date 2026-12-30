@@ -662,7 +662,7 @@ fn reuses_lists_and_upload_memory() {
         made.push(device.upload_chunks_made());
     }
     // The first round makes the chunks (the big write's, the small one's); the others reuse them.
-    assert!(made.windows(2).all(|w| w[0] == w[1]), "upload chunks made per round: {made:?}");
+    assert!(made.array_windows().all(|&[a, b]| a == b), "upload chunks made per round: {made:?}");
     // Dropped buffers give their memory back.
     let before = device.memory_used();
     let huge = device.create_buffer(96 << 20, BufferUsage::READ).unwrap();

@@ -218,7 +218,7 @@ impl Stack {
                 for data in
                     std::iter::once(layer).chain(self.channels.iter().filter(|c| c.level == i + 1).map(|c| &c.deltas))
                 {
-                    if data.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+                    if data.array_windows().any(|[a, b]| a.0 >= b.0)
                         || data.iter().any(|(id, d)| *id as usize >= verts || !d.iter().all(|v| v.is_finite()))
                     {
                         return Err(ModelError::invalid("invalid multires displacement"));
@@ -232,14 +232,14 @@ impl Stack {
         // Vertex ID bounds are verified against actual subdivided topology during evaluation.
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(mask) = self.region_at(i)
-                && (mask.is_empty() || mask.windows(2).any(|pair| pair[0] >= pair[1]))
+                && (mask.is_empty() || mask.array_windows().any(|&[a, b]| a >= b))
             {
                 return Err(ModelError::invalid("invalid multires region mask"));
             }
             for data in
                 std::iter::once(layer).chain(self.channels.iter().filter(|c| c.level == i + 1).map(|c| &c.deltas))
             {
-                if data.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+                if data.array_windows().any(|[a, b]| a.0 >= b.0)
                     || data.iter().any(|(_, d)| !d.iter().all(|v| v.is_finite()))
                 {
                     return Err(ModelError::invalid("invalid multires displacement"));

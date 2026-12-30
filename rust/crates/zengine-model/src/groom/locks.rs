@@ -132,7 +132,7 @@ pub(super) fn weight(rows: &[Vec<u8>], uv: Vec2) -> f32 {
 
 fn check_keys(keys: &[Profile]) -> Result<()> {
     if keys.len() > 128
-        || keys.windows(2).any(|p| p[1].at - p[0].at < 1e-5)
+        || keys.array_windows().any(|[a, b]| b.at - a.at < 1e-5)
         || keys.iter().any(|k| {
             !(0.0..=1.).contains(&k.at)
                 || !(1.0..=32.).contains(&k.exponent)
@@ -304,14 +304,14 @@ impl Groom {
             if n > max {
                 return Err(ModelError::invalid("too many curl turns"));
             }
-            let mut knots: Vec<_> = (0..=n).map(|i| i as f32 / n as f32).collect();
+            let mut knots = Vec::from_fn(n + 1, |i| i as f32 / n as f32);
             knots.extend(s.keys.iter().map(|p| p.at));
             knots.extend(s.offsets.iter().map(|&(start, _)| start));
             knots.sort_by(f32::total_cmp);
             knots.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
             let mut sections = vec![evaluate(0.)];
-            for pair in knots.windows(2) {
-                let mut stack = vec![(pair[0], pair[1], evaluate(pair[1]), 0)];
+            for &[lo, hi] in knots.array_windows() {
+                let mut stack = vec![(lo, hi, evaluate(hi), 0)];
                 while let Some((a, b, end, depth)) = stack.pop() {
                     if self.tolerance > 0. && depth < 12 {
                         let start = sections.last().unwrap();
@@ -450,10 +450,10 @@ impl GuideSimulation {
         // Sweep and prune capsules. Barycentric corrections leave both roots fixed.
         let mut intervals = Vec::new();
         for (i, curve) in points.iter().enumerate() {
-            for (j, pair) in curve.windows(2).enumerate() {
+            for (j, &[a, b]) in curve.array_windows().enumerate() {
                 let r =
                     self.thickness * sections[i][j].radii[0].max(sections[i][j + 1].radii[0]) + self.clearance * 0.5;
-                intervals.push((pair[0].x.min(pair[1].x) - r, pair[0].x.max(pair[1].x) + r, i, j));
+                intervals.push((a.x.min(b.x) - r, a.x.max(b.x) + r, i, j));
             }
         }
         intervals.sort_by(|a, b| a.0.total_cmp(&b.0));

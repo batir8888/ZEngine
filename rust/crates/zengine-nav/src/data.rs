@@ -391,7 +391,7 @@ impl NavMeshData {
             })
             .collect();
         // C++ only checks the last offset; decreasing offsets would index out of bounds here.
-        if d.columns.last().copied() != Some(d.spans.len() as u32) || d.columns.windows(2).any(|w| w[0] > w[1]) {
+        if d.columns.last().copied() != Some(d.spans.len() as u32) || d.columns.array_windows().any(|&[a, b]| a > b) {
             return None;
         }
         d.build_links();

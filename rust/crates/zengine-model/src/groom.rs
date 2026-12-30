@@ -206,7 +206,7 @@ impl Groom {
             || self.tip <= 0.
             || self.flatness <= 0.
             || self.spread < 0.
-            || self.guides.iter().any(|g| g.len() < 2 || g.windows(2).any(|p| (v(p[0]) - v(p[1])).length() < 1e-7))
+            || self.guides.iter().any(|g| g.len() < 2 || g.array_windows().any(|&[a, b]| (v(a) - v(b)).length() < 1e-7))
             || self.guides.iter().map(Vec::len).sum::<usize>()
                 > 500_000 / (self.count * self.steps * if self.cards { 2 } else { self.segments })
         {
@@ -314,8 +314,8 @@ impl PathArray {
             path.push(path[0])
         }
         let mut dist = vec![0.];
-        for pair in path.windows(2) {
-            let d = (v(pair[1]) - v(pair[0])).length();
+        for &[a, b] in path.array_windows() {
+            let d = (v(b) - v(a)).length();
             if d < 1e-7 || !d.is_finite() {
                 return Err(ModelError::invalid("invalid path segment"));
             }

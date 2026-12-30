@@ -149,9 +149,9 @@ impl Sweep {
         }
         let last = self.sections.len() - 1;
         let mut path = vec![];
-        for (i, pair) in self.sections.windows(2).enumerate() {
-            let a = center(&pair[0]);
-            let b = center(&pair[1]);
+        for (i, [s0, s1]) in self.sections.array_windows().enumerate() {
+            let a = center(s0);
+            let b = center(s1);
             let m0 = (b - center(&self.sections[i.saturating_sub(1)])) * 0.5;
             let m1 = (center(&self.sections[(i + 2).min(last)]) - a) * 0.5;
             for k in 0..self.steps {
@@ -161,8 +161,8 @@ impl Sweep {
         }
         path.push(center(&self.sections[last]));
         let mut lengths = vec![0.0];
-        for pair in path.windows(2) {
-            let length = (pair[1] - pair[0]).length();
+        for &[a, b] in path.array_windows() {
+            let length = (b - a).length();
             if length < 1e-7 || !length.is_finite() {
                 return Err(ModelError::invalid("coincident sweep sections"));
             }

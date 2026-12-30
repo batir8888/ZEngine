@@ -309,7 +309,7 @@ pub fn highlight(lang: Lang, line: &str, state: &mut LexState) -> Vec<(usize, us
         Lang::Markdown => {
             let t = line.trim_start();
             if t.starts_with("```") {
-                state.fence = !state.fence;
+                state.fence.toggle();
                 push(0, n, Tok::Preproc);
             } else if state.fence {
                 push(0, n, Tok::Str);
@@ -576,7 +576,7 @@ fn load_preview(path: &Path, lang: Lang, key: String) -> Option<Preview> {
     if !whole && let Some(cut) = text.rfind('\n') {
         text.truncate(cut); // no half line at the end
     }
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = text.trim_prefix('\u{feff}');
     let total = text.lines().count();
     let lines = if binary { Vec::new() } else { colorize(lang, text, MAX_LINES) };
     let code = Rc::new(CodeText { font: mono_font().to_owned(), font_size: FONT_SIZE, lines });

@@ -236,7 +236,7 @@ fn spatial_aa_resolves_once_per_stack_and_texture_cameras_own_their_history() {
         c.clear_flags = CameraClear::Depth as i32;
     });
     let passes = camera_passes(&e, 64, 32, 0, &ViewParams::default());
-    assert!(matches!(passes[0].vp.antialiasing, Antialiasing::Taa { .. }));
+    std::assert_matches!(passes[0].vp.antialiasing, Antialiasing::Taa { .. });
     assert_eq!(passes[1].vp.antialiasing, Antialiasing::Off);
     assert_eq!(passes[2].vp.antialiasing, Antialiasing::Fxaa);
 }

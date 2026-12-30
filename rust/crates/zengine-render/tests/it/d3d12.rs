@@ -43,7 +43,7 @@ fn late_debug_requests_preserve_live_devices() {
     let t = normal.create_render_texture(2, 2).unwrap();
     let mut list = normal.command_list().unwrap();
     list.clear(&t, [1.0, 0.0, 0.0, 1.0]);
-    assert!(matches!(Device::new(true), Err(e) if e.contains("before creating")));
+    std::assert_matches!(Device::new(true).err(), Some(e) if e.contains("before creating"));
     normal.submit(list).unwrap();
     let pixels = normal.read_back(&t).unwrap();
     assert_eq!(pixels.len(), 16);
@@ -922,7 +922,7 @@ fn reuses_lists_and_upload_memory() {
         made.push(device.upload_chunks_made());
     }
     // The first round makes the chunks (the big write's, the small one's); the others reuse them.
-    assert!(made.windows(2).all(|w| w[0] == w[1]), "upload chunks made per round: {made:?}");
+    assert!(made.array_windows().all(|&[a, b]| a == b), "upload chunks made per round: {made:?}");
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
@@ -1305,7 +1305,7 @@ fn culling_kernels_run_on_d3d12() {
     let args_back = device.create_buffer(20, BufferUsage::MAP_READ).unwrap();
 
     // The depth pyramid of a 4 x 4 depth image: 2 x 2, then 1 x 1 (both written in 1 SPD dispatch).
-    let depth: Vec<f32> = (0..16).map(|i| [0.1, 0.5, 0.3, 0.2][i % 4] * if i == 13 { 1.5 } else { 1.0 }).collect();
+    let depth = Vec::from_fn(16, |i| [0.1, 0.5, 0.3, 0.2][i % 4] * if i == 13 { 1.5 } else { 1.0 });
     let usage = Usage::SAMPLED;
     let depth_image = device.create_texture(&TextureDesc::d2(4, 4, Format::R32Float, usage)).unwrap();
     let mut desc = TextureDesc::d2(2, 2, Format::R32Float, Usage::SAMPLED | Usage::STORAGE);

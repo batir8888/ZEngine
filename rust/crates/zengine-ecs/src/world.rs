@@ -199,7 +199,7 @@ impl EcsWorld {
     fn find_or_create_archetype_pairs(&mut self, pairs: &mut SmallVec<[(i32, i32); 16]>) -> i32 {
         if pairs.len() > 1 {
             // Skip sort/dedup when already strictly ascending (common for transition edges).
-            let sorted = pairs.windows(2).all(|w| w[0].0 < w[1].0);
+            let sorted = pairs.array_windows().all(|[a, b]| a.0 < b.0);
             if !sorted {
                 pairs.sort_unstable_by_key(|&(t, _)| t);
                 pairs.dedup_by_key(|(t, _)| *t);

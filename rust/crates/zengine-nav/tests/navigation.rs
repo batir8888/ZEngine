@@ -26,7 +26,7 @@ fn add_box(s: &mut Scene, name: &str, pos: Vec3, size: Vec3) -> ObjectId {
 }
 
 fn path_length(p: &NavPath) -> f32 {
-    p.corners.windows(2).map(|w| (w[1] - w[0]).length()).sum()
+    p.corners.array_windows().map(|&[a, b]| (b - a).length()).sum()
 }
 
 /// Adds a NavMeshSurface baking physics colliders (or render meshes), bakes it and stores the data on it.

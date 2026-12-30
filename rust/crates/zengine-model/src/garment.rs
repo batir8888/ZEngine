@@ -444,9 +444,8 @@ impl Panel {
             mesh.tag_verts(&label, &line);
             mesh.tag_verts(&corner(&self.name, i), &[corners[i]]);
             stitches.extend(line.iter().copied());
-            for pair in line.windows(2) {
-                let id =
-                    mesh.edge_between(pair[0], pair[1]).ok_or_else(|| ModelError::topology("missing stitch edge"))?;
+            for &[a, b] in line.array_windows() {
+                let id = mesh.edge_between(a, b).ok_or_else(|| ModelError::topology("missing stitch edge"))?;
                 mesh.tag_edges(&label, &[id]);
                 let faces = mesh.edge_faces(id).to_vec();
                 mesh.tag_faces(&label, &faces);

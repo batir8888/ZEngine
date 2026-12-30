@@ -585,10 +585,9 @@ fn set(el: Element, p: &str, val: &Json) -> bool {
                 pb.set_title(&text());
             }
         }
+        _ if let Some(prop) = p.strip_prefix("style.") => el.set_style(prop, &text()),
         _ => {
-            if let Some(prop) = p.strip_prefix("style.") {
-                el.set_style(prop, &text());
-            } else if !el.set_attribute(p, &text()) {
+            if !el.set_attribute(p, &text()) {
                 return false; // any UXML attribute (low-value, multiline, ...)
             }
         }

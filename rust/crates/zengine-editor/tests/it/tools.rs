@@ -443,7 +443,7 @@ fn player_build_copies_the_game_incrementally() {
     assert!(r.steps.iter().any(|s| s.0 == "Compile shaders"));
     assert!(r.steps.iter().any(|s| s.0 == "Pack game.pak"));
     assert_eq!(r.platform, if cfg!(windows) { "WindowsStandalone64" } else { "LinuxStandalone64" });
-    assert!(r.files.windows(2).all(|w| w[0].2 >= w[1].2), "largest first");
+    assert!(r.files.array_windows().all(|[a, b]| a.2 >= b.2), "largest first");
     // The report round-trips through its JSON.
     let back = BuildReport::from_json(&r.to_json());
     assert_eq!(back.files, r.files);

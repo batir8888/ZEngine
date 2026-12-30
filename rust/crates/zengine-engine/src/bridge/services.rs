@@ -938,7 +938,7 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             e.audio().borrow_mut().set_listener_pause(f != 0.0);
             r.num(1.0)
         }
-        "app.dataPath" => r.str(&format!("{}/Assets", e.project_root().to_string_lossy())),
+        "app.dataPath" => r.str(&format!("{}/Assets", e.project_root().display())),
         "app.persistentDataPath" => r.str(&e.persistent_data_path().to_string_lossy().replace('\\', "/")),
         "app.productName" => r.str(&e.settings().product_name),
         "app.companyName" => r.str(&e.settings().company_name),

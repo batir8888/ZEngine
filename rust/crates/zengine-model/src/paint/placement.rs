@@ -125,9 +125,9 @@ impl Placement {
         let first = v(path.points[0]);
         let lengths = path
             .points
-            .windows(2)
-            .map(|p| {
-                let d = v(p[1]) - v(p[0]);
+            .array_windows()
+            .map(|&[a, b]| {
+                let d = v(b) - v(a);
                 f64::from(d.x).hypot(d.y.into()).hypot(d.z.into())
             })
             .collect::<Vec<_>>();

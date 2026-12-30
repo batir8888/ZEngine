@@ -627,9 +627,9 @@ impl Context<'_> {
                             // Pick up pigment upstream from the nearest segment
                             // instead of smearing across the chord of a bent stroke.
                             let (mut closest, mut source) = (f32::INFINITY, first);
-                            for pair in path.points.windows(2) {
-                                let a = v(pair[0]);
-                                let d = v(pair[1]) - a;
+                            for &[p0, p1] in path.points.array_windows() {
+                                let a = v(p0);
+                                let d = v(p1) - a;
                                 let t = ((p - a).dot(d) / d.dot(d).max(1e-12)).clamp(0., 1.);
                                 let dist = (p - a - d * t).length();
                                 if dist < closest {

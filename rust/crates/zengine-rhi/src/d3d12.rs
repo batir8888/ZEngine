@@ -1209,7 +1209,7 @@ impl Device {
                 "feature query",
                 device.CheckFeatureSupport(
                     D3D12_FEATURE_D3D12_OPTIONS,
-                    &mut options as *mut _ as *mut std::ffi::c_void,
+                    (&raw mut options).cast(),
                     size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
                 ),
             )?;
@@ -1221,7 +1221,7 @@ impl Device {
             let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
             let has_model = device.CheckFeatureSupport(
                 D3D12_FEATURE_SHADER_MODEL,
-                &mut model as *mut _ as *mut std::ffi::c_void,
+                (&raw mut model).cast(),
                 size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>() as u32,
             );
             if has_model.is_err() || model.HighestShaderModel.0 < D3D_SHADER_MODEL_6_0.0 {
@@ -1233,7 +1233,7 @@ impl Device {
             let ray_queries = device
                 .CheckFeatureSupport(
                     D3D12_FEATURE_D3D12_OPTIONS5,
-                    &mut options5 as *mut _ as *mut std::ffi::c_void,
+                    (&raw mut options5).cast(),
                     size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>() as u32,
                 )
                 .is_ok()
@@ -1717,7 +1717,7 @@ impl Device {
         let tearing = unsafe {
             self.factory.CheckFeatureSupport(
                 DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                &mut tearing as *mut _ as *mut _,
+                (&raw mut tearing).cast(),
                 size_of_val(&tearing) as u32,
             )
         }

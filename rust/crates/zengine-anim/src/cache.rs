@@ -655,7 +655,7 @@ fn read_clip(r: &mut Reader<'_>) -> Option<AnimationClip> {
         let times = r.f32_shuffled(nk)?;
         let values = r.f32_shuffled(nk)?;
         let modes = r.take(nk)?;
-        let keys = (0..nk).map(|i| Keyframe { time: times[i], value: values[i], mode: modes[i] as i32 }).collect();
+        let keys = Vec::from_fn(nk, |i| Keyframe { time: times[i], value: values[i], mode: modes[i] as i32 });
         bindings.push(AnimationBinding { path, component, property, curve: AnimationCurve { keys } });
     }
     let nob = r.u32()? as usize;

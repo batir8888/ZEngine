@@ -139,7 +139,7 @@ fn material_channels_keep_other_maps_and_packed_bytes() {
     assert_eq!(doc.textures.len(), 5);
     assert_eq!(doc.materials[0].metallic, 0.76);
     assert_eq!(doc.materials[0].roughness, 1.0);
-    assert!(matches!(doc.materials[0].occlusion_texture, Some(TextureSlot::Embedded(0))));
+    std::assert_matches!(doc.materials[0].occlusion_texture, Some(TextureSlot::Embedded(0)));
     let packed = image::load_from_memory(&doc.textures[1].png_bytes).unwrap().to_rgb8();
     for (pixel, before) in packed.pixels().zip(source.pixels()) {
         assert_eq!((pixel[0], pixel[2]), (before[0], before[2]));

@@ -288,7 +288,7 @@ impl StencilDesc {
             ["Disabled", "Never", "Less", "Equal", "LEqual", "Greater", "NotEqual", "GEqual", "Always"];
         const OPS: [&str; 8] = ["Keep", "Zero", "Replace", "IncrSat", "DecrSat", "Invert", "IncrWrap", "DecrWrap"];
         let named = |names: &[&str]| -> Result<StencilValue, String> {
-            if let Some(p) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+            if let Some(p) = value.strip_circumfix('[', ']') {
                 return Ok(StencilValue::Property(p.to_owned()));
             }
             if let Ok(n) = value.parse::<u32>() {
@@ -842,8 +842,8 @@ impl Parser {
                 // `Properties {` (or `{` on the next line) opens the block; `Properties { ... }` is all of it.
                 let rest = t["Properties".len()..].trim();
                 let closed = rest.starts_with('{') && rest.matches('{').count() == rest.matches('}').count();
-                let inner = rest.strip_prefix('{').unwrap_or(rest);
-                let inner = if closed { inner.trim_end().strip_suffix('}').unwrap_or(inner) } else { inner }.trim();
+                let inner = rest.trim_prefix('{');
+                let inner = if closed { inner.trim_end().trim_suffix('}') } else { inner }.trim();
                 self.in_props = !closed;
                 if !inner.is_empty() {
                     self.property(line_no, inner);
@@ -1502,7 +1502,7 @@ impl ShaderAsset {
         }
         for (idx, raw) in lines.into_iter().enumerate() {
             let line_no = idx + 1;
-            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            let line = raw.trim_suffix('\r');
             let t = line.trim();
             if let Some(code) = p.code {
                 p.hlsl_line(code, line, t);
@@ -1739,7 +1739,7 @@ impl ComputeShaderAsset {
             }
         };
         let payloads: Vec<String> = misses.iter().chain(&hits).filter_map(|f| payload_of(&f.params)).collect();
-        if payloads.windows(2).any(|w| w[0] != w[1]) {
+        if payloads.array_windows().any(|[a, b]| a != b) {
             c.errors.push(format!("{path}: the hit and miss shaders take different payload types"));
         }
         let mut source = String::from(RAYTRACE_PRELUDE);

@@ -14,14 +14,14 @@ fn a_limp_chain_hangs_down_from_its_root() {
         assert_near(p, v(0.0, 2.0 - SEGMENT * i as f32, 0.0), 0.02, "bone");
     }
     // Bones turn and keep their lengths; the virtual particle past the end hangs below the last one.
-    for pair in bones.windows(2) {
-        assert!(((pair[1] - pair[0]).length() - SEGMENT).abs() < 1e-4);
+    for &[a, b] in bones.array_windows() {
+        assert!(((b - a).length() - SEGMENT).abs() < 1e-4);
     }
     let particles = rig.particles();
     assert_eq!(particles.len(), 5);
     assert_near(particles[4], v(0.0, 2.0 - SEGMENT * 4.0, 0.0), 0.03, "tip");
-    for pair in particles.windows(2) {
-        let length = (pair[1] - pair[0]).length();
+    for &[a, b] in particles.array_windows() {
+        let length = (b - a).length();
         assert!((length - SEGMENT).abs() < SEGMENT * 0.03, "segment {length}");
     }
     // Bones show the particles.
@@ -58,8 +58,8 @@ fn the_angle_limit_holds_a_hanging_chain() {
     let particles = rig.particles();
     // Each segment bends at most 20 degrees from the one before it, and the first from the horizontal.
     let mut previous = Vec3::RIGHT;
-    for pair in particles.windows(2) {
-        let dir = (pair[1] - pair[0]).normalize();
+    for &[a, b] in particles.array_windows() {
+        let dir = (b - a).normalize();
         let bend = previous.dot(dir).clamp(-1.0, 1.0).acos().to_degrees();
         assert!(bend < 23.0, "bend {bend}");
         previous = dir;

@@ -116,7 +116,7 @@ mod tests {
         let hi = Vec3::new(0.7, 0.82, 0.58);
         let test = BoxTest::new(lo, hi);
         for n in 0..79 {
-            let mut p: Vec<_> = (0..n).map(v).collect();
+            let mut p = Vec::from_fn(n, v);
             let original = p.clone();
             let mut old = vec![Vec3::ZERO; n];
             let vel: Vec<_> = (n..2 * n).map(v).collect();

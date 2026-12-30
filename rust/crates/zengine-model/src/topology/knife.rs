@@ -178,7 +178,7 @@ fn within(contour: &[Pixel], point: Vec3) -> bool {
     let mut odd = false;
     for &b in contour {
         if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
-            odd = !odd;
+            odd.toggle();
         }
         a = b;
     }
@@ -410,7 +410,7 @@ impl KnifeProject {
         let required = if self.closed { 3 } else { 2 };
         if !(required..=2048).contains(&path.len())
             || path.iter().flatten().any(|&v| !(0.0..=projector.size).contains(&v))
-            || path.windows(2).any(|p| p[0] == p[1])
+            || path.array_windows().any(|&[a, b]| a == b)
         {
             return Err(ModelError::invalid("knife needs a nondegenerate path in the camera tile, up to 2048 points"));
         }
@@ -430,7 +430,7 @@ impl KnifeProject {
             .map(|q| select::select_faces(source, q))
             .transpose()?
             .map(|f| f.into_iter().collect::<BTreeSet<_>>());
-        let mut segments = contour.windows(2).map(|p| [p[0], p[1]]).collect::<Vec<_>>();
+        let mut segments = contour.array_windows().copied().collect::<Vec<_>>();
         if self.closed {
             segments.push([*contour.last().unwrap(), contour[0]]);
         }

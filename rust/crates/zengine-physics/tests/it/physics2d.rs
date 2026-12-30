@@ -688,7 +688,7 @@ fn swept_casts_are_sorted_and_not_limited_by_stack_or_iteration_count() {
         assert_eq!(all.len(), count);
         assert_eq!(first.collider, all[0].collider);
         assert!((first.distance - all[0].distance).abs() < 0.001);
-        assert!(all.windows(2).all(|p| p[0].distance < p[1].distance));
+        assert!(all.array_windows().all(|[a, b]| a.distance < b.distance));
         assert!(w.circle_cast_all(Vec2::new(0., 0.), 0.2, dir, 1000., 0, false).is_empty());
     }
 }

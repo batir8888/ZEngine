@@ -400,7 +400,7 @@ impl AnimationEditorExt for EditorApp {
                 return true;
             }
             "anim-curves" => {
-                self.animation_editor.curves = !self.animation_editor.curves;
+                self.animation_editor.curves.toggle();
                 return true;
             }
             "create-terrain" => {
@@ -806,7 +806,7 @@ impl AnimationEditorExt for EditorApp {
                     s.need_pose = true;
                     s.applied_time = -1.0;
                 }
-                s.playing = !s.playing;
+                s.playing.toggle();
             }
         }
 
@@ -1049,8 +1049,8 @@ impl AnimationEditorExt for EditorApp {
                     Vec2::new(t_to_x(t), v_to_y(curve.evaluate(t)))
                 })
                 .collect();
-            for w in pts.windows(2) {
-                dl.add_line(w[0], w[1], gui::rgba(110, 220, 140, 255), 2.0);
+            for &[p0, p1] in pts.array_windows() {
+                dl.add_line(p0, p1, gui::rgba(110, 220, 140, 255), 2.0);
             }
             for ki in 0..curve.keys.len() {
                 let c = key_pos(clip, sb, ki);
@@ -1528,9 +1528,8 @@ impl AnimationEditorExt for EditorApp {
             && editing
             && dl.key_pressed(Key::Delete)
             && a.sel_transition >= 0
-            && (a.sel_transition as usize) < ctl.transitions.len()
+            && ctl.transitions.try_remove(a.sel_transition as usize).is_some()
         {
-            ctl.transitions.remove(a.sel_transition as usize);
             a.sel_transition = -1;
             changed = true;
         }
@@ -1607,7 +1606,7 @@ impl AnimationEditorExt for EditorApp {
             "Record",
             |a| {
                 let s = &mut a.animation_editor;
-                s.record = !s.record;
+                s.record.toggle();
                 s.playing = false;
                 s.baseline_valid = false;
             },
@@ -1617,7 +1616,7 @@ impl AnimationEditorExt for EditorApp {
             "Play",
             |a| {
                 if !a.animation_editor.record {
-                    a.animation_editor.playing = !a.animation_editor.playing;
+                    a.animation_editor.playing.toggle();
                 }
             },
             "",
@@ -2092,9 +2091,8 @@ impl AnimationEditorExt for EditorApp {
                 "-",
                 move |a| {
                     if let Some(l) = layer_of(a)
-                        && mi < l.mask.len()
+                        && l.mask.try_remove(mi).is_some()
                     {
-                        l.mask.remove(mi);
                         ctl_dirty(a);
                     }
                 },
@@ -2139,10 +2137,8 @@ impl AnimationEditorExt for EditorApp {
                 if s.layer <= 0 {
                     return;
                 }
-                if let Some(c) = s.ctl.as_mut()
-                    && (s.layer as usize) <= c.layers.len()
-                {
-                    c.layers.remove(s.layer as usize - 1);
+                if let Some(c) = s.ctl.as_mut() {
+                    c.layers.try_remove(s.layer as usize - 1);
                 }
                 s.layer = 0;
                 s.sel_state = -1;
@@ -2249,10 +2245,8 @@ impl AnimationEditorExt for EditorApp {
             b.btn(
                 "Delete",
                 move |a| {
-                    if let Some(c) = a.animation_editor.ctl.as_mut()
-                        && ti < c.transitions.len()
-                    {
-                        c.transitions.remove(ti);
+                    if let Some(c) = a.animation_editor.ctl.as_mut() {
+                        c.transitions.try_remove(ti);
                     }
                     a.animation_editor.sel_transition = -1;
                     ctl_dirty(a);
@@ -2452,9 +2446,8 @@ impl AnimationEditorExt for EditorApp {
                         "-",
                         move |a| {
                             if let Some(s) = state_of(a, si)
-                                && ci < s.tree.children.len()
+                                && s.tree.children.try_remove(ci).is_some()
                             {
-                                s.tree.children.remove(ci);
                                 ctl_dirty(a);
                             }
                         },

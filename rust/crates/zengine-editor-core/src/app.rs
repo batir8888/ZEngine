@@ -1489,7 +1489,7 @@ impl EditorApp {
                     abs
                 } else {
                     let stem = abs.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    let ext = abs.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+                    let ext = abs.extension().map(|s| format!(".{}", s.display())).unwrap_or_default();
                     abs.with_file_name(format!("{stem}-{suffix}{ext}"))
                 }
             };
@@ -2486,13 +2486,7 @@ impl EditorApp {
                 let in_flight = self.asset_scan_in_flight.clone();
                 let result = self.asset_scan_result.clone();
                 std::thread::spawn(move || {
-                    struct Reset(Arc<AtomicBool>);
-                    impl Drop for Reset {
-                        fn drop(&mut self) {
-                            self.0.store(false, Ordering::Release);
-                        }
-                    }
-                    let _guard = Reset(in_flight);
+                    let _guard = std::mem::DropGuard::new(in_flight, |f| f.store(false, Ordering::Release));
                     let fp = scan_asset_dirs_fingerprint(&dirs);
                     if let Ok(mut slot) = result.lock() {
                         *slot = Some(fp);

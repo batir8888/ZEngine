@@ -86,7 +86,7 @@ pub fn run(g: &Global, cmd: &SceneCmd, _out: &Out) -> CliResult<Report> {
             let text = if ops.trim_start().starts_with('[') {
                 ops.clone()
             } else {
-                let path = ops.strip_prefix('@').unwrap_or(ops.as_str());
+                let path = ops.trim_prefix('@');
                 std::fs::read_to_string(path).map_err(|e| {
                     crate::exit::CliError::new(Kind::NotFound, format!("Cannot read batch ops file '{path}': {e}"))
                 })?

@@ -90,29 +90,18 @@ pub fn set_renderer(renderer: Option<&Rc<RefCell<Renderer>>>) {
 /// Runs `f` (script code: an engine tick, entering Play mode) with `renderer` lent to the scripts' compute shaders
 /// and ray tracing, for hosts that own their renderer (the player, the editor); [`set_renderer`] shares one instead.
 pub fn lend_renderer<T>(renderer: &mut Renderer, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<NonNull<Renderer>>, Option<NonNull<LazyRendererFn>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            LENT.with(|l| l.set(self.0));
-            LENT_LAZY.with(|z| z.set(self.1));
-        }
-    }
     let prev_lent = LENT.with(|l| l.replace(Some(NonNull::from(renderer))));
     let prev_lazy = LENT_LAZY.with(|z| z.replace(None));
-    let _restore = Restore(prev_lent, prev_lazy);
+    let _restore = std::mem::DropGuard::new((prev_lent, prev_lazy), |(lent, lazy)| {
+        LENT.with(|l| l.set(lent));
+        LENT_LAZY.with(|z| z.set(lazy));
+    });
     f()
 }
 
 /// Runs `f` with on-demand renderer acquisition (backlog A-1): `acquire` is invoked at most once per scope,
 /// only if scripts actually invoke [`with_renderer`] (compute shaders, ray tracing, or `Graphics.ExecuteCommandBuffer`).
 pub fn lend_renderer_lazy<T>(mut acquire: impl FnMut() -> Option<NonNull<Renderer>>, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<NonNull<Renderer>>, Option<NonNull<LazyRendererFn>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            LENT.with(|l| l.set(self.0));
-            LENT_LAZY.with(|z| z.set(self.1));
-        }
-    }
     let dyn_ref: &mut (dyn FnMut() -> Option<NonNull<Renderer>> + '_) = &mut acquire;
     // SAFETY: `dyn_ref` lives on this stack frame for the entire `lend_renderer_lazy` call, and `_restore` resets
     // `LENT` and `LENT_LAZY` before `acquire` drops. `LENT_LAZY` is thread-local and never leaves this thread.
@@ -123,7 +112,10 @@ pub fn lend_renderer_lazy<T>(mut acquire: impl FnMut() -> Option<NonNull<Rendere
     };
     let prev_lent = LENT.with(|l| l.replace(None));
     let prev_lazy = LENT_LAZY.with(|z| z.replace(Some(ptr)));
-    let _restore = Restore(prev_lent, prev_lazy);
+    let _restore = std::mem::DropGuard::new((prev_lent, prev_lazy), |(lent, lazy)| {
+        LENT.with(|l| l.set(lent));
+        LENT_LAZY.with(|z| z.set(lazy));
+    });
     f()
 }
 
@@ -141,13 +133,7 @@ pub(crate) fn with_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> 
         }
     }
     if let Some(mut p) = LENT.with(Cell::take) {
-        struct Back(NonNull<Renderer>);
-        impl Drop for Back {
-            fn drop(&mut self) {
-                LENT.with(|l| l.set(Some(self.0)));
-            }
-        }
-        let _back = Back(p);
+        let _back = std::mem::DropGuard::new(p, |p| LENT.with(|l| l.set(Some(p))));
         // SAFETY: `lend_renderer` holds the exclusive borrow while the pointer is lent, and the pointer is out of
         // LENT while this reference lives, so no other reference to the renderer exists.
         return Some(f(unsafe { p.as_mut() }));
@@ -488,7 +474,7 @@ mod tests {
     fn table_is_complete() {
         let api = native_api();
         let words = size_of::<NativeApi>() / size_of::<usize>();
-        let p = (&api as *const NativeApi).cast::<usize>();
+        let p = (&raw const api).cast::<usize>();
         for i in 1..words {
             // SAFETY: the table is `words` pointer-sized members.
             assert_ne!(unsafe { *p.add(i) }, 0, "slot {i} is empty");

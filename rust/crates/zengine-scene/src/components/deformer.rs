@@ -94,8 +94,8 @@ impl VertexDeformer {
             *slot += 1;
         }
         let max_weight = starts
-            .windows(2)
-            .map(|w| influences[w[0] as usize..w[1] as usize].iter().map(|&(_, w)| w.abs()).sum::<f32>())
+            .array_windows()
+            .map(|&[s, e]| influences[s as usize..e as usize].iter().map(|&(_, w)| w.abs()).sum::<f32>())
             .fold(0.0, f32::max);
         Some(Self {
             mesh: mesh.to_owned(),
@@ -168,8 +168,8 @@ impl VertexDeformer {
     pub fn offsets(&self, mut f: impl FnMut(usize, Vec3, Vec3)) {
         let Binding { starts, influences, .. } = &*self.binding;
         let normals = !self.normals.is_empty();
-        for (v, w) in starts.windows(2).enumerate() {
-            let own = &influences[w[0] as usize..w[1] as usize];
+        for (v, &[s, e]) in starts.array_windows().enumerate() {
+            let own = &influences[s as usize..e as usize];
             if own.is_empty() {
                 continue;
             }

@@ -37,7 +37,7 @@ impl Clip {
         if self.name.trim().is_empty()
             || !(2..=65536).contains(&self.keys.len())
             || self.keys[0].time != 0.
-            || self.keys.windows(2).any(|p| !p[1].time.is_finite() || p[1].time <= p[0].time)
+            || self.keys.array_windows().any(|[a, b]| !b.time.is_finite() || b.time <= a.time)
         {
             return Err(ModelError::invalid("use a named clip with 2..65536 keys in ascending seconds starting at 0"));
         }

@@ -34,7 +34,7 @@ impl Batch {
         let timeline = tracks.first()?.binding_idx as usize;
         let times = &clip.bindings[timeline].curve.keys;
         if times.len() < 2
-            || times.windows(2).any(|p| p[1].time - p[0].time <= 1e-8)
+            || times.array_windows().any(|[a, b]| b.time - a.time <= 1e-8)
             || times.iter().any(|k| !k.time.is_finite())
             || bones.iter().any(|b| b.tracks.len() != tracks.len())
         {

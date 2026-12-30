@@ -258,7 +258,7 @@ fn custom_shaders_graphs_and_compute() {
     let src = r.compute_create_buffer(N as i32, 4);
     let dst = r.compute_create_buffer(N as i32, 4);
     assert!(src > 0 && dst > 0);
-    let input: Vec<f32> = (0..N).map(|i| i as f32).collect();
+    let input = Vec::from_fn(N, |i| i as f32);
     assert!(r.compute_set_data(src, bytemuck::cast_slice(&input), 0));
     assert!(!r.compute_set_data(src, &vec![0u8; (N + 1) * 4], 0)); // does not fit
     r.compute_set_value(&mut db, &cref, "scale", &3.0f32.to_le_bytes());

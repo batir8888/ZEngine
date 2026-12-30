@@ -336,7 +336,7 @@ impl Default for AudioSystem {
 }
 
 fn pcm_key(file: &Path, mono: bool) -> String {
-    format!("{}{}", file.to_string_lossy(), if mono { "|mono" } else { "" })
+    format!("{}{}", file.display(), if mono { "|mono" } else { "" })
 }
 
 fn group_list(graph: &Graph) -> Vec<(String, f32)> {

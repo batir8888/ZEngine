@@ -428,7 +428,7 @@ impl TimelineUitkExt for EditorApp {
         let play = f.btn(
             "Play",
             |a| {
-                a.timeline_window.playing = !a.timeline_window.playing;
+                a.timeline_window.playing.toggle();
                 if a.timeline_window.playing && !a.timeline_window.preview {
                     let t = a.timeline_window.time;
                     a.timeline_preview_at(t, false);

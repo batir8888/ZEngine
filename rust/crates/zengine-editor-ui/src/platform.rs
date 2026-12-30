@@ -195,7 +195,7 @@ pub fn move_to_recycle_bin(path: &Path) -> bool {
         let mut target = trash.join("files").join(&name);
         let mut info = trash.join("info").join(format!("{name}.trashinfo"));
         let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let ext = Path::new(&name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let ext = Path::new(&name).extension().map(|e| format!(".{}", e.display())).unwrap_or_default();
         let mut n = 2;
         while target.exists() || info.exists() {
             let cand = format!("{stem}.{n}{ext}");

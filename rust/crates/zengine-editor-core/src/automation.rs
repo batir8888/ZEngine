@@ -101,7 +101,6 @@ impl EditorApp {
 
     /// One automation command (also usable from tests). Returns false for unknown commands.
     pub fn run_test_command(&mut self, c: &str) -> bool {
-        let arg = |p: &str| c.strip_prefix(p).map(str::to_string);
         match c {
             "play" => self.enter_play(),
             "window:Multiplayer Play Mode" => return self.open_window("Multiplayer Play Mode"),
@@ -164,94 +163,85 @@ impl EditorApp {
                 );
             }
             "dump" => self.dump_scene(),
-            _ => {
-                if let Some(name) = arg("select-add:") {
-                    // Adds an object to the selection (Ctrl+click).
-                    let id = self.scene().find_by_name(&name);
-                    if let Some(id) = id {
-                        self.toggle_select(id);
-                    }
-                } else if let Some(t) = arg("tool:") {
-                    self.set_custom_tool(&t);
-                } else if let Some(t) = arg("theme:") {
-                    // Switches the editor's theme (Original, Dark, Light) as Preferences does.
-                    let Some(i) = crate::theme::THEMES.iter().position(|n| n.eq_ignore_ascii_case(&t)) else {
-                        return false;
-                    };
-                    self.prefs.theme = i as i32;
-                    self.apply_look();
-                    self.save_preferences();
-                } else if let Some(p) = arg("open-scene:") {
-                    self.request_open_scene(&p);
-                } else if let Some(p) = arg("open-prefab:") {
-                    self.open_prefab_stage(&p);
-                } else if let Some(p) = arg("open-graph:") {
-                    self.open_shader_graph(&p);
-                } else if let Some(p) = arg("open-vfx:") {
-                    self.open_vfx_graph(&p);
-                } else if let Some(a) = arg("material-shader:") {
-                    // material-shader:<material path>|<shader path>
-                    let (m, sh) = a.split_once('|').unwrap_or((&a, ""));
-                    let mut db = self.db();
-                    let (mref, sref) = (db.ref_from_path(m), db.ref_from_path(sh));
-                    if let Some(mat) = db.load_material(&mref) {
-                        let mut mat = (*mat).clone();
-                        mat.shader = sref;
-                        db.save_material(&mref, &mat);
-                    }
-                } else if let Some(p) = arg("make-variant:") {
-                    let mut db = self.db();
-                    let r = db.ref_from_path(&p);
-                    zengine_assets::prefab::create_variant(&mut db, &r);
-                } else if let Some(p) = arg("find-refs:") {
-                    self.show_asset_references(&p, false);
-                } else if let Some(p) = arg("find-scene-refs:") {
-                    self.show_asset_references(&p, true);
-                } else if let Some(p) = arg("deps:") {
-                    self.show_asset_dependencies(&p);
-                } else if let Some(p) = arg("export-package:") {
-                    self.open_export_package(&[p]);
-                } else if let Some(w) = arg("focus:") {
-                    self.pending_focus_window = w;
-                } else if let Some(rest) = arg("component:") {
-                    self.automation_component(&rest);
-                } else if let Some(m) = arg("draw-mode:") {
-                    self.draw_mode = m.trim().parse().unwrap_or(0);
-                } else if let Some(p) = arg("select-asset:") {
-                    self.selected_asset = p;
-                    self.selected = 0;
-                    self.extra_selection.clear();
-                } else if let Some(p) = arg("menu:") {
-                    // A [MenuItem] by path.
-                    self.pending_menu.push((p, 0));
-                } else if let Some(p) = arg("project-create:") {
-                    // An item of the Project "+ Create" menu, e.g. "2D/Rule Tile".
-                    self.choose_menu_item(&mut |app: &mut EditorApp| app.draw_project_create_items(), &p);
-                } else if let Some(l) = arg("layout:") {
-                    self.apply_layout(&l);
-                } else if let Some(l) = arg("save-layout:") {
-                    self.save_layout(&l);
-                } else if let Some(rest) = arg("append-file:") {
-                    // append-file:<project-relative path>|<text> (edits a script)
-                    if let Some((path, text)) = rest.split_once('|') {
-                        let f = self.project_root.join(path);
-                        let old = zengine_core::files::read_text_file(&f).unwrap_or_default();
-                        let _ = zengine_core::files::write_text_file(&f, &(old + text));
-                    }
-                } else if let Some(q) = arg("search:") {
-                    self.open_search();
-                    self.search.text = q;
-                } else if let Some(rest) = arg("bind:") {
-                    // bind:<command id>=<keys>
-                    if let Some((id, keys)) = rest.rsplit_once('=') {
-                        self.set_binding(id, KeyCombo::parse(keys));
-                    }
-                } else if let Some(p) = arg("shortcut-profile:") {
-                    self.load_shortcut_profile(&p);
-                } else {
-                    return self.panel_test_command(c);
+            _ if let Some(name) = c.strip_prefix("select-add:") => {
+                // Adds an object to the selection (Ctrl+click).
+                let id = self.scene().find_by_name(name);
+                if let Some(id) = id {
+                    self.toggle_select(id);
                 }
             }
+            _ if let Some(t) = c.strip_prefix("tool:") => self.set_custom_tool(t),
+            _ if let Some(t) = c.strip_prefix("theme:") => {
+                // Switches the editor's theme (Original, Dark, Light) as Preferences does.
+                let Some(i) = crate::theme::THEMES.iter().position(|n| n.eq_ignore_ascii_case(t)) else {
+                    return false;
+                };
+                self.prefs.theme = i as i32;
+                self.apply_look();
+                self.save_preferences();
+            }
+            _ if let Some(p) = c.strip_prefix("open-scene:") => self.request_open_scene(p),
+            _ if let Some(p) = c.strip_prefix("open-prefab:") => self.open_prefab_stage(p),
+            _ if let Some(p) = c.strip_prefix("open-graph:") => self.open_shader_graph(p),
+            _ if let Some(p) = c.strip_prefix("open-vfx:") => self.open_vfx_graph(p),
+            _ if let Some(a) = c.strip_prefix("material-shader:") => {
+                // material-shader:<material path>|<shader path>
+                let (m, sh) = a.split_once('|').unwrap_or((a, ""));
+                let mut db = self.db();
+                let (mref, sref) = (db.ref_from_path(m), db.ref_from_path(sh));
+                if let Some(mat) = db.load_material(&mref) {
+                    let mut mat = (*mat).clone();
+                    mat.shader = sref;
+                    db.save_material(&mref, &mat);
+                }
+            }
+            _ if let Some(p) = c.strip_prefix("make-variant:") => {
+                let mut db = self.db();
+                let r = db.ref_from_path(p);
+                zengine_assets::prefab::create_variant(&mut db, &r);
+            }
+            _ if let Some(p) = c.strip_prefix("find-refs:") => self.show_asset_references(p, false),
+            _ if let Some(p) = c.strip_prefix("find-scene-refs:") => self.show_asset_references(p, true),
+            _ if let Some(p) = c.strip_prefix("deps:") => self.show_asset_dependencies(p),
+            _ if let Some(p) = c.strip_prefix("export-package:") => self.open_export_package(&[p.to_owned()]),
+            _ if let Some(w) = c.strip_prefix("focus:") => self.pending_focus_window = w.to_owned(),
+            _ if let Some(rest) = c.strip_prefix("component:") => self.automation_component(rest),
+            _ if let Some(m) = c.strip_prefix("draw-mode:") => self.draw_mode = m.trim().parse().unwrap_or(0),
+            _ if let Some(p) = c.strip_prefix("select-asset:") => {
+                self.selected_asset = p.to_owned();
+                self.selected = 0;
+                self.extra_selection.clear();
+            }
+            _ if let Some(p) = c.strip_prefix("menu:") => {
+                // A [MenuItem] by path.
+                self.pending_menu.push((p.to_owned(), 0));
+            }
+            _ if let Some(p) = c.strip_prefix("project-create:") => {
+                // An item of the Project "+ Create" menu, e.g. "2D/Rule Tile".
+                self.choose_menu_item(&mut |app: &mut EditorApp| app.draw_project_create_items(), p);
+            }
+            _ if let Some(l) = c.strip_prefix("layout:") => self.apply_layout(l),
+            _ if let Some(l) = c.strip_prefix("save-layout:") => self.save_layout(l),
+            _ if let Some(rest) = c.strip_prefix("append-file:") => {
+                // append-file:<project-relative path>|<text> (edits a script)
+                if let Some((path, text)) = rest.split_once('|') {
+                    let f = self.project_root.join(path);
+                    let old = zengine_core::files::read_text_file(&f).unwrap_or_default();
+                    let _ = zengine_core::files::write_text_file(&f, &(old + text));
+                }
+            }
+            _ if let Some(q) = c.strip_prefix("search:") => {
+                self.open_search();
+                self.search.text = q.to_owned();
+            }
+            _ if let Some(rest) = c.strip_prefix("bind:") => {
+                // bind:<command id>=<keys>
+                if let Some((id, keys)) = rest.rsplit_once('=') {
+                    self.set_binding(id, KeyCombo::parse(keys));
+                }
+            }
+            _ if let Some(p) = c.strip_prefix("shortcut-profile:") => self.load_shortcut_profile(p),
+            _ => return self.panel_test_command(c),
         }
         true
     }

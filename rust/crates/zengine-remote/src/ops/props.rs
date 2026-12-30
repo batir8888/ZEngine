@@ -481,7 +481,7 @@ pub fn set_props(
             continue;
         }
         if script && k != "scriptType" && k != "fields" {
-            let name = k.strip_prefix("fields.").unwrap_or(k);
+            let name = k.trim_prefix("fields.");
             fields.insert(name.to_owned(), convert_raw(ws, scene, v, true, warnings));
             continue;
         }

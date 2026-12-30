@@ -128,21 +128,16 @@ impl Engine {
 
     /// Scope a build's editor code to its role. Restore Play mode's assemblies even if the build was cancelled.
     pub fn build_script_scope(&self, server: bool) -> impl Drop + '_ {
-        struct Restore<'a>(&'a Engine, ScriptTarget);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                let engine = self.0;
-                if engine.config.borrow().script_target != self.1 {
-                    engine.config.borrow_mut().script_target = self.1;
-                    engine.scripts.unload_assembly();
-                    engine.rebuild_scripts();
-                }
-            }
-        }
         self.wait_script_rebuild();
         let target = if server { ScriptTarget::ServerEditor } else { ScriptTarget::Editor };
         let previous = std::mem::replace(&mut self.config.borrow_mut().script_target, target);
-        Restore(self, previous)
+        std::mem::DropGuard::new(previous, |previous| {
+            if self.config.borrow().script_target != previous {
+                self.config.borrow_mut().script_target = previous;
+                self.scripts.unload_assembly();
+                self.rebuild_scripts();
+            }
+        })
     }
     pub fn script_diagnostics(&self) -> String {
         self.script_diagnostics.borrow().clone()

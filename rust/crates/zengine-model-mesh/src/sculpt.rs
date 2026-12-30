@@ -992,9 +992,9 @@ fn sample_stroke_points(points: &[[f32; 3]], step_len: f32) -> Vec<[f32; 3]> {
         return points.to_vec();
     }
     let mut out = vec![points[0]];
-    for seg in points.windows(2) {
-        let a = v3(seg[0]);
-        let b = v3(seg[1]);
+    for &[p0, p1] in points.array_windows() {
+        let a = v3(p0);
+        let b = v3(p1);
         let len = (b - a).length();
         let steps = (len / step_len).ceil().max(1.0) as usize;
         for k in 1..=steps {

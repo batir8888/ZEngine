@@ -129,7 +129,7 @@ fn point_in_polygon(p: Vec2, poly: &[Vec2]) -> bool {
     for i in 0..poly.len() {
         let (a, b) = (poly[i], poly[j]);
         if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
-            inside = !inside;
+            inside.toggle();
         }
         j = i;
     }

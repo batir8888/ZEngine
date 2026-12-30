@@ -2022,7 +2022,7 @@ impl AssetDatabase {
         let folder = path.rsplit_once('/').map_or("Assets", |(f, _)| f).to_owned();
         let src = self.absolute_path(path);
         let ext = ext_lower(path);
-        let ext = Path::new(path).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or(ext);
+        let ext = Path::new(path).extension().map(|e| format!(".{}", e.display())).unwrap_or(ext);
         let dst = self.unique_path(&folder, &stem(path), &ext);
         let dst_abs = self.absolute_path(&dst);
         if dst_abs.exists() || std::fs::copy(&src, &dst_abs).is_err() {
@@ -2042,7 +2042,7 @@ impl AssetDatabase {
         }
         let src_abs = self.absolute_path(path);
         if !rec.is_folder {
-            let ext = Path::new(path).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+            let ext = Path::new(path).extension().map(|e| format!(".{}", e.display())).unwrap_or_default();
             let dst = self.unique_path(folder, &stem(path), &ext);
             let dst_abs = self.absolute_path(&dst);
             if dst_abs.exists() || std::fs::copy(&src_abs, &dst_abs).is_err() {
@@ -2140,8 +2140,7 @@ impl AssetDatabase {
             if it.status == 2 {
                 // Keep the existing file: import under a unique name.
                 let folder = target.rsplit_once('/').map_or("", |(f, _)| f).to_owned();
-                let ext =
-                    Path::new(&target).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                let ext = Path::new(&target).extension().map(|e| format!(".{}", e.display())).unwrap_or_default();
                 target = self.unique_path(&folder, &stem(&target), &ext);
             }
             let dst = self.absolute_path(&target);

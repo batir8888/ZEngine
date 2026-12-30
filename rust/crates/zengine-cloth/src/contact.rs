@@ -271,8 +271,7 @@ fn cubic_roots_01(c0: f32, c1: f32, c2: f32, c3: f32) -> ([f32; 4], usize) {
             count += 1;
         }
     };
-    for w in knots[..nk].windows(2) {
-        let (mut lo, mut hi) = (w[0], w[1]);
+    for &[mut lo, mut hi] in knots[..nk].array_windows() {
         let (mut flo, mut fhi) = (eval(lo), eval(hi));
         if flo.abs() <= 1e-6 {
             push(lo);

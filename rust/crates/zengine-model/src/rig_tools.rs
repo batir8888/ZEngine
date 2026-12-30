@@ -34,18 +34,12 @@ impl Chain {
             .as_ref()
             .map(|n| skel.find_bone(n).ok_or_else(|| ModelError::not_found("parent bone missing")))
             .transpose()?;
-        for (name, pair) in self.names.iter().zip(self.points.windows(2)) {
-            let length = (v(pair[1]) - v(pair[0])).length();
+        for (name, &[head, tail]) in self.names.iter().zip(self.points.array_windows()) {
+            let length = (v(tail) - v(head)).length();
             if name.trim().is_empty() || skel.find_bone(name).is_some() || length < 1e-6 || !length.is_finite() {
                 return Err(ModelError::invalid("chain needs distinct bone names and nonzero lengths"));
             }
-            skel.bones.push(SkeletonBone {
-                name: name.clone(),
-                parent,
-                head: pair[0],
-                tail: pair[1],
-                ..Default::default()
-            });
+            skel.bones.push(SkeletonBone { name: name.clone(), parent, head, tail, ..Default::default() });
             parent = Some(skel.bones.len() - 1)
         }
         if let Some(part) = &self.bind {
@@ -61,11 +55,11 @@ impl Chain {
                 let p = world.transform_point(mesh.pos(id));
                 let (_, i, t) = self
                     .points
-                    .windows(2)
+                    .array_windows()
                     .enumerate()
-                    .map(|(i, w)| {
-                        let a = v(w[0]);
-                        let d = v(w[1]) - a;
+                    .map(|(i, &[p0, p1])| {
+                        let a = v(p0);
+                        let d = v(p1) - a;
                         let t = ((p - a).dot(d) / d.dot(d)).clamp(0., 1.);
                         ((p - a - d * t).length(), i, t)
                     })

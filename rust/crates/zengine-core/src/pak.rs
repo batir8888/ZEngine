@@ -437,7 +437,7 @@ fn normalize_abs(path: &Path) -> String {
                 let s = s
                     .strip_prefix(r"\\?\UNC\")
                     .map(|r| format!(r"\\{r}"))
-                    .unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned());
+                    .unwrap_or_else(|| s.trim_prefix(r"\\?\").to_owned());
                 prefix = s.replace('\\', "/");
             }
             Component::RootDir => has_root = true,

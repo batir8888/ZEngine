@@ -112,7 +112,8 @@ fn validate_knots(k: &[f32], n: usize) -> Result<()> {
     if k.is_empty() {
         return Ok(());
     }
-    if !(n + 2..=2 * n).contains(&k.len()) || k.iter().any(|x| !x.is_finite()) || k.windows(2).any(|p| p[1] < p[0]) {
+    if !(n + 2..=2 * n).contains(&k.len()) || k.iter().any(|x| !x.is_finite()) || k.array_windows().any(|&[a, b]| b < a)
+    {
         return Err(ModelError::invalid("use non-decreasing NURBS knots with degree 1..n-1"));
     }
     let degree = k.len() - n - 1;

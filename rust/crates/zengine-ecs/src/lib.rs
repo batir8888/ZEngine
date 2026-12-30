@@ -207,7 +207,7 @@ mod tests {
         let ecb = world.create_ecb();
         let ph = world.ecb_mut(ecb).unwrap().create_entity(&[lt_t]);
         let v = Velocity { dx: 7.0, dy: 8.0 };
-        let v_bytes = unsafe { std::slice::from_raw_parts(&v as *const Velocity as *const u8, size_of::<Velocity>()) };
+        let v_bytes = unsafe { std::slice::from_raw_parts((&raw const v).cast::<u8>(), size_of::<Velocity>()) };
         world.ecb_mut(ecb).unwrap().add_component_raw(ph, vel_t, v_bytes);
         world.playback_ecb(ecb);
         assert_eq!(world.query_entity_count(q), 401);

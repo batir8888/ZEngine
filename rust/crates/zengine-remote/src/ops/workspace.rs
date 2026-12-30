@@ -449,7 +449,7 @@ pub fn object_path(scene: &Scene, id: ObjectId) -> String {
 
 /// An object by id (`12`) or hierarchy path (`Root/Child`, `Enemy#2`); a leading `@` is allowed.
 pub fn find_object(scene: &Scene, addr: &str) -> CliResult<ObjectId> {
-    let addr = addr.strip_prefix('@').unwrap_or(addr).trim();
+    let addr = addr.trim_prefix('@').trim();
     if let Ok(id) = addr.parse::<ObjectId>()
         && scene.get(id).is_some()
     {

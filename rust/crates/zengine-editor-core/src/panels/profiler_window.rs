@@ -100,7 +100,7 @@ impl State {
     }
     pub fn sort_by(&mut self, s: SortBy) {
         if self.sort == s {
-            self.descending = !self.descending;
+            self.descending.toggle();
         } else {
             self.sort = s;
             self.descending = s != SortBy::Name;

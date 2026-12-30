@@ -105,11 +105,9 @@ impl Field {
                     bb.encapsulate_point(p - Vec3::ONE * r);
                     bb.encapsulate_point(p + Vec3::ONE * r);
                 }
-                for pair in points.windows(2) {
-                    let [x, y, z, radius] = pair[0];
-                    let start = Vec3::new(x, y, z);
-                    let [x, y, z, r] = pair[1];
-                    let delta = Vec3::new(x, y, z) - start;
+                for &[[x0, y0, z0, radius], [x1, y1, z1, r]] in points.array_windows() {
+                    let start = Vec3::new(x0, y0, z0);
+                    let delta = Vec3::new(x1, y1, z1) - start;
                     let length = delta.length();
                     if length <= 1e-7 {
                         return Err(ModelError::invalid("limb has consecutive coincident points"));

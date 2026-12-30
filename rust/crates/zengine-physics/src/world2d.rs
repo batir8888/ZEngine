@@ -125,8 +125,8 @@ fn triangulate(mut pts: Vec<Vec2>) -> Vec<[Vec2; 3]> {
         (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
     }
 
-    let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { n - 1 } else { i - 1 }).collect();
-    let mut next: Vec<usize> = (0..n).map(|i| if i + 1 == n { 0 } else { i + 1 }).collect();
+    let mut prev = Vec::from_fn(n, |i| if i == 0 { n - 1 } else { i - 1 });
+    let mut next = Vec::from_fn(n, |i| if i + 1 == n { 0 } else { i + 1 });
     let mut alive = vec![true; n];
     let mut is_reflex = vec![false; n];
     let mut reflex_list: Vec<usize> = Vec::new();
@@ -820,11 +820,11 @@ impl Impl {
             }
             Collider2DRef::Edge(e) => {
                 let pts: Vec<Vec2> = points2d(&e.points).into_iter().map(|p| local(p + base.offset)).collect();
-                for w in pts.windows(2) {
+                for &[a, b] in pts.array_windows() {
                     let shape = if e.edge_radius > 0.0 {
-                        SharedShape::capsule(v(w[0]), v(w[1]), e.edge_radius)
+                        SharedShape::capsule(v(a), v(b), e.edge_radius)
                     } else {
-                        SharedShape::segment(v(w[0]), v(w[1]))
+                        SharedShape::segment(v(a), v(b))
                     };
                     shapes.push((Pose::IDENTITY, shape));
                 }
@@ -998,9 +998,7 @@ impl Impl {
                 b.mass_dirty = true;
             }
         }
-        let gone: Vec<ObjectId> = self.bodies.iter().filter(|(_, b)| !b.seen).map(|(id, _)| *id).collect();
-        for go in gone {
-            let Some(br) = self.bodies.remove(&go) else { continue };
+        for (_, br) in self.bodies.extract_if(|_, b| !b.seen) {
             self.world.remove_body(br.handle);
         }
         self.update_mass(scene);
@@ -1192,9 +1190,7 @@ impl Impl {
         }
         self.active_joints = joints;
         if self.joints.len() > live.len() {
-            let dead: Vec<ObjectId> = self.joints.keys().filter(|id| !live.contains(*id)).copied().collect();
-            for id in dead {
-                let Some(rec) = self.joints.remove(&id) else { continue };
+            for (_, rec) in self.joints.extract_if(|id, _| !live.contains(id)) {
                 self.world.impulse_joints.remove(rec.handle, true);
                 if let Some(h) = rec.helper {
                     self.world.remove_body(h);
@@ -1643,7 +1639,7 @@ impl Physics2DWorld {
         let shapes = &imp.shapes;
         for (_, c) in imp.world.colliders.iter_mut() {
             let bits = c.collision_groups().memberships.bits();
-            let layer = if bits != 0 { bits.trailing_zeros() as usize } else { 0 };
+            let layer = bits.lowest_one().unwrap_or(0) as usize;
             let (inc, exc) =
                 shapes.get(&(c.user_data as ObjectId)).map_or((0, 0), |s| (s.include_layers, s.exclude_layers));
             let mask = (matrix[layer.min(31)] | inc) & !exc;

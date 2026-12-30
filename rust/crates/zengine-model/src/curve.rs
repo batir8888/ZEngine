@@ -235,8 +235,8 @@ impl Spline {
     pub fn length(&self, tolerance: f32) -> Result<f32> {
         let pts = self.flatten(tolerance)?;
         let mut total = 0.0f32;
-        for w in pts.windows(2) {
-            total += (w[1] - w[0]).length();
+        for &[a, b] in pts.array_windows() {
+            total += (b - a).length();
         }
         if self.closed && pts.len() >= 2 {
             total += (pts[0] - pts[pts.len() - 1]).length();
@@ -990,8 +990,8 @@ impl ToMesh {
             let frames = rmf_frames(&path, spline.closed, self.width_axis)?;
 
             let mut lengths = vec![0.0f32];
-            for w in path.windows(2) {
-                lengths.push(lengths.last().unwrap() + (w[1] - w[0]).length());
+            for &[a, b] in path.array_windows() {
+                lengths.push(lengths.last().unwrap() + (b - a).length());
             }
             let total_len = if spline.closed {
                 lengths.last().unwrap() + (path[0] - *path.last().unwrap()).length()

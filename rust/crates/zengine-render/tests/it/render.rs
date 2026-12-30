@@ -86,10 +86,9 @@ fn smoke_scene_renders() {
     let mut rt2 = r.create_render_target(640, 360);
     r.render_scene(&mut db, &mut scene, &post, &mut rt2);
     let px2 = r.readback_rgba(&rt2).unwrap();
-    let differ = px.as_chunks::<4>().0.iter().zip(px2.chunks_exact(4)).filter(|(a, b)| a != b).count();
+    let differ = px.as_chunks::<4>().0.iter().zip(px2.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
     assert!(differ > 640 * 360 / 4, "post-processing changed only {differ} pixels");
-    let colors2: HashSet<[u8; 4]> =
-        px2.as_chunks::<4>().0.iter().step_by(97).map(|p| [p[0], p[1], p[2], p[3]]).collect();
+    let colors2: HashSet<[u8; 4]> = px2.as_chunks::<4>().0.iter().step_by(97).copied().collect();
     assert!(colors2.len() > 20);
     image::save_buffer(
         std::env::temp_dir().join("zengine_rust_post.png"),
@@ -108,7 +107,7 @@ fn smoke_scene_renders() {
         let refpx = img.to_rgba8();
         assert_eq!((refpx.width(), refpx.height()), (640, 360));
         let (mut sum, mut big) = (0f64, 0usize);
-        for (a, b) in px.as_chunks::<4>().0.iter().zip(refpx.as_raw().chunks_exact(4)) {
+        for (a, b) in px.as_chunks::<4>().0.iter().zip(refpx.as_raw().as_chunks::<4>().0) {
             let d = (0..3).map(|c| (a[c] as i32 - b[c] as i32).abs()).max().unwrap();
             sum += d as f64;
             big += (d > 24) as usize;

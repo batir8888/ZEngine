@@ -880,7 +880,7 @@ impl Device {
         desc.height = if desc.dimension == Dimension::D1 { 1 } else { desc.height.max(1) };
         desc.layers = desc.layers.max(1);
         let largest = desc.width.max(desc.height).max(if desc.dimension == Dimension::D3 { desc.layers } else { 1 });
-        desc.mips = desc.mips.clamp(1, 32 - largest.leading_zeros());
+        desc.mips = desc.mips.clamp(1, largest.bit_width());
         let f = desc.format;
         // A texture also viewed in its other format is stored as sRGB (WebGL cannot reinterpret).
         let stored = if desc.other_format { f.srgb() } else { f };
@@ -1611,12 +1611,12 @@ impl PipelineCache {
 
 /// Timestamp queries: browsers have none between commands ([`Device::create_timestamps`] fails).
 pub struct TimestampHeap {
-    _never: std::convert::Infallible,
+    _never: !,
 }
 
 /// Ray tracing structures: WebGL has none.
 pub struct AccelStructure {
-    _never: std::convert::Infallible,
+    _never: !,
 }
 
 struct BufferInner {

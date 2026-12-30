@@ -277,7 +277,7 @@ impl EditorApp {
             let id = id.clone();
             defer(move |a| {
                 for ov in a.overlays.overlays.iter_mut().filter(|ov| ov.id == id) {
-                    ov.collapsed = !ov.collapsed;
+                    ov.collapsed.toggle();
                 }
                 a.save_overlays();
             });

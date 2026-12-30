@@ -117,7 +117,7 @@ fn assembly_layout(scripts: &ScriptSystem, root: &Path, defines: &[String]) {
         assert!(scripts.has_type(t), "{t}");
     }
     let types = scripts.script_types();
-    assert!(types.windows(2).all(|w| w[0] <= w[1]), "sorted");
+    assert!(types.array_windows().all(|[a, b]| a <= b), "sorted");
     for f in ["Game.Core.dll", "Game.Play.dll", "Assembly-CSharp.dll"] {
         assert!(out.join(f).exists(), "{f}");
     }

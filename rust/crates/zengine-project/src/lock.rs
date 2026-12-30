@@ -136,7 +136,7 @@ mod imp {
         }
         let mut ctx = Ctx { pid, found: std::ptr::null_mut() };
         // SAFETY: the callback only touches `ctx`, which outlives the call.
-        unsafe { EnumWindows(Some(enum_proc), &mut ctx as *mut Ctx as LPARAM) };
+        unsafe { EnumWindows(Some(enum_proc), &raw mut ctx as LPARAM) };
         if ctx.found.is_null() {
             return false;
         }

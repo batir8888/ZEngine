@@ -103,7 +103,7 @@ fn solution(g: &Global) -> CliResult<Report> {
     }
     let projects: Vec<String> =
         zengine_script::script_project_specs(&root).iter().map(|s| format!("{}.csproj", s.name)).collect();
-    let rel = |p: &std::path::Path| p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    let rel = |p: &std::path::Path| p.trim_prefix(&root).to_string_lossy().replace('\\', "/");
     let human = format!("Wrote {}, {} and {}", rel(&files.sln), rel(&files.slnx), projects.join(", "));
     Ok(Report::new(json!({
         "sln": rel(&files.sln),

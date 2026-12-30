@@ -297,13 +297,7 @@ fn pack_listing_round_trips_all_reflection_queries() {
     let refl_file = precompile_reflect_stage(dir.path(), compute_src, "CS", Stage::Compute, &[]).unwrap();
     assert!(refl_file.extension().is_some_and(|e| e == "refl") && refl_file.is_file());
     add_shipped_cache(dir.path().to_path_buf());
-    struct Guard(std::path::PathBuf);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            remove_shipped_cache(&self.0);
-        }
-    }
-    let _g = Guard(dir.path().to_path_buf());
+    let _g = std::mem::DropGuard::new(dir.path(), remove_shipped_cache);
     let dxil_before = dxil_requests();
     let misses_before = shipped_misses();
     let hit = shipped_reflection(compute_src, "CS", Stage::Compute, &[]).unwrap();

@@ -80,7 +80,7 @@ pub fn estimate_shader_variants(source: &str) -> usize {
         if let Some(rest) = t.strip_prefix("#pragma multi_compile").or_else(|| t.strip_prefix("#pragma shader_feature"))
             && (rest.starts_with("_local") || rest.starts_with(" ") || rest.starts_with('\t'))
         {
-            let body = rest.strip_prefix("_local").unwrap_or(rest);
+            let body = rest.trim_prefix("_local");
             let count = body.split_whitespace().count();
             if count > 1 {
                 variants = variants.saturating_mul(count.min(16));

@@ -141,7 +141,7 @@ fn leaf(label: &str, shortcut: Option<&str>, checked: bool, enabled: bool, toggl
         false
     });
     if hit && let Some(t) = toggle {
-        *t = !*t;
+        t.toggle();
     }
     hit
 }

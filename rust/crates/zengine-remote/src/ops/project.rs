@@ -66,7 +66,7 @@ pub fn dump(j: &Json) -> String {
 
 /// A path relative to the project with forward slashes (as the engine stores them).
 pub fn rel(root: &Path, p: &Path) -> String {
-    p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
+    p.trim_prefix(root).to_string_lossy().replace('\\', "/")
 }
 
 pub fn files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {

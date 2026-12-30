@@ -104,7 +104,7 @@ impl Profile {
         if closed {
             points.push(points[0]);
         }
-        if points.windows(2).any(|p| (p[1] - p[0]).length() <= 1e-7) {
+        if points.array_windows().any(|&[a, b]| (b - a).length() <= 1e-7) {
             return Err(ModelError::invalid("coincident points in a loft section"));
         }
         let last = points.len() - 1;
@@ -117,12 +117,12 @@ impl Profile {
         } else if closed {
             indices.push(last);
         }
-        if indices[0] != 0 || *indices.last().unwrap() != last || indices.windows(2).any(|w| w[0] >= w[1]) {
+        if indices[0] != 0 || *indices.last().unwrap() != last || indices.array_windows().any(|&[a, b]| a >= b) {
             return Err(ModelError::invalid(
                 "loft anchors must follow section order and include the endpoints of an open profile",
             ));
         }
-        let arcs = indices.windows(2).map(|a| (a[0], a[1])).collect();
+        let arcs = indices.array_windows().map(|&[a, b]| (a, b)).collect();
         Ok(Self { points, arcs })
     }
 
@@ -130,7 +130,7 @@ impl Profile {
         let mut output = Vec::new();
         for (&(a, b), &count) in self.arcs.iter().zip(counts) {
             let mut pieces = vec![1; b - a];
-            let lengths = self.points[a..=b].windows(2).map(|p| (p[1] - p[0]).length()).collect::<Vec<_>>();
+            let lengths = self.points[a..=b].array_windows().map(|&[p0, p1]| (p1 - p0).length()).collect::<Vec<_>>();
             distribute(&mut pieces, &lengths, count);
             for (j, &cuts) in pieces.iter().enumerate() {
                 for k in 0..cuts {
@@ -259,7 +259,7 @@ impl Loft {
         for p in &profiles {
             for (i, &(l, r)) in p.arcs.iter().enumerate() {
                 counts[i] = counts[i].max(r - l);
-                lengths[i] += p.points[l..=r].windows(2).map(|w| (w[1] - w[0]).length()).sum::<f32>();
+                lengths[i] += p.points[l..=r].array_windows().map(|&[p0, p1]| (p1 - p0).length()).sum::<f32>();
             }
         }
         let minimum = counts.iter().sum::<usize>();

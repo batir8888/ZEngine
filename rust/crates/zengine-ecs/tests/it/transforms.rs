@@ -92,8 +92,8 @@ fn reversed_deep_chain_and_cycle_have_a_stable_iterative_order() {
     let b = world.builtin();
     let lt = LocalTransform::from_position(Vec3::ONE);
     let nodes: Vec<_> = (0..10_000).map(|_| child(&mut world, Entity::NULL, lt)).collect();
-    for pair in nodes.windows(2) {
-        world.set_component(pair[0], b.parent, Parent { value: pair[1] });
+    for &[a, parent] in nodes.array_windows() {
+        world.set_component(a, b.parent, Parent { value: parent });
     }
     world.update_transforms_incremental();
     assert_eq!(matrix(&world, nodes[0]).translation(), Vec3::ONE * 10_000.);

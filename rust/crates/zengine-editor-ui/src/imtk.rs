@@ -1247,7 +1247,7 @@ pub mod ui {
             record_item(&display(label), *v, true, false);
             with_tk(|t| t.combos.last_mut().expect("combo").index += 1);
             if hit {
-                *v = !*v;
+                v.toggle();
                 return true;
             }
             return false;

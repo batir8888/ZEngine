@@ -73,7 +73,7 @@ fn install(base: &Path, target: SkillTarget, force: bool, dry_run: bool) -> CliR
         }
     };
     let old = zengine_core::files::read_text_file(&file).ok();
-    let rel = file.strip_prefix(base).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+    let rel = file.trim_prefix(base).to_string_lossy().replace('\\', "/");
     let state = match &old {
         Some(o) if o.replace("\r\n", "\n") == new.replace("\r\n", "\n") => "unchanged",
         // Our own file, changed by hand: only replaced on request (AGENTS.md: only our section is touched).

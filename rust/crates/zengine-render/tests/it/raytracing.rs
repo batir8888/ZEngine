@@ -114,7 +114,7 @@ fn kernels_and_their_errors() {
     assert_eq!(r.compute_thread_group_size(&mut db, &cref, k), Some([64, 1, 1]));
     const N: usize = 100;
     let (src, dst) = (r.compute_create_buffer(N as i32, 4), r.compute_create_buffer(N as i32, 4));
-    let input: Vec<f32> = (0..N).map(|i| i as f32).collect();
+    let input = Vec::from_fn(N, |i| i as f32);
     assert!(r.compute_set_data(src, bytemuck::cast_slice(&input), 0));
     r.compute_set_value(&mut db, &cref, "scale", &2.0f32.to_le_bytes());
     r.compute_set_value(&mut db, &cref, "count", &(N as u32).to_le_bytes());

@@ -205,7 +205,7 @@ fn resolve_font(font: &str) -> Cow<'_, str> {
     }
     let f = FONT_RESOLVER.with(|r| r.borrow().clone());
     match f.and_then(|f| f(font)) {
-        Some(p) => Cow::Owned(format!("file:{}", p.to_string_lossy())),
+        Some(p) => Cow::Owned(format!("file:{}", p.display())),
         None => Cow::Borrowed(font),
     }
 }
@@ -1390,7 +1390,7 @@ impl<'a> Painter<'a> {
             }
             // Horizontal and vertical lines stay hard (crisp grid lines); anything slanted is anti-aliased.
             let along_grid = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 1e-3 || (a.y - b.y).abs() < 1e-3;
-            let hard = tp.windows(2).all(|s| along_grid(s[0], s[1])) && (!*closed || along_grid(tp[n - 1], tp[0]));
+            let hard = tp.array_windows().all(|&[a, b]| along_grid(a, b)) && (!*closed || along_grid(tp[n - 1], tp[0]));
             if !hard {
                 self.stroke_aa(&tp, *closed, c, hw);
                 continue;

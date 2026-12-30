@@ -91,7 +91,7 @@ fn main() {
             continue;
         }
         let name = path.file_name().unwrap().to_str().unwrap();
-        let stem = name.strip_suffix(".hlsl").unwrap_or(name);
+        let stem = name.trim_suffix(".hlsl");
         if FSR3_NAMES.contains(&stem) {
             continue;
         }

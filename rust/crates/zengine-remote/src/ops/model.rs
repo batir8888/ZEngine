@@ -234,7 +234,7 @@ pub fn doc_to_model_data(doc: &ModelDocument, model_ref: &str) -> Result<zengine
             continue;
         }
         if !(2..=17).contains(&heights.len())
-            || heights.windows(2).any(|p| p[0] <= p[1])
+            || heights.array_windows().any(|&[a, b]| a <= b)
             || heights.iter().any(|h| !(0.0..=1.0).contains(h))
         {
             return Err("invalid LOD thresholds".into());
@@ -863,10 +863,9 @@ fn op_modifier(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
         }
         "remove" => {
             let idx = opt_i64(p, "index").unwrap_or(-1);
-            if idx < 0 || (idx as usize) >= part.modifiers.len() {
+            if idx < 0 || part.modifiers.try_remove(idx as usize).is_none() {
                 return err(Kind::Usage, format!("invalid modifier index {idx}"));
             }
-            part.modifiers.remove(idx as usize);
         }
         "clear" => part.modifiers.clear(),
         "apply" => {

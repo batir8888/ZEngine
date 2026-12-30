@@ -470,6 +470,6 @@ mod tests {
         let speed = after.velocity_at(&before, v(0.5, 1.0, 0.0), 0.5);
         assert!((speed.x - 1.0).abs() < 0.2 && speed.y.abs() < 1e-5);
         let mid = Shape::between(&before, &after, 0.5);
-        assert!(matches!(mid, Shape::Capsule { b, .. } if (b.x - 0.5).abs() < 1e-6));
+        std::assert_matches!(mid, Shape::Capsule { b, .. } if (b.x - 0.5).abs() < 1e-6);
     }
 }

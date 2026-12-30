@@ -71,8 +71,8 @@ fn m63_procedural_textures_tile_seamlessly_and_embed_normal() {
     )
     .unwrap();
     assert!(rep.normal_texture_index.is_some());
-    assert!(matches!(doc.materials[0].albedo_texture, Some(TextureSlot::Embedded(0))));
-    assert!(matches!(doc.materials[0].normal_texture, Some(TextureSlot::Embedded(1))));
+    std::assert_matches!(doc.materials[0].albedo_texture, Some(TextureSlot::Embedded(0)));
+    std::assert_matches!(doc.materials[0].normal_texture, Some(TextureSlot::Embedded(1)));
 }
 
 #[test]

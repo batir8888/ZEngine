@@ -422,7 +422,7 @@ fn minimal_native_api_is_complete() {
     let api = minimal_native_api();
     assert_eq!(api.size as usize, size_of::<NativeApi>());
     let words = size_of::<NativeApi>() / size_of::<usize>();
-    let p = (&api as *const NativeApi).cast::<usize>();
+    let p = (&raw const api).cast::<usize>();
     for i in 1..words {
         // SAFETY: the table is `words` pointer-sized slots.
         assert_ne!(unsafe { *p.add(i) }, 0, "slot {i}");
@@ -751,7 +751,7 @@ fn nav_agent_path_length_times() {
                         a.remaining_distance()
                     } else {
                         let c = &a.corners[a.corner as usize..];
-                        c.windows(2).fold((c[0] - a.next_position).length(), |s, w| s + (w[1] - w[0]).length())
+                        c.array_windows().fold((c[0] - a.next_position).length(), |s, &[p, q]| s + (q - p).length())
                     }
                 })
                 .sum();

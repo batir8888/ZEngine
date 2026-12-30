@@ -339,7 +339,7 @@ impl<B: OwnBackend> RadianceCascades2d<B> {
                 list.set_resources(&srvs)?;
                 list.set_storage(&[Bind::Texture(dst)])?;
                 list.dispatch(gx, gy, 1);
-                src_is_a = !src_is_a;
+                src_is_a.toggle();
                 step /= 2;
             }
             let jfa_final = if src_is_a { &tgt.jfa_a } else { &tgt.jfa_b };
@@ -378,7 +378,7 @@ impl<B: OwnBackend> RadianceCascades2d<B> {
             list.set_resources(&srvs)?;
             list.set_storage(&[Bind::Texture(dst)])?;
             list.dispatch(ax, ay, 1);
-            prev_is_a = !prev_is_a;
+            prev_is_a.toggle();
         }
         let cascade0 = if prev_is_a { &tgt.rc_a } else { &tgt.rc_b };
 
