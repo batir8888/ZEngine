@@ -44,98 +44,204 @@ function Assert-DistributionExecutablesWritable {
     }
 }
 
-Assert-DistributionExecutablesWritable
-Write-Host "=== Rust: zengine-editor, zengine-player, zengine ($Config$(if ($Fast) { ', fast' }))"
-$rust = Join-Path $root "rust"
-# Release: the player that ships in games gets fat LTO (profile dist), the editor and the command line plain release
-# (no LTO: ~2s link vs ~5m15s thin LTO, frame delta within noise); the two profiles have separate target folders and
-# locks, so both cargo runs go at once. -Fast builds the player with thin LTO (dist-thin) for trying a dist out rather
-# than shipping games. Debug builds everything with the dev profile.
-$builds = if ($Config -eq "Debug") {
-    @{ "debug" = @("zengine-editor", "zengine-player", "zengine-cli") }
-} elseif ($Fast) {
-    @{ "dist-thin" = @("zengine-player"); "release" = @("zengine-editor", "zengine-cli") }
-} else {
-    @{ "dist" = @("zengine-player"); "release" = @("zengine-editor", "zengine-cli") }
-}
-# For Windows releases, git changes should only update the distribution copies, never invalidate player LTO.
-$stamp = $isWin -and $Config -eq "Release"
-$dirty = & (Join-Path $PSScriptRoot "build-dirty.ps1")
-if (-not $stamp) { $env:ZENGINE_BUILD_DIRTY = $dirty }
-$procs = foreach ($prof in $builds.Keys) {
-    $cargoArgs = @("build") + ($builds[$prof] | ForEach-Object { "-p", $_ })
-    if ($stamp) {
-        $cargoArgs += "--features", "dist-stamp"
-        if ($prof -eq "release") { $cargoArgs += "-p", "zengine-build" }
+function Get-Sha256Hex([string]$text) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+        return ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace "-", "").ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
     }
-    if ($prof -ne "debug") { $cargoArgs += "--profile", $prof }
-    $p = Start-Process cargo -ArgumentList $cargoArgs -WorkingDirectory $rust -NoNewWindow -PassThru
-    $null = $p.Handle # keeps ExitCode readable after the process exits
-    $p
 }
-$env:ZENGINE_BUILD_DIRTY = $null
-$procs | ForEach-Object { $_.WaitForExit() }
-if ($procs | Where-Object { $_.ExitCode -ne 0 }) { throw "cargo build failed" }
 
-# The editor may have started while Cargo was running. Check all three before copying the first.
+function Get-DirectorySignature([string]$dir) {
+    if (-not (Test-Path -LiteralPath $dir)) { return "" }
+    $base = (Resolve-Path -LiteralPath $dir).Path.TrimEnd("\", "/")
+    $lines = Get-ChildItem -LiteralPath $base -Recurse -File | Sort-Object FullName | ForEach-Object {
+        $rel = $_.FullName.Substring($base.Length).TrimStart("\", "/").Replace("\", "/")
+        "$rel|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)"
+    }
+    return Get-Sha256Hex ($lines -join "`n")
+}
+
+function Sync-DirectoryIfChanged([string]$src, [string]$dst) {
+    if ((Test-Path -LiteralPath $dst) -and ((Get-DirectorySignature $src) -eq (Get-DirectorySignature $dst))) {
+        return $false
+    }
+    if (Test-Path -LiteralPath $dst) { Remove-Item -Recurse -Force -LiteralPath $dst }
+    Copy-Item -Recurse -LiteralPath $src -Destination $dst
+    return $true
+}
+
+function Copy-FileIfChanged([string]$src, [string]$dst) {
+    $s = Get-Item -LiteralPath $src
+    if (Test-Path -LiteralPath $dst) {
+        $d = Get-Item -LiteralPath $dst
+        if ($d.Length -eq $s.Length -and $d.LastWriteTimeUtc -eq $s.LastWriteTimeUtc) { return }
+    }
+    Copy-Item -Force -LiteralPath $src -Destination $dst
+}
+
+function Get-ManagedInputSignature([string]$managedSrc, [string]$cargoToml, [string]$mode, [string]$targetRid) {
+    $base = (Resolve-Path -LiteralPath $managedSrc).Path.TrimEnd("\", "/")
+    $verMatch = [regex]::Match((Get-Content -Raw -LiteralPath $cargoToml), '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"')
+    $engineVer = if ($verMatch.Success) { $verMatch.Groups[1].Value } else { "" }
+    $lines = @("ver=$engineVer", "mode=$mode", "rid=$targetRid")
+    $files = Get-ChildItem -LiteralPath $base -Recurse -File | Where-Object {
+        $rel = $_.FullName.Substring($base.Length).TrimStart("\", "/").Replace("\", "/")
+        ($rel -notmatch '(?:^|/)(?:obj|bin)/') -and ($_.Extension -in ".cs", ".csproj", ".props", ".targets")
+    } | Sort-Object FullName
+    foreach ($f in $files) {
+        $rel = $f.FullName.Substring($base.Length).TrimStart("\", "/").Replace("\", "/")
+        $lines += "$rel|$($f.Length)|$($f.LastWriteTimeUtc.Ticks)"
+    }
+    return Get-Sha256Hex ($lines -join "`n")
+}
+
 Assert-DistributionExecutablesWritable
 New-Item -ItemType Directory -Force $Prefix | Out-Null
-$copies = foreach ($prof in $builds.Keys) {
-    foreach ($package in $builds[$prof]) {
-        $name = if ($package -eq "zengine-cli") { "zengine" } else { $package }
-        Copy-Item -Force (Join-Path $rust "target/$prof/$name$exe") $Prefix -PassThru
+$fullPrefix = (Resolve-Path -LiteralPath $Prefix).Path
+$rust = Join-Path $root "rust"
+
+# Check whether managed C# outputs need rebuilding; when they do, run dotnet in parallel with Cargo.
+$managed = Join-Path $fullPrefix "managed"
+$csproj = Join-Path $root "managed/ZEngine/ZEngine.csproj"
+$managedMode = if ($NoReadyToRun) { "IL" } else { "R2R" }
+$managedSig = Get-ManagedInputSignature (Join-Path $root "managed/ZEngine") (Join-Path $rust "Cargo.toml") $managedMode $rid
+$stampDir = Join-Path $rust "target/tmp/dist-stamps"
+$managedStampFile = Join-Path $stampDir ("managed-" + (Get-Sha256Hex $fullPrefix.ToLowerInvariant()).Substring(0, 16) + ".stamp")
+$managedUpToDate = (Test-Path -LiteralPath $managedStampFile) -and
+    (([string](Get-Content -Raw -LiteralPath $managedStampFile)).Trim() -eq $managedSig) -and
+    (Test-Path -LiteralPath (Join-Path $managed "ZEngine.dll")) -and
+    (Test-Path -LiteralPath (Join-Path $managed "Microsoft.CodeAnalysis.CSharp.dll")) -and
+    (Test-Path -LiteralPath (Join-Path $managed "aot/ZEngine.dll"))
+
+$managedJob = $null
+if (-not $managedUpToDate) {
+    $managedJob = Start-Job -ScriptBlock {
+        param($csprojPath, $outDir, $noR2R, $targetRid)
+        $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
+        $env:DOTNET_NOLOGO = "1"
+        if (Test-Path -LiteralPath $outDir) { Remove-Item -Recurse -Force -LiteralPath $outDir }
+        if ($noR2R) {
+            $out1 = & dotnet build $csprojPath -c Release -o $outDir --nologo -v:minimal 2>&1
+        } else {
+            $out1 = & dotnet publish $csprojPath -c Release -r $targetRid --self-contained false -p:PublishReadyToRun=true -o $outDir --nologo -v:minimal 2>&1
+        }
+        $code1 = $LASTEXITCODE
+        $out2 = @()
+        $code2 = 0
+        if ($code1 -eq 0) {
+            # The NativeAOT flavor builds into its own obj folder, so it does not disturb the regular build's restore.
+            $out2 = & dotnet build $csprojPath -c Release -p:ZEngineAot=true -p:BaseIntermediateOutputPath=obj/aot/ -o (Join-Path $outDir "aot") --nologo -v:minimal 2>&1
+            $code2 = $LASTEXITCODE
+            if ($code2 -eq 0) {
+                Get-ChildItem $outDir -Recurse -Filter *.pdb | Remove-Item -Force
+            }
+        }
+        [PSCustomObject]@{
+            Code1 = $code1
+            Out1  = ($out1 | Out-String)
+            Code2 = $code2
+            Out2  = ($out2 | Out-String)
+        }
+    } -ArgumentList $csproj, $managed, [bool]$NoReadyToRun, $rid
+}
+
+try {
+    Write-Host "=== Rust: zengine-editor, zengine-player, zengine ($Config$(if ($Fast) { ', fast' }))"
+    # Release: the player that ships in games gets fat LTO (profile dist), the editor and the command line plain release
+    # (no LTO: ~2s link vs ~5m15s thin LTO, frame delta within noise); the two profiles have separate target folders and
+    # locks, so both cargo runs go at once. -Fast builds the player with thin LTO (dist-thin) for trying a dist out rather
+    # than shipping games. Debug builds everything with the dev profile.
+    $builds = if ($Config -eq "Debug") {
+        @{ "debug" = @("zengine-editor", "zengine-player", "zengine-cli") }
+    } elseif ($Fast) {
+        @{ "dist-thin" = @("zengine-player"); "release" = @("zengine-editor", "zengine-cli") }
+    } else {
+        @{ "dist" = @("zengine-player"); "release" = @("zengine-editor", "zengine-cli") }
+    }
+    # For Windows releases, git changes should only update the distribution copies, never invalidate player LTO.
+    # Debug builds keep ZENGINE_BUILD_DIRTY unset so they share the exact dev/test Cargo cache (I-5.1).
+    $stamp = $isWin -and $Config -eq "Release"
+    $dirty = if ($Config -eq "Release") { & (Join-Path $PSScriptRoot "build-dirty.ps1") } else { "" }
+    if (-not $stamp -and $Config -eq "Release") { $env:ZENGINE_BUILD_DIRTY = $dirty }
+    $procs = foreach ($prof in $builds.Keys) {
+        $cargoArgs = @("build") + ($builds[$prof] | ForEach-Object { "-p", $_ })
+        if ($stamp) {
+            $cargoArgs += "--features", "dist-stamp"
+            if ($prof -eq "release") { $cargoArgs += "-p", "zengine-build" }
+        }
+        if ($prof -ne "debug") { $cargoArgs += "--profile", $prof }
+        $p = Start-Process cargo -ArgumentList $cargoArgs -WorkingDirectory $rust -NoNewWindow -PassThru
+        $null = $p.Handle # keeps ExitCode readable after the process exits
+        $p
+    }
+    $env:ZENGINE_BUILD_DIRTY = $null
+    $procs | ForEach-Object { $_.WaitForExit() }
+    if ($procs | Where-Object { $_.ExitCode -ne 0 }) { throw "cargo build failed" }
+
+    # The editor may have started while Cargo was running. Check all three before copying the first.
+    Assert-DistributionExecutablesWritable
+    $copies = foreach ($prof in $builds.Keys) {
+        foreach ($package in $builds[$prof]) {
+            $name = if ($package -eq "zengine-cli") { "zengine" } else { $package }
+            Copy-Item -Force (Join-Path $rust "target/$prof/$name$exe") $fullPrefix -PassThru
+        }
+    }
+    if ($stamp) {
+        Push-Location $rust
+        try {
+            $env:ZENGINE_BUILD_DIRTY = $dirty
+            & (Join-Path $rust "target/release/zengine-stamp.exe") $copies.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Stamping Windows executables failed" }
+        } finally { $env:ZENGINE_BUILD_DIRTY = $null; Pop-Location }
+    }
+
+    if ($managedJob) {
+        Write-Host "=== Managed runtime (C# 15 / .NET 11, started in parallel with Cargo)"
+        $res = Receive-Job -Job $managedJob -Wait
+        Remove-Job -Job $managedJob -Force
+        $managedJob = $null
+        if ($res.Out1) { Write-Host $res.Out1.TrimEnd() }
+        if ($res.Code1 -ne 0) { throw "dotnet failed" }
+        if ($res.Out2) { Write-Host $res.Out2.TrimEnd() }
+        if ($res.Code2 -ne 0) { throw "dotnet failed (NativeAOT flavor)" }
+        New-Item -ItemType Directory -Force $stampDir | Out-Null
+        Set-Content -LiteralPath $managedStampFile -Value $managedSig -Encoding ascii
+    } else {
+        Write-Host "=== Managed runtime (C# 15 / .NET 11): up to date"
+    }
+} finally {
+    if ($managedJob) {
+        Stop-Job -Job $managedJob -ErrorAction SilentlyContinue
+        Remove-Job -Job $managedJob -Force -ErrorAction SilentlyContinue
     }
 }
-if ($stamp) {
-    Push-Location $rust
-    try {
-        $env:ZENGINE_BUILD_DIRTY = $dirty
-        & (Join-Path $rust "target/release/zengine-stamp.exe") $copies.FullName
-        if ($LASTEXITCODE -ne 0) { throw "Stamping Windows executables failed" }
-    } finally { $env:ZENGINE_BUILD_DIRTY = $null; Pop-Location }
-}
-
-Write-Host "=== Managed runtime (C# 15 / .NET 11)"
-$managed = Join-Path $Prefix "managed"
-if (Test-Path $managed) { Remove-Item -Recurse -Force $managed }
-$csproj = Join-Path $root "managed/ZEngine/ZEngine.csproj"
-$env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
-$env:DOTNET_NOLOGO = "1"
-if ($NoReadyToRun) {
-    & dotnet build $csproj -c Release -o $managed --nologo -v:minimal
-} else {
-    & dotnet publish $csproj -c Release -r $rid --self-contained false -p:PublishReadyToRun=true -o $managed --nologo -v:minimal
-}
-if ($LASTEXITCODE -ne 0) { throw "dotnet failed" }
-# The NativeAOT flavor builds into its own obj folder, so it does not disturb the regular build's restore.
-& dotnet build $csproj -c Release -p:ZEngineAot=true -p:BaseIntermediateOutputPath=obj/aot/ -o (Join-Path $managed "aot") --nologo -v:minimal
-if ($LASTEXITCODE -ne 0) { throw "dotnet failed (NativeAOT flavor)" }
-Get-ChildItem $managed -Recurse -Filter *.pdb | Remove-Item -Force
 
 Write-Host "=== Packages, fonts, shader compiler, docs"
-$packages = Join-Path $Prefix "packages"
-if (Test-Path $packages) { Remove-Item -Recurse -Force $packages }
-Copy-Item -Recurse (Join-Path $root "packages") $packages
-New-Item -ItemType Directory -Force (Join-Path $Prefix "fonts") | Out-Null
-Copy-Item -Force (Join-Path $root "assets/fonts/Roboto-Medium.ttf") (Join-Path $Prefix "fonts/DefaultFont.ttf")
+$null = Sync-DirectoryIfChanged (Join-Path $root "packages") (Join-Path $fullPrefix "packages")
+$fontsOut = Join-Path $fullPrefix "fonts"
+New-Item -ItemType Directory -Force $fontsOut | Out-Null
+Copy-FileIfChanged (Join-Path $root "assets/fonts/Roboto-Medium.ttf") (Join-Path $fontsOut "DefaultFont.ttf")
 # The editor UI font (Inter) with its bold face and licence.
 foreach ($f in "Inter-Regular.ttf", "Inter-SemiBold.ttf", "Inter-OFL.txt") {
-    Copy-Item -Force (Join-Path $root "assets/fonts/$f") (Join-Path $Prefix "fonts/$f")
+    Copy-FileIfChanged (Join-Path $root "assets/fonts/$f") (Join-Path $fontsOut $f)
 }
 $dxc = Join-Path $root "rust/.dxc"
 if (Test-Path $dxc) {
-    $dxcOut = Join-Path $Prefix "dxc"
-    if (Test-Path $dxcOut) { Remove-Item -Recurse -Force $dxcOut }
-    Copy-Item -Recurse $dxc $dxcOut
+    $null = Sync-DirectoryIfChanged $dxc (Join-Path $fullPrefix "dxc")
 } else {
     Write-Warning "rust/.dxc is missing (scripts/fetch-dxc.ps1): the editor and the player will look for DXC on PATH"
 }
-Copy-Item -Force (Join-Path $root "README.md"), (Join-Path $root "LICENSE"), (Join-Path $root "LICENSE-THIRD-PARTY.md") $Prefix
+foreach ($doc in "README.md", "LICENSE", "LICENSE-THIRD-PARTY.md") {
+    Copy-FileIfChanged (Join-Path $root $doc) (Join-Path $fullPrefix $doc)
+}
 
 foreach ($p in ($Players | ForEach-Object { $_ -split "," } | Where-Object { $_ })) {
-    & (Join-Path $PSScriptRoot "players.ps1") -Rid $p -Prefix $Prefix -Config $Config
+    & (Join-Path $PSScriptRoot "players.ps1") -Rid $p -Prefix $fullPrefix -Config $Config
 }
 
 Write-Host ""
 Write-Host "dist ready: $Prefix"
-& (Join-Path $Prefix "zengine$exe") version
+& (Join-Path $fullPrefix "zengine$exe") version

@@ -7,6 +7,7 @@
 pub mod base64;
 pub mod files;
 mod guid;
+pub mod jobs;
 pub mod log;
 pub mod mem_track;
 pub mod pak;
@@ -14,6 +15,7 @@ pub mod panics;
 pub mod progress;
 
 pub use guid::Guid;
+pub use jobs::JobSystem;
 pub use log::{LogEntry, LogLevel};
 
 /// Ordered JSON document (insertion order is kept, like `nlohmann::ordered_json`).

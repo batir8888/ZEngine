@@ -10,10 +10,9 @@ license.workspace = true
 dist-stamp = ["zengine-build/dist-stamp"]
 
 [dependencies]
-zengine-build = { workspace = true, optional = true }
+zengine-build.workspace = true
 mimalloc.workspace = true
 zengine-core.workspace = true
-zengine-editor-ui.workspace = true
 zengine-editor-core.workspace = true
 zengine-editor-graphs.workspace = true
 zengine-editor-tools.workspace = true

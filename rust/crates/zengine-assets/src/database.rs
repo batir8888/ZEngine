@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 use serde_json::Map;
-use zengine_core::{FastMap, Guid, Json, ObjectId, base64, files, log_error, log_warn};
-use zengine_platform::JobSystem;
+use zengine_core::{FastMap, Guid, JobSystem, Json, ObjectId, base64, files, log_error, log_warn};
 
 use crate::import::{self, TextureJob, file_stamp, source_stamp};
 use crate::prefab::PrefabState;
@@ -327,11 +326,7 @@ impl AssetDatabase {
                 self.mounted_pak = Some(root.to_path_buf());
             }
         }
-        self.mounts = if root.as_os_str().is_empty() {
-            Vec::new()
-        } else {
-            zengine_project::packages::PackageManager::read_mounts(root)
-        };
+        self.mounts = if root.as_os_str().is_empty() { Vec::new() } else { files::read_package_mounts(root) };
         self.cache_only = read_cache_only(&root.join(CACHE_ONLY_ASSETS));
         self.records.clear();
         self.by_guid.clear();

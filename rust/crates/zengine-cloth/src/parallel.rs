@@ -1,8 +1,8 @@
 //! Ordered in-place projections. A change to the order of constraints incident
 //! on a vertex changes Gauss-Seidel convergence and can change the final drape.
 
+use zengine_core::JobSystem;
 use zengine_math::Vec3;
-use zengine_platform::JobSystem;
 
 #[derive(Clone, Debug)]
 struct Row<const N: usize> {

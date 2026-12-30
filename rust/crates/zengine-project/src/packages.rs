@@ -678,25 +678,7 @@ impl PackageManager {
 
     /// Mounts of a project without resolving (player builds and tools): mounts.json, else Packages/* folders.
     pub fn read_mounts(project_root: &Path) -> Vec<(String, PathBuf)> {
-        if let Some(Json::Object(j)) = read_json(&project_root.join("Library").join("PackageCache").join("mounts.json"))
-        {
-            return j
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), PathBuf::from(v))))
-                .filter(|(_, p)| p.is_dir())
-                .collect();
-        }
-        let mut m: Vec<(String, PathBuf)> = zengine_core::files::read_dir(project_root.join("Packages"))
-            .map(|entries| {
-                entries
-                    .into_iter()
-                    .filter(|e| e.is_dir)
-                    .filter_map(|e| PackageInfo::load(&e.path).map(|i| (i.name, e.path)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        m.sort();
-        m
+        zengine_core::files::read_package_mounts(project_root)
     }
 
     // -------------------------------------------------------------- fetching

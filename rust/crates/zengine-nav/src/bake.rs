@@ -418,12 +418,12 @@ pub fn bake(
     };
 
     if d >= 16 && prep.len() >= 128 && !cfg!(target_os = "emscripten") {
-        let threads = zengine_platform::JobSystem::get().worker_count().max(1) as i32;
+        let threads = zengine_core::JobSystem::get().worker_count().max(1) as i32;
         let bands = (threads * 2).min(d).max(1);
         let rows_per_band = (d + bands - 1) / bands;
         let num_bands = ((d + rows_per_band - 1) / rows_per_band) as usize;
         let cols_ptr = cols.as_mut_ptr() as usize;
-        zengine_platform::JobSystem::get().parallel_for(num_bands, |bi| {
+        zengine_core::JobSystem::get().parallel_for(num_bands, |bi| {
             let z_begin = bi as i32 * rows_per_band;
             let z_end = (z_begin + rows_per_band).min(d);
             if z_begin >= z_end {
@@ -932,14 +932,14 @@ fn bake_2d(
         })
         .collect();
     if d >= 16 && ncols >= 4096 && !prep_obs.is_empty() && !cfg!(target_os = "emscripten") {
-        let threads = zengine_platform::JobSystem::get().worker_count().max(1) as i32;
+        let threads = zengine_core::JobSystem::get().worker_count().max(1) as i32;
         let bands = (threads * 2).min(d).max(1);
         let rows_per_band = (d + bands - 1) / bands;
         let num_bands = ((d + rows_per_band - 1) / rows_per_band) as usize;
         let grid_ptr = grid.as_mut_ptr() as usize;
         let obs_ref = &obstacles;
         let prep_ref = &prep_obs;
-        zengine_platform::JobSystem::get().parallel_for(num_bands, |bi| {
+        zengine_core::JobSystem::get().parallel_for(num_bands, |bi| {
             let y_begin = bi as i32 * rows_per_band;
             let y_end = (y_begin + rows_per_band).min(d);
             if y_begin >= y_end {

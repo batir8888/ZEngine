@@ -7,7 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-gpu-profile = []  # Enables GPU integration tests only.
+default = ["gpu-profile"]
+gpu-profile = []  # Enables GPU integration tests (on by default so `--features gpu-profile` never splits the build cache).
 
 [dependencies]
 zengine-geometry.workspace = true
@@ -18,12 +19,12 @@ zengine-anim = { workspace = true, features = ["recipe-schema"] }
 serde.workspace = true
 schemars.workspace = true
 serde_json.workspace = true
-rustc-hash.workspace = true
 rayon.workspace = true
 smallvec.workspace = true
 image.workspace = true
 flate2.workspace = true
-spade = "2.15.1"
+# Match parry2d's `default-features = false, features = ["std"]` so `spade` never splits `rapier2d` builds.
+spade = { version = "2.15.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 zengine-model-gpu.workspace = true

@@ -201,3 +201,35 @@ pub fn source_stamp(path: impl AsRef<Path>) -> u64 {
 pub fn str_icmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
+
+/// Package mounts of a project without resolving: `Library/PackageCache/mounts.json`, else `Packages/*` folders.
+pub fn read_package_mounts(project_root: &Path) -> Vec<(String, PathBuf)> {
+    let mounts_path = project_root.join("Library").join("PackageCache").join("mounts.json");
+    if let Ok(text) = read_text_file(&mounts_path)
+        && let Ok(crate::Json::Object(j)) = serde_json::from_str(&text)
+    {
+        return j
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), PathBuf::from(v))))
+            .filter(|(_, p)| p.is_dir())
+            .collect();
+    }
+    let mut m: Vec<(String, PathBuf)> = read_dir(project_root.join("Packages"))
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter(|e| e.is_dir)
+                .filter_map(|e| read_package_name(&e.path).map(|name| (name, e.path)))
+                .collect()
+        })
+        .unwrap_or_default();
+    m.sort();
+    m
+}
+
+fn read_package_name(package_dir: &Path) -> Option<String> {
+    let text = read_text_file(package_dir.join("package.json")).ok()?;
+    let j: crate::Json = serde_json::from_str(&text).ok()?;
+    let name = j.as_object()?.get("name")?.as_str()?;
+    (!name.is_empty()).then(|| name.to_owned())
+}

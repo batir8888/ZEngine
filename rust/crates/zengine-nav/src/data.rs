@@ -99,7 +99,7 @@ impl NavMeshData {
             let out_ptr = ortho.as_mut_ptr() as usize;
             let sx = &span_x;
             let sz = &span_z;
-            zengine_platform::JobSystem::get().parallel_for(chunks, |ci| {
+            zengine_core::JobSystem::get().parallel_for(chunks, |ci| {
                 let begin = ci * CHUNK;
                 let end = (begin + CHUNK).min(n);
                 for s in begin..end {
@@ -165,7 +165,7 @@ impl NavMeshData {
             let mut links = std::mem::take(&mut self.links);
             let links_ptr = links.as_mut_ptr() as usize;
             let data_ref: &NavMeshData = self;
-            zengine_platform::JobSystem::get().parallel_for(chunks, |ci| {
+            zengine_core::JobSystem::get().parallel_for(chunks, |ci| {
                 let begin = ci * CHUNK;
                 let end = (begin + CHUNK).min(n);
                 for s in begin..end {

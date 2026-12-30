@@ -758,7 +758,7 @@ pub(crate) fn build(
             let num_chunks = n_verts.div_ceil(CHUNK);
             let slots: Vec<std::sync::Mutex<Vec<VertexBind>>> =
                 (0..num_chunks).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-            zengine_platform::JobSystem::get().parallel_for(num_chunks, |c| {
+            zengine_core::JobSystem::get().parallel_for(num_chunks, |c| {
                 let begin = c * CHUNK;
                 let end = (begin + CHUNK).min(n_verts);
                 let mut local_near = Vec::new();

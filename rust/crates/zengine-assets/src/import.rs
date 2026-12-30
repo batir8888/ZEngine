@@ -8,9 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
-use zengine_core::files;
+use zengine_core::{JobSystem, files};
 use zengine_math::{Vec2, Vec3};
-use zengine_platform::JobSystem;
 
 use crate::types::{Mesh, Texture, TextureFormat, TextureImportSettings, Vertex};
 

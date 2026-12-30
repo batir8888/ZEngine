@@ -1950,7 +1950,7 @@ impl AnimationSystem {
             let scratches_ptr = self.parallel_scratches.as_mut_ptr() as usize;
             let eval_ref = &self.eval;
             let runtimes_ref = &self.runtimes;
-            zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
+            zengine_core::JobSystem::get().parallel_for(jobs.len(), |i| {
                 let job = &jobs[i];
                 let Some(rt) = runtimes_ref.get(&job.id) else { return };
                 let scratch = unsafe { &mut *(scratches_ptr as *mut PoseScratch).add(i) };
@@ -2000,7 +2000,7 @@ impl AnimationSystem {
                 // SAFETY: each `id` in `characters` is a unique Animator component id, so every pointer
                 // addresses a distinct `Binding` in `self.runtimes`, which is not mutated structurally during
                 // `parallel_for`.
-                zengine_platform::JobSystem::get().parallel_for(ready_ptrs.len(), |i| {
+                zengine_core::JobSystem::get().parallel_for(ready_ptrs.len(), |i| {
                     let binding = unsafe { &mut *(ready_ptrs[i] as *mut crate::character::Binding) };
                     binding.evaluate_prepared();
                 });

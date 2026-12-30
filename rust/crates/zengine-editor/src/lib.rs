@@ -30,6 +30,7 @@ pub mod panels {
 /// Registers all panel crate hooks with `zengine-editor-core`. Idempotent.
 pub fn register_panels() {
     zengine_editor_core::hooks::install(zengine_editor_core::hooks::PanelHooks {
+        build_id: zengine_build::id,
         graphs: zengine_editor_graphs::hooks(),
         tools: zengine_editor_tools::hooks(),
         scripting: zengine_editor_scripting::hooks(),

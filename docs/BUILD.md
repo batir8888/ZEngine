@@ -266,17 +266,17 @@ scripts\player-web.cmd                                                 rem со�
 
 | Профиль | Для чего | Настройки |
 |---|---|---|
-| `dev` (`cargo build`) | повседневная разработка | свои крейты `opt-level = 1`, горячие зависимости (`rapier*`/`parry*`/`nalgebra`/`image`/`symphonia*`/`ab_glyph`) — `opt-level = 3`, холодные (`schemars`/`ureq-proto`/`kurbo`/`zopfli`/`clap_*`/`windows*`) — `opt-level = 0`, остальные — `opt-level = 1`; отладочная информация — только номера строк (бэктрейсы, крэш-репорты) |
+| `dev` (`cargo build`) | повседневная разработка | свои крейты `opt-level = 1`, горячие зависимости (`rapier*`/`parry*`/`nalgebra`/`image`/`flate2`/`miniz_oxide`/`zlib-rs`/`symphonia*`/`ab_glyph`) — `opt-level = 3`, холодные (`schemars`/`ureq*`/`rustls`/`zip`/`kurbo`/`svgtypes`/`simplecss`/`usvg`/`resvg`/`tiny-skia*`/`zopfli`/`clap_*`/`notify`/`gilrs`/`winit`/`rfd`/`ash`/`windows*`) — `opt-level = 0`, остальные — `opt-level = 1`; отладочная информация — только номера строк в крейтах ZEngine (`debug = false` для сторонних зависимостей) |
 | `test-fast` (`--profile test-fast`) | ускоренный прогон CPU-тяжёлых тестов (например `zengine-model`) | наследует `dev`, но компилирует свои крейты с `opt-level = 2` |
-| `release` (`--release`) | редактор и `zengine` в `dist.ps1`, бенчмарки, тесты в release | обычный release без LTO, быстро пересобирается и линкуется |
+| `release` (`--release`) | редактор и `zengine` в `dist.ps1`, бенчмарки, тесты в release | обычный release без LTO, `debug = "line-tables-only"` для своих крейтов (`debug = false` для сторонних зависимостей), холодные `schemars`/`clap_*` с `opt-level = 0` |
 | `dist` (`--profile dist`) | плеер в `scripts\dist.ps1 -Config Release` и `players.ps1` (он уходит в игры) | fat LTO (с `codegen-units` по умолчанию, чтобы зависимости собирались параллельно), `strip = "symbols"`, `panic = "abort"` (`zengine-player.exe` 28,82 → 21,99 МБ, −23,7 %): на 5–25% быстрее release |
 | `dist-thin` (`--profile dist-thin`) | плеер в `dist.ps1 -Fast` | thin LTO, `strip = "symbols"`, `panic = "abort"`: линкуется в 2–3 раза быстрее fat, плеер на 1–9% медленнее fat |
 
 На Windows линкует `rust-lld` из тулчейна (быстрее `link.exe`). Чтобы пройти крейт отладчиком без «optimized out»,
 временно добавьте `[profile.dev.package.<крейт>]` с `opt-level = 0` и `debug = "full"`.
 
-Для подрезки накопившихся старых артефактов в `rust\target` (`incremental`, устаревшие бинарники и хэши `deps`/`build`)
-есть скрипт `scripts\prune-target.ps1` (поддерживает `-DryRun` и `-MaxAgeDays`, по умолчанию 7 дней). При желании
+Для подрезки накопившихся старых артефактов в `rust\target` (`incremental`, устаревшие хэши `build/<pkg>/<hash>` и legacy `deps` по профилям `debug`/`release`/`dist`/`dist-thin`)
+есть скрипт `scripts\prune-target.ps1` (поддерживает `-DryRun`, `-MaxAgeDays` по умолчанию 7 дней, `-KeepLatest` по умолчанию 2, `-Profiles` и `-IncludeCrossTargets`). При желании
 ускорить холодные пересборки между сессиями можно подключить `sccache` через переменную `RUSTC_WRAPPER=sccache`.
 
 ## Версии

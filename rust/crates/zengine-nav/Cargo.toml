@@ -9,7 +9,6 @@ license.workspace = true
 [dependencies]
 zengine-core.workspace = true
 zengine-math.workspace = true
-zengine-platform.workspace = true
 zengine-scene.workspace = true
 zengine-assets.workspace = true
 zengine-tilemap.workspace = true

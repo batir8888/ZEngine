@@ -142,7 +142,7 @@ pub fn import_models(db: &AssetDatabase, guids: &[String]) -> usize {
         return 0;
     }
     let imported = std::sync::atomic::AtomicUsize::new(0);
-    zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
+    zengine_core::JobSystem::get().parallel_for(jobs.len(), |i| {
         let (guid, path, file, cache, settings, stamp, shash) = &jobs[i];
         match load_model_from_source(file, guid) {
             Ok(mut m) => {

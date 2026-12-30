@@ -4,9 +4,8 @@
 
 use std::sync::Mutex;
 
-use zengine_core::FastMap;
+use zengine_core::{FastMap, JobSystem};
 use zengine_math::Vec3;
-use zengine_platform::JobSystem;
 
 use crate::collide::{Contact, closest_on_segments};
 use crate::grid::{Bounds, Grid, overlap};

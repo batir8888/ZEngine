@@ -299,11 +299,22 @@ impl Default for ScriptingHooks {
 }
 
 /// Function pointers supplied by the top-level `zengine-editor` crate when registering panel crates.
-#[derive(Default)]
 pub struct PanelHooks {
+    pub build_id: fn() -> &'static str,
     pub graphs: GraphHooks,
     pub tools: ToolHooks,
     pub scripting: ScriptingHooks,
+}
+
+impl Default for PanelHooks {
+    fn default() -> Self {
+        Self {
+            build_id: || "dev",
+            graphs: GraphHooks::default(),
+            tools: ToolHooks::default(),
+            scripting: ScriptingHooks::default(),
+        }
+    }
 }
 
 static HOOKS: OnceLock<PanelHooks> = OnceLock::new();

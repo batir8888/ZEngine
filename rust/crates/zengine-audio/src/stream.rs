@@ -10,8 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use zengine_core::log_warn;
-use zengine_platform::JobSystem;
+use zengine_core::{JobSystem, log_warn};
 
 use crate::decode::StreamDecoder;
 use crate::ring::{Consumer, Producer, ring};

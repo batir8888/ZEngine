@@ -13,9 +13,6 @@ image.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-bytemuck.workspace = true
-log.workspace = true
-num-traits.workspace = true
 
 # Native platforms only: web builds (wasm32-unknown-emscripten) use the browser through Emscripten instead.
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
@@ -30,8 +27,9 @@ libloading.workspace = true
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_Power"] }
+windows.workspace = true
 windows-sys.workspace = true
+# Unify `windows-core/default` (pulled by cpal) across Windows crates.
 windows-core.workspace = true
 
 [target.'cfg(unix)'.dependencies]

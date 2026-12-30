@@ -13,8 +13,6 @@ recipe-schema = ["dep:schemars"]
 schemars = { workspace = true, optional = true }
 zengine-core.workspace = true
 zengine-math.workspace = true
-zengine-platform.workspace = true
-zengine-project.workspace = true
 zengine-scene.workspace = true
 serde.workspace = true
 serde_json.workspace = true

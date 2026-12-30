@@ -249,7 +249,7 @@ impl Transforms {
                 // SAFETY: each worker writes exclusively to its disjoint chunk of `mats`.
                 let mats_ptr = mats.as_mut_ptr() as usize;
                 let mats_len = mats.len();
-                zengine_platform::JobSystem::get().parallel_for(num_chunks, move |ci| {
+                zengine_core::JobSystem::get().parallel_for(num_chunks, move |ci| {
                     let start = ci * chunks;
                     let end = (start + chunks).min(mats_len);
                     let out = mats_ptr as *mut Mat4;

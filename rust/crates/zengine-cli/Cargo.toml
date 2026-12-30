@@ -17,7 +17,6 @@ path = "src/main.rs"
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.6"
 serde_json.workspace = true
-zengine-anim.workspace = true
 zengine-assets.workspace = true
 zengine-basisu-encode.workspace = true
 zengine-core.workspace = true
@@ -25,7 +24,6 @@ zengine-build.workspace = true
 zengine-engine.workspace = true
 zengine-gi.workspace = true
 zengine-gi-gpu.workspace = true
-zengine-math.workspace = true
 zengine-platform.workspace = true
 zengine-project.workspace = true
 zengine-remote.workspace = true

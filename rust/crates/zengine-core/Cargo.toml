@@ -12,6 +12,29 @@ serde_json.workspace = true
 rand.workspace = true
 rustc-hash.workspace = true
 flate2.workspace = true
+# Feature unification across single-crate `-p` and `--workspace` builds (all already transitive workspace deps).
+zerocopy.workspace = true
+hashbrown.workspace = true
+indexmap.workspace = true
+crc32fast.workspace = true
+simd-adler32.workspace = true
+memchr.workspace = true
+bytemuck.workspace = true
+log.workspace = true
+num-traits.workspace = true
+arrayvec.workspace = true
+
+[build-dependencies]
+# Unify host proc-macro and C-build features once at the root instead of on C++ build scripts.
+cc.workspace = true
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
+syn2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[lints.cargo]
+# The unification dependencies above are declared to keep Cargo feature sets identical across `-p` and `--workspace`.
+unused_dependencies = "allow"

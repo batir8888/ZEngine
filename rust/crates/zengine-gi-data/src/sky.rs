@@ -178,7 +178,7 @@ fn prefilter_ggx_level(chain: &[(Vec<Rgb>, usize, usize)], nw: usize, nh: usize,
     let mut out = vec![[0.0f32; 3]; nw * nh];
     let out_ptr = out.as_mut_ptr() as usize;
     let pre_ref = &pre;
-    zengine_platform::JobSystem::get().parallel_for(nh, move |y| {
+    zengine_core::JobSystem::get().parallel_for(nh, move |y| {
         // SAFETY: each row `y` owns the strictly disjoint slice `out[y * nw .. (y + 1) * nw]`.
         let row = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut Rgb).add(y * nw), nw) };
         for (x, pixel) in row.iter_mut().enumerate() {
@@ -275,7 +275,7 @@ impl SkyImage {
         let sun_lit = sun_transmittance(to_sun);
         let mut pixels = vec![[0.0f32; 3]; w * h];
         let ptr = pixels.as_mut_ptr() as usize;
-        zengine_platform::JobSystem::get().parallel_for(h, move |y| {
+        zengine_core::JobSystem::get().parallel_for(h, move |y| {
             // SAFETY: each row `y` owns the strictly disjoint slice `pixels[y * w .. (y + 1) * w]`.
             let row = unsafe { std::slice::from_raw_parts_mut((ptr as *mut Rgb).add(y * w), w) };
             for (x, pixel) in row.iter_mut().enumerate() {

@@ -66,10 +66,21 @@ log = { version = "0.4", features = ["std"] }
 # Shared across zengine-shader-web (editor-only) and render/web shader tests so `dev` builds and `cargo test`
 # never rebuild naga or split `unicode-ident` between target and host/build-override profiles.
 naga = { version = "30", features = ["spv-in", "wgsl-out", "glsl-out", "wgsl-in"] }
-# Unified across single-crate `-p` and `--workspace` builds (pulled by cpal, physics/geometry, and clap_derive).
+# Unified across single-crate `-p` and `--workspace` builds (pulled by cpal, physics/geometry, naga/half, zip, and proc-macros).
 windows-core = { version = "0.62", features = ["default"] }
 num-traits = { version = "0.2", features = ["i128", "libm", "std"] }
-syn = { version = "3", features = ["full"] }
+zerocopy = { version = "0.8", features = ["derive", "simd"] }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
+indexmap = { version = "2", features = ["std"] }
+crc32fast = "1"
+simd-adler32 = "0.3"
+memchr = "2"
+arrayvec = { version = "0.7", features = ["std"] }
+cc = { version = "1", features = ["parallel"] }
+proc-macro2 = "1"
+quote = "1"
+syn2 = { package = "syn", version = "2", features = ["default", "derive", "full"] }
+syn = { version = "3", features = ["default", "derive", "full"] }
 thiserror = "2"
 windows = { version = "0.62", features = [
     "Devices_Power",
@@ -91,6 +102,7 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Performance",
+    "Win32_System_Power",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Variant",
@@ -123,7 +135,7 @@ windows-sys = { version = "0.61", features = [
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tar = { version = "0.4", default-features = false }
-flate2 = "1"
+flate2 = { version = "1", features = ["zlib-rs"] }
 libc = "0.2"
 rapier3d = "0.36"
 rapier2d = "0.36"
@@ -145,6 +157,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 1
+debug = false
 
 # CPU-hot dependencies stay at opt-level 3 in dev/test builds.
 [profile.dev.package.rapier3d]
@@ -168,6 +181,8 @@ opt-level = 3
 [profile.dev.package.flate2]
 opt-level = 3
 [profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.zlib-rs]
 opt-level = 3
 [profile.dev.package.png]
 opt-level = 3
@@ -197,9 +212,27 @@ opt-level = 3
 # Cold compile-heavy dependencies skip LLVM optimization in dev builds.
 [profile.dev.package.schemars]
 opt-level = 0
+[profile.dev.package.ureq]
+opt-level = 0
 [profile.dev.package.ureq-proto]
 opt-level = 0
+[profile.dev.package.rustls]
+opt-level = 0
+[profile.dev.package.zip]
+opt-level = 0
 [profile.dev.package.kurbo]
+opt-level = 0
+[profile.dev.package.svgtypes]
+opt-level = 0
+[profile.dev.package.simplecss]
+opt-level = 0
+[profile.dev.package.usvg]
+opt-level = 0
+[profile.dev.package.resvg]
+opt-level = 0
+[profile.dev.package.tiny-skia]
+opt-level = 0
+[profile.dev.package.tiny-skia-path]
 opt-level = 0
 [profile.dev.package.zopfli]
 opt-level = 0
@@ -207,11 +240,31 @@ opt-level = 0
 opt-level = 0
 [profile.dev.package.clap_complete]
 opt-level = 0
+[profile.dev.package.notify]
+opt-level = 0
+[profile.dev.package.gilrs]
+opt-level = 0
+[profile.dev.package.winit]
+opt-level = 0
+[profile.dev.package.rfd]
+opt-level = 0
+[profile.dev.package.ash]
+opt-level = 0
 [profile.dev.package.windows]
 opt-level = 0
 [profile.dev.package.windows-sys]
 opt-level = 0
 [profile.dev.package.windows-core]
+opt-level = 0
+[profile.dev.package.windows-numerics]
+opt-level = 0
+[profile.dev.package.windows-future]
+opt-level = 0
+[profile.dev.package.windows-collections]
+opt-level = 0
+[profile.dev.package.windows-strings]
+opt-level = 0
+[profile.dev.package.windows-result]
 opt-level = 0
 
 [profile.dev.build-override]
@@ -227,9 +280,21 @@ opt-level = 3
 inherits = "dev"
 opt-level = 2
 
-# Release: fast to rebuild (benchmarks, release-mode tests).
+# Release: fast to rebuild (benchmarks, release-mode tests). Third-party crates drop debuginfo to shrink
+# .rlib/.pdb sizes, LTO bitcode, and link time while keeping line-table backtraces in all ZEngine crates.
 [profile.release]
 debug = "line-tables-only"
+
+[profile.release.package."*"]
+debug = false
+
+# Cold CLI/schema crates never sit on a hot path in editor or CLI release builds.
+[profile.release.package.schemars]
+opt-level = 0
+[profile.release.package.clap_builder]
+opt-level = 0
+[profile.release.package.clap_complete]
+opt-level = 0
 
 # The player that ships in games (scripts/dist.ps1, players.ps1): whole-program fat LTO, 5-25% faster than release
 # (up to 2x on hot calls across crates) and a smaller executable. Uses default codegen-units (16) so heavy library

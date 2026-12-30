@@ -81,7 +81,9 @@ if ($Rid -eq "web" -or $Rid -eq "web-mt") {
         Write-Host "=== Web player ($triple, rid=$Rid)"
         Push-Location (Join-Path $root "rust")
         try {
-            $env:ZENGINE_BUILD_DIRTY = & (Join-Path $PSScriptRoot "build-dirty.ps1")
+            if ($Config -eq "Release") {
+                $env:ZENGINE_BUILD_DIRTY = & (Join-Path $PSScriptRoot "build-dirty.ps1")
+            }
             if (-not $webMt) {
                 & rustup target add $triple
                 if ($LASTEXITCODE -ne 0) { throw "rustup target add $triple failed" }
@@ -115,7 +117,9 @@ if ($Rid -eq "web" -or $Rid -eq "web-mt") {
             $tmp = Join-Path ([IO.Path]::GetTempPath()) ("zengine-web-" + [Guid]::NewGuid())
             Push-Location (Join-Path $root "rust")
             try {
+                if ($Config -eq "Release") {
                 $env:ZENGINE_BUILD_DIRTY = & (Join-Path $PSScriptRoot "build-dirty.ps1")
+            }
                 $cargoArgs = $cargoPrefix + @("rustc") + $buildStd + $targetDirArgs + @("-p", "zengine-player", "--lib", "--crate-type", "staticlib", "--target", $triple)
                 if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
                 & cargo @cargoArgs
@@ -223,8 +227,8 @@ try {
     if ($stamp) { $cargoArgs += "--features", "dist-stamp" }
     Push-Location (Join-Path $root "rust")
     try {
-        $dirty = & (Join-Path $PSScriptRoot "build-dirty.ps1")
-        if (-not $stamp) { $env:ZENGINE_BUILD_DIRTY = $dirty }
+        $dirty = if ($Config -eq "Release") { & (Join-Path $PSScriptRoot "build-dirty.ps1") } else { "" }
+        if (-not $stamp -and $Config -eq "Release") { $env:ZENGINE_BUILD_DIRTY = $dirty }
         if ($Rid -eq $hostRid) {
             Write-Host "=== Player for $Rid (this machine)"
             & cargo build @cargoArgs
@@ -244,20 +248,29 @@ try {
             & rustup target add $triple
             if ($LASTEXITCODE -ne 0) { throw "rustup target add $triple failed" }
             # Link stubs: every function the -sys crates declare, in libraries with the real sonames.
+            # Skip regenerating when both stubs are already newer than Cargo.lock.
             $stubs = Join-Path $root "rust/target/zigbuild-stubs"
             New-Item -ItemType Directory -Force $stubs | Out-Null
-            $meta = & cargo metadata --format-version 1 --filter-platform $triple | ConvertFrom-Json
-            foreach ($s in @(@{ Crate = "alsa-sys"; Lib = "asound"; Soname = "libasound.so.2" },
-                             @{ Crate = "libudev-sys"; Lib = "udev"; Soname = "libudev.so.1" })) {
-                $pkg = $meta.packages | Where-Object { $_.name -eq $s.Crate } | Select-Object -First 1
-                if (-not $pkg) { throw "$($s.Crate) is not in the dependency tree" }
-                $src = Join-Path (Split-Path -Parent $pkg.manifest_path) "src"
-                $names = Get-ChildItem $src -Recurse -Filter *.rs | Select-String -Pattern "pub fn (\w+)\s*\(" -AllMatches |
-                    ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-                $c = Join-Path $stubs "lib$($s.Lib).c"
-                ($names | ForEach-Object { "void $_(void) {}" }) -join "`n" | Set-Content -Encoding ascii $c
-                & zig cc -target x86_64-linux-gnu.2.28 -shared -o (Join-Path $stubs "lib$($s.Lib).so") $c "-Wl,-soname,$($s.Soname)"
-                if ($LASTEXITCODE -ne 0) { throw "zig cc failed for the $($s.Lib) stub" }
+            $lockTime = (Get-Item -LiteralPath (Join-Path $root "rust/Cargo.lock")).LastWriteTimeUtc
+            $asoundSo = Join-Path $stubs "libasound.so"
+            $udevSo = Join-Path $stubs "libudev.so"
+            $needStubs = -not (Test-Path -LiteralPath $asoundSo) -or -not (Test-Path -LiteralPath $udevSo) -or
+                ((Get-Item -LiteralPath $asoundSo).LastWriteTimeUtc -lt $lockTime) -or
+                ((Get-Item -LiteralPath $udevSo).LastWriteTimeUtc -lt $lockTime)
+            if ($needStubs) {
+                $meta = & cargo metadata --format-version 1 --filter-platform $triple | ConvertFrom-Json
+                foreach ($s in @(@{ Crate = "alsa-sys"; Lib = "asound"; Soname = "libasound.so.2" },
+                                 @{ Crate = "libudev-sys"; Lib = "udev"; Soname = "libudev.so.1" })) {
+                    $pkg = $meta.packages | Where-Object { $_.name -eq $s.Crate } | Select-Object -First 1
+                    if (-not $pkg) { throw "$($s.Crate) is not in the dependency tree" }
+                    $src = Join-Path (Split-Path -Parent $pkg.manifest_path) "src"
+                    $names = Get-ChildItem $src -Recurse -Filter *.rs | Select-String -Pattern "pub fn (\w+)\s*\(" -AllMatches |
+                        ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+                    $c = Join-Path $stubs "lib$($s.Lib).c"
+                    ($names | ForEach-Object { "void $_(void) {}" }) -join "`n" | Set-Content -Encoding ascii $c
+                    & zig cc -target x86_64-linux-gnu.2.28 -shared -o (Join-Path $stubs "lib$($s.Lib).so") $c "-Wl,-soname,$($s.Soname)"
+                    if ($LASTEXITCODE -ne 0) { throw "zig cc failed for the $($s.Lib) stub" }
+                }
             }
             $stubPath = $stubs.Replace("\", "/")
             # (TOML literal strings: Windows PowerShell drops double quotes from native arguments)
@@ -302,13 +315,19 @@ try {
     Get-ChildItem $managed -Recurse -Include "*.pdb", "Microsoft.CodeAnalysis*.dll" | Remove-Item -Force
 
     # ---- the .NET runtime: the version this machine's newest .NET 11 runtime has ----
+    $dlCache = Join-Path $root "rust/target/tmp/downloads"
+    New-Item -ItemType Directory -Force $dlCache | Out-Null
     $version = & dotnet --list-runtimes | ForEach-Object { if ($_ -match "^Microsoft\.NETCore\.App (11\.\d+\.\d+) ") { $Matches[1] } } |
         Sort-Object { [Version]$_ } | Select-Object -Last 1
     if (-not $version) { throw "no .NET 11 runtime installed (dotnet --list-runtimes)" }
     Write-Host "=== .NET runtime $version for $Rid"
     $id = "microsoft.netcore.app.runtime.$Rid"
-    $pkgZip = Join-Path $tmp "$id.zip"
-    Invoke-WebRequest -UseBasicParsing -Uri "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg" -OutFile $pkgZip
+    $pkgZip = Join-Path $dlCache "$id.$version.nupkg"
+    if (-not (Test-Path -LiteralPath $pkgZip)) {
+        $part = "$pkgZip.tmp"
+        Invoke-WebRequest -UseBasicParsing -Uri "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg" -OutFile $part
+        Move-Item -Force -LiteralPath $part -Destination $pkgZip
+    }
     $pkg = Join-Path $tmp "pkg"
     Expand-Archive -Path $pkgZip -DestinationPath $pkg -Force
     $dotnet = Join-Path $out "dotnet"
@@ -327,8 +346,12 @@ try {
     # ---- the shader compiler ----
     Write-Host "=== DXC $DxcVersion for $Rid"
     $asset = $DxcAsset[$Rid]
-    $archive = Join-Path $tmp $asset
-    Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$DxcVersion/$asset" -OutFile $archive
+    $archive = Join-Path $dlCache "dxc-$DxcVersion-$asset"
+    if (-not (Test-Path -LiteralPath $archive)) {
+        $part = "$archive.tmp"
+        Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$DxcVersion/$asset" -OutFile $part
+        Move-Item -Force -LiteralPath $part -Destination $archive
+    }
     $dxc = Join-Path $out "dxc"
     if (Test-Path $dxc) { Remove-Item -Recurse -Force $dxc }
     New-Item -ItemType Directory -Force $dxc | Out-Null

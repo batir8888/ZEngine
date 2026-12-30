@@ -12,7 +12,7 @@ zengine-assets.workspace = true
 zengine-basisu.workspace = true
 
 [build-dependencies]
-cc = { version = "1", features = ["parallel"] }
+cc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

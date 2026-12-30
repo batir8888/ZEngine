@@ -4059,7 +4059,6 @@ dependencies = [
  "zengine-assets",
  "zengine-core",
  "zengine-math",
- "zengine-platform",
  "zengine-render",
  "zengine-scene",
 ]
@@ -4078,8 +4077,6 @@ dependencies = [
  "zengine-basisu",
  "zengine-core",
  "zengine-math",
- "zengine-platform",
- "zengine-project",
  "zengine-scene",
 ]
 
@@ -4095,7 +4092,6 @@ dependencies = [
  "zengine-assets",
  "zengine-core",
  "zengine-math",
- "zengine-platform",
  "zengine-scene",
 ]
 
@@ -4104,7 +4100,6 @@ name = "zengine-basisu"
 version = "0.6.0"
 dependencies = [
  "cc",
- "syn 3.0.9",
 ]
 
 [[package]]
@@ -4151,7 +4146,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "windows-sys 0.61.2",
- "zengine-anim",
  "zengine-assets",
  "zengine-basisu-encode",
  "zengine-build",
@@ -4159,7 +4153,6 @@ dependencies = [
  "zengine-engine",
  "zengine-gi",
  "zengine-gi-gpu",
- "zengine-math",
  "zengine-platform",
  "zengine-project",
  "zengine-remote",
@@ -4178,7 +4171,6 @@ dependencies = [
  "zengine-basisu-encode",
  "zengine-core",
  "zengine-math",
- "zengine-platform",
  "zengine-scene",
 ]
 
@@ -4186,12 +4178,27 @@ dependencies = [
 name = "zengine-core"
 version = "0.6.0"
 dependencies = [
+ "arrayvec",
+ "bytemuck",
+ "cc",
+ "crc32fast",
  "flate2",
+ "hashbrown 0.17.1",
+ "indexmap",
+ "log",
+ "memchr",
+ "num-traits",
+ "proc-macro2",
+ "quote",
  "rand",
  "rustc-hash",
  "serde",
  "serde_json",
+ "simd-adler32",
+ "syn 2.0.119",
+ "syn 3.0.9",
  "tempfile",
+ "zerocopy",
 ]
 
 [[package]]
@@ -4201,11 +4208,9 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "serde",
- "serde_json",
  "smallvec",
  "zengine-core",
  "zengine-math",
- "zengine-platform",
  "zengine-scene",
 ]
 
@@ -4230,7 +4235,6 @@ dependencies = [
  "zengine-editor-graphs",
  "zengine-editor-scripting",
  "zengine-editor-tools",
- "zengine-editor-ui",
  "zengine-engine",
  "zengine-gi",
  "zengine-math",
@@ -4251,19 +4255,14 @@ dependencies = [
 name = "zengine-editor-core"
 version = "0.6.0"
 dependencies = [
- "chrono",
- "flate2",
  "image",
  "rfd",
  "serde_json",
- "tar",
  "windows",
- "windows-sys 0.61.2",
  "zengine-anim",
  "zengine-assets",
  "zengine-audio",
  "zengine-basisu-encode",
- "zengine-build",
  "zengine-cloth",
  "zengine-core",
  "zengine-ecs",
@@ -4296,10 +4295,8 @@ dependencies = [
  "zengine-assets",
  "zengine-core",
  "zengine-editor-core",
- "zengine-editor-ui",
  "zengine-engine",
  "zengine-math",
- "zengine-platform",
  "zengine-render",
  "zengine-scene",
  "zengine-script",
@@ -4315,13 +4312,10 @@ dependencies = [
  "zengine-assets",
  "zengine-core",
  "zengine-editor-core",
- "zengine-editor-ui",
  "zengine-engine",
  "zengine-math",
  "zengine-model",
- "zengine-platform",
  "zengine-remote",
- "zengine-render",
  "zengine-scene",
  "zengine-script",
  "zengine-ui",
@@ -4342,10 +4336,8 @@ dependencies = [
  "zengine-anim",
  "zengine-assets",
  "zengine-basisu-encode",
- "zengine-build",
  "zengine-core",
  "zengine-editor-core",
- "zengine-editor-ui",
  "zengine-engine",
  "zengine-gi",
  "zengine-math",
@@ -4368,7 +4360,6 @@ dependencies = [
  "resvg",
  "rfd",
  "serde_json",
- "tar",
  "windows-sys 0.61.2",
  "zengine-assets",
  "zengine-core",
@@ -4421,14 +4412,12 @@ dependencies = [
 name = "zengine-gi"
 version = "0.6.0"
 dependencies = [
- "flate2",
  "serde_json",
  "tempfile",
  "zengine-assets",
  "zengine-core",
  "zengine-gi-data",
  "zengine-math",
- "zengine-platform",
  "zengine-scene",
 ]
 
@@ -4443,7 +4432,6 @@ dependencies = [
  "zengine-basisu",
  "zengine-core",
  "zengine-math",
- "zengine-platform",
  "zengine-scene",
 ]
 
@@ -4475,7 +4463,6 @@ dependencies = [
  "flate2",
  "image",
  "rayon",
- "rustc-hash",
  "schemars",
  "serde",
  "serde_json",
@@ -4519,7 +4506,6 @@ dependencies = [
  "zengine-assets",
  "zengine-core",
  "zengine-math",
- "zengine-platform",
  "zengine-scene",
  "zengine-tilemap",
 ]
@@ -4543,15 +4529,12 @@ name = "zengine-platform"
 version = "0.6.0"
 dependencies = [
  "arboard",
- "bytemuck",
  "chrono",
  "gilrs",
  "image",
  "libc",
  "libloading",
- "log",
  "notify",
- "num-traits",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -4677,7 +4660,6 @@ dependencies = [
  "smallvec",
  "zengine-core",
  "zengine-math",
- "zengine-platform",
 ]
 
 [[package]]
@@ -4690,7 +4672,6 @@ dependencies = [
  "zengine-assets",
  "zengine-core",
  "zengine-math",
- "zengine-project",
  "zengine-scene",
 ]
 

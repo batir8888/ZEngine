@@ -798,7 +798,7 @@ impl ClothSystem {
             let updates = self.updates;
             // SAFETY: each worker accesses a distinct index `i` in `jobs[..jobs.len()]`.
             let jobs_ptr = jobs.as_mut_ptr() as usize;
-            zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
+            zengine_core::JobSystem::get().parallel_for(jobs.len(), |i| {
                 let job = unsafe { &mut *(jobs_ptr as *mut Job).add(i) };
                 if let Some((steps, wanted, h, dt)) =
                     job.instance.finish_prepare(&job.cloth, env.camera, dt, job.frame, updates)
@@ -1013,7 +1013,7 @@ impl ClothSystem {
         let run_parallel = members.len() >= 2 && !cfg!(target_os = "emscripten");
         if run_parallel {
             let ptr = members.as_mut_ptr() as usize;
-            zengine_platform::JobSystem::get().parallel_for(members.len(), |i| {
+            zengine_core::JobSystem::get().parallel_for(members.len(), |i| {
                 let m = unsafe { &mut *(ptr as *mut Member).add(i) };
                 if let Some((_, m_wanted, m_h, m_dt)) =
                     m.instance.finish_prepare(&m.cloth, env.camera, dt, m.frame, updates)
@@ -1125,7 +1125,7 @@ impl ClothSystem {
             if run_parallel {
                 let m_ptr = members.as_mut_ptr() as usize;
                 let t_ptr = step_targets.as_mut_ptr() as usize;
-                zengine_platform::JobSystem::get().parallel_for(members.len(), |i| {
+                zengine_core::JobSystem::get().parallel_for(members.len(), |i| {
                     let m = unsafe { &mut *(m_ptr as *mut Member).add(i) };
                     let target = unsafe { &mut *(t_ptr as *mut Frame).add(i) };
                     let inst = &mut m.instance;
@@ -1233,7 +1233,7 @@ impl ClothSystem {
             if run_parallel {
                 let m_ptr = members.as_mut_ptr() as usize;
                 let t_ref = &step_targets;
-                zengine_platform::JobSystem::get().parallel_for(members.len(), |i| {
+                zengine_core::JobSystem::get().parallel_for(members.len(), |i| {
                     let m = unsafe { &mut *(m_ptr as *mut Member).add(i) };
                     let to = t_ref[i];
                     let inst = &mut m.instance;
@@ -1282,7 +1282,7 @@ impl ClothSystem {
         }
         if run_parallel {
             let m_ptr = members.as_mut_ptr() as usize;
-            zengine_platform::JobSystem::get().parallel_for(members.len(), |i| {
+            zengine_core::JobSystem::get().parallel_for(members.len(), |i| {
                 let m = unsafe { &mut *(m_ptr as *mut Member).add(i) };
                 let total = m.instance.remainder + m.dt;
                 let left = total - steps as f32 * h;

@@ -9,7 +9,6 @@ license.workspace = true
 [dependencies]
 zengine-core.workspace = true
 zengine-editor-ui.workspace = true
-zengine-build.workspace = true
 zengine-math.workspace = true
 zengine-platform.workspace = true
 zengine-scene.workspace = true
@@ -33,12 +32,8 @@ zengine-remote.workspace = true
 zengine-gi.workspace = true
 zengine-gi-gpu.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
-tar.workspace = true
-flate2.workspace = true
 image.workspace = true
 rfd = "0.17"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
 windows.workspace = true

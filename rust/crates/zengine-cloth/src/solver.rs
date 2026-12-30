@@ -1241,7 +1241,7 @@ mod tests {
         }
         let mut p = Particles::new(topo.len(), Default::default());
         p.ensure_topo_cache(&topo);
-        if zengine_platform::JobSystem::get().worker_count() == 0 {
+        if zengine_core::JobSystem::get().worker_count() == 0 {
             return;
         }
         assert!(p.stretch_plan.project(&mut p.positions, |_, _, _| {}));

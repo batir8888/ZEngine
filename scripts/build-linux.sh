@@ -6,7 +6,7 @@
 #   --debug              cargo build (dev profile) instead of --release
 #   --test               also run cargo test --workspace
 #   --dist [<folder>]    lay out a relocatable folder (default: dist/) like scripts/dist.ps1 does, without pwsh;
-#                        Release builds the player with fat LTO (dist), the editor and CLI with thin (dist-thin)
+#                        Release builds the player with fat LTO (dist), the editor and CLI with plain release
 #   --no-ready-to-run    plain IL build of the managed layer instead of ReadyToRun
 #   --skip-dxc           do not download DXC into rust/.dxc (use ZENGINE_DXC or dxc on PATH)
 #   --players            with --dist: also players/win-x64/ (the Windows player cross-compiled with mingw-w64, its
@@ -112,8 +112,9 @@ else
         echo "note: an older system-wide .NET exists; run the editor with DOTNET_ROOT=$user_dotnet" >&2
     fi
 fi
-# Programs built from uncommitted sources are marked "+dirty" (rust/build-support/exe_info.rs).
-if command -v git >/dev/null && [ -n "$(git -C "$root" status --porcelain -- rust assets managed packages 2>/dev/null)" ]; then
+# Programs built from uncommitted release sources are marked "+dirty" (rust/build-support/exe_info.rs).
+# Debug builds keep ZENGINE_BUILD_DIRTY unset so they share the dev/test Cargo cache.
+if [ "$config" = release ] && command -v git >/dev/null && [ -n "$(git -C "$root" status --porcelain -- rust assets managed packages 2>/dev/null)" ]; then
     export ZENGINE_BUILD_DIRTY=1
 fi
 cd "$root/rust"

@@ -206,7 +206,7 @@ pub fn write_sharded(scene_doc: &Json, dir: &Path, prune: bool) -> Result<ShardW
     if jobs.len() >= 4 && !cfg!(target_os = "emscripten") {
         type WriteSlot = Mutex<Option<Result<bool, String>>>;
         let results: Vec<WriteSlot> = (0..jobs.len()).map(|_| Mutex::new(None)).collect();
-        zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
+        zengine_core::JobSystem::get().parallel_for(jobs.len(), |i| {
             *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(write_one(&jobs[i]));
         });
         for slot in results {
@@ -354,7 +354,7 @@ pub fn merge_sharded(dir: &Path) -> Result<(Json, ShardMergeStats), String> {
     let parsed: Vec<Result<Vec<Json>, String>> = if ordered_shards.len() >= 4 && !cfg!(target_os = "emscripten") {
         type ReadSlot = Mutex<Option<Result<Vec<Json>, String>>>;
         let slots: Vec<ReadSlot> = (0..ordered_shards.len()).map(|_| Mutex::new(None)).collect();
-        zengine_platform::JobSystem::get().parallel_for(ordered_shards.len(), |i| {
+        zengine_core::JobSystem::get().parallel_for(ordered_shards.len(), |i| {
             *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(read_one(&ordered_shards[i]));
         });
         slots.into_iter().map(|s| s.into_inner().unwrap_or_else(|e| e.into_inner()).expect("shard read ran")).collect()

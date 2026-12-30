@@ -172,7 +172,7 @@ pub fn layout(targets: &[LightmapTarget], texels_per_unit: f32, max_size: u32) -
     let unwrapped: Vec<std::sync::Mutex<Option<Unwrap>>> =
         (0..unique_meshes.len()).map(|_| std::sync::Mutex::new(None)).collect();
     if unique_meshes.len() > 1 {
-        zengine_platform::JobSystem::get().parallel_for(unique_meshes.len(), |idx| {
+        zengine_core::JobSystem::get().parallel_for(unique_meshes.len(), |idx| {
             let u = unwrap(unique_meshes[idx].1, 0.01);
             *unwrapped[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(u);
         });
@@ -256,7 +256,7 @@ pub fn layout(targets: &[LightmapTarget], texels_per_unit: f32, max_size: u32) -
     let texels = if entries.len() > 1 {
         let per_entry: Vec<std::sync::Mutex<Vec<Texel>>> =
             (0..entries.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-        zengine_platform::JobSystem::get().parallel_for(entries.len(), |idx| {
+        zengine_core::JobSystem::get().parallel_for(entries.len(), |idx| {
             let e = &entries[idx];
             let t = &targets[target_by_obj[&e.object]];
             let mut local = Vec::new();

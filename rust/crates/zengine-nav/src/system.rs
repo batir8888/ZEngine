@@ -934,7 +934,7 @@ impl NavigationSystem {
             let nav_ref: &NavigationSystem = self;
             let snaps_ref = &agent_snaps;
             let obs_ref = &obstacle_snaps;
-            zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
+            zengine_core::JobSystem::get().parallel_for(jobs.len(), |i| {
                 let slot = unsafe { &mut *(jobs_ptr as *mut (NavMeshAgent, Option<Vec3>, Option<Quat>)).add(i) };
                 let (np, nr) = nav_ref.move_agent_pure(i, &mut slot.0, dt, snaps_ref, obs_ref, g3, g2, areas);
                 slot.1 = np;

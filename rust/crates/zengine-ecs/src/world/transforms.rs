@@ -129,7 +129,7 @@ impl EcsWorld {
             *Chunk::change_versions(chunk).add(world) = version;
         };
         if root_rows >= 4096 && !cfg!(target_os = "emscripten") {
-            zengine_platform::JobSystem::get().parallel_for(chunks.len(), |i| update_chunk(&chunks[i]));
+            zengine_core::JobSystem::get().parallel_for(chunks.len(), |i| update_chunk(&chunks[i]));
         } else {
             chunks.iter().for_each(update_chunk);
         }

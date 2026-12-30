@@ -78,6 +78,10 @@ try {
         } -ArgumentList $csTests, $csLib, $managedOut, $needManagedBuild
     }
 
+    $hasNextest = $false
+    & cargo nextest --version *> $null
+    if ($LASTEXITCODE -eq 0) { $hasNextest = $true }
+
     try {
         Step "Clippy (cargo clippy --workspace --all-targets -- -D warnings)" {
             & cargo clippy --workspace --all-targets -- -D warnings
@@ -99,9 +103,6 @@ try {
                     }
                 }
             }
-            $hasNextest = $false
-            & cargo nextest --version *> $null
-            if ($LASTEXITCODE -eq 0) { $hasNextest = $true }
             if ($Strict) {
                 Step "Build editor & player binaries for strict live CLI tests" {
                     & cargo build -p zengine-editor -p zengine-player
@@ -137,10 +138,17 @@ try {
                 $env:ZENGINE_OWN_BACKEND = "vulkan"
                 $env:ZENGINE_VULKAN_DEBUG = "1"
                 $env:ZENGINE_VULKAN_STRICT = "1"
-                & cargo test -p zengine-render --test it -- --skip d3d12::
-                if ($LASTEXITCODE -ne 0) { throw "Vulkan render tests failed" }
-                & cargo test -p zengine-model --features gpu-profile --test it -- styles:: families:: dynamics::
-                if ($LASTEXITCODE -ne 0) { throw "Vulkan model tests failed" }
+                if ($hasNextest) {
+                    & cargo nextest run -p zengine-render --test it -E 'not test(/^d3d12::/)'
+                    if ($LASTEXITCODE -ne 0) { throw "Vulkan render tests failed" }
+                    & cargo nextest run -p zengine-model --test it -E 'test(/^(styles|families|dynamics)::/)'
+                    if ($LASTEXITCODE -ne 0) { throw "Vulkan model tests failed" }
+                } else {
+                    & cargo test -p zengine-render --test it -- --skip d3d12::
+                    if ($LASTEXITCODE -ne 0) { throw "Vulkan render tests failed" }
+                    & cargo test -p zengine-model --test it -- styles:: families:: dynamics::
+                    if ($LASTEXITCODE -ne 0) { throw "Vulkan model tests failed" }
+                }
             } finally {
                 $env:ZENGINE_OWN_BACKEND = $prevBackend
                 $env:ZENGINE_VULKAN_DEBUG = $prevDebug

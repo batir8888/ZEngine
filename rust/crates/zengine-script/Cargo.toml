@@ -11,7 +11,6 @@ zengine-core.workspace = true
 zengine-math.workspace = true
 zengine-scene.workspace = true
 zengine-assets.workspace = true
-zengine-project.workspace = true
 serde_json.workspace = true
 libloading.workspace = true
 

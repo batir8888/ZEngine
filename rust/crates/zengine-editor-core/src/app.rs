@@ -51,9 +51,9 @@ const HEADLESS_FULL_ASSET_CHECK: f64 = 60.0;
 
 /// The editor's version (shown in crash reports, written into projects).
 pub const EDITOR_VERSION: &str = zengine_project::EDITOR_VERSION;
-/// The commit the editor is built from, as in `533, 7ea07e2, 2026-11-30` (`zengine-build`).
+/// The commit the editor is built from, as in `533, 7ea07e2, 2026-11-30` (wired by `zengine-editor` via `zengine-build`).
 pub fn build_id() -> &'static str {
-    zengine_build::id()
+    (crate::hooks::get().build_id)()
 }
 
 // ------------------------------------------------------------------ shared types

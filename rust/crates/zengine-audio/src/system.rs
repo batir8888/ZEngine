@@ -21,9 +21,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 #[cfg(not(target_os = "emscripten"))]
 use cpal::{FromSample, SampleFormat, SizedSample};
 use zengine_assets::AssetDatabase;
-use zengine_core::{Json, ObjectId, files, log_warn};
+use zengine_core::{JobSystem, Json, ObjectId, files, log_warn};
 use zengine_math::Vec3;
-use zengine_platform::JobSystem;
 use zengine_scene::Scene;
 use zengine_scene::components::{AudioListener, AudioReverbZone, AudioSource, Camera};
 

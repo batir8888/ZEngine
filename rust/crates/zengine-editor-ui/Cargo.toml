@@ -16,7 +16,6 @@ zengine-render.workspace = true
 zengine-ui.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
-tar.workspace = true
 image.workspace = true
 resvg.workspace = true
 rfd = "0.17"
