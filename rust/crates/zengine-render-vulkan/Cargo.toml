@@ -1,0 +1,10 @@
+[package]
+name = "zengine-render-vulkan"
+description = "Monomorphized Vulkan backend for ZEngine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[target.'cfg(not(target_os = "emscripten"))'.dependencies]
+zengine-render-own.workspace = true

@@ -1,7 +1,6 @@
 //! Tensor product rational Bezier surfaces, profiles of revolution and guided quad retopology.
-use crate::{BMesh, LoopData, ModelDocument, ModelError, ModelPart, MorphTarget, Result, VertId, bmesh_bvh::TriBvh};
+use crate::{BMesh, LoopData, ModelDocument, ModelError, ModelPart, Result, VertId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use zengine_math::{Vec2, Vec3};
 
 pub fn v([x, y, z]: [f32; 3]) -> Vec3 {
@@ -207,83 +206,8 @@ impl Patch {
     }
 }
 
-pub(crate) fn resample(
-    src: &BMesh,
-    dst: &mut BMesh,
-    offset: Option<f32>,
-    skin: bool,
-    morphs: bool,
-    limit: Option<f32>,
-) -> Result<()> {
-    resample_with_bvh(src, &TriBvh::build(src), dst, offset, skin, morphs, limit)
-}
+pub(crate) use zengine_model_mesh::transfer::{normalize, resample};
 
-pub(crate) fn resample_with_bvh(
-    src: &BMesh,
-    bvh: &TriBvh,
-    dst: &mut BMesh,
-    offset: Option<f32>,
-    skin: bool,
-    morphs: bool,
-    limit: Option<f32>,
-) -> Result<()> {
-    if bvh.is_empty() || limit.is_some_and(|x| x <= 0. || !x.is_finite()) {
-        return Err(ModelError::invalid("empty transfer source or invalid max_distance"));
-    }
-    if morphs {
-        dst.morphs = src
-            .morphs
-            .iter()
-            .map(|m| MorphTarget { name: m.name.clone(), default_weight: m.default_weight, ..Default::default() })
-            .collect()
-    }
-    for id in dst.vert_ids().collect::<Vec<_>>() {
-        let hit = bvh.closest_point(dst.pos(id)).ok_or_else(|| ModelError::selection("no projection hit"))?;
-        if limit.is_some_and(|l| hit.dist_sq > l * l) {
-            return Err(ModelError::selection("projection exceeds max_distance"));
-        }
-        if let Some(d) = offset {
-            dst.vert_mut(id).unwrap().pos = hit.position + hit.normal * d
-        }
-        if !skin && !morphs {
-            continue;
-        }
-        let ids = bvh.tris[hit.tri_index].vertices;
-        if skin {
-            let mut weights = BTreeMap::new();
-            for (&i, w) in ids.iter().zip(hit.bary) {
-                for &(bone, k) in &src.vert(i).unwrap().weights {
-                    *weights.entry(bone).or_insert(0.) += k * w
-                }
-            }
-            dst.vert_mut(id).unwrap().weights = normalize(weights);
-        }
-        if morphs {
-            for (out, m) in dst.morphs.iter_mut().zip(&src.morphs) {
-                let mut d = Vec3::ZERO;
-                for (&i, w) in ids.iter().zip(hit.bary) {
-                    if let Some(&v) = m.deltas.get(&i) {
-                        d += v * w
-                    }
-                }
-                if d != Vec3::ZERO {
-                    out.deltas.insert(id, d);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-pub(crate) fn normalize(weights: BTreeMap<u16, f32>) -> Vec<(u16, f32)> {
-    let mut w = weights.into_iter().filter(|x| x.1 > 1e-8).collect::<Vec<_>>();
-    w.sort_by(|a, b| b.1.total_cmp(&a.1));
-    w.truncate(4);
-    let sum = w.iter().map(|x| x.1).sum::<f32>();
-    for a in &mut w {
-        a.1 /= sum
-    }
-    w
-}
 pub fn transfer(doc: &mut ModelDocument, source: &str, part: &str, morphs: bool, limit: Option<f32>) -> Result<usize> {
     let from = doc.world_mesh(doc.part_or_default(Some(source))?, true);
     let target = doc.part_or_default(Some(part))?;

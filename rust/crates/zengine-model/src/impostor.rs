@@ -189,7 +189,7 @@ fn collect_render_tris(doc: &ModelDocument) -> (Vec<RenderTri>, Vec3, Vec3, Vec3
 #[allow(clippy::too_many_arguments)]
 fn rasterize_ortho_dir(
     tris: &[RenderTri],
-    sources: Option<&pbr::Sources<'_>>,
+    sources: Option<&pbr::Sources>,
     center: Vec3,
     radius: f32,
     dir: Vec3,
@@ -477,7 +477,7 @@ pub fn bake_impostor(doc: &mut ModelDocument, opts: &ImpostorOpts) -> Result<Imp
     if tris.is_empty() {
         return Err(ModelError::invalid("impostor bake found no visible geometry"));
     }
-    let sources = pbr::Sources::new(doc, used_mats.iter().copied()).ok();
+    let sources = pbr::sources(doc, used_mats.iter().copied()).ok();
     let tile = opts.tile_size.clamp(16, 512);
     let cutoff = opts.alpha_cutoff.clamp(0.05, 0.95);
 
@@ -673,7 +673,7 @@ pub fn check_in_environment(doc: &ModelDocument, opts: &EnvCheckOpts) -> Result<
     if tris.is_empty() {
         return Err(ModelError::invalid("environment check found no visible geometry"));
     }
-    let sources = pbr::Sources::new(doc, used_mats.iter().copied()).ok();
+    let sources = pbr::sources(doc, used_mats.iter().copied()).ok();
 
     // Compute world height & per-part minimum screen size.
     let mut min_y = f32::INFINITY;

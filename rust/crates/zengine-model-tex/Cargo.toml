@@ -1,0 +1,20 @@
+[package]
+name = "zengine-model-tex"
+description = "Texture baking, procedural textures, UV operations, projection, and photo-to-normal algorithms for ZEngine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-geometry.workspace = true
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-assets = { workspace = true, features = ["recipe-schema"] }
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+rayon.workspace = true
+smallvec.workspace = true
+image.workspace = true
+flate2.workspace = true

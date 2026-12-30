@@ -1,0 +1,10 @@
+[package]
+name = "zengine-render-webgpu"
+description = "Monomorphized WebGPU backend for ZEngine web builds."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "emscripten")'.dependencies]
+zengine-render-own.workspace = true

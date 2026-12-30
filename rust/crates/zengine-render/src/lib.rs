@@ -7,43 +7,41 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-pub mod capture;
-pub mod cb;
-pub mod compute;
-pub mod custom;
+pub use zengine_render_own::capture;
+pub use zengine_render_own::gpu;
+pub use zengine_render_own::pipeline;
+#[doc(hidden)]
+pub use zengine_render_shaders::builtin_hlsl;
+pub use zengine_render_shaders::cb;
+pub use zengine_render_shaders::compute;
+pub use zengine_render_shaders::custom;
 #[cfg(windows)]
-pub use zengine_rhi::d3d12;
-pub use zengine_rhi::dxc;
-pub use zengine_rhi::dxil_reflect;
-pub use zengine_rhi::glsl;
-pub mod gpu;
-#[cfg(all(test, windows))]
-#[path = "../tests/it/isolated.rs"]
-mod isolated;
-pub use zengine_rhi::passthrough;
-pub mod pipeline;
+pub use zengine_render_shaders::d3d12;
+pub use zengine_render_shaders::dxc;
+pub use zengine_render_shaders::dxil_reflect;
+pub use zengine_render_shaders::glsl;
+pub use zengine_render_shaders::passthrough;
 pub mod precompile;
-pub mod program;
-pub mod raytracing;
-pub mod renderdoc;
+pub use zengine_render_own::raytracing;
+pub use zengine_render_own::renderdoc;
+pub use zengine_render_shaders::program;
 pub mod renderer;
-pub mod resources;
-pub use zengine_rhi::rhi;
-pub mod shader;
-pub mod shader_analysis;
-pub mod shadergraph;
-pub mod shaders;
-pub mod sprites;
-pub mod target;
-mod tilemaps;
-pub mod vfx;
+pub use zengine_render_own::sprites;
+pub use zengine_render_shaders::resources;
+pub use zengine_render_shaders::rhi;
+pub use zengine_render_shaders::shader;
+pub use zengine_render_shaders::shader_analysis;
+pub use zengine_render_shaders::shadergraph;
+pub use zengine_render_shaders::shaders;
+pub use zengine_render_shaders::target;
+pub use zengine_render_shaders::vfx;
 #[cfg(not(target_os = "emscripten"))]
-pub use zengine_rhi::vulkan;
+pub use zengine_render_shaders::vulkan;
 #[cfg(target_os = "emscripten")]
-pub use zengine_rhi::webgl;
+pub use zengine_render_shaders::webgl;
 #[cfg(target_os = "emscripten")]
-pub use zengine_rhi::webgpu;
-pub use zengine_rhi::wgsl;
+pub use zengine_render_shaders::webgpu;
+pub use zengine_render_shaders::wgsl;
 
 pub use capture::FrameEvent;
 pub use gpu::GraphicsApi;

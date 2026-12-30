@@ -234,7 +234,7 @@ fn builds_ship_the_variants_their_materials_use() {
     assert_eq!(report.files.iter().filter(|f| f.extension().is_some_and(|ext| ext == "rtspv")).count(), RAY_KERNELS);
     for defines in [Vec::new(), vec!["INSTANCE_BATCH=1".into()]] {
         let dxil = zengine_render::program::dxil_cache_file(
-            include_str!("../../shaders/meshlets.hlsl"),
+            zengine_render::builtin_hlsl::MESHLETS,
             "CSCullClusters",
             zengine_render::dxc::Stage::Compute,
             &defines,

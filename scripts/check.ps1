@@ -139,9 +139,9 @@ try {
                 $env:ZENGINE_VULKAN_DEBUG = "1"
                 $env:ZENGINE_VULKAN_STRICT = "1"
                 if ($hasNextest) {
-                    & cargo nextest run -p zengine-render --test it -E 'not test(/^d3d12::/)'
+                    & cargo nextest run --test-threads 6 -p zengine-render --test it -E 'not test(/^d3d12::/)'
                     if ($LASTEXITCODE -ne 0) { throw "Vulkan render tests failed" }
-                    & cargo nextest run -p zengine-model --test it -E 'test(/^(styles|families|dynamics)::/)'
+                    & cargo nextest run --test-threads 6 -p zengine-model --test it -E 'test(/^(styles|families|dynamics)::/)'
                     if ($LASTEXITCODE -ne 0) { throw "Vulkan model tests failed" }
                 } else {
                     & cargo test -p zengine-render --test it -- --skip d3d12::

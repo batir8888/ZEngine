@@ -264,7 +264,7 @@ impl Atlas {
             .filter(|_| density > 0.)
             .ok_or_else(|| ModelError::invalid("atlas too small for chart density and margins"))?;
         let used = charts.iter().map(|c| c.slot).collect::<BTreeSet<_>>();
-        let source = pbr::Sources::new(doc, used.iter().copied())?;
+        let source = pbr::sources(doc, used.iter().copied())?;
         let emissive = used.iter().flat_map(|&i| doc.materials[i as usize].emissive).fold(1., f32::max);
         let height = used.iter().any(|&i| doc.materials[i as usize].height_texture.is_some());
         let has_normal = used.iter().any(|&i| doc.materials[i as usize].normal_texture.is_some());

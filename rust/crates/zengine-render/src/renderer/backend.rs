@@ -7,14 +7,27 @@
 //! [`super::merge_ui_batches`] and the pipeline cache [`crate::program::RenderStates`].
 
 use super::occlusion::OcclusionCounts;
+use std::sync::Arc;
+use zengine_assets::{AssetDatabase, Mesh, Texture};
+use zengine_core::{ObjectId, log_info, log_warn};
+use zengine_math::{Aabb, Color, Mat4, Vec3};
+use zengine_scene::Scene;
+
+use crate::capture::FrameEvent;
+use crate::gpu::GraphicsApi;
+use crate::resources::View;
+use crate::rhi;
+use crate::shaders::ShaderLibrary;
+use crate::target::RenderTarget;
+
 #[cfg(windows)]
-type D3d12State = super::own::State<super::own_backend::D3d12>;
+type D3d12State = zengine_render_d3d12::D3d12Renderer;
 #[cfg(not(target_os = "emscripten"))]
-type VulkanState = super::own::State<super::own_backend::Vulkan>;
+type VulkanState = zengine_render_vulkan::VulkanRenderer;
 #[cfg(target_os = "emscripten")]
-type WebGlState = super::own::State<super::own_backend::WebGl>;
+type WebGlState = zengine_render_webgl::WebGlRenderer;
 #[cfg(target_os = "emscripten")]
-type WebGpuState = super::own::State<super::own_backend::WebGpu>;
+type WebGpuState = zengine_render_webgpu::WebGpuRenderer;
 use super::*;
 use zengine_gi_data::rt::{ProbeStats, RtObject};
 
@@ -40,17 +53,17 @@ pub struct Renderer {
 
 enum Backend {
     #[cfg(windows)]
-    D3d12(Box<D3d12State>),
+    D3d12(D3d12State),
     /// The same renderer on the engine's own Vulkan backend (backlog G-1, stage 2): asked for by
     /// [`OWN_BACKEND_VAR`] while it is brought up.
     #[cfg(not(target_os = "emscripten"))]
-    Vulkan(Box<VulkanState>),
+    Vulkan(VulkanState),
     /// The same renderer on the engine's own WebGPU backend (web builds; [`Backend::Wgpu`] is the WebGL 2 fallback).
     #[cfg(target_os = "emscripten")]
-    WebGpu(Box<WebGpuState>),
+    WebGpu(WebGpuState),
     /// The same renderer on the engine's own WebGL 2 backend (web builds where the page gets no WebGPU device).
     #[cfg(target_os = "emscripten")]
-    WebGl(Box<WebGlState>),
+    WebGl(WebGlState),
 }
 
 /// `ZENGINE_OWN_BACKEND=vulkan` runs the renderer on the engine's own Vulkan backend instead of the platform's API
@@ -112,7 +125,7 @@ impl Renderer {
     /// A renderer without a window on the engine's own D3D12 backend; `debug`: with the D3D12 debug layer.
     #[cfg(windows)]
     pub fn headless_d3d12(debug: bool) -> Result<Renderer, String> {
-        Ok(Renderer { backend: Backend::D3d12(Box::new(D3d12State::headless(debug)?)) })
+        Ok(Renderer { backend: Backend::D3d12(D3d12State::headless(debug)?) })
     }
 
     /// A renderer without a window on the engine's own Vulkan backend; `debug`: with the validation layer.
@@ -166,7 +179,7 @@ impl Renderer {
         }
         let state = state?;
         log_info!("GPU: {}", state.description());
-        Ok(Renderer { backend: Backend::Vulkan(Box::new(state)) })
+        Ok(Renderer { backend: Backend::Vulkan(state) })
     }
 
     /// Whether this renderer runs on the engine's own Vulkan backend.
@@ -402,12 +415,12 @@ impl Renderer {
                 GraphicsApi::WebGpu => {
                     let state = WebGpuState::for_window(window, false)?;
                     log_info!("GPU: {}", state.description());
-                    Ok(Renderer { backend: Backend::WebGpu(Box::new(state)) })
+                    Ok(Renderer { backend: Backend::WebGpu(state) })
                 }
                 _ => {
                     let state = WebGlState::for_window(window, false)?;
                     log_info!("GPU: {}", state.description());
-                    Ok(Renderer { backend: Backend::WebGl(Box::new(state)) })
+                    Ok(Renderer { backend: Backend::WebGl(state) })
                 }
             })
         }
@@ -446,7 +459,7 @@ impl Renderer {
         }
         let state = open()?;
         log_info!("GPU: {}", state.description());
-        Ok(Renderer { backend: Backend::D3d12(Box::new(state)) })
+        Ok(Renderer { backend: Backend::D3d12(state) })
     }
 
     pub fn backbuffer(&mut self) -> &mut RenderTarget {

@@ -1,0 +1,20 @@
+[package]
+name = "zengine-render-shaders"
+description = "ZEngine HLSL shader compiler integration, shader assets, Shader Graph, VFX Graph, constant buffers, and GPU resource views."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-rhi.workspace = true
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-assets.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+naga.workspace = true
+thiserror.workspace = true

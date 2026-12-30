@@ -11,6 +11,8 @@ default = ["gpu-profile"]
 gpu-profile = []  # Enables GPU integration tests (on by default so `--features gpu-profile` never splits the build cache).
 
 [dependencies]
+zengine-model-mesh.workspace = true
+zengine-model-tex.workspace = true
 zengine-geometry.workspace = true
 zengine-core.workspace = true
 zengine-math.workspace = true

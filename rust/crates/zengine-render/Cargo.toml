@@ -1,33 +1,37 @@
 [package]
 name = "zengine-render"
-description = "ZEngine renderer: HLSL shaders through DXC, shader assets and shader graphs, forward rendering."
+description = "ZEngine renderer facade: HLSL shaders, shader graphs, precompilation, and multi-backend Renderer."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+zengine-render-shaders.workspace = true
+zengine-render-own.workspace = true
 zengine-rhi.workspace = true
 zengine-core.workspace = true
 zengine-math.workspace = true
 zengine-platform.workspace = true
 zengine-scene.workspace = true
 zengine-assets.workspace = true
-zengine-tilemap.workspace = true
 zengine-gi-data.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-smallvec.workspace = true
-rustc-hash.workspace = true
-bytemuck.workspace = true
 
-# One graphics API per platform. Windows renders on the engine's own D3D12 backend (backlog G-1); these are the versions
-# winit uses.
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+zengine-render-d3d12.workspace = true
+
+[target.'cfg(not(target_os = "emscripten"))'.dependencies]
+zengine-render-vulkan.workspace = true
+
+[target.'cfg(target_os = "emscripten")'.dependencies]
+zengine-render-webgpu.workspace = true
+zengine-render-webgl.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+zengine-tilemap.workspace = true
+bytemuck.workspace = true
 zengine-assets = { workspace = true, features = ["recipe-schema"] }
 zengine-gi.workspace = true
 zengine-gi-gpu.workspace = true

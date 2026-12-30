@@ -30,6 +30,12 @@ zengine-nav = { path = "crates/zengine-nav" }
 zengine-tilemap = { path = "crates/zengine-tilemap" }
 zengine-engine = { path = "crates/zengine-engine" }
 zengine-render = { path = "crates/zengine-render" }
+zengine-render-shaders = { path = "crates/zengine-render-shaders" }
+zengine-render-own = { path = "crates/zengine-render-own" }
+zengine-render-d3d12 = { path = "crates/zengine-render-d3d12" }
+zengine-render-vulkan = { path = "crates/zengine-render-vulkan" }
+zengine-render-webgpu = { path = "crates/zengine-render-webgpu" }
+zengine-render-webgl = { path = "crates/zengine-render-webgl" }
 zengine-shader-web = { path = "crates/zengine-shader-web" }
 zengine-script = { path = "crates/zengine-script" }
 zengine-ui = { path = "crates/zengine-ui" }
@@ -42,6 +48,8 @@ zengine-basisu-encode = { path = "crates/zengine-basisu-encode" }
 zengine-build = { path = "crates/zengine-build" }
 zengine-cloth = { path = "crates/zengine-cloth" }
 zengine-model = { path = "crates/zengine-model" }
+zengine-model-mesh = { path = "crates/zengine-model-mesh" }
+zengine-model-tex = { path = "crates/zengine-model-tex" }
 zengine-model-gpu = { path = "crates/zengine-model-gpu" }
 zengine-editor-ui = { path = "crates/zengine-editor-ui" }
 zengine-editor-core = { path = "crates/zengine-editor-core" }
@@ -210,6 +218,8 @@ opt-level = 3
 opt-level = 3
 
 # Cold compile-heavy dependencies skip LLVM optimization in dev builds.
+[profile.dev.package.moxcms]
+opt-level = 0
 [profile.dev.package.schemars]
 opt-level = 0
 [profile.dev.package.ureq]

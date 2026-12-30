@@ -1,8 +1,8 @@
 //! Guided patches, feature rings and explicit boundary stitching. UVs are
 //! transferred per corner; a geometric weld does not erase texture seams.
 use crate::{
-    BMesh, LoopData, ModelDocument, ModelError, Result, VertId,
-    bmesh_bvh::{TriBvh, barycentric},
+    BMesh, ModelDocument, ModelError, Result, VertId,
+    bmesh_bvh::TriBvh,
     garment::chain,
     motion::Landmark,
     ops::Axis,
@@ -11,7 +11,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::TAU;
-use zengine_math::{Vec2, Vec3};
+use zengine_math::Vec3;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -123,27 +123,7 @@ impl Guides {
     }
 }
 
-pub(crate) fn transfer_corners(src: &BMesh, bvh: &TriBvh, dst: &mut BMesh) -> Result<()> {
-    for f in dst.face_ids().collect::<Vec<_>>() {
-        let face = dst.face(f).unwrap();
-        let center = dst.face_center(f);
-        let mut loops = Vec::new();
-        for &id in &face.verts {
-            let p = dst.pos(id);
-            let hit =
-                bvh.closest_point(p.lerp(center, 1e-4)).ok_or_else(|| ModelError::selection("empty UV source"))?;
-            let tri = &bvh.tris[hit.tri_index];
-            let source = src.face(tri.face).unwrap();
-            let uv = tri.vertices.map(|i| source.loops[source.verts.iter().position(|v| *v == i).unwrap()]);
-            let w = barycentric(p, tri.p0, tri.p1, tri.p2);
-            let weights = if w.iter().any(|&v| !(-1e-3..=1.001).contains(&v)) { hit.bary } else { w };
-            let blend = |a: [Vec2; 3]| a[0] * weights[0] + a[1] * weights[1] + a[2] * weights[2];
-            loops.push(LoopData { uv: blend(uv.map(|l| l.uv)), uv1: blend(uv.map(|l| l.uv1)) });
-        }
-        dst.face_mut(f).unwrap().loops.copy_from_slice(&loops);
-    }
-    Ok(())
-}
+pub(crate) use zengine_model_mesh::transfer::transfer_corners;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]

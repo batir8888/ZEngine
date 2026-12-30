@@ -4476,6 +4476,8 @@ dependencies = [
  "zengine-geometry",
  "zengine-math",
  "zengine-model-gpu",
+ "zengine-model-mesh",
+ "zengine-model-tex",
  "zengine-render",
  "zengine-scene",
 ]
@@ -4495,6 +4497,38 @@ dependencies = [
  "zengine-model",
  "zengine-render",
  "zengine-scene",
+]
+
+[[package]]
+name = "zengine-model-mesh"
+version = "0.6.0"
+dependencies = [
+ "rayon",
+ "schemars",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-geometry",
+ "zengine-math",
+]
+
+[[package]]
+name = "zengine-model-tex"
+version = "0.6.0"
+dependencies = [
+ "flate2",
+ "image",
+ "rayon",
+ "schemars",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-geometry",
+ "zengine-math",
 ]
 
 [[package]]
@@ -4611,13 +4645,9 @@ dependencies = [
  "bytemuck",
  "image",
  "naga",
- "rustc-hash",
- "serde",
  "serde_json",
- "smallvec",
  "tempfile",
  "thiserror 2.0.21",
- "windows",
  "zengine-assets",
  "zengine-basisu-encode",
  "zengine-core",
@@ -4626,9 +4656,80 @@ dependencies = [
  "zengine-gi-gpu",
  "zengine-math",
  "zengine-platform",
+ "zengine-render-d3d12",
+ "zengine-render-own",
+ "zengine-render-shaders",
+ "zengine-render-vulkan",
+ "zengine-render-webgl",
+ "zengine-render-webgpu",
  "zengine-rhi",
  "zengine-scene",
  "zengine-tilemap",
+]
+
+[[package]]
+name = "zengine-render-d3d12"
+version = "0.6.0"
+dependencies = [
+ "zengine-render-own",
+]
+
+[[package]]
+name = "zengine-render-own"
+version = "0.6.0"
+dependencies = [
+ "bytemuck",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "tempfile",
+ "windows",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-gi-data",
+ "zengine-math",
+ "zengine-platform",
+ "zengine-render-shaders",
+ "zengine-rhi",
+ "zengine-scene",
+ "zengine-tilemap",
+]
+
+[[package]]
+name = "zengine-render-shaders"
+version = "0.6.0"
+dependencies = [
+ "bytemuck",
+ "naga",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-rhi",
+]
+
+[[package]]
+name = "zengine-render-vulkan"
+version = "0.6.0"
+dependencies = [
+ "zengine-render-own",
+]
+
+[[package]]
+name = "zengine-render-webgl"
+version = "0.6.0"
+dependencies = [
+ "zengine-render-own",
+]
+
+[[package]]
+name = "zengine-render-webgpu"
+version = "0.6.0"
+dependencies = [
+ "zengine-render-own",
 ]
 
 [[package]]
