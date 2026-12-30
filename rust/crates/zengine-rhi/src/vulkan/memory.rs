@@ -90,7 +90,7 @@ impl Allocator {
                 let Some(block) = block else { continue };
                 if block.memory_type == memory_type && block.linear == linear && !block.dedicated {
                     existing_shared += 1;
-                    if let Some(offset) = take(&mut block.free, size, align) {
+                    if let Some(offset) = crate::ranges::take(&mut block.free, size, align) {
                         return Ok(allocation(block, index, offset, size));
                     }
                 }
@@ -140,7 +140,7 @@ impl Allocator {
         }
         let mut block =
             Block { memory, size: block_size, memory_type, linear, dedicated, mapped, free: vec![(0, block_size)] };
-        let offset = take(&mut block.free, size, align).expect("a new block holds its first allocation");
+        let offset = crate::ranges::take(&mut block.free, size, align).expect("a new block holds its first allocation");
         let index = blocks.iter().position(Option::is_none).unwrap_or_else(|| {
             blocks.push(None);
             blocks.len() - 1
@@ -154,16 +154,7 @@ impl Allocator {
     pub fn free(&self, device: &ash::Device, a: &Allocation) {
         let mut blocks = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         let Some(block) = blocks[a.block].as_mut() else { return };
-        let at = block.free.partition_point(|&(o, _)| o < a.offset);
-        block.free.insert(at, (a.offset, a.size));
-        if at + 1 < block.free.len() && block.free[at].0 + block.free[at].1 == block.free[at + 1].0 {
-            block.free[at].1 += block.free[at + 1].1;
-            block.free.remove(at + 1);
-        }
-        if at > 0 && block.free[at - 1].0 + block.free[at - 1].1 == block.free[at].0 {
-            block.free[at - 1].1 += block.free[at].1;
-            block.free.remove(at);
-        }
+        crate::ranges::give(&mut block.free, a.offset, a.size);
         if block.free.first() == Some(&(0, block.size)) {
             let block = blocks[a.block].take().expect("the block");
             if self.types[block.memory_type as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
@@ -191,24 +182,4 @@ fn allocation(block: &Block, index: usize, offset: u64, size: u64) -> Allocation
         unsafe { block.mapped.add(offset as usize) }
     };
     Allocation { memory: block.memory, offset, size, mapped, block: index }
-}
-
-/// `size` bytes at `align` from the first free range that holds them.
-fn take(free: &mut Vec<(u64, u64)>, size: u64, align: u64) -> Option<u64> {
-    let (at, start) = free.iter().enumerate().find_map(|(n, &(offset, len))| {
-        let start = offset.next_multiple_of(align);
-        (start + size <= offset + len).then_some((n, start))
-    })?;
-    let (offset, len) = free[at];
-    let (before, after) = (start - offset, offset + len - start - size);
-    match (before > 0, after > 0) {
-        (false, false) => drop(free.remove(at)),
-        (true, false) => free[at] = (offset, before),
-        (false, true) => free[at] = (start + size, after),
-        (true, true) => {
-            free[at] = (offset, before);
-            free.insert(at + 1, (start + size, after));
-        }
-    }
-    Some(start)
 }

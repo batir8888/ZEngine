@@ -11,6 +11,7 @@
 //! Resource states are tracked per subresource as the lists are recorded, so lists must be submitted in the order
 //! they were recorded and take descriptors from the ring in that order (one thread records at a time).
 
+mod accel;
 mod geometry;
 pub use geometry::Geometry;
 
@@ -740,16 +741,57 @@ impl Keep {
     }
 }
 
+/// Heap storage passed from recording to the fence queue and back. The maps own the
+/// resources they track, so repeated barriers and descriptor binds need only one reference.
+#[derive(Default)]
+struct ListResources {
+    uploads: Vec<UploadChunk>,
+    keep: Vec<Keep>,
+    accels: Vec<Arc<accel::Allocation>>,
+    textures: zengine_core::FastMap<usize, Arc<TextureResource>>,
+    bindless_slots: Vec<Arc<BindlessSlot>>,
+    /// Buffers decay to COMMON at the end of ExecuteCommandLists.
+    buffer_states: zengine_core::FastMap<usize, (ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    vertex_buffers: Vec<Option<(u64, u32)>>,
+    pending_barriers: Vec<D3D12_RESOURCE_BARRIER>,
+}
+
+impl ListResources {
+    fn release(&mut self) {
+        self.keep.clear();
+        self.accels.clear();
+        self.textures.clear();
+        self.bindless_slots.clear();
+        self.buffer_states.clear();
+        self.vertex_buffers.clear();
+        debug_assert!(self.pending_barriers.is_empty());
+    }
+
+    /// Avoid retaining oversized recording storage after a large one-off capture.
+    fn ordinary_size(&self) -> bool {
+        self.keep.capacity() <= 8192
+            && self.accels.capacity() <= 8192
+            && self.textures.capacity() <= 8192
+            && self.bindless_slots.capacity() <= 8192
+            && self.buffer_states.capacity() <= 8192
+            && self.vertex_buffers.capacity() <= 64
+            && self.pending_barriers.capacity() <= 1024
+            && self.uploads.capacity() <= 128
+    }
+}
+
 struct Submitted {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
-    uploads: Vec<UploadChunk>,
-    _keep: Vec<Keep>,
-    _blas: Vec<Arc<[ID3D12Resource]>>,
-    _textures: Vec<Arc<TextureResource>>,
-    _bindless: Vec<Arc<BindlessSlot>>,
+    resources: ListResources,
     /// The ring's head after the list's last table.
     ring_end: u64,
+}
+
+impl From<CommandList> for Submitted {
+    fn from(cmd: CommandList) -> Self {
+        Self { allocator: cmd.allocator, list: cmd.list, resources: cmd.resources, ring_end: cmd.ring_end }
+    }
 }
 
 const ZERO_BUFFER_SIZE: u64 = 256 * 1024;
@@ -898,6 +940,7 @@ struct Inner {
     recycled: Mutex<Recycled>,
     /// Upload chunks made so far (not reused ones).
     upload_chunks: AtomicU64,
+    accel_pool: Arc<accel::Pool>,
     root: ID3D12RootSignature,
     ring: Ring,
     bindless: BindlessHeap,
@@ -932,7 +975,7 @@ struct Inner {
 /// See [`Inner::recycled`].
 #[derive(Default)]
 struct Recycled {
-    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    lists: Vec<Submitted>,
     uploads: Vec<UploadChunk>,
     upload_bytes: u64,
 }
@@ -967,24 +1010,31 @@ impl Inner {
     fn retire(&self) {
         // SAFETY: reading the fence's value.
         let done = unsafe { self.fence.GetCompletedValue() };
-        let finished: Vec<Submitted> = {
+        let mut finished: SmallVec<[Submitted; 4]> = {
             let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             let n = in_flight.iter().take_while(|(v, _)| *v <= done).count();
             in_flight.drain(..n).map(|(_, s)| s).collect()
         };
         let tail = finished.iter().map(|s| s.ring_end).max();
         if !finished.is_empty() {
+            // Resource drops can take the descriptor and DXR pool locks. Run them outside the queue locks.
+            for s in &mut finished {
+                s.resources.release();
+            }
             let mut r = self.recycled.lock().unwrap_or_else(|e| e.into_inner());
-            for s in finished {
-                if r.lists.len() < RECYCLED_LISTS {
-                    r.lists.push((s.allocator, s.list));
-                }
-                for mut chunk in s.uploads {
+            for mut s in finished {
+                for mut chunk in s.resources.uploads.drain(..) {
                     if r.upload_bytes + chunk.size <= RECYCLED_UPLOAD {
                         chunk.used = 0;
                         r.upload_bytes += chunk.size;
                         r.uploads.push(chunk);
                     }
+                }
+                if r.lists.len() < RECYCLED_LISTS {
+                    if !s.resources.ordinary_size() {
+                        s.resources = ListResources::default();
+                    }
+                    r.lists.push(s);
                 }
             }
         }
@@ -1056,6 +1106,7 @@ impl Drop for Inner {
             let _ = save_d3d12_pipeline_cache(cache, &cache.path);
         }
         self.teardown.begin();
+        LIVE_DEVICES.fetch_sub(1, Ordering::Relaxed);
         // SAFETY: the event was created by `Device::new` and nothing waits on it any more.
         unsafe {
             let _ = CloseHandle(self.event);
@@ -1100,21 +1151,31 @@ pub struct Device {
     inner: Arc<Inner>,
 }
 
+// Both are accessed under the shared driver initialization/teardown lock. The
+// debug layer is process-wide. Enabling it with a live device removes that device.
+static LIVE_DEVICES: AtomicU32 = AtomicU32::new(0);
+static DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
+
 impl Device {
     /// The first hardware adapter that makes a feature level 11.0 device of resource binding tier 2 or more, by GPU
     /// preference: the fastest GPU, or with `ZENGINE_GPU_PREFERENCE=low-power` the most frugal one (the integrated GPU of
     /// a laptop, to measure what a game costs there). `debug` turns on the D3D12 debug layer for the whole process
-    /// (from then on every device has it); see [`Device::debug_messages`].
+    /// (from then on every device has it). Request it before creating any devices. A late request
+    /// while a non-debug device is live fails without invalidating it. See [`Device::debug_messages`].
     pub fn new(debug: bool) -> Result<Device, String> {
         let _driver = crate::driver::lock();
         // SAFETY: plain D3D12/DXGI calls; every out pointer is a local that outlives the call.
         unsafe {
             let mut flags = DXGI_CREATE_FACTORY_FLAGS(0);
             if debug {
-                let mut layer: Option<ID3D12Debug> = None;
-                check("debug layer (Graphics Tools not installed?)", D3D12GetDebugInterface(&mut layer))?;
-                if let Some(layer) = layer {
-                    layer.EnableDebugLayer();
+                if !DEBUG_ENABLED.load(Ordering::Relaxed) {
+                    if LIVE_DEVICES.load(Ordering::Relaxed) != 0 {
+                        return Err("D3D12: enable the debug layer before creating the first live device".into());
+                    }
+                    let mut layer: Option<ID3D12Debug> = None;
+                    check("debug layer (Graphics Tools not installed?)", D3D12GetDebugInterface(&mut layer))?;
+                    layer.ok_or("D3D12 debug layer unavailable")?.EnableDebugLayer();
+                    DEBUG_ENABLED.store(true, Ordering::Relaxed);
                 }
                 flags = DXGI_CREATE_FACTORY_DEBUG;
             }
@@ -1326,12 +1387,14 @@ impl Device {
                 in_flight: Mutex::new(Vec::new()),
                 recycled: Mutex::new(Recycled::default()),
                 upload_chunks: AtomicU64::new(0),
+                accel_pool: Arc::default(),
                 root,
                 ring,
                 bindless,
                 samplers,
                 teardown: Default::default(),
             };
+            LIVE_DEVICES.fetch_add(1, Ordering::Relaxed);
             let memory = factory.EnumAdapterByLuid::<IDXGIAdapter3>(inner.device.GetAdapterLuid()).ok();
             Ok(Device { factory, inner: Arc::new(inner), info, dxgi_info, memory, name })
         }
@@ -2047,11 +2110,11 @@ impl Device {
         // SAFETY: plain creation calls; the root signature and heaps outlive the list (the device waits for its lists).
         // A reused list and its allocator were retired: the GPU is done with them.
         unsafe {
-            let (allocator, list) = match reused {
-                Some((allocator, list)) => {
+            let (allocator, list, resources) = match reused {
+                Some(Submitted { allocator, list, resources, .. }) => {
                     check("resetting a command allocator", allocator.Reset())?;
                     check("resetting a command list", list.Reset(&allocator, None))?;
-                    (allocator, list)
+                    (allocator, list, resources)
                 }
                 None => {
                     let allocator: ID3D12CommandAllocator =
@@ -2060,7 +2123,7 @@ impl Device {
                         "command list",
                         i.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None),
                     )?;
-                    (allocator, list)
+                    (allocator, list, ListResources::default())
                 }
             };
             list.SetDescriptorHeaps(&[Some(i.ring.heap.clone()), Some(i.samplers.gpu.clone())]);
@@ -2071,11 +2134,7 @@ impl Device {
                 inner: i.clone(),
                 allocator,
                 list,
-                uploads: Vec::new(),
-                keep: Vec::new(),
-                blas: Vec::new(),
-                textures: Vec::new(),
-                bindless_slots: Vec::new(),
+                resources,
                 pipeline: None,
                 compute: false,
                 topology: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -2085,12 +2144,9 @@ impl Device {
                 last_srvs: [SmallVec::new(), SmallVec::new()],
                 last_uavs: [SmallVec::new(), SmallVec::new()],
                 last_samplers: [(0, [0; SAMPLER_SLOTS as usize]); 2],
-                buffer_states: zengine_core::FastMap::default(),
-                vertex_buffers: Vec::new(),
                 vertex_dirty: false,
                 last_index: None,
                 last_stencil: 0,
-                pending_barriers: Vec::new(),
                 pending_barrier_keys: SmallVec::new(),
                 storage: [false; 2],
                 bound_uavs: [SmallVec::new(), SmallVec::new()],
@@ -2114,16 +2170,7 @@ impl Device {
             }
         }
         let value = i.signal()?;
-        let submitted = Submitted {
-            allocator: list.allocator,
-            list: list.list,
-            uploads: list.uploads,
-            _keep: list.keep,
-            _blas: list.blas,
-            _textures: list.textures,
-            _bindless: list.bindless_slots,
-            ring_end: list.ring_end,
-        };
+        let submitted = Submitted::from(list);
         let ahead = {
             let mut in_flight = i.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             in_flight.push((value, submitted));
@@ -2153,17 +2200,22 @@ impl Device {
             for (idx, list) in lists.iter_mut().enumerate() {
                 if idx < last_idx {
                     // Buffers decay to COMMON only at `ExecuteCommandLists` end, not between lists in one batch.
-                    for (&key, (res, state)) in &mut list.buffer_states {
+                    for (&key, (res, state)) in &mut list.resources.buffer_states {
                         if *state != D3D12_RESOURCE_STATE_COMMON {
                             if list.pending_barrier_keys.contains(&key) {
                                 // Flush conflicting pending barriers before decaying this buffer.
-                                if !list.pending_barriers.is_empty() {
-                                    list.list.ResourceBarrier(&list.pending_barriers);
-                                    list.pending_barriers.clear();
+                                if !list.resources.pending_barriers.is_empty() {
+                                    list.list.ResourceBarrier(&list.resources.pending_barriers);
+                                    list.resources.pending_barriers.clear();
                                     list.pending_barrier_keys.clear();
                                 }
                             }
-                            list.pending_barriers.push(transition(res, 0, *state, D3D12_RESOURCE_STATE_COMMON));
+                            list.resources.pending_barriers.push(transition(
+                                res,
+                                0,
+                                *state,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            ));
                             list.pending_barrier_keys.push(key);
                             *state = D3D12_RESOURCE_STATE_COMMON;
                         }
@@ -2182,19 +2234,7 @@ impl Device {
         let ahead = {
             let mut in_flight = i.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             for list in lists {
-                in_flight.push((
-                    value,
-                    Submitted {
-                        allocator: list.allocator,
-                        list: list.list,
-                        uploads: list.uploads,
-                        _keep: list.keep,
-                        _blas: list.blas,
-                        _textures: list.textures,
-                        _bindless: list.bindless_slots,
-                        ring_end: list.ring_end,
-                    },
-                ));
+                in_flight.push((value, Submitted::from(list)));
             }
             in_flight.len().checked_sub(MAX_IN_FLIGHT + 1).map(|n| in_flight[n].0)
         };
@@ -2228,6 +2268,11 @@ impl Device {
     /// Chunks of upload memory made so far: lists reuse those the GPU is done with.
     pub fn upload_chunks_made(&self) -> u64 {
         self.inner.upload_chunks.load(Ordering::Relaxed)
+    }
+
+    /// Committed DXR result and scratch pages created on this device, excluding pool hits.
+    pub fn accel_buffers_made(&self) -> u64 {
+        self.inner.accel_pool.made.load(Ordering::Relaxed)
     }
 
     /// Waits for everything submitted.
@@ -2616,19 +2661,16 @@ impl Buffer {
 /// What a register of a table holds.
 pub type Bind<'a> = crate::rhi::Bind<'a, View, Buffer, AccelStructure>;
 
-/// A ray tracing acceleration structure: a buffer that stays in the acceleration structure state. A top level one
+/// An aligned range of a buffer that stays in the acceleration structure state. A top level one
 /// keeps the bottom level ones its instances point at.
 pub struct AccelStructure {
-    resource: ID3D12Resource,
-    // Keep raw resources, not AccelStructures: Submitted lives inside Inner and must not own the device.
-    blas: Option<Arc<[ID3D12Resource]>>,
+    storage: Arc<accel::Allocation>,
     _device: Arc<Inner>,
 }
 
 impl AccelStructure {
     fn address(&self) -> u64 {
-        // SAFETY: reading the buffer's address.
-        unsafe { self.resource.GetGPUVirtualAddress() }
+        self.storage.address
     }
 }
 
@@ -2661,13 +2703,7 @@ unsafe impl Send for UploadChunk {}
 pub struct CommandList {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
-    /// Constants, vertices and texture or buffer data the commands read.
-    uploads: Vec<UploadChunk>,
-    /// What the recorded commands use, alive until the GPU is done with the list.
-    keep: Vec<Keep>,
-    blas: Vec<Arc<[ID3D12Resource]>>,
-    textures: Vec<Arc<TextureResource>>,
-    bindless_slots: Vec<Arc<BindlessSlot>>,
+    resources: ListResources,
     pipeline: Option<ID3D12PipelineState>,
     /// The pipeline set is a compute pipeline: bindings go to dispatches.
     compute: bool,
@@ -2684,17 +2720,13 @@ pub struct CommandList {
     last_uavs: [SmallVec<[[u64; 4]; UAV_SLOTS as usize]>; 2],
     /// The last sampler table of draws and of dispatches (count, ids).
     last_samplers: [(usize, [u32; SAMPLER_SLOTS as usize]); 2],
-    /// Buffers decay to the common state when a list ends, so each list tracks them from there.
-    buffer_states: zengine_core::FastMap<usize, (ID3D12Resource, D3D12_RESOURCE_STATES)>,
-    /// Address and size of each vertex buffer slot, set before the next draw when `vertex_dirty`.
-    vertex_buffers: Vec<Option<(u64, u32)>>,
+    /// Vertex buffers changed since the last draw.
     vertex_dirty: bool,
     /// Last bound index buffer `(address, size, wide)` for dirty filtering.
     last_index: Option<(u64, u32, bool)>,
     /// Last set stencil reference (D3D12 defaults to 0 on reset).
     last_stencil: u32,
-    /// Batched resource barriers flushed together before the next GPU command (backlog G-13.3).
-    pending_barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    /// Keys of the batched resource barriers flushed before the next GPU command.
     pending_barrier_keys: SmallVec<[usize; 16]>,
     /// Ordered storage is bound for draws, for dispatches.
     storage: [bool; 2],
@@ -2710,10 +2742,10 @@ impl CommandList {
     /// Emits all batched resource barriers in one `ResourceBarrier` call.
     #[inline]
     fn flush_barriers(&mut self) {
-        if !self.pending_barriers.is_empty() {
+        if !self.resources.pending_barriers.is_empty() {
             // SAFETY: all queued barriers borrow resources retained by this list.
-            unsafe { self.list.ResourceBarrier(&self.pending_barriers) };
-            self.pending_barriers.clear();
+            unsafe { self.list.ResourceBarrier(&self.resources.pending_barriers) };
+            self.resources.pending_barriers.clear();
             self.pending_barrier_keys.clear();
         }
     }
@@ -2721,7 +2753,7 @@ impl CommandList {
     /// Moves every subresource of `v` into state `to`.
     fn transition(&mut self, v: &View, to: D3D12_RESOURCE_STATES) {
         let (mips, layers) = (v.mips.clone(), v.layers.clone());
-        self.transition_range(&v.texture.clone(), mips, layers, to);
+        self.transition_range(&v.texture, mips, layers, to);
     }
 
     /// Moves the subresources `mips` x `layers` of `tex` into state `to` (barriers only where they are elsewhere).
@@ -2747,7 +2779,7 @@ impl CommandList {
                 if self.pending_barrier_keys.contains(&tex_key) {
                     self.flush_barriers();
                 }
-                self.pending_barriers.push(transition(
+                self.resources.pending_barriers.push(transition(
                     &tex.resource,
                     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                     states[0],
@@ -2768,7 +2800,12 @@ impl CommandList {
                             self.flush_barriers();
                         }
                         for plane in 0..tex.planes {
-                            self.pending_barriers.push(transition(&tex.resource, sub + plane * per_plane, from, to));
+                            self.resources.pending_barriers.push(transition(
+                                &tex.resource,
+                                sub + plane * per_plane,
+                                from,
+                                to,
+                            ));
                         }
                         pushed = true;
                     }
@@ -2792,9 +2829,7 @@ impl CommandList {
     }
 
     fn retain_texture(&mut self, tex: &Arc<TextureResource>) {
-        if !self.textures.last().is_some_and(|t| Arc::ptr_eq(t, tex)) {
-            self.textures.push(tex.clone());
-        }
+        self.resources.textures.entry(Arc::as_ptr(tex) as usize).or_insert_with(|| tex.clone());
     }
 
     /// Transitions `v` to shader-read state and keeps its texture and bindless slot alive until GPU completion.
@@ -2802,9 +2837,9 @@ impl CommandList {
         self.transition(v, SHADER_READ);
         if v.bindless_slot.load(Ordering::Acquire) != u32::MAX
             && let Some(slot) = v.bindless_guard.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned()
-            && !self.bindless_slots.last().is_some_and(|s| Arc::ptr_eq(s, &slot))
+            && !self.resources.bindless_slots.last().is_some_and(|s| Arc::ptr_eq(s, &slot))
         {
-            self.bindless_slots.push(slot);
+            self.resources.bindless_slots.push(slot);
         }
     }
 
@@ -2876,7 +2911,7 @@ impl CommandList {
         if self.pipeline.as_ref() != Some(&p.state) {
             // SAFETY: the list keeps the pipeline alive.
             unsafe { self.list.SetPipelineState(&p.state) };
-            self.keep.push(Keep::of(p.state.clone()));
+            self.resources.keep.push(Keep::of(p.state.clone()));
             self.pipeline = Some(p.state.clone());
         }
         self.compute = p.compute;
@@ -2973,11 +3008,7 @@ impl CommandList {
                     [buf.key() as u64, r.offset, r.size, r.stride as u64 + 1]
                 }
                 Bind::Accel(a) => {
-                    self.keep.push(Keep::of(a.resource.clone()));
-                    // TLAS descriptors contain GPU addresses, not references to the BLASes.
-                    if let Some(blas) = &a.blas {
-                        self.blas.push(blas.clone());
-                    }
+                    self.resources.accels.push(a.storage.clone());
                     [a.address(), 0, 0, u64::MAX]
                 }
             });
@@ -3138,19 +3169,18 @@ impl CommandList {
     fn transition_buffer(&mut self, b: &Buffer, to: D3D12_RESOURCE_STATES) {
         if b.usage.contains(BufferUsage::MAP_READ) {
             // Read-back memory stays a copy destination; the list keeps it until the copy is done.
-            self.keep.push(Keep::of(b.resource.clone()));
+            self.resources.keep.push(Keep::of(b.resource.clone()));
             return;
         }
         let key = b.key();
-        match self.buffer_states.get_mut(&key) {
+        match self.resources.buffer_states.get_mut(&key) {
             None => {
-                self.buffer_states.insert(key, (b.resource.clone(), to));
-                self.keep.push(Keep::of(b.resource.clone()));
+                self.resources.buffer_states.insert(key, (b.resource.clone(), to));
                 if to != D3D12_RESOURCE_STATE_COMMON {
                     if self.pending_barrier_keys.contains(&key) {
                         self.flush_barriers();
                     }
-                    self.pending_barriers.push(transition(&b.resource, 0, D3D12_RESOURCE_STATE_COMMON, to));
+                    self.resources.pending_barriers.push(transition(&b.resource, 0, D3D12_RESOURCE_STATE_COMMON, to));
                     self.pending_barrier_keys.push(key);
                 }
             }
@@ -3160,7 +3190,7 @@ impl CommandList {
                 if self.pending_barrier_keys.contains(&key) {
                     self.flush_barriers();
                 }
-                self.pending_barriers.push(transition(&b.resource, 0, from, to));
+                self.resources.pending_barriers.push(transition(&b.resource, 0, from, to));
                 self.pending_barrier_keys.push(key);
                 if from == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && !self.uav_dirty.is_empty() {
                     self.uav_dirty.retain(|d| d.key != key);
@@ -3189,12 +3219,12 @@ impl CommandList {
 
     fn vertex_slot(&mut self, slot: u32, address: u64, size: u32) {
         let slot = slot as usize;
-        if self.vertex_buffers.len() <= slot {
-            self.vertex_buffers.resize(slot + 1, None);
+        if self.resources.vertex_buffers.len() <= slot {
+            self.resources.vertex_buffers.resize(slot + 1, None);
         }
         let want = Some((address, size));
-        if self.vertex_buffers[slot] != want {
-            self.vertex_buffers[slot] = want;
+        if self.resources.vertex_buffers[slot] != want {
+            self.resources.vertex_buffers[slot] = want;
             self.vertex_dirty = true;
         }
     }
@@ -3286,11 +3316,9 @@ impl CommandList {
     /// Begins a PIX / RenderDoc / Nsight debug event region on the command list.
     pub fn begin_debug_event(&mut self, name: &str) {
         const PIX_EVENT_ANSI_VERSION: u32 = 1;
-        if let Ok(c) = std::ffi::CString::new(name) {
-            let bytes = c.as_bytes_with_nul();
-            // SAFETY: valid NUL-terminated string kept alive for the call.
-            unsafe { self.list.BeginEvent(PIX_EVENT_ANSI_VERSION, Some(bytes.as_ptr().cast()), bytes.len() as u32) };
-        }
+        let bytes = crate::debug_label(name);
+        // SAFETY: valid NUL-terminated string kept alive for the call.
+        unsafe { self.list.BeginEvent(PIX_EVENT_ANSI_VERSION, Some(bytes.as_ptr().cast()), bytes.len() as u32) };
     }
 
     /// Ends the innermost debug event region on the command list.
@@ -3302,11 +3330,9 @@ impl CommandList {
     /// Emits an instantaneous marker visible in PIX / RenderDoc / Nsight.
     pub fn set_debug_marker(&mut self, name: &str) {
         const PIX_EVENT_ANSI_VERSION: u32 = 1;
-        if let Ok(c) = std::ffi::CString::new(name) {
-            let bytes = c.as_bytes_with_nul();
-            // SAFETY: valid NUL-terminated string kept alive for the call.
-            unsafe { self.list.SetMarker(PIX_EVENT_ANSI_VERSION, Some(bytes.as_ptr().cast()), bytes.len() as u32) };
-        }
+        let bytes = crate::debug_label(name);
+        // SAFETY: valid NUL-terminated string kept alive for the call.
+        unsafe { self.list.SetMarker(PIX_EVENT_ANSI_VERSION, Some(bytes.as_ptr().cast()), bytes.len() as u32) };
     }
 
     /// Copies `size` bytes of `src` from `src_offset` to `dst` at `dst_offset`.
@@ -3318,8 +3344,8 @@ impl CommandList {
 
     /// Puts the first `count` timestamps of `heap`, 8 bytes each, at the start of a [`BufferUsage::MAP_READ`] buffer.
     pub fn resolve_timestamps(&mut self, heap: &TimestampHeap, count: u32, dst: &Buffer) {
-        self.keep.push(Keep::of(heap.heap.clone()));
-        self.keep.push(Keep::of(dst.resource.clone()));
+        self.resources.keep.push(Keep::of(heap.heap.clone()));
+        self.resources.keep.push(Keep::of(dst.resource.clone()));
         // SAFETY: both are kept by the list; a read-back buffer stays in the copy destination state.
         unsafe { self.list.ResolveQueryData(&heap.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count, &dst.resource, 0) };
     }
@@ -3470,6 +3496,7 @@ impl CommandList {
     fn before_draw(&mut self) {
         if self.vertex_dirty {
             let views: SmallVec<[D3D12_VERTEX_BUFFER_VIEW; 8]> = self
+                .resources
                 .vertex_buffers
                 .iter()
                 .enumerate()
@@ -3527,7 +3554,7 @@ impl CommandList {
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
         };
-        self.build_accel(&inputs, None)
+        self.build_accel(&inputs, Vec::new())
     }
 
     /// A top level acceleration structure of `instances`: bottom level structure, row-major 3x4 object-to-world
@@ -3536,30 +3563,44 @@ impl CommandList {
         &mut self,
         instances: &[(&Arc<AccelStructure>, [f32; 12], u32, u8)],
     ) -> Result<Arc<AccelStructure>, String> {
-        let descs: Vec<InstanceDesc> = instances
-            .iter()
-            .map(|&(blas, transform, id, mask)| InstanceDesc {
-                transform,
-                id_mask: (id & 0xFF_FFFF) | (mask as u32) << 24,
-                offset_flags: 0,
-                blas: blas.address(),
-            })
-            .collect();
-        let address = if descs.is_empty() { 0 } else { self.upload_aligned(bytemuck::cast_slice(&descs), 16)? };
+        // Consecutive instances commonly share a single BLAS. One lease covers all
+        // of them even though every instance descriptor needs the same GPU address.
+        let mut dependencies = Vec::new();
+        let address = if instances.is_empty() {
+            0
+        } else {
+            let bytes = (instances.len() * size_of::<InstanceDesc>()) as u64;
+            let (buffer, at, dst) = self.upload_space(bytes, 16)?;
+            for (index, &(blas, transform, id, mask)) in instances.iter().enumerate() {
+                let desc = InstanceDesc {
+                    transform,
+                    id_mask: (id & 0xFF_FFFF) | (mask as u32) << 24,
+                    offset_flags: 0,
+                    blas: blas.address(),
+                };
+                // SAFETY: upload_space reserved one descriptor per instance on this list.
+                unsafe { dst.cast::<InstanceDesc>().add(index).write_unaligned(desc) };
+                if dependencies.last().is_none_or(|last| !Arc::ptr_eq(last, &blas.storage)) {
+                    dependencies.push(blas.storage.clone());
+                }
+            }
+            // SAFETY: the upload chunk stays on the list through fence completion.
+            unsafe { buffer.GetGPUVirtualAddress() + at }
+        };
         let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
             Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
-            NumDescs: descs.len() as u32,
+            NumDescs: instances.len() as u32,
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: address },
         };
-        self.build_accel(&inputs, Some(instances.iter().map(|i| i.0.resource.clone()).collect()))
+        self.build_accel(&inputs, dependencies)
     }
 
     fn build_accel(
         &mut self,
         inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
-        blas: Option<Arc<[ID3D12Resource]>>,
+        blas: Vec<Arc<accel::Allocation>>,
     ) -> Result<Arc<AccelStructure>, String> {
         let i = self.inner.clone();
         let device: ID3D12Device5 = check("ray tracing device", i.device.cast())?;
@@ -3567,31 +3608,22 @@ impl CommandList {
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: the inputs and what they point at are alive for the call.
         unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
-        let size = |n: u64| n.max(1).next_multiple_of(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64);
-        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        let result = buffer_with_flags(
+        let result = i.accel_pool.acquire(
             &i.device,
-            D3D12_HEAP_TYPE_DEFAULT,
-            size(info.ResultDataMaxSizeInBytes),
+            info.ResultDataMaxSizeInBytes,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-            uav,
+            blas,
         )?;
-        // Promoted from the common state to storage by the build.
-        let scratch = buffer_with_flags(
-            &i.device,
-            D3D12_HEAP_TYPE_DEFAULT,
-            size(info.ScratchDataSizeInBytes),
-            D3D12_RESOURCE_STATE_COMMON,
-            uav,
-        )?;
+        let scratch =
+            i.accel_pool.acquire(&i.device, info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_COMMON, Vec::new())?;
         self.flush_barriers();
         // SAFETY: both buffers are kept by the list; the inputs' memory is the list's upload memory.
         unsafe {
             let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                DestAccelerationStructureData: result.GetGPUVirtualAddress(),
+                DestAccelerationStructureData: result.address,
                 Inputs: *inputs,
                 SourceAccelerationStructureData: 0,
-                ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+                ScratchAccelerationStructureData: scratch.address,
             };
             list.BuildRaytracingAccelerationStructure(&desc, None);
             // Complete for what reads it next: a top level build, a dispatch.
@@ -3599,18 +3631,14 @@ impl CommandList {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                 Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrowed(&result) }),
+                    UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrowed(&result.resource) }),
                 },
             };
             self.list.ResourceBarrier(&[barrier]);
         }
-        self.keep.push(Keep::of(scratch));
-        self.keep.push(Keep::of(result.clone()));
-        // The build itself may still be in flight when the caller drops the TLAS.
-        if let Some(resources) = &blas {
-            self.blas.push(resources.clone());
-        }
-        Ok(Arc::new(AccelStructure { resource: result, blas, _device: self.inner.clone() }))
+        self.resources.accels.push(scratch);
+        self.resources.accels.push(result.clone());
+        Ok(Arc::new(AccelStructure { storage: result, _device: i }))
     }
 
     /// Copies `data` into the list's upload memory at an alignment of `align`; the copy's GPU address.
@@ -3647,7 +3675,7 @@ impl CommandList {
                                 UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrowed(res) }),
                             },
                         };
-                        self.pending_barriers.push(barrier);
+                        self.resources.pending_barriers.push(barrier);
                         self.pending_barrier_keys.push(key);
                         emitted.push(key);
                     }
@@ -3779,7 +3807,7 @@ impl CommandList {
     /// `len` bytes of the list's upload memory at `align`: the buffer, the offset in it and the mapped address.
     fn upload_space(&mut self, len: u64, align: u64) -> Result<(ID3D12Resource, u64, *mut u8), String> {
         let fits = |c: &UploadChunk| c.used.next_multiple_of(align) + len <= c.size;
-        if !self.uploads.last().is_some_and(fits) {
+        if !self.resources.uploads.last().is_some_and(fits) {
             let reused = {
                 let mut r = self.inner.recycled.lock().unwrap_or_else(|e| e.into_inner());
                 let found = r.uploads.iter().position(|c| c.size >= len);
@@ -3790,7 +3818,7 @@ impl CommandList {
                 })
             };
             if let Some(chunk) = reused {
-                self.uploads.push(chunk);
+                self.resources.uploads.push(chunk);
                 return self.upload_space(len, align);
             }
             let size = len.max(UPLOAD_CHUNK);
@@ -3805,9 +3833,9 @@ impl CommandList {
                     buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped)),
                 )?
             };
-            self.uploads.push(UploadChunk { buffer, data: mapped.cast(), size, used: 0 });
+            self.resources.uploads.push(UploadChunk { buffer, data: mapped.cast(), size, used: 0 });
         }
-        let chunk = self.uploads.last_mut().expect("an upload chunk");
+        let chunk = self.resources.uploads.last_mut().expect("an upload chunk");
         let offset = chunk.used.next_multiple_of(align);
         chunk.used = offset + len;
         // SAFETY: `offset + len` lies inside the mapped chunk.

@@ -32,6 +32,25 @@ fn device() -> Option<Device> {
 }
 
 #[test]
+fn late_debug_requests_preserve_live_devices() {
+    if !alone("d3d12::late_debug_requests_preserve_live_devices") {
+        return;
+    }
+    let normal = match Device::new(false) {
+        Ok(device) => device,
+        Err(e) => return crate::common::skip_or_fail(&e),
+    };
+    let t = normal.create_render_texture(2, 2).unwrap();
+    let mut list = normal.command_list().unwrap();
+    list.clear(&t, [1.0, 0.0, 0.0, 1.0]);
+    assert!(matches!(Device::new(true), Err(e) if e.contains("before creating")));
+    normal.submit(list).unwrap();
+    let pixels = normal.read_back(&t).unwrap();
+    assert_eq!(pixels.len(), 16);
+    assert_eq!(pixels.as_chunks::<4>().0, [[255, 0, 0, 255]; 4]);
+}
+
+#[test]
 fn clears_a_texture_and_reads_it_back() {
     if !alone("d3d12::clears_a_texture_and_reads_it_back") {
         return;
@@ -1451,18 +1470,47 @@ void cs() {
     let transform = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 5.];
     let tlas = build.build_tlas(&[(&blas, transform, 42, 255)]).unwrap();
     device.wait(device.submit(build).unwrap()).unwrap();
+    let made = device.accel_buffers_made();
+    assert_eq!(made, 2, "one shared page each for scratch and results");
 
     // Evict the previous geometry while a later frame still references it by GPU address.
     let mut list = device.command_list().unwrap();
     list.set_pipeline(&compute);
     list.set_resources(&[Bind::Accel(&tlas)]).unwrap();
+    drop(tlas);
+    drop(blas);
+    // Both result addresses must remain reserved by the recorded bind, including
+    // the BLAS referenced only through the TLAS. Scratch ranges are already idle.
+    let shifted = positions.map(|[x, y, z]| [x + 40., y, z]);
+    let other = list.build_blas(&shifted, &[0, 1, 2]).unwrap();
+    let replacement = list.build_tlas(&[(&other, transform, 99, 255)]).unwrap();
+    assert_eq!(device.accel_buffers_made(), made);
+    drop(replacement);
+    drop(other);
     list.set_storage(&[Bind::Buffer(&hit, BufferRange { offset: 0, size: 4, stride: 4 })]).unwrap();
     list.dispatch(1, 1, 1);
     list.copy_buffer(&hit, 0, &readback, 0, 4);
-    drop(tlas);
-    drop(blas);
     device.submit(list).unwrap();
     assert_eq!(device.read_buffer(&readback).unwrap(), 42u32.to_le_bytes());
+
+    // The same workload must now run entirely on retired storage, including submit_many.
+    for id in 1..=8 {
+        let mut build = device.command_list().unwrap();
+        let blas = build.build_blas(&positions, &[0, 1, 2]).unwrap();
+        let tlas = build.build_tlas(&[(&blas, transform, id, 255)]).unwrap();
+        let mut query = device.command_list().unwrap();
+        query.set_pipeline(&compute);
+        query.set_resources(&[Bind::Accel(&tlas)]).unwrap();
+        query.set_storage(&[Bind::Buffer(&hit, BufferRange { offset: 0, size: 4, stride: 4 })]).unwrap();
+        query.dispatch(1, 1, 1);
+        query.copy_buffer(&hit, 0, &readback, 0, 4);
+        drop(tlas);
+        drop(blas);
+        let fence = device.submit_many(vec![build, query]).unwrap();
+        device.wait(fence).unwrap();
+        assert_eq!(device.read_buffer_now(&readback).unwrap(), id.to_le_bytes());
+        assert_eq!(device.accel_buffers_made(), made);
+    }
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }

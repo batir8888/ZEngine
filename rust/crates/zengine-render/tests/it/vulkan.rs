@@ -1233,6 +1233,7 @@ float4 ps(Varyings v) : SV_Target {
     let transform = |x| [1., 0., 0., x, 0., 1., 0., 0., 0., 0., 1., 5.];
     let blas = list.build_blas(&positions, &[0, 1, 2]).unwrap();
     let first = list.build_tlas(&[(&blas, transform(-2.), 31, 255), (&blas, transform(2.), 65, 255)]).unwrap();
+    assert_eq!(device.upload_chunks_made(), 1, "BLAS and TLAS share one upload chunk");
     list.set_pipeline(&compute);
     list.set_resources(&[Bind::Accel(&first)]).unwrap();
     list.set_storage(&[Bind::Buffer(&hits, BufferRange { offset: 0, size: 12, stride: 4 })]).unwrap();
@@ -1241,6 +1242,7 @@ float4 ps(Varyings v) : SV_Target {
     // Rebuild with distinct IDs so stale descriptors or stale acceleration data cannot pass.
     list.set_target(&target);
     let second = list.build_tlas(&[(&blas, transform(-2.), 89, 255), (&blas, transform(2.), 151, 255)]).unwrap();
+    assert_eq!(device.upload_chunks_made(), 1);
     list.set_pipeline(&graphics);
     list.set_resources(&[Bind::Accel(&second)]).unwrap();
     list.draw(3, 1);

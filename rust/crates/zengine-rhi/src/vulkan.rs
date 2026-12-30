@@ -4283,11 +4283,11 @@ impl CommandList {
 
     /// Begins a `VK_EXT_debug_utils` label visible in RenderDoc / Nsight / RGP.
     pub fn begin_debug_event(&mut self, name: &str) {
-        if let Some(utils) = &self.inner.debug_labels
-            && let Ok(c) = std::ffi::CString::new(name)
-        {
-            let label = vk::DebugUtilsLabelEXT::default().label_name(&c).color([0.3, 0.7, 1.0, 1.0]);
-            // SAFETY: valid CString alive for the call; `debug_labels` is loaded only with `VK_EXT_debug_utils`.
+        if let Some(utils) = &self.inner.debug_labels {
+            let bytes = crate::debug_label(name);
+            let c = CStr::from_bytes_with_nul(&bytes).expect("terminated label");
+            let label = vk::DebugUtilsLabelEXT::default().label_name(c).color([0.3, 0.7, 1.0, 1.0]);
+            // SAFETY: valid label alive for the call; `debug_labels` is loaded only with `VK_EXT_debug_utils`.
             unsafe { utils.cmd_begin_debug_utils_label(self.buffer, &label) };
         }
     }
@@ -4302,11 +4302,11 @@ impl CommandList {
 
     /// Inserts an instantaneous `VK_EXT_debug_utils` marker.
     pub fn set_debug_marker(&mut self, name: &str) {
-        if let Some(utils) = &self.inner.debug_labels
-            && let Ok(c) = std::ffi::CString::new(name)
-        {
-            let label = vk::DebugUtilsLabelEXT::default().label_name(&c).color([0.95, 0.75, 0.25, 1.0]);
-            // SAFETY: valid CString alive for the call.
+        if let Some(utils) = &self.inner.debug_labels {
+            let bytes = crate::debug_label(name);
+            let c = CStr::from_bytes_with_nul(&bytes).expect("terminated label");
+            let label = vk::DebugUtilsLabelEXT::default().label_name(c).color([0.95, 0.75, 0.25, 1.0]);
+            // SAFETY: valid label alive for the call.
             unsafe { utils.cmd_insert_debug_utils_label(self.buffer, &label) };
         }
     }
@@ -4465,28 +4465,23 @@ impl CommandList {
         Ok(())
     }
 
-    /// A buffer of `data` for a build to read by address, kept by the list; its address.
-    fn build_input(&mut self, data: &[u8]) -> Result<u64, String> {
-        use vk::BufferUsageFlags as U;
-        let usage = U::SHADER_DEVICE_ADDRESS | U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
-        let size = (data.len() as u64).max(4).next_multiple_of(4);
-        let (buffer, allocation) = self.inner.buffer(size, usage, true)?;
-        // SAFETY: the buffer's memory is mapped and holds `data.len()` bytes; the address is of a buffer made with
-        // the usage that allows it.
-        let address = unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), allocation.mapped, data.len());
+    /// A 16-byte aligned build input. The list returns the mapped chunk only after its fence.
+    fn build_input_space(&mut self, len: usize) -> Result<(*mut u8, u64), String> {
+        if self.inner.accel.is_none() {
+            return Err("Vulkan: this GPU has no ray queries".into());
+        }
+        let (buffer, at, dst, _) = self.upload_space(len.max(4) as u64, 16)?;
+        // SAFETY: ray-query devices create their upload buffers with device-address and build-input usage.
+        let start = unsafe {
             self.inner.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
         };
-        let id = self.inner.id();
-        let state = AtomicU8::new(BufferState::Read as u8);
-        self.keep(&Arc::new(BufferInner {
-            kept: AtomicU64::new(0),
-            inner: self.inner.clone(),
-            buffer,
-            allocation,
-            id,
-            state,
-        }));
+        Ok((dst, start + at))
+    }
+
+    fn build_input(&mut self, data: &[u8]) -> Result<u64, String> {
+        let (dst, address) = self.build_input_space(data.len())?;
+        // SAFETY: the reserved mapped range has at least data.len() bytes.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
         Ok(address)
     }
 
@@ -4525,28 +4520,28 @@ impl CommandList {
         &mut self,
         instances: &[(&Arc<AccelStructure>, [f32; 12], u32, u8)],
     ) -> Result<Arc<AccelStructure>, String> {
-        let mut descs: Vec<InstanceDesc> = instances
-            .iter()
-            .map(|&(blas, transform, id, mask)| InstanceDesc {
+        let count = instances.len() as u32;
+        // A build of no instances still names a buffer.
+        let (dst, address) = self.build_input_space(instances.len().max(1) * size_of::<InstanceDesc>())?;
+        let mut dependencies = Vec::with_capacity(instances.len());
+        for (index, &(blas, transform, id, mask)) in instances.iter().enumerate() {
+            let desc = InstanceDesc {
                 transform,
                 id_mask: (id & 0xFF_FFFF) | (mask as u32) << 24,
                 offset_flags: 0,
                 blas: blas.inner.address,
-            })
-            .collect();
-        let count = descs.len() as u32;
-        // A build of no instances still names a buffer.
-        if descs.is_empty() {
-            descs.push(bytemuck::Zeroable::zeroed());
+            };
+            // SAFETY: build_input_space reserved one complete descriptor per instance.
+            unsafe { dst.cast::<InstanceDesc>().add(index).write_unaligned(desc) };
+            dependencies.push(blas.clone());
         }
-        let address = self.build_input(bytemuck::cast_slice(&descs))?;
         let data = vk::AccelerationStructureGeometryInstancesDataKHR::default()
             .data(vk::DeviceOrHostAddressConstKHR { device_address: address });
         let geometry = vk::AccelerationStructureGeometryKHR::default()
             .geometry_type(vk::GeometryTypeKHR::INSTANCES)
             .geometry(vk::AccelerationStructureGeometryDataKHR { instances: data });
         let kind = vk::AccelerationStructureTypeKHR::TOP_LEVEL;
-        self.build_accel(kind, geometry, count, instances.iter().map(|i| i.0.clone()).collect())
+        self.build_accel(kind, geometry, count, dependencies)
     }
 
     fn build_accel(
@@ -4882,8 +4877,11 @@ impl CommandList {
                     let size = len.max(UPLOAD_CHUNK);
                     self.inner.upload_chunks.fetch_add(1, Ordering::Relaxed);
                     use vk::BufferUsageFlags as U;
-                    let usage =
+                    let mut usage =
                         U::TRANSFER_SRC | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER;
+                    if self.inner.accel.is_some() {
+                        usage |= U::SHADER_DEVICE_ADDRESS | U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+                    }
                     let (buffer, allocation) = self.inner.buffer(size, usage, true)?;
                     UploadChunk { buffer, allocation, size, used: 0 }
                 }

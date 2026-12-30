@@ -187,15 +187,15 @@ impl Geometry {
             match &self.program {
                 Program::Mesh(state) => {
                     let cmd: ID3D12GraphicsCommandList6 = check("mesh command list", list.list.cast())?;
-                    list.keep.push(Keep::of(state.clone()));
+                    list.resources.keep.push(Keep::of(state.clone()));
                     cmd.SetPipelineState(state);
                     cmd.DispatchMesh(count, 1, 1);
                 }
                 Program::Graph { state, program, memory, ready } => {
                     let cmd: ID3D12GraphicsCommandList10 = check("graph command list", list.list.cast())?;
-                    list.keep.push(Keep::of(state.clone()));
+                    list.resources.keep.push(Keep::of(state.clone()));
                     if let Some(mem) = memory {
-                        list.keep.push(Keep::of(mem.clone()));
+                        list.resources.keep.push(Keep::of(mem.clone()));
                     }
                     // A discarded list must not leave the store marked ready. Concurrent first lists
                     // can be submitted in either order, so order only their initialization writes.
