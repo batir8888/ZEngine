@@ -155,6 +155,11 @@ Linux x64 с любой из этих ОС, со скриптами на одн�
 | CoreCLR (JIT) | `managed\` (ZEngine.dll и сборки скриптов) и `dotnet\` (рантайм .NET, ставить .NET игрокам не нужно) | любую |
 | NativeAOT | `managed\GameAssembly.dll` / `GameAssembly.so`: ZEngine и скрипты, скомпилированные в машинный код (без рантайма .NET, быстрее старт, меньше сборка) | только ОС, на которой работает редактор |
 
+По умолчанию игры для Windows и Linux запускаются в полноэкранном окне без рамки (`FullScreenWindow`).
+При запуске плеер берёт разрешение рабочего стола текущего монитора в физических пикселях. Режим можно
+изменить в **Project Settings → Player → Window & Cursor → Default fullscreen mode**. Для разового запуска
+в окне подойдут аргументы игры `--fullscreen-mode windowed --width 1280 --height 720`.
+
 Плеер, ZEngine.dll (`managed\`), рантайм .NET и DXC другой ОС редактор берёт из `players\<rid>\` рядом с собой
 (`win-x64`, `linux-x64`) или из папки в `ZENGINE_PLAYERS_DIR`. Собственный `managed\` редактора в такую сборку не
 идёт: его ZEngine.dll — ReadyToRun-код под ОС редактора, и рантайм .NET другой ОС его не загружает

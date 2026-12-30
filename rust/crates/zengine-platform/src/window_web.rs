@@ -88,6 +88,21 @@ impl Window {
         Ok(w)
     }
 
+    /// Browser fullscreen requests wait for a user gesture.
+    pub fn create_with_mode(
+        title: &str,
+        width: u32,
+        height: u32,
+        visible: bool,
+        mode: FullScreenMode,
+    ) -> Result<Window, WindowError> {
+        let w = Self::create(title, width.max(1), height.max(1), visible)?;
+        if mode.is_fullscreen() {
+            w.set_fullscreen(true);
+        }
+        Ok(w)
+    }
+
     /// Sizes the canvas's backing store to its CSS size times the device pixel ratio.
     fn follow_canvas_size(&mut self) {
         let (mut css_w, mut css_h) = (0.0f64, 0.0f64);

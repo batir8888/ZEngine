@@ -482,6 +482,13 @@ impl QualityProfile {
 /// Default window presentation mode names for `ProjectSettings::default_fullscreen_mode`.
 pub const FULLSCREEN_MODE_NAMES: [&str; 4] = ["ExclusiveFullScreen", "FullScreenWindow", "MaximizedWindow", "Windowed"];
 
+// Desktop games cover the current monitor. A browser owns its canvas until the user requests fullscreen.
+const DEFAULT_FULLSCREEN_MODE: i32 = if cfg!(target_os = "emscripten") {
+    zengine_platform::FullScreenMode::Windowed as i32
+} else {
+    zengine_platform::FullScreenMode::FullScreenWindow as i32
+};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectSettings {
     pub product_name: String,
@@ -634,7 +641,7 @@ impl Default for ProjectSettings {
             texture_streaming: false,
             streaming_budget_mb: 512.0,
             streaming_max_level_reduction: 2,
-            default_fullscreen_mode: 3,
+            default_fullscreen_mode: DEFAULT_FULLSCREEN_MODE,
             default_cursor_locked: true,
             default_cursor_visible: false,
             layer_names: Self::default_layer_names(),
@@ -1106,7 +1113,7 @@ impl ProjectSettings {
             j.insert("streamingMipmapsMemoryBudget".into(), f(self.streaming_budget_mb));
             j.insert("streamingMipmapsMaxLevelReduction".into(), json!(self.streaming_max_level_reduction));
         }
-        if self.default_fullscreen_mode != 3 {
+        if self.default_fullscreen_mode != DEFAULT_FULLSCREEN_MODE {
             j.insert(
                 "defaultFullScreenMode".into(),
                 json!(FULLSCREEN_MODE_NAMES[self.default_fullscreen_mode.clamp(0, 3) as usize]),
@@ -1431,7 +1438,7 @@ impl ProjectSettings {
                     })
                     .or_else(|| v.as_i64().map(|i| i as i32))
             })
-            .unwrap_or(3)
+            .unwrap_or(s.default_fullscreen_mode)
             .clamp(0, 3);
         s.default_cursor_locked = get_bool(j, "defaultCursorLocked", true);
         s.default_cursor_visible = get_bool(j, "defaultCursorVisible", false);

@@ -42,6 +42,28 @@ fn defaults_match_a_new_cpp_project() {
 }
 
 #[test]
+fn desktop_games_default_to_borderless_and_preserve_explicit_window_modes() {
+    use zengine_platform::FullScreenMode;
+
+    let defaults = ProjectSettings::default();
+    assert_eq!(defaults.default_fullscreen_mode, FullScreenMode::FullScreenWindow as i32);
+    assert_eq!(defaults.to_json_full()["defaultFullScreenMode"], "FullScreenWindow");
+    assert!(defaults.to_json().get("defaultFullScreenMode").is_none());
+    for j in [json!({}), json!({"defaultFullScreenMode": "unknown"})] {
+        assert_eq!(ProjectSettings::from_json(&j).default_fullscreen_mode, defaults.default_fullscreen_mode);
+    }
+
+    for (mode, name) in zengine_engine::FULLSCREEN_MODE_NAMES.iter().enumerate() {
+        let settings = ProjectSettings::from_json(&json!({"defaultFullScreenMode": mode}));
+        let saved = settings.to_json();
+        if mode != FullScreenMode::FullScreenWindow as usize {
+            assert_eq!(saved["defaultFullScreenMode"], *name);
+        }
+        assert_eq!(ProjectSettings::from_json(&saved).default_fullscreen_mode, mode as i32);
+    }
+}
+
+#[test]
 fn optional_keys_round_trip() {
     let mut s = ProjectSettings { tags: vec!["Enemy".into()], ..Default::default() };
     s.execution_order.insert("Zeta".into(), 5);

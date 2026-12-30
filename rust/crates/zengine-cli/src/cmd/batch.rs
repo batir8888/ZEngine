@@ -595,6 +595,10 @@ pub fn run_player(g: &Global, r: &RunArgs, out: &Out) -> CliResult<Report> {
     if let Some(size) = &r.size {
         let (w, h) = parse_size(size)?;
         args.extend(["--width".into(), w.to_string().into(), "--height".into(), h.to_string().into()]);
+        // A borderless window always covers the monitor, so an explicit --size needs a regular window.
+        if !r.headless && !r.server {
+            args.extend(["--fullscreen-mode".into(), "windowed".into()]);
+        }
     }
     if r.server {
         args.push("--server".into());

@@ -31,7 +31,9 @@ use zengine_core::{Json, log, log_error, log_info, log_warn};
 use zengine_engine::{BenchRecorder, Engine, EngineConfig, PlayState, ScriptTarget, camera_passes, draw_camera_passes};
 use zengine_math::{DEG2RAD, Mat4, Vec3};
 use zengine_platform::input::CursorLock;
-use zengine_platform::{FrameLimiter, Profiler, WakeSignal, Window, crash, input, os, profile, profiler};
+use zengine_platform::{
+    FrameLimiter, FullScreenMode, Profiler, WakeSignal, Window, crash, input, os, profile, profiler,
+};
 use zengine_render::{
     Antialiasing, GraphicsApi, RenderFrameJob, RenderFrameResult, RenderTarget, RenderThread, RenderViewJob,
     RenderWorld, Renderer, UiDrawData, ViewParams,
@@ -380,13 +382,9 @@ fn apply_window_requests(window: &mut Window, engine: &Engine, last_cursor: &mut
     let refresh_hz = engine.refresh_rate_request.get().max(0) as u32;
     if mode_req >= 0 || legacy_fs >= 0 || rw > 0 {
         let mode = if mode_req >= 0 {
-            zengine_platform::FullScreenMode::from_i32(mode_req)
+            FullScreenMode::from_i32(mode_req)
         } else if legacy_fs >= 0 {
-            if legacy_fs != 0 {
-                zengine_platform::FullScreenMode::FullScreenWindow
-            } else {
-                zengine_platform::FullScreenMode::Windowed
-            }
+            if legacy_fs != 0 { FullScreenMode::FullScreenWindow } else { FullScreenMode::Windowed }
         } else {
             window.fullscreen_mode()
         };
@@ -465,9 +463,18 @@ impl FpsMeter {
 
 /// A window with a renderer presenting to it, on the first of the project's graphics APIs that works (the
 /// platform's order when the project sets none).
-fn create_window(args: &Args, order: &[GraphicsApi]) -> Result<(Window, Renderer), String> {
-    let (w, h) = (args.width.max(1) as u32, args.height.max(1) as u32);
-    let window = Window::create("ZEngine Player", w, h, true).map_err(|e| format!("Failed to create window: {e}"))?;
+fn create_window(args: &Args, order: &[GraphicsApi], default_mode: i32) -> Result<(Window, Renderer), String> {
+    let mode = if let Some(m) = args.fullscreen_mode {
+        FullScreenMode::from_i32(m)
+    } else if args.fullscreen {
+        FullScreenMode::FullScreenWindow
+    } else {
+        FullScreenMode::from_i32(default_mode)
+    };
+    // Keep an unspecified exclusive resolution distinct from a positive video mode request.
+    let (w, h) = (args.width.max(0) as u32, args.height.max(0) as u32);
+    let window = Window::create_with_mode("ZEngine Player", w, h, true, mode)
+        .map_err(|e| format!("Failed to create window: {e}"))?;
     let renderer = Renderer::for_window(order, &window)?;
     Ok((window, renderer))
 }
@@ -569,7 +576,7 @@ impl Game {
                 }
             }
         } else {
-            match create_window(&args, &order) {
+            match create_window(&args, &order, startup_settings.default_fullscreen_mode) {
                 Ok((w, r)) => (Some(w), r),
                 Err(e) => {
                     log_error!("{e}");
@@ -598,17 +605,6 @@ impl Game {
             *engine.available_resolutions.borrow_mut() = avail;
             let cur = w.current_resolution();
             engine.current_resolution.set([cur.width as i32, cur.height as i32, cur.refresh_rate as i32]);
-            let initial_mode = if let Some(m) = args.fullscreen_mode {
-                zengine_platform::FullScreenMode::from_i32(m)
-            } else if args.fullscreen {
-                zengine_platform::FullScreenMode::FullScreenWindow
-            } else {
-                zengine_platform::FullScreenMode::from_i32(engine.settings().default_fullscreen_mode)
-            };
-            if initial_mode != zengine_platform::FullScreenMode::Windowed {
-                let req_size = (args.width > 0 && args.height > 0).then_some((args.width as u32, args.height as u32));
-                w.set_fullscreen_mode(initial_mode, req_size, 0);
-            }
             engine.fullscreen_mode.set(w.fullscreen_mode() as i32);
         } else {
             let hw = args.width.max(1);

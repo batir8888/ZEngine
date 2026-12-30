@@ -75,10 +75,24 @@ pub struct Window {
 impl Window {
     /// Creates the window and pumps until it exists.
     pub fn create(title: &str, width: u32, height: u32, visible: bool) -> Result<Window, WindowError> {
+        Self::create_with_mode(title, width, height, visible, FullScreenMode::Windowed)
+    }
+
+    /// Start in the requested mode before the renderer reads the drawable size. In borderless mode
+    /// the desktop determines the size and the supplied dimensions are for restoring the window.
+    pub fn create_with_mode(
+        title: &str,
+        width: u32,
+        height: u32,
+        visible: bool,
+        mode: FullScreenMode,
+    ) -> Result<Window, WindowError> {
         let event_loop = new_event_loop().map_err(WindowError::EventLoop)?;
         let attrs = NativeWindow::default_attributes()
             .with_title(title)
-            .with_inner_size(PhysicalSize::new(width, height))
+            .with_inner_size(PhysicalSize::new(width.max(1), height.max(1)))
+            .with_fullscreen((mode == FullScreenMode::FullScreenWindow).then_some(Fullscreen::Borderless(None)))
+            .with_maximized(mode == FullScreenMode::MaximizedWindow)
             .with_visible(visible);
         let attrs = with_program_icon(attrs);
         let mut w = Window {
@@ -112,6 +126,12 @@ impl Window {
                 return Err(WindowError::Create(e));
             }
             if w.state.window.is_some() {
+                // Exclusive mode needs the window's monitor to select a video mode.
+                if mode == FullScreenMode::ExclusiveFullScreen {
+                    let size = (width > 0 && height > 0).then_some((width, height));
+                    w.set_fullscreen_mode(mode, size, 0);
+                    w.pump_messages();
+                }
                 #[cfg(windows)]
                 {
                     w.display = display::Display::watch(w.native());
