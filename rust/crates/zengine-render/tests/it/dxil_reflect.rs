@@ -267,12 +267,14 @@ fn pack_listing_round_trips_all_reflection_queries() {
     let (_, cs_listing) = dxc::compile_dxil_stage_listed(compute_src, "CS", Stage::Compute, &[]).unwrap();
     let packed_cs = dxil_reflect::pack_listing(&cs_listing).unwrap();
     assert!(packed_cs.starts_with(dxil_reflect::PREBUILT_MAGIC));
-    assert!(
-        packed_cs.len() * 3 < cs_listing.len(),
-        "expected compact .refl, got {} vs {}",
-        packed_cs.len(),
-        cs_listing.len()
-    );
+    if !cs_listing.starts_with(dxil_reflect::PREBUILT_MAGIC) {
+        assert!(
+            packed_cs.len() * 3 < cs_listing.len(),
+            "expected compact .refl, got {} vs {}",
+            packed_cs.len(),
+            cs_listing.len()
+        );
+    }
 
     let expected_refl = dxil_reflect::reflect(&cs_listing).unwrap();
     let got_refl = dxil_reflect::reflect(&packed_cs).unwrap();

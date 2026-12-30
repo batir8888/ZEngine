@@ -1,4 +1,5 @@
-//! HLSL -> SPIR-V with DXC (Microsoft's open-source compiler), run as a process.
+//! HLSL -> DXIL / SPIR-V with DXC (Microsoft's open-source compiler): in-process via `dxcompiler.dll` on Windows
+//! (zero temp files, binary `ID3D12ShaderReflection`), with external `dxc` CLI fallback where the DLL is absent.
 //!
 //! HLSL stays the engine's single shader language (built-in shaders, `.shader` assets, generated shader graph
 //! code). DXC is looked up through `ZENGINE_DXC`, next to the executable (`dxc/bin/x64/dxc.exe`, `dxc/bin/dxc`,
@@ -11,6 +12,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
+
+#[cfg(windows)]
+mod inproc;
 
 pub const CB_BASE: u32 = 0;
 pub const MAX_CB_SLOTS: u32 = 16;
@@ -111,9 +115,14 @@ pub fn dxc_path() -> &'static Path {
 /// Whether [`dxc_path`] leads to a DXC on this machine.
 pub fn found() -> bool {
     let dxc = dxc_path();
-    !dxc.as_os_str().is_empty()
-        && (dxc.is_file()
-            || std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(dxc).is_file())))
+    if dxc.as_os_str().is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    if inproc::dll_next_to(dxc) {
+        return true;
+    }
+    dxc.is_file() || std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(dxc).is_file()))
 }
 
 /// Compiles `source` (with `#include`s already resolved) to SPIR-V words. `defines` are `NAME` or `NAME=VALUE`.
@@ -168,20 +177,26 @@ pub fn compile_dxil_stage_listed(
     dxil_stage(source, entry, stage, defines)
 }
 
-/// The register of DXC's listing that `$Globals` took, if the code has it.
+/// The register of DXC's reflection/listing that `$Globals` took, if the code has it.
 pub fn globals_register(listing: &str) -> Option<u32> {
-    cbuffers(listing).find(|&(name, _)| name == "$Globals").map(|(_, register)| register)
+    cbuffers(listing).into_iter().find(|(name, _)| name == "$Globals").map(|(_, register)| register)
 }
 
-/// The cbuffers of DXC's listing (its resource binding table) with their `b` registers.
-fn cbuffers(listing: &str) -> impl Iterator<Item = (&str, u32)> {
-    listing.lines().filter_map(|line| {
-        let cols: Vec<&str> = line.trim_start_matches(';').split_whitespace().collect();
-        if cols.len() < 7 || cols[1] != "cbuffer" {
-            return None;
-        }
-        Some((cols[0], cols[cols.len() - 2].strip_prefix("cb")?.split(',').next()?.parse().ok()?))
-    })
+/// The cbuffers of DXC's reflection (`ZREFL1`) or CLI text listing with their `b` registers.
+fn cbuffers(listing: &str) -> Vec<(String, u32)> {
+    if let Some(Ok(regs)) = crate::dxil_reflect::prebuilt_registers(listing) {
+        return regs.into_iter().filter_map(|(name, (class, reg))| (class == 'b').then_some((name, reg))).collect();
+    }
+    listing
+        .lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.trim_start_matches(';').split_whitespace().collect();
+            if cols.len() < 7 || cols[1] != "cbuffer" {
+                return None;
+            }
+            Some((cols[0].to_owned(), cols[cols.len() - 2].strip_prefix("cb")?.split(',').next()?.parse().ok()?))
+        })
+        .collect()
 }
 
 /// Fast single-pass scan checking whether `source` declares any non-static, non-resource top-level variable outside
@@ -298,7 +313,8 @@ fn validate_reserved_listing(entry: &str, source: &str, listing: &str, last: u32
     if globals_register(listing).is_none() {
         return Ok(());
     }
-    if let Some((name, _)) = cbuffers(listing).find(|&(name, reg)| name != "$Globals" && reg == last) {
+    let cbs = cbuffers(listing);
+    if let Some((name, _)) = cbs.iter().find(|(name, reg)| name != "$Globals" && *reg == last) {
         if source_binds_cbuffer_at(source, name, last) {
             return Err(format!(
                 "{entry}: cbuffer {name} uses register(b{last}), which is reserved for variables outside a cbuffer ($Globals)"
@@ -306,7 +322,7 @@ fn validate_reserved_listing(entry: &str, source: &str, listing: &str, last: u32
         }
         return Err(format!("{entry}: cbuffer {name} needs register(b<n>) next to variables outside a cbuffer"));
     }
-    if let Some((name, _)) = cbuffers(listing).find(|&(name, reg)| name != "$Globals" && reg > last) {
+    if let Some((name, _)) = cbs.iter().find(|(name, reg)| name != "$Globals" && *reg > last) {
         return Err(format!("{entry}: cbuffer {name} needs register(b<n>) next to variables outside a cbuffer"));
     }
     Ok(())
@@ -342,7 +358,7 @@ fn dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Re
     if g_reg == last {
         return Ok((code, listing));
     }
-    if let Some((name, _)) = cbuffers(&listing).find(|&(name, reg)| name != "$Globals" && reg == last) {
+    if let Some((name, _)) = cbuffers(&listing).into_iter().find(|(name, reg)| name != "$Globals" && *reg == last) {
         return Err(format!(
             "{entry}: cbuffer {name} uses register(b{last}), which is reserved for variables outside a cbuffer ($Globals)"
         ));
@@ -363,6 +379,11 @@ pub(crate) fn dxil(
     if dxc_path().as_os_str().is_empty() {
         return Err(off_error(entry));
     }
+    DXIL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    if let Some(res) = inproc::compile_dxil(source, entry, profile, defines, extra) {
+        return res;
+    }
     let dir = std::env::temp_dir().join("zengine-dxc");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -371,7 +392,6 @@ pub(crate) fn dxil(
     let (hlsl, out, lst) =
         (dir.join(format!("{stem}.hlsl")), dir.join(format!("{stem}.dxil")), dir.join(format!("{stem}.txt")));
     std::fs::write(&hlsl, source).map_err(|e| e.to_string())?;
-    DXIL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut args = vec!["-T".to_owned(), profile.to_owned()];
     if !profile.starts_with("lib_") {
         args.extend(["-E".to_owned(), entry.to_owned()]);
@@ -417,6 +437,10 @@ fn compile_args(
 ) -> Result<Vec<u32>, String> {
     if dxc_path().as_os_str().is_empty() {
         return Err(off_error(entry));
+    }
+    #[cfg(windows)]
+    if let Some(res) = inproc::compile_spirv(source, entry, stage, defines, extra, env) {
+        return res;
     }
     let dir = std::env::temp_dir().join("zengine-dxc");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

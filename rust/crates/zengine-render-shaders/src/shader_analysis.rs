@@ -119,8 +119,20 @@ pub fn parse_spirv_stats(words: &[u32], rep: &mut ShaderStageReport) {
     rep.estimated_temp_regs = (value_defs / 6).max(usize::from(rep.instructions > 0)).min(256);
 }
 
-/// Parses DXC's `-Fc` listing table to count cbuffers, SRVs/UAVs/samplers, and refine instruction counts.
+/// Counts cbuffers and SRVs/UAVs/samplers from either prebuilt `ZREFL1` reflection or a DXC `-Fc` listing.
 pub fn parse_dxil_listing(listing: &str, rep: &mut ShaderStageReport) {
+    if listing.starts_with(crate::dxil_reflect::PREBUILT_MAGIC) {
+        if let Ok(r) = crate::dxil_reflect::reflect(listing) {
+            for (_, _, kind) in &r.resources {
+                if matches!(kind, crate::program::BindKind::Uniform { .. }) {
+                    rep.cbuffers += 1;
+                } else {
+                    rep.resources += 1;
+                }
+            }
+        }
+        return;
+    }
     let mut in_bindings = false;
     for line in listing.lines() {
         let t = line.trim();

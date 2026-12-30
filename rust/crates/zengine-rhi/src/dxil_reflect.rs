@@ -67,12 +67,13 @@ fn parse_sample(code: &str) -> Result<rhi::SampleType, String> {
     }
 }
 
-/// Packs all reflection data derived from a DXC listing into a compact `.refl` string.
-pub fn pack_listing(listing: &str) -> Result<String, String> {
-    let r = reflect(listing)?;
-    let raw = raw_buffers(listing)?;
-    let inputs = input_semantics(listing)?;
-    let outputs = output_targets(listing)?;
+/// Encodes structured reflection data directly into the compact `.refl` (`ZREFL1`) string.
+pub fn pack_prebuilt(
+    r: &Reflection,
+    raw: &BTreeSet<String>,
+    inputs: &[(String, u32)],
+    outputs: u32,
+) -> Result<String, String> {
     let res: Vec<Value> = r
         .resources
         .iter()
@@ -99,6 +100,18 @@ pub fn pack_listing(listing: &str) -> Result<String, String> {
     });
     let text = serde_json::to_string(&body).map_err(|e| format!("prebuilt reflection encode: {e}"))?;
     Ok(format!("{PREBUILT_MAGIC}{text}"))
+}
+
+/// Packs reflection data into a compact `.refl` string (pass-through when already `ZREFL1`).
+pub fn pack_listing(listing: &str) -> Result<String, String> {
+    if listing.starts_with(PREBUILT_MAGIC) {
+        return Ok(listing.to_owned());
+    }
+    let r = reflect(listing)?;
+    let raw = raw_buffers(listing)?;
+    let inputs = input_semantics(listing)?;
+    let outputs = output_targets(listing)?;
+    pack_prebuilt(&r, &raw, &inputs, outputs)
 }
 
 fn parse_prebuilt(text: &str) -> Option<Result<PrebuiltReflection, String>> {
