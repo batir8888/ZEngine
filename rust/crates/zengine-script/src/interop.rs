@@ -9,7 +9,7 @@
 use std::ffi::{c_char, c_void};
 use std::mem::{offset_of, size_of};
 
-pub const INTEROP_VERSION: u64 = 1;
+pub const INTEROP_VERSION: u64 = 2;
 
 type Str = *const c_char;
 type Buf = *mut c_char;
@@ -106,18 +106,6 @@ pub struct NativeApi {
     pub comp_destroy: Option<unsafe extern "C" fn(comp: u32)>,
     pub comp_get_enabled: Option<unsafe extern "C" fn(comp: u32) -> i32>,
     pub comp_set_enabled: Option<unsafe extern "C" fn(comp: u32, enabled: i32)>,
-    pub prop_get_float: Option<unsafe extern "C" fn(comp: u32, name: Str, value: *mut f32) -> i32>,
-    pub prop_set_float: Option<unsafe extern "C" fn(comp: u32, name: Str, value: f32) -> i32>,
-    pub prop_get_int: Option<unsafe extern "C" fn(comp: u32, name: Str, value: *mut i32) -> i32>,
-    pub prop_set_int: Option<unsafe extern "C" fn(comp: u32, name: Str, value: i32) -> i32>,
-    pub prop_get_bool: Option<unsafe extern "C" fn(comp: u32, name: Str, value: *mut i32) -> i32>,
-    pub prop_set_bool: Option<unsafe extern "C" fn(comp: u32, name: Str, value: i32) -> i32>,
-    pub prop_get_vec3: Option<unsafe extern "C" fn(comp: u32, name: Str, xyz: *mut f32) -> i32>,
-    pub prop_set_vec3: Option<unsafe extern "C" fn(comp: u32, name: Str, xyz: *const f32) -> i32>,
-    pub prop_get_color: Option<unsafe extern "C" fn(comp: u32, name: Str, rgba: *mut f32) -> i32>,
-    pub prop_set_color: Option<unsafe extern "C" fn(comp: u32, name: Str, rgba: *const f32) -> i32>,
-    pub prop_get_string: Option<unsafe extern "C" fn(comp: u32, name: Str, buf: Buf, cap: i32) -> i32>,
-    pub prop_set_string: Option<unsafe extern "C" fn(comp: u32, name: Str, value: Str) -> i32>,
 
     // transform (addressed by owning game object)
     pub tf_get_position: Option<unsafe extern "C" fn(go: u32, xyz: *mut f32)>,
@@ -185,11 +173,6 @@ pub struct NativeApi {
     pub cc_is_grounded: Option<unsafe extern "C" fn(go: u32) -> i32>,
     pub cc_get_velocity: Option<unsafe extern "C" fn(go: u32, xyz: *mut f32)>,
 
-    /// Generic engine services addressed by name ("prefs.getFloat", "cursor.set", "app.query", ...).
-    /// Returns 1 when the service exists. `result` receives a number, `sbuf` a string (up to `scap` bytes).
-    pub engine_call: Option<
-        unsafe extern "C" fn(service: Str, a1: Str, a2: Str, f: f32, result: *mut f32, sbuf: Buf, scap: i32) -> i32,
-    >,
     pub debug_draw_line: Option<unsafe extern "C" fn(a: *const f32, b: *const f32, rgba: *const f32, duration: f32)>,
     /// Gamepad: axis 0..5, button 0..15. Returns 0 when no controller is connected.
     pub gamepad_axis: Option<unsafe extern "C" fn(axis: i32) -> f32>,
@@ -403,7 +386,8 @@ pub struct NativeApi {
         Option<unsafe extern "C" fn(comp: u32, key: i32, kind: i32, val_f: *const f32, val_i: i32, s: Str) -> i32>,
     /// Interns an engine service name and returns a stable non-negative key (`-1` on null/empty or table full).
     pub service_key: Option<unsafe extern "C" fn(name: Str) -> i32>,
-    /// Calls an engine service by interned `key` (same arguments and return conventions as `engine_call`).
+    /// Calls an engine service by interned `key`. Returns 0 when unknown, 1 for numbers and short strings, or
+    /// `len + 1` for long string replies.
     pub service_k:
         Option<unsafe extern "C" fn(key: i32, a1: Str, a2: Str, f: f32, result: *mut f32, sbuf: Buf, scap: i32) -> i32>,
     /// Global shader state: `op` 0 setGlobalFloat(`name`, `v[0]`), 1 setGlobalVector(`name`, `v[4]`),
@@ -429,7 +413,7 @@ pub struct NativeApi {
             out_cap: i32,
         ) -> i64,
     >,
-    /// Binary payload bridge for zero-JSON / zero-Base64 paths (VFS bytes, runtime mesh upload, binary ID queries,
+    /// Binary payload bridge for zero-JSON / zero-Base64 paths (runtime mesh upload, binary ID queries,
     /// timeline directors, ParticleSystem.Emit, MaterialPropertyBlock checks).
     pub binary_op: Option<
         unsafe extern "C" fn(
@@ -442,6 +426,15 @@ pub struct NativeApi {
             out_cap: i32,
         ) -> i32,
     >,
+    /// Native-allocated reply for non-idempotent or arbitrarily large payloads. `op` 0 = single-execution editor
+    /// service (`a1` = "editor.*", `a2`/`a3` = args, returns UTF-8 byte length or -1); `op` 1 = raw VFS binary read
+    /// (`a1` = path, returns byte length or -1). When the returned length is > 0, `*out_ptr` and `*out_cap` hold an
+    /// owned buffer that the caller must release with [`Self::free_buf`].
+    pub alloc_reply: Option<
+        unsafe extern "C" fn(op: i32, a1: Str, a2: Str, a3: Str, out_ptr: *mut *mut u8, out_cap: *mut i32) -> i32,
+    >,
+    /// Releases a buffer returned by [`Self::alloc_reply`].
+    pub free_buf: Option<unsafe extern "C" fn(ptr: *mut u8, len: i32, cap: i32)>,
 }
 
 impl NativeApi {
@@ -577,54 +570,56 @@ impl Default for ManagedApi {
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
 // The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
-const _: () = assert!(size_of::<NativeApi>() == (8 + 144 * P).next_multiple_of(8));
+const _: () = assert!(size_of::<NativeApi>() == (8 + 133 * P).next_multiple_of(8));
 const _: () = assert!(size_of::<ManagedApi>() == (8 + 22 * P).next_multiple_of(8));
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
 const _: () = assert!(offset_of!(NativeApi, input_key_down) == 8 + 8 * P);
 const _: () = assert!(offset_of!(NativeApi, go_create) == 8 + 18 * P);
 const _: () = assert!(offset_of!(NativeApi, comp_get_type) == 8 + 38 * P);
-const _: () = assert!(offset_of!(NativeApi, tf_get_position) == 8 + 56 * P);
-const _: () = assert!(offset_of!(NativeApi, scene_load) == 8 + 72 * P);
-const _: () = assert!(offset_of!(NativeApi, rb_get_velocity) == 8 + 75 * P);
-const _: () = assert!(offset_of!(NativeApi, audio_play) == 8 + 84 * P);
-const _: () = assert!(offset_of!(NativeApi, comp_call) == 8 + 87 * P);
-const _: () = assert!(offset_of!(NativeApi, ui_pointer_over) == 8 + 89 * P);
-const _: () = assert!(offset_of!(NativeApi, phys_query) == 8 + 90 * P);
-const _: () = assert!(offset_of!(NativeApi, cc_move) == 8 + 91 * P);
-const _: () = assert!(offset_of!(NativeApi, engine_call) == 8 + 94 * P);
-const _: () = assert!(offset_of!(NativeApi, editor_gui) == 8 + 99 * P);
-const _: () = assert!(offset_of!(NativeApi, http_begin) == 8 + 101 * P);
-const _: () = assert!(offset_of!(NativeApi, compute_call) == 8 + 106 * P);
-const _: () = assert!(offset_of!(NativeApi, tf_write_many) == 8 + 108 * P);
-const _: () = assert!(offset_of!(NativeApi, render_instances) == 8 + 109 * P);
-const _: () = assert!(offset_of!(NativeApi, rb2d_get_velocity) == 8 + 110 * P);
-const _: () = assert!(offset_of!(NativeApi, nav_agent_state) == 8 + 118 * P);
-const _: () = assert!(offset_of!(NativeApi, anim_param) == 8 + 119 * P);
-const _: () = assert!(offset_of!(NativeApi, blend_shapes) == 8 + 120 * P);
-const _: () = assert!(offset_of!(NativeApi, move_instances) == 8 + 121 * P);
-const _: () = assert!(offset_of!(NativeApi, mesh_data) == 8 + 122 * P);
-const _: () = assert!(offset_of!(NativeApi, deformer) == 8 + 123 * P);
-const _: () = assert!(offset_of!(NativeApi, time_extra) == 8 + 124 * P);
-const _: () = assert!(offset_of!(NativeApi, app_flags) == 8 + 125 * P);
-const _: () = assert!(offset_of!(NativeApi, audio_mixer) == 8 + 126 * P);
-const _: () = assert!(offset_of!(NativeApi, nav_query) == 8 + 127 * P);
-const _: () = assert!(offset_of!(NativeApi, nav_agent_op) == 8 + 128 * P);
-const _: () = assert!(offset_of!(NativeApi, nav_area) == 8 + 129 * P);
-const _: () = assert!(offset_of!(NativeApi, audio_source_op) == 8 + 130 * P);
-const _: () = assert!(offset_of!(NativeApi, p2d_op) == 8 + 131 * P);
-const _: () = assert!(offset_of!(NativeApi, runtime_state_op) == 8 + 132 * P);
-const _: () = assert!(offset_of!(NativeApi, sorting_layer_op) == 8 + 133 * P);
-const _: () = assert!(offset_of!(NativeApi, ui_op) == 8 + 134 * P);
-const _: () = assert!(offset_of!(NativeApi, prop_key) == 8 + 135 * P);
-const _: () = assert!(offset_of!(NativeApi, prop_get_k) == 8 + 136 * P);
-const _: () = assert!(offset_of!(NativeApi, prop_set_k) == 8 + 137 * P);
-const _: () = assert!(offset_of!(NativeApi, ecs_op) == 8 + 142 * P);
-const _: () = assert!(offset_of!(NativeApi, binary_op) == 8 + 143 * P);
-const _: () = assert!(offset_of!(NativeApi, service_key) == 8 + 138 * P);
-const _: () = assert!(offset_of!(NativeApi, service_k) == 8 + 139 * P);
-const _: () = assert!(offset_of!(NativeApi, shader_op) == 8 + 140 * P);
-const _: () = assert!(offset_of!(NativeApi, scene_op) == 8 + 141 * P);
+const _: () = assert!(offset_of!(NativeApi, tf_get_position) == 8 + 44 * P);
+const _: () = assert!(offset_of!(NativeApi, scene_load) == 8 + 60 * P);
+const _: () = assert!(offset_of!(NativeApi, rb_get_velocity) == 8 + 63 * P);
+const _: () = assert!(offset_of!(NativeApi, audio_play) == 8 + 72 * P);
+const _: () = assert!(offset_of!(NativeApi, comp_call) == 8 + 75 * P);
+const _: () = assert!(offset_of!(NativeApi, ui_pointer_over) == 8 + 77 * P);
+const _: () = assert!(offset_of!(NativeApi, phys_query) == 8 + 78 * P);
+const _: () = assert!(offset_of!(NativeApi, cc_move) == 8 + 79 * P);
+const _: () = assert!(offset_of!(NativeApi, debug_draw_line) == 8 + 82 * P);
+const _: () = assert!(offset_of!(NativeApi, editor_gui) == 8 + 86 * P);
+const _: () = assert!(offset_of!(NativeApi, http_begin) == 8 + 88 * P);
+const _: () = assert!(offset_of!(NativeApi, compute_call) == 8 + 93 * P);
+const _: () = assert!(offset_of!(NativeApi, tf_write_many) == 8 + 95 * P);
+const _: () = assert!(offset_of!(NativeApi, render_instances) == 8 + 96 * P);
+const _: () = assert!(offset_of!(NativeApi, rb2d_get_velocity) == 8 + 97 * P);
+const _: () = assert!(offset_of!(NativeApi, nav_agent_state) == 8 + 105 * P);
+const _: () = assert!(offset_of!(NativeApi, anim_param) == 8 + 106 * P);
+const _: () = assert!(offset_of!(NativeApi, blend_shapes) == 8 + 107 * P);
+const _: () = assert!(offset_of!(NativeApi, move_instances) == 8 + 108 * P);
+const _: () = assert!(offset_of!(NativeApi, mesh_data) == 8 + 109 * P);
+const _: () = assert!(offset_of!(NativeApi, deformer) == 8 + 110 * P);
+const _: () = assert!(offset_of!(NativeApi, time_extra) == 8 + 111 * P);
+const _: () = assert!(offset_of!(NativeApi, app_flags) == 8 + 112 * P);
+const _: () = assert!(offset_of!(NativeApi, audio_mixer) == 8 + 113 * P);
+const _: () = assert!(offset_of!(NativeApi, nav_query) == 8 + 114 * P);
+const _: () = assert!(offset_of!(NativeApi, nav_agent_op) == 8 + 115 * P);
+const _: () = assert!(offset_of!(NativeApi, nav_area) == 8 + 116 * P);
+const _: () = assert!(offset_of!(NativeApi, audio_source_op) == 8 + 117 * P);
+const _: () = assert!(offset_of!(NativeApi, p2d_op) == 8 + 118 * P);
+const _: () = assert!(offset_of!(NativeApi, runtime_state_op) == 8 + 119 * P);
+const _: () = assert!(offset_of!(NativeApi, sorting_layer_op) == 8 + 120 * P);
+const _: () = assert!(offset_of!(NativeApi, ui_op) == 8 + 121 * P);
+const _: () = assert!(offset_of!(NativeApi, prop_key) == 8 + 122 * P);
+const _: () = assert!(offset_of!(NativeApi, prop_get_k) == 8 + 123 * P);
+const _: () = assert!(offset_of!(NativeApi, prop_set_k) == 8 + 124 * P);
+const _: () = assert!(offset_of!(NativeApi, service_key) == 8 + 125 * P);
+const _: () = assert!(offset_of!(NativeApi, service_k) == 8 + 126 * P);
+const _: () = assert!(offset_of!(NativeApi, shader_op) == 8 + 127 * P);
+const _: () = assert!(offset_of!(NativeApi, scene_op) == 8 + 128 * P);
+const _: () = assert!(offset_of!(NativeApi, ecs_op) == 8 + 129 * P);
+const _: () = assert!(offset_of!(NativeApi, binary_op) == 8 + 130 * P);
+const _: () = assert!(offset_of!(NativeApi, alloc_reply) == 8 + 131 * P);
+const _: () = assert!(offset_of!(NativeApi, free_buf) == 8 + 132 * P);
 const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
 const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);

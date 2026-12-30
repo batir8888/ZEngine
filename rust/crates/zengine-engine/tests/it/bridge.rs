@@ -1,6 +1,6 @@
 //! The native function table called directly (no .NET needed): marshalling and return conventions of the object,
-//! component, property and transform functions, edit-mode picking, `engine_call` services (UI Toolkit elements,
-//! tilemaps, layers, scenes), and panics stopped at the boundary.
+//! component, property and transform functions, edit-mode picking, `service_k` services (UI Toolkit elements,
+//! tilemaps, layers, scenes), owned-buffer `alloc_reply` / `free_buf`, and panics stopped at the boundary.
 
 use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
@@ -26,14 +26,15 @@ fn c(s: &str) -> CString {
     CString::new(s).unwrap()
 }
 
-/// `engine_call` with a 4 KiB string buffer: (return value, number result, string result).
+/// `service_key` + `service_k` with a 4 KiB string buffer: (return value, number result, string result).
 fn call(api: &NativeApi, service: &str, a1: &str, a2: &str, f: f32) -> (i32, f32, String) {
     let mut result = -12345.0f32;
     let mut buf = vec![0 as c_char; 4096];
     let (s, k, v) = (c(service), c(a1), c(a2));
     // SAFETY: NUL-terminated strings and a buffer of the given size.
+    let key = unsafe { api.service_key.unwrap()(s.as_ptr()) };
     let n = unsafe {
-        api.engine_call.unwrap()(s.as_ptr(), k.as_ptr(), v.as_ptr(), f, &mut result, buf.as_mut_ptr(), buf.len() as i32)
+        api.service_k.unwrap()(key, k.as_ptr(), v.as_ptr(), f, &mut result, buf.as_mut_ptr(), buf.len() as i32)
     };
     // SAFETY: the bridge terminates the string.
     let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
@@ -90,27 +91,35 @@ fn native_table_without_managed_code() {
     unsafe { api.go_set_tag.unwrap()(cube, tag.as_ptr()) };
     assert_eq!(unsafe { api.go_find_with_tag.unwrap()(tag.as_ptr()) }, cube);
 
-    // ---- properties (through `describe`) ----
+    // ---- properties (through `prop_key` / `prop_get_k` / `prop_set_k`) ----
     let light = unsafe { api.go_add_component.unwrap()(go, c("Light").as_ptr()) };
     assert_ne!(light, 0);
-    let intensity = c("intensity");
-    assert_eq!(unsafe { api.prop_set_float.unwrap()(light, intensity.as_ptr(), 2.5) }, 1);
+    let pk = |name: &str| unsafe { api.prop_key.unwrap()(c(name).as_ptr()) };
+    let pget = api.prop_get_k.unwrap();
+    let pset = api.prop_set_k.unwrap();
+    let k_int = pk("intensity");
+    let v_int = 2.5f32;
+    assert_eq!(unsafe { pset(light, k_int, 0, &v_int, 0, std::ptr::null()) }, 1);
     let mut f = 0.0;
-    assert_eq!(unsafe { api.prop_get_float.unwrap()(light, intensity.as_ptr(), &mut f) }, 1);
+    assert_eq!(unsafe { pget(light, k_int, 0, &mut f, std::ptr::null_mut(), std::ptr::null_mut(), 0) }, 1);
     assert_eq!(f, 2.5);
-    assert_eq!(unsafe { api.prop_get_float.unwrap()(light, c("nope").as_ptr(), &mut f) }, 0);
+    assert_eq!(unsafe { pget(light, pk("nope"), 0, &mut f, std::ptr::null_mut(), std::ptr::null_mut(), 0) }, 0);
     let mut col = [0.0f32; 4];
-    assert_eq!(unsafe { api.prop_set_color.unwrap()(light, c("color").as_ptr(), [1.0, 0.5, 0.25, 1.0].as_ptr()) }, 1);
-    assert_eq!(unsafe { api.prop_get_color.unwrap()(light, c("color").as_ptr(), col.as_mut_ptr()) }, 1);
+    let k_col = pk("color");
+    assert_eq!(unsafe { pset(light, k_col, 4, [1.0, 0.5, 0.25, 1.0].as_ptr(), 0, std::ptr::null()) }, 1);
+    assert_eq!(unsafe { pget(light, k_col, 4, col.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), 0) }, 1);
     assert_eq!(col, [1.0, 0.5, 0.25, 1.0]);
     // Transform properties; strings return -1 when missing.
-    assert_eq!(unsafe { api.prop_set_vec3.unwrap()(tf, c("position").as_ptr(), [1.0, 2.0, 3.0].as_ptr()) }, 1);
+    assert_eq!(unsafe { pset(tf, pk("position"), 3, [1.0, 2.0, 3.0].as_ptr(), 0, std::ptr::null()) }, 1);
     assert_eq!(e.scene().borrow().position(cube), Vec3::new(1.0, 2.0, 3.0));
     let mut buf = [0 as c_char; 8];
-    assert_eq!(unsafe { api.prop_get_string.unwrap()(light, c("nope").as_ptr(), buf.as_mut_ptr(), 8) }, -1);
+    assert_eq!(
+        unsafe { pget(light, pk("nope"), 5, std::ptr::null_mut(), std::ptr::null_mut(), buf.as_mut_ptr(), 8) },
+        -1
+    );
     let mesh = unsafe { api.go_component_at.unwrap()(cube, 1) };
     let mut mbuf = [0 as c_char; 64];
-    let n = unsafe { api.prop_get_string.unwrap()(mesh, c("mesh").as_ptr(), mbuf.as_mut_ptr(), 64) };
+    let n = unsafe { pget(mesh, pk("mesh"), 5, std::ptr::null_mut(), std::ptr::null_mut(), mbuf.as_mut_ptr(), 64) };
     assert_eq!(n, "builtin:Cube".len() as i32);
 
     // ---- transforms ----
@@ -403,7 +412,7 @@ fn lend_renderer_lazy_only_acquires_on_demand() {
 }
 
 #[test]
-fn keyed_properties_match_named_properties() {
+fn keyed_properties_round_trip() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("KeyedPropProject");
     assert!(create_project_on_disk(&root, "KeyedPropProject"));
@@ -434,29 +443,26 @@ fn keyed_properties_match_named_properties() {
         let k_int = prop_key(c("intensity").as_ptr());
         let val = 3.75f32;
         assert_eq!(prop_set_k(light, k_int, 0, &val, 0, std::ptr::null()), 1);
-        let (mut fk, mut fnamed) = (0.0f32, 0.0f32);
+        let mut fk = 0.0f32;
         assert_eq!(prop_get_k(light, k_int, 0, &mut fk, std::ptr::null_mut(), std::ptr::null_mut(), 0), 1);
-        assert_eq!(api.prop_get_float.unwrap()(light, c("intensity").as_ptr(), &mut fnamed), 1);
         assert_eq!(fk, 3.75);
-        assert_eq!(fk, fnamed);
+        assert_eq!(e.scene().borrow().get_as::<zengine_scene::components::Light>(light).unwrap().intensity, 3.75);
 
         // Int (choice)
         let k_type = prop_key(c("type").as_ptr());
         assert_eq!(prop_set_k(light, k_type, 1, std::ptr::null(), 1, std::ptr::null()), 1);
-        let (mut ik, mut inamed) = (0i32, 0i32);
+        let mut ik = 0i32;
         assert_eq!(prop_get_k(light, k_type, 1, std::ptr::null_mut(), &mut ik, std::ptr::null_mut(), 0), 1);
-        assert_eq!(api.prop_get_int.unwrap()(light, c("type").as_ptr(), &mut inamed), 1);
         assert_eq!(ik, 1);
-        assert_eq!(ik, inamed);
+        assert_eq!(e.scene().borrow().get_as::<zengine_scene::components::Light>(light).unwrap().light_type, 1);
 
         // Bool
         let k_shad = prop_key(c("shadows").as_ptr());
         assert_eq!(prop_set_k(light, k_shad, 2, std::ptr::null(), 0, std::ptr::null()), 1);
-        let (mut bk, mut bnamed) = (1i32, 1i32);
+        let mut bk = 1i32;
         assert_eq!(prop_get_k(light, k_shad, 2, std::ptr::null_mut(), &mut bk, std::ptr::null_mut(), 0), 1);
-        assert_eq!(api.prop_get_bool.unwrap()(light, c("shadows").as_ptr(), &mut bnamed), 1);
         assert_eq!(bk, 0);
-        assert_eq!(bk, bnamed);
+        assert!(!e.scene().borrow().get_as::<zengine_scene::components::Light>(light).unwrap().shadows);
 
         // Vec3 (through Transform fallback)
         let k_pos = prop_key(c("position").as_ptr());
@@ -483,6 +489,14 @@ fn keyed_properties_match_named_properties() {
         assert_eq!(slen, "builtin:Sphere".len() as i32);
         assert_eq!(CStr::from_ptr(sbuf.as_ptr()).to_str().unwrap(), "builtin:Sphere");
 
+        // Custom fast_props handler (Camera::useSkybox)
+        let cam = api.go_add_component.unwrap()(cube, c("Camera").as_ptr());
+        let k_sky = prop_key(c("useSkybox").as_ptr());
+        assert_eq!(prop_set_k(cam, k_sky, 2, std::ptr::null(), 0, std::ptr::null()), 1);
+        let mut sky = 1i32;
+        assert_eq!(prop_get_k(cam, k_sky, 2, std::ptr::null_mut(), &mut sky, std::ptr::null_mut(), 0), 1);
+        assert_eq!(sky, 0);
+
         // Unknown property / invalid key -> 0 (or -1 for string)
         let k_nope = prop_key(c("nonexistentProp").as_ptr());
         assert_eq!(prop_get_k(light, k_nope, 0, &mut fk, std::ptr::null_mut(), std::ptr::null_mut(), 0), 0);
@@ -498,7 +512,7 @@ fn keyed_properties_match_named_properties() {
 }
 
 #[test]
-fn keyed_services_match_engine_call() {
+fn keyed_services_round_trip() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("KeyedSvcProject");
     assert!(create_project_on_disk(&root, "KeyedSvcProject"));
@@ -518,9 +532,7 @@ fn keyed_services_match_engine_call() {
         // scene.count
         let mut r = -1.0f32;
         assert_eq!(svc_k(k1, c("").as_ptr(), c("").as_ptr(), 0.0, &mut r, std::ptr::null_mut(), 0), 1);
-        let (ec_n, ec_r, _) = call(&api, "scene.count", "", "", 0.0);
-        assert_eq!(ec_n, 1);
-        assert_eq!(r, ec_r);
+        assert!(r >= 0.0);
 
         // layer.nameToLayer ("Default" -> 0)
         let k_layer = svc_key(c("layer.nameToLayer").as_ptr());
@@ -530,7 +542,6 @@ fn keyed_services_match_engine_call() {
             1
         );
         assert_eq!(layer_r, 0.0);
-        assert_eq!(call(&api, "layer.nameToLayer", "Default", "", 0.0).1, 0.0);
 
         // prefs.setFloat / prefs.getFloat
         let k_set = svc_key(c("prefs.setFloat").as_ptr());
@@ -542,7 +553,6 @@ fn keyed_services_match_engine_call() {
         let mut pref_r = 0.0f32;
         assert_eq!(svc_k(k_get, c("vol").as_ptr(), c("").as_ptr(), -1.0, &mut pref_r, std::ptr::null_mut(), 0), 1);
         assert!((pref_r - 0.65).abs() < 1e-6);
-        assert!((call(&api, "prefs.getFloat", "vol", "", -1.0).1 - 0.65).abs() < 1e-6);
 
         // scene.activeName (string)
         let k_name = svc_key(c("scene.activeName").as_ptr());
@@ -557,6 +567,107 @@ fn keyed_services_match_engine_call() {
             svc_k(999_999, c("").as_ptr(), c("").as_ptr(), 0.0, std::ptr::null_mut(), std::ptr::null_mut(), 0),
             0
         );
+    }
+
+    e.shutdown();
+}
+
+#[test]
+fn alloc_reply_editor_once_and_vfs_bytes() {
+    use std::cell::Cell;
+    use zengine_engine::bridge::{EditorHooks, set_editor_hooks};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("AllocReplyProject");
+    assert!(create_project_on_disk(&root, "AllocReplyProject"));
+    let e = engine(&root);
+    let api = native_api();
+    let alloc_reply = api.alloc_reply.unwrap();
+    let free_buf = api.free_buf.unwrap();
+
+    // op 1: VFS binary read — large payload (> 4 KiB), empty file, and missing file.
+    let big_file = root.join("Assets").join("big.bin");
+    let expected: Vec<u8> = (0..12_345).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&big_file, &expected).unwrap();
+    let empty_file = root.join("Assets").join("empty.bin");
+    std::fs::write(&empty_file, []).unwrap();
+
+    unsafe {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut cap = 0i32;
+        let len = alloc_reply(
+            1,
+            c(big_file.to_str().unwrap()).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut ptr,
+            &mut cap,
+        );
+        assert_eq!(len, expected.len() as i32);
+        assert!(!ptr.is_null() && cap >= len);
+        assert_eq!(std::slice::from_raw_parts(ptr, len as usize), expected.as_slice());
+        free_buf(ptr, len, cap);
+
+        // Empty file returns 0 with null pointer.
+        ptr = std::ptr::dangling_mut();
+        cap = 99;
+        let len = alloc_reply(
+            1,
+            c(empty_file.to_str().unwrap()).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut ptr,
+            &mut cap,
+        );
+        assert_eq!((len, ptr.is_null(), cap), (0, true, 0));
+
+        // Missing file returns -1.
+        assert_eq!(
+            alloc_reply(
+                1,
+                c("Assets/does_not_exist.bin").as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut ptr,
+                &mut cap
+            ),
+            -1
+        );
+    }
+
+    // op 0: single-execution editor service returning an oversized (> 4 KiB) UTF-8 reply.
+    let calls = Rc::new(Cell::new(0usize));
+    let calls_hook = Rc::clone(&calls);
+    let large_json = "x".repeat(10_000);
+    let large_hook = large_json.clone();
+    set_editor_hooks(EditorHooks {
+        gui: None,
+        service: Some(Rc::new(move |svc, a1, a2, _f, _num, out| {
+            calls_hook.set(calls_hook.get() + 1);
+            if svc == "editor.test.once" {
+                *out = format!("{a1}:{a2}:{large_hook}");
+                true
+            } else {
+                false
+            }
+        })),
+    });
+    let _reset = std::mem::DropGuard::new((), |_| set_editor_hooks(EditorHooks::default()));
+
+    unsafe {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut cap = 0i32;
+        let len = alloc_reply(0, c("editor.test.once").as_ptr(), c("k").as_ptr(), c("v").as_ptr(), &mut ptr, &mut cap);
+        assert_eq!(calls.get(), 1, "editor service must execute exactly once");
+        assert_eq!(len as usize, large_json.len() + 4);
+        assert!(!ptr.is_null() && cap >= len);
+        let reply = std::str::from_utf8(std::slice::from_raw_parts(ptr, len as usize)).unwrap();
+        assert_eq!(reply, format!("k:v:{large_json}"));
+        free_buf(ptr, len, cap);
+
+        // Non-editor prefix rejected without calling hook.
+        assert_eq!(alloc_reply(0, c("fs.exists").as_ptr(), c("x").as_ptr(), std::ptr::null(), &mut ptr, &mut cap), -1);
+        assert_eq!(calls.get(), 1);
     }
 
     e.shutdown();

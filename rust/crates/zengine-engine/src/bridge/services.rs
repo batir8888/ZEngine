@@ -1,4 +1,5 @@
-//! `engine_call`: engine services addressed by name ("prefs.getFloat", "cursor.set", "tile.set", "uitk.query", ...).
+//! Engine services addressed by interned key (`service_key` / `service_k`), plus direct binary and owned-buffer
+//! bridges (`binary_op`, `alloc_reply`, `free_buf`).
 //!
 //! Returns 0 when the service does not exist. Numbers go to `result`; strings go to `sbuf` and the call returns 1,
 //! except the long replies (script fields, editor services, touches, asset text, timeline data, ...) which return
@@ -23,16 +24,11 @@ use super::{atoi, bridge, copy_out, copy_str, cstr_cow, editor_hooks, id_of, uit
 use crate::{Engine, PlayState};
 
 thread_local! {
-    // An editor script retrieves an oversized result synchronously, before
-    // issuing another command. The first call may have mutated the project.
-    static EDITOR_REPLY: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Thread-local mirror of `SERVICE_KEYS.names` so hot `service_k` calls avoid locking the global mutex.
     static LOCAL_SERVICE_NAMES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
-    /// Pending oversized VFS binary read from `binary_op(0)` drained synchronously by `binary_op(10)`.
-    static PENDING_VFS_BYTES: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
 }
 
-/// Where an `engine_call` answer goes.
+/// Where a `service_k` answer goes.
 pub(super) struct Reply {
     result: *mut f32,
     sbuf: *mut c_char,
@@ -285,26 +281,6 @@ unsafe extern "C" fn scene_op(op: i32, index: i32, path: *const c_char, buf: *mu
     })
 }
 
-unsafe extern "C" fn engine_call(
-    service: *const c_char,
-    a1: *const c_char,
-    a2: *const c_char,
-    f: f32,
-    result: *mut f32,
-    sbuf: *mut c_char,
-    scap: i32,
-) -> i32 {
-    bridge("engine_call", 0, |e| {
-        if service.is_null() {
-            return 0;
-        }
-        // SAFETY: NUL-terminated service name and arguments (or null).
-        let (s, k, v) = unsafe { (cstr_cow(service), cstr_cow(a1), cstr_cow(a2)) };
-        let r = Reply { result, sbuf, scap };
-        call(e, &s, &k, &v, f, &r)
-    })
-}
-
 fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
     if let Some(sub) = s.strip_prefix("profiler.") {
         use zengine_platform::profiler;
@@ -371,24 +347,13 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
     }
     if s.starts_with("editor.") {
         let Some(hook) = editor_hooks().service else { return 0 };
-        if s == "editor.takeReply" {
-            return EDITOR_REPLY.with(|reply| reply.take().map_or(0, |value| r.large(&value)));
-        }
-        let once = s.strip_prefix("editor.once.").filter(|name| name.starts_with("editor."));
-        if once.is_some() {
-            EDITOR_REPLY.with(|reply| reply.take());
-        }
         let mut num = r.current().unwrap_or(f);
         let mut out = String::new();
-        if !hook(once.unwrap_or(s), k, v, f, &mut num, &mut out) {
+        if !hook(s, k, v, f, &mut num, &mut out) {
             return 0;
         }
         r.num(num);
-        let bytes = r.large(&out);
-        if once.is_some() && bytes > r.scap {
-            EDITOR_REPLY.with(|reply| reply.replace(Some(out)));
-        }
-        return bytes;
+        return r.large(&out);
     }
     if let Some(op) = s.strip_prefix("prefs.") {
         return prefs(e, op, k, v, f, r);
@@ -397,13 +362,6 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
         "fs.exists" => return i32::from(!k.is_empty() && files::is_file(k)),
         "fs.readText" => {
             return if k.is_empty() { 0 } else { files::read_text_file(k).ok().map_or(0, |t| r.large(&t)) };
-        }
-        "fs.readBase64" => {
-            return if k.is_empty() {
-                0
-            } else {
-                files::read_binary_file(k).ok().map_or(0, |b| r.large(&zengine_core::base64::encode(&b)))
-            };
         }
         "scene.count" => return r.num(e.settings().scenes_in_build().len() as f32),
         "scene.pathByIndex" => {
@@ -1296,40 +1254,8 @@ unsafe extern "C" fn binary_op(
     out_ptr: *mut u8,
     out_cap: i32,
 ) -> i32 {
-    let fallback = if matches!(op, 0 | 10) { -1 } else { 0 };
+    let fallback = 0;
     bridge("binary_op", fallback, |e| match op {
-        // 0: raw VFS file read (`s1` = path). Writes into `out_ptr` if it fits; on overflow caches bytes for op 10.
-        0 => {
-            PENDING_VFS_BYTES.with(|slot| slot.borrow_mut().take());
-            // SAFETY: NUL-terminated path (or null).
-            let path = unsafe { cstr_cow(s1) };
-            if path.is_empty() {
-                return -1;
-            }
-            let Ok(bytes) = files::read_binary_file(path.as_ref()) else { return -1 };
-            let len = bytes.len();
-            let cap = out_cap.max(0) as usize;
-            if !out_ptr.is_null() && len <= cap {
-                if len > 0 {
-                    // SAFETY: `out_ptr` holds at least `cap >= len` bytes.
-                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, len) };
-                }
-                return len as i32;
-            }
-            PENDING_VFS_BYTES.with(|slot| *slot.borrow_mut() = Some(bytes));
-            len as i32
-        }
-        // 10: drain cached oversized VFS file bytes from op 0 into `out_ptr`.
-        10 => PENDING_VFS_BYTES.with(|slot| {
-            let Some(bytes) = slot.borrow_mut().take() else { return -1 };
-            let cap = out_cap.max(0) as usize;
-            let n = bytes.len().min(cap);
-            if !out_ptr.is_null() && n > 0 {
-                // SAFETY: `out_ptr` holds `cap >= n` bytes.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, n) };
-            }
-            bytes.len() as i32
-        }),
         // 1: raw runtime mesh upload (`s1` = existingRef, `s2` = meshName, `in_ptr` = [vcount, icount, flags, raw...]).
         1 => {
             if in_ptr.is_null() || in_len < 12 {
@@ -1943,10 +1869,93 @@ unsafe extern "C" fn binary_op(
     })
 }
 
+/// Transfers ownership of `bytes` to the caller via `out_ptr`/`out_cap`; returns byte length or -1 on overflow.
+unsafe fn hand_off_vec(bytes: Vec<u8>, out_ptr: *mut *mut u8, out_cap: *mut i32) -> i32 {
+    if bytes.is_empty() {
+        // SAFETY: `out_ptr` and `out_cap` are non-null writable pointers checked by `alloc_reply`.
+        unsafe {
+            *out_ptr = std::ptr::null_mut();
+            *out_cap = 0;
+        }
+        return 0;
+    }
+    let (Ok(len), Ok(cap)) = (i32::try_from(bytes.len()), i32::try_from(bytes.capacity())) else {
+        return -1;
+    };
+    let mut owned = std::mem::ManuallyDrop::new(bytes);
+    let ptr = owned.as_mut_ptr();
+    // SAFETY: `out_ptr` and `out_cap` are non-null writable pointers checked by `alloc_reply`.
+    unsafe {
+        *out_ptr = ptr;
+        *out_cap = cap;
+    }
+    len
+}
+
+unsafe extern "C" fn alloc_reply(
+    op: i32,
+    a1: *const c_char,
+    a2: *const c_char,
+    a3: *const c_char,
+    out_ptr: *mut *mut u8,
+    out_cap: *mut i32,
+) -> i32 {
+    if !out_ptr.is_null() {
+        // SAFETY: caller provides a writable pointer slot.
+        unsafe { *out_ptr = std::ptr::null_mut() };
+    }
+    if !out_cap.is_null() {
+        // SAFETY: caller provides a writable capacity slot.
+        unsafe { *out_cap = 0 };
+    }
+    if out_ptr.is_null() || out_cap.is_null() {
+        return -1;
+    }
+    bridge("alloc_reply", -1, |_e| match op {
+        // 0: single-execution editor service ("editor.*") returning full UTF-8 bytes without retry.
+        0 => {
+            // SAFETY: NUL-terminated UTF-8 strings (or null).
+            let (svc, k, v) = unsafe { (cstr_cow(a1), cstr_cow(a2), cstr_cow(a3)) };
+            if !svc.starts_with("editor.") {
+                return -1;
+            }
+            let Some(hook) = editor_hooks().service else { return -1 };
+            let mut num = 0.0f32;
+            let mut out = String::new();
+            if !hook(&svc, &k, &v, 0.0, &mut num, &mut out) {
+                return -1;
+            }
+            // SAFETY: `out_ptr` and `out_cap` are non-null writable pointers.
+            unsafe { hand_off_vec(out.into_bytes(), out_ptr, out_cap) }
+        }
+        // 1: raw VFS binary read (`a1` = path).
+        1 => {
+            // SAFETY: NUL-terminated path (or null).
+            let path = unsafe { cstr_cow(a1) };
+            if path.is_empty() {
+                return -1;
+            }
+            let Ok(bytes) = files::read_binary_file(path.as_ref()) else { return -1 };
+            // SAFETY: `out_ptr` and `out_cap` are non-null writable pointers.
+            unsafe { hand_off_vec(bytes, out_ptr, out_cap) }
+        }
+        _ => -1,
+    })
+}
+
+unsafe extern "C" fn free_buf(ptr: *mut u8, len: i32, cap: i32) {
+    if ptr.is_null() || len < 0 || cap < len {
+        return;
+    }
+    // SAFETY: `ptr`, `len`, and `cap` come from `hand_off_vec` in `alloc_reply`.
+    unsafe { drop(Vec::from_raw_parts(ptr, len as usize, cap as usize)) };
+}
+
 pub(super) fn fill(a: &mut NativeApi) {
-    a.engine_call = Some(engine_call);
     a.service_key = Some(service_key);
     a.service_k = Some(service_k);
     a.scene_op = Some(scene_op);
     a.binary_op = Some(binary_op);
+    a.alloc_reply = Some(alloc_reply);
+    a.free_buf = Some(free_buf);
 }

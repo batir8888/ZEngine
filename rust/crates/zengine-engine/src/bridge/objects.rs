@@ -332,385 +332,162 @@ fn fast_set_str(a: &mut PropAccess<'_>, dst: &mut String) -> bool {
     }
 }
 
-/// Zero-allocation borrowed string property read for hot built-in components.
-fn fast_prop_get_str<'a>(c: &'a dyn Component, name: &str) -> Option<&'a str> {
-    if let Some(x) = c.downcast_ref::<MeshRenderer>() {
-        return match name {
-            "mesh" => Some(&x.mesh),
-            "material" => Some(&x.material),
-            _ => None,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<Camera>() {
-        return (name == "targetTexture").then_some(x.target_texture.as_str());
-    }
-    if let Some(x) = c.downcast_ref::<SpriteRenderer>() {
-        return match name {
-            "sprite" => Some(&x.sprite),
-            "sortingLayer" => Some(&x.sorting_layer),
-            "material" => Some(&x.material),
-            _ => None,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<UIImage>() {
-        return (name == "sprite").then_some(x.sprite.as_str());
-    }
-    if let Some(x) = c.downcast_ref::<UIText>() {
-        return match name {
-            "text" => Some(&x.text),
-            "font" => Some(&x.font),
-            _ => None,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<AudioSource>() {
-        return match name {
-            "clip" => Some(&x.clip),
-            "group" => Some(&x.group),
-            _ => None,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<Animator>() {
-        return match name {
-            "controller" => Some(&x.controller),
-            "clip" => Some(&x.clip),
-            "character" => Some(&x.character),
-            _ => None,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<SkinnedMeshRenderer>() {
-        return match name {
-            "mesh" => Some(&x.mesh),
-            "material" => Some(&x.material),
-            _ => None,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<ParticleSystem>() {
-        return (name == "texture").then_some(x.texture.as_str());
-    }
-    if let Some(x) = c.downcast_ref::<Canvas>() {
-        return (name == "sortingLayer").then_some(x.sorting_layer.as_str());
-    }
-    if let Some(x) = c.downcast_ref::<MeshCollider>() {
-        return (name == "mesh").then_some(x.mesh.as_str());
-    }
-    None
+macro_rules! fast_prop_str_check {
+    ($name:ident, $prop:literal, str, $place:expr) => {
+        if $name == $prop {
+            return Some($place.as_str());
+        }
+    };
+    ($name:ident, $prop:literal, $kind:ident, $place:expr) => {};
 }
 
-/// Direct O(1) read for hot built-in components (immutable borrow, zero `describe()` traversal).
-fn fast_prop_get(c: &dyn Component, a: &mut PropAccess<'_>) -> bool {
-    let name = a.target;
-    if let Some(x) = c.downcast_ref::<Camera>() {
-        return match name {
-            "fieldOfView" => fast_get_float(a, x.field_of_view),
-            "nearClip" => fast_get_float(a, x.near_clip),
-            "farClip" => fast_get_float(a, x.far_clip),
-            "orthographic" => fast_get_bool(a, x.orthographic),
-            "orthoSize" => fast_get_float(a, x.ortho_size),
-            "background" => fast_get_color(a, x.background),
-            "useSkybox" => fast_get_bool(a, x.clear_flags == CameraClear::Skybox as i32),
-            "depth" => fast_get_int(a, x.depth),
-            "cullingMask" => fast_get_int(a, x.culling_mask),
-            "clearFlags" => fast_get_int(a, x.clear_flags),
-            "viewportPosition" => fast_get_vec2(a, x.viewport_position),
-            "viewportSize" => fast_get_vec2(a, x.viewport_size),
-            "targetTexture" => fast_get_str(a, &x.target_texture),
-            "targetDisplay" => fast_get_int(a, x.target_display),
-            "useOcclusionCulling" => fast_get_bool(a, x.use_occlusion_culling),
-            "antialiasing" => fast_get_int(a, x.antialiasing),
-            "physicalCamera" => fast_get_bool(a, x.physical),
-            "focalLength" => fast_get_float(a, x.focal_length),
-            "sensorSize" => fast_get_vec2(a, x.sensor_size),
-            "lensShift" => fast_get_vec2(a, x.lens_shift),
-            "gateFit" => fast_get_int(a, x.gate_fit),
-            "aperture" => fast_get_float(a, x.aperture),
-            "focusDistance" => fast_get_float(a, x.focus_distance),
-            "iso" => fast_get_int(a, x.iso),
-            "shutterSpeed" => fast_get_float(a, x.shutter_speed),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<Light>() {
-        return match name {
-            "type" => fast_get_int(a, x.light_type),
-            "color" => fast_get_color(a, x.color),
-            "intensity" => fast_get_float(a, x.intensity),
-            "range" => fast_get_float(a, x.range),
-            "spotAngle" => fast_get_float(a, x.spot_angle),
-            "innerSpotAngle" => fast_get_float(a, x.inner_spot_angle),
-            "shadows" => fast_get_bool(a, x.shadows),
-            "shadowStrength" => fast_get_float(a, x.shadow_strength),
-            "shadowBias" => fast_get_float(a, x.shadow_bias),
-            "lightmapping" => fast_get_int(a, x.lightmapping),
-            "areaSize" => fast_get_vec2(a, x.area_size),
-            "shadowRadius" => fast_get_float(a, x.shadow_radius),
-            "shadowAngle" => fast_get_float(a, x.shadow_angle),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<MeshRenderer>() {
-        return match name {
-            "mesh" => fast_get_str(a, &x.mesh),
-            "material" => fast_get_str(a, &x.material),
-            "tint" => fast_get_color(a, x.tint),
-            "castShadows" => fast_get_bool(a, x.cast_shadows),
-            "receiveShadows" => fast_get_bool(a, x.receive_shadows),
-            "scaleInLightmap" => fast_get_float(a, x.lightmap_scale),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<SkinnedMeshRenderer>() {
-        return match name {
-            "mesh" => fast_get_str(a, &x.mesh),
-            "material" => fast_get_str(a, &x.material),
-            "tint" => fast_get_color(a, x.tint),
-            "castShadows" => fast_get_bool(a, x.cast_shadows),
-            "receiveShadows" => fast_get_bool(a, x.receive_shadows),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<SpriteRenderer>() {
-        return match name {
-            "sprite" => fast_get_str(a, &x.sprite),
-            "color" => fast_get_color(a, x.color),
-            "flipX" => fast_get_bool(a, x.flip_x),
-            "flipY" => fast_get_bool(a, x.flip_y),
-            "sortingLayer" => fast_get_str(a, &x.sorting_layer),
-            "sortingOrder" => fast_get_int(a, x.sorting_order),
-            "pixelsPerUnit" => fast_get_float(a, x.pixels_per_unit),
-            "columns" => fast_get_int(a, x.columns),
-            "rows" => fast_get_int(a, x.rows),
-            "frame" => fast_get_int(a, x.frame),
-            "pointFilter" => fast_get_bool(a, x.point_filter),
-            "drawMode" => fast_get_int(a, x.draw_mode),
-            "size" => fast_get_vec2(a, x.size),
-            "unlit" => fast_get_bool(a, x.unlit),
-            "material" => fast_get_str(a, &x.material),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<Rigidbody>() {
-        return match name {
-            "mass" => fast_get_float(a, x.mass),
-            "drag" => fast_get_float(a, x.drag),
-            "angularDrag" => fast_get_float(a, x.angular_drag),
-            "useGravity" => fast_get_bool(a, x.use_gravity),
-            "isKinematic" => fast_get_bool(a, x.is_kinematic),
-            "freezeRotation" => fast_get_bool(a, x.freeze_rotation),
-            "continuous" => fast_get_bool(a, x.continuous),
-            "freezePosX" => fast_get_bool(a, x.freeze_position[0]),
-            "freezePosY" => fast_get_bool(a, x.freeze_position[1]),
-            "freezePosZ" => fast_get_bool(a, x.freeze_position[2]),
-            "freezeRotX" => fast_get_bool(a, x.freeze_rotation_axis[0]),
-            "freezeRotY" => fast_get_bool(a, x.freeze_rotation_axis[1]),
-            "freezeRotZ" => fast_get_bool(a, x.freeze_rotation_axis[2]),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<BoxCollider>() {
-        return match name {
-            "isTrigger" => fast_get_bool(a, x.base.is_trigger),
-            "center" => fast_get_vec3(a, x.base.center),
-            "friction" => fast_get_float(a, x.base.friction),
-            "bounciness" => fast_get_float(a, x.base.bounciness),
-            "size" => fast_get_vec3(a, x.size),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<SphereCollider>() {
-        return match name {
-            "isTrigger" => fast_get_bool(a, x.base.is_trigger),
-            "center" => fast_get_vec3(a, x.base.center),
-            "friction" => fast_get_float(a, x.base.friction),
-            "bounciness" => fast_get_float(a, x.base.bounciness),
-            "radius" => fast_get_float(a, x.radius),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<CapsuleCollider>() {
-        return match name {
-            "isTrigger" => fast_get_bool(a, x.base.is_trigger),
-            "center" => fast_get_vec3(a, x.base.center),
-            "friction" => fast_get_float(a, x.base.friction),
-            "bounciness" => fast_get_float(a, x.base.bounciness),
-            "radius" => fast_get_float(a, x.radius),
-            "height" => fast_get_float(a, x.height),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<MeshCollider>() {
-        return match name {
-            "isTrigger" => fast_get_bool(a, x.base.is_trigger),
-            "center" => fast_get_vec3(a, x.base.center),
-            "friction" => fast_get_float(a, x.base.friction),
-            "bounciness" => fast_get_float(a, x.base.bounciness),
-            "mesh" => fast_get_str(a, &x.mesh),
-            "convex" => fast_get_bool(a, x.convex),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<CharacterController>() {
-        return match name {
-            "height" => fast_get_float(a, x.height),
-            "radius" => fast_get_float(a, x.radius),
-            "center" => fast_get_vec3(a, x.center),
-            "slopeLimit" => fast_get_float(a, x.slope_limit),
-            "stepOffset" => fast_get_float(a, x.step_offset),
-            "skinWidth" => fast_get_float(a, x.skin_width),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<AudioSource>() {
-        return match name {
-            "clip" => fast_get_str(a, &x.clip),
-            "volume" => fast_get_float(a, x.volume),
-            "pitch" => fast_get_float(a, x.pitch),
-            "loop" => fast_get_bool(a, x.looping),
-            "playOnAwake" => fast_get_bool(a, x.play_on_awake),
-            "group" => fast_get_str(a, &x.group),
-            "spatialBlend" => fast_get_float(a, x.spatial_blend),
-            "minDistance" => fast_get_float(a, x.min_distance),
-            "maxDistance" => fast_get_float(a, x.max_distance),
-            "mute" => fast_get_bool(a, x.mute),
-            "priority" => fast_get_int(a, x.priority),
-            "dopplerLevel" => fast_get_float(a, x.doppler_level),
-            "rolloffMode" => fast_get_int(a, x.rolloff_mode),
-            "ignoreListenerPause" => fast_get_bool(a, x.ignore_listener_pause),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<ParticleSystem>() {
-        return match name {
-            "duration" => fast_get_float(a, x.duration),
-            "looping" => fast_get_bool(a, x.looping),
-            "playOnAwake" => fast_get_bool(a, x.play_on_awake),
-            "rate" => fast_get_float(a, x.rate),
-            "burst" => fast_get_int(a, x.burst),
-            "maxParticles" => fast_get_int(a, x.max_particles),
-            "shape" => fast_get_int(a, x.shape),
-            "angle" => fast_get_float(a, x.angle),
-            "radius" => fast_get_float(a, x.radius),
-            "boxSize" => fast_get_vec3(a, x.box_size),
-            "lifetimeMin" => fast_get_float(a, x.lifetime_min),
-            "lifetimeMax" => fast_get_float(a, x.lifetime_max),
-            "speedMin" => fast_get_float(a, x.speed_min),
-            "speedMax" => fast_get_float(a, x.speed_max),
-            "sizeMin" => fast_get_float(a, x.size_min),
-            "sizeMax" => fast_get_float(a, x.size_max),
-            "rotationSpeed" => fast_get_float(a, x.rotation_speed),
-            "randomRotation" => fast_get_bool(a, x.random_rotation),
-            "startColor" => fast_get_color(a, x.start_color),
-            "endColor" => fast_get_color(a, x.end_color),
-            "sizeEnd" => fast_get_float(a, x.size_end),
-            "gravity" => fast_get_float(a, x.gravity),
-            "externalForces" => fast_get_float(a, x.external_forces),
-            "worldSpace" => fast_get_bool(a, x.world_space),
-            "texture" => fast_get_str(a, &x.texture),
-            "blend" => fast_get_int(a, x.blend),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<Animator>() {
-        return match name {
-            "controller" => fast_get_str(a, &x.controller),
-            "clip" => fast_get_str(a, &x.clip),
-            "character" => fast_get_str(a, &x.character),
-            "speed" => fast_get_float(a, x.speed),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<RectTransform>() {
-        return match name {
-            "anchorMin" => fast_get_vec2(a, x.anchor_min),
-            "anchorMax" => fast_get_vec2(a, x.anchor_max),
-            "pivot" => fast_get_vec2(a, x.pivot),
-            "anchoredPosition" => fast_get_vec2(a, x.anchored_position),
-            "sizeDelta" => fast_get_vec2(a, x.size_delta),
-            "rotation" => fast_get_float(a, x.rotation),
-            "scale" => fast_get_vec2(a, x.scale),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<UIImage>() {
-        return match name {
-            "sprite" => fast_get_str(a, &x.sprite),
-            "color" => fast_get_color(a, x.color),
-            "raycastTarget" => fast_get_bool(a, x.raycast_target),
-            "type" => fast_get_int(a, x.image_type),
-            "fillCenter" => fast_get_bool(a, x.fill_center),
-            "pixelsPerUnitMultiplier" => fast_get_float(a, x.pixels_per_unit_multiplier),
-            "fillAmount" => fast_get_float(a, x.fill_amount),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<UIText>() {
-        return match name {
-            "text" => fast_get_str(a, &x.text),
-            "font" => fast_get_str(a, &x.font),
-            "fontSize" => fast_get_float(a, x.font_size),
-            "color" => fast_get_color(a, x.color),
-            "alignment" => fast_get_int(a, x.alignment),
-            "wrap" => fast_get_bool(a, x.wrap),
-            "raycastTarget" => fast_get_bool(a, x.raycast_target),
-            "richText" => fast_get_bool(a, x.rich_text),
-            "outlineEnabled" => fast_get_bool(a, x.outline_enabled),
-            "outlineColor" => fast_get_color(a, x.outline_color),
-            "outlineDistance" => fast_get_vec2(a, x.outline_distance),
-            "shadowEnabled" => fast_get_bool(a, x.shadow_enabled),
-            "shadowColor" => fast_get_color(a, x.shadow_color),
-            "shadowDistance" => fast_get_vec2(a, x.shadow_distance),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<NavMeshAgent>() {
-        return match name {
-            "speed" => fast_get_float(a, x.speed),
-            "angularSpeed" => fast_get_float(a, x.angular_speed),
-            "acceleration" => fast_get_float(a, x.acceleration),
-            "stoppingDistance" => fast_get_float(a, x.stopping_distance),
-            "autoBraking" => fast_get_bool(a, x.auto_braking),
-            "radius" => fast_get_float(a, x.radius),
-            "height" => fast_get_float(a, x.height),
-            "baseOffset" => fast_get_float(a, x.base_offset),
-            "avoidancePriority" => fast_get_int(a, x.avoidance_priority),
-            "areaMask" => fast_get_int(a, x.area_mask),
-            "updatePosition" => fast_get_bool(a, x.update_position),
-            "updateRotation" => fast_get_bool(a, x.update_rotation),
-            "updateUpAxis" => fast_get_bool(a, x.update_up_axis),
-            "autoTraverseOffMeshLink" => fast_get_bool(a, x.auto_traverse_off_mesh_link),
-            "autoRepath" => fast_get_bool(a, x.auto_repath),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_ref::<Canvas>() {
-        return match name {
-            "renderMode" => fast_get_int(a, x.render_mode),
-            "worldCamera" => fast_get_int(a, x.world_camera as i32),
-            "planeDistance" => fast_get_float(a, x.plane_distance),
-            "sortingLayer" => fast_get_str(a, &x.sorting_layer),
-            "sortOrder" => fast_get_int(a, x.sort_order),
-            "scaleMode" => fast_get_int(a, x.scale_mode),
-            "scaleFactor" => fast_get_float(a, x.scale_factor),
-            "referenceResolution" => fast_get_vec2(a, x.reference_resolution),
-            "screenMatchMode" => fast_get_int(a, x.screen_match_mode),
-            "match" => fast_get_float(a, x.match_),
-            _ => false,
-        };
-    }
-    false
+macro_rules! fast_prop_read {
+    ($a:ident, float, $place:expr) => {
+        fast_get_float($a, $place)
+    };
+    ($a:ident, int, $place:expr) => {
+        fast_get_int($a, $place)
+    };
+    ($a:ident, bool, $place:expr) => {
+        fast_get_bool($a, $place)
+    };
+    ($a:ident, vec2, $place:expr) => {
+        fast_get_vec2($a, $place)
+    };
+    ($a:ident, vec3, $place:expr) => {
+        fast_get_vec3($a, $place)
+    };
+    ($a:ident, color, $place:expr) => {
+        fast_get_color($a, $place)
+    };
+    ($a:ident, str, $place:expr) => {
+        fast_get_str($a, &$place)
+    };
+    ($a:ident, id, $place:expr) => {
+        fast_get_int($a, $place as i32)
+    };
 }
 
-/// Direct O(1) write for hot built-in components (avoids full `describe()` traversal).
-fn fast_prop_set(c: &mut dyn Component, a: &mut PropAccess<'_>) -> bool {
-    let name = a.target;
-    if let Some(x) = c.downcast_mut::<Camera>() {
-        return match name {
-            "fieldOfView" => fast_set_float(a, &mut x.field_of_view),
-            "nearClip" => fast_set_float(a, &mut x.near_clip),
-            "farClip" => fast_set_float(a, &mut x.far_clip),
-            "orthographic" => fast_set_bool(a, &mut x.orthographic),
-            "orthoSize" => fast_set_float(a, &mut x.ortho_size),
-            "background" => fast_set_color(a, &mut x.background),
-            "useSkybox" => {
+macro_rules! fast_prop_write {
+    ($a:ident, float, $place:expr) => {
+        fast_set_float($a, &mut $place)
+    };
+    ($a:ident, int, $place:expr) => {
+        fast_set_int($a, &mut $place)
+    };
+    ($a:ident, bool, $place:expr) => {
+        fast_set_bool($a, &mut $place)
+    };
+    ($a:ident, vec2, $place:expr) => {
+        fast_set_vec2($a, &mut $place)
+    };
+    ($a:ident, vec3, $place:expr) => {
+        fast_set_vec3($a, &mut $place)
+    };
+    ($a:ident, color, $place:expr) => {
+        fast_set_color($a, &mut $place)
+    };
+    ($a:ident, str, $place:expr) => {
+        fast_set_str($a, &mut $place)
+    };
+    ($a:ident, id, $place:expr) => {{
+        let mut v = $place as i32;
+        let ok = fast_set_int($a, &mut v);
+        if ok {
+            $place = v as ObjectId;
+        }
+        ok
+    }};
+}
+
+/// Generates `fast_prop_get_str`, `fast_prop_get`, and `fast_prop_set` from a single declarative table so built-in
+/// component properties are never duplicated across read/write/string paths.
+macro_rules! define_fast_props {
+    (
+        $(
+            $ty:ty => |$x:ident| {
+                $( $prop:literal : $kind:ident => $place:expr ),* $(,)?
+                $(
+                    ; custom {
+                        $( $cprop:literal => get($ga:ident) $get:block, set($sa:ident) $set:block ),* $(,)?
+                    }
+                )?
+            }
+        ),* $(,)?
+    ) => {
+        /// Zero-allocation borrowed string property read for hot built-in components.
+        fn fast_prop_get_str<'a>(c: &'a dyn Component, name: &str) -> Option<&'a str> {
+            $(
+                if let Some($x) = c.downcast_ref::<$ty>() {
+                    let _ = $x;
+                    $( fast_prop_str_check!(name, $prop, $kind, $place); )*
+                    return None;
+                }
+            )*
+            None
+        }
+
+        /// Direct O(1) read for hot built-in components (immutable borrow, zero `describe()` traversal).
+        fn fast_prop_get(c: &dyn Component, a: &mut PropAccess<'_>) -> bool {
+            let name = a.target;
+            $(
+                if let Some($x) = c.downcast_ref::<$ty>() {
+                    return match name {
+                        $( $prop => fast_prop_read!(a, $kind, $place), )*
+                        $( $( $cprop => { let $ga = a; $get } )* )?
+                        _ => false,
+                    };
+                }
+            )*
+            false
+        }
+
+        /// Direct O(1) write for hot built-in components (avoids full `describe()` traversal).
+        fn fast_prop_set(c: &mut dyn Component, a: &mut PropAccess<'_>) -> bool {
+            let name = a.target;
+            $(
+                if let Some($x) = c.downcast_mut::<$ty>() {
+                    return match name {
+                        $( $prop => fast_prop_write!(a, $kind, $place), )*
+                        $( $( $cprop => { let $sa = a; $set } )* )?
+                        _ => false,
+                    };
+                }
+            )*
+            false
+        }
+    };
+}
+
+define_fast_props! {
+    Camera => |x| {
+        "fieldOfView": float => x.field_of_view,
+        "nearClip": float => x.near_clip,
+        "farClip": float => x.far_clip,
+        "orthographic": bool => x.orthographic,
+        "orthoSize": float => x.ortho_size,
+        "background": color => x.background,
+        "depth": int => x.depth,
+        "cullingMask": int => x.culling_mask,
+        "clearFlags": int => x.clear_flags,
+        "viewportPosition": vec2 => x.viewport_position,
+        "viewportSize": vec2 => x.viewport_size,
+        "targetTexture": str => x.target_texture,
+        "targetDisplay": int => x.target_display,
+        "useOcclusionCulling": bool => x.use_occlusion_culling,
+        "antialiasing": int => x.antialiasing,
+        "physicalCamera": bool => x.physical,
+        "focalLength": float => x.focal_length,
+        "sensorSize": vec2 => x.sensor_size,
+        "lensShift": vec2 => x.lens_shift,
+        "gateFit": int => x.gate_fit,
+        "aperture": float => x.aperture,
+        "focusDistance": float => x.focus_distance,
+        "iso": int => x.iso,
+        "shutterSpeed": float => x.shutter_speed;
+        custom {
+            "useSkybox" => get(a) { fast_get_bool(a, x.clear_flags == CameraClear::Skybox as i32) },
+            set(a) {
                 if matches!(a.kind, PropKind::Int | PropKind::Bool) {
                     let was_sky = x.clear_flags == CameraClear::Skybox as i32;
                     let sky = a.i != 0;
@@ -723,302 +500,221 @@ fn fast_prop_set(c: &mut dyn Component, a: &mut PropAccess<'_>) -> bool {
                     false
                 }
             }
-            "depth" => fast_set_int(a, &mut x.depth),
-            "cullingMask" => fast_set_int(a, &mut x.culling_mask),
-            "clearFlags" => fast_set_int(a, &mut x.clear_flags),
-            "viewportPosition" => fast_set_vec2(a, &mut x.viewport_position),
-            "viewportSize" => fast_set_vec2(a, &mut x.viewport_size),
-            "targetTexture" => fast_set_str(a, &mut x.target_texture),
-            "targetDisplay" => fast_set_int(a, &mut x.target_display),
-            "useOcclusionCulling" => fast_set_bool(a, &mut x.use_occlusion_culling),
-            "antialiasing" => fast_set_int(a, &mut x.antialiasing),
-            "physicalCamera" => fast_set_bool(a, &mut x.physical),
-            "focalLength" => fast_set_float(a, &mut x.focal_length),
-            "sensorSize" => fast_set_vec2(a, &mut x.sensor_size),
-            "lensShift" => fast_set_vec2(a, &mut x.lens_shift),
-            "gateFit" => fast_set_int(a, &mut x.gate_fit),
-            "aperture" => fast_set_float(a, &mut x.aperture),
-            "focusDistance" => fast_set_float(a, &mut x.focus_distance),
-            "iso" => fast_set_int(a, &mut x.iso),
-            "shutterSpeed" => fast_set_float(a, &mut x.shutter_speed),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<Light>() {
-        return match name {
-            "type" => fast_set_int(a, &mut x.light_type),
-            "color" => fast_set_color(a, &mut x.color),
-            "intensity" => fast_set_float(a, &mut x.intensity),
-            "range" => fast_set_float(a, &mut x.range),
-            "spotAngle" => fast_set_float(a, &mut x.spot_angle),
-            "innerSpotAngle" => fast_set_float(a, &mut x.inner_spot_angle),
-            "shadows" => fast_set_bool(a, &mut x.shadows),
-            "shadowStrength" => fast_set_float(a, &mut x.shadow_strength),
-            "shadowBias" => fast_set_float(a, &mut x.shadow_bias),
-            "lightmapping" => fast_set_int(a, &mut x.lightmapping),
-            "areaSize" => fast_set_vec2(a, &mut x.area_size),
-            "shadowRadius" => fast_set_float(a, &mut x.shadow_radius),
-            "shadowAngle" => fast_set_float(a, &mut x.shadow_angle),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<MeshRenderer>() {
-        return match name {
-            "mesh" => fast_set_str(a, &mut x.mesh),
-            "material" => fast_set_str(a, &mut x.material),
-            "tint" => fast_set_color(a, &mut x.tint),
-            "castShadows" => fast_set_bool(a, &mut x.cast_shadows),
-            "receiveShadows" => fast_set_bool(a, &mut x.receive_shadows),
-            "scaleInLightmap" => fast_set_float(a, &mut x.lightmap_scale),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<SkinnedMeshRenderer>() {
-        return match name {
-            "mesh" => fast_set_str(a, &mut x.mesh),
-            "material" => fast_set_str(a, &mut x.material),
-            "tint" => fast_set_color(a, &mut x.tint),
-            "castShadows" => fast_set_bool(a, &mut x.cast_shadows),
-            "receiveShadows" => fast_set_bool(a, &mut x.receive_shadows),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<SpriteRenderer>() {
-        return match name {
-            "sprite" => fast_set_str(a, &mut x.sprite),
-            "color" => fast_set_color(a, &mut x.color),
-            "flipX" => fast_set_bool(a, &mut x.flip_x),
-            "flipY" => fast_set_bool(a, &mut x.flip_y),
-            "sortingLayer" => fast_set_str(a, &mut x.sorting_layer),
-            "sortingOrder" => fast_set_int(a, &mut x.sorting_order),
-            "pixelsPerUnit" => fast_set_float(a, &mut x.pixels_per_unit),
-            "columns" => fast_set_int(a, &mut x.columns),
-            "rows" => fast_set_int(a, &mut x.rows),
-            "frame" => fast_set_int(a, &mut x.frame),
-            "pointFilter" => fast_set_bool(a, &mut x.point_filter),
-            "drawMode" => fast_set_int(a, &mut x.draw_mode),
-            "size" => fast_set_vec2(a, &mut x.size),
-            "unlit" => fast_set_bool(a, &mut x.unlit),
-            "material" => fast_set_str(a, &mut x.material),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<Rigidbody>() {
-        return match name {
-            "mass" => fast_set_float(a, &mut x.mass),
-            "drag" => fast_set_float(a, &mut x.drag),
-            "angularDrag" => fast_set_float(a, &mut x.angular_drag),
-            "useGravity" => fast_set_bool(a, &mut x.use_gravity),
-            "isKinematic" => fast_set_bool(a, &mut x.is_kinematic),
-            "freezeRotation" => fast_set_bool(a, &mut x.freeze_rotation),
-            "continuous" => fast_set_bool(a, &mut x.continuous),
-            "freezePosX" => fast_set_bool(a, &mut x.freeze_position[0]),
-            "freezePosY" => fast_set_bool(a, &mut x.freeze_position[1]),
-            "freezePosZ" => fast_set_bool(a, &mut x.freeze_position[2]),
-            "freezeRotX" => fast_set_bool(a, &mut x.freeze_rotation_axis[0]),
-            "freezeRotY" => fast_set_bool(a, &mut x.freeze_rotation_axis[1]),
-            "freezeRotZ" => fast_set_bool(a, &mut x.freeze_rotation_axis[2]),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<BoxCollider>() {
-        return match name {
-            "isTrigger" => fast_set_bool(a, &mut x.base.is_trigger),
-            "center" => fast_set_vec3(a, &mut x.base.center),
-            "friction" => fast_set_float(a, &mut x.base.friction),
-            "bounciness" => fast_set_float(a, &mut x.base.bounciness),
-            "size" => fast_set_vec3(a, &mut x.size),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<SphereCollider>() {
-        return match name {
-            "isTrigger" => fast_set_bool(a, &mut x.base.is_trigger),
-            "center" => fast_set_vec3(a, &mut x.base.center),
-            "friction" => fast_set_float(a, &mut x.base.friction),
-            "bounciness" => fast_set_float(a, &mut x.base.bounciness),
-            "radius" => fast_set_float(a, &mut x.radius),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<CapsuleCollider>() {
-        return match name {
-            "isTrigger" => fast_set_bool(a, &mut x.base.is_trigger),
-            "center" => fast_set_vec3(a, &mut x.base.center),
-            "friction" => fast_set_float(a, &mut x.base.friction),
-            "bounciness" => fast_set_float(a, &mut x.base.bounciness),
-            "radius" => fast_set_float(a, &mut x.radius),
-            "height" => fast_set_float(a, &mut x.height),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<MeshCollider>() {
-        return match name {
-            "isTrigger" => fast_set_bool(a, &mut x.base.is_trigger),
-            "center" => fast_set_vec3(a, &mut x.base.center),
-            "friction" => fast_set_float(a, &mut x.base.friction),
-            "bounciness" => fast_set_float(a, &mut x.base.bounciness),
-            "mesh" => fast_set_str(a, &mut x.mesh),
-            "convex" => fast_set_bool(a, &mut x.convex),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<CharacterController>() {
-        return match name {
-            "height" => fast_set_float(a, &mut x.height),
-            "radius" => fast_set_float(a, &mut x.radius),
-            "center" => fast_set_vec3(a, &mut x.center),
-            "slopeLimit" => fast_set_float(a, &mut x.slope_limit),
-            "stepOffset" => fast_set_float(a, &mut x.step_offset),
-            "skinWidth" => fast_set_float(a, &mut x.skin_width),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<AudioSource>() {
-        return match name {
-            "clip" => fast_set_str(a, &mut x.clip),
-            "volume" => fast_set_float(a, &mut x.volume),
-            "pitch" => fast_set_float(a, &mut x.pitch),
-            "loop" => fast_set_bool(a, &mut x.looping),
-            "playOnAwake" => fast_set_bool(a, &mut x.play_on_awake),
-            "group" => fast_set_str(a, &mut x.group),
-            "spatialBlend" => fast_set_float(a, &mut x.spatial_blend),
-            "minDistance" => fast_set_float(a, &mut x.min_distance),
-            "maxDistance" => fast_set_float(a, &mut x.max_distance),
-            "mute" => fast_set_bool(a, &mut x.mute),
-            "priority" => fast_set_int(a, &mut x.priority),
-            "dopplerLevel" => fast_set_float(a, &mut x.doppler_level),
-            "rolloffMode" => fast_set_int(a, &mut x.rolloff_mode),
-            "ignoreListenerPause" => fast_set_bool(a, &mut x.ignore_listener_pause),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<ParticleSystem>() {
-        return match name {
-            "duration" => fast_set_float(a, &mut x.duration),
-            "looping" => fast_set_bool(a, &mut x.looping),
-            "playOnAwake" => fast_set_bool(a, &mut x.play_on_awake),
-            "rate" => fast_set_float(a, &mut x.rate),
-            "burst" => fast_set_int(a, &mut x.burst),
-            "maxParticles" => fast_set_int(a, &mut x.max_particles),
-            "shape" => fast_set_int(a, &mut x.shape),
-            "angle" => fast_set_float(a, &mut x.angle),
-            "radius" => fast_set_float(a, &mut x.radius),
-            "boxSize" => fast_set_vec3(a, &mut x.box_size),
-            "lifetimeMin" => fast_set_float(a, &mut x.lifetime_min),
-            "lifetimeMax" => fast_set_float(a, &mut x.lifetime_max),
-            "speedMin" => fast_set_float(a, &mut x.speed_min),
-            "speedMax" => fast_set_float(a, &mut x.speed_max),
-            "sizeMin" => fast_set_float(a, &mut x.size_min),
-            "sizeMax" => fast_set_float(a, &mut x.size_max),
-            "rotationSpeed" => fast_set_float(a, &mut x.rotation_speed),
-            "randomRotation" => fast_set_bool(a, &mut x.random_rotation),
-            "startColor" => fast_set_color(a, &mut x.start_color),
-            "endColor" => fast_set_color(a, &mut x.end_color),
-            "sizeEnd" => fast_set_float(a, &mut x.size_end),
-            "gravity" => fast_set_float(a, &mut x.gravity),
-            "externalForces" => fast_set_float(a, &mut x.external_forces),
-            "worldSpace" => fast_set_bool(a, &mut x.world_space),
-            "texture" => fast_set_str(a, &mut x.texture),
-            "blend" => fast_set_int(a, &mut x.blend),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<Animator>() {
-        return match name {
-            "controller" => fast_set_str(a, &mut x.controller),
-            "clip" => fast_set_str(a, &mut x.clip),
-            "character" => fast_set_str(a, &mut x.character),
-            "speed" => fast_set_float(a, &mut x.speed),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<RectTransform>() {
-        return match name {
-            "anchorMin" => fast_set_vec2(a, &mut x.anchor_min),
-            "anchorMax" => fast_set_vec2(a, &mut x.anchor_max),
-            "pivot" => fast_set_vec2(a, &mut x.pivot),
-            "anchoredPosition" => fast_set_vec2(a, &mut x.anchored_position),
-            "sizeDelta" => fast_set_vec2(a, &mut x.size_delta),
-            "rotation" => fast_set_float(a, &mut x.rotation),
-            "scale" => fast_set_vec2(a, &mut x.scale),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<UIImage>() {
-        return match name {
-            "sprite" => fast_set_str(a, &mut x.sprite),
-            "color" => fast_set_color(a, &mut x.color),
-            "raycastTarget" => fast_set_bool(a, &mut x.raycast_target),
-            "type" => fast_set_int(a, &mut x.image_type),
-            "fillCenter" => fast_set_bool(a, &mut x.fill_center),
-            "pixelsPerUnitMultiplier" => fast_set_float(a, &mut x.pixels_per_unit_multiplier),
-            "fillAmount" => fast_set_float(a, &mut x.fill_amount),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<UIText>() {
-        return match name {
-            "text" => fast_set_str(a, &mut x.text),
-            "font" => fast_set_str(a, &mut x.font),
-            "fontSize" => fast_set_float(a, &mut x.font_size),
-            "color" => fast_set_color(a, &mut x.color),
-            "alignment" => fast_set_int(a, &mut x.alignment),
-            "wrap" => fast_set_bool(a, &mut x.wrap),
-            "raycastTarget" => fast_set_bool(a, &mut x.raycast_target),
-            "richText" => fast_set_bool(a, &mut x.rich_text),
-            "outlineEnabled" => fast_set_bool(a, &mut x.outline_enabled),
-            "outlineColor" => fast_set_color(a, &mut x.outline_color),
-            "outlineDistance" => fast_set_vec2(a, &mut x.outline_distance),
-            "shadowEnabled" => fast_set_bool(a, &mut x.shadow_enabled),
-            "shadowColor" => fast_set_color(a, &mut x.shadow_color),
-            "shadowDistance" => fast_set_vec2(a, &mut x.shadow_distance),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<NavMeshAgent>() {
-        return match name {
-            "speed" => fast_set_float(a, &mut x.speed),
-            "angularSpeed" => fast_set_float(a, &mut x.angular_speed),
-            "acceleration" => fast_set_float(a, &mut x.acceleration),
-            "stoppingDistance" => fast_set_float(a, &mut x.stopping_distance),
-            "autoBraking" => fast_set_bool(a, &mut x.auto_braking),
-            "radius" => fast_set_float(a, &mut x.radius),
-            "height" => fast_set_float(a, &mut x.height),
-            "baseOffset" => fast_set_float(a, &mut x.base_offset),
-            "avoidancePriority" => fast_set_int(a, &mut x.avoidance_priority),
-            "areaMask" => fast_set_int(a, &mut x.area_mask),
-            "updatePosition" => fast_set_bool(a, &mut x.update_position),
-            "updateRotation" => fast_set_bool(a, &mut x.update_rotation),
-            "updateUpAxis" => fast_set_bool(a, &mut x.update_up_axis),
-            "autoTraverseOffMeshLink" => fast_set_bool(a, &mut x.auto_traverse_off_mesh_link),
-            "autoRepath" => fast_set_bool(a, &mut x.auto_repath),
-            _ => false,
-        };
-    }
-    if let Some(x) = c.downcast_mut::<Canvas>() {
-        return match name {
-            "renderMode" => fast_set_int(a, &mut x.render_mode),
-            "worldCamera" => {
-                let mut v = x.world_camera as i32;
-                let ok = fast_set_int(a, &mut v);
-                if ok {
-                    x.world_camera = v as ObjectId;
-                }
-                ok
-            }
-            "planeDistance" => fast_set_float(a, &mut x.plane_distance),
-            "sortingLayer" => fast_set_str(a, &mut x.sorting_layer),
-            "sortOrder" => fast_set_int(a, &mut x.sort_order),
-            "scaleMode" => fast_set_int(a, &mut x.scale_mode),
-            "scaleFactor" => fast_set_float(a, &mut x.scale_factor),
-            "referenceResolution" => fast_set_vec2(a, &mut x.reference_resolution),
-            "screenMatchMode" => fast_set_int(a, &mut x.screen_match_mode),
-            "match" => fast_set_float(a, &mut x.match_),
-            _ => false,
-        };
-    }
-    false
+        }
+    },
+    Light => |x| {
+        "type": int => x.light_type,
+        "color": color => x.color,
+        "intensity": float => x.intensity,
+        "range": float => x.range,
+        "spotAngle": float => x.spot_angle,
+        "innerSpotAngle": float => x.inner_spot_angle,
+        "shadows": bool => x.shadows,
+        "shadowStrength": float => x.shadow_strength,
+        "shadowBias": float => x.shadow_bias,
+        "lightmapping": int => x.lightmapping,
+        "areaSize": vec2 => x.area_size,
+        "shadowRadius": float => x.shadow_radius,
+        "shadowAngle": float => x.shadow_angle,
+    },
+    MeshRenderer => |x| {
+        "mesh": str => x.mesh,
+        "material": str => x.material,
+        "tint": color => x.tint,
+        "castShadows": bool => x.cast_shadows,
+        "receiveShadows": bool => x.receive_shadows,
+        "scaleInLightmap": float => x.lightmap_scale,
+    },
+    SkinnedMeshRenderer => |x| {
+        "mesh": str => x.mesh,
+        "material": str => x.material,
+        "tint": color => x.tint,
+        "castShadows": bool => x.cast_shadows,
+        "receiveShadows": bool => x.receive_shadows,
+    },
+    SpriteRenderer => |x| {
+        "sprite": str => x.sprite,
+        "color": color => x.color,
+        "flipX": bool => x.flip_x,
+        "flipY": bool => x.flip_y,
+        "sortingLayer": str => x.sorting_layer,
+        "sortingOrder": int => x.sorting_order,
+        "pixelsPerUnit": float => x.pixels_per_unit,
+        "columns": int => x.columns,
+        "rows": int => x.rows,
+        "frame": int => x.frame,
+        "pointFilter": bool => x.point_filter,
+        "drawMode": int => x.draw_mode,
+        "size": vec2 => x.size,
+        "unlit": bool => x.unlit,
+        "material": str => x.material,
+    },
+    Rigidbody => |x| {
+        "mass": float => x.mass,
+        "drag": float => x.drag,
+        "angularDrag": float => x.angular_drag,
+        "useGravity": bool => x.use_gravity,
+        "isKinematic": bool => x.is_kinematic,
+        "freezeRotation": bool => x.freeze_rotation,
+        "continuous": bool => x.continuous,
+        "freezePosX": bool => x.freeze_position[0],
+        "freezePosY": bool => x.freeze_position[1],
+        "freezePosZ": bool => x.freeze_position[2],
+        "freezeRotX": bool => x.freeze_rotation_axis[0],
+        "freezeRotY": bool => x.freeze_rotation_axis[1],
+        "freezeRotZ": bool => x.freeze_rotation_axis[2],
+    },
+    BoxCollider => |x| {
+        "isTrigger": bool => x.base.is_trigger,
+        "center": vec3 => x.base.center,
+        "friction": float => x.base.friction,
+        "bounciness": float => x.base.bounciness,
+        "size": vec3 => x.size,
+    },
+    SphereCollider => |x| {
+        "isTrigger": bool => x.base.is_trigger,
+        "center": vec3 => x.base.center,
+        "friction": float => x.base.friction,
+        "bounciness": float => x.base.bounciness,
+        "radius": float => x.radius,
+    },
+    CapsuleCollider => |x| {
+        "isTrigger": bool => x.base.is_trigger,
+        "center": vec3 => x.base.center,
+        "friction": float => x.base.friction,
+        "bounciness": float => x.base.bounciness,
+        "radius": float => x.radius,
+        "height": float => x.height,
+    },
+    MeshCollider => |x| {
+        "isTrigger": bool => x.base.is_trigger,
+        "center": vec3 => x.base.center,
+        "friction": float => x.base.friction,
+        "bounciness": float => x.base.bounciness,
+        "mesh": str => x.mesh,
+        "convex": bool => x.convex,
+    },
+    CharacterController => |x| {
+        "height": float => x.height,
+        "radius": float => x.radius,
+        "center": vec3 => x.center,
+        "slopeLimit": float => x.slope_limit,
+        "stepOffset": float => x.step_offset,
+        "skinWidth": float => x.skin_width,
+    },
+    AudioSource => |x| {
+        "clip": str => x.clip,
+        "volume": float => x.volume,
+        "pitch": float => x.pitch,
+        "loop": bool => x.looping,
+        "playOnAwake": bool => x.play_on_awake,
+        "group": str => x.group,
+        "spatialBlend": float => x.spatial_blend,
+        "minDistance": float => x.min_distance,
+        "maxDistance": float => x.max_distance,
+        "mute": bool => x.mute,
+        "priority": int => x.priority,
+        "dopplerLevel": float => x.doppler_level,
+        "rolloffMode": int => x.rolloff_mode,
+        "ignoreListenerPause": bool => x.ignore_listener_pause,
+    },
+    ParticleSystem => |x| {
+        "duration": float => x.duration,
+        "looping": bool => x.looping,
+        "playOnAwake": bool => x.play_on_awake,
+        "rate": float => x.rate,
+        "burst": int => x.burst,
+        "maxParticles": int => x.max_particles,
+        "shape": int => x.shape,
+        "angle": float => x.angle,
+        "radius": float => x.radius,
+        "boxSize": vec3 => x.box_size,
+        "lifetimeMin": float => x.lifetime_min,
+        "lifetimeMax": float => x.lifetime_max,
+        "speedMin": float => x.speed_min,
+        "speedMax": float => x.speed_max,
+        "sizeMin": float => x.size_min,
+        "sizeMax": float => x.size_max,
+        "rotationSpeed": float => x.rotation_speed,
+        "randomRotation": bool => x.random_rotation,
+        "startColor": color => x.start_color,
+        "endColor": color => x.end_color,
+        "sizeEnd": float => x.size_end,
+        "gravity": float => x.gravity,
+        "externalForces": float => x.external_forces,
+        "worldSpace": bool => x.world_space,
+        "texture": str => x.texture,
+        "blend": int => x.blend,
+    },
+    Animator => |x| {
+        "controller": str => x.controller,
+        "clip": str => x.clip,
+        "character": str => x.character,
+        "speed": float => x.speed,
+    },
+    RectTransform => |x| {
+        "anchorMin": vec2 => x.anchor_min,
+        "anchorMax": vec2 => x.anchor_max,
+        "pivot": vec2 => x.pivot,
+        "anchoredPosition": vec2 => x.anchored_position,
+        "sizeDelta": vec2 => x.size_delta,
+        "rotation": float => x.rotation,
+        "scale": vec2 => x.scale,
+    },
+    UIImage => |x| {
+        "sprite": str => x.sprite,
+        "color": color => x.color,
+        "raycastTarget": bool => x.raycast_target,
+        "type": int => x.image_type,
+        "fillCenter": bool => x.fill_center,
+        "pixelsPerUnitMultiplier": float => x.pixels_per_unit_multiplier,
+        "fillAmount": float => x.fill_amount,
+    },
+    UIText => |x| {
+        "text": str => x.text,
+        "font": str => x.font,
+        "fontSize": float => x.font_size,
+        "color": color => x.color,
+        "alignment": int => x.alignment,
+        "wrap": bool => x.wrap,
+        "raycastTarget": bool => x.raycast_target,
+        "richText": bool => x.rich_text,
+        "outlineEnabled": bool => x.outline_enabled,
+        "outlineColor": color => x.outline_color,
+        "outlineDistance": vec2 => x.outline_distance,
+        "shadowEnabled": bool => x.shadow_enabled,
+        "shadowColor": color => x.shadow_color,
+        "shadowDistance": vec2 => x.shadow_distance,
+    },
+    NavMeshAgent => |x| {
+        "speed": float => x.speed,
+        "angularSpeed": float => x.angular_speed,
+        "acceleration": float => x.acceleration,
+        "stoppingDistance": float => x.stopping_distance,
+        "autoBraking": bool => x.auto_braking,
+        "radius": float => x.radius,
+        "height": float => x.height,
+        "baseOffset": float => x.base_offset,
+        "avoidancePriority": int => x.avoidance_priority,
+        "areaMask": int => x.area_mask,
+        "updatePosition": bool => x.update_position,
+        "updateRotation": bool => x.update_rotation,
+        "updateUpAxis": bool => x.update_up_axis,
+        "autoTraverseOffMeshLink": bool => x.auto_traverse_off_mesh_link,
+        "autoRepath": bool => x.auto_repath,
+    },
+    Canvas => |x| {
+        "renderMode": int => x.render_mode,
+        "worldCamera": id => x.world_camera,
+        "planeDistance": float => x.plane_distance,
+        "sortingLayer": str => x.sorting_layer,
+        "sortOrder": int => x.sort_order,
+        "scaleMode": int => x.scale_mode,
+        "scaleFactor": float => x.scale_factor,
+        "referenceResolution": vec2 => x.reference_resolution,
+        "screenMatchMode": int => x.screen_match_mode,
+        "match": float => x.match_,
+    },
 }
 
 /// Runs the access on component (or Transform) `id`; false when there is no such component.
@@ -1092,17 +788,6 @@ fn set_by_name(e: &Engine, id: ObjectId, name: &str, kind: PropKind, fill: impl 
     let mut a = PropAccess::new(name, kind, true);
     fill(&mut a);
     (access(e, id, &mut a) && a.found) as i32
-}
-
-/// Get: the filled access when the component exists (`found` tells whether the property does).
-fn get<'a>(e: &Engine, id: ObjectId, name: *const c_char, kind: PropKind) -> Option<PropAccess<'a>> {
-    // SAFETY: NUL-terminated property name.
-    get_by_name(e, id, unsafe { cstr_borrowed(name) }, kind)
-}
-
-fn set(e: &Engine, id: ObjectId, name: *const c_char, kind: PropKind, fill: impl FnOnce(&mut PropAccess<'_>)) -> i32 {
-    // SAFETY: NUL-terminated property name.
-    set_by_name(e, id, unsafe { cstr_borrowed(name) }, kind, fill)
 }
 
 unsafe extern "C" fn prop_key(name: *const c_char) -> i32 {
@@ -1201,98 +886,6 @@ unsafe extern "C" fn prop_set_k(
             let val = unsafe { text(s) };
             set_by_name(e, comp, name, PropKind::Str, |a| a.s = val)
         }
-    })
-}
-
-unsafe extern "C" fn prop_get_float(comp: u32, name: *const c_char, out: *mut f32) -> i32 {
-    bridge("prop_get_float", 0, |e| match get(e, comp, name, PropKind::Float) {
-        Some(a) if a.found => {
-            // SAFETY: one float.
-            unsafe { write(out, &[a.f]) };
-            1
-        }
-        _ => 0,
-    })
-}
-unsafe extern "C" fn prop_set_float(comp: u32, name: *const c_char, v: f32) -> i32 {
-    bridge("prop_set_float", 0, |e| set(e, comp, name, PropKind::Float, |a| a.f = v))
-}
-unsafe extern "C" fn prop_get_int(comp: u32, name: *const c_char, out: *mut i32) -> i32 {
-    bridge("prop_get_int", 0, |e| match get(e, comp, name, PropKind::Int) {
-        Some(a) if a.found => {
-            if !out.is_null() {
-                // SAFETY: one int.
-                unsafe { *out = a.i };
-            }
-            1
-        }
-        _ => 0,
-    })
-}
-unsafe extern "C" fn prop_set_int(comp: u32, name: *const c_char, v: i32) -> i32 {
-    bridge("prop_set_int", 0, |e| set(e, comp, name, PropKind::Int, |a| a.i = v))
-}
-unsafe extern "C" fn prop_get_bool(comp: u32, name: *const c_char, out: *mut i32) -> i32 {
-    bridge("prop_get_bool", 0, |e| match get(e, comp, name, PropKind::Bool) {
-        Some(a) if a.found => {
-            if !out.is_null() {
-                // SAFETY: one int.
-                unsafe { *out = a.i };
-            }
-            1
-        }
-        _ => 0,
-    })
-}
-unsafe extern "C" fn prop_set_bool(comp: u32, name: *const c_char, v: i32) -> i32 {
-    bridge("prop_set_bool", 0, |e| set(e, comp, name, PropKind::Bool, |a| a.i = v))
-}
-unsafe extern "C" fn prop_get_vec3(comp: u32, name: *const c_char, out: *mut f32) -> i32 {
-    bridge("prop_get_vec3", 0, |e| match get(e, comp, name, PropKind::Vec3) {
-        Some(a) if a.found => {
-            // SAFETY: three floats.
-            unsafe { write3(out, a.v) };
-            1
-        }
-        _ => 0,
-    })
-}
-unsafe extern "C" fn prop_set_vec3(comp: u32, name: *const c_char, v: *const f32) -> i32 {
-    bridge("prop_set_vec3", 0, |e| {
-        // SAFETY: three floats.
-        let v = unsafe { read3(v) };
-        set(e, comp, name, PropKind::Vec3, |a| a.v = v)
-    })
-}
-unsafe extern "C" fn prop_get_color(comp: u32, name: *const c_char, out: *mut f32) -> i32 {
-    bridge("prop_get_color", 0, |e| match get(e, comp, name, PropKind::Color) {
-        Some(a) if a.found => {
-            // SAFETY: four floats.
-            unsafe { write(out, &[a.c.r, a.c.g, a.c.b, a.c.a]) };
-            1
-        }
-        _ => 0,
-    })
-}
-unsafe extern "C" fn prop_set_color(comp: u32, name: *const c_char, v: *const f32) -> i32 {
-    bridge("prop_set_color", 0, |e| {
-        // SAFETY: four floats.
-        let c = unsafe { read_color(v) };
-        set(e, comp, name, PropKind::Color, |a| a.c = c)
-    })
-}
-/// The string length, -1 when the component or the property does not exist.
-unsafe extern "C" fn prop_get_string(comp: u32, name: *const c_char, buf: *mut c_char, cap: i32) -> i32 {
-    bridge("prop_get_string", -1, |e| {
-        // SAFETY: NUL-terminated property name and `cap` output bytes.
-        unsafe { get_str_into(e, comp, cstr_borrowed(name), buf, cap) }
-    })
-}
-unsafe extern "C" fn prop_set_string(comp: u32, name: *const c_char, v: *const c_char) -> i32 {
-    bridge("prop_set_string", 0, |e| {
-        // SAFETY: NUL-terminated value.
-        let s = unsafe { text(v) };
-        set(e, comp, name, PropKind::Str, |a| a.s = s)
     })
 }
 
@@ -1930,18 +1523,6 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.comp_destroy = Some(comp_destroy);
     a.comp_get_enabled = Some(comp_get_enabled);
     a.comp_set_enabled = Some(comp_set_enabled);
-    a.prop_get_float = Some(prop_get_float);
-    a.prop_set_float = Some(prop_set_float);
-    a.prop_get_int = Some(prop_get_int);
-    a.prop_set_int = Some(prop_set_int);
-    a.prop_get_bool = Some(prop_get_bool);
-    a.prop_set_bool = Some(prop_set_bool);
-    a.prop_get_vec3 = Some(prop_get_vec3);
-    a.prop_set_vec3 = Some(prop_set_vec3);
-    a.prop_get_color = Some(prop_get_color);
-    a.prop_set_color = Some(prop_set_color);
-    a.prop_get_string = Some(prop_get_string);
-    a.prop_set_string = Some(prop_set_string);
     a.prop_key = Some(prop_key);
     a.prop_get_k = Some(prop_get_k);
     a.prop_set_k = Some(prop_set_k);

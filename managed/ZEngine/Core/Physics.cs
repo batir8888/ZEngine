@@ -19,18 +19,10 @@ namespace ZEngine
         public float bounciness { get => Native.GetFloat(id, "bounciness"); set => Native.SetFloat(id, "bounciness", value); }
     }
 
-    public sealed unsafe class BoxCollider : Collider
+    public sealed class BoxCollider : Collider
     {
-        public float3 center
-        {
-            get { float* v = stackalloc float[3]; fixed (byte* n = Native.Id("center")) Native.Api.PropGetVec3(id, n, v); return new float3(v[0], v[1], v[2]); }
-            set { float* v = stackalloc float[3] { value.x, value.y, value.z }; fixed (byte* n = Native.Id("center")) Native.Api.PropSetVec3(id, n, v); }
-        }
-        public float3 size
-        {
-            get { float* v = stackalloc float[3]; fixed (byte* n = Native.Id("size")) Native.Api.PropGetVec3(id, n, v); return new float3(v[0], v[1], v[2]); }
-            set { float* v = stackalloc float[3] { value.x, value.y, value.z }; fixed (byte* n = Native.Id("size")) Native.Api.PropSetVec3(id, n, v); }
-        }
+        public float3 center { get => Native.GetVec3(id, "center"); set => Native.SetVec3(id, "center", value); }
+        public float3 size { get => Native.GetVec3(id, "size"); set => Native.SetVec3(id, "size", value); }
     }
 
     public sealed class SphereCollider : Collider

@@ -115,6 +115,25 @@ unsafe extern "C" fn scene_load(path: *const c_char) {
 unsafe extern "C" fn go_exists(id: u32) -> i32 {
     Engine::current().is_some_and(|e| e.scene().try_borrow().is_ok_and(|s| s.is_alive(id))) as i32
 }
+unsafe extern "C" fn alloc_reply_none(
+    _op: i32,
+    _a1: *const c_char,
+    _a2: *const c_char,
+    _a3: *const c_char,
+    out_ptr: *mut *mut u8,
+    out_cap: *mut i32,
+) -> i32 {
+    if !out_ptr.is_null() {
+        // SAFETY: caller provides a writable pointer slot.
+        unsafe { *out_ptr = std::ptr::null_mut() };
+    }
+    if !out_cap.is_null() {
+        // SAFETY: caller provides a writable capacity slot.
+        unsafe { *out_cap = 0 };
+    }
+    -1
+}
+unsafe extern "C" fn free_buf_noop(_ptr: *mut u8, _len: i32, _cap: i32) {}
 
 /// A complete table: logging, time, quit, screen size, scene loading and object existence go to the current
 /// engine, every other entry is a zero stub.
@@ -141,5 +160,7 @@ pub fn minimal_native_api() -> NativeApi {
     api.screen_size = Some(screen_size);
     api.scene_load = Some(scene_load);
     api.go_exists = Some(go_exists);
+    api.alloc_reply = Some(alloc_reply_none);
+    api.free_buf = Some(free_buf_noop);
     api
 }

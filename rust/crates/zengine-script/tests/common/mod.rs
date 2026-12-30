@@ -72,6 +72,25 @@ unsafe extern "C" fn app_flags() -> i32 {
 unsafe extern "C" fn go_exists(id: u32) -> i32 {
     (id != 0) as i32
 }
+unsafe extern "C" fn alloc_reply_none(
+    _op: i32,
+    _a1: *const c_char,
+    _a2: *const c_char,
+    _a3: *const c_char,
+    out_ptr: *mut *mut u8,
+    out_cap: *mut i32,
+) -> i32 {
+    if !out_ptr.is_null() {
+        // SAFETY: caller provides a writable pointer slot.
+        unsafe { *out_ptr = std::ptr::null_mut() };
+    }
+    if !out_cap.is_null() {
+        // SAFETY: caller provides a writable capacity slot.
+        unsafe { *out_cap = 0 };
+    }
+    -1
+}
+unsafe extern "C" fn free_buf_noop(_ptr: *mut u8, _len: i32, _cap: i32) {}
 
 pub fn stub_api() -> NativeApi {
     let mut api = NativeApi::new();
@@ -92,6 +111,8 @@ pub fn stub_api() -> NativeApi {
     api.app_flags = Some(app_flags);
     api.input_mouse_wheel = Some(zero_f32);
     api.gamepad_axis = Some(axis);
+    api.alloc_reply = Some(alloc_reply_none);
+    api.free_buf = Some(free_buf_noop);
     api
 }
 

@@ -61,18 +61,6 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<uint, void> CompDestroy;
         public delegate* unmanaged[Cdecl]<uint, int> CompGetEnabled;
         public delegate* unmanaged[Cdecl]<uint, int, void> CompSetEnabled;
-        public delegate* unmanaged[Cdecl]<uint, byte*, float*, int> PropGetFloat;
-        public delegate* unmanaged[Cdecl]<uint, byte*, float, int> PropSetFloat;
-        public delegate* unmanaged[Cdecl]<uint, byte*, int*, int> PropGetInt;
-        public delegate* unmanaged[Cdecl]<uint, byte*, int, int> PropSetInt;
-        public delegate* unmanaged[Cdecl]<uint, byte*, int*, int> PropGetBool;
-        public delegate* unmanaged[Cdecl]<uint, byte*, int, int> PropSetBool;
-        public delegate* unmanaged[Cdecl]<uint, byte*, float*, int> PropGetVec3;
-        public delegate* unmanaged[Cdecl]<uint, byte*, float*, int> PropSetVec3;
-        public delegate* unmanaged[Cdecl]<uint, byte*, float*, int> PropGetColor;
-        public delegate* unmanaged[Cdecl]<uint, byte*, float*, int> PropSetColor;
-        public delegate* unmanaged[Cdecl]<uint, byte*, byte*, int, int> PropGetString;
-        public delegate* unmanaged[Cdecl]<uint, byte*, byte*, int> PropSetString;
 
         // transform
         public delegate* unmanaged[Cdecl]<uint, float*, void> TfGetPosition;
@@ -127,7 +115,6 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<uint, float*, void> CcGetVelocity;
 
         // engine services
-        public delegate* unmanaged[Cdecl]<byte*, byte*, byte*, float, float*, byte*, int, int> EngineCall;
         public delegate* unmanaged[Cdecl]<float*, float*, float*, float, void> DebugDrawLine;
         public delegate* unmanaged[Cdecl]<int, float> GamepadAxis;
         public delegate* unmanaged[Cdecl]<int, int> GamepadButton;
@@ -210,6 +197,10 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<int, int, long, long, byte*, byte*, int, byte*, int, long> EcsOp;
         // Binary payload bridge (op, s1, s2, in_ptr, in_len, out_ptr, out_cap)
         public delegate* unmanaged[Cdecl]<int, byte*, byte*, byte*, int, byte*, int, int> BinaryOp;
+        // Native-allocated reply (op, a1, a2, a3, out_ptr, out_cap) -> byte length or -1
+        public delegate* unmanaged[Cdecl]<int, byte*, byte*, byte*, byte**, int*, int> AllocReply;
+        // Releases a buffer returned by AllocReply (ptr, len, cap)
+        public delegate* unmanaged[Cdecl]<byte*, int, int, void> FreeBuf;
     }
 
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.

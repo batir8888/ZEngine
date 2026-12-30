@@ -304,14 +304,7 @@ namespace ZEngineEditor
         static int Dialog(string title, string message, string ok, string cancel, string alt)
         {
             string payload = string.Join("\u001f", message ?? "", ok ?? "OK", cancel ?? "", alt ?? "");
-            float r = 0;
-            unsafe
-            {
-                fixed (byte* s = Native.Utf8("editor.dialog"))
-                fixed (byte* a = Native.Utf8(title ?? ""))
-                fixed (byte* b = Native.Utf8(payload)) Native.Api.EngineCall(s, a, b, 0, &r, null, 0);
-            }
-            return (int)r;
+            return (int)Native.ServiceValue("editor.dialog", title ?? "", payload);
         }
 
         public static void DisplayProgressBar(string title, string info, float progress)

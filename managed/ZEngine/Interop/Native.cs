@@ -139,7 +139,7 @@ namespace ZEngine.Interop
         {
             Api.PropSetK(comp, PropKey(name), 2, null, v ? 1 : 0, null);
         }
-        // Engine services by interned key (falling back to N_EngineCall when unavailable).
+        // Engine services by interned key.
         static readonly ConcurrentDictionary<string, int> s_serviceKeys = new(StringComparer.Ordinal);
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static int ServiceKey(string service)
@@ -159,12 +159,9 @@ namespace ZEngine.Interop
         }
         static int CallService(string service, byte* x, byte* y, float f, float* r, byte* buf, int cap)
         {
-            if (Api.ServiceK != null)
-            {
-                int key = ServiceKey(service);
-                if (key >= 0) return Api.ServiceK(key, x, y, f, r, buf, cap);
-            }
-            fixed (byte* s = Id(service)) return Api.EngineCall(s, x, y, f, r, buf, cap);
+            if (Api.ServiceK == null) return 0;
+            int key = ServiceKey(service);
+            return key >= 0 ? Api.ServiceK(key, x, y, f, r, buf, cap) : 0;
         }
         internal static float ServiceKeyFloat(int key, string a1, string a2, float f = 0f)
         {
@@ -231,26 +228,30 @@ namespace ZEngine.Interop
             return len == 0 ? string.Empty : Encoding.UTF8.GetString(buf, len);
         }
 
-        // Editor commands may mutate assets. Fetch a larger response from the
-        // same thread without re-executing the operation on buffer overflow.
+        // Editor commands may mutate assets; execute once and read the native-allocated UTF-8 reply directly.
         internal static string EditorStringOnce(string service, string a1 = "", string a2 = "")
         {
-            const int Capacity = 4096;
-            byte* buf = stackalloc byte[Capacity];
-            int need;
-            fixed (byte* s = Id("editor.once." + service))
+            if (Api.AllocReply == null || Api.FreeBuf == null) return "";
+            byte* ptr = null;
+            int cap = 0;
+            int len;
+            fixed (byte* s = Id(service))
             fixed (byte* x = Utf8(a1))
             fixed (byte* y = Utf8(a2))
-                need = Api.EngineCall(s, x, y, 0f, null, buf, Capacity);
-            if (need <= 0) return "";
-            if (need <= Capacity) return Encoding.UTF8.GetString(buf, need - 1);
-
-            byte[] result = GC.AllocateUninitializedArray<byte>(need);
-            fixed (byte* s = Id("editor.takeReply"))
-            fixed (byte* p = result)
-                if (Api.EngineCall(s, null, null, 0f, null, p, need) != need)
-                    throw new InvalidOperationException("The pending editor response was lost.");
-            return Encoding.UTF8.GetString(result, 0, need - 1);
+                len = Api.AllocReply(0, s, x, y, &ptr, &cap);
+            if (len <= 0)
+            {
+                if (ptr != null) Api.FreeBuf(ptr, 0, cap);
+                return "";
+            }
+            try
+            {
+                return Encoding.UTF8.GetString(ptr, len);
+            }
+            finally
+            {
+                if (ptr != null) Api.FreeBuf(ptr, len, cap);
+            }
         }
 
         // String service whose reply may be long (editor queries). The service must be idempotent: a reply that did
@@ -259,8 +260,9 @@ namespace ZEngine.Interop
 
         internal static string ServiceStringLarge(string service, string a1 = "", string a2 = "")
         {
-            int key = Api.ServiceK != null ? ServiceKey(service) : -1;
-            byte[]? s = key < 0 ? Id(service) : null;
+            if (Api.ServiceK == null) return "";
+            int key = ServiceKey(service);
+            if (key < 0) return "";
             byte* sx = stackalloc byte[256];
             byte* sy = stackalloc byte[256];
             bool sxOk = TryUtf8(a1, new Span<byte>(sx, 256));
@@ -279,8 +281,7 @@ namespace ZEngine.Interop
                 {
                     byte* px = sxOk ? sx : fhx;
                     byte* py = syOk ? sy : fhy;
-                    if (key >= 0) n = Api.ServiceK(key, px, py, 0f, null, pb, cap);
-                    else fixed (byte* ps = s) n = Api.EngineCall(ps, px, py, 0f, null, pb, cap);
+                    n = Api.ServiceK(key, px, py, 0f, null, pb, cap);
                 }
                 if (n == 0) return "";
                 if (n <= cap || cap >= (64 << 20))
@@ -295,14 +296,14 @@ namespace ZEngine.Interop
 
         // Reads a file from disk, falling back to the engine's mounted game.pak VFS when running from a packed build.
         internal static bool VfsFileExists(string path)
-            => System.IO.File.Exists(path) || ((Api.ServiceK != null || Api.EngineCall != null) && Service("fs.exists", path));
+            => System.IO.File.Exists(path) || (Api.ServiceK != null && Service("fs.exists", path));
 
         internal static string? VfsReadText(string path)
         {
             if (System.IO.File.Exists(path)) return System.IO.File.ReadAllText(path);
-            if (Api.ServiceK == null && Api.EngineCall == null) return null;
-            int key = Api.ServiceK != null ? ServiceKey("fs.readText") : -1;
-            byte[]? s = key < 0 ? Id("fs.readText") : null;
+            if (Api.ServiceK == null) return null;
+            int key = ServiceKey("fs.readText");
+            if (key < 0) return null;
             byte* sx = stackalloc byte[512];
             bool sxOk = TryUtf8(path, new Span<byte>(sx, 512));
             byte[]? hx = sxOk ? null : Utf8(path);
@@ -317,8 +318,7 @@ namespace ZEngine.Interop
                 fixed (byte* pb = buf)
                 {
                     byte* px = sxOk ? sx : fhx;
-                    if (key >= 0) n = Api.ServiceK(key, px, &zero, 0f, null, pb, cap);
-                    else fixed (byte* ps = s) n = Api.EngineCall(ps, px, &zero, 0f, null, pb, cap);
+                    n = Api.ServiceK(key, px, &zero, 0f, null, pb, cap);
                 }
                 if (n == 0) return null;
                 if (n <= cap || cap >= (64 << 20))
@@ -334,43 +334,36 @@ namespace ZEngine.Interop
         internal static byte[]? VfsReadBytes(string path)
         {
             if (System.IO.File.Exists(path)) return System.IO.File.ReadAllBytes(path);
-            if (Api.BinaryOp != null)
+            if (Api.AllocReply == null || Api.FreeBuf == null) return null;
+            byte* ptr = null;
+            int cap = 0;
+            byte* sx = stackalloc byte[512];
+            int len;
+            if (TryUtf8(path, new Span<byte>(sx, 512)))
+                len = Api.AllocReply(1, sx, null, null, &ptr, &cap);
+            else
+                fixed (byte* px = Utf8(path))
+                    len = Api.AllocReply(1, px, null, null, &ptr, &cap);
+            if (len < 0)
             {
-                byte[] scratch = s_largeReply ??= new byte[4096];
-                byte* sx = stackalloc byte[512];
-                int len;
-                if (TryUtf8(path, new Span<byte>(sx, 512)))
-                {
-                    fixed (byte* pb = scratch)
-                        len = Api.BinaryOp(0, sx, null, null, 0, pb, scratch.Length);
-                }
-                else
-                {
-                    fixed (byte* px = Utf8(path))
-                    fixed (byte* pb = scratch)
-                        len = Api.BinaryOp(0, px, null, null, 0, pb, scratch.Length);
-                }
-                if (len < 0) return null;
-                if (len == 0) return Array.Empty<byte>();
+                if (ptr != null) Api.FreeBuf(ptr, 0, cap);
+                return null;
+            }
+            if (len == 0)
+            {
+                if (ptr != null) Api.FreeBuf(ptr, 0, cap);
+                return Array.Empty<byte>();
+            }
+            try
+            {
                 byte[] result = GC.AllocateUninitializedArray<byte>(len);
-                if (len <= scratch.Length)
-                {
-                    Buffer.BlockCopy(scratch, 0, result, 0, len);
-                }
-                else
-                {
-                    fixed (byte* dst = result)
-                    {
-                        if (Api.BinaryOp(10, null, null, null, 0, dst, len) != len)
-                            return null;
-                    }
-                }
+                new ReadOnlySpan<byte>(ptr, len).CopyTo(result);
                 return result;
             }
-            if (Api.ServiceK == null && Api.EngineCall == null) return null;
-            string b64 = ServiceStringLarge("fs.readBase64", path);
-            if (b64.Length == 0) return null;
-            return Convert.FromBase64String(b64);
+            finally
+            {
+                if (ptr != null) Api.FreeBuf(ptr, len, cap);
+            }
         }
 
         internal static float3 GetVec3(uint comp, string name)
