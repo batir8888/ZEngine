@@ -833,61 +833,60 @@ pub(super) fn upload_runtime_mesh(
         u32::from_le_bytes(b)
     };
     let mut off = 0usize;
-    let mut vertices = Vec::with_capacity(vcount);
+    let mut mesh = e.db().borrow_mut().runtime_mesh_storage(vcount, icount);
+    mesh.name.push_str(if mesh_name.is_empty() { "RuntimeMesh" } else { mesh_name });
+    let vertices = &mut mesh.vertices;
+    vertices.reserve(vcount);
     for _ in 0..vcount {
         let x = read_f32(&mut off);
         let y = read_f32(&mut off);
         let z = read_f32(&mut off);
         vertices.push(zengine_assets::Vertex {
             position: zengine_math::Vec3::new(x, y, z),
-            normal: zengine_math::Vec3::UP,
+            normal: Vec3::ZERO,
             uv: zengine_math::Vec2::new(0.0, 0.0),
         });
     }
     if has_n {
-        for vtx in &mut vertices {
+        for vtx in vertices.iter_mut() {
             vtx.normal = zengine_math::Vec3::new(read_f32(&mut off), read_f32(&mut off), read_f32(&mut off));
         }
     }
     if has_uv {
-        for vtx in &mut vertices {
+        for vtx in vertices.iter_mut() {
             vtx.uv = zengine_math::Vec2::new(read_f32(&mut off), read_f32(&mut off));
         }
     }
-    let mut uv1 = Vec::new();
     if has_uv2 {
+        let uv1 = &mut mesh.uv1;
         uv1.reserve(vcount);
         for _ in 0..vcount {
             uv1.push(zengine_math::Vec2::new(read_f32(&mut off), read_f32(&mut off)));
         }
     }
-    let mut indices = Vec::with_capacity(icount);
+    let indices = &mut mesh.indices;
+    indices.reserve(icount);
     for _ in 0..icount {
-        indices.push(read_u32(&mut off));
+        let index = read_u32(&mut off);
+        if index as usize >= vcount {
+            return None;
+        }
+        indices.push(index);
     }
     if !has_n {
-        let mut acc = vec![zengine_math::Vec3::ZERO; vcount];
         for tri in indices.as_chunks::<3>().0 {
-            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            if a < vcount && b < vcount && c < vcount {
-                let fnrm =
-                    (vertices[b].position - vertices[a].position).cross(vertices[c].position - vertices[a].position);
-                acc[a] += fnrm;
-                acc[b] += fnrm;
-                acc[c] += fnrm;
-            }
+            let [a, b, c] = tri.map(|i| i as usize);
+            let normal =
+                (vertices[b].position - vertices[a].position).cross(vertices[c].position - vertices[a].position);
+            vertices[a].normal += normal;
+            vertices[b].normal += normal;
+            vertices[c].normal += normal;
         }
-        for (vtx, n) in vertices.iter_mut().zip(acc) {
-            vtx.normal = if n.dot(n) > 1e-12 { n.normalize() } else { zengine_math::Vec3::UP };
+        for vtx in vertices {
+            let n = vtx.normal;
+            vtx.normal = if n.dot(n) > 1e-12 { n.normalize() } else { Vec3::UP };
         }
     }
-    let mut mesh = zengine_assets::Mesh {
-        name: if mesh_name.is_empty() { "RuntimeMesh".into() } else { mesh_name.to_owned() },
-        vertices,
-        indices,
-        uv1,
-        ..Default::default()
-    };
     mesh.recalculate_bounds();
     let key = if existing.starts_with("mesh:") {
         existing.to_owned()

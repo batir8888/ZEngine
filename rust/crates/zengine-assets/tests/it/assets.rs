@@ -547,6 +547,80 @@ fn sync_render_mirror_copies_assets_and_respects_invalidation() {
 }
 
 #[test]
+fn runtime_mesh_replacements_keep_bindings_and_update_the_mirror() {
+    let mut db = AssetDatabase::new();
+    let mut mirror = AssetDatabase::new();
+    db.register_transient_mesh("rolling", Some(Arc::new(Mesh::default())));
+    db.register_transient_mesh("still", Some(Arc::new(Mesh::default())));
+    db.sync_render_mirror(&mut mirror);
+    let binding = db.binding_epoch();
+    let epoch = db.resolve_epoch();
+    let old = mirror.load_mesh("rolling").unwrap();
+    let still = mirror.load_mesh("still").unwrap();
+    let next = Arc::new(Mesh::default());
+    db.register_transient_mesh("rolling", Some(next.clone()));
+    assert_eq!(db.binding_epoch(), binding);
+    assert_ne!(db.resolve_epoch(), epoch);
+    assert!(Arc::ptr_eq(&mirror.load_mesh("rolling").unwrap(), &old));
+    db.sync_render_mirror(&mut mirror);
+    assert!(Arc::ptr_eq(&mirror.load_mesh("rolling").unwrap(), &next));
+    assert!(Arc::ptr_eq(&mirror.load_mesh("still").unwrap(), &still));
+    assert_eq!(db.resolve_epoch(), mirror.resolve_epoch());
+    db.register_transient_mesh("rolling", None);
+    assert_ne!(db.binding_epoch(), binding);
+    db.sync_render_mirror(&mut mirror);
+    assert!(mirror.transient_mesh_revision("rolling").is_none());
+}
+
+#[test]
+fn procedural_storage_waits_for_the_last_reader_and_keeps_gpu_ids_distinct() {
+    let mut db = AssetDatabase::new();
+    let mut mirror = AssetDatabase::new();
+    let name = "mesh:runtime";
+    let mut mesh = Mesh { vertices: vec![Vertex::default(); 64], indices: vec![3; 96], ..Mesh::default() };
+    mesh.uv1.resize(64, Default::default());
+    let addr = mesh.vertices.as_ptr();
+    db.register_transient_mesh(name, Some(Arc::new(mesh)));
+    db.sync_render_mirror(&mut mirror);
+    let reader = mirror.load_mesh(name).unwrap();
+    let weak = Arc::downgrade(&reader);
+    db.register_transient_mesh(name, Some(Arc::new(Mesh::default())));
+    assert_eq!(db.runtime_mesh_storage(64, 96).vertices.capacity(), 0);
+    db.sync_render_mirror(&mut mirror);
+    assert_eq!(db.runtime_mesh_storage(64, 96).vertices.capacity(), 0);
+    assert_eq!(reader.vertices.len(), 64);
+    drop(reader);
+    let spare = db.runtime_mesh_storage(64, 96);
+    assert_eq!(spare.vertices.as_ptr(), addr);
+    assert!(spare.vertices.is_empty() && spare.indices.is_empty() && spare.uv1.is_empty());
+    assert!(weak.upgrade().is_none());
+    db.register_transient_mesh(name, Some(Arc::new(spare)));
+    db.register_transient_mesh(name, Some(Arc::new(Mesh::default())));
+    db.clear_transient_meshes();
+    assert_eq!(db.runtime_mesh_storage(64, 96).vertices.capacity(), 0);
+}
+
+#[test]
+fn transient_texture_replacements_invalidate_sprite_aliases_on_both_threads() {
+    let mut db = AssetDatabase::new();
+    let mut mirror = AssetDatabase::new();
+    for i in [1, 2] {
+        let texture = Arc::new(Texture { width: i, ..Default::default() });
+        let before = db.binding_epoch();
+        db.register_transient_texture("sheet", Some(texture.clone()));
+        assert_ne!(db.binding_epoch(), before);
+        db.sync_render_mirror(&mut mirror);
+        for db in [&mut db, &mut mirror] {
+            assert!(Arc::ptr_eq(&db.load_texture("sheet#left").unwrap(), &texture));
+        }
+    }
+    db.clear_transient_textures();
+    db.sync_render_mirror(&mut mirror);
+    assert!(db.cached_texture("sheet#left").is_none());
+    assert!(mirror.cached_texture("sheet#left").is_none());
+}
+
+#[test]
 fn targeted_refresh_lru_eviction_async_loads_and_sub_ref_cache() {
     let (dir, mut db) = project();
     let root = dir.path();

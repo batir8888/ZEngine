@@ -100,8 +100,10 @@ pub struct AssetDatabase {
     by_path: FastMap<String, usize>,
     version: u64,
     cache_generation: u64,
-    /// Bumped when an in-memory (transient) material is registered or removed.
+    /// Transient bindings and changes to the set of runtime mesh names.
     transient_version: u64,
+    /// Replacing vertex data need not flush material, texture or canvas caches.
+    mesh_revision: u64,
     mounts: Vec<(String, PathBuf)>,
     force_rescan: bool,
     /// GUIDs read from .meta files, by meta path; re-read only when the file's write time changes.
@@ -130,7 +132,9 @@ pub struct AssetDatabase {
     bg_in_flight_meshes: FastMap<String, u64>,
     transient_materials: FastMap<String, Arc<Material>>,
     transient_textures: FastMap<String, Arc<Texture>>,
-    transient_meshes: FastMap<String, Arc<Mesh>>,
+    transient_meshes: FastMap<String, (Arc<Mesh>, u64)>,
+    /// Retired runtime uploads. Readers on the render thread or in a probe job may still own a snapshot.
+    retired_meshes: Vec<Arc<Mesh>>,
     pub(crate) prefab_cache: HashMap<String, PrefabEntry>,
     pub(crate) resolved_prefab_cache: HashMap<String, PrefabEntry>,
     pub(crate) prefab: PrefabState,
@@ -268,6 +272,7 @@ impl AssetDatabase {
             version: 0,
             cache_generation: 0,
             transient_version: 0,
+            mesh_revision: 0,
             mounts: Vec::new(),
             force_rescan: false,
             meta_guids: HashMap::new(),
@@ -294,6 +299,7 @@ impl AssetDatabase {
             transient_materials: FastMap::default(),
             transient_textures: FastMap::default(),
             transient_meshes: FastMap::default(),
+            retired_meshes: Vec::new(),
             prefab_cache: HashMap::new(),
             resolved_prefab_cache: HashMap::new(),
             prefab: PrefabState::default(),
@@ -685,7 +691,21 @@ impl AssetDatabase {
     /// different for the same reference (cache invalidation, reimport, database changes, transient materials):
     /// callers that keep resolved handles across frames compare it to know when to look them up again.
     pub fn resolve_epoch(&self) -> u64 {
+        self.binding_epoch().wrapping_add(self.mesh_revision)
+    }
+
+    /// Asset bindings, excluding geometry updates to already registered runtime meshes.
+    pub fn binding_epoch(&self) -> u64 {
         self.cache_generation.wrapping_add(self.version).wrapping_add(self.transient_version)
+    }
+
+    /// Current runtime geometry revision and the last replacement of a particular mesh.
+    pub fn mesh_revision(&self) -> u64 {
+        self.mesh_revision
+    }
+
+    pub fn transient_mesh_revision(&self, name: &str) -> Option<u64> {
+        self.transient_meshes.get(name).map(|(_, revision)| *revision)
     }
 
     /// Reference string (`"<guid>"`) of a project path; empty when unknown.
@@ -1173,29 +1193,98 @@ impl AssetDatabase {
     /// In-memory textures (render textures made by scripts), looked up before files; `None` removes one.
     pub fn register_transient_texture(&mut self, r: &str, t: Option<Arc<Texture>>) {
         match t {
-            Some(t) => self.transient_textures.insert(r.to_owned(), t),
-            None => self.transient_textures.remove(r),
-        };
+            Some(t) => {
+                if self.transient_textures.get(r).is_some_and(|old| Arc::ptr_eq(old, &t)) {
+                    return;
+                }
+                self.transient_textures.insert(r.to_owned(), t);
+            }
+            None if self.transient_textures.remove(r).is_none() => return,
+            None => {}
+        }
+        self.remove_texture_cache_prefix(r, None);
+        self.transient_version += 1;
     }
 
     /// Forgets every in-memory texture (the end of play mode).
     pub fn clear_transient_textures(&mut self) {
-        self.transient_textures.clear();
+        if !self.transient_textures.is_empty() {
+            for name in std::mem::take(&mut self.transient_textures).keys() {
+                self.remove_texture_cache_prefix(name, None);
+            }
+            self.transient_version += 1;
+        }
+    }
+
+    /// Get empty vertex and index storage for a procedural mesh. Unwrapping drops the old Arc identity
+    /// so GPU caches keyed by weak references cannot confuse the two versions.
+    pub fn runtime_mesh_storage(&mut self, vertex_count: usize, index_count: usize) -> Mesh {
+        let best =
+            self.retired_meshes.iter().enumerate().filter(|(_, m)| Arc::strong_count(m) == 1).min_by_key(|(_, m)| {
+                let v = m.vertices.capacity();
+                let i = m.indices.capacity();
+                (v < vertex_count || i < index_count, v.abs_diff(vertex_count) * 8 + i.abs_diff(index_count))
+            });
+        if let Some((index, _)) = best
+            && let Ok(mut mesh) = Arc::try_unwrap(self.retired_meshes.swap_remove(index))
+        {
+            mesh.name.clear();
+            mesh.vertices.clear();
+            mesh.indices.clear();
+            mesh.uv1.clear();
+            mesh.bounds = Default::default();
+            return mesh;
+        }
+        Mesh::default()
     }
 
     /// In-memory meshes built at runtime from C# (`ZEngine.Mesh.UploadMeshData`), looked up before files;
     /// `None` removes one.
     pub fn register_transient_mesh(&mut self, r: &str, m: Option<Arc<Mesh>>) {
         match m {
-            Some(m) => self.transient_meshes.insert(r.to_owned(), m),
-            None => self.transient_meshes.remove(r),
-        };
+            Some(m) => {
+                if let Some((old, revision)) = self.transient_meshes.get_mut(r) {
+                    if !Arc::ptr_eq(old, &m) {
+                        self.mesh_revision += 1;
+                        let retired = std::mem::replace(old, m);
+                        *revision = self.mesh_revision;
+                        // Limit retained payloads to 8 x 512 KiB. Only simple procedural meshes
+                        // can donate their buffers. Imported or skinned meshes may own other streams.
+                        if r.starts_with("mesh:")
+                            && retired.sub_meshes.capacity() == 0
+                            && retired.skin.capacity() == 0
+                            && retired.bind_poses.capacity() == 0
+                            && retired.extra_uvs.is_empty()
+                            && retired.blend_shapes.capacity() == 0
+                            && retired.tangents.capacity() == 0
+                            && retired.material_uv_set.is_none()
+                            && retired.vertices.capacity() * size_of::<crate::Vertex>()
+                                + retired.indices.capacity() * size_of::<u32>()
+                                + retired.uv1.capacity() * size_of::<zengine_math::Vec2>()
+                                + retired.name.capacity()
+                                <= 512 * 1024
+                        {
+                            if self.retired_meshes.len() == 8 {
+                                self.retired_meshes.remove(0);
+                            }
+                            self.retired_meshes.push(retired);
+                        }
+                    }
+                    return;
+                }
+                self.transient_meshes.insert(r.to_owned(), (m, self.mesh_revision));
+            }
+            None if self.transient_meshes.remove(r).is_none() => return,
+            None if self.transient_meshes.is_empty() => self.retired_meshes.clear(),
+            None => {}
+        }
         self.remove_mesh_cache_key(r);
         self.transient_version += 1;
     }
 
     /// Forgets every in-memory runtime mesh (the end of play mode).
     pub fn clear_transient_meshes(&mut self) {
+        self.retired_meshes.clear();
         if !self.transient_meshes.is_empty() {
             let keys: Vec<String> = self.transient_meshes.keys().cloned().collect();
             for k in &keys {
@@ -1223,7 +1312,7 @@ impl AssetDatabase {
         if !self.bg_in_flight_meshes.is_empty() {
             self.poll_background_loads();
         }
-        if let Some(m) = self.transient_meshes.get(r) {
+        if let Some((m, _)) = self.transient_meshes.get(r) {
             return Some(m.clone());
         }
         if let Some(m) = self.mesh_cache.get(r) {
@@ -2486,10 +2575,32 @@ impl AssetDatabase {
         }
         if transient_changed {
             mirror.transient_materials = self.transient_materials.clone();
+            // A cached sprite sub-reference may still refer to the old texture.
+            let old = std::mem::take(&mut mirror.transient_textures);
+            for (name, texture) in &old {
+                if self.transient_textures.get(name).is_none_or(|t| !Arc::ptr_eq(texture, t)) {
+                    mirror.remove_texture_cache_prefix(name, None);
+                }
+            }
+            for name in self.transient_textures.keys() {
+                if !old.contains_key(name) {
+                    mirror.remove_texture_cache_prefix(name, None);
+                }
+            }
             mirror.transient_textures = self.transient_textures.clone();
             mirror.transient_meshes = self.transient_meshes.clone();
             mirror.transient_version = self.transient_version;
+        } else if mirror.mesh_revision != self.mesh_revision {
+            // Membership is unchanged. Keep names and unchanged handles in the render mirror.
+            for (name, entry) in &self.transient_meshes {
+                if entry.1 > mirror.mesh_revision
+                    && let Some(slot) = mirror.transient_meshes.get_mut(name)
+                {
+                    slot.clone_from(entry);
+                }
+            }
         }
+        mirror.mesh_revision = self.mesh_revision;
         if gen_changed {
             mirror.mesh_cache.clear();
             mirror.texture_cache.clear();

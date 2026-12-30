@@ -85,12 +85,15 @@ impl Mesh {
     /// Computes orthogonalized per-vertex tangents (`xyz` along +U, `w` handedness `±1` for +V bitangent) from
     /// triangle positions, normals and UVs. Mirrors `PerturbNormal`'s OpenGL (+Y up, v-down) convention.
     pub fn compute_tangents(&self) -> Vec<[f32; 4]> {
+        self.tangent_iter(&mut Vec::new()).collect()
+    }
+
+    /// Like `compute_tangents`, with reusable accumulation storage. Consumers can pack directly into
+    /// an interleaved stream without allocating a separate array for the final tangents.
+    pub fn tangent_iter<'a>(&'a self, accum: &'a mut Vec<[Vec3; 2]>) -> impl ExactSizeIterator<Item = [f32; 4]> + 'a {
         let nv = self.vertices.len();
-        if nv == 0 {
-            return Vec::new();
-        }
-        let mut tan1 = vec![Vec3::ZERO; nv];
-        let mut tan2 = vec![Vec3::ZERO; nv];
+        accum.clear();
+        accum.resize(nv, [Vec3::ZERO; 2]);
         for tri in self.indices.as_chunks::<3>().0 {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             if i0 >= nv || i1 >= nv || i2 >= nv {
@@ -112,26 +115,24 @@ impl Mesh {
             let t = (e1 * dv2 - e2 * dv1) * s;
             let b = (e2 * du1 - e1 * du2) * s;
             for idx in [i0, i1, i2] {
-                tan1[idx] += t;
-                tan2[idx] += b;
+                accum[idx][0] += t;
+                accum[idx][1] += b;
             }
         }
-        let mut out = Vec::with_capacity(nv);
-        for i in 0..nv {
-            let n_raw = self.vertices[i].normal;
+        self.vertices.iter().zip(accum.iter()).map(|(vertex, &[tangent, bitangent])| {
+            let n_raw = vertex.normal;
             let n = if n_raw.dot(n_raw) > 1e-12 { n_raw.normalize() } else { Vec3::UP };
-            let t_raw = tan1[i] - n * n.dot(tan1[i]);
+            let t_raw = tangent - n * n.dot(tangent);
             let (t, w) = if t_raw.dot(t_raw) > 1e-12 {
                 let t = t_raw.normalize();
-                let w = if n.cross(t).dot(tan2[i]) < 0.0 { -1.0 } else { 1.0 };
+                let w = if n.cross(t).dot(bitangent) < 0.0 { -1.0 } else { 1.0 };
                 (t, w)
             } else {
                 let ref_axis = if n.y.abs() < 0.99 { Vec3::UP } else { Vec3::RIGHT };
                 (ref_axis.cross(n).normalize(), 1.0)
             };
-            out.push([t.x, t.y, t.z, w]);
-        }
-        out
+            [t.x, t.y, t.z, w]
+        })
     }
 
     /// Rebuilds the per-vertex data in a new order: new vertex `i` is old vertex `order[i]` (vertices may repeat
