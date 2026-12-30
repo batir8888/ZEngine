@@ -103,6 +103,39 @@ pub(super) struct SpriteRun<B: OwnBackend> {
 
 type ParticleRun = (Option<View>, bool, u32, u32, Option<FrameEvent>);
 
+/// Keep reusable arrays separate from frame data. In particular no texture or tilemap
+/// buffer references are kept by the empty arrays between views.
+pub(super) struct OverlayScratch<B: OwnBackend> {
+    pub(super) particle_instances: Vec<crate::cb::ParticleInstance>,
+    lit_verts: Vec<SpriteLitVertex>,
+    lit_items: Vec<LitDrawItem>,
+    lit_runs: Vec<LitRun<B>>,
+    sprite_runs: Vec<SpriteRun<B>>,
+    particle_runs: Vec<ParticleRun>,
+}
+
+impl<B: OwnBackend> Default for OverlayScratch<B> {
+    fn default() -> Self {
+        Self {
+            particle_instances: Vec::new(),
+            lit_verts: Vec::new(),
+            lit_items: Vec::new(),
+            lit_runs: Vec::new(),
+            sprite_runs: Vec::new(),
+            particle_runs: Vec::new(),
+        }
+    }
+}
+
+impl<B: OwnBackend> OverlayScratch<B> {
+    pub(super) fn recycle(&mut self, prepared: PreparedOverlays<B>) {
+        self.lit_verts = cleared(prepared.lit_verts);
+        self.lit_runs = cleared(prepared.lit_runs);
+        self.sprite_runs = cleared(prepared.sprite_runs);
+        self.particle_runs = cleared(prepared.particle_runs);
+    }
+}
+
 /// Prepared 2D sprite, particle billboard, and visual effect batches for the current view.
 pub(super) struct PreparedOverlays<B: OwnBackend> {
     pub(super) lights_2d: Option<Lights2dFrame<View>>,
@@ -126,7 +159,7 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
     lod_hidden: &FastSet<ObjectId>,
     textures: &mut Textures<B>,
     meshes: &mut Cache<Mesh, OwnMesh<B>>,
-    mesh_pool: &mesh_pool::MeshPool<B>,
+    mesh_pool: &mut mesh_pool::MeshPool<B>,
     sprites: &mut crate::renderer::sprite_quads::SpriteQuads,
     tilemap_gpu: &mut TilemapGpuCache<B>,
     effects: &mut super::super::effects::Effects<B>,
@@ -134,20 +167,18 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
     rc2d: &mut super::super::radiance_cascades::RadianceCascades2d<B>,
     target_size: (u32, u32),
     view_proj: &Mat4,
-    particle_instances: &mut Vec<crate::cb::ParticleInstance>,
+    scratch: &mut OverlayScratch<B>,
     point_sampler: B::Sampler,
     clamped_sampler: B::Sampler,
     capturing: bool,
 ) -> Result<PreparedOverlays<B>, String> {
     // The quads of sprites and tilemaps, and what each run of them draws with.
     let sprites_start = std::time::Instant::now();
-    let cam_fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
-    let order = world.draw_2d_order(vp.camera_pos, cam_fwd, vp);
-    sprites.begin_view(db, order.len());
+    sprites.begin_view(db, world.items_2d.len());
     let tm_frame = sprites.tilemap_frame();
     tilemap_gpu.prune(tm_frame);
     let mut cookie_error = None;
-    let lights_2d = if order.is_empty() && world.lights_2d.is_empty() {
+    let lights_2d = if world.items_2d.is_empty() && world.lights_2d.is_empty() {
         None
     } else {
         let cookie = |t: &Arc<Texture>| match upload::<B>(device, textures, t) {
@@ -167,16 +198,26 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
             || hidden.is_some_and(|h| h.contains(&go))
             || (!lod_hidden.is_empty() && lod_hidden.contains(&go))
     };
-    let mut lit = lights_2d.as_ref().map(|l| LitQuads::new(&l.no_self_shadow));
-    sprites.gather(db, world, vp, &order, frustum, sprite_hidden, lit.as_mut(), |chunk_id, ver, bytes| {
+    let mut lit = lights_2d.as_ref().map(|l| {
+        let mut quads = LitQuads::new(&l.no_self_shadow);
+        quads.verts = std::mem::take(&mut scratch.lit_verts);
+        quads.items = std::mem::take(&mut scratch.lit_items);
+        quads
+    });
+    sprites.gather(db, world, vp, frustum, sprite_hidden, lit.as_mut(), |chunk_id, ver, bytes| {
         tilemap_gpu.sync(device, list, chunk_id, ver, tm_frame, bytes)
     })?;
-    let (lit_verts, lit_items) = lit.map_or_else(Default::default, |l| (l.verts, l.items));
+    let (lit_verts, mut lit_items) = lit.map_or_else(
+        || (std::mem::take(&mut scratch.lit_verts), std::mem::take(&mut scratch.lit_items)),
+        |l| (l.verts, l.items),
+    );
     let mut lights_2d = lights_2d.filter(|l| !lit_items.is_empty() || !l.volumetric_verts.is_empty());
-    let mut sprite_runs = Vec::with_capacity(sprites.items.len());
-    let mut lit_runs: Vec<LitRun<B>> = Vec::with_capacity(lit_items.len());
+    let mut sprite_runs = std::mem::take(&mut scratch.sprite_runs);
+    let mut lit_runs = std::mem::take(&mut scratch.lit_runs);
+    sprite_runs.reserve(sprites.items.len());
+    lit_runs.reserve(lit_items.len());
     if let Some(l) = &mut lights_2d {
-        for item in lit_items {
+        for item in lit_items.drain(..) {
             let (buffer, model, first, b) = match item {
                 LitDrawItem::Dynamic { first, batch } => (None, Mat4::IDENTITY, first, batch),
                 LitDrawItem::TileChunk { chunk, world, first, batch } => (tilemap_gpu.get(&chunk), world, first, batch),
@@ -323,8 +364,10 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
 
     // The instances of the particle systems (all in one stream), frustum-culled by system AABB and per particle.
     let particles_start = std::time::Instant::now();
+    scratch.lit_items = cleared(lit_items);
+    let particle_instances = &mut scratch.particle_instances;
     particle_instances.clear();
-    let mut particle_runs = Vec::new();
+    let mut particle_runs = std::mem::take(&mut scratch.particle_runs);
     if vp.particles {
         for entry in &world.particles {
             if sprite_hidden(entry.go, entry.layer) {

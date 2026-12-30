@@ -13,6 +13,7 @@ mod d3d12;
 mod draw_list;
 mod dxil_reflect;
 mod frame_debugger;
+mod isolated;
 mod lighting;
 mod lights2d;
 mod many_lights;

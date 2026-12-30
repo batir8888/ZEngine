@@ -10,14 +10,17 @@
 use super::light_probes::ProbeViews;
 use super::timers::Timers;
 use super::*;
+use crate::capture::cpu_track;
 use crate::renderer::draw_list::{DrawGpu, List};
 use crate::renderer::environment::AutoSky;
+use crate::renderer::own_backend::TlasInstance;
 use crate::renderer::rc_scene::{
-    BOXES, CASCADES, COUNTS, CUTOUT, Gather, PROBES, REACH, RcScene, SIDES, SPACINGS, corner_around, gpu_lights,
-    gpu_sky, left_centre, rt_lights,
+    BOXES, CASCADES, COUNTS, CUTOUT, Gather, GpuLight, ObjectChanges, PROBES, REACH, RcScene, SIDES, SPACINGS,
+    corner_around, gpu_lights, left_centre, rt_lights,
 };
 use crate::rhi::{BufferRange, BufferUsage, Dimension};
 use std::collections::hash_map::Entry;
+use std::time::Instant;
 use zengine_core::{log_info, log_warn};
 use zengine_gi_data::SkyImage;
 use zengine_gi_data::rt::{RtLight, RtObject};
@@ -26,6 +29,7 @@ use zengine_math::f16_bits;
 const MAX_VIEWS: usize = 3;
 const UNUSED_FRAMES: u64 = 300;
 const OBJECTS_EVERY: u32 = 8;
+const MIN_GRID_LIGHTS: usize = 16;
 const GI_BIAS: f32 = 0.5;
 const SLACK: f32 = 2.0;
 const SETTLED_ROUNDS: u32 = 8;
@@ -228,6 +232,7 @@ impl<B: OwnBackend> Kernels<B> {
 
 struct Grown<B: OwnBackend> {
     buffer: Option<B::Buffer>,
+    /// Also used as the initial reservation until the first upload.
     capacity: usize,
     written: usize,
 }
@@ -249,8 +254,9 @@ impl<B: OwnBackend> Grown<B> {
         if self.buffer.is_some() && need <= self.capacity {
             return Ok(false);
         }
-        let capacity = need.next_power_of_two().max(min_cap);
+        let capacity = need.next_power_of_two().max(min_cap).max(self.capacity);
         let bytes = (capacity * std::mem::size_of::<T>()) as u64;
+        let _allocate = zengine_platform::profile!("GI.AllocateBuffer");
         self.buffer = Some(device.create_buffer(bytes, BufferUsage::READ)?);
         self.capacity = capacity;
         self.written = 0;
@@ -399,6 +405,11 @@ struct SceneRays<B: OwnBackend> {
     lights: Grown<B>,
     light_cells: Grown<B>,
     light_grid: [f32; 4],
+    grid_dirty: bool,
+    grid_scratch: super::light_grid::LightLists,
+    light_scratch: Vec<GpuLight>,
+    positions: Vec<[f32; 3]>,
+    tlas_scratch: Vec<TlasInstance<'static, B::AccelStructure>>,
     /// Cached per-mesh hardware BLASes keyed by `(mesh_root, opaque)`.
     blas_cache: FastMap<(u32, bool), Arc<B::AccelStructure>>,
     tlas: Option<Arc<B::AccelStructure>>,
@@ -417,7 +428,7 @@ struct SceneRays<B: OwnBackend> {
     objects_version: u64,
     objects_age: u32,
     last_used: u64,
-    pending: Option<std::sync::mpsc::Receiver<(RcScene, Vec<Aabb>, u64)>>,
+    pending: Option<std::sync::mpsc::Receiver<(RcScene, ObjectChanges, u64)>>,
 }
 
 impl<B: OwnBackend> Default for SceneRays<B> {
@@ -428,10 +439,17 @@ impl<B: OwnBackend> Default for SceneRays<B> {
             tris: Grown::default(),
             tile_info: Grown::default(),
             texels: TexelAtlas::default(),
-            instances: Grown::default(),
+            // Reserve 40 KiB for a changing set of small meshes. Crossing 128 instances
+            // during play used to force a new committed buffer on the render thread.
+            instances: Grown { capacity: 256, ..Default::default() },
             lights: Grown::default(),
             light_cells: Grown::default(),
             light_grid: [0.; 4],
+            grid_dirty: true,
+            grid_scratch: Default::default(),
+            light_scratch: Vec::new(),
+            positions: Vec::new(),
+            tlas_scratch: Vec::new(),
             blas_cache: FastMap::default(),
             tlas: None,
             tlas_placed: 0,
@@ -454,29 +472,74 @@ impl<B: OwnBackend> Default for SceneRays<B> {
     }
 }
 
+/// Only position, radius and the directional/local distinction affect the spatial lists.
+/// Below the threshold the shader reads a single sentinel, even when the light count changes.
+fn sync_lights(stored: &mut Vec<RtLight>, lights: impl ExactSizeIterator<Item = RtLight>) -> (bool, bool) {
+    let n = lights.len();
+    let mut changed = n != stored.len();
+    let mut grid = changed && n.max(stored.len()) >= MIN_GRID_LIGHTS;
+    stored.truncate(n);
+    for (i, light) in lights.enumerate() {
+        if let Some(old) = stored.get_mut(i) {
+            if *old != light {
+                changed = true;
+                grid |= n >= MIN_GRID_LIGHTS
+                    && ((light.kind == 0) != (old.kind == 0)
+                        || (light.kind != 0 && (light.position != old.position || light.range != old.range)));
+                *old = light;
+            }
+        } else {
+            stored.push(light);
+        }
+    }
+    (changed, grid)
+}
+
 impl<B: OwnBackend> SceneRays<B> {
-    fn set_objects_with_proxies(&mut self, objects: Vec<RtObject>, proxy_ids: FastSet<u64>) -> Vec<Aabb> {
+    fn objects_due(&self, version: u64, draws_len: usize) -> bool {
+        self.pending.is_none()
+            && self.objects_version != version
+            && self.objects_age.saturating_add(1) >= OBJECTS_EVERY.max(draws_len as u32 / 1000)
+    }
+
+    fn begin_update(&mut self, version: u64, draws_len: usize) -> Result<(bool, Option<ObjectChanges>), String> {
+        // Decide before receiving, just as needs_scene_objects does. Even if the worker took
+        // longer than the interval, publish its result before lending the scene to another job.
+        let due = self.objects_due(version, draws_len);
+        self.objects_age = self.objects_age.saturating_add(1);
+        let Some(rx) = &self.pending else { return Ok((due, None)) };
+        match rx.try_recv() {
+            Ok((data, boxes, version)) => {
+                self.data = data;
+                self.objects_version = version;
+                self.pending = None;
+                Ok((false, Some(boxes)))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok((false, None)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("probe scene update worker disconnected".into()),
+        }
+    }
+
+    fn set_objects_with_proxies(&mut self, objects: Vec<RtObject>, proxy_ids: FastSet<u64>) -> ObjectChanges {
         self.data.set_objects_with_proxies(objects, proxy_ids)
     }
 
-    fn set_light(&mut self, lights: Vec<RtLight>, sky: &Arc<SkyImage>) -> (bool, bool) {
+    fn set_light(&mut self, lights: &[LightInfo], sky: &Arc<SkyImage>) -> (bool, bool) {
         let new_sky = self.sky_image.as_ref().is_none_or(|s| !Arc::ptr_eq(s, sky));
-        let new_lights = self.light_list != lights;
+        let (new_lights, grid_changed) = sync_lights(&mut self.light_list, rt_lights(lights));
+        self.grid_dirty |= grid_changed;
         if new_sky {
             self.sky_image = Some(sky.clone());
             self.ambient = sky.ambient;
-            let s = gpu_sky(sky);
-            let n = s.len().min(SKY_TEXELS);
             self.sky_texels.fill([0.0; 4]);
-            self.sky_texels[..n].copy_from_slice(&s[..n]);
+            for (dst, &[r, g, b]) in self.sky_texels.iter_mut().zip(sky.coarse()) {
+                *dst = [r, g, b, 0.];
+            }
             self.sky_dirty = true;
-        }
-        if new_lights {
-            self.light_list = lights;
         }
         let renew = new_sky || (new_lights && lights_significantly_changed(&self.renewed_lights, &self.light_list));
         if renew {
-            self.renewed_lights = self.light_list.clone();
+            self.renewed_lights.clone_from(&self.light_list);
         }
         (new_lights, renew)
     }
@@ -485,12 +548,15 @@ impl<B: OwnBackend> SceneRays<B> {
         use crate::renderer::rc_scene::{GpuNode, GpuTri};
         if self.pending.is_some() {
             if self.sky_dirty && self.texels.view.is_some() {
+                let start = Instant::now();
                 self.texels.upload_sky(list, &self.sky_texels)?;
                 self.sky_dirty = false;
+                cpu_track("CPU.Probes.Upload.Textures", start);
             }
             return Ok(());
         }
         let d = &mut self.data;
+        let buffers = Instant::now();
         // A recycled root can describe entirely different geometry, even with the same opacity.
         // Submitted TLASes retain their own references until the GPU has finished with them.
         for root in d.retired_roots.drain(..) {
@@ -535,10 +601,15 @@ impl<B: OwnBackend> SceneRays<B> {
         self.tris.write_at(list, start_t, &d.tris[start_t..])?;
         self.tris.written = d.tris.len();
         self.tile_info.upload(device, list, &d.tile_info, from_ti)?;
+        if rebuilt || top_changed || from_n < d.nodes.len() || from_t < d.tris.len() || from_ti < d.tile_info.len() {
+            cpu_track("CPU.Probes.Upload.Buffers", buffers);
+        }
 
+        let textures = Instant::now();
         let total_texels = SKY_TEXELS + d.texels.len();
         let grown_tx = self.texels.ensure_rows(device, total_texels)?;
-        if grown_tx || rebuilt || self.sky_dirty {
+        let sky = grown_tx || rebuilt || self.sky_dirty;
+        if sky {
             self.texels.upload_sky(list, &self.sky_texels)?;
             self.sky_dirty = false;
         }
@@ -546,31 +617,41 @@ impl<B: OwnBackend> SceneRays<B> {
         if from_tx < d.texels.len() {
             self.texels.upload_tiles(list, &d.texels, from_tx)?;
         }
+        if sky || from_tx < d.texels.len() {
+            cpu_track("CPU.Probes.Upload.Textures", textures);
+        }
         self.texels.written = d.texels.len();
         self.pools = d.pools;
 
         if self.placed != d.placed || self.instances.buffer.is_none() {
+            let start = Instant::now();
             self.instances.upload(device, list, &d.instances, 0)?;
             self.placed = d.placed;
+            cpu_track("CPU.Probes.Upload.Instances", start);
         }
-        if want_tlas
-            && !self.tlas_failed
-            && !d.instances.is_empty()
-            && (self.tlas.is_none() || self.tlas_placed != d.placed)
-        {
+        if d.instances.is_empty() {
+            self.tlas = None;
+            self.tlas_placed = 0;
+        } else if want_tlas && !self.tlas_failed && (self.tlas.is_none() || self.tlas_placed != d.placed) {
             let build = (|| -> Result<Arc<B::AccelStructure>, String> {
-                type TlasInstance<'a, B> = (&'a Arc<<B as OwnBackend>::AccelStructure>, [f32; 12], u32, u8);
+                let start = Instant::now();
                 for inst in &d.instances {
                     let opaque = (inst.flags & CUTOUT) == 0;
                     let key = (inst.root, opaque);
                     if let std::collections::hash_map::Entry::Vacant(e) = self.blas_cache.entry(key)
-                        && let Some((positions, indices)) = d.mesh_blas_geometry(inst.root)
+                        && let Some(indices) = d.mesh_blas_geometry(inst.root, &mut self.positions)
                     {
-                        let blas = list.build_blas_ex(&positions, indices, opaque)?;
+                        let blas = list.build_blas_ex(&self.positions, indices, opaque)?;
                         e.insert(blas);
                     }
                 }
-                let mut placed_insts: Vec<TlasInstance<'_, B>> = Vec::with_capacity(d.instances.len());
+                if self.positions.capacity() > 262_144 {
+                    self.positions = Vec::new();
+                }
+                cpu_track("CPU.Probes.Upload.BLAS", start);
+                let start = Instant::now();
+                let mut placed_insts: Vec<TlasInstance<'_, B::AccelStructure>> = std::mem::take(&mut self.tlas_scratch);
+                placed_insts.reserve(d.instances.len());
                 for (idx, inst) in d.instances.iter().enumerate() {
                     let opaque = (inst.flags & CUTOUT) == 0;
                     if let Some(blas) = self.blas_cache.get(&(inst.root, opaque)) {
@@ -578,7 +659,10 @@ impl<B: OwnBackend> SceneRays<B> {
                         placed_insts.push((blas, d.world_3x4[idx], (idx as u32) & 0xFF_FFFF, mask));
                     }
                 }
-                list.build_tlas(&placed_insts)
+                let result = list.build_tlas(&placed_insts);
+                self.tlas_scratch = cleared(placed_insts);
+                cpu_track("CPU.Probes.Upload.TLAS", start);
+                result
             })();
             match build {
                 Ok(tlas) => {
@@ -596,10 +680,15 @@ impl<B: OwnBackend> SceneRays<B> {
     }
 
     fn upload_light(&mut self, device: &B::Device, list: &mut B::CommandList) -> Result<(), String> {
-        let (grid, cells) = light_grid(&self.light_list);
-        self.light_cells.upload(device, list, &cells, 0)?;
-        self.light_grid = grid;
-        self.lights.upload(device, list, &gpu_lights(&self.light_list), 0)?;
+        if self.grid_dirty || self.light_cells.buffer.is_none() {
+            let grid = light_grid(&self.light_list, &mut self.grid_scratch);
+            self.light_cells.upload(device, list, &self.grid_scratch.words, 0)?;
+            self.light_grid = grid;
+            self.grid_dirty = false;
+        }
+        self.light_scratch.clear();
+        self.light_scratch.extend(gpu_lights(&self.light_list));
+        self.lights.upload(device, list, &self.light_scratch, 0)?;
         Ok(())
     }
 
@@ -620,24 +709,25 @@ impl<B: OwnBackend> SceneRays<B> {
 
 // World-space, independent of the camera frustum. Clamp edge cells on both CPU and
 // GPU so a ray outside the grid can still see the falloff of an edge light.
-fn light_grid(lights: &[RtLight]) -> ([f32; 4], Vec<u32>) {
-    use super::light_grid::{LightRange, pack};
+fn light_grid(lights: &[RtLight], grid: &mut super::light_grid::LightLists) -> [f32; 4] {
+    use super::light_grid::LightRange;
     const SIDE: usize = 12;
-    let fallback = || ([0.; 4], vec![0]);
-    if lights.len() < 16 {
-        return fallback();
+    grid.words.clear();
+    grid.words.push(0);
+    if lights.len() < MIN_GRID_LIGHTS {
+        return [0.; 4];
     }
     let mut bounds = zengine_math::Aabb::default();
     for l in lights.iter().filter(|l| l.kind != 0) {
         bounds.encapsulate_point(l.position);
     }
     if !bounds.is_valid() {
-        return fallback();
+        return [0.; 4];
     }
     let span = bounds.max - bounds.min;
     let size = span.x.max(span.y).max(span.z);
     if !size.is_finite() || size < 0.001 {
-        return fallback();
+        return [0.; 4];
     }
     let inv = SIDE as f32 / size;
     let origin = bounds.center() - Vec3::ONE * (size * 0.5);
@@ -645,7 +735,9 @@ fn light_grid(lights: &[RtLight]) -> ([f32; 4], Vec<u32>) {
         let v = (p - origin) * inv;
         [v.x, v.y, v.z].map(|x| (x.floor() as usize).min(SIDE - 1))
     };
-    let mut ranges = Vec::with_capacity(lights.len());
+    let ranges = &mut grid.ranges;
+    ranges.clear();
+    ranges.reserve(lights.len());
     for (i, l) in lights.iter().enumerate() {
         let delta = Vec3::ONE * (l.range.max(0.001) + size * 1e-5);
         let (lo, hi) = (cell(l.position - delta), cell(l.position + delta));
@@ -654,13 +746,39 @@ fn light_grid(lights: &[RtLight]) -> ([f32; 4], Vec<u32>) {
         ranges.push(LightRange { id: i as u32, lo, hi, global });
     }
     if ranges.iter().all(|l| l.global) {
-        return fallback();
+        return [0.; 4];
     }
-    ([origin.x, origin.y, origin.z, inv], pack([SIDE; 3], &ranges))
+    grid.pack([SIDE; 3]);
+    [origin.x, origin.y, origin.z, inv]
 }
 
 fn far_offset(c: usize) -> u32 {
     (1..c).map(|k| PROBES as u32 * SIDES[k] * SIDES[k]).sum()
+}
+
+type Region = ([f32; 4], [f32; 4]);
+
+/// Once the shader limit is exceeded, all pending regions become one. Keep
+/// coalescing any later updates for a view that is not rendered every frame.
+#[derive(Default)]
+struct Renewals {
+    regions: SmallVec<[Region; BOXES]>,
+    merged: bool,
+}
+
+impl Renewals {
+    fn push(&mut self, mut region: Region) {
+        if self.merged || self.regions.len() == BOXES {
+            for (lo, hi) in self.regions.drain(..) {
+                for axis in 0..4 {
+                    region.0[axis] = region.0[axis].min(lo[axis]);
+                    region.1[axis] = region.1[axis].max(hi[axis]);
+                }
+            }
+            self.merged = true;
+        }
+        self.regions.push(region);
+    }
 }
 
 struct ViewProbes<B: OwnBackend> {
@@ -673,7 +791,7 @@ struct ViewProbes<B: OwnBackend> {
     rounds: [u32; CASCADES],
     since: [u32; CASCADES],
     cursor: (usize, u32),
-    renew: Vec<([f32; 4], [f32; 4])>,
+    renew: Renewals,
     stale: bool,
     updates: u64,
     rays: u64,
@@ -726,7 +844,7 @@ impl<B: OwnBackend> ViewProbes<B> {
             rounds: [0; CASCADES],
             since: [0; CASCADES],
             cursor: (CASCADES - 1, 0),
-            renew: Vec::new(),
+            renew: Renewals::default(),
             stale: false,
             updates: 0,
             rays: 0,
@@ -746,9 +864,11 @@ impl<B: OwnBackend> ViewProbes<B> {
 
     fn renew_in(&mut self, boxes: Option<&[Aabb]>, rounds: f32) {
         match boxes {
-            Some(b) => self
-                .renew
-                .extend(b.iter().map(|b| ([b.min.x, b.min.y, b.min.z, rounds], [b.max.x, b.max.y, b.max.z, 1.0]))),
+            Some(bounds) => {
+                for b in bounds {
+                    self.renew.push(([b.min.x, b.min.y, b.min.z, rounds], [b.max.x, b.max.y, b.max.z, 1.0]));
+                }
+            }
             None => self.renew.push(([-1e30, -1e30, -1e30, rounds], [1e30, 1e30, 1e30, 0.0])),
         }
         self.since = [0; CASCADES];
@@ -813,21 +933,12 @@ impl<B: OwnBackend> ViewProbes<B> {
             ])
         };
         let all = (CASCADES * PROBES) as u32;
-        if !self.renew.is_empty() {
-            if self.renew.len() > BOXES {
-                let mut lo = [f32::MAX, f32::MAX, f32::MAX, f32::MAX];
-                let mut hi = [f32::MIN; 4];
-                for (l, h) in &self.renew {
-                    (0..3).for_each(|a| (lo[a], hi[a]) = (lo[a].min(l[a]), hi[a].max(h[a])));
-                    (lo[3], hi[3]) = (lo[3].min(l[3]), hi[3].max(h[3]));
-                }
-                self.renew = vec![(lo, hi)];
+        if !self.renew.regions.is_empty() {
+            let changes = std::mem::take(&mut self.renew);
+            p.boxes = changes.regions.len() as u32;
+            for (k, (lo, hi)) in changes.regions.into_iter().enumerate() {
+                (p.box_lo[k], p.box_hi[k]) = (lo, hi);
             }
-            for (k, (lo, hi)) in self.renew.iter().enumerate() {
-                (p.box_lo[k], p.box_hi[k]) = (*lo, *hi);
-            }
-            p.boxes = self.renew.len() as u32;
-            self.renew.clear();
             list.set_pipeline(&active_kernels.renew);
             list.set_constants(0, bytemuck::bytes_of(&p))?;
             storage(list, self)?;
@@ -944,11 +1055,7 @@ impl<B: OwnBackend> Ddgi<B> {
         }
         match self.scenes.get(&uid) {
             None => true,
-            Some(rays) => {
-                rays.pending.is_none()
-                    && rays.objects_version != version
-                    && rays.objects_age + 1 >= OBJECTS_EVERY.max(draws_len as u32 / 1000)
-            }
+            Some(rays) => rays.objects_due(version, draws_len),
         }
     }
 
@@ -1062,21 +1169,11 @@ impl<B: OwnBackend> Ddgi<B> {
         let fresh_scene = !self.scenes.contains_key(&uid);
         let rays = self.scenes.entry(uid).or_default();
         rays.last_used = frame;
-        let mut changed = None;
-        if let Some(rx) = &rays.pending
-            && let Ok((data, boxes, version)) = rx.try_recv()
-        {
-            rays.data = data;
-            rays.objects_version = version;
-            rays.pending = None;
-            changed = Some(boxes);
-        }
         let version = draws.version();
-        rays.objects_age += 1;
-        let stale = rays.pending.is_none() && rays.objects_version != version;
-        if stale && (fresh_scene || rays.objects_age >= OBJECTS_EVERY.max(draws.len() as u32 / 1000)) {
+        let (due, mut changed) = rays.begin_update(version, draws.len())?;
+        if fresh_scene || due {
             rays.objects_age = 0;
-            let (objects, proxy_ids) = self.gather.rt_objects(draws, db, world);
+            let (objects, proxy_ids) = self.gather.rt_objects(draws, db, world, rays.data.take_object_storage());
             if fresh_scene || cfg!(target_os = "emscripten") {
                 rays.objects_version = version;
                 changed = Some(rays.set_objects_with_proxies(objects, proxy_ids));
@@ -1091,15 +1188,17 @@ impl<B: OwnBackend> Ddgi<B> {
             }
         }
         let want_tlas = self.kernels.as_ref().is_some_and(|k| k.backend == Gi3dBackendKind::RayQuery);
-        let (upload_lights, renew_light) = rays.set_light(rt_lights(lights), &sky);
-        let upload_start = std::time::Instant::now();
+        let (upload_lights, renew_light) = rays.set_light(lights, &sky);
+        let upload_start = Instant::now();
         rays.upload(device, list, want_tlas)?;
-        crate::capture::cpu_track("CPU.Probes.Upload", upload_start);
+        cpu_track("CPU.Probes.Upload", upload_start);
         if rays.tlas_failed && self.bvh_fallback.is_none() {
             self.bvh_fallback = Kernels::new(device, Gi3dBackendKind::ProxyBvh).ok();
         }
         if upload_lights || rays.lights.buffer.is_none() {
+            let start = Instant::now();
             rays.upload_light(device, list)?;
+            cpu_track("CPU.Probes.Lights", start);
         }
         if let Entry::Vacant(e) = self.views.entry(key) {
             e.insert(ViewProbes::new(device, list, uid, vp.camera_pos, &rays.ambient)?);
@@ -1208,6 +1307,79 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn late_probe_jobs_publish_before_a_continuously_changing_scene_is_gathered_again() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut scene = SceneRays::<crate::renderer::own_backend::Vulkan> {
+            pending: Some(rx),
+            objects_age: 0,
+            objects_version: 1,
+            ..Default::default()
+        };
+        for frame in 2..20 {
+            assert!(!scene.objects_due(frame, 100));
+            let (due, changes) = scene.begin_update(frame, 100).unwrap();
+            assert!(!due && changes.is_none());
+        }
+        tx.send((RcScene::default(), smallvec::smallvec![Aabb::default()], 2)).unwrap();
+        let (due, changes) = scene.begin_update(20, 100).unwrap();
+        assert!(!due);
+        assert_eq!(changes.unwrap().len(), 1);
+        assert_eq!(scene.objects_version, 2);
+        assert!(scene.pending.is_none());
+        assert!(scene.objects_due(21, 100));
+        assert!(scene.begin_update(21, 100).unwrap().0);
+    }
+
+    #[test]
+    fn renewal_overflow_keeps_the_minimum_rounds_and_includes_later_lights() {
+        let mut updates = Renewals::default();
+        for n in 0..BOXES {
+            let f = n as f32;
+            updates.push(([f, -f, 0., 4.], [f + 1., 1., 1., 1.]));
+        }
+        assert_eq!(updates.regions.len(), BOXES);
+        updates.push(([-1., -2., -3., 6.], [1., 2., 3., 0.]));
+        assert_eq!(updates.regions.as_slice(), &[([-1., -7., -3., 4.], [8., 2., 3., 1.])]);
+        updates.push(([-100., -100., -100., 6.], [100., 100., 100., 0.]));
+        assert_eq!(updates.regions.as_slice(), &[([-100., -100., -100., 4.], [100., 100., 100., 1.])]);
+        assert!(!updates.regions.spilled());
+    }
+
+    #[test]
+    fn light_grid_changes_only_for_spatial_edits_or_threshold_crossings() {
+        let mut light = RtLight {
+            kind: 1,
+            position: Vec3::ZERO,
+            direction: Vec3::UP,
+            color: [1.; 3],
+            range: 2.,
+            cos_half: 0.,
+            cos_inner: 0.,
+            inverse_square: false,
+            shadows: false,
+        };
+        let mut stored = Vec::new();
+        let mut sync = |l, n| sync_lights(&mut stored, std::iter::repeat_n(l, n));
+        assert_eq!(sync(light, 1), (true, false));
+        light.position.x += 3.;
+        assert_eq!(sync(light, 1), (true, false));
+        assert_eq!(sync(light, 16), (true, true));
+        assert_eq!(sync(light, 16), (false, false));
+        light.color = [0.5; 3];
+        light.direction = Vec3::RIGHT;
+        assert_eq!(sync(light, 16), (true, false));
+        light.position.y += 1.;
+        assert_eq!(sync(light, 16), (true, true));
+        light.range += 0.1;
+        assert_eq!(sync(light, 16), (true, true));
+        light.kind = 0;
+        assert_eq!(sync(light, 16), (true, true));
+        assert_eq!(sync(light, 2), (true, true));
+        assert_eq!(sync(light, 0), (true, false));
+    }
+
+    #[test]
     fn light_grid_covers_offscreen_and_directional_lights_without_duplicates() {
         let sun = RtLight {
             kind: 0,
@@ -1225,7 +1397,9 @@ mod tests {
             for i in 1..n {
                 lights.push(RtLight { kind: 1, position: Vec3::new(i as f32 * 4., -12., 0.), ..sun });
             }
-            let ([x, y, z, inv], cells) = light_grid(&lights);
+            let mut grid = Default::default();
+            let [x, y, z, inv] = light_grid(&lights, &mut grid);
+            let cells = grid.words;
             if n == 10 {
                 assert_eq!(inv, 0.);
                 continue;

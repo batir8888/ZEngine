@@ -17,6 +17,9 @@ pub use zengine_rhi::dxc;
 pub use zengine_rhi::dxil_reflect;
 pub use zengine_rhi::glsl;
 pub mod gpu;
+#[cfg(all(test, windows))]
+#[path = "../tests/it/isolated.rs"]
+mod isolated;
 pub use zengine_rhi::passthrough;
 pub mod pipeline;
 pub mod precompile;

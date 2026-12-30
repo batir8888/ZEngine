@@ -25,6 +25,7 @@ pub struct Hit {
     pub v: f32,
 }
 
+#[derive(Default)]
 pub struct Bvh {
     nodes: Vec<Node>,
     /// Triangle indices, leaves own contiguous ranges.
@@ -181,21 +182,50 @@ fn split_in(
     }
 }
 
+/// Scratch for successive mesh builds. Consumers copying nodes into a larger pool can reuse
+/// the triangle order, bounds, centroids and node storage on the next build.
+#[derive(Default)]
+pub struct BvhBuilder {
+    tree: Bvh,
+    centroids: Vec<Vec3>,
+    boxes: Vec<Aabb>,
+}
+
+impl BvhBuilder {
+    pub fn build(&mut self, triangles: impl IntoIterator<Item = Triangle>) -> &Bvh {
+        self.tree.tris.clear();
+        self.tree.tris.extend(triangles);
+        self.rebuild();
+        &self.tree
+    }
+
+    fn rebuild(&mut self) {
+        let bvh = &mut self.tree;
+        bvh.nodes.clear();
+        bvh.order.clear();
+        bvh.order.extend(0..bvh.tris.len() as u32);
+        if bvh.tris.is_empty() {
+            return;
+        }
+        self.centroids.clear();
+        self.centroids.extend(bvh.tris.iter().map(centroid));
+        self.boxes.clear();
+        self.boxes.extend(bvh.tris.iter().map(bounds_of));
+        bvh.nodes.reserve(bvh.tris.len());
+        bvh.nodes.push(Node { bounds: Aabb::default(), first: 0, count: bvh.tris.len() as u32 });
+        if bvh.tris.len() >= PARALLEL_MIN_TRIS {
+            bvh.build_parallel(&self.centroids, &self.boxes);
+        } else {
+            split_in(&mut bvh.nodes, &mut bvh.order, 0, 0, &self.centroids, &self.boxes);
+        }
+    }
+}
+
 impl Bvh {
     pub fn new(tris: Vec<Triangle>) -> Bvh {
-        let mut bvh = Bvh { nodes: Vec::new(), order: (0..tris.len() as u32).collect(), tris };
-        if !bvh.tris.is_empty() {
-            let centroids: Vec<Vec3> = bvh.tris.iter().map(centroid).collect();
-            let boxes: Vec<Aabb> = bvh.tris.iter().map(bounds_of).collect();
-            bvh.nodes.reserve(bvh.tris.len());
-            bvh.nodes.push(Node { bounds: Aabb::default(), first: 0, count: bvh.tris.len() as u32 });
-            if bvh.tris.len() >= PARALLEL_MIN_TRIS {
-                bvh.build_parallel(&centroids, &boxes);
-            } else {
-                split_in(&mut bvh.nodes, &mut bvh.order, 0, 0, &centroids, &boxes);
-            }
-        }
-        bvh
+        let mut builder = BvhBuilder { tree: Bvh { tris, ..Default::default() }, ..Default::default() };
+        builder.rebuild();
+        builder.tree
     }
 
     /// Splits top levels sequentially down to independent subtrees, builds each subtree in parallel on disjoint slices

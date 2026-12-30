@@ -56,6 +56,7 @@ pub(crate) struct WorldTilemapCells {
 
 /// Extracted tilemap renderer data for a 2D view.
 pub(crate) struct WorldTilemap {
+    pub sorting_layer: String,
     pub map_id: ObjectId,
     pub revision: u64,
     pub grid: Grid,
@@ -80,9 +81,29 @@ pub(crate) struct World2dItem {
     pub world: Mat4,
     pub pos: Vec3,
     pub sorting_group: Option<(String, i32)>,
-    pub sorting_layer: String,
     pub sorting_order: i32,
     pub kind: World2dKind,
+}
+
+pub(super) type Sort2dKey = (i32, i32, i32, i32, u32, usize);
+
+/// Reclaim strings from the previous snapshot, even when the item at this index has changed.
+fn snapshot_text(src: &str, previous: Option<&mut String>) -> String {
+    let Some(text) = previous else { return src.to_owned() };
+    if text != src {
+        src.clone_into(text);
+    }
+    std::mem::take(text)
+}
+
+fn snapshot_sprite(src: &SpriteRenderer, old: Option<&mut World2dItem>) -> SpriteRenderer {
+    let Some(World2dItem { kind: World2dKind::Sprite(sp), .. }) = old else { return src.clone() };
+    SpriteRenderer {
+        sprite: snapshot_text(&src.sprite, Some(&mut sp.sprite)),
+        material: snapshot_text(&src.material, Some(&mut sp.material)),
+        sorting_layer: snapshot_text(&src.sorting_layer, Some(&mut sp.sorting_layer)),
+        ..*src
+    }
 }
 
 /// Extracted enabled 2D light.
@@ -529,38 +550,40 @@ impl RenderWorld {
     }
 
     fn extract_2d(&mut self, db: &mut AssetDatabase, scene: &Scene) {
-        self.items_2d.clear();
+        let mut written = 0;
         self.lights_2d.clear();
         self.shadow_casters_2d.clear();
 
         let sprites = scene.entries::<SpriteRenderer>();
         let tilemaps = scene.entries::<TilemapRenderer>();
         if !sprites.is_empty() || !tilemaps.is_empty() {
-            let mut picked: Vec<(ObjectId, ObjectId, bool)> = Vec::with_capacity(sprites.len() + tilemaps.len());
-            let mut prev = None;
-            for e in sprites {
-                if prev.replace(e.owner) != Some(e.owner) && e.enabled {
-                    picked.push((e.owner, e.id, true));
-                }
-            }
-            let with_sprite: FastSet<ObjectId> = picked.iter().map(|p| p.0).collect();
-            let mut prev = None;
-            for e in tilemaps {
-                if prev.replace(e.owner) != Some(e.owner)
-                    && e.enabled
-                    && !with_sprite.contains(&e.owner)
-                    && scene.find_component::<Tilemap>(e.owner).is_some()
-                {
-                    picked.push((e.owner, e.id, false));
-                }
-            }
-            if !with_sprite.is_empty() && picked.len() > with_sprite.len() {
-                picked.sort_by_cached_key(|p| scene.get(p.0).map_or(0, |g| g.creation_index()));
-            }
+            // Both columns already follow object creation order. Merge them without a set
+            // of sprite owners or a second sort. The first component of each type wins.
+            let (mut prev_sp, mut prev_tm) = (None, None);
+            let mut sprites = sprites.filter(|e| prev_sp.replace(e.owner) != Some(e.owner) && e.enabled).peekable();
+            let mut tilemaps = tilemaps.filter(|e| prev_tm.replace(e.owner) != Some(e.owner) && e.enabled).peekable();
             let has_groups = !scene.view::<SortingGroup>().is_empty();
             let tile_gen = library::generation();
             let mut live_tilemaps = FastSet::default();
-            for (go, cid, is_sprite) in picked {
+            let created = |go| scene.get(go).map_or(0, |g| g.creation_index());
+            loop {
+                let take_sprite = match (sprites.peek(), tilemaps.peek()) {
+                    (None, None) => break,
+                    (None, Some(_)) => false,
+                    (Some(_), None) => true,
+                    (Some(sp), Some(tm)) if sp.owner == tm.owner => {
+                        tilemaps.next();
+                        true
+                    }
+                    (Some(sp), Some(tm)) => created(sp.owner) <= created(tm.owner),
+                };
+                let (go, cid, sprite) = if take_sprite {
+                    let sp = sprites.next().expect("peeked a sprite");
+                    (sp.owner, sp.id, Some(&sp.data))
+                } else {
+                    let tm = tilemaps.next().expect("peeked a tilemap");
+                    (tm.owner, tm.id, None)
+                };
                 if !scene.active_in_hierarchy(go) {
                     continue;
                 }
@@ -575,7 +598,12 @@ impl RenderWorld {
                             && scene.component(gid).is_some_and(|e| e.enabled)
                         {
                             let sg = scene.get_as::<SortingGroup>(gid).expect("found");
-                            found = Some((sg.sorting_layer.clone(), sg.sorting_order));
+                            let previous = self
+                                .items_2d
+                                .get_mut(written)
+                                .and_then(|item| item.sorting_group.as_mut())
+                                .map(|g| &mut g.0);
+                            found = Some((snapshot_text(&sg.sorting_layer, previous), sg.sorting_order));
                             break;
                         }
                         t = scene.transform(g).parent();
@@ -584,21 +612,9 @@ impl RenderWorld {
                 } else {
                     None
                 };
-                if is_sprite {
-                    let sp = scene.get_as::<SpriteRenderer>(cid).expect("found").clone();
-                    let sorting_layer = sp.sorting_layer.clone();
-                    let sorting_order = sp.sorting_order;
-                    self.items_2d.push(World2dItem {
-                        go,
-                        cid,
-                        layer,
-                        world,
-                        pos,
-                        sorting_group,
-                        sorting_layer,
-                        sorting_order,
-                        kind: World2dKind::Sprite(sp),
-                    });
+                let previous = self.items_2d.get_mut(written);
+                let (kind, sorting_order) = if let Some(sp) = sprite {
+                    (World2dKind::Sprite(snapshot_sprite(sp, previous)), sp.sorting_order)
                 } else {
                     let tr = scene.get_as::<TilemapRenderer>(cid).expect("found");
                     let Some(map_id) = scene.find_component::<Tilemap>(go) else { continue };
@@ -618,29 +634,30 @@ impl RenderWorld {
                             built
                         }
                     };
-                    let sorting_layer = tr.sorting_layer.clone();
-                    let sorting_order = tr.sorting_order;
-                    self.items_2d.push(World2dItem {
-                        go,
-                        cid,
-                        layer,
-                        world,
-                        pos,
-                        sorting_group,
-                        sorting_layer,
-                        sorting_order,
-                        kind: World2dKind::Tilemap(WorldTilemap {
-                            map_id,
-                            revision: rev,
-                            grid,
-                            color: map.color,
-                            anchor: map.tile_anchor,
-                            animation_frame_rate: map.animation_frame_rate,
-                            point_filter: tr.point_filter,
-                            data,
-                        }),
+                    let old_layer = previous.and_then(|item| match &mut item.kind {
+                        World2dKind::Tilemap(old) => Some(&mut old.sorting_layer),
+                        World2dKind::Sprite(_) => None,
                     });
+                    let tm = WorldTilemap {
+                        sorting_layer: snapshot_text(&tr.sorting_layer, old_layer),
+                        map_id,
+                        revision: rev,
+                        grid,
+                        color: map.color,
+                        anchor: map.tile_anchor,
+                        animation_frame_rate: map.animation_frame_rate,
+                        point_filter: tr.point_filter,
+                        data,
+                    };
+                    (World2dKind::Tilemap(tm), tr.sorting_order)
+                };
+                let item = World2dItem { go, cid, layer, world, pos, sorting_group, sorting_order, kind };
+                if written == self.items_2d.len() {
+                    self.items_2d.push(item);
+                } else {
+                    self.items_2d[written] = item;
                 }
+                written += 1;
             }
             if self.tilemap_cache.len() > live_tilemaps.len() {
                 self.tilemap_cache.retain(|k, _| live_tilemaps.contains(k));
@@ -648,6 +665,8 @@ impl RenderWorld {
         } else {
             self.tilemap_cache.clear();
         }
+
+        self.items_2d.truncate(written);
 
         // 2D lights & shadow casters (only if any 2D items exist or any Light2D exists).
         for &cid in scene.view::<Light2D>().iter() {
@@ -879,18 +898,34 @@ impl RenderWorld {
         if self.items_2d.is_empty() {
             return Vec::new();
         }
-        type Sort2dKey = (i32, i32, i32, i32, u32, u32);
         let layer_map: FastMap<&str, i32> =
             vp.sorting_layers.iter().enumerate().map(|(i, s)| (s.as_str(), i as i32 + 1)).collect();
+        let mut items = Vec::new();
+        self.sort_2d_into(cam_pos, cam_fwd, vp, &layer_map, &mut items);
+        items.into_iter().map(|k| k.5).collect()
+    }
+
+    pub(super) fn sort_2d_into<S: std::borrow::Borrow<str> + Eq + std::hash::Hash>(
+        &self,
+        cam_pos: Vec3,
+        cam_fwd: Vec3,
+        vp: &ViewParams<'_>,
+        layer_map: &FastMap<S, i32>,
+        items: &mut Vec<Sort2dKey>,
+    ) {
         let layer_of = |name: &str| layer_map.get(name).copied().unwrap_or(0);
-        let mut items: Vec<(usize, Sort2dKey)> = Vec::with_capacity(self.items_2d.len());
+        items.clear();
+        items.reserve(self.items_2d.len());
         for (idx, it) in self.items_2d.iter().enumerate() {
             let dist = match vp.transparency_sort_mode {
                 1 => (it.pos - cam_pos).length(),
                 3 => it.pos.dot(vp.transparency_sort_axis),
                 _ => (it.pos - cam_pos).dot(cam_fwd),
             };
-            let layer = layer_of(&it.sorting_layer);
+            let layer = layer_of(match &it.kind {
+                World2dKind::Sprite(sp) => &sp.sorting_layer,
+                World2dKind::Tilemap(tm) => &tm.sorting_layer,
+            });
             let (gl, go) = match &it.sorting_group {
                 Some((sg_layer, sg_order)) => (layer_of(sg_layer), *sg_order),
                 None => (layer, it.sorting_order),
@@ -899,10 +934,9 @@ impl RenderWorld {
                 let b = dist.to_bits();
                 !(if b >> 31 == 1 { !b } else { b | 0x8000_0000 })
             };
-            items.push((idx, (gl, go, layer, it.sorting_order, back_to_front, idx as u32)));
+            items.push((gl, go, layer, it.sorting_order, back_to_front, idx));
         }
-        items.sort_unstable_by_key(|i| i.1);
-        items.into_iter().map(|i| i.0).collect()
+        items.sort_unstable();
     }
 }
 
@@ -947,6 +981,68 @@ impl DoubleBufferedWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sprite_snapshots_reuse_strings_and_merge_tilemaps_in_scene_order() {
+        zengine_scene::components::register_builtin_components();
+        let mut scene = Scene::new();
+        let mut world = RenderWorld::default();
+        let mut db = AssetDatabase::new();
+        let grid = scene.create("grid", None);
+        scene.add_component(grid, "Grid").unwrap();
+        let a = scene.create("first", None);
+        let map = scene.create("middle", Some(grid));
+        let b = scene.create("last", None);
+        // Add renderers out of order to exercise the indirect component iterator.
+        let last = scene.add_component(b, "SpriteRenderer").unwrap();
+        scene.add_component(map, "Tilemap").unwrap();
+        let tile = scene.add_component(map, "TilemapRenderer").unwrap();
+        let first = scene.add_component(a, "SpriteRenderer").unwrap();
+        let sp = scene.get_as_mut::<SpriteRenderer>(first).unwrap();
+        sp.sprite = "before.png".into();
+        sp.material = "old.mat".into();
+        let vp = ViewParams { sorting_layers: Arc::from(["Default".into(), "Top".into()]), ..Default::default() };
+        let check_order = |s: &Scene, w: &RenderWorld| {
+            let ids: Vec<_> =
+                w.draw_2d_order(Vec3::ZERO, Vec3::FORWARD, &vp).iter().map(|&i| w.items_2d[i].cid).collect();
+            assert_eq!(ids, crate::sprites::draw_2d_order(s, Vec3::ZERO, Vec3::FORWARD, &vp));
+        };
+        world.extract(&mut db, &mut scene, false, false);
+        assert_eq!(world.items_2d.iter().map(|item| item.cid).collect::<Vec<_>>(), [first, tile, last]);
+        check_order(&scene, &world);
+        let World2dKind::Sprite(sp) = &world.items_2d[0].kind else { panic!() };
+        let ptrs = (sp.sprite.as_ptr(), sp.material.as_ptr(), sp.sorting_layer.as_ptr());
+        let next = scene.get_as_mut::<SpriteRenderer>(first).unwrap();
+        next.sprite = "after.png".into();
+        next.material = "new.mat".into();
+        next.sorting_layer = "Top".into();
+        next.frame = 2;
+        next.flip_x = true;
+        assert_eq!(sp.sprite, "before.png");
+        world.extract(&mut db, &mut scene, false, false);
+        let World2dKind::Sprite(sp) = &world.items_2d[0].kind else { panic!() };
+        assert_eq!((sp.sprite.as_ptr(), sp.material.as_ptr(), sp.sorting_layer.as_ptr()), ptrs);
+        assert_eq!(
+            (sp.sprite.as_str(), sp.material.as_str(), sp.sorting_layer.as_str()),
+            ("after.png", "new.mat", "Top")
+        );
+        assert!(sp.flip_x && sp.frame == 2);
+        check_order(&scene, &world);
+        let sprite = scene.add_component(map, "SpriteRenderer").unwrap();
+        world.extract(&mut db, &mut scene, false, false);
+        assert_eq!(world.items_2d[1].cid, sprite);
+        check_order(&scene, &world);
+        scene.remove_component(sprite);
+        scene.set_active(a, false);
+        world.extract(&mut db, &mut scene, false, false);
+        assert_eq!(world.items_2d.len(), 2);
+        assert_eq!(world.items_2d[0].cid, tile);
+        check_order(&scene, &world);
+        scene.set_active(b, false);
+        scene.set_active(map, false);
+        world.extract(&mut db, &mut scene, false, false);
+        assert!(world.items_2d.is_empty());
+    }
 
     #[test]
     fn compute_lods_applies_lod_bias_and_max_lod_level() {

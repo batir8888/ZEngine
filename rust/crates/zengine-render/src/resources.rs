@@ -249,20 +249,40 @@ impl<A, G> Cache<A, G> {
 
 /// The vertex stream of `mesh` on every backend: 48 bytes per vertex (position, normal, UV, tangent xyz + sign w).
 pub fn mesh_vertex_bytes(mesh: &Mesh) -> Vec<u8> {
-    let computed;
-    let tangents = if mesh.tangents.len() == mesh.vertices.len() {
-        mesh.tangents.as_slice()
-    } else {
-        computed = mesh.compute_tangents();
-        computed.as_slice()
-    };
-    vertex_bytes_with_tangents(&mesh.vertices, tangents)
+    let mut scratch = MeshVertexScratch::default();
+    scratch.pack(mesh);
+    scratch.bytes
+}
+
+/// Renderer-owned staging for frequently replaced meshes. No asset references survive the copy.
+#[derive(Default)]
+pub(crate) struct MeshVertexScratch {
+    accum: Vec<[zengine_math::Vec3; 2]>,
+    bytes: Vec<u8>,
+}
+
+impl MeshVertexScratch {
+    pub(crate) fn pack(&mut self, mesh: &Mesh) -> &[u8] {
+        if mesh.tangents.len() == mesh.vertices.len() {
+            pack_vertices(&mut self.bytes, &mesh.vertices, mesh.tangents.iter().copied());
+        } else {
+            pack_vertices(&mut self.bytes, &mesh.vertices, mesh.tangent_iter(&mut self.accum));
+        }
+        &self.bytes
+    }
 }
 
 /// The vertex stream of `vertices` paired with `tangents` ([`mesh_vertex_bytes`]).
 pub fn vertex_bytes_with_tangents(vertices: &[Vertex], tangents: &[[f32; 4]]) -> Vec<u8> {
-    let mut vbytes = vec![0; vertices.len() * 48];
-    for ((out, v), t) in vbytes.as_chunks_mut::<48>().0.iter_mut().zip(vertices).zip(tangents) {
+    let mut bytes = Vec::new();
+    pack_vertices(&mut bytes, vertices, tangents.iter().copied());
+    bytes
+}
+
+fn pack_vertices(bytes: &mut Vec<u8>, vertices: &[Vertex], tangents: impl Iterator<Item = [f32; 4]>) {
+    bytes.clear();
+    bytes.reserve(vertices.len() * 48);
+    for (v, t) in vertices.iter().zip(tangents) {
         let floats = [
             v.position.x,
             v.position.y,
@@ -277,11 +297,9 @@ pub fn vertex_bytes_with_tangents(vertices: &[Vertex], tangents: &[[f32; 4]]) ->
             t[2],
             t[3],
         ];
-        for (o, f) in out.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
-            *o = f.to_le_bytes();
-        }
+        bytes.extend_from_slice(bytemuck::bytes_of(&floats.map(|f| f.to_bits().to_le())));
     }
-    vbytes
+    bytes.resize(vertices.len() * 48, 0);
 }
 
 /// The vertex stream of `vertices` with default tangents (for dynamic deformers without recomputed tangents).
@@ -432,3 +450,33 @@ pub struct Fallbacks {
 impl Fallbacks {}
 
 pub use zengine_math::f16_bits;
+
+#[test]
+fn vertex_staging_reuses_storage_and_does_not_leak_previous_tangents() {
+    use zengine_math::{Vec2, Vec3};
+    let mut mesh = Mesh {
+        vertices: vec![
+            Vertex { position: Vec3::ZERO, normal: Vec3::UP, uv: Vec2::new(0., 0.) },
+            Vertex { position: Vec3::RIGHT, normal: Vec3::UP, uv: Vec2::new(1., 0.) },
+            Vertex { position: Vec3::new(0., 0., 1.), normal: Vec3::UP, uv: Vec2::new(0., 1.) },
+        ],
+        indices: vec![0, 1, 2],
+        ..Default::default()
+    };
+    let mut scratch = MeshVertexScratch::default();
+    let bytes = scratch.pack(&mesh);
+    let addr = bytes.as_ptr();
+    assert_eq!(bytes.len(), 3 * 48);
+    for row in bytes.as_chunks::<48>().0 {
+        assert_eq!(&row[32..], &[1_f32, 0., 0., -1.].map(f32::to_le_bytes).concat());
+    }
+    mesh.tangents = vec![[0., 0., 1., 1.]; 3];
+    assert_eq!(scratch.pack(&mesh), vertex_bytes_with_tangents(&mesh.vertices, &mesh.tangents));
+    mesh.tangents.clear();
+    mesh.indices.clear();
+    mesh.vertices.truncate(1);
+    let fallback = scratch.pack(&mesh);
+    assert_eq!(fallback.as_ptr(), addr);
+    assert_eq!(&fallback[32..], &[0_f32, 0., 1., 1.].map(f32::to_le_bytes).concat());
+    assert_eq!(vertex_bytes_with_tangents(&mesh.vertices, &[]), vec![0; 48]);
+}

@@ -25,27 +25,52 @@ impl LightRange {
     }
 }
 
-/// Offset pairs delimit slices in the same word buffer. No per-cell allocation or truncation.
-pub(super) fn pack(dims: [usize; 3], lights: &[LightRange]) -> Vec<u32> {
-    let n = 1 + dims.iter().product::<usize>();
-    let mut at = vec![0u32; n];
-    for light in lights {
-        light.visit(dims, |cell| at[cell] += 1);
+/// Scratch for one view. Offset pairs delimit slices in the same word buffer.
+#[derive(Default)]
+pub(super) struct LightLists {
+    pub ranges: Vec<LightRange>,
+    pub words: Vec<u32>,
+}
+
+impl LightLists {
+    pub fn pack(&mut self, dims: [usize; 3]) {
+        let n = 1 + dims.iter().product::<usize>();
+        let words = &mut self.words;
+        words.clear();
+        words.resize(n + 1, 0);
+        for light in &self.ranges {
+            light.visit(dims, |cell| words[cell] += 1);
+        }
+        let mut end = n as u32 + 1;
+        for count in &mut words[..n] {
+            end += *count;
+            *count = end;
+        }
+        words[n] = end;
+        words.resize(end as usize, 0);
+        // Fill backward from the exclusive ends. This preserves the input order and leaves
+        // the start offsets in place, without a second per-cell cursor array.
+        for light in self.ranges.iter().rev() {
+            light.visit(dims, |cell| {
+                words[cell] -= 1;
+                let dst = words[cell] as usize;
+                words[dst] = light.id;
+            });
+        }
     }
-    let mut end = n as u32 + 1;
-    for count in &mut at {
-        let start = end;
-        end += *count;
-        *count = start;
+}
+
+#[test]
+fn packed_cells_keep_original_order_and_drop_stale_indices() {
+    let mut grid = LightLists::default();
+    for (id, x, global) in [(7, 0, true), (2, 1, false), (9, 0, false), (4, 0, true)] {
+        grid.ranges.push(LightRange { id, lo: [x, 0, 0], hi: [1, 0, 0], global });
     }
-    let mut words = vec![0; end as usize];
-    words[..n].copy_from_slice(&at);
-    words[n] = end;
-    for light in lights {
-        light.visit(dims, |cell| {
-            words[at[cell] as usize] = light.id;
-            at[cell] += 1;
-        });
-    }
-    words
+    grid.pack([2, 1, 1]);
+    assert_eq!(grid.words, [4, 6, 7, 9, 7, 4, 9, 2, 9]);
+    let ptr = grid.words.as_ptr();
+    grid.ranges.clear();
+    grid.pack([1, 1, 1]);
+    assert_eq!(grid.words.as_ptr(), ptr);
+    assert_eq!(grid.words, [3, 3, 3]);
 }

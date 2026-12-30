@@ -393,11 +393,24 @@ pub fn merge_ui_batches<V>(
     width: u32,
     height: u32,
     srgb_target: bool,
-    mut view_of: impl FnMut(&UiBatch) -> Option<(V, u64, bool)>,
+    view_of: impl FnMut(&UiBatch) -> Option<(V, u64, bool)>,
     verts: &mut Vec<UiGpuVertex>,
 ) -> Vec<UiDraw<V>> {
+    let mut merged = Vec::new();
+    merge_ui_batches_into(data, (width, height), srgb_target, view_of, verts, &mut merged);
+    merged
+}
+
+fn merge_ui_batches_into<V>(
+    data: &UiDrawData,
+    (width, height): (u32, u32),
+    srgb_target: bool,
+    mut view_of: impl FnMut(&UiBatch) -> Option<(V, u64, bool)>,
+    verts: &mut Vec<UiGpuVertex>,
+    merged: &mut Vec<UiDraw<V>>,
+) {
     verts.clear();
-    let mut merged: Vec<UiDraw<V>> = Vec::new();
+    let mut used = 0;
     for (i, b) in data.batches.iter().enumerate() {
         let Some([x0, y0, x1, y1]) = ui_clip(data, b, width, height) else { continue };
         let view = view_of(b);
@@ -410,11 +423,21 @@ pub fn merge_ui_batches<V>(
                 d.ids.is_empty() || (d.point == point && (d.ids.len() < UI_TEXTURE_SLOTS || d.ids.contains(&v.1)))
             })
         };
-        if !merged.last().is_some_and(fits) {
+        if used == 0 || !fits(&merged[used - 1]) {
             let first = verts.len() as u32;
-            merged.push(UiDraw { first, count: 0, views: Vec::new(), ids: Vec::new(), batches: i..i, point });
+            if let Some(d) = merged.get_mut(used) {
+                d.first = first;
+                d.count = 0;
+                d.views.clear();
+                d.ids.clear();
+                d.batches = i..i;
+                d.point = point;
+            } else {
+                merged.push(UiDraw { first, count: 0, views: Vec::new(), ids: Vec::new(), batches: i..i, point });
+            }
+            used += 1;
         }
-        let d = merged.last_mut().expect("draw");
+        let d = &mut merged[used - 1];
         let slot = match view {
             Some((v, id, _)) => {
                 if d.ids.is_empty() {
@@ -451,7 +474,7 @@ pub fn merge_ui_batches<V>(
             }));
         }
     }
-    merged
+    merged.truncate(used);
 }
 
 /// When a main pass split by occlusion culling makes an indirect draw.
@@ -504,10 +527,14 @@ fn order_bits(f: f32) -> u32 {
     if b >> 31 == 1 { !b } else { b | 0x8000_0000 }
 }
 
-/// Reorders `items` to the `order` of their positions (each once).
-fn permute<T>(items: &mut Vec<T>, order: impl Iterator<Item = usize>) {
-    let mut old: Vec<Option<T>> = std::mem::take(items).into_iter().map(Some).collect();
-    items.extend(order.map(|k| old[k].take().expect("each position once")));
+/// Only empty vectors cross a frame boundary. Clearing first releases all borrowed records
+/// and shader handles. Vec's in-place collect can then reuse the allocation with a new lifetime.
+fn cleared<T, U>(mut items: Vec<T>) -> Vec<U> {
+    if items.capacity() * size_of::<T>() > 4 * 1024 * 1024 {
+        return Vec::new();
+    }
+    items.clear();
+    items.into_iter().map(|_| unreachable!()).collect()
 }
 
 fn clamp_point(c: Vec3, b: &Aabb) -> Vec3 {

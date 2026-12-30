@@ -532,6 +532,103 @@ fn point_light_shadow_cube_faces() {
 }
 
 #[test]
+fn directional_shadows_keep_static_depth_and_follow_view_filters() {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    let Some(mut h) = Harness::new() else { return };
+    let rig = Rig::new(Vec3::FORWARD, Vec3::UP);
+    let mut sc = shadow_scene(&rig, 0, true, true, None);
+    let block = sc.find_by_name("Block").unwrap();
+    let hidden = zengine_core::FastSet::from_iter([block]);
+    let cam = rig.p(0., 0., -8.);
+    let mut vp = ViewParams {
+        view: Mat4::look_at_lh(cam, cam + rig.fwd, rig.up),
+        proj: Mat4::ortho_lh(12., 12., 0.1, 30.),
+        camera_pos: cam,
+        use_skybox: false,
+        shadows: true,
+        shadow_cascades: 4,
+        shadow_distance: 30.,
+        ..Default::default()
+    };
+    let mut frame = |h: &mut Harness, sc: &mut Scene, vp: &ViewParams<'_>| {
+        h.r.render_scene(&mut db, sc, vp, &mut h.rt);
+        let px = h.r.readback_rgba(&h.rt).unwrap();
+        (at(&px, SHADOW_X, 0.), h.r.stats().shadow_passes)
+    };
+    let (dark, passes) = frame(&mut h, &mut sc, &vp);
+    assert_eq!(passes, 4);
+    // Hiding a caster leaves its transform and draw-list version intact. A different
+    // shadow must appear even if all four snapped cascade matrices stayed identical.
+    vp.hidden = Some(&hidden);
+    let (lit, passes) = frame(&mut h, &mut sc, &vp);
+    assert!(lit > dark + 50 && passes > 0, "hidden: {dark} -> {lit}, {passes} passes");
+    vp.hidden = None;
+    assert_eq!(frame(&mut h, &mut sc, &vp).0, dark);
+    for _ in 0..8 {
+        assert_eq!(frame(&mut h, &mut sc, &vp), (dark, 0));
+    }
+    // A one-frame capture writes the same depth array with a different set of casters.
+    h.r.set_frame_capture(true, -1);
+    vp.hidden = Some(&hidden);
+    assert_eq!(frame(&mut h, &mut sc, &vp), (lit, 4));
+    h.r.set_frame_capture(false, -1);
+    vp.hidden = None;
+    assert_eq!(frame(&mut h, &mut sc, &vp), (dark, 4));
+    vp.config.shadow_depth_bias += 1;
+    assert_eq!(frame(&mut h, &mut sc, &vp).1, 4);
+    assert_eq!(frame(&mut h, &mut sc, &vp).1, 0);
+    sc.transform_mut(block).local_position = rig.p(-4.5, 4.5, -1.5);
+    assert!(frame(&mut h, &mut sc, &vp).0 > dark + 50);
+    vp.camera_pos.x += 2.;
+    vp.view = Mat4::look_at_lh(vp.camera_pos, vp.camera_pos + rig.fwd, rig.up);
+    assert!(frame(&mut h, &mut sc, &vp).1 > 0);
+}
+
+#[test]
+fn shadow_distance_follows_camera_even_when_light_matrices_do_not_move() {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    let Some(mut h) = Harness::new() else { return };
+    let rig = Rig::new(Vec3::FORWARD, Vec3::UP);
+    for (light, faces) in [(0, 1), (1, 6), (2, 1)] {
+        let mut sc = shadow_scene(&rig, light, true, true, None);
+        let block = sc.find_by_name("Block").unwrap();
+        sc.set_active(block, false);
+        sc.set_instances(vec![InstanceBatch {
+            mesh: "builtin:Cube".into(),
+            material: "builtin:Default".into(),
+            matrices: vec![Mat4::trs(rig.p(0.5, 0., -1.5), Quat::IDENTITY, Vec3::new(0.4, 0.4, 0.4))],
+            cast_shadows: true,
+            shadow_distance: 9.,
+            ..Default::default()
+        }]);
+        let mut frame = |z| {
+            let camera_pos = rig.p(0., 0., z);
+            let vp = ViewParams {
+                camera_pos,
+                view: Mat4::look_at_lh(camera_pos, camera_pos + rig.fwd, rig.up),
+                proj: Mat4::ortho_lh(12., 12., 0.1, 30.),
+                use_skybox: false,
+                shadows: true,
+                shadow_cascades: 1,
+                ..Default::default()
+            };
+            h.r.render_scene(&mut db, &mut sc, &vp, &mut h.rt);
+            let px = h.r.readback_rgba(&h.rt).unwrap();
+            (at(&px, SHADOW_X, 0.), h.r.stats().shadow_passes)
+        };
+        let (dark, passes) = frame(-8.);
+        assert_eq!(passes, faces);
+        assert_eq!(frame(-8.), (dark, 0));
+        let (lit, passes) = frame(-16.);
+        assert!(lit > dark + 50 && passes == faces, "light {light}: {dark} -> {lit}, {passes} passes");
+        assert_eq!(frame(-16.), (lit, 0));
+        assert_eq!(frame(-8.), (dark, faces));
+    }
+}
+
+#[test]
 fn local_shadows_drawn_again_only_when_something_moves() {
     register_builtin_components();
     let mut db = AssetDatabase::new();

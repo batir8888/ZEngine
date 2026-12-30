@@ -171,7 +171,7 @@ impl<B: OwnBackend> DeferredPass<B> {
         device: &B::Device,
         list: &mut B::CommandList,
         f: &FrameCb,
-        light_rows: &mut Vec<[f32; 4]>,
+        light_rows: &[[f32; 4]],
         scene_views: &SceneViews<'_, B>,
         samplers: CustomSamplers<B>,
         gbuf: &[Arc<B::View>; 4],
@@ -190,9 +190,7 @@ impl<B: OwnBackend> DeferredPass<B> {
 
         let span = timers.begin(list, "GPU.DeferredLight");
         list.set_pipeline(self.lighting.as_ref().expect("made"));
-        if light_rows.len() < light_clusters::LIGHT_ROWS_MAX {
-            light_rows.resize(light_clusters::LIGHT_ROWS_MAX, [0.0; 4]);
-        }
+        debug_assert_eq!(light_rows.len(), light_clusters::LIGHT_ROWS_MAX);
         list.set_constants(0, bytemuck::bytes_of(f))?;
         list.set_constants(3, bytemuck::bytes_of(&cb))?;
         list.set_constants(7, bytemuck::cast_slice(light_rows))?;

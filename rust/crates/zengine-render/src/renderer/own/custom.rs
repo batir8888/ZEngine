@@ -119,9 +119,10 @@ struct CachedCustom<B: OwnBackend> {
 pub(super) struct Customs<B: OwnBackend> {
     programs: FastMap<String, Option<Arc<CustomProgram>>>,
     view: FastMap<ViewKey, Vec<CachedCustom<B>>>,
-    /// `(db.resolve_epoch(), textures.views_version, textures.drawing_into, shader_globals.fingerprint())` at which
+    /// `(db.binding_epoch(), textures.views_version, textures.drawing_into, shader_globals.fingerprint())` at which
     /// `view` entries were resolved.
     cache_epoch: (u64, u64, usize, u64),
+    global_bindings: u64,
     /// GrabPass textures by name, with the format and size they were made for.
     grabs: FastMap<String, (Arc<B::Texture>, GrabSize)>,
     black: Option<View>,
@@ -136,6 +137,7 @@ impl<B: OwnBackend> Default for Customs<B> {
             programs: FastMap::default(),
             view: FastMap::default(),
             cache_epoch: (0, 0, 0, 0),
+            global_bindings: 0,
             grabs: FastMap::default(),
             black: None,
             gray: None,
@@ -148,11 +150,31 @@ impl<B: OwnBackend> Default for Customs<B> {
 impl<B: OwnBackend> Customs<B> {
     /// Invalidates cached custom materials only when asset epoch, GPU texture views, active render target, or global
     /// shader keywords/values/textures change (instead of clearing `self.view` every view, backlog G-17.2).
-    pub fn sync_epoch(&mut self, resolve_epoch: u64, views_version: u64, drawing_into: usize, globals_fp: u64) {
-        let cur = (resolve_epoch, views_version, drawing_into, globals_fp);
-        if self.cache_epoch != cur {
-            self.view.clear();
-            self.cache_epoch = cur;
+    pub fn sync_epoch(&mut self, resolve_epoch: u64, views_version: u64, drawing_into: usize) {
+        self.sync_texture_epoch(resolve_epoch, views_version, drawing_into);
+        let globals = crate::shader::shader_globals();
+        let fingerprint = globals.fingerprint();
+        if self.cache_epoch.3 != fingerprint {
+            let bindings = globals.binding_fingerprint();
+            if self.global_bindings != bindings {
+                self.view.clear();
+                self.global_bindings = bindings;
+            } else {
+                // A changing clock or camera position should not rebuild every pass, shader
+                // variant and texture table. Never mutate a material still used by a draw.
+                self.view.retain(|_, entries| {
+                    entries.retain_mut(|entry| {
+                        let Some(shader) = entry.shader_weak.upgrade() else { return false };
+                        if let Some(material) = &mut entry.material {
+                            let Some(material) = Arc::get_mut(material) else { return false };
+                            custom::apply_global_values(&shader, &globals, &mut material.props);
+                        }
+                        entry.mat_weak.strong_count() > 0
+                    });
+                    !entries.is_empty()
+                });
+            }
+            self.cache_epoch.3 = fingerprint;
         } else if self.view.len() > 256 {
             self.view.retain(|_, list| {
                 list.retain(|e| e.mat_weak.strong_count() > 0 && e.shader_weak.strong_count() > 0);
@@ -252,7 +274,7 @@ impl<B: OwnBackend> Context<'_, B> {
         let lightmapped = lightmap.is_some() && custom::own_code_has_lightmap(s, pass_desc);
         let stamp = self.shaders.stamp(self.db, &mat.shader);
         self.customs.sync_texture_epoch(
-            self.db.resolve_epoch(),
+            self.db.binding_epoch(),
             self.textures.views_version,
             self.textures.drawing_into,
         );
@@ -315,7 +337,7 @@ impl<B: OwnBackend> Context<'_, B> {
                 }
                 None => None,
             };
-            self.customs.cache_epoch.0 = self.db.resolve_epoch();
+            self.customs.cache_epoch.0 = self.db.binding_epoch();
             self.customs.cache_epoch.1 = self.textures.views_version;
             self.customs.cache_epoch.2 = self.textures.drawing_into;
             let list = self.customs.view.entry(key).or_default();
@@ -393,7 +415,7 @@ impl<B: OwnBackend> Context<'_, B> {
     ) -> Result<Option<Arc<CustomMaterial<B>>>, String> {
         let stamp = self.shaders.stamp(self.db, &mat.shader);
         self.customs.sync_texture_epoch(
-            self.db.resolve_epoch(),
+            self.db.binding_epoch(),
             self.textures.views_version,
             self.textures.drawing_into,
         );
@@ -420,7 +442,7 @@ impl<B: OwnBackend> Context<'_, B> {
         let mut streamed = SmallVec::new();
         let material =
             self.material_tracked(s, mat, keywords, targets, instanced, lightmapped, skinned, Some(&mut streamed))?;
-        self.customs.cache_epoch.0 = self.db.resolve_epoch();
+        self.customs.cache_epoch.0 = self.db.binding_epoch();
         self.customs.cache_epoch.1 = self.textures.views_version;
         self.customs.cache_epoch.2 = self.textures.drawing_into;
         let list = self.customs.view.entry(key).or_default();

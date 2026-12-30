@@ -25,6 +25,7 @@ pub(super) struct Timers<B: OwnBackend> {
     tick_ms: f64,
     /// Results harvested last, per track (milliseconds).
     pub(super) last: Vec<(&'static str, f64)>,
+    slot_out: Vec<(&'static str, f64, f64, f64)>,
     /// Accumulated GPU work time and rendered frame count since the last [`Self::take_gpu_time`].
     gpu_ms: std::cell::Cell<f64>,
     gpu_frames: std::cell::Cell<u32>,
@@ -55,6 +56,7 @@ impl<B: OwnBackend> Timers<B> {
             current: None,
             tick_ms: 1000.0 / frequency.max(1) as f64,
             last: Vec::new(),
+            slot_out: Vec::new(),
             gpu_ms: std::cell::Cell::new(0.0),
             gpu_frames: std::cell::Cell::new(0),
         }
@@ -138,7 +140,7 @@ impl<B: OwnBackend> Timers<B> {
 
     /// Adds the results that arrived to the profiler, correlating each slot with its original `frame_id`.
     pub(super) fn harvest(&mut self, device: &B::Device, wait: bool) {
-        let mut agg = Vec::new();
+        let mut fresh = false;
         for slot in &mut self.slots {
             let Some(fence) = slot.fence else { continue };
             if wait && device.wait(fence).is_err() || !device.reached(fence) {
@@ -149,14 +151,18 @@ impl<B: OwnBackend> Timers<B> {
             {
                 let tick = |i: u32| u64::from_le_bytes(bytes[i as usize * 8..][..8].try_into().expect("8 bytes"));
                 let (mut min_t0, mut max_t1, mut has_main) = (u64::MAX, 0u64, false);
-                let mut slot_out = Vec::with_capacity(slot.spans.len());
+                self.slot_out.clear();
                 for &(track, begin, start_us) in &slot.spans {
                     let (t0, t1) = (tick(begin), tick(begin + 1));
                     if t1 >= t0 {
                         let ms = (t1 - t0) as f64 * self.tick_ms;
                         let dur_us = ms * 1000.0;
-                        slot_out.push((track, ms, start_us, dur_us));
-                        add_timing(&mut agg, track, ms);
+                        self.slot_out.push((track, ms, start_us, dur_us));
+                        if !fresh {
+                            self.last.clear();
+                            fresh = true;
+                        }
+                        add_timing(&mut self.last, track, ms);
                         min_t0 = min_t0.min(t0);
                         max_t1 = max_t1.max(t1);
                     }
@@ -164,9 +170,7 @@ impl<B: OwnBackend> Timers<B> {
                         has_main = true;
                     }
                 }
-                if !slot_out.is_empty() {
-                    publish_slot_timings(slot.frame_id, &slot_out, &mut self.last);
-                }
+                publish_slot_timings(slot.frame_id, &self.slot_out);
                 if min_t0 != u64::MAX && max_t1 >= min_t0 {
                     self.gpu_ms.set(self.gpu_ms.get() + (max_t1 - min_t0) as f64 * self.tick_ms);
                 }
@@ -176,9 +180,6 @@ impl<B: OwnBackend> Timers<B> {
             }
             slot.spans.clear();
             slot.fence = None;
-        }
-        if !agg.is_empty() {
-            self.last = agg;
         }
     }
 }

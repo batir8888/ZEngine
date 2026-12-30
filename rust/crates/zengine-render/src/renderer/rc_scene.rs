@@ -9,7 +9,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
 use zengine_core::{FastMap, FastSet, log_warn};
-use zengine_gi_data::bvh::{Bvh, Triangle};
+use zengine_gi_data::bvh::{BvhBuilder, Triangle};
 use zengine_gi_data::rt::{RtLight, RtObject};
 use zengine_gi_data::scene::{Rgb, linear};
 use zengine_gi_data::tile::Tile;
@@ -36,6 +36,22 @@ pub(crate) const SIDES: [u32; CASCADES] = [4, 4, 8, 8, 8];
 pub(crate) const REACH: f32 = 4.0;
 /// Boxes of changes `CSRenew` takes at once.
 pub(crate) const BOXES: usize = 8;
+
+/// Keep the first BOXES exact. A final overflow entry tells every view to
+/// combine the entire set, including any earlier changes pending for that view.
+pub(crate) type ObjectChanges = smallvec::SmallVec<[Aabb; BOXES + 1]>;
+
+fn add_change(changes: &mut ObjectChanges, bounds: Aabb) {
+    if !bounds.is_valid() {
+        return;
+    }
+    if changes.len() <= BOXES {
+        changes.push(bounds);
+    } else {
+        changes[BOXES].encapsulate(&bounds);
+    }
+}
+
 /// Instances that go into rays at most, the largest ones: grass by the million would only take the room of what casts
 /// light's way.
 const MOST_INSTANCES: usize = 20_000;
@@ -157,9 +173,8 @@ struct PooledMesh {
     /// Its root in the node pool.
     root: u32,
     nodes: usize,
-    /// Its first triangle in `tris`, and triangle indices reordered into BVH leaf order for compact BLAS builds.
+    /// Its first triangle in both the software and hardware triangle pools.
     first_tri: u32,
-    blas_indices: Vec<u32>,
     /// In its own space.
     bounds: Aabb,
     triangles: usize,
@@ -211,6 +226,11 @@ type PooledTile = (Arc<Texture>, Option<(u32, Rgb)>);
 #[derive(Default)]
 pub(crate) struct RcScene {
     meshes: FastMap<usize, PooledMesh>,
+    mesh_keys: FastMap<u32, usize>,
+    live_meshes: FastSet<usize>,
+    builder: BvhBuilder,
+    /// Hardware primitive indices follow the same leaf order and free ranges as `tris`.
+    blas_indices: Vec<[u32; 3]>,
     tiles: FastMap<usize, PooledTile>,
     /// Upload appended data and patches to recycled ranges since the last GPU update.
     pub(crate) nodes: Vec<GpuNode>,
@@ -232,6 +252,9 @@ pub(crate) struct RcScene {
     /// The ids of the objects of `instances`, in their order.
     ids: Vec<u64>,
     objects: Vec<RtObject>,
+    spare_objects: Vec<RtObject>,
+    order: Vec<u32>,
+    dirty: Vec<usize>,
     /// Persistent lookup `object_id -> index in self.objects` and `object_id -> index in self.instances` (G-11.4),
     /// eliminating two 20k-entry `FastMap` allocations per update and enabling in-place TLAS BVH refits.
     obj_index: FastMap<u64, usize>,
@@ -251,11 +274,17 @@ fn same(a: &RtObject, b: &RtObject) -> bool {
     a.world == b.world
         && Arc::ptr_eq(&a.mesh, &b.mesh)
         && a.tint == b.tint
-        && match (&a.material, &b.material) {
-            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-            (None, None) => true,
-            _ => false,
-        }
+        && same_asset(&a.material, &b.material)
+        && same_asset(&a.albedo_map, &b.albedo_map)
+        && same_asset(&a.emission_map, &b.emission_map)
+}
+
+fn same_asset<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn bounds_of(o: &RtObject) -> Aabb {
@@ -263,16 +292,29 @@ fn bounds_of(o: &RtObject) -> Aabb {
 }
 
 impl RcScene {
+    pub(crate) fn take_object_storage(&mut self) -> Vec<RtObject> {
+        std::mem::take(&mut self.spare_objects)
+    }
+
+    fn replace_objects(&mut self, objects: Vec<RtObject>) {
+        self.spare_objects = std::mem::replace(&mut self.objects, objects);
+        self.spare_objects.clear();
+    }
+
     /// Takes the objects rays can hit; returned, the boxes of what changed (where an object was and where it is).
     #[allow(dead_code)]
-    pub(crate) fn set_objects(&mut self, objects: Vec<RtObject>) -> Vec<Aabb> {
+    pub(crate) fn set_objects(&mut self, objects: Vec<RtObject>) -> ObjectChanges {
         self.set_objects_with_proxies(objects, FastSet::default())
     }
 
     /// Takes the objects rays can hit plus the ids backed by opaque proxy meshes (keeps averaged material albedo).
     /// Diffs against persistent `obj_index` + `seen_gen` (zero per-call `FastMap` allocations) and performs an
     /// incremental bottom-up TLAS BVH refit when only existing objects moved or changed material (G-11.4).
-    pub(crate) fn set_objects_with_proxies(&mut self, objects: Vec<RtObject>, proxy_ids: FastSet<u64>) -> Vec<Aabb> {
+    pub(crate) fn set_objects_with_proxies(
+        &mut self,
+        objects: Vec<RtObject>,
+        proxy_ids: FastSet<u64>,
+    ) -> ObjectChanges {
         self.diff_gen = self.diff_gen.wrapping_add(1);
         if self.diff_gen == 0 {
             self.seen_gen.fill(0);
@@ -282,8 +324,8 @@ impl RcScene {
         if self.seen_gen.len() < self.objects.len() {
             self.seen_gen.resize(self.objects.len(), 0);
         }
-        let mut changed = Vec::new();
-        let mut dirty_existing: Vec<usize> = Vec::new();
+        let mut changed = ObjectChanges::new();
+        self.dirty.clear();
         let mut kept = 0usize;
         let mut added = 0usize;
         let mut mesh_replaced = false;
@@ -294,25 +336,26 @@ impl RcScene {
                 let b = &self.objects[old_idx];
                 if !same(b, o) || self.proxy_ids.contains(&o.id) != proxy_ids.contains(&o.id) {
                     mesh_replaced |= !Arc::ptr_eq(&b.mesh, &o.mesh);
-                    changed.push(bounds_of(b));
-                    changed.push(bounds_of(o));
-                    dirty_existing.push(new_idx);
+                    add_change(&mut changed, bounds_of(b));
+                    add_change(&mut changed, bounds_of(o));
+                    self.dirty.push(new_idx);
                 }
             } else {
                 added += 1;
-                changed.push(bounds_of(o));
+                add_change(&mut changed, bounds_of(o));
             }
         }
         let removed = self.objects.len().saturating_sub(kept);
         if removed > 0 {
             for (idx, o) in self.objects.iter().enumerate() {
                 if self.seen_gen[idx] != stamp {
-                    changed.push(bounds_of(o));
+                    add_change(&mut changed, bounds_of(o));
                 }
             }
         }
-        changed.retain(|b| b.is_valid());
-        if changed.is_empty() && added == 0 && removed == 0 && self.placed > 0 {
+        if self.dirty.is_empty() && added == 0 && removed == 0 && self.placed > 0 {
+            self.spare_objects = objects;
+            self.spare_objects.clear();
             return changed;
         }
         if removed > 0 || mesh_replaced {
@@ -325,12 +368,12 @@ impl RcScene {
             && self.placed > 0
             && !self.top.is_empty()
             && self.refit_count < 64
-            && dirty_existing.len() <= refit_limit
+            && self.dirty.len() <= refit_limit
         {
             self.proxy_ids = proxy_ids;
             let mut can_refit = true;
-            for &new_idx in &dirty_existing {
-                let o = &objects[new_idx];
+            for i in 0..self.dirty.len() {
+                let o = &objects[self.dirty[i]];
                 let Some(&inst_idx) = self.inst_index.get(&o.id) else {
                     can_refit = false;
                     break;
@@ -343,7 +386,7 @@ impl RcScene {
                 self.world_3x4[inst_idx] = crate::raytracing::instance_transform(&o.world);
             }
             if can_refit {
-                self.objects = objects;
+                self.replace_objects(objects);
                 self.obj_index.clear();
                 for (i, o) in self.objects.iter().enumerate() {
                     self.obj_index.insert(o.id, i);
@@ -356,10 +399,10 @@ impl RcScene {
                 }
                 // Tree surface area grew >2x (large teleports): fall through to full rebuild.
             } else {
-                self.objects = objects;
+                self.replace_objects(objects);
             }
         } else {
-            self.objects = objects;
+            self.replace_objects(objects);
             self.proxy_ids = proxy_ids;
         }
         self.place();
@@ -471,8 +514,12 @@ impl RcScene {
             return None;
         }
         let corners = mesh.indices.as_chunks::<3>().0;
-        let bvh =
-            Bvh::new(corners.iter().map(|t| Triangle { p: t.map(|i| mesh.vertices[i as usize].position) }).collect());
+        if corners.iter().flatten().any(|&i| i as usize >= mesh.vertices.len()) {
+            return None;
+        }
+        let mut large = BvhBuilder::default();
+        let builder = if triangles <= 32_768 { &mut self.builder } else { &mut large };
+        let bvh = builder.build(corners.iter().map(|t| Triangle { p: t.map(|i| mesh.vertices[i as usize].position) }));
         let nodes = bvh.nodes().len();
         let node_base = self.node_slots.allocate(&mut self.nodes, nodes) as u32;
         let tri_base = self.tri_slots.allocate(&mut self.tris, triangles) as u32;
@@ -480,10 +527,11 @@ impl RcScene {
             let first = if n.count > 0 { tri_base + n.first } else { node_base + n.first };
             *dst = GpuNode { lo: v3(n.bounds.min), first, hi: v3(n.bounds.max), count: n.count };
         }
-        let mut blas_indices = Vec::with_capacity(triangles * 3);
-        for (dst, &i) in self.tris[tri_base as usize..].iter_mut().zip(bvh.order()) {
+        self.blas_indices.resize(self.tris.len(), [0; 3]);
+        let indices = &mut self.blas_indices[tri_base as usize..];
+        for ((dst, ordered), &i) in self.tris[tri_base as usize..].iter_mut().zip(indices).zip(bvh.order()) {
             let tri = corners[i as usize];
-            blas_indices.extend_from_slice(&tri);
+            *ordered = tri;
             let v = tri.map(|k| &mesh.vertices[k as usize]);
             let [p0, p1, p2] = [v[0].position, v[1].position, v[2].position];
             *dst = GpuTri {
@@ -499,17 +547,10 @@ impl RcScene {
             };
         }
         let bounds = bvh.bounds();
+        self.mesh_keys.insert(node_base, key);
         self.meshes.insert(
             key,
-            PooledMesh {
-                _mesh: mesh.clone(),
-                root: node_base,
-                nodes,
-                first_tri: tri_base,
-                blas_indices,
-                bounds,
-                triangles,
-            },
+            PooledMesh { _mesh: mesh.clone(), root: node_base, nodes, first_tri: tri_base, bounds, triangles },
         );
         Some((node_base, tri_base, bounds))
     }
@@ -532,7 +573,9 @@ impl RcScene {
     }
 
     fn retire_meshes(&mut self, objects: &[RtObject]) {
-        let live: FastSet<_> = objects.iter().map(|o| Arc::as_ptr(&o.mesh) as usize).collect();
+        let live = &mut self.live_meshes;
+        live.clear();
+        live.extend(objects.iter().map(|o| Arc::as_ptr(&o.mesh) as usize));
         self.meshes.retain(|key, m| {
             if live.contains(key) {
                 return true;
@@ -541,6 +584,7 @@ impl RcScene {
             self.node_slots.free.push(n..n + m.nodes);
             self.tri_slots.free.push(t..t + m.triangles);
             self.retired_roots.push(m.root);
+            self.mesh_keys.remove(&m.root);
             false
         });
         self.node_slots.coalesce();
@@ -552,6 +596,8 @@ impl RcScene {
             return;
         }
         self.meshes.clear();
+        self.mesh_keys.clear();
+        self.blas_indices.clear();
         self.tiles.clear();
         self.nodes.clear();
         self.tris.clear();
@@ -566,29 +612,43 @@ impl RcScene {
     fn place(&mut self) {
         self.compact();
         let objects = std::mem::take(&mut self.objects);
-        let mut placed: Vec<GpuInstance> = Vec::with_capacity(objects.len());
-        let mut worlds: Vec<[f32; 12]> = Vec::with_capacity(objects.len());
-        let mut ids = Vec::with_capacity(objects.len());
+        self.instances.clear();
+        self.world_3x4.clear();
+        self.ids.clear();
+        self.instances.reserve(objects.len());
+        self.world_3x4.reserve(objects.len());
+        self.ids.reserve(objects.len());
         for o in &objects {
             let Some(g) = self.build_instance(o) else { continue };
-            placed.push(g);
-            worlds.push(crate::raytracing::instance_transform(&o.world));
-            ids.push(o.id);
+            self.instances.push(g);
+            self.world_3x4.push(crate::raytracing::instance_transform(&o.world));
+            self.ids.push(o.id);
         }
         self.objects = objects;
         self.obj_index.clear();
         for (i, o) in self.objects.iter().enumerate() {
             self.obj_index.insert(o.id, i);
         }
-        let mut order: Vec<u32> = (0..placed.len() as u32).collect();
+        self.order.clear();
+        self.order.extend(0..self.instances.len() as u32);
         self.top.clear();
-        if !placed.is_empty() {
-            self.top.push(GpuNode { lo: [0.0; 3], first: 0, hi: [0.0; 3], count: placed.len() as u32 });
-            split(&mut self.top, &mut order, &placed, 0);
+        if !self.instances.is_empty() {
+            self.top.push(GpuNode { lo: [0.0; 3], first: 0, hi: [0.0; 3], count: self.instances.len() as u32 });
+            split(&mut self.top, &mut self.order, &self.instances, 0);
         }
-        self.instances = order.iter().map(|&i| placed[i as usize]).collect();
-        self.world_3x4 = order.iter().map(|&i| worlds[i as usize]).collect();
-        self.ids = order.iter().map(|&i| ids[i as usize]).collect();
+        // Apply the leaf permutation in place. Mark each visited destination as fixed.
+        for start in 0..self.order.len() {
+            let mut dst = start;
+            while self.order[dst] as usize != start {
+                let src = self.order[dst] as usize;
+                self.instances.swap(dst, src);
+                self.world_3x4.swap(dst, src);
+                self.ids.swap(dst, src);
+                self.order[dst] = dst as u32;
+                dst = src;
+            }
+            self.order[dst] = dst as u32;
+        }
         self.inst_index.clear();
         for (i, &id) in self.ids.iter().enumerate() {
             self.inst_index.insert(id, i);
@@ -607,12 +667,13 @@ impl RcScene {
         self.placed += 1;
     }
 
-    /// Geometry of the pooled mesh rooted at `root` for compact hardware BLAS construction:
-    /// returns `(positions, bvh_ordered_indices)`.
-    pub(crate) fn mesh_blas_geometry(&self, root: u32) -> Option<(Vec<[f32; 3]>, &[u32])> {
-        let pm = self.meshes.values().find(|m| m.root == root)?;
-        let pos: Vec<[f32; 3]> = pm._mesh.vertices.iter().map(|v| [v.position.x, v.position.y, v.position.z]).collect();
-        Some((pos, &pm.blas_indices))
+    /// Geometry for compact hardware BLAS construction in the software BVH's triangle order.
+    pub(crate) fn mesh_blas_geometry(&self, root: u32, positions: &mut Vec<[f32; 3]>) -> Option<&[u32]> {
+        let pm = self.meshes.get(self.mesh_keys.get(&root)?)?;
+        positions.clear();
+        positions.extend(pm._mesh.vertices.iter().map(|v| v3(v.position)));
+        let first = pm.first_tri as usize;
+        Some(self.blas_indices[first..first + pm.triangles].as_flattened())
     }
 
     /// The ids of the objects behind the instances of the kernels, in their order.
@@ -657,44 +718,33 @@ fn split(top: &mut Vec<GpuNode>, order: &mut [u32], placed: &[GpuInstance], node
 }
 
 /// The lights as the kernels take them.
-pub(crate) fn gpu_lights(lights: &[RtLight]) -> Vec<GpuLight> {
-    lights
-        .iter()
-        .map(|l| GpuLight {
-            position: v3(l.position),
-            kind: l.kind,
-            direction: v3(l.direction),
-            range: l.range,
-            color: l.color,
-            cos_half: l.cos_half,
-            cos_inner: l.cos_inner,
-            inverse_square: l.inverse_square as u32,
-            shadows: l.shadows as u32,
-            pad: 0,
-        })
-        .collect()
+pub(crate) fn gpu_lights(lights: &[RtLight]) -> impl ExactSizeIterator<Item = GpuLight> {
+    lights.iter().map(|l| GpuLight {
+        position: v3(l.position),
+        kind: l.kind,
+        direction: v3(l.direction),
+        range: l.range,
+        color: l.color,
+        cos_half: l.cos_half,
+        cos_inner: l.cos_inner,
+        inverse_square: l.inverse_square as u32,
+        shadows: l.shadows as u32,
+        pad: 0,
+    })
 }
 
-/// The coarse image of the sky that rays read.
-pub(crate) fn gpu_sky(sky: &SkyImage) -> Vec<[f32; 4]> {
-    sky.coarse().iter().map(|c| [c[0], c[1], c[2], 0.0]).collect()
-}
-
-pub(crate) fn rt_lights(lights: &[LightInfo]) -> Vec<RtLight> {
-    lights
-        .iter()
-        .map(|l| RtLight {
-            kind: l.light_type,
-            position: l.pos,
-            direction: l.dir.normalize(),
-            color: [l.color.r, l.color.g, l.color.b],
-            range: l.range,
-            cos_half: l.cos_half,
-            cos_inner: l.cos_inner,
-            inverse_square: l.inverse_square,
-            shadows: l.shadows,
-        })
-        .collect()
+pub(crate) fn rt_lights(lights: &[LightInfo]) -> impl ExactSizeIterator<Item = RtLight> {
+    lights.iter().map(|l| RtLight {
+        kind: l.light_type,
+        position: l.pos,
+        direction: l.dir.normalize(),
+        color: [l.color.r, l.color.g, l.color.b],
+        range: l.range,
+        cos_half: l.cos_half,
+        cos_inner: l.cos_inner,
+        inverse_square: l.inverse_square,
+        shadows: l.shadows,
+    })
 }
 
 /// A material with its albedo and emission maps.
@@ -743,12 +793,13 @@ impl Gather {
         draws: &List<G>,
         db: &mut AssetDatabase,
         world: &RenderWorld,
+        mut out: Vec<RtObject>,
     ) -> (Vec<RtObject>, FastSet<u64>) {
-        if self.assets != db.resolve_epoch() {
-            self.assets = db.resolve_epoch();
+        if self.assets != db.binding_epoch() {
+            self.assets = db.binding_epoch();
             self.maps.clear();
         }
-        let mut out = Vec::new();
+        out.clear();
         let mut proxy_ids = FastSet::default();
         for (i, r) in draws.live_records() {
             if !matches!(r.kind, DrawKind::Mesh | DrawKind::DeformedMesh(_) | DrawKind::Terrain(_))
@@ -938,6 +989,57 @@ mod tests {
     }
 
     #[test]
+    fn large_updates_preserve_the_union_without_growing_a_box_per_instance() {
+        let mut changes = ObjectChanges::new();
+        add_change(&mut changes, Aabb::default());
+        assert!(changes.is_empty());
+        let mut expected = Aabb::default();
+        for i in 0..40_000 {
+            let at = Vec3::new(i as f32, -(i as f32), (i % 39) as f32);
+            let one = Aabb { min: at, max: at + Vec3::ONE };
+            add_change(&mut changes, one);
+            expected.encapsulate(&one);
+            if i < BOXES {
+                assert_eq!(changes[i].min, one.min);
+            }
+        }
+        assert!(!changes.spilled());
+        assert_eq!(changes.len(), BOXES + 1);
+        let mut actual = Aabb::default();
+        for bounds in changes {
+            actual.encapsulate(&bounds);
+        }
+        assert_eq!((actual.min, actual.max), (expected.min, expected.max));
+    }
+
+    #[test]
+    fn top_level_permutation_preserves_ids_and_worlds_and_refits_texture_edits() {
+        let mut scene = RcScene::default();
+        let quad = Arc::new(create_builtin_mesh("Quad").unwrap());
+        let mut objects = Vec::new();
+        for i in 0..127 {
+            let mut item = object(i, &quad);
+            item.world = Mat4::from_translation(Vec3::new(((i * 43) % 127) as f32, i as f32, 0.));
+            objects.push(item);
+        }
+        scene.set_objects(objects.clone());
+        assert_eq!(scene.ids.len(), 127);
+        for (i, &id) in scene.ids.iter().enumerate() {
+            let item = &objects[id as usize];
+            assert_eq!(scene.world_3x4[i], crate::raytracing::instance_transform(&item.world));
+            assert_eq!(scene.inst_index[&id], i);
+            assert_eq!(instance_bounds(&scene.instances[i]).center(), bounds_of(item).center());
+        }
+        assert!(scene.set_objects(objects.clone()).is_empty());
+        objects[12].emission_map = Some(Arc::new(Texture::default()));
+        assert_eq!(scene.set_objects(objects.clone()).len(), 2);
+        objects[12].emission_map = Some(Arc::new(Texture::default()));
+        assert_eq!(scene.set_objects(objects).len(), 2);
+        let spare = scene.take_object_storage();
+        assert!(spare.is_empty() && spare.capacity() >= 127);
+    }
+
+    #[test]
     fn replacements_patch_only_retired_geometry_across_refits_and_rebuilds() {
         let mut scene = RcScene::default();
         let mut quad = create_builtin_mesh("Quad").unwrap();
@@ -953,7 +1055,11 @@ mod tests {
             assert_eq!(scene.instances[scene.inst_index[&2]].root, root);
             let replaced = scene.instances[scene.inst_index[&1]].root;
             assert_ne!(root, replaced);
-            assert_eq!(scene.mesh_blas_geometry(replaced).unwrap().0[0][0], -(i as f32));
+            let mut positions = Vec::new();
+            let indices = scene.mesh_blas_geometry(replaced, &mut positions).unwrap();
+            assert_eq!(positions[0][0], -(i as f32));
+            assert_eq!(indices.len(), quad.indices.len());
+            assert_eq!(scene.mesh_keys.len(), 2);
             if i > 1 {
                 assert_eq!(scene.retired_roots, [replaced]);
                 assert_eq!(scene.tri_slots.patches.len(), 1);

@@ -250,6 +250,8 @@ pub(crate) fn cpu_parent_of(track: &'static str) -> Option<&'static str> {
         Some("CPU.Shadows")
     } else if track.starts_with("CPU.Submit.") {
         Some("CPU.Submit")
+    } else if track.starts_with("CPU.Probes.Upload.") {
+        Some("CPU.Probes.Upload")
     } else if track.starts_with("CPU.") {
         Some("Render.Scene")
     } else {
@@ -269,29 +271,20 @@ pub(crate) fn add_timing(out: &mut Vec<(&'static str, f64)>, track: &'static str
 pub(crate) fn publish_slot_timings(
     frame_id: u64,
     spans: &[(&'static str, f64, f64, f64)], // (track, ms, start_us, dur_us)
-    last: &mut Vec<(&'static str, f64)>,
 ) {
     if spans.is_empty() {
         return;
     }
-    let mut agg = Vec::new();
-    {
-        let mut p = zengine_platform::profiler::Profiler::get();
-        for &(track, ms, start_us, dur_us) in spans {
-            let parent = gpu_parent_of(track);
-            let depth = if parent.is_some() { 1 } else { 0 };
-            p.add_gpu_span_for_frame(frame_id, track, parent, ms, start_us, dur_us, depth);
-            add_timing(&mut agg, track, ms);
-        }
+    let mut p = zengine_platform::profiler::Profiler::get();
+    for &(track, ms, start_us, dur_us) in spans {
+        let parent = gpu_parent_of(track);
+        let depth = if parent.is_some() { 1 } else { 0 };
+        p.add_gpu_span_for_frame(frame_id, track, parent, ms, start_us, dur_us, depth);
     }
-    *last = agg;
 }
 
 /// Adds the CPU time since `start` to the profiler track `track` (`"CPU.<pass>"`) under its canonical parent.
 pub(crate) fn cpu_track(track: &'static str, start: std::time::Instant) {
-    zengine_platform::profiler::Profiler::get().add_explicit(
-        track,
-        cpu_parent_of(track),
-        start.elapsed().as_secs_f64() * 1000.0,
-    );
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    zengine_platform::profiler::Profiler::get().add_explicit(track, cpu_parent_of(track), ms);
 }

@@ -81,6 +81,37 @@ fn center(r: &mut Renderer, db: &mut AssetDatabase, s: &mut Scene, vp: &ViewPara
 }
 
 #[test]
+fn runtime_mesh_replacements_resolve_empty_and_shared_geometry_without_scene_edits() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let mut s = scene();
+    let (go, mr) = cube(&mut s, 0.0, "builtin:Red");
+    s.get_as_mut::<MeshRenderer>(mr).unwrap().mesh = "mesh:animated".into();
+    let vp = view(None, -1);
+    let mesh = db.load_mesh("builtin:Cube").unwrap();
+    let empty = std::sync::Arc::new(zengine_assets::Mesh::default());
+    let mut replace = |s: &mut Scene, geometry, expected| {
+        db.register_transient_mesh("mesh:animated", geometry);
+        assert_eq!(center(&mut r, &mut db, s, &vp, &mut rt), expected);
+    };
+    replace(&mut s, Some(empty.clone()), Seen::Nothing);
+    replace(&mut s, Some(mesh.clone()), Seen::Red);
+    replace(&mut s, Some(empty.clone()), Seen::Nothing);
+    s.set_position(go, Vec3::new(8., 0., 0.));
+    let (_, mr2) = cube(&mut s, 0.0, "builtin:Green");
+    s.get_as_mut::<MeshRenderer>(mr2).unwrap().mesh = "mesh:animated".into();
+    replace(&mut s, Some(mesh.clone()), Seen::Green);
+    replace(&mut s, Some(empty.clone()), Seen::Nothing);
+    replace(&mut s, Some(mesh.clone()), Seen::Green);
+    s.set_position(go, Vec3::ZERO);
+    s.get_as_mut::<MeshRenderer>(mr2).unwrap().mesh.clear();
+    replace(&mut s, Some(empty), Seen::Nothing);
+    replace(&mut s, Some(mesh), Seen::Red);
+    replace(&mut s, None, Seen::Nothing);
+}
+
+#[test]
 fn edits_between_frames_show_in_the_next_frame() {
     let Some(mut r) = renderer() else { return };
     let mut db = AssetDatabase::new();
@@ -540,6 +571,57 @@ fn instance_batch_per_instance_tints_render_distinct_colors() {
     assert_eq!(draws, empty + 1, "tinted instances must stay in one draw call");
     assert!(left[0] > 100 && left[0] > left[2] + 60, "expected red left instance, got {left:?}");
     assert!(right[2] > 100 && right[2] > right[0] + 60, "expected blue right instance, got {right:?}");
+}
+
+#[test]
+fn dense_instances_write_depth_across_parallel_and_partial_moves() {
+    use zengine_render::PipelineRendererKind::{Deferred, Forward};
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let mut s = scene();
+    cube(&mut s, 0., "builtin:Red");
+    let mut vp = view(None, -1);
+    vp.config.geometry_mode = zengine_render::GeometryMode::Standard;
+    vp.config.occlusion_min_triangles = 0;
+    // Large enough to skip the second geometry pass. Alternate a bulk update
+    // and a one-instance edit in the last, partial chunk of the same buffer.
+    const N: usize = 8193;
+    let at = |z| Mat4::from_translation(Vec3::new(0., 0., z));
+    let mut matrices = vec![Mat4::from_translation(Vec3::new(60., 0., 0.)); N];
+    for kind in [Forward, Deferred] {
+        vp.config.renderer_kind = kind;
+        for split in [true, false] {
+            vp.history += 1;
+            vp.occlusion_culling = split;
+            matrices.fill(Mat4::from_translation(Vec3::new(60., 0., 0.)));
+            matrices[N - 1] = at(2.);
+            s.set_instances(vec![InstanceBatch {
+                mesh: "builtin:Sphere".into(),
+                material: "builtin:Green".into(),
+                matrices: matrices.clone(),
+                ..Default::default()
+            }]);
+            assert_eq!(center(&mut r, &mut db, &mut s, &vp, &mut rt), Seen::Red);
+            matrices.fill(Mat4::from_translation(Vec3::new(-60., 0., 0.)));
+            matrices[N - 1] = at(-2.);
+            assert!(s.move_instances(0, 0, &matrices));
+            assert_eq!(center(&mut r, &mut db, &mut s, &vp, &mut rt), Seen::Green);
+            assert!(s.move_instances(0, N - 1, &[at(2.)]));
+            assert_eq!(center(&mut r, &mut db, &mut s, &vp, &mut rt), Seen::Red);
+            assert_eq!(center(&mut r, &mut db, &mut s, &vp, &mut rt), Seen::Red);
+        }
+    }
+    // A manually selected cluster path still owns the depth pass on dense geometry.
+    vp.config.renderer_kind = Forward;
+    vp.config.geometry_mode = zengine_render::GeometryMode::Compute;
+    vp.occlusion_culling = false;
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let tracks = r.collect_gpu_timings(true);
+    if r.gpu_timing_available() && r.compute_shaders() {
+        assert!(tracks.iter().any(|&(name, _)| name == "GPU.Meshlets.Compute"), "{tracks:?}");
+    }
+    assert_eq!(center(&mut r, &mut db, &mut s, &vp, &mut rt), Seen::Red);
 }
 
 #[test]

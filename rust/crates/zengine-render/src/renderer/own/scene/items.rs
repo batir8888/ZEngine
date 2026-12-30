@@ -88,6 +88,8 @@ pub(super) struct Draw<'a, B: OwnBackend> {
     pub(super) mat: &'a Arc<Material>,
 }
 
+type BindlessGroupKey = (u64, u8, bool, u32, (i32, i32, i32), u64, usize);
+
 /// What only changes with the draw list's records ([`draw_list::List::structure`]), kept across frames instead of
 /// grouped and sorted again for every view.
 #[derive(Default)]
@@ -97,20 +99,25 @@ pub(super) struct ListOrders {
     /// By slot: the rank of the record's group of opaque built-in materials ([`Item::group`]), or [`NO_GROUP`].
     pub(super) rank: Vec<u32>,
     /// The slots (renderers in order, then instance batches) in the order of plain and of cutout shadow casters
-    /// (stable sorts by the keys of [`super::shadows::Casters::new`]), and the casters they make but for the draw
+    /// (stable sorts by the keys of [`super::shadows::Casters::gather`]), and the casters they make but for the draw
     /// (side by side: a view reads them in order instead of each record and material).
     pub(super) plain: Vec<u32>,
     pub(super) cut: Vec<u32>,
     pub(super) plain_casters: Vec<Caster>,
     pub(super) cut_casters: Vec<Caster>,
-    /// By slot: [`CASTS`] and [`CUTOUT_BLEND`].
+    /// Shadow caster flags by slot, including distance and LOD dependencies.
     pub(super) flags: Vec<u8>,
+    groups: Vec<(u64, bool, usize, u64, u32)>,
+    bindless_groups: Vec<(BindlessGroupKey, usize, u32)>,
+    samplers: FastMap<usize, (i32, i32, i32)>,
 }
 
 /// [`ListOrders::flags`]: the record casts shadows.
 pub(super) const CASTS: u8 = 1;
 /// [`ListOrders::flags`]: the record's material is cutout (a caster of the cutout pass when the view has its alpha).
 pub(super) const CUTOUT_BLEND: u8 = 2;
+pub(super) const SHADOW_DISTANCE: u8 = 4;
+pub(super) const SHADOW_LOD: u8 = 8;
 
 impl ListOrders {
     #[allow(clippy::too_many_arguments)]
@@ -129,55 +136,58 @@ impl ListOrders {
             return;
         }
         self.key = key;
-        let slots: Vec<u32> = list.order().iter().copied().chain(list.tail_slots().map(|i| i as u32)).collect();
+        let slots = &mut self.cut;
+        slots.clear();
+        slots.extend_from_slice(list.order());
+        slots.extend(list.tail_slots().map(|i| i as u32));
         let mat = |r: &Rec<OwnDraws<B>>| -> *const Material { Arc::as_ptr(r.mat.as_ref().unwrap_or(default)) };
         self.rank.clear();
         self.rank.resize(list.len(), NO_GROUP);
         if bindless {
             // Group by bindless batch state (kind tag, double-sidedness, pool page, sampler) then mesh, so multi-draw
             // batches do not split across materials and instances of one mesh merge across materials.
-            type BindlessGroupKey = (u64, u8, bool, u32, (i32, i32, i32), u64, usize);
-            let mut samplers: FastMap<usize, (i32, i32, i32)> = FastMap::default();
-            let mut groups: Vec<(BindlessGroupKey, usize, u32)> = (slots.iter())
-                .filter_map(|&s| {
-                    let r = &list[s as usize];
-                    let m = r.mat.as_ref().unwrap_or(default);
-                    let builtin = m.blend_mode != 2 && !Material::is_custom_shader(&m.shader);
-                    if !builtin {
-                        return None;
+            let samplers = &mut self.samplers;
+            samplers.clear();
+            let groups = &mut self.bindless_groups;
+            groups.clear();
+            groups.extend(slots.iter().filter_map(|&s| {
+                let r = &list[s as usize];
+                let m = r.mat.as_ref().unwrap_or(default);
+                let builtin = m.blend_mode != 2 && !Material::is_custom_shader(&m.shader);
+                if !builtin {
+                    return None;
+                }
+                let mp = mat(r) as usize;
+                let sk = *samplers.entry(mp).or_insert_with(|| {
+                    if m.albedo_map.is_empty() {
+                        return (-1, -1, -1);
                     }
-                    let mp = mat(r) as usize;
-                    let sk = *samplers.entry(mp).or_insert_with(|| {
-                        if m.albedo_map.is_empty() {
-                            return (-1, -1, -1);
-                        }
-                        db.load_texture(&m.albedo_map).map_or((-1, -1, -1), |t| {
-                            (t.filter_mode.clamp(0, 2), t.wrap_mode.clamp(0, 2), t.aniso_level.clamp(1, 16))
-                        })
-                    });
-                    let skinned = matches!(r.kind, DrawKind::Skinned(_));
-                    let deformed_mesh = matches!(r.kind, DrawKind::DeformedMesh(_));
-                    let tag = if r.instances.is_some() {
-                        3
-                    } else if deformed_mesh {
-                        4
-                    } else if skinned {
-                        2
-                    } else if is_lightmapped(r.go) {
-                        1
-                    } else {
-                        0
-                    };
-                    let page = if tag == 0 { r.gpu.page } else { 0 };
-                    // Pooled static (0) and lightmapped (1) merge across materials; skinned/chunks keep per-material
-                    // groups to avoid rebinding materials unnecessarily.
-                    let mat_group = if tag <= 1 { 0 } else { mp };
-                    Some(((frame::builtin_queue(m), tag, m.double_sided, page, sk, r.gpu.id, mat_group), mp, s))
-                })
-                .collect();
+                    db.load_texture(&m.albedo_map).map_or((-1, -1, -1), |t| {
+                        (t.filter_mode.clamp(0, 2), t.wrap_mode.clamp(0, 2), t.aniso_level.clamp(1, 16))
+                    })
+                });
+                let skinned = matches!(r.kind, DrawKind::Skinned(_));
+                let deformed_mesh = matches!(r.kind, DrawKind::DeformedMesh(_));
+                let tag = if r.instances.is_some() {
+                    3
+                } else if deformed_mesh {
+                    4
+                } else if skinned {
+                    2
+                } else if is_lightmapped(r.go) {
+                    1
+                } else {
+                    0
+                };
+                let page = if tag == 0 { r.gpu.page } else { 0 };
+                // Pooled static (0) and lightmapped (1) merge across materials; skinned/chunks keep per-material
+                // groups to avoid rebinding materials unnecessarily.
+                let mat_group = if tag <= 1 { 0 } else { mp };
+                Some(((frame::builtin_queue(m), tag, m.double_sided, page, sk, r.gpu.id, mat_group), mp, s))
+            }));
             groups.sort_unstable();
             let (mut rank, mut last) = (0, None);
-            for (gkey, _, slot) in groups {
+            for &(gkey, _, slot) in groups.iter() {
                 if last.is_some_and(|l| l != gkey) {
                     rank += 1;
                 }
@@ -185,17 +195,17 @@ impl ListOrders {
                 self.rank[slot as usize] = rank;
             }
         } else {
-            let mut groups: Vec<(u64, bool, usize, u64, u32)> = (slots.iter())
-                .filter_map(|&s| {
-                    let r = &list[s as usize];
-                    let m = r.mat.as_ref().unwrap_or(default);
-                    let builtin = m.blend_mode != 2 && !Material::is_custom_shader(&m.shader);
-                    builtin.then(|| (frame::builtin_queue(m), m.double_sided, mat(r) as usize, r.gpu.id, s))
-                })
-                .collect();
+            let groups = &mut self.groups;
+            groups.clear();
+            groups.extend(slots.iter().filter_map(|&s| {
+                let r = &list[s as usize];
+                let m = r.mat.as_ref().unwrap_or(default);
+                let builtin = m.blend_mode != 2 && !Material::is_custom_shader(&m.shader);
+                builtin.then(|| (frame::builtin_queue(m), m.double_sided, mat(r) as usize, r.gpu.id, s))
+            }));
             groups.sort_unstable();
             let (mut rank, mut last) = (0, None);
-            for (queue, two_sided, m, mesh, slot) in groups {
+            for &(queue, two_sided, m, mesh, slot) in groups.iter() {
                 if last.is_some_and(|l| l != (queue, two_sided, m, mesh)) {
                     rank += 1;
                 }
@@ -209,12 +219,11 @@ impl ListOrders {
         let shadow_mesh_id = |r: &Rec<OwnDraws<B>>| r.shadow_proxy.as_ref().map_or(r.gpu.id, |p| p.1.id);
         let two_sided_shadow =
             |r: &Rec<OwnDraws<B>>| !shadow_opaque(r) && r.mat.as_ref().unwrap_or(default).double_sided;
-        self.plain.clone_from(&slots);
+        self.plain.clone_from(slots);
         self.plain.sort_by_key(|&s| {
             let r = &list[s as usize];
             (shadow_mesh_id(r), two_sided_shadow(r), r.instances.is_some(), skinned(r), deformed_mesh(r))
         });
-        self.cut = slots;
         self.cut.sort_by_key(|&s| {
             let r = &list[s as usize];
             (
@@ -238,15 +247,66 @@ impl ListOrders {
                 group: if cutout { (mat(r) as usize, r.tint.a.to_bits()) } else { (0, 0) },
             }
         };
-        self.plain_casters = self.plain.iter().map(|&s| caster(s, false)).collect();
-        self.cut_casters = self.cut.iter().map(|&s| caster(s, true)).collect();
+        self.plain_casters.clear();
+        self.plain_casters.extend(self.plain.iter().map(|&s| caster(s, false)));
+        self.cut_casters.clear();
+        self.cut_casters.extend(self.cut.iter().map(|&s| caster(s, true)));
         self.flags.clear();
         self.flags.resize(list.len(), 0);
         for &s in &self.plain {
             let r = &list[s as usize];
             let cutout = !shadow_opaque(r) && r.mat.as_ref().unwrap_or(default).blend_mode == 1;
-            self.flags[s as usize] = if r.cast_shadows { CASTS } else { 0 } | if cutout { CUTOUT_BLEND } else { 0 };
+            let mut flags = if r.cast_shadows { CASTS } else { 0 };
+            if cutout {
+                flags |= CUTOUT_BLEND;
+            }
+            if r.shadow_distance > 0. {
+                flags |= SHADOW_DISTANCE;
+            }
+            if r.instances.as_ref().is_some_and(|c| c.lod_count > 1) {
+                flags |= SHADOW_LOD;
+            }
+            self.flags[s as usize] = flags;
         }
+    }
+}
+
+pub(super) struct PickScratch<B: OwnBackend> {
+    sort: frame::SortScratch,
+    single: Picked<'static, B>,
+    workers: Vec<Picked<'static, B>>,
+    transparent: Vec<Item<'static>>,
+    shader_of: FastMap<usize, Option<Arc<ShaderAsset>>>,
+}
+
+impl<B: OwnBackend> Default for PickScratch<B> {
+    fn default() -> Self {
+        Self {
+            sort: Default::default(),
+            single: Default::default(),
+            workers: Vec::new(),
+            transparent: Vec::new(),
+            shader_of: FastMap::default(),
+        }
+    }
+}
+
+impl<B: OwnBackend> PickScratch<B> {
+    pub(super) fn recycle(
+        &mut self,
+        draws: Vec<Draw<'_, B>>,
+        opaque: Vec<Item<'_>>,
+        transparent: Vec<Item<'_>>,
+        mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>>,
+        mut cover: Cover,
+    ) {
+        self.single.draws = cleared(draws);
+        self.single.opaque = cleared(opaque);
+        self.transparent = cleared(transparent);
+        shader_of.clear();
+        self.shader_of = shader_of;
+        cover.clear();
+        self.single.cover = cover;
     }
 }
 
@@ -275,7 +335,7 @@ pub(super) fn pick_and_sort_items<'a, B: OwnBackend>(
     height: u32,
     db: &mut AssetDatabase,
     shaders: &mut ShaderLibrary,
-    sort_scratch: &mut frame::SortScratch,
+    scratch: &mut PickScratch<B>,
     stats: &mut RendererStats,
     stage: &mut std::time::Instant,
 ) -> ViewItems<'a, B> {
@@ -287,9 +347,12 @@ pub(super) fn pick_and_sort_items<'a, B: OwnBackend>(
     let slot_at = |i: usize| if i < order.len() { order[i] } else { (tail.start + i - order.len()) as u32 };
     // What the view draws of a run of the list (custom shaders are looked up after, in order: that needs `&mut`).
     let rank = &orders.rank;
-    let pick = |run: std::ops::Range<usize>| {
+    // Keep counters and Vec lengths local to a worker while it writes its run.
+    // Updating neighboring slots in place can bounce their shared cache lines.
+    let pick = |run: std::ops::Range<usize>, mut p: Picked<'a, B>| {
         let n = run.len();
-        let mut p = Picked { draws: Vec::with_capacity(n), opaque: Vec::with_capacity(n), ..Default::default() };
+        p.draws.reserve(n);
+        p.opaque.reserve(n);
         for slot in run.map(slot_at) {
             let r = &draw_list[slot as usize];
             if ((vp.culling_mask >> (r.layer & 31)) & 1) == 0
@@ -333,43 +396,59 @@ pub(super) fn pick_and_sort_items<'a, B: OwnBackend>(
         true => (jobs.worker_count() + 1).min(count / if forced { 1 } else { 1024 }).max(1),
         false => 1,
     };
-    let picked: Vec<Picked<'a, B>> = if runs > 1 {
-        let out: Vec<std::sync::Mutex<Picked<'a, B>>> = (0..runs).map(|_| Default::default()).collect();
+    let mut workers: Vec<Picked<'a, B>>;
+    let mut one: Picked<'a, B>;
+    let picked = if runs > 1 {
+        workers = std::mem::take(&mut scratch.workers);
+        workers.resize_with(runs, Picked::default);
+        // The job system takes a shared closure. Each job exclusively borrows its own
+        // run and returns it before the ordered merge, keeping the large buffers in place.
+        let out: SmallVec<[_; 32]> = workers.iter_mut().map(std::sync::Mutex::new).collect();
         jobs.parallel_for(runs, |i| {
-            let run = pick(count * i / runs..count * (i + 1) / runs);
-            *out[i].lock().unwrap_or_else(|e| e.into_inner()) = run;
+            let mut slot = out[i].lock().unwrap_or_else(|e| e.into_inner());
+            **slot = pick(count * i / runs..count * (i + 1) / runs, std::mem::take(&mut **slot));
         });
-        out.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+        drop(out);
+        workers.as_mut_slice()
     } else {
-        vec![pick(0..count)]
+        workers = Vec::new();
+        one = pick(0..count, std::mem::take(&mut scratch.single));
+        std::slice::from_mut(&mut one)
     };
     lap("CPU.Items.Pick", stage);
-    let mut draws = Vec::with_capacity(picked.iter().map(|p| p.draws.len()).sum());
-    let mut opaque = Vec::with_capacity(picked.iter().map(|p| p.opaque.len()).sum());
-    let mut transparent = Vec::new();
-    let (mut scene_bounds, mut cover) = (Aabb::default(), Cover::default());
-    // The shader asset of each material with its own shader, looked up once per view.
-    let mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>> = FastMap::default();
+    // A single run moves its storage straight into the result. Only the parallel
+    // merge needs destination buffers of its own.
     let picked_one = picked.len() == 1;
-    for mut p in picked {
+    let mut draws: Vec<Draw<'a, B>> = std::mem::take(&mut scratch.single.draws);
+    let mut opaque: Vec<Item<'a>> = std::mem::take(&mut scratch.single.opaque);
+    if !picked_one {
+        draws.reserve_exact(picked.iter().map(|p| p.draws.len()).sum());
+        opaque.reserve_exact(picked.iter().map(|p| p.opaque.len()).sum());
+    }
+    let mut transparent: Vec<Item<'a>> = std::mem::take(&mut scratch.transparent);
+    let (mut scene_bounds, mut cover) = (Aabb::default(), std::mem::take(&mut scratch.single.cover));
+    // The shader asset of each material with its own shader, looked up once per view.
+    let mut shader_of = std::mem::take(&mut scratch.shader_of);
+    for p in picked {
         let first = draws.len();
         if picked_one {
-            draws = p.draws;
+            draws = std::mem::take(&mut p.draws);
+            cover = std::mem::take(&mut p.cover);
         } else {
             draws.append(&mut p.draws);
+            cover.merge(&mut p.cover);
         }
         scene_bounds.encapsulate(&p.bounds);
         stats.culled += p.culled;
-        cover.merge(p.cover);
         if first != 0 {
             p.opaque.iter_mut().for_each(|it| it.rec += first);
         }
         if picked_one {
-            opaque = p.opaque;
+            opaque = std::mem::take(&mut p.opaque);
         } else {
             opaque.append(&mut p.opaque);
         }
-        for mut item in p.other {
+        for mut item in p.other.drain(..) {
             item.rec += first;
             if Material::is_custom_shader(&item.mat.shader) {
                 let key = Arc::as_ptr(item.mat) as usize;
@@ -381,11 +460,26 @@ pub(super) fn pick_and_sort_items<'a, B: OwnBackend>(
                 opaque.push(item)
             }
         }
+        if picked_one {
+            scratch.single.other = cleared(std::mem::take(&mut p.other));
+        }
+    }
+    if !picked_one && count <= 100_000 {
+        scratch.workers = workers
+            .into_iter()
+            .map(|p| Picked {
+                draws: cleared(p.draws),
+                opaque: cleared(p.opaque),
+                other: cleared(p.other),
+                cover: p.cover,
+                ..Default::default()
+            })
+            .collect();
     }
     // Forced runs (tests): a debug build checks them against one pass over the list.
     #[cfg(debug_assertions)]
     if runs > 1 && forced {
-        let one = pick(0..count);
+        let one = pick(0..count, Picked::default());
         assert!(one.draws.iter().map(|d| d.slot).eq(draws.iter().map(|d| d.slot)), "draws of the runs");
         let recs = |items: &mut dyn Iterator<Item = usize>| {
             let mut v: Vec<usize> = items.collect();
@@ -396,7 +490,7 @@ pub(super) fn pick_and_sort_items<'a, B: OwnBackend>(
         assert_eq!(recs(&mut a.map(|i| i.rec)), recs(&mut b.map(|i| i.rec)), "items of the runs");
     }
     lap("CPU.Items.Merge", stage);
-    frame::sort_items_with_scratch(&mut opaque, &mut transparent, sort_scratch);
+    frame::sort_items_with_scratch(&mut opaque, &mut transparent, &mut scratch.sort);
     lap("CPU.Items.Sort", stage);
     ViewItems { draws, opaque, transparent, scene_bounds, cover, shader_of }
 }

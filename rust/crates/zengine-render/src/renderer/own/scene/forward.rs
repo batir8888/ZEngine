@@ -89,6 +89,31 @@ pub(super) struct BundleCache<B: OwnBackend> {
     entries: Vec<(u64, B::RenderBundle, i32, i32, i32)>,
     /// Reusable per-run Z-prepass flag scratch (avoids `vec![false; runs.len()]` per view, backlog G-12.5).
     prepassed: Vec<bool>,
+    forward: Vec<Option<custom::CustomRun<B>>>,
+    gbuffer: Vec<Option<custom::CustomRun<B>>>,
+    depth: Vec<Option<custom::CustomRun<B>>>,
+    lightmapped: Vec<Option<Lightmapped<OwnLightmapMesh<B>>>>,
+    eligible: Vec<bool>,
+    pooled: Vec<bool>,
+}
+
+/// Release shader, material and texture references before the next view, retaining only ordinary
+/// working sets. A one-off capture can have one run per visible renderer.
+fn recycle<T>(mut entries: Vec<T>) -> Vec<T> {
+    if entries.capacity() * size_of::<T>() > 2 * 1024 * 1024 {
+        return Vec::new();
+    }
+    entries.clear();
+    entries
+}
+
+fn prepare_runs<T>(spare: &mut Vec<T>, runs: impl Iterator<Item = Result<T, String>>) -> Result<Vec<T>, String> {
+    let mut out = std::mem::take(spare);
+    out.reserve(runs.size_hint().0);
+    for run in runs {
+        out.push(run?);
+    }
+    Ok(out)
 }
 
 impl<B: OwnBackend> Default for BundleCache<B> {
@@ -100,6 +125,12 @@ impl<B: OwnBackend> Default for BundleCache<B> {
             last_miss_key: 0,
             entries: Vec::new(),
             prepassed: Vec::new(),
+            forward: Vec::new(),
+            gbuffer: Vec::new(),
+            depth: Vec::new(),
+            lightmapped: Vec::new(),
+            eligible: Vec::new(),
+            pooled: Vec::new(),
         }
     }
 }
@@ -169,7 +200,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     rt: &mut RenderTarget,
     view_proj: &Mat4,
     f: &FrameCb,
-    light_rows: &mut Vec<[f32; 4]>,
+    light_rows: &frame::LightRows,
     draws: &[Draw<'_, B>],
     draw_list: &DrawList<B>,
     opaque: &[Item<'_>],
@@ -300,33 +331,30 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             && !uses_uv1(a)
             && !uses_uv1(b)
     };
-    let opaque_runs: Vec<&[Item]> = if overdraw { opaque.chunks(1).collect() } else { opaque.chunk_by(same).collect() };
-    // The run that starts at `unculled_item` (shaders that end the culling are never in the middle of one).
-    let unculled = opaque_runs
-        .iter()
-        .scan(0, |start, run| {
-            *start += run.len();
-            Some(*start - run.len())
-        })
-        .position(|start| start == unculled_item)
-        .unwrap_or(usize::MAX);
-    let runs: Vec<(&[Item], bool)> =
-        opaque_runs.into_iter().map(|run| (run, false)).chain(transparent.chunks(1).map(|run| (run, true))).collect();
+    let mut runs: SmallVec<[(&[Item], bool); 32]> = SmallVec::new();
+    let mut unculled = usize::MAX;
+    let mut start = 0;
+    for run in opaque.chunk_by(|a, b| !overdraw && same(a, b)) {
+        if start == unculled_item {
+            unculled = runs.len();
+        }
+        runs.push((run, false));
+        start += run.len();
+    }
+    runs.extend(transparent.chunks(1).map(|run| (run, true)));
     // Objects baked with lightmaps: shaded, one at a time (each has its own lightmap rectangle), with
     // their lightmap meshes.
     let mut lightmap_gpu = OwnLightmaps::<B> { device, pool: lm_mesh_pool, list, failed: None };
-    let mut lightmapped: Vec<Option<Lightmapped<OwnLightmapMesh<B>>>> = runs
-        .iter()
-        .map(|&(run, _)| {
-            let r = draws[run[0].rec].r;
-            let single = run.len() == 1
-                && r.instances.is_none()
-                && r.skin.is_none()
-                && r.deformed_vertices.is_none()
-                && targets.draw_mode == DrawMode::Shaded;
-            single.then(|| lightmaps.lightmap_of(&mut lightmap_gpu, db, r.go, &r.mesh)).flatten()
-        })
-        .collect();
+    let mut lightmapped = std::mem::take(&mut bundles.lightmapped);
+    lightmapped.extend(runs.iter().map(|&(run, _)| {
+        let r = draws[run[0].rec].r;
+        let single = run.len() == 1
+            && r.instances.is_none()
+            && r.skin.is_none()
+            && r.deformed_vertices.is_none()
+            && targets.draw_mode == DrawMode::Shaded;
+        single.then(|| lightmaps.lightmap_of(&mut lightmap_gpu, db, r.go, &r.mesh)).flatten()
+    }));
     if let Some(e) = lightmap_gpu.failed {
         return Err(e);
     }
@@ -354,10 +382,10 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         list,
         virtual_textures,
     };
-    let gbuffer_customs: Vec<Option<custom::CustomRun<B>>> = if is_deferred {
-        runs.iter()
-            .zip(&lightmapped)
-            .map(|(&(run, transparent), lightmap)| {
+    let gbuffer_customs = if is_deferred {
+        prepare_runs(
+            &mut bundles.gbuffer,
+            runs.iter().zip(&lightmapped).map(|(&(run, transparent), lightmap)| {
                 if transparent {
                     return Ok(None);
                 }
@@ -370,41 +398,35 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     }
                     _ => Ok(None),
                 }
-            })
-            .collect::<Result<_, String>>()?
+            }),
+        )?
     } else {
-        Vec::new()
+        std::mem::take(&mut bundles.gbuffer)
     };
-    let gbuf_eligible: Vec<bool> = runs
-        .iter()
-        .zip(&lightmapped)
-        .enumerate()
-        .map(|(k, (&(run, transparent), lightmap))| {
-            if !is_deferred || transparent {
+    let mut gbuf_eligible = std::mem::take(&mut bundles.eligible);
+    gbuf_eligible.extend(runs.iter().zip(&lightmapped).enumerate().map(|(k, (&(run, transparent), lightmap))| {
+        if !is_deferred || transparent {
+            return false;
+        }
+        let it = &run[0];
+        if it.shader.is_some() {
+            return gbuffer_customs.get(k).and_then(Option::as_ref).is_some();
+        }
+        if it.mat.style.is_some() {
+            return false;
+        }
+        if lightmap.is_some() {
+            let em = it.mat.emission;
+            let has_em = em.r > 0.0 || em.g > 0.0 || em.b > 0.0 || !it.mat.emission_map.is_empty();
+            if has_em {
                 return false;
             }
-            let it = &run[0];
-            if it.shader.is_some() {
-                return gbuffer_customs.get(k).and_then(Option::as_ref).is_some();
-            }
-            if it.mat.style.is_some() {
-                return false;
-            }
-            if lightmap.is_some() {
-                let em = it.mat.emission;
-                let has_em = em.r > 0.0 || em.g > 0.0 || em.b > 0.0 || !it.mat.emission_map.is_empty();
-                if has_em {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
-    let customs: Vec<Option<custom::CustomRun<B>>> = runs
-        .iter()
-        .zip(&lightmapped)
-        .enumerate()
-        .map(|(k, (&(run, _), lightmap))| {
+        }
+        true
+    }));
+    let customs = prepare_runs(
+        &mut bundles.forward,
+        runs.iter().zip(&lightmapped).enumerate().map(|(k, (&(run, _), lightmap))| {
             if gbuf_eligible[k] {
                 return Ok(None);
             }
@@ -417,8 +439,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
                 None => Ok(None),
             }
-        })
-        .collect::<Result<_, String>>()?;
+        }),
+    )?;
     custom_context.textures.streaming.hint = StreamHint::Full;
     for (k, (lightmap, custom)) in lightmapped.iter_mut().zip(&customs).enumerate() {
         let active_custom =
@@ -432,52 +454,50 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         && !capturing
         && targets.draw_mode == DrawMode::Shaded
         && !B::SUPPORTS_BUNDLES;
-    let zprepass_customs: Vec<Option<custom::CustomRun<B>>> = runs
-        .iter()
-        .zip(&lightmapped)
-        .zip(&customs)
-        .enumerate()
-        .map(|(k, ((&(run, transparent), lightmap), custom))| {
-            if !prepass_allowed || transparent || lightmap.is_some() || (is_deferred && !gbuf_eligible[k]) {
-                return Ok(None);
-            }
-            let active_custom =
-                if gbuf_eligible[k] { gbuffer_customs.get(k).and_then(Option::as_ref) } else { custom.as_ref() };
-            let (Some(c), r) = (active_custom, draws[run[0].rec].r) else { return Ok(None) };
-            if r.skin.is_some()
-                || r.deformed_vertices.is_some()
-                || !c.material.grabs.is_empty()
-                || c.material.feedback.is_some()
-                || !c.shader.zprepass_compatible()
-            {
-                return Ok(None);
-            }
-            let it = &run[0];
-            custom_context.textures.streaming.hint = StreamHint::Ignore;
-            let res = custom_context.caster(&c.shader, it.mat, r, run.len() > 1 || r.instances.is_some());
-            custom_context.textures.streaming.hint = StreamHint::Full;
-            res
-        })
-        .collect::<Result<_, String>>()?;
+    let zprepass_customs = prepare_runs(
+        &mut bundles.depth,
+        runs.iter().zip(&lightmapped).zip(&customs).enumerate().map(
+            |(k, ((&(run, transparent), lightmap), custom))| {
+                if !prepass_allowed || transparent || lightmap.is_some() || (is_deferred && !gbuf_eligible[k]) {
+                    return Ok(None);
+                }
+                let active_custom =
+                    if gbuf_eligible[k] { gbuffer_customs.get(k).and_then(Option::as_ref) } else { custom.as_ref() };
+                let (Some(c), r) = (active_custom, draws[run[0].rec].r) else { return Ok(None) };
+                if r.skin.is_some()
+                    || r.deformed_vertices.is_some()
+                    || !c.material.grabs.is_empty()
+                    || c.material.feedback.is_some()
+                    || !c.shader.zprepass_compatible()
+                {
+                    return Ok(None);
+                }
+                let it = &run[0];
+                custom_context.textures.streaming.hint = StreamHint::Ignore;
+                let res = custom_context.caster(&c.shader, it.mat, r, run.len() > 1 || r.instances.is_some());
+                custom_context.textures.streaming.hint = StreamHint::Full;
+                res
+            },
+        ),
+    )?;
     // Instanced runs of built-in materials whose meshes lie in the pool: drawn from its page, so that neighbouring
     // runs of a material (or across materials when bindless is on) go by one multi-draw ([`PooledRuns`], backlog G-3).
     let mat_id_of = |run: &[Item]| -> Option<u32> { item_mat_id(&run[0]) };
-    let pooled: Vec<bool> = (runs.iter().zip(&lightmapped).zip(&customs))
-        .map(|((&(run, transparent), lightmap), custom)| {
-            let r = draws[run[0].rec].r;
-            let bindless = mat_id_of(run).is_some() && !lod_fade.contains_key(&r.go);
-            multi
-                && !transparent
-                && (bindless || run.len() > 1)
-                && r.instances.is_none()
-                && r.skin.is_none()
-                && r.deformed_vertices.is_none()
-                && lightmap.is_none()
-                && custom.is_none()
-                && !uses_uv1(&run[0])
-                && r.gpu.page != NO_PAGE
-        })
-        .collect();
+    let mut pooled = std::mem::take(&mut bundles.pooled);
+    pooled.extend(runs.iter().zip(&lightmapped).zip(&customs).map(|((&(run, transparent), lightmap), custom)| {
+        let r = draws[run[0].rec].r;
+        let bindless = mat_id_of(run).is_some() && !lod_fade.contains_key(&r.go);
+        multi
+            && !transparent
+            && (bindless || run.len() > 1)
+            && r.instances.is_none()
+            && r.skin.is_none()
+            && r.deformed_vertices.is_none()
+            && lightmap.is_none()
+            && custom.is_none()
+            && !uses_uv1(&run[0])
+            && r.gpu.page != NO_PAGE
+    }));
     // Each batch shares one compact stream. Split it around the depth pyramid only when
     // all its runs participate in both passes (never split deferred forward-only draws).
     let mut culled: SmallVec<[(u32, instance_cull::Culled<B>, bool); 4]> = SmallVec::new();
@@ -740,9 +760,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         set_main_targets::<B>(list, targets);
     }
     let main_span = timers.begin(list, "GPU.Main");
-    debug_assert!(light_rows.len() <= light_clusters::LIGHT_ROWS_MAX);
-    let active_light_rows = light_rows.len();
-    light_rows.resize(light_clusters::LIGHT_ROWS_MAX, [0.0; 4]);
+    let active_light_rows = light_rows.used;
+    let light_rows = light_rows.rows.as_slice();
     if B::SUPPORTS_BUNDLES {
         let upload_rows = active_light_rows.max(bundles.prev_light_rows).max(1);
         bundles.prev_light_rows = active_light_rows;
@@ -864,6 +883,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         GBufferOnly,
         FallbackAndAlpha,
     }
+    // For dense, solid instance batches a second pass over millions of small
+    // triangles costs more than early Z can save. The regular color pass already
+    // tests and writes depth, including the early occluders used for the pyramid.
+    let desc = targets.target.desc();
+    let adaptive_depth = matches!(mode, crate::GeometryMode::Auto | crate::GeometryMode::Standard);
+    let dense_batch = (4 * u64::from(desc.width) * u64::from(desc.height)).max(4_000_000);
     let mut prepassed = std::mem::take(&mut bundles.prepassed);
     prepassed.clear();
     prepassed.resize(runs.len(), false);
@@ -1033,9 +1058,17 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     let fade_val = lod_fade.get(&r.go).copied();
                     let is_fading = fade_val.is_some_and(|(f, _)| f < 0.999);
                     let is_cutout = is_custom || it.mat.blend_mode == 1 || is_fading;
-                    if !is_cutout && r.instances.as_ref().is_some_and(|c| c.octa_grid != 0) {
-                        // Opaque impostors draw once with their object constants in the colour pass.
-                        continue;
+                    if !is_cutout && let Some(c) = &r.instances {
+                        // Keep cutouts, custom depth, LODs and cluster passes on their original paths.
+                        if c.octa_grid != 0
+                            || (adaptive_depth
+                                && c.lod_count == 1
+                                && it.shader.is_none()
+                                && !graph.contains(k)
+                                && u64::from(c.total) * u64::from(r.index_count / 3) >= dense_batch)
+                        {
+                            continue;
+                        }
                     }
                     if is_cutout != pass_cutout {
                         continue;
@@ -3182,6 +3215,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         }
     }
     bundles.prepassed = prepassed;
+    bundles.forward = recycle(customs);
+    bundles.gbuffer = recycle(gbuffer_customs);
+    bundles.depth = recycle(zprepass_customs);
+    bundles.lightmapped = recycle(lightmapped);
+    bundles.eligible = recycle(gbuf_eligible);
+    bundles.pooled = recycle(pooled);
     if transparent.is_empty()
         && let Some(snapshot) = targets.opaque_snapshot
     {

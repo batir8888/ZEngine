@@ -117,6 +117,10 @@ fn level_for(size: u32, pixels: f32) -> u32 {
 pub(super) struct Cover(FastMap<usize, f32>);
 
 impl Cover {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
     /// Takes in an object of `mat` with `bounds`, `dist` from the camera of `vp`, in a target `height` pixels high.
     pub fn note(&mut self, mat: &Arc<Material>, bounds: &Aabb, dist: f32, vp: &ViewParams<'_>, height: u32) {
         if !bounds.is_valid() {
@@ -131,13 +135,9 @@ impl Cover {
         *c = c.max(px);
     }
 
-    /// Takes in what `other` took in.
-    pub fn merge(&mut self, other: Cover) {
-        if self.0.is_empty() {
-            *self = other;
-            return;
-        }
-        for (key, px) in other.0 {
+    /// Merge a worker's hints and keep its table for the next view.
+    pub fn merge(&mut self, other: &mut Cover) {
+        for (key, px) in other.0.drain() {
             let c = self.0.entry(key).or_insert(0.0);
             *c = c.max(px);
         }

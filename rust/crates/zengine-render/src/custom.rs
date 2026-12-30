@@ -351,6 +351,23 @@ pub fn stencil_number(s: &ShaderAsset, mat: &Material, v: &crate::shader::Stenci
     }
 }
 
+/// Apply numerical shader globals directly to property rows, without a temporary JSON tree.
+/// A texture's transform is named `<texture>_ST`, the texture name itself is not a float slot.
+pub(crate) fn apply_global_values(s: &ShaderAsset, globals: &crate::shader::ShaderGlobals, cb: &mut [f32]) {
+    for (name, value) in &globals.values {
+        let Some(slot) = s.property_slot(name) else { continue };
+        let prop = &s.properties[slot];
+        if prop.prop_type == PropertyType::Texture && *name == prop.name {
+            continue;
+        }
+        let mut row = [value.x, value.y, value.z, value.w].map(|x| if x.is_finite() { x } else { 0.0 });
+        if prop.prop_type == PropertyType::Int {
+            row[0] = f32::from_bits((row[0] as i32) as u32);
+        }
+        cb[slot * 4..slot * 4 + 4].copy_from_slice(&row);
+    }
+}
+
 /// Property values: defaults < material < global values < renderer block. Returns the constant buffer floats
 /// (ints stored as their bits) and the texture of each texture property (`"default:<name>"` for defaults).
 pub fn property_values(s: &ShaderAsset, mat: &Material, block: Option<&Json>) -> (Vec<f32>, Vec<String>) {
@@ -365,7 +382,7 @@ pub fn property_values(s: &ShaderAsset, mat: &Material, block: Option<&Json>) ->
             textures.push(format!("default:{}", p.texture));
         }
     }
-    let mut apply = |name: &str, v: &Json| {
+    let apply = |cb: &mut [f32], textures: &mut [String], name: &str, v: &Json| {
         let Some(slot) = s.property_slot(name) else { return };
         let prop = &s.properties[slot];
         if prop.prop_type == PropertyType::Texture && name == prop.name {
@@ -389,25 +406,21 @@ pub fn property_values(s: &ShaderAsset, mat: &Material, block: Option<&Json>) ->
     };
     if let Some(o) = mat.shader_properties.as_object() {
         for (k, v) in o {
-            apply(k, v);
+            apply(&mut cb, &mut textures, k, v);
         }
     }
-    let (globals, global_textures) = {
+    {
         let g = shader_globals();
-        (
-            g.values.iter().map(|(k, v)| (k.clone(), [v.x, v.y, v.z, v.w])).collect::<Vec<_>>(),
-            g.textures.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>(),
-        )
-    };
-    for (k, v) in globals {
-        apply(&k, &Json::Array(v.iter().map(|&x| Json::from(x)).collect()));
-    }
-    for (k, v) in global_textures {
-        apply(&k, &Json::String(v));
+        apply_global_values(s, &g, &mut cb);
+        for (k, v) in &g.textures {
+            if let Some(i) = s.texture_index(k) {
+                textures[i].clone_from(v);
+            }
+        }
     }
     if let Some(o) = block.and_then(Json::as_object) {
         for (k, v) in o {
-            apply(k, v);
+            apply(&mut cb, &mut textures, k, v);
         }
     }
     (cb, textures)

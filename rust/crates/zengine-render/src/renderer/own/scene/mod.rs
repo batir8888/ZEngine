@@ -138,8 +138,8 @@ pub(super) struct ScenePass<B: OwnBackend> {
     rc2d: super::radiance_cascades::RadianceCascades2d<B>,
     /// Particle systems: a quad per instance, turned to the camera.
     billboard: Program,
-    /// Scratch: the instances of a view's particle systems.
-    particle_instances: Vec<crate::cb::ParticleInstance>,
+    /// Scratch for sprites, tilemaps and particle systems.
+    overlay_scratch: overlays::OverlayScratch<B>,
     /// s0 of materials without a texture and of the sky.
     pub(super) linear: B::Sampler,
     /// s1: shadow map comparisons, lit outside the map.
@@ -151,6 +151,8 @@ pub(super) struct ScenePass<B: OwnBackend> {
     pub(super) by_texture: TextureSamplers<B>,
     pub(super) white: View,
     grid: LightGrid,
+    light_rows: frame::LightRows,
+    local_vp: Vec<(Mat4, Option<usize>)>,
     /// The light grid's cells (t33), grown as needed.
     cells: Option<B::Buffer>,
     /// Bindless material table (`t34`), grown as needed.
@@ -167,7 +169,7 @@ pub(super) struct ScenePass<B: OwnBackend> {
     /// What each directional cascade was last drawn from (`view_proj`, scene uid, draw-list version, map size, frame).
     drawn_cascades: [DrawnCascade; SHADOW_CASCADES],
     shadow_frame: u64,
-    shadow_scratch: shadows::ShadowScratch,
+    shadow_scratch: shadows::ShadowScratch<B>,
     /// The sky of automatic lighting and its reusable GPU texture.
     auto_sky: Option<AutoSky>,
     sky_tex: Option<resources::SkyGpuTexture<B>>,
@@ -196,7 +198,7 @@ pub(super) struct ScenePass<B: OwnBackend> {
     /// Reusable scratch for `draw_list.deformed_into` (avoids per-frame `Vec` alloc, backlog G-14.4).
     deformed_scratch: Vec<(usize, DrawKind)>,
     /// Reusable scratch for `frame::sort_items_with_scratch` (backlog G-14.4).
-    sort_scratch: frame::SortScratch,
+    pick_scratch: items::PickScratch<B>,
     /// Persistent constant buffers and WebGPU render bundle cache for the main opaque pass.
     bundles: forward::BundleCache<B>,
     /// Lazy snapshots of opaque color (`t36`) & depth (`t35`) exposed to transparent custom shaders.
@@ -285,7 +287,7 @@ impl<B: OwnBackend> ScenePass<B> {
             lights_2d_tex: overlays::Lights2dTextures::default(),
             rc2d: super::radiance_cascades::RadianceCascades2d::default(),
             billboard: builtin_program::<B>("VSParticleBillboard", Some("PSParticle"))?,
-            particle_instances: Vec::new(),
+            overlay_scratch: overlays::OverlayScratch::default(),
             linear: device.create_sampler(&linear)?,
             compare: device.create_sampler(&compare)?,
             clamped: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
@@ -293,6 +295,8 @@ impl<B: OwnBackend> ScenePass<B> {
             by_texture: TextureSamplers::default(),
             white: white_texture::<B>(device)?,
             grid: LightGrid::default(),
+            light_rows: Default::default(),
+            local_vp: Vec::new(),
             cells: None,
             material_table: None,
             material_cache: resources::MaterialCache::default(),
@@ -318,7 +322,7 @@ impl<B: OwnBackend> ScenePass<B> {
             morphs: Morphs::default(),
             pose_cache: resources::PoseCache::default(),
             deformed_scratch: Vec::new(),
-            sort_scratch: frame::SortScratch::default(),
+            pick_scratch: Default::default(),
             bundles: forward::BundleCache::default(),
             msaa: None,
             opaque_color_copy: None,
@@ -556,7 +560,7 @@ impl<B: OwnBackend> State<B> {
             }
         }
         let mut left_out = FastSet::default();
-        let mut palette = Vec::new();
+        let palette = &mut pass.pose_cache.palette_scratch;
         let scene_uid = scene.uid();
         pass.morphs.update += 1;
         let pose_update = pass.morphs.update;
@@ -590,56 +594,50 @@ impl<B: OwnBackend> State<B> {
                     let joints = mesh.bind_poses.len().min(256);
                     let bone_vers = &mut pass.pose_cache.versions_scratch;
                     bone_vers.clear();
-                    bone_vers.extend(
-                        draw_list[i].bones.iter().take(joints).map(|&b| {
-                            if b != 0 && scene.is_alive(b) { scene.transform(b).version() } else { u32::MAX }
-                        }),
-                    );
+                    bone_vers.extend(draw_list[i].bones.iter().take(joints).map(|&b| {
+                        (b, if b != 0 && scene.is_alive(b) { scene.transform(b).version() } else { u32::MAX })
+                    }));
                     let vertices = pass.morphs.of(device, scene, sid, mesh);
                     let morph_ver = vertices.as_ref().map_or(0, |v| v.1);
-                    let mesh_ptr = Arc::as_ptr(mesh) as usize;
                     let cache_key = (scene_uid, sid);
-                    let hit = pass.pose_cache.entries.get_mut(&cache_key).and_then(|c| {
-                        if c.mesh == mesh_ptr && c.bone_versions.as_slice() == bone_vers.as_slice() && c.reach == reach
-                        {
-                            c.used = pose_update;
-                            Some((c.morph_ver == morph_ver, c.bounds, Arc::clone(&c.palette), Arc::clone(&c.pose)))
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some((same_morph, bounds, cached_pal, cached_pose)) = hit {
-                        if same_morph && draw_list[i].skin.is_some() {
-                            // Stationary skeleton and unchanged morphs: zero matrix multiplies or Arc clones.
-                        } else if same_morph {
-                            draw_list.posed(i, cached_pose, bounds);
-                        } else {
-                            // Only morphs/deformers changed: reuse the cached bone palette without recomputing bones.
-                            let pose = Arc::new(OwnPose { palette: cached_pal, vertices });
-                            if let Some(c) = pass.pose_cache.entries.get_mut(&cache_key) {
-                                c.morph_ver = morph_ver;
-                                c.pose = Arc::clone(&pose);
-                            }
-                            draw_list.posed(i, pose, bounds);
+                    if let Some(c) = pass.pose_cache.entries.get_mut(&cache_key)
+                        && std::ptr::eq(c.mesh.as_ptr(), Arc::as_ptr(mesh))
+                        && c.bone_versions.as_slice() == bone_vers.as_slice()
+                        && c.reach == reach
+                    {
+                        c.used = pose_update;
+                        if c.morph_ver != morph_ver {
+                            c.morph_ver = morph_ver;
+                            c.pose = Arc::new(OwnPose { palette: Arc::clone(&c.pose.palette), vertices });
+                            draw_list.posed(i, Arc::clone(&c.pose), c.bounds);
+                        } else if draw_list[i].skin.is_none() {
+                            draw_list.posed(i, Arc::clone(&c.pose), c.bounds);
                         }
                         true
-                    } else if let Some(bounds) = draw_list.pose(scene, i, sid, &mut palette) {
-                        let pal = Arc::new(palette.clone());
-                        let pose = Arc::new(OwnPose { palette: Arc::clone(&pal), vertices });
-                        pass.pose_cache.entries.insert(
+                    } else if let Some(bounds) = draw_list.pose(scene, i, sid, palette) {
+                        let pose = Arc::new(OwnPose { palette: Arc::new(std::mem::take(palette)), vertices });
+                        let previous = pass.pose_cache.entries.insert(
                             cache_key,
                             resources::CachedPose {
-                                mesh: mesh_ptr,
-                                bone_versions: bone_vers.clone(),
+                                mesh: Arc::downgrade(mesh),
+                                bone_versions: std::mem::take(bone_vers),
                                 reach,
                                 morph_ver,
                                 bounds,
-                                palette: pal,
                                 pose: Arc::clone(&pose),
                                 used: pose_update,
                             },
                         );
                         draw_list.posed(i, pose, bounds);
+                        // Motion vectors can still refer to the preceding pose. Reuse only exclusive storage.
+                        if let Some(old) = previous {
+                            *bone_vers = old.bone_versions;
+                            if let Ok(pose) = Arc::try_unwrap(old.pose)
+                                && let Ok(spare) = Arc::try_unwrap(pose.palette)
+                            {
+                                *palette = spare;
+                            }
+                        }
                         true
                     } else {
                         false
@@ -883,7 +881,7 @@ impl<B: OwnBackend> State<B> {
             height,
             db,
             shaders,
-            &mut pass.sort_scratch,
+            &mut pass.pick_scratch,
             stats,
             &mut stage,
         );
@@ -903,13 +901,14 @@ impl<B: OwnBackend> State<B> {
             shadows && lights.first().is_some_and(|l| l.light_type == 0 && l.shadows) && scene_bounds.is_valid();
         let cascades =
             if do_shadow { frame::cascades(vp, lights[0].dir.normalize(), &scene_bounds, &mut f) } else { Vec::new() };
-        let mut local_vp = Vec::new();
+        let local_vp = &mut pass.local_vp;
+        local_vp.clear();
         let mut slice_count = 0;
         if shadows && scene_bounds.is_valid() {
             let holders = pass.holders.entry(vp.gi_view).or_default();
             let chosen = frame::local_shadow_lights(&lights, &frustum, vp.camera_pos, holders, max_local_slices);
             slice_count = frame::place_local_shadows(&pass.slices, &mut lights, &chosen);
-            local_vp = vec![(Mat4::IDENTITY, None); slice_count];
+            local_vp.resize(slice_count, (Mat4::IDENTITY, None));
             for (i, l) in lights.iter_mut().enumerate().filter(|(_, l)| l.slice >= 0) {
                 let s = l.slice as usize;
                 for (face, m) in frame::local_faces(l, local_shadow_res).into_iter().enumerate() {
@@ -920,6 +919,7 @@ impl<B: OwnBackend> State<B> {
         }
         if !cascades.is_empty() && pass.cascades.as_ref().is_none_or(|s| s.size != shadow_res) {
             pass.cascades = Some(ShadowMap::new(device, shadow_res, SHADOW_CASCADES)?);
+            pass.drawn_cascades.fill(Default::default());
         }
         if slice_count > 0
             && pass.local.as_ref().is_none_or(|s| s.layers.len() < slice_count || s.size != local_shadow_res)
@@ -958,18 +958,22 @@ impl<B: OwnBackend> State<B> {
         }
         // The own backends have the light buffer and grid (WebGPU too: its stages are not WebGL's); without compute
         // the light rows hold only the view-projections of the local shadow slices.
-        let mut light_rows =
-            frame::light_rows(&lights, do_shadow, !no_compute, slice_count * 4, shadow_res, local_shadow_res, &mut f);
+        let directional = frame::light_rows(
+            &lights,
+            do_shadow,
+            !no_compute,
+            &mut pass.light_rows,
+            shadow_res,
+            local_shadow_res,
+            &mut f,
+        );
         f.shadow_params[1] = rt.width.max(1) as f32;
         f.shadow_params[2] = rt.height.max(1) as f32;
-        let directional = lights.iter().filter(|l| l.light_type == 0).count();
         let grid = !lights.is_empty() && !no_compute;
-        let slices: Vec<Mat4> = local_vp.iter().map(|(m, _)| *m).collect();
         if grid {
-            frame::light_grid(&lights, directional, &slices, &mut light_rows, &mut pass.grid, vp, &mut f);
+            frame::light_grid(&lights, directional, local_vp, &mut pass.light_rows, &mut pass.grid, vp, &mut f);
         } else if no_compute {
-            light_rows.clear();
-            frame::shadow_rows(&slices, &mut light_rows, &mut f);
+            frame::shadow_rows(local_vp, &mut pass.light_rows, &mut f);
         }
         f.fog_color = cb::color_linear(st.fog_color);
         f.fog_params = [if vp.fog { st.fog_mode as f32 } else { 0.0 }, st.fog_density, st.fog_start, st.fog_end];
@@ -1049,7 +1053,7 @@ impl<B: OwnBackend> State<B> {
             &draws,
             !cascades.is_empty() || slice_count > 0,
         )?;
-        let mut particle_instances = std::mem::take(&mut pass.particle_instances);
+        let mut overlay_scratch = std::mem::take(&mut pass.overlay_scratch);
         let prepared_overlays = overlays::prepare_overlays(
             device,
             &mut list,
@@ -1069,7 +1073,7 @@ impl<B: OwnBackend> State<B> {
             &mut pass.rc2d,
             (rt.width, rt.height),
             &view_proj,
-            &mut particle_instances,
+            &mut overlay_scratch,
             pass.point,
             pass.clamped,
             capture.capturing,
@@ -1077,12 +1081,7 @@ impl<B: OwnBackend> State<B> {
 
         // ---- record shadows
         super::effects::sort_runs(&mut list, &prepared_overlays.effect_runs)?;
-        customs_state.sync_epoch(
-            db.resolve_epoch(),
-            textures.views_version,
-            textures.drawing_into,
-            crate::shader::shader_globals().fingerprint(),
-        );
+        customs_state.sync_epoch(db.binding_epoch(), textures.views_version, textures.drawing_into);
         let custom_black = customs_state.black(device)?;
         let custom_samplers =
             CustomSamplers { linear: pass.linear, compare: pass.compare, point: pass.point, clamped: pass.clamped };
@@ -1167,6 +1166,10 @@ impl<B: OwnBackend> State<B> {
                 command_buffer::execute_buffer(&mut cx, e.name(), cb)?;
             }
         }
+        // Publish shadow cache entries only once the command list that fills the maps
+        // has been submitted. An error later in this frame must not validate stale depth.
+        let mut drawn_cascades = std::mem::take(&mut pass.drawn_cascades);
+        let mut drawn_slices = std::mem::replace(&mut pass.drawn_slices, [Default::default(); LOCAL_SHADOW_SLICES]);
         shadows::record_shadow_passes(
             device,
             pipelines,
@@ -1186,13 +1189,13 @@ impl<B: OwnBackend> State<B> {
             cutouts,
             &shadows_cx,
             &cascades,
-            &local_vp,
+            local_vp,
             &lights,
             slice_count,
             pass.cascades.as_ref(),
             pass.local.as_ref(),
-            &mut pass.drawn_slices,
-            &mut pass.drawn_cascades,
+            &mut drawn_slices,
+            &mut drawn_cascades,
             &mut pass.shadow_frame,
             &mut pass.shadow_scratch,
             &mut pass.cull,
@@ -1514,7 +1517,7 @@ impl<B: OwnBackend> State<B> {
             rt,
             &view_proj,
             &f,
-            &mut light_rows,
+            &pass.light_rows,
             &draws,
             draw_list,
             opaque_items,
@@ -1573,14 +1576,15 @@ impl<B: OwnBackend> State<B> {
                 g_format,
                 gi_on,
                 &sprites.verts,
-                &particle_instances,
+                &overlay_scratch.particle_instances,
                 &prepared_overlays,
                 capture,
                 stats,
             )?;
         }
         timers.end(&mut list, ov_span);
-        pass.particle_instances = particle_instances;
+        overlay_scratch.recycle(prepared_overlays);
+        pass.overlay_scratch = overlay_scratch;
         if vp.particles {
             // Depth collisions of visual effects use what this view saw.
             effects.depth = Some((rt.depth_view.clone(), view_proj, rt.width, rt.height));
@@ -1969,6 +1973,8 @@ impl<B: OwnBackend> State<B> {
             None => device.submit(list)?,
         };
         cpu_track("CPU.Submit.Queue", queue_start);
+        pass.drawn_cascades = drawn_cascades;
+        pass.drawn_slices = drawn_slices;
         virtual_textures.submitted(fence);
         timers.submitted(fence);
         #[cfg(not(target_os = "emscripten"))]
@@ -1994,6 +2000,7 @@ impl<B: OwnBackend> State<B> {
             }
             pass.history.insert(vp.history, view_proj);
         }
+        pass.pick_scratch.recycle(draws, opaque, transparent, shader_of, cover);
         Ok(lod_feedback)
     }
 

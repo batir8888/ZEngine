@@ -5,7 +5,7 @@
 use serde_json::json;
 use zengine_assets::{AssetDatabase, Material};
 use zengine_core::files;
-use zengine_math::{Color, DEG2RAD, Mat4, Vec3};
+use zengine_math::{Color, DEG2RAD, Mat4, Vec3, Vec4};
 use zengine_render::shader::{PropertyType, ShaderAsset, shader_globals};
 use zengine_render::shadergraph::{SGKeyword, SGProperty, ShaderGraph, database_loader, generate_shader, no_subgraphs};
 use zengine_render::{Renderer, ViewParams};
@@ -130,6 +130,17 @@ fn custom_shaders_graphs_and_compute() {
     let base = center(&mut r, &mut db, &mut scene);
     assert_eq!(r.shader_error("Assets/Shaders/Glow.shader"), "");
     assert!(base[2] > base[0] + 40 && base[2] > 60, "{base:?}"); // blue tint
+    // Same property layout, new values on successive frames, then restore the material default.
+    let set = |x| {
+        shader_globals().values.insert("_Boost".into(), Vec4::new(x, 0., 0., 0.));
+    };
+    set(0.25);
+    let dim = center(&mut r, &mut db, &mut scene);
+    set(0.75);
+    let brighter = center(&mut r, &mut db, &mut scene);
+    assert!(dim[2] + 10 < brighter[2] && brighter[2] < base[2], "{dim:?} {brighter:?} {base:?}");
+    shader_globals().values.remove("_Boost");
+    assert_eq!(center(&mut r, &mut db, &mut scene), base);
     shader_globals().keywords.insert("GLOW_ON".into()); // global keyword: the GLOW_ON variant is brighter
     let glowing = center(&mut r, &mut db, &mut scene);
     assert!(glowing[2] > base[2] + 20, "{glowing:?} vs {base:?}");

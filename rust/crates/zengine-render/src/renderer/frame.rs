@@ -393,7 +393,29 @@ pub(super) fn local_faces(l: &mut LightInfo, local_shadow_size: u32) -> SmallVec
     }
 }
 
-/// A row per property of every light (the light buffer has them all, `extra` more rows to come), and the first lights
+/// Full-size shader constants, retained per renderer. The inactive tail always reads as zero.
+#[derive(Default)]
+pub(super) struct LightRows {
+    pub rows: Vec<[f32; 4]>,
+    pub used: usize,
+    cluster_lights: Vec<light_clusters::ClusterLight>,
+}
+
+impl LightRows {
+    fn reset(&mut self) {
+        self.rows.resize(light_clusters::LIGHT_ROWS_MAX, [0.; 4]);
+        self.rows[..self.used].fill([0.; 4]);
+        self.used = 0;
+    }
+
+    fn append(&mut self, data: &[[f32; 4]]) {
+        let end = self.used + data.len();
+        self.rows[self.used..end].copy_from_slice(data);
+        self.used = end;
+    }
+}
+
+/// A row per property of every light, and the first lights
 /// with the light counts in the frame constants; `do_shadow`: the first light casts the directional shadow. `grid`:
 /// the shaders find the point and spot lights in the light grid ([`light_grid`]) and visit only the directional ones
 /// in a plain loop; without it (WebGL 2) the loop visits every light of the constants.
@@ -401,14 +423,14 @@ pub(super) fn light_rows(
     lights: &[LightInfo],
     do_shadow: bool,
     grid: bool,
-    extra: usize,
+    light_rows: &mut LightRows,
     shadow_size: u32,
     local_shadow_size: u32,
     f: &mut FrameCb,
-) -> Vec<[f32; 4]> {
+) -> usize {
     let s_size = shadow_size.max(64) as f32;
     let ls_size = local_shadow_size.max(64) as f32;
-    let mut light_rows: Vec<[f32; 4]> = Vec::with_capacity(lights.len() * light_clusters::LIGHT_ROWS + extra);
+    light_rows.reset();
     for (i, l) in lights.iter().enumerate() {
         let d = l.dir.normalize();
         let pos = if l.light_type == 0 { [-d.x, -d.y, -d.z, 0.0] } else { [l.pos.x, l.pos.y, l.pos.z, l.range] };
@@ -438,7 +460,9 @@ pub(super) fn light_rows(
             soft,
             cone,
         ];
-        light_rows.extend_from_slice(&rows);
+        if grid {
+            light_rows.append(&rows);
+        }
         if i < cb::MAX_LIGHTS {
             [f.light_pos[i], f.light_color[i], f.light_dir[i], f.light_shadow[i], f.light_soft[i], f.light_cone[i]] =
                 rows;
@@ -451,14 +475,14 @@ pub(super) fn light_rows(
         s[0] = -1.0;
     }
     f.shadow_params[0] = 1.0 / ls_size;
-    light_rows
+    directional
 }
 
 /// The view-projections of the local shadow slices after `light_rows`, four rows each, and where they start.
-pub(super) fn shadow_rows(local_vp: &[Mat4], light_rows: &mut Vec<[f32; 4]>, f: &mut FrameCb) {
-    f.light_grid[3] = light_rows.len() as f32;
-    for m in local_vp {
-        light_rows.extend_from_slice(&bytemuck::cast::<[f32; 16], [[f32; 4]; 4]>(cb::mat(m)));
+pub(super) fn shadow_rows(local_vp: &[(Mat4, Option<usize>)], light_rows: &mut LightRows, f: &mut FrameCb) {
+    f.light_grid[3] = light_rows.used as f32;
+    for (m, _) in local_vp {
+        light_rows.append(&bytemuck::cast::<[f32; 16], [[f32; 4]; 4]>(cb::mat(m)));
     }
 }
 
@@ -468,20 +492,19 @@ pub(super) fn shadow_rows(local_vp: &[Mat4], light_rows: &mut Vec<[f32; 4]>, f: 
 pub(super) fn light_grid(
     lights: &[LightInfo],
     directional: usize,
-    local_vp: &[Mat4],
-    light_rows: &mut Vec<[f32; 4]>,
+    local_vp: &[(Mat4, Option<usize>)],
+    light_rows: &mut LightRows,
     grid: &mut LightGrid,
     vp: &ViewParams<'_>,
     f: &mut FrameCb,
 ) {
     shadow_rows(local_vp, light_rows, f);
-    let cluster_lights: Vec<light_clusters::ClusterLight> = lights
-        .iter()
-        .enumerate()
-        .skip(directional)
-        .map(|(i, l)| light_clusters::ClusterLight::from_light(i as u32, l))
-        .collect();
-    let [first, per_doubling] = grid.build(&cluster_lights, &vp.view, &vp.proj);
+    let cluster_lights = &mut light_rows.cluster_lights;
+    cluster_lights.clear();
+    cluster_lights.extend(
+        lights.iter().enumerate().skip(directional).map(|(i, l)| light_clusters::ClusterLight::from_light(i as u32, l)),
+    );
+    let [first, per_doubling] = grid.build(cluster_lights, &vp.view, &vp.proj);
     (f.light_grid[0], f.light_grid[1]) = (first, per_doubling);
     f.light_grid[2] = cluster_lights.len() as f32;
 }
@@ -516,6 +539,8 @@ pub(super) fn builtin_queue(mat: &Material) -> u64 {
 /// Reusable scratch buffers for [`sort_items_with_scratch`] (avoids ~10 container allocations per view, G-14.4).
 #[derive(Default)]
 pub(super) struct SortScratch {
+    opaque_spare: Vec<Item<'static>>,
+    transparent_spare: Vec<Item<'static>>,
     trans_keys: Vec<u128>,
     of_rank: Vec<u32>,
     keys: Vec<(u64, usize, usize, u64)>,
@@ -526,6 +551,18 @@ pub(super) struct SortScratch {
     start: Vec<u32>,
     fill: Vec<u32>,
     order: Vec<u64>,
+}
+
+/// Swap the previous storage with the ordered output. Option lets the sort move
+/// shader handles once without cloning or extending their lifetime.
+fn permute<'a>(items: &mut Vec<Item<'a>>, order: impl Iterator<Item = usize>, spare: &mut Vec<Item<'static>>) {
+    if items.len() < 2 {
+        return;
+    }
+    let mut old: Vec<Option<Item<'a>>> = std::mem::take(items).into_iter().map(Some).collect();
+    *items = std::mem::take(spare);
+    items.extend(order.map(|k| old[k].take().expect("each position once")));
+    *spare = cleared(old);
 }
 
 /// The main pass's order of the draws (allocating fresh scratch; tests and one-off callers).
@@ -552,7 +589,7 @@ pub(super) fn sort_items_with_scratch(opaque: &mut Vec<Item>, transparent: &mut 
             .map(|(k, it)| (queue(it) as u128) << 64 | ((!order_bits(it.dist) as u128) << 32) | k as u128),
     );
     s.trans_keys.sort_unstable();
-    permute(transparent, s.trans_keys.iter().map(|&k| k as u32 as usize));
+    permute(transparent, s.trans_keys.iter().map(|&k| k as u32 as usize), &mut s.transparent_spare);
     if opaque.is_empty() {
         return;
     }
@@ -625,7 +662,7 @@ pub(super) fn sort_items_with_scratch(opaque: &mut Vec<Item>, transparent: &mut 
     for run in s.start.windows(2) {
         s.order[run[0] as usize..run[1] as usize].sort_unstable();
     }
-    permute(opaque, s.order.iter().map(|&k| k as u32 as usize));
+    permute(opaque, s.order.iter().map(|&k| k as u32 as usize), &mut s.opaque_spare);
 }
 
 /// The constants of material `mat` but for those its textures set (which maps it has).
@@ -962,6 +999,20 @@ mod tests {
     use super::*;
 
     /// The opaque order is that of a stable sort by queue, shader, material, mesh and distance.
+    #[test]
+    fn shrinking_light_buffers_clear_unused_rows_without_reallocating() {
+        let mut rows = LightRows::default();
+        rows.reset();
+        rows.append(&[[1.; 4]; 18]);
+        let ptr = rows.rows.as_ptr();
+        rows.reset();
+        rows.append(&[[2.; 4]; 6]);
+        assert_eq!(rows.rows.as_ptr(), ptr);
+        assert_eq!(rows.used, 6);
+        assert_eq!(&rows.rows[..6], &[[2.; 4]; 6]);
+        assert!(rows.rows[6..].iter().all(|r| *r == [0.; 4]));
+    }
+
     #[test]
     fn sort_items_groups_then_near_to_far() {
         let mats: Vec<Arc<Material>> =

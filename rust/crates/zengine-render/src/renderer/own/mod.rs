@@ -102,6 +102,7 @@ pub(crate) struct State<B: OwnBackend> {
     occlusion: occlusion::Occlusion<B>,
     /// Scratch: the batched UI vertex stream.
     ui_vertices: Vec<UiGpuVertex>,
+    ui_draws: Vec<UiDraw<View>>,
     /// The target a frame is drawn into, copied to the window by [`State::present`].
     backbuffer: RenderTarget,
     /// The window's swap chain (none without a window).
@@ -190,6 +191,7 @@ impl<B: OwnBackend> State<B> {
             rtas: Default::default(),
             occlusion: Default::default(),
             ui_vertices: Vec::new(),
+            ui_draws: Vec::new(),
             backbuffer,
             swapchain: None,
             viewport_rts: FastMap::default(),
@@ -904,10 +906,10 @@ impl<B: OwnBackend> State<B> {
         let mut failure = None;
         let mut verts = std::mem::take(&mut self.ui_vertices);
         let (device, textures) = (&self.device, &mut self.textures);
-        let merged = merge_ui_batches(
+        let mut merged = std::mem::take(&mut self.ui_draws);
+        merge_ui_batches_into(
             data,
-            size.0,
-            size.1,
+            size,
             format.is_srgb(),
             |b| {
                 let view = match (&b.view, &b.texture) {
@@ -925,6 +927,7 @@ impl<B: OwnBackend> State<B> {
                 Some((view, id, decoded))
             },
             &mut verts,
+            &mut merged,
         );
         if let Some(e) = failure {
             self.failed("texture upload", &e);
@@ -959,6 +962,11 @@ impl<B: OwnBackend> State<B> {
                 self.stats.draw_calls += 1;
             }
         }
+        // Keep the slot arrays, but no resource references from a previous view.
+        for draw in &mut merged {
+            draw.views.clear();
+        }
+        self.ui_draws = merged;
         self.ui_vertices = verts;
         Ok(())
     }

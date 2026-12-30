@@ -1840,6 +1840,20 @@ pub struct ShaderGlobals {
 }
 
 impl ShaderGlobals {
+    /// What may require new pipelines, texture bindings or restoring material defaults.
+    /// Replacing a value of an existing numerical property only changes a constant row.
+    pub(crate) fn binding_fingerprint(&self) -> u64 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut h = zengine_core::FastMap::<(), ()>::default().hasher().build_hasher();
+        self.keywords.hash(&mut h);
+        self.textures.hash(&mut h);
+        self.values.len().hash(&mut h);
+        for k in self.values.keys() {
+            k.hash(&mut h);
+        }
+        h.finish()
+    }
+
     /// Content hash over version, keywords, values, and textures (catches direct field mutations too).
     pub fn fingerprint(&self) -> u64 {
         use std::hash::{BuildHasher, Hash, Hasher};

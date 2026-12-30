@@ -10,7 +10,7 @@ use zengine_math::{Aabb, Frustum, Mat4, Vec3};
 
 use super::ViewParams;
 use super::lights2d::{Lights2dCache, LitBatch, push_lit, world_axis};
-use super::world::{RenderWorld, World2dKind};
+use super::world::{RenderWorld, Sort2dKey, World2dKind};
 use crate::cb::{self, SpriteLitVertex, SpriteVertex};
 use crate::tilemaps::{self, TilemapCaches, VisibleTileChunk};
 
@@ -51,6 +51,7 @@ pub(crate) struct SpriteQuads {
     materials: (u64, FastMap<String, Option<Arc<Material>>>),
     /// Cached `sorting_layer_name -> index` lookup rebuilt only when project sorting layers change.
     sorting_layers: (Vec<String>, FastMap<String, i32>),
+    order: Vec<Sort2dKey>,
     /// Persistent static-frame cache for 2D polar shadow rows.
     pub(super) lights2d_cache: Lights2dCache,
     tilemaps: TilemapCaches,
@@ -91,7 +92,7 @@ impl SpriteQuads {
     /// Called once per rendered view, with the number of its sprites: drops the caches of what is gone.
     pub fn begin_view(&mut self, db: &AssetDatabase, sprites: usize) {
         self.tilemaps.begin_frame();
-        let epoch = db.resolve_epoch();
+        let epoch = db.binding_epoch();
         if self.textures.0 != epoch || self.textures.1.len() > 2 * sprites + 1024 {
             self.textures.0 = epoch;
             self.textures.1.clear();
@@ -150,7 +151,7 @@ impl SpriteQuads {
         self.sorting_layers.1.get(name).copied().unwrap_or(0)
     }
 
-    /// Gathers the view's sprites and visible tilemap chunks in `order` (indices into [`RenderWorld::items_2d`]).
+    /// Gathers sprites and visible tilemap chunks in the view's back-to-front order.
     /// `upload_chunk` receives each visible tilemap chunk `(chunk_id, version, vertex_bytes)` so the backend can
     /// retain/update its GPU vertex buffer with zero per-frame copies when unchanged (backlog G-15.4).
     #[allow(clippy::too_many_arguments)]
@@ -159,7 +160,6 @@ impl SpriteQuads {
         db: &mut AssetDatabase,
         world: &RenderWorld,
         vp: &ViewParams<'_>,
-        order: &[usize],
         frustum: &Frustum,
         hidden: impl Fn(ObjectId, i32) -> bool,
         mut lit: Option<&mut LitQuads<'_>>,
@@ -168,10 +168,13 @@ impl SpriteQuads {
         self.verts.clear();
         self.items.clear();
         self.ensure_sorting_layers(&vp.sorting_layers);
+        let cam_fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
+        world.sort_2d_into(vp.camera_pos, cam_fwd, vp, &self.sorting_layers.1, &mut self.order);
         let now = tilemaps::now();
         let mut upload_err: Option<String> = None;
 
-        for &idx in order {
+        for at in 0..self.order.len() {
+            let idx = self.order[at].5;
             let item = &world.items_2d[idx];
             let (go, id, world_mat) = (item.go, item.cid, item.world);
             if hidden(go, item.layer) {
@@ -180,7 +183,7 @@ impl SpriteQuads {
             let sp = match &item.kind {
                 World2dKind::Tilemap(tm) => {
                     let is_lit = lit.is_some();
-                    let layer = self.sorting_layer_idx(&item.sorting_layer) as f32;
+                    let layer = self.sorting_layer_idx(&tm.sorting_layer) as f32;
                     if let Some(l) = lit.as_deref_mut() {
                         l.flush_dynamic();
                     }

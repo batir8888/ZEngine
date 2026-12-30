@@ -350,12 +350,11 @@ fn deform_size(count: u64, surface: bool) -> u64 {
 
 /// Cached per-skinned-renderer bone palette and world bounds keyed by bone transform versions (`G-14.2`).
 pub(super) struct CachedPose<B: OwnBackend> {
-    pub(super) mesh: usize,
-    pub(super) bone_versions: SmallVec<[u32; 64]>,
+    pub(super) mesh: std::sync::Weak<Mesh>,
+    pub(super) bone_versions: SmallVec<[(ObjectId, u32); 64]>,
     pub(super) reach: f32,
     pub(super) morph_ver: u64,
     pub(super) bounds: Aabb,
-    pub(super) palette: Arc<Vec<[f32; 16]>>,
     pub(super) pose: Arc<OwnPose<B>>,
     pub(super) used: u64,
 }
@@ -364,12 +363,13 @@ pub(super) struct CachedPose<B: OwnBackend> {
 /// (`G-14.2`).
 pub(super) struct PoseCache<B: OwnBackend> {
     pub(super) entries: FastMap<(u64, ObjectId), CachedPose<B>>,
-    pub(super) versions_scratch: SmallVec<[u32; 64]>,
+    pub(super) versions_scratch: SmallVec<[(ObjectId, u32); 64]>,
+    pub(super) palette_scratch: Vec<[f32; 16]>,
 }
 
 impl<B: OwnBackend> Default for PoseCache<B> {
     fn default() -> Self {
-        Self { entries: FastMap::default(), versions_scratch: SmallVec::new() }
+        Self { entries: FastMap::default(), versions_scratch: SmallVec::new(), palette_scratch: Vec::new() }
     }
 }
 
@@ -1080,15 +1080,14 @@ impl<B: OwnBackend> LightmapGpu for OwnLightmaps<'_, B> {
 /// `mesh` on the GPU, in a page of `pool`, written by `list`; None without vertices or indices.
 pub(in super::super) fn upload_mesh<B: OwnBackend>(
     device: &B::Device,
-    pool: &mesh_pool::MeshPool<B>,
+    pool: &mut mesh_pool::MeshPool<B>,
     list: &mut B::CommandList,
     mesh: &Mesh,
 ) -> Result<Option<OwnMesh<B>>, String> {
     if mesh.vertices.is_empty() || mesh.indices.is_empty() {
         return Ok(None);
     }
-    let vertices = resources::mesh_vertex_bytes(mesh);
-    let placed = pool.place(device, list, &vertices, bytemuck::cast_slice(&mesh.indices))?;
+    let placed = pool.place(device, list, mesh)?;
     let (skin, skin_joints) = match resources::mesh_skin_bytes(mesh) {
         Some((bytes, joints)) => {
             let skin = device.create_buffer(bytes.len() as u64, BufferUsage::VERTEX)?;
@@ -1199,7 +1198,7 @@ impl<B: OwnBackend> MaterialCache<B> {
         draws: &[Draw<'_, B>],
         need_cutouts: bool,
     ) -> Result<(), String> {
-        let resolve_epoch = db.resolve_epoch();
+        let resolve_epoch = db.binding_epoch();
         let global_aniso = by_texture.global_aniso;
         let drawing_into = textures.drawing_into;
         let key_epoch = (resolve_epoch, global_aniso, drawing_into, textures.views_version);
@@ -1533,7 +1532,12 @@ mod normal_tests {
     #[cfg(windows)]
     #[test]
     fn d3d12_position_only_normals_match_cpu() {
-        check_normals::<crate::renderer::own_backend::D3d12>();
+        // Enabling D3D12 validation invalidates devices already used by other unit tests.
+        if crate::isolated::alone(
+            "renderer::own::scene::resources::normal_tests::d3d12_position_only_normals_match_cpu",
+        ) {
+            check_normals::<crate::renderer::own_backend::D3d12>();
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use super::super::custom;
 use super::super::instance_cull::{self, InstanceCull};
 use super::super::*;
-use super::items::{CASTS, CUTOUT_BLEND, Draw, ListOrders, lap};
+use super::items::{CASTS, CUTOUT_BLEND, Draw, ListOrders, SHADOW_DISTANCE, SHADOW_LOD, lap};
 use super::resources::{CustomSamplers, CutoutBinds, DrawList, MESH_SRVS, NO_PAGE, TextureSamplers, custom_binds};
 use crate::cb::{InstanceData, ObjectCb};
 use crate::renderer::frame;
@@ -71,152 +71,131 @@ struct Casters<B: OwnBackend> {
     own: Vec<OwnCaster<B>>,
 }
 
+impl Caster {
+    fn from_draw<B: OwnBackend>(i: usize, d: &Draw<'_, B>, cutout: bool) -> Self {
+        let shadow_opaque = d.r.shadow_proxy.as_ref().is_some_and(|p| p.2);
+        Self {
+            draw: i as u32,
+            slot: d.slot,
+            mesh: d.r.shadow_proxy.as_ref().map_or(d.r.gpu.id, |p| p.1.id),
+            two_sided: !shadow_opaque && d.mat.double_sided,
+            chunk: d.r.instances.is_some(),
+            skin: d.r.skin.is_some(),
+            deformed: matches!(d.r.kind, crate::renderer::draw_list::DrawKind::DeformedMesh(_)),
+            group: if cutout { (Arc::as_ptr(d.mat) as usize, d.r.tint.a.to_bits()) } else { (0, 0) },
+        }
+    }
+}
+
 impl<B: OwnBackend> Casters<B> {
     /// The plain, cutout and own casters, for [`seen_casters`] on other threads (`Caster`s hold no GPU objects; the
     /// own ones are copied out of their runs).
-    fn lists(&self) -> (&[Caster], &[Caster], Vec<Caster>) {
-        (&self.plain, &self.cut, self.own.iter().map(|o| o.caster).collect())
+    fn lists<'a>(&'a self, records: &'a mut Vec<Caster>) -> [&'a [Caster]; 3] {
+        records.clear();
+        records.extend(self.own.iter().map(|o| o.caster));
+        [&self.plain, &self.cut, records]
     }
 
-    /// `own`: by draw, what a ShadowCaster pass draws and whether instanced; `none`: draws whose shaders cast nothing.
     /// Plain casters by mesh and sidedness, cutout ones by material and alpha: taken in the list's orders of them
     /// (`orders`, for a list of `slots` slots) instead of sorted.
-    fn new(
+    fn gather(
+        &mut self,
         draws: &[Draw<'_, B>],
         cutouts: &CutoutBinds<B>,
-        mut own: FastMap<u32, (custom::CustomRun<B>, bool, bool)>,
-        none: &FastSet<u32>,
         orders: &ListOrders,
         slots: usize,
-    ) -> Casters<B> {
+        scratch: &mut ShadowData,
+    ) {
         const NONE: u8 = 0;
         const PLAIN: u8 = 1;
         const CUT: u8 = 2;
-        let caster = |i: usize, cutout: bool| {
-            let d = &draws[i];
-            let mat = Arc::as_ptr(d.mat) as usize;
-            let shadow_opaque = d.r.shadow_proxy.as_ref().is_some_and(|p| p.2);
-            let mesh_id = d.r.shadow_proxy.as_ref().map_or(d.r.gpu.id, |p| p.1.id);
-            Caster {
-                draw: i as u32,
-                slot: d.slot,
-                mesh: mesh_id,
-                two_sided: !shadow_opaque && d.mat.double_sided,
-                chunk: d.r.instances.is_some(),
-                skin: d.r.skin.is_some(),
-                deformed: matches!(d.r.kind, crate::renderer::draw_list::DrawKind::DeformedMesh(_)),
-                group: if cutout { (mat, d.r.tint.a.to_bits()) } else { (0, 0) },
-            }
-        };
-        // What each draw casts as, in draw order (from the list's flags: no record or material read but for cutout
-        // ones); then the plain and cutout ones in the list's orders, from the casters kept with them.
-        let mut class = vec![NONE; draws.len()];
-        let mut at = vec![u32::MAX; slots];
+        const OWN: u8 = 3;
+        // Read the list's flags and touch the material only for cutouts.
+        let class = &mut scratch.class;
+        let at = &mut scratch.at;
+        class.clear();
+        // Compare by slot, not by draw index. Hiding one caster and showing another can leave
+        // the list version, number of draws and even the snapped cascade matrices unchanged.
+        class.resize(slots, NONE);
+        scratch.caster_flags = 0;
+        at.clear();
+        at.resize(slots, u32::MAX);
         for (i, d) in draws.iter().enumerate() {
             at[d.slot as usize] = i as u32;
             let f = orders.flags[d.slot as usize];
             if f & CASTS != 0 {
                 let cutout = f & CUTOUT_BLEND != 0 && cutouts.contains_key(&(Arc::as_ptr(d.mat) as usize));
-                class[i] = if cutout { CUT } else { PLAIN };
+                class[d.slot as usize] = if cutout { CUT } else { PLAIN };
+                scratch.caster_flags |= f;
             }
         }
-        for &i in none {
-            class[i as usize] = NONE;
+        for &i in &scratch.no_shadow {
+            class[draws[i].slot as usize] = NONE;
         }
-        // Own casters (by their shaders' passes; few) in draw order.
-        let mut by_draw: Vec<u32> = own.keys().copied().collect();
-        by_draw.sort_unstable();
-        let mut owned = Vec::with_capacity(by_draw.len());
-        for i in by_draw {
-            let (run, instanced, reads_tint) = own.remove(&i).expect("listed");
-            let d = &draws[i as usize];
-            let t = d.r.tint;
-            let c = caster(i as usize, class[i as usize] == CUT);
-            owned.push(OwnCaster {
-                caster: c,
-                run,
-                instanced,
-                reads_tint,
-                tint: [t.r, t.g, t.b, t.a].map(f32::to_bits),
-            });
-            class[i as usize] = NONE;
+        // Custom casters arrived in draw order. Remove them from the two built-in
+        // lists and keep that order as the tie-breaker within each custom batch.
+        for own in &self.own {
+            class[own.caster.slot as usize] = OWN;
         }
-        let take = |order: &[u32], kept: &[Caster], kind: u8| -> Vec<Caster> {
-            (order.iter().zip(kept))
-                .filter_map(|(&s, c)| {
-                    let i = at[s as usize];
-                    (i != u32::MAX && class[i as usize] == kind).then_some(Caster { draw: i, ..*c })
-                })
-                .collect()
+        let take = |order: &[u32], kept: &[Caster], kind: u8, out: &mut Vec<Caster>| {
+            out.clear();
+            out.extend(order.iter().zip(kept).filter_map(|(&s, c)| {
+                let i = at[s as usize];
+                (i != u32::MAX && class[s as usize] == kind).then_some(Caster { draw: i, ..*c })
+            }));
         };
-        let (plain, cut) =
-            (take(&orders.plain, &orders.plain_casters, PLAIN), take(&orders.cut, &orders.cut_casters, CUT));
+        take(&orders.plain, &orders.plain_casters, PLAIN, &mut self.plain);
+        take(&orders.cut, &orders.cut_casters, CUT, &mut self.cut);
         // A debug build checks them against sorting the draws' casters.
         #[cfg(debug_assertions)]
         {
-            let (class, caster) = (&class, &caster);
-            let of =
-                |kind: u8| (0..draws.len()).filter(move |&i| class[i] == kind).map(move |i| caster(i, kind == CUT));
+            let class = &*class;
+            let caster = |i: usize, cutout| Caster::from_draw(i, &draws[i], cutout);
+            let of = |kind: u8| {
+                (0..draws.len())
+                    .filter(move |&i| class[draws[i].slot as usize] == kind)
+                    .map(move |i| caster(i, kind == CUT))
+            };
             let mut p: Vec<Caster> = of(PLAIN).collect();
             p.sort_by_key(|c| (c.mesh, c.two_sided, c.chunk, c.skin, c.deformed));
             let mut c: Vec<Caster> = of(CUT).collect();
             c.sort_by_key(|c| (c.group, c.mesh, c.chunk, c.skin, c.deformed));
             let all = |c: &Caster| (c.draw, c.slot, c.mesh, c.two_sided, c.chunk, c.skin, c.deformed, c.group);
-            assert!(p.iter().map(all).eq(plain.iter().map(all)), "plain casters");
-            assert!(c.iter().map(all).eq(cut.iter().map(all)), "cutout casters");
+            assert!(p.iter().map(all).eq(self.plain.iter().map(all)), "plain casters");
+            assert!(c.iter().map(all).eq(self.cut.iter().map(all)), "cutout casters");
         }
-        owned.sort_by_cached_key(OwnCaster::key);
-        Casters { plain, cut, own: owned }
+        self.own.sort_unstable_by_key(|o| (o.key(), o.caster.draw));
     }
 }
 
-/// What the local shadow signatures of a frame read of its casters, made once for all its lights: the bounds of the
-/// casters with shaders of their own, and (for the first light those do not reach) the plain and cutout casters'
-/// bounds by coordinate (invalid ones as boxes holding everything) with a hash of how each draws (None: skinned, it
-/// changes by itself).
-struct CasterKeys<'a, B: OwnBackend> {
-    draws: &'a [Draw<'a, B>],
-    casters: &'a Casters<B>,
-    tail_version: u64,
-    bounds: std::cell::OnceCell<AabbSoa>,
-    keys: std::cell::OnceCell<Vec<Option<u64>>>,
+/// Lazily collected once for the first local light that does not reach a custom caster.
+/// Only scratch storage survives between frames. A missing key marks a moving deformation.
+#[derive(Default)]
+struct CasterKeys {
+    bounds: AabbSoa,
+    keys: Vec<Option<u64>>,
+    reached: Vec<bool>,
 }
 
-impl<'a, B: OwnBackend> CasterKeys<'a, B> {
-    fn new(draws: &'a [Draw<'a, B>], casters: &'a Casters<B>, tail_version: u64) -> Self {
-        CasterKeys { draws, casters, tail_version, bounds: Default::default(), keys: Default::default() }
-    }
-
-    fn bounds(&self) -> &AabbSoa {
-        self.bounds.get_or_init(|| {
-            let mut bounds = AabbSoa::default();
-            for c in self.casters.plain.iter().chain(&self.casters.cut) {
-                bounds.push(&self.draws[c.draw as usize].r.bounds);
-            }
-            bounds
-        })
-    }
-
-    fn keys(&self) -> &[Option<u64>] {
+impl CasterKeys {
+    fn gather<B: OwnBackend>(&mut self, draws: &[Draw<'_, B>], casters: &Casters<B>, tail_version: u64) {
         use std::hash::{Hash, Hasher};
-        self.keys.get_or_init(|| {
-            let casters = self.casters.plain.iter().chain(&self.casters.cut);
-            casters
-                .map(|c| {
-                    (!c.skin && !c.deformed).then(|| {
-                        let d = &self.draws[c.draw as usize];
-                        let mut h = rustc_hash::FxHasher::default();
-                        c.mesh.hash(&mut h);
-                        match &d.r.instances {
-                            Some(i) => (self.tail_version, i.batch, i.first, i.count, i.stamp).hash(&mut h),
-                            None => h.write(bytemuck::bytes_of(&d.r.world.m)),
-                        }
-                        (Arc::as_ptr(d.mat) as usize, d.r.tint.a.to_bits(), c.two_sided).hash(&mut h);
-                        h.finish()
-                    })
-                })
-                .collect()
-        })
+        self.bounds.clear();
+        for c in casters.plain.iter().chain(&casters.cut) {
+            let d = &draws[c.draw as usize];
+            self.bounds.push(&d.r.bounds);
+            self.keys.push((!c.skin && !c.deformed).then(|| {
+                let mut h = rustc_hash::FxHasher::default();
+                c.mesh.hash(&mut h);
+                match &d.r.instances {
+                    Some(i) => (tail_version, i.batch, i.first, i.count, i.stamp).hash(&mut h),
+                    None => h.write(bytemuck::bytes_of(&d.r.world.m)),
+                }
+                (Arc::as_ptr(d.mat) as usize, d.r.tint.a.to_bits(), c.two_sided).hash(&mut h);
+                (d.r.shadow_distance.to_bits(), d.r.shadow_lod_bias, c.group).hash(&mut h);
+                h.finish()
+            }));
+        }
     }
 
     /// Whether light `l` reaches each box: [`seen_casters`]' test (an invalid box is always reached), by coordinate.
@@ -244,18 +223,26 @@ impl<'a, B: OwnBackend> CasterKeys<'a, B> {
 
     /// What local light `l` and the casters it reaches look like now: a slice drawn from the same signature
     /// is still right. None: casters that change by themselves, or that have shaders of their own.
-    fn signature(&self, l: &LightInfo, scratch: &mut Vec<bool>) -> Option<u64> {
+    fn signature<B: OwnBackend>(
+        &mut self,
+        l: &LightInfo,
+        draws: &[Draw<'_, B>],
+        casters: &Casters<B>,
+        tail_version: u64,
+    ) -> Option<u64> {
         use std::hash::Hasher;
-        let reached = |c: &Caster| {
-            let b = &self.draws[c.draw as usize].r.bounds;
+        if casters.own.iter().any(|o| {
+            let b = &draws[o.caster.draw as usize].r.bounds;
             !b.is_valid() || (clamp_point(l.pos, b) - l.pos).length() <= l.range
-        };
-        if self.casters.own.iter().any(|o| reached(&o.caster)) {
+        }) {
             return None;
         }
-        Self::reached(self.bounds(), l, scratch);
+        if self.keys.is_empty() {
+            self.gather(draws, casters, tail_version);
+        }
+        Self::reached(&self.bounds, l, &mut self.reached);
         let mut h = frame::local_light_hash(l);
-        for (_, key) in scratch.iter().zip(self.keys()).filter(|(r, _)| **r) {
+        for (_, key) in self.reached.iter().zip(&self.keys).filter(|(r, _)| **r) {
             h.write_u64((*key)?);
         }
         Some(h.finish() | 1)
@@ -268,13 +255,14 @@ pub(super) struct DrawnCascade {
     pub(super) mat: [f32; 16],
     pub(super) scene_uid: u64,
     pub(super) version: u64,
+    structure: u64,
     pub(super) size: u32,
     pub(super) frame: u64,
 }
 
 impl Default for DrawnCascade {
     fn default() -> Self {
-        Self { mat: [0.0; 16], scene_uid: u64::MAX, version: u64::MAX, size: 0, frame: 0 }
+        Self { mat: [0.0; 16], scene_uid: u64::MAX, version: u64::MAX, structure: 0, size: 0, frame: 0 }
     }
 }
 
@@ -318,8 +306,42 @@ thread_local! {
 
 /// Reusable per-frame scratch buffers for shadow caster culling (avoids per-frame `Vec` and `Mutex<SeenCasters>`
 /// allocations across up to 52 shadow maps, G-11.3).
+pub(super) struct ShadowScratch<B: OwnBackend> {
+    casters: Option<Casters<B>>,
+    data: ShadowData,
+    record: ShadowRecord,
+}
+
+impl<B: OwnBackend> Default for ShadowScratch<B> {
+    fn default() -> Self {
+        Self { casters: None, data: ShadowData::default(), record: ShadowRecord::default() }
+    }
+}
+
 #[derive(Default)]
-pub(super) struct ShadowScratch {
+struct ShadowRecord {
+    instances: Vec<InstanceData>,
+    chunk_runs: Vec<(usize, u32, u32)>,
+    commands: Vec<rhi::DrawIndexed>,
+    plain: Vec<&'static Caster>,
+    cut: Vec<&'static Caster>,
+}
+
+#[derive(Default)]
+struct ShadowData {
+    class: Vec<u8>,
+    last_class: Vec<u8>,
+    caster_flags: u8,
+    local_keys: CasterKeys,
+    scene_uid: u64,
+    camera: Option<(Vec3, f32)>,
+    bias: (i32, i32),
+    at: Vec<u32>,
+    no_shadow: Vec<usize>,
+    own_geometry: Vec<Caster>,
+    dynamic_bounds: Vec<Aabb>,
+    own_bounds: Vec<Aabb>,
+    reads_tint_of: FastMap<usize, bool>,
     bounds: Vec<Aabb>,
     shadow_dists: Vec<f32>,
     seen_slots: Vec<std::sync::Mutex<SeenCasters>>,
@@ -395,6 +417,7 @@ pub(super) fn multi_draw_casters() -> bool {
 
 /// The depth of the `casters` among `draws` that `view` sees (`seen`): one instanced draw per mesh, cutout casters
 /// per material and alpha. Big entity batches the map sees enough of are culled on the GPU.
+#[allow(clippy::too_many_arguments)]
 fn shadow_pass<B: OwnBackend>(
     list: &mut B::CommandList,
     device: &B::Device,
@@ -403,6 +426,7 @@ fn shadow_pass<B: OwnBackend>(
     draw_list: &DrawList<B>,
     cull: &mut InstanceCull<B>,
     view: &ShadowView<'_, B>,
+    record: &mut ShadowRecord,
 ) -> Result<(), String> {
     list.clear_depth(view.target, 1.0, 0);
     list.set_targets(&[], Some(view.target));
@@ -427,8 +451,9 @@ fn shadow_pass<B: OwnBackend>(
     // Runs of one mesh (and sidedness) drawn instanced; chunks of entity batches from their batch's buffer; skinned
     // casters one at a time with their bone palettes (`programs`: for meshes, for skinned ones). With `multi`, the
     // plain runs of meshes in the pool go together: a multi-draw per sidedness and page.
-    let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
-    let mut commands: Vec<rhi::DrawIndexed> = Vec::new();
+    let mut instances = std::mem::take(&mut record.instances);
+    let mut chunk_runs = std::mem::take(&mut record.chunk_runs);
+    let mut commands = std::mem::take(&mut record.commands);
     let mut culled_batches: SmallVec<[(u32, instance_cull::Culled<B>); 4]> = SmallVec::new();
     let caster_gpu = |draw_idx: u32| {
         let r = draws[draw_idx as usize].r;
@@ -443,7 +468,7 @@ fn shadow_pass<B: OwnBackend>(
     };
     let mut draw_runs = |list: &mut B::CommandList, programs: [&Program; 2], run: &[&Caster], multi: bool| {
         let key = |c: &&Caster| (c.mesh, c.two_sided, c.chunk, c.skin, c.deformed);
-        let mut pooled: Vec<(bool, u32, &[&Caster])> = Vec::new();
+        let mut pooled: SmallVec<[(bool, u32, &[&Caster]); 8]> = SmallVec::new();
         for same in run.chunk_by(|a, b| key(a) == key(b)) {
             let (mesh, two_sided) = (caster_gpu(same[0].draw), same[0].two_sided);
             if multi && !same[0].skin && !same[0].deformed && !same[0].chunk && mesh.page != NO_PAGE {
@@ -602,7 +627,8 @@ fn shadow_pass<B: OwnBackend>(
         }
         Ok::<(), String>(())
     };
-    let plain: Vec<&Caster> = seen.plain.iter().map(|&i| &casters.plain[i as usize]).collect();
+    let mut plain: Vec<&Caster> = std::mem::take(&mut record.plain);
+    plain.extend(seen.plain.iter().map(|&i| &casters.plain[i as usize]));
     // A shadow proxy replaces the billboard geometry and needs no atlas transform.
     let billboard = |c: &Caster| {
         let r = draws[c.draw as usize].r;
@@ -618,15 +644,15 @@ fn shadow_pass<B: OwnBackend>(
     }
     // Cutout casters: with bindless + MDI, pooled static casters sharing (two_sided, sampler, page, tint.a) go in one
     // multi-draw reading from the GPU material table (`t34`); skinned, chunked or fallback casters go per material.
-    let cut: Vec<&Caster> = seen.cut.iter().map(|&i| &casters.cut[i as usize]).collect();
+    let cut = seen.cut.iter().map(|&i| &casters.cut[i as usize]);
     type CutBucket<'c, S> = (bool, S, u32, u32, Vec<(u64, &'c Caster, u32)>);
     let mut cut_buckets: Vec<CutBucket<'_, B::Sampler>> = Vec::new();
     let mut cut_bucket_idx: FastMap<(bool, B::Sampler, u32, u32), usize> = FastMap::default();
-    let mut cut_fallback: Vec<&Caster> = Vec::new();
+    let mut cut_fallback: Vec<&Caster> = std::mem::take(&mut record.cut);
     if multi_draw_casters()
         && let (Some(_), Some(_), Some(mat_ids)) = (cx.shadow_cutout_bindless, cx.material_table, cx.material_ids)
     {
-        for &c in &cut {
+        for c in cut {
             let mesh = caster_gpu(c.draw);
             if !c.skin
                 && !c.chunk
@@ -648,7 +674,7 @@ fn shadow_pass<B: OwnBackend>(
             }
         }
     } else {
-        cut_fallback = cut;
+        cut_fallback.extend(cut);
     }
     for group in cut_fallback.chunk_by(|a, b| a.group == b.group && billboard(a) == billboard(b)) {
         let (cb, albedo, sampler) = &cx.cutouts[&group[0].group.0];
@@ -796,6 +822,11 @@ fn shadow_pass<B: OwnBackend>(
             }
         }
     }
+    record.plain = cleared(plain);
+    record.cut = cleared(cut_fallback);
+    record.instances = cleared(instances);
+    record.commands = cleared(commands);
+    record.chunk_runs = cleared(chunk_runs);
     Ok(())
 }
 
@@ -829,7 +860,7 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
     drawn_slices: &mut [crate::renderer::LocalSlice; LOCAL_SHADOW_SLICES],
     drawn_cascades: &mut [DrawnCascade; SHADOW_CASCADES],
     shadow_frame: &mut u64,
-    scratch: &mut ShadowScratch,
+    scratch: &mut ShadowScratch<B>,
     cull: &mut InstanceCull<B>,
     visible: &mut Vec<bool>,
     timers: &mut super::super::timers::Timers<B>,
@@ -839,8 +870,11 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
     let shadows_start = std::time::Instant::now();
     let mut stage = shadows_start;
     // Casters with their shaders' ShadowCaster passes, and those whose shaders cast nothing.
-    let (mut own_casters, mut no_shadow) = (FastMap::default(), FastSet::default());
-    if !cascades_vp.is_empty() || slice_count > 0 {
+    let ShadowScratch { casters: spare, data: scratch, record } = scratch;
+    let mut casters = (!cascades_vp.is_empty() || slice_count > 0)
+        .then(|| spare.take().unwrap_or_else(|| Casters { plain: Vec::new(), cut: Vec::new(), own: Vec::new() }));
+    if let Some(set) = &mut casters {
+        scratch.no_shadow.clear();
         let mut context = custom::Context {
             device,
             db,
@@ -854,7 +888,8 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
             virtual_textures,
         };
         context.textures.streaming.hint = StreamHint::Ignore;
-        let mut reads_tint_of: FastMap<usize, bool> = FastMap::default();
+        let reads_tint_of = &mut scratch.reads_tint_of;
+        reads_tint_of.clear();
         for (i, d) in draws.iter().enumerate().filter(|(_, d)| d.r.cast_shadows) {
             if !Material::is_custom_shader(&d.mat.shader) || d.r.shadow_proxy.as_ref().is_some_and(|p| p.2) {
                 continue;
@@ -863,7 +898,7 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
             let loaded = shader_of.entry(key).or_insert_with(|| context.shaders.load(context.db, &d.mat.shader));
             let Some(s) = loaded.clone().filter(|s| s.errors.is_empty()) else { continue };
             if !s.casts_shadows() {
-                no_shadow.insert(i as u32);
+                scratch.no_shadow.push(i);
                 continue;
             }
             let Some((_, caster)) =
@@ -875,20 +910,46 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
                 d.r.skin.is_none() && d.r.deformed_vertices.is_none() && d.r.block.is_none() && caster.instancing;
             let reads_tint = *reads_tint_of.entry(Arc::as_ptr(&s) as usize).or_insert_with(|| s.shadow_reads_tint());
             if let Some(run) = context.caster(&s, d.mat, d.r, instanced)? {
-                own_casters.insert(i as u32, (run, instanced, reads_tint));
+                let t = d.r.tint;
+                let cutout = orders.flags[d.slot as usize] & CUTOUT_BLEND != 0 && cutouts.contains_key(&key);
+                set.own.push(OwnCaster {
+                    caster: Caster::from_draw(i, d, cutout),
+                    run,
+                    instanced,
+                    reads_tint,
+                    tint: [t.r, t.g, t.b, t.a].map(f32::to_bits),
+                });
             }
         }
+        set.gather(draws, cutouts, orders, draw_list.len(), scratch);
+        // A single cascade can be fitted to the scene and remain stationary while the camera
+        // crosses a batch's shadow distance or LOD boundary. Bias also affects the stored depth.
+        let view_dependent = scratch.caster_flags & (SHADOW_DISTANCE | SHADOW_LOD) != 0;
+        let camera = view_dependent.then_some((shadows_cx.camera_pos, shadows_cx.proj_y));
+        let bias = (shadows_cx.shadow_depth_bias, shadows_cx.shadow_slope_bias_milli);
+        if scratch.scene_uid != world.scene_uid || scratch.camera != camera || scratch.bias != bias {
+            scratch.scene_uid = world.scene_uid;
+            scratch.camera = camera;
+            scratch.bias = bias;
+            drawn_slices.fill(Default::default());
+            drawn_cascades.fill(Default::default());
+        }
+        if capture.capturing || scratch.class != scratch.last_class {
+            drawn_cascades.fill(Default::default());
+        }
+        std::mem::swap(&mut scratch.last_class, &mut scratch.class);
     }
-    let casters = (!cascades_vp.is_empty() || slice_count > 0)
-        .then(|| Casters::new(draws, cutouts, own_casters, &no_shadow, orders, draw_list.len()));
     lap("CPU.Shadows.Casters", &mut stage);
     // A slice drawn for the same light and casters as they are now is kept (the frame debugger records every pass).
     let mut kept = [false; LOCAL_SHADOW_SLICES];
     if let Some(casters) = casters.as_ref().filter(|_| slice_count > 0) {
-        let keys = (!capture.capturing).then(|| CasterKeys::new(draws, casters, draw_list.tail_version()));
-        let mut reached = Vec::new();
+        scratch.local_keys.keys.clear();
         for l in lights.iter().filter(|l| l.slice >= 0) {
-            let signature = keys.as_ref().and_then(|k| k.signature(l, &mut reached));
+            let signature = if capture.capturing {
+                None
+            } else {
+                scratch.local_keys.signature(l, draws, casters, draw_list.tail_version())
+            };
             for (slice, kept) in kept.iter_mut().enumerate().skip(l.slice as usize).take(frame::local_slices_of(l)) {
                 let held =
                     crate::renderer::LocalSlice { light: l.id, signature: signature.map_or(0, |h| h ^ slice as u64) };
@@ -901,8 +962,10 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
     let cur_frame = *shadow_frame;
     // Collect bounds of dynamic (skinned/deformed) and custom-shader casters once so each cascade only invalidates
     // when one actually intersects its frustum (instead of globally disabling caching for all cascades, G-11.3).
-    let mut dynamic_bounds: SmallVec<[Aabb; 16]> = SmallVec::new();
-    let mut own_bounds: SmallVec<[Aabb; 32]> = SmallVec::new();
+    let dynamic_bounds = &mut scratch.dynamic_bounds;
+    let own_bounds = &mut scratch.own_bounds;
+    dynamic_bounds.clear();
+    own_bounds.clear();
     if let Some(c) = casters.as_ref() {
         for x in c.plain.iter().chain(&c.cut) {
             if x.skin || x.deformed {
@@ -920,13 +983,21 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
     let mut cascade_kept = [false; SHADOW_CASCADES];
     if !capture.capturing && !cascades_vp.is_empty() {
         let ver = draw_list.version();
+        // Opaque built-in depth uses no animated shader, alpha texture or bone inputs. All
+        // changes to its caster set, geometry, projection and raster state are tracked above.
+        let static_depth =
+            dynamic_bounds.is_empty() && casters.as_ref().is_some_and(|set| set.own.is_empty() && set.cut.is_empty());
         let scene_uid = world.scene_uid;
+        let structure = draw_list.structure();
         let size = shadows_cx.shadow_size;
         for (c, m) in cascades_vp.iter().enumerate() {
             let mat = cb::mat(m);
             let prev = drawn_cascades[c];
             let age = cur_frame.saturating_sub(prev.frame);
-            let basic_same = prev.mat == mat && prev.scene_uid == scene_uid && prev.size == size;
+            // A list can be evicted while the same scene is rendered without shadows. Its
+            // replacement starts counting from zero but receives a unique structure stamp.
+            let same_list = prev.version < ver || (prev.version == ver && prev.structure == structure);
+            let basic_same = same_list && prev.mat == mat && prev.scene_uid == scene_uid && prev.size == size;
             let (unchanged, has_own_here) = if basic_same {
                 let frustum = Frustum::from_view_proj(m);
                 let any_dynamic = dynamic_bounds.iter().any(|b| !b.is_valid() || frustum.intersects_aabb(b));
@@ -940,12 +1011,15 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
             // staggered (c=2 on phase 0, c=3 on phase 2) so both never spike the same frame.
             // Near cascades (c < 2) only skip when no custom shader (potentially animated wind) intersects this cascade.
             let staggered_due = (cur_frame + c as u64 * 2).is_multiple_of(4);
-            if unchanged && ((c >= 2 && age < 4 && !staggered_due) || (c < 2 && !has_own_here && age < 60)) {
+            if unchanged
+                && (static_depth || (c >= 2 && age < 4 && !staggered_due) || (c < 2 && !has_own_here && age < 60))
+            {
                 cascade_kept[c] = true;
                 // Advance cached version since all dirty records up to `ver` were verified outside this cascade.
                 drawn_cascades[c].version = ver;
+                drawn_cascades[c].structure = structure;
             } else {
-                drawn_cascades[c] = DrawnCascade { mat, scene_uid, version: ver, size, frame: cur_frame };
+                drawn_cascades[c] = DrawnCascade { mat, scene_uid, version: ver, structure, size, frame: cur_frame };
             }
         }
     }
@@ -963,14 +1037,13 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
         let l = &lights[(*light)?];
         Some((m, &local_map.expect("made").layers[s], Some((l.pos, l.range)), 0.0, None))
     });
-    let views: Vec<_> = views.chain(local_views).collect();
+    let views: SmallVec<[_; 4]> = views.chain(local_views).collect();
     lap("CPU.Shadows.Signatures", &mut stage);
     if let Some(casters) = casters.as_ref().filter(|_| !views.is_empty()) {
-        let (plain, cut, own) = casters.lists();
-        let lists = [plain, cut, &own[..]];
+        let lists = casters.lists(&mut scratch.own_geometry);
         // Reuse scratch `bounds`, `shadow_dists`, and `seen_slots` across frames (G-11.3).
         let reach = views.iter().any(|v| v.2.is_some());
-        let has_shadow_dist = draws.iter().any(|d| d.r.shadow_distance > 0.0);
+        let has_shadow_dist = scratch.caster_flags & SHADOW_DISTANCE != 0;
         scratch.bounds.clear();
         if reach || has_shadow_dist {
             scratch.bounds.extend(draws.iter().map(|d| d.r.bounds));
@@ -1047,10 +1120,17 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
         let span = timers.begin(list, if reach.is_none() { "GPU.Shadows" } else { "GPU.Local shadows" });
         let c_span = cascade_idx.and_then(|ci| CASCADE_TIMERS.get(ci).copied()).and_then(|t| timers.begin(list, t));
         let context = (shadows_cx, draws, casters, &*seen_casters);
-        shadow_pass(list, device, pipelines, context, draw_list, cull, &seen)?;
+        shadow_pass(list, device, pipelines, context, draw_list, cull, &seen, record)?;
         timers.end(list, c_span);
         timers.end(list, span);
         stats.shadow_passes += 1;
+    }
+    if let Some(mut set) = casters {
+        // Release custom shader resources immediately. Only empty storage survives a frame.
+        set.own.clear();
+        if set.plain.capacity() + set.cut.capacity() <= 100_000 && set.own.capacity() <= 8192 {
+            *spare = Some(set);
+        }
     }
     lap("CPU.Shadows.Record", &mut stage);
     cpu_track("CPU.Shadows", shadows_start);

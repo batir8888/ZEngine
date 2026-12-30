@@ -119,6 +119,9 @@ pub(super) enum DrawKind {
     Terrain(ObjectId),
 }
 
+/// A moved chunk's draw slot, source, batch, matrix range, stamp and local mesh bounds.
+type MovedChunk = (usize, usize, u32, u32, u32, u64, Aabb);
+
 /// Mesh, skinned mesh and terrain renderers of one scene. Records stay in their slot while their object lives
 /// (freed slots are reused); `order` lists the live slots in object creation order ([`Scene::objects`]).
 pub(super) struct List<G: DrawGpu> {
@@ -126,6 +129,10 @@ pub(super) struct List<G: DrawGpu> {
     scene: u64,
     valid: bool,
     assets: u64,
+    mesh_revision: u64,
+    /// Also track temporarily empty meshes so a later upload can make them visible.
+    runtime_meshes: FastSet<ObjectId>,
+    touched: Vec<ObjectId>,
     /// [`Scene::change_stamp`] the list is up to date with.
     stamp: u64,
     /// Grows when a record appears, goes, moves or changes.
@@ -179,6 +186,8 @@ pub(super) struct List<G: DrawGpu> {
     moved_data: Vec<InstanceData>,
     moved_world: Vec<(usize, u32, std::ops::Range<usize>)>,
     moved_world_data: Vec<[f32; 16]>,
+    dirty_world: Vec<MovedChunk>,
+    dirty_full: Vec<MovedChunk>,
     /// GPU instance data of the chunked batches, by batch (kept across versions, grown when too small); scratch:
     /// a chunk's instance data on its way there, the chunks' bounds.
     instance_buffers: Vec<G::Instances>,
@@ -207,6 +216,9 @@ impl<G: DrawGpu> Default for List<G> {
             scene: 0,
             valid: false,
             assets: 0,
+            mesh_revision: 0,
+            runtime_meshes: FastSet::default(),
+            touched: Vec::new(),
             stamp: 0,
             version: 0,
             full_invalidation: 0,
@@ -239,6 +251,8 @@ impl<G: DrawGpu> Default for List<G> {
             moved_data: Vec::new(),
             moved_world: Vec::new(),
             moved_world_data: Vec::new(),
+            dirty_world: Vec::new(),
+            dirty_full: Vec::new(),
             instance_buffers: Vec::new(),
             instance_scratch: Vec::new(),
             chunk_bounds: Vec::new(),
@@ -477,6 +491,7 @@ impl<G: DrawGpu> List<G> {
         }
     }
     fn clear(&mut self) {
+        self.runtime_meshes.clear();
         self.has_tail = false;
         self.tail_version = 0;
         self.tail_foliage_stamp = 0;
@@ -807,10 +822,27 @@ impl<G: DrawGpu> List<G> {
         scene.track_changes::<GameObject>();
         scene.track_changes::<Transform>();
         let since = self.stamp;
-        let mut rebuild = !self.valid || self.assets != db.resolve_epoch();
+        let mut rebuild = !self.valid || self.assets != db.binding_epoch();
 
         // Objects whose record may appear, change or go away.
-        let mut touched = Vec::new();
+        let mut touched = std::mem::take(&mut self.touched);
+        touched.clear();
+        if !rebuild && self.mesh_revision != db.mesh_revision() {
+            let replaced = |name: &str| db.transient_mesh_revision(name).is_some_and(|v| v > self.mesh_revision);
+            // Batch meshes include LODs and shadow proxies, outside the per-object index.
+            rebuild = !scene.view::<zengine_scene::components::FoliageInstancer>().is_empty()
+                || scene.instances().iter().any(|b| {
+                    replaced(&b.mesh) || replaced(&b.shadow_proxy_mesh) || b.lods.iter().any(|l| replaced(&l.mesh))
+                });
+            if !rebuild {
+                touched.extend(
+                    self.runtime_meshes
+                        .iter()
+                        .copied()
+                        .filter(|&go| Self::runtime_revision(db, scene, go).is_some_and(|v| v > self.mesh_revision)),
+                );
+            }
+        }
         if !rebuild {
             rebuild = !edited_owners::<MeshRenderer>(scene, since, &mut touched)
                 || !edited_owners::<SkinnedMeshRenderer>(scene, since, &mut touched)
@@ -819,7 +851,7 @@ impl<G: DrawGpu> List<G> {
                 || !changed_objects::<SubtreeChange>(scene, since, true, &mut touched);
         }
         if !rebuild {
-            self.apply_changes(db, scene, touched, gpu_mesh);
+            self.apply_changes(db, scene, &mut touched, gpu_mesh);
             // Mostly free slots (many objects gone): pack the list again.
             rebuild = self.free.len() > self.order.len().max(1024);
         }
@@ -879,9 +911,17 @@ impl<G: DrawGpu> List<G> {
 
         let list = self;
         list.valid = true;
-        list.assets = db.resolve_epoch();
+        list.touched = touched;
+        list.assets = db.binding_epoch();
+        list.mesh_revision = db.mesh_revision();
         // Changes made while gathering (terrain meshes) are the list's own.
         list.stamp = scene.change_stamp();
+    }
+
+    fn runtime_revision(db: &AssetDatabase, scene: &Scene, go: ObjectId) -> Option<u64> {
+        let mesh = scene.get_component::<MeshRenderer>(go).and_then(|r| db.transient_mesh_revision(&r.mesh));
+        let skin = scene.get_component::<SkinnedMeshRenderer>(go).and_then(|r| db.transient_mesh_revision(&r.mesh));
+        mesh.max(skin)
     }
 
     /// Makes the records of `touched` objects again: added for objects that now draw, dropped for those that no
@@ -890,7 +930,7 @@ impl<G: DrawGpu> List<G> {
         &mut self,
         db: &mut AssetDatabase,
         scene: &mut Scene,
-        mut touched: Vec<ObjectId>,
+        touched: &mut Vec<ObjectId>,
         gpu_mesh: &mut GpuMeshOf<G>,
     ) {
         if touched.is_empty() {
@@ -912,7 +952,12 @@ impl<G: DrawGpu> List<G> {
             }
         };
         let mut changed = false;
-        for go in touched {
+        for &go in touched.iter() {
+            if Self::runtime_revision(db, scene, go).is_some() {
+                self.runtime_meshes.insert(go);
+            } else {
+                self.runtime_meshes.remove(&go);
+            }
             let seq = scene.get(go).map_or(0, |g| g.creation_index());
             let mut slots = self.index.remove(&go).unwrap_or_default();
             let mut used = 0;
@@ -987,6 +1032,9 @@ impl<G: DrawGpu> List<G> {
         scene.update_world_matrices();
         self.clear();
         for (seq, go) in objects {
+            if Self::runtime_revision(db, scene, go).is_some() {
+                self.runtime_meshes.insert(go);
+            }
             Self::draw_recs(db, scene, go, gpu_mesh, |r| {
                 let i = self.alloc(r, seq);
                 self.index.entry(go).or_default().push(i);
@@ -1951,12 +1999,15 @@ impl<G: DrawGpu> List<G> {
     fn move_tail(&mut self, scene: &Scene) {
         let since = std::mem::replace(&mut self.tail_moved, scene.instances_moved());
         self.version += 1;
-        self.moved_data.clear();
-        self.moved_world_data.clear();
+        // Parallel paths overwrite every element. Keep their lengths so resize
+        // does not first zero megabytes of matrices already initialized last frame.
+        let mut out_bounds = std::mem::take(&mut self.chunk_bounds);
         let batches = scene.instances();
         // Collect moved chunk descriptors first so large moves (e.g. Entities100kAll) can run on worker threads.
-        let mut dirty_full: Vec<(usize, usize, u32, u32, u32, u64, Aabb)> = Vec::new();
-        let mut dirty_world: Vec<(usize, usize, u32, u32, u32, u64, Aabb)> = Vec::new();
+        let mut dirty_full = std::mem::take(&mut self.dirty_full);
+        let mut dirty_world = std::mem::take(&mut self.dirty_world);
+        dirty_full.clear();
+        dirty_world.clear();
         for (i, slot) in self.recs.iter().enumerate().skip(self.tail) {
             let Some(r) = slot.as_ref() else { continue };
             let Some(c) = r.instances.as_ref() else { continue };
@@ -1989,9 +2040,9 @@ impl<G: DrawGpu> List<G> {
             if runs > 1 {
                 let total: usize = dirty_world.iter().map(|d| d.4 as usize).sum();
                 self.moved_world_data.resize(total, [0.0; 16]);
-                let mut out_bounds = vec![Aabb::default(); dirty_world.len()];
-                let mut world_slices: Vec<std::sync::Mutex<&mut [[f32; 16]]>> = Vec::with_capacity(runs);
-                let mut bound_slices: Vec<std::sync::Mutex<&mut [Aabb]>> = Vec::with_capacity(runs);
+                out_bounds.resize(dirty_world.len(), Aabb::default());
+                let mut world_slices: SmallVec<[_; 16]> = SmallVec::new();
+                let mut bound_slices: SmallVec<[_; 16]> = SmallVec::new();
                 let (mut w_rest, mut b_rest) = (self.moved_world_data.as_mut_slice(), out_bounds.as_mut_slice());
                 for r in 0..runs {
                     let d0 = dirty_world.len() * r / runs;
@@ -2023,14 +2074,18 @@ impl<G: DrawGpu> List<G> {
                         pos += count;
                     }
                 });
+                drop((world_slices, bound_slices));
                 let mut offset = 0usize;
-                for (&(i, _, batch, first, count, stamp, _), bounds) in dirty_world.iter().zip(out_bounds) {
+                for (&(i, _, batch, first, count, stamp, _), bounds) in
+                    dirty_world.iter().zip(out_bounds.iter().copied())
+                {
                     self.move_chunk(i, stamp, bounds);
                     let end = offset + count as usize;
                     self.moved_world.push((batch as usize, first, offset..end));
                     offset = end;
                 }
             } else {
+                self.moved_world_data.clear();
                 for &(i, source, batch, first, count, stamp, mesh_b) in &dirty_world {
                     let (first_u, at) = (first as usize, self.moved_world_data.len());
                     let ws = &batches[source].matrices[first_u..first_u + count as usize];
@@ -2044,6 +2099,8 @@ impl<G: DrawGpu> List<G> {
                     self.moved_world.push((batch as usize, first, at..self.moved_world_data.len()));
                 }
             }
+        } else {
+            self.moved_world_data.clear();
         }
         // Small / non-compute chunked batches: upload full 112 B InstanceData.
         let dirty = dirty_full;
@@ -2052,9 +2109,9 @@ impl<G: DrawGpu> List<G> {
         if runs > 1 {
             let total: usize = dirty.iter().map(|d| d.4 as usize).sum();
             self.moved_data.resize(total, bytemuck::Zeroable::zeroed());
-            let mut out_bounds = vec![Aabb::default(); dirty.len()];
-            let mut data_slices: Vec<std::sync::Mutex<&mut [InstanceData]>> = Vec::with_capacity(runs);
-            let mut bound_slices: Vec<std::sync::Mutex<&mut [Aabb]>> = Vec::with_capacity(runs);
+            out_bounds.resize(dirty.len(), Aabb::default());
+            let mut data_slices: SmallVec<[_; 16]> = SmallVec::new();
+            let mut bound_slices: SmallVec<[_; 16]> = SmallVec::new();
             let (mut d_rest, mut b_rest) = (self.moved_data.as_mut_slice(), out_bounds.as_mut_slice());
             for r in 0..runs {
                 let d0 = dirty.len() * r / runs;
@@ -2093,14 +2150,16 @@ impl<G: DrawGpu> List<G> {
                     pos += count;
                 }
             });
+            drop((data_slices, bound_slices));
             let mut offset = 0usize;
-            for (&(i, _, batch, first, count, stamp, _), bounds) in dirty.iter().zip(out_bounds) {
+            for (&(i, _, batch, first, count, stamp, _), bounds) in dirty.iter().zip(out_bounds.iter().copied()) {
                 self.move_chunk(i, stamp, bounds);
                 let end = offset + count as usize;
                 self.moved.push((batch as usize, first, offset..end));
                 offset = end;
             }
         } else {
+            self.moved_data.clear();
             for &(i, source, batch, first, count, stamp, mesh_b) in &dirty {
                 let (first_u, at) = (first as usize, self.moved_data.len());
                 let mut bounds = Aabb::default();
@@ -2169,6 +2228,9 @@ impl<G: DrawGpu> List<G> {
                 self.bounds.set(i, &union);
             }
         }
+        self.chunk_bounds = out_bounds;
+        self.dirty_full = dirty;
+        self.dirty_world = dirty_world;
     }
 
     fn move_chunk(&mut self, i: usize, stamp: u64, bounds: Aabb) {

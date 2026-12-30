@@ -142,9 +142,10 @@ fn pixel([x, y]: [f32; 2], [w, h]: [u32; 2], [ox, oy, sx, sy]: [f32; 4]) -> [f32
 
 // Scan the strip covered by each segment instead of testing every segment at every pixel.
 // Keep the shader's 0.85-pixel capsule, including both round end caps and point segments.
-fn raster_mask(size: [u32; 2], rect: [f32; 4], segments: &[[f32; 4]]) -> Vec<u32> {
+fn raster_mask(size: [u32; 2], rect: [f32; 4], segments: &[[f32; 4]], mask: &mut Vec<u32>) {
     let [w, h] = size;
-    let mut mask = vec![0; (w * h).div_ceil(32) as usize];
+    mask.clear();
+    mask.resize((w * h).div_ceil(32) as usize, 0);
     const R: f32 = 0.85;
     for &[ax, ay, bx, by] in segments {
         let [x0, y0] = pixel([ax, ay], size, rect);
@@ -170,14 +171,14 @@ fn raster_mask(size: [u32; 2], rect: [f32; 4], segments: &[[f32; 4]]) -> Vec<u32
             }
         }
     }
-    mask
 }
 
-fn light_tiles(size: [u32; 2], rect: [f32; 4], lights: &[[f32; 4]]) -> Vec<u32> {
-    use super::light_grid::{LightRange, pack};
+fn light_tiles(size: [u32; 2], rect: [f32; 4], lights: &[[f32; 4]], grid: &mut super::light_grid::LightLists) {
+    use super::light_grid::LightRange;
     let [w, h] = size;
     let dims = [w.div_ceil(TILE) as usize, h.div_ceil(TILE) as usize, 1];
-    let mut ranges = Vec::new();
+    let ranges = &mut grid.ranges;
+    ranges.clear();
     let px = (rect[2] / w as f32).max(rect[3] / h as f32);
     for (i, l) in lights.as_chunks::<6>().0.iter().enumerate() {
         let [x, y, _, kind] = l[0];
@@ -203,7 +204,7 @@ fn light_tiles(size: [u32; 2], rect: [f32; 4], lights: &[[f32; 4]]) -> Vec<u32> 
             global: global || (lo == [0; 3] && hi == [dims[0] - 1, dims[1] - 1, 0]),
         });
     }
-    pack(dims, &ranges)
+    grid.pack(dims);
 }
 
 #[derive(Default)]
@@ -211,6 +212,7 @@ struct OccluderCache {
     rect: [f32; 4],
     segments: Vec<[f32; 4]>,
     mask: Vec<u32>,
+    next_mask: Vec<u32>,
 }
 
 /// Lazy GPU state for screen-space 2D Radiance Cascades. Zero VRAM allocated unless enabled in a 2D-lit view.
@@ -219,11 +221,18 @@ pub(super) struct RadianceCascades2d<B: OwnBackend> {
     targets: Option<Rc2dTargets<B>>,
     seed_buf: Option<(B::Buffer, usize)>,
     occluders: OccluderCache,
+    tiles: super::light_grid::LightLists,
 }
 
 impl<B: OwnBackend> Default for RadianceCascades2d<B> {
     fn default() -> Self {
-        Self { pipelines: None, targets: None, seed_buf: None, occluders: OccluderCache::default() }
+        Self {
+            pipelines: None,
+            targets: None,
+            seed_buf: None,
+            occluders: OccluderCache::default(),
+            tiles: Default::default(),
+        }
     }
 }
 
@@ -262,16 +271,19 @@ impl<B: OwnBackend> RadianceCascades2d<B> {
         let ortho = world_xy_bounds(inv_view_proj);
         let rebuild =
             self.occluders.mask.is_empty() || self.occluders.rect != ortho || self.occluders.segments != segments;
-        let mask = if rebuild { raster_mask([gw, gh], ortho, segments) } else { Vec::new() };
-        let mut words = light_tiles([gw, gh], ortho, lights);
+        if rebuild {
+            raster_mask([gw, gh], ortho, segments, &mut self.occluders.next_mask);
+        }
+        light_tiles([gw, gh], ortho, lights, &mut self.tiles);
+        let words = &mut self.tiles.words;
         let mask_offset = words.len() as u32;
-        words.extend_from_slice(if rebuild { &mask } else { &self.occluders.mask });
+        words.extend_from_slice(if rebuild { &self.occluders.next_mask } else { &self.occluders.mask });
         if self.seed_buf.as_ref().is_none_or(|(_, cap)| *cap < words.len()) {
             let cap = words.len().next_power_of_two();
             self.seed_buf = Some((device.create_buffer((cap * 4) as u64, BufferUsage::STORAGE)?, cap));
         }
         let (seed_buf, _) = self.seed_buf.as_ref().expect("made");
-        list.write_buffer(seed_buf, 0, bytemuck::cast_slice(&words))?;
+        list.write_buffer(seed_buf, 0, bytemuck::cast_slice(words))?;
 
         let pipes = self.pipelines.as_ref().expect("made");
         let tgt = self.targets.as_ref().expect("made");
@@ -344,7 +356,7 @@ impl<B: OwnBackend> RadianceCascades2d<B> {
             self.occluders.rect = ortho;
             self.occluders.segments.clear();
             self.occluders.segments.extend_from_slice(segments);
-            self.occluders.mask = mask;
+            std::mem::swap(&mut self.occluders.mask, &mut self.occluders.next_mask);
         }
 
         // 4. Top-down 2D Radiance Cascades
@@ -393,7 +405,8 @@ mod tests {
         let size = [96, 64];
         let rect = [-2., -3., 8., 12.];
         let segments = [[-8., 1., 7., 6.], [3., -5., 3., 5.], [-1., 4., 8., 4.], [1., 0., 1., 0.]];
-        let mask = raster_mask(size, rect, &segments);
+        let mut mask = Vec::new();
+        raster_mask(size, rect, &segments, &mut mask);
         for y in 0..size[1] {
             for x in 0..size[0] {
                 let px = x as f32 + 0.5;

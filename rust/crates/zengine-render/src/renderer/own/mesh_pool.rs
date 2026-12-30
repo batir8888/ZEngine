@@ -101,18 +101,21 @@ impl<B: OwnBackend> Pool<B> {
 }
 
 /// The pool of a renderer's device.
-pub(super) struct MeshPool<B: OwnBackend>(Arc<Mutex<Pool<B>>>);
+pub(super) struct MeshPool<B: OwnBackend> {
+    shared: Arc<Mutex<Pool<B>>>,
+    vertices: crate::resources::MeshVertexScratch,
+}
 
 impl<B: OwnBackend> Default for MeshPool<B> {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(Pool::default())))
+        Self { shared: Arc::new(Mutex::new(Pool::default())), vertices: Default::default() }
     }
 }
 
 impl<B: OwnBackend> MeshPool<B> {
     /// A pool whose pages also carry a parallel per-vertex lightmap UV buffer (`UV2_BYTES` per vertex).
     pub(super) fn with_uv2() -> Self {
-        Self(Arc::new(Mutex::new(Pool { has_uv2: true, ..Pool::default() })))
+        Self { shared: Arc::new(Mutex::new(Pool { has_uv2: true, ..Pool::default() })), vertices: Default::default() }
     }
 }
 
@@ -143,13 +146,20 @@ impl<B: OwnBackend> MeshPool<B> {
     /// Writes a mesh's vertices ([`VERTEX_BYTES`] each) and 32-bit indices into free ranges of a page (a new page
     /// when none has room), through `list`.
     pub fn place(
-        &self,
+        &mut self,
         device: &B::Device,
         list: &mut B::CommandList,
-        vertices: &[u8],
-        indices: &[u8],
+        mesh: &zengine_assets::Mesh,
     ) -> Result<Placed<B>, String> {
-        self.place_inner(device, list, vertices, indices, None)
+        // Keep ordinary dynamic uploads warm. A one-off large import must not set the steady memory footprint.
+        let mut large;
+        let vertices = if mesh.vertices.len() <= 65_536 {
+            self.vertices.pack(mesh)
+        } else {
+            large = crate::resources::MeshVertexScratch::default();
+            large.pack(mesh)
+        };
+        Self::place_inner(&self.shared, device, list, vertices, bytemuck::cast_slice(&mesh.indices), None)
     }
 
     /// Like [`MeshPool::place`], also writing a parallel lightmap UV stream ([`UV2_BYTES`] per vertex) into the page.
@@ -161,11 +171,11 @@ impl<B: OwnBackend> MeshPool<B> {
         indices: &[u8],
         uv2: &[u8],
     ) -> Result<Placed<B>, String> {
-        self.place_inner(device, list, vertices, indices, Some(uv2))
+        Self::place_inner(&self.shared, device, list, vertices, indices, Some(uv2))
     }
 
     fn place_inner(
-        &self,
+        shared: &Arc<Mutex<Pool<B>>>,
         device: &B::Device,
         list: &mut B::CommandList,
         vertices: &[u8],
@@ -174,7 +184,7 @@ impl<B: OwnBackend> MeshPool<B> {
     ) -> Result<Placed<B>, String> {
         let (nv, ni) = ((vertices.len() as u64 / VERTEX_BYTES) as u32, (indices.len() as u64 / INDEX_BYTES) as u32);
         debug_assert!(nv > 0 && ni > 0, "an empty mesh");
-        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = shared.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert_eq!(pool.has_uv2, uv2.is_some(), "uv2 stream mismatch with pool kind");
         let reached: Vec<Ranges> = {
             let (done, waiting): (Vec<_>, Vec<_>) =
@@ -233,14 +243,14 @@ impl<B: OwnBackend> MeshPool<B> {
             page: n as u32,
             first_vertex: v,
             first_index: i,
-            slot: Slot { pool: self.0.clone(), ranges },
+            slot: Slot { pool: shared.clone(), ranges },
         })
     }
 
     /// Tags the ranges of meshes dropped so far with the device's last submitted fence value so no empty
     /// command list is submitted: call it when no list that could draw them is still being recorded.
     pub fn seal(&self, device: &B::Device) -> Result<(), String> {
-        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if pool.pending.is_empty() {
             return Ok(());
         }
