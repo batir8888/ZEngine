@@ -498,6 +498,7 @@ impl Engine {
             ui.build_count() == self.ui_builds_at_tick.get() || !ui.last_build_matches(&self.scene.borrow(), w, h)
         };
         if rebuild {
+            let _input_layout = profile!("UI.Input.Layout");
             let mut scratch = std::mem::take(&mut *self.ui_scratch.borrow_mut());
             self.build_ui(w, h, &mut scratch);
             *self.ui_scratch.borrow_mut() = scratch;
@@ -601,7 +602,8 @@ impl Engine {
             }
             (ev, pev, clicks)
         };
-        if ready {
+        if ready && (!events.is_empty() || !pointer_events.is_empty() || !serialized_clicks.is_empty()) {
+            let _dispatch = profile!("Scripts.UI");
             if !events.is_empty() || !pointer_events.is_empty() {
                 let mut ev: Vec<zengine_script::UiEvent> = Vec::with_capacity(events.len() + pointer_events.len());
                 for e in &pointer_events {
@@ -696,13 +698,17 @@ impl Engine {
                 let _p = profile!("Particles");
                 let wind = WindZone::collect(&scene);
                 let gravity = self.physics.borrow().gravity;
-                let active: Vec<(usize, EmitterTransform)> = scene
-                    .entries::<ParticleSystem>()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.enabled && scene.active_in_hierarchy(e.owner))
-                    .map(|(idx, e)| (idx, EmitterTransform::of(&scene, e.owner)))
-                    .collect();
+                let mut emitters = self.particle_emitters.borrow_mut();
+                emitters.clear();
+                emitters.extend(
+                    scene
+                        .entries::<ParticleSystem>()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.enabled && scene.active_in_hierarchy(e.owner))
+                        .map(|(idx, e)| (idx, EmitterTransform::of(&scene, e.owner))),
+                );
+                let active = emitters.as_slice();
                 if active.len() >= 2 && !cfg!(target_os = "emscripten") {
                     let entries = scene.entries_mut::<ParticleSystem>();
                     // SAFETY: every index in `active` is distinct (produced by `enumerate()`), so parallel workers
@@ -716,7 +722,7 @@ impl Engine {
                     });
                 } else if !active.is_empty() {
                     let entries = scene.entries_mut::<ParticleSystem>();
-                    for (idx, emitter) in active {
+                    for &(idx, emitter) in active {
                         entries[idx].data.simulate(dt, gravity, Some(&wind), Some(&emitter));
                     }
                 }

@@ -127,7 +127,7 @@ fn sorting_order_draws_higher_documents_last() {
     let mut scene = Scene::new();
     let a = scene.create("A", None);
     let red = UIDocument { source_asset: db.ref_from_path("Assets/Red.uxml"), sorting_order: 5, ..Default::default() };
-    scene.add(a, red).unwrap();
+    let red_id = scene.add(a, red).unwrap();
     let b = scene.create("B", None);
     let blue = UIDocument { source_asset: db.ref_from_path("Assets/Blue.uxml"), ..Default::default() };
     let blue_id = scene.add(b, blue).unwrap();
@@ -144,6 +144,14 @@ fn sorting_order_draws_higher_documents_last() {
     scene.get_as_mut::<UIDocument>(blue_id).unwrap().sorting_order = 10;
     ui.build(&scene, &mut db, 1920, 1080, &mut out);
     assert!(first(&out, true).unwrap() < first(&out, false).unwrap());
+
+    // A tie must send the pointer to the last painted panel, not the lowest component id.
+    scene.get_as_mut::<UIDocument>(blue_id).unwrap().sorting_order = 5;
+    ui.build(&scene, &mut db, 1920, 1080, &mut out);
+    assert!(first(&out, true).unwrap() < first(&out, false).unwrap());
+    ui.update(&mut scene, Vec2::new(150., 150.), false, true);
+    assert!(ui.documents().panel_for(blue_id).unwrap().hovered().is_some());
+    assert!(ui.documents().panel_for(red_id).unwrap().hovered().is_none());
 }
 
 #[test]

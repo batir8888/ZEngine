@@ -409,18 +409,21 @@ const MAX_TILES: usize = 4096;
 
 /// Spans of `start..end` covered by tiles of `size`, from the start, with the fraction of a tile each one shows (the
 /// last one may be cut). A non-positive `size` gives one stretched span.
-fn tile_spans(start: f32, end: f32, size: f32) -> Vec<(f32, f32, f32)> {
-    if size <= 1e-6 || end - start <= size {
-        return vec![(start, end, if size > 1e-6 { (end - start) / size } else { 1.0 })];
-    }
-    let mut spans = Vec::new();
+fn tile_spans(start: f32, end: f32, size: f32) -> impl Iterator<Item = (f32, f32, f32)> + Clone {
     let mut a = start;
-    while a < end - 1e-4 {
-        let b = (a + size).min(end);
-        spans.push((a, b, (b - a) / size));
+    std::iter::from_fn(move || {
+        if a >= end || (a != start && a >= end - 1e-4) {
+            return None;
+        }
+        let next = a + size;
+        // A tiny step at large coordinates may round back to a. Stretch the remainder.
+        let tiled = size > 1e-6 && next > a;
+        let b = if tiled { next.min(end) } else { end };
+        let span = (a, b, if tiled { (b - a) / size } else { 1.0 });
         a = b;
-    }
-    spans
+        Some(span)
+    })
+    .take(MAX_TILES)
 }
 
 /// A sliced or tiled image (Unity's `Image.Type.Sliced` / `Tiled`): the sprite's border (texture import settings, in
@@ -471,7 +474,7 @@ fn emit_bordered(n: &Node, out: &mut UiDrawData, tex: &Arc<Texture>, img: &UIIma
     if tiled {
         let count = |len: f32, size: f32| if size > 1e-6 { (len / size).ceil().max(1.0) as usize } else { 1 };
         let (nx, ny) = (count(xs[2] - xs[1], tile_w), count(ys[2] - ys[1], tile_h));
-        tiled = nx.saturating_mul(ny) + 2 * (nx + ny) <= MAX_TILES;
+        tiled = nx <= MAX_TILES && ny <= MAX_TILES && nx * ny + 2 * (nx + ny) <= MAX_TILES;
     }
     for j in 0..3 {
         for i in 0..3 {
@@ -481,14 +484,12 @@ fn emit_bordered(n: &Node, out: &mut UiDrawData, tex: &Arc<Texture>, img: &UIIma
             if xs[i + 1] - xs[i] <= 1e-6 || ys[j + 1] - ys[j] <= 1e-6 {
                 continue;
             }
-            let x_spans =
-                if tiled && i == 1 { tile_spans(xs[1], xs[2], tile_w) } else { vec![(xs[i], xs[i + 1], 1.0)] };
-            let y_spans =
-                if tiled && j == 1 { tile_spans(ys[1], ys[2], tile_h) } else { vec![(ys[j], ys[j + 1], 1.0)] };
-            for &(ya, yb, fy) in &y_spans {
+            let x_spans = tile_spans(xs[i], xs[i + 1], if tiled && i == 1 { tile_w } else { 0.0 });
+            let y_spans = tile_spans(ys[j], ys[j + 1], if tiled && j == 1 { tile_h } else { 0.0 });
+            for (ya, yb, fy) in y_spans {
                 let v_bottom = vs[j];
                 let v_top = vs[j] + (vs[j + 1] - vs[j]) * fy;
-                for &(xa, xb, fx) in &x_spans {
+                for (xa, xb, fx) in x_spans.clone() {
                     let u_right = us[i] + (us[i + 1] - us[i]) * fx;
                     if let Some(p) = n.rect_corners_opt(xa, ya, xb, yb) {
                         add_quad(out, Some(tex.clone()), &p, us[i], v_top, u_right, v_bottom, color, n.clip);
@@ -517,44 +518,39 @@ fn measure_text_size(tx: &UIText, db: &AssetDatabase, max_w: f32) -> Vec2 {
     };
     let k = tx.font_size / atlas.pixel_size as f32;
     let tokens = tokenize_rich_text(&tx.text, tx.color, tx.font_size, tx.rich_text);
-    let mut lines_w: Vec<f32> = vec![0.0];
+    let mut width = 0.0f32;
+    let mut line_count = 1;
     let mut pen = 0.0f32;
     let mut prev = 0u32;
     let limit = if tx.wrap && max_w > 0.0 { max_w } else { 1e30 };
-    for tok in &tokens {
+    for tok in tokens {
         match tok {
             RichToken::Newline => {
-                if let Some(last) = lines_w.last_mut() {
-                    *last = (*last).max(pen);
-                }
-                lines_w.push(0.0);
+                width = width.max(pen);
+                line_count += 1;
                 pen = 0.0;
                 prev = 0;
             }
             RichToken::Glyph { cp, size_scale, .. } => {
-                let Some(gi) = atlas.glyph(*cp) else { continue };
-                let sk = k * *size_scale;
+                let Some(gi) = atlas.glyph(cp) else { continue };
+                let sk = k * size_scale;
                 let adv = gi.advance * sk;
                 if prev != 0 {
-                    pen += atlas.kerning(prev, *cp) * sk;
+                    pen += atlas.kerning(prev, cp) * sk;
                 }
                 if pen + adv > limit && pen > 0.0 {
-                    if let Some(last) = lines_w.last_mut() {
-                        *last = (*last).max(pen);
-                    }
-                    lines_w.push(0.0);
+                    width = width.max(pen);
+                    line_count += 1;
                     pen = 0.0;
                 }
                 pen += adv;
-                prev = *cp;
+                prev = cp;
             }
             RichToken::Sprite { size_scale, .. } => {
-                let sz = atlas.line_height * k * *size_scale * 0.9;
+                let sz = atlas.line_height * k * size_scale * 0.9;
                 if pen + sz > limit && pen > 0.0 {
-                    if let Some(last) = lines_w.last_mut() {
-                        *last = (*last).max(pen);
-                    }
-                    lines_w.push(0.0);
+                    width = width.max(pen);
+                    line_count += 1;
                     pen = 0.0;
                 }
                 pen += sz;
@@ -562,12 +558,7 @@ fn measure_text_size(tx: &UIText, db: &AssetDatabase, max_w: f32) -> Vec2 {
             }
         }
     }
-    if let Some(last) = lines_w.last_mut() {
-        *last = (*last).max(pen);
-    }
-    let line_count = lines_w.len();
-    let w = lines_w.into_iter().fold(0.0f32, f32::max);
-    Vec2::new(w, atlas.line_height * k * line_count as f32)
+    Vec2::new(width.max(pen), atlas.line_height * k * line_count as f32)
 }
 
 fn is_layout_ignored(scene: &Scene, go: ObjectId) -> bool {
@@ -893,6 +884,7 @@ pub struct UiSystem {
     /// Lazily indexed lowercase file stem -> texture GUID for `<sprite=name>` inline rich-text icons.
     inline_sprite_db_ver: u64,
     inline_sprite_index: FastMap<String, String>,
+    text_scratch: TextScratch,
     /// UI Toolkit documents, drawn after the canvases.
     documents: UiDocumentSystem,
 }
@@ -1434,6 +1426,7 @@ impl UiSystem {
                     comp_outline,
                     &mut self.inline_sprite_db_ver,
                     &mut self.inline_sprite_index,
+                    &mut self.text_scratch,
                 )
             {
                 let rv = atlas.repack_version();
@@ -1471,7 +1464,7 @@ impl UiSystem {
             structure_version: scene.structure_version(),
             active_version: scene.active_version(),
             db_version: db.version(),
-            db_resolve_epoch: db.resolve_epoch(),
+            db_resolve_epoch: db.binding_epoch(),
             font_generation: FontLibrary::generation(),
             hovered: self.hovered,
             pressed: self.pressed,
@@ -1597,7 +1590,11 @@ impl UiSystem {
         self.canvas_rebuild_count += 1;
         self.cached_canvas_atlases.clear();
         self.cached_has_pending_textures = false;
-        self.layout_all_canvases(scene, db, width, height);
+        {
+            let _layout = zengine_platform::profile!("UI.Canvas.Layout");
+            self.layout_all_canvases(scene, db, width, height);
+        }
+        let _geometry = zengine_platform::profile!("UI.Canvas.Geometry");
         let draw_order = std::mem::take(&mut self.draw_order);
         for &id in &draw_order {
             if scene.is_alive(id) {
@@ -2297,15 +2294,18 @@ impl UiSystem {
 // ------------------------------------------------------------------ Rich Text & Text Rendering
 
 #[derive(Clone, Debug)]
-enum RichToken {
+enum RichToken<'a> {
     Newline,
     Glyph { cp: u32, color: Color, size_scale: f32, bold: bool, italic: bool },
-    Sprite { name: String, color: Color, size_scale: f32 },
+    Sprite { name: &'a str, color: Color, size_scale: f32 },
 }
 
 fn parse_rich_color(spec: &str, base: Color) -> Option<Color> {
     let s = spec.trim().trim_matches('"').trim_matches('\'');
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         let h = |a: &str| u8::from_str_radix(a, 16).ok().map(|v| v as f32 / 255.0);
         let h1 = |a: &str| u8::from_str_radix(a, 16).ok().map(|v| (v * 17) as f32 / 255.0);
         return match hex.len() {
@@ -2333,99 +2333,102 @@ fn parse_rich_color(spec: &str, base: Color) -> Option<Color> {
     }
 }
 
-fn tokenize_rich_text(text: &str, base_color: Color, base_size: f32, rich: bool) -> Vec<RichToken> {
-    let mut out = Vec::with_capacity(text.len());
-    let mut color_stack = vec![base_color];
-    let mut size_stack = vec![1.0f32];
+fn tokenize_rich_text(
+    text: &str,
+    base_color: Color,
+    base_size: f32,
+    rich: bool,
+) -> impl Iterator<Item = RichToken<'_>> {
+    let mut color_stack = Vec::new();
+    let mut size_stack = Vec::new();
     let mut bold_depth = 0u32;
     let mut italic_depth = 0u32;
 
     let bytes = text.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if rich
-            && bytes[i] == b'<'
-            && let Some(rel_end) = text[i + 1..].find('>')
-        {
-            let tag = text[i + 1..i + 1 + rel_end].trim();
-            let low = tag.to_ascii_lowercase();
-            let mut consumed = true;
-            if low == "b" {
-                bold_depth += 1;
-            } else if low == "/b" {
-                bold_depth = bold_depth.saturating_sub(1);
-            } else if low == "i" {
-                italic_depth += 1;
-            } else if low == "/i" {
-                italic_depth = italic_depth.saturating_sub(1);
-            } else if low == "/color" {
-                if color_stack.len() > 1 {
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            if rich
+                && bytes[i] == b'<'
+                && let Some(rel_end) = text[i + 1..].find('>')
+            {
+                let tag = text[i + 1..i + 1 + rel_end].trim();
+                let low = tag.to_ascii_lowercase();
+                let mut consumed = true;
+                if low == "b" {
+                    bold_depth += 1;
+                } else if low == "/b" {
+                    bold_depth = bold_depth.saturating_sub(1);
+                } else if low == "i" {
+                    italic_depth += 1;
+                } else if low == "/i" {
+                    italic_depth = italic_depth.saturating_sub(1);
+                } else if low == "/color" {
                     color_stack.pop();
-                }
-            } else if let Some(rest) = tag.strip_prefix("color=").or_else(|| tag.strip_prefix("COLOR=")) {
-                if let Some(c) = parse_rich_color(rest, *color_stack.last().unwrap_or(&base_color)) {
-                    color_stack.push(c);
-                } else {
-                    consumed = false;
-                }
-            } else if low == "/size" {
-                if size_stack.len() > 1 {
+                } else if let Some(rest) = tag.strip_prefix("color=").or_else(|| tag.strip_prefix("COLOR=")) {
+                    if let Some(c) = parse_rich_color(rest, *color_stack.last().unwrap_or(&base_color)) {
+                        color_stack.push(c);
+                    } else {
+                        consumed = false;
+                    }
+                } else if low == "/size" {
                     size_stack.pop();
-                }
-            } else if let Some(rest) = tag.strip_prefix("size=").or_else(|| tag.strip_prefix("SIZE=")) {
-                if let Ok(px) = rest.trim().trim_end_matches("px").parse::<f32>()
-                    && px > 0.5
-                    && base_size > 0.5
-                {
-                    size_stack.push((px / base_size).clamp(0.25, 4.0));
+                } else if let Some(rest) = tag.strip_prefix("size=").or_else(|| tag.strip_prefix("SIZE=")) {
+                    if let Ok(px) = rest.trim().trim_end_matches("px").parse::<f32>()
+                        && px > 0.5
+                        && base_size > 0.5
+                    {
+                        size_stack.push((px / base_size).clamp(0.25, 4.0));
+                    } else {
+                        consumed = false;
+                    }
+                } else if low.starts_with("sprite") {
+                    // Supports `<sprite=name>` and `<sprite name="name">`.
+                    let name = if let Some(v) = tag[6..].trim().strip_prefix('=') {
+                        Some(v.trim().trim_matches('"').trim_matches('\''))
+                    } else if let Some(pos) = low.find("name=") {
+                        let after = tag[pos + 5..].trim();
+                        let s = after.trim_matches('"').trim_matches('\'');
+                        Some(s.split_whitespace().next().unwrap_or(s).trim_matches('"').trim_matches('\''))
+                    } else {
+                        None
+                    };
+                    if let Some(name) = name.filter(|s| !s.is_empty()) {
+                        i += rel_end + 2;
+                        return Some(RichToken::Sprite {
+                            name,
+                            color: *color_stack.last().unwrap_or(&base_color),
+                            size_scale: *size_stack.last().unwrap_or(&1.0),
+                        });
+                    } else {
+                        consumed = false;
+                    }
                 } else {
                     consumed = false;
                 }
-            } else if low.starts_with("sprite") {
-                // Supports `<sprite=name>` and `<sprite name="name">`.
-                let name = if let Some(v) = tag[6..].trim().strip_prefix('=') {
-                    Some(v.trim().trim_matches('"').trim_matches('\''))
-                } else if let Some(pos) = low.find("name=") {
-                    let after = tag[pos + 5..].trim();
-                    let s = after.trim_matches('"').trim_matches('\'');
-                    Some(s.split_whitespace().next().unwrap_or(s).trim_matches('"').trim_matches('\''))
-                } else {
-                    None
-                };
-                if let Some(name) = name.filter(|s| !s.is_empty()) {
-                    out.push(RichToken::Sprite {
-                        name: name.to_owned(),
-                        color: *color_stack.last().unwrap_or(&base_color),
-                        size_scale: *size_stack.last().unwrap_or(&1.0),
-                    });
-                } else {
-                    consumed = false;
+                if consumed {
+                    i += rel_end + 2;
+                    continue;
                 }
-            } else {
-                consumed = false;
             }
-            if consumed {
-                i += rel_end + 2;
+            let cp = next_codepoint(text, &mut i);
+            if cp == '\r' as u32 {
                 continue;
             }
+            if cp == '\n' as u32 {
+                return Some(RichToken::Newline);
+            } else {
+                return Some(RichToken::Glyph {
+                    cp,
+                    color: *color_stack.last().unwrap_or(&base_color),
+                    size_scale: *size_stack.last().unwrap_or(&1.0),
+                    bold: bold_depth > 0,
+                    italic: italic_depth > 0,
+                });
+            }
         }
-        let cp = next_codepoint(text, &mut i);
-        if cp == '\r' as u32 {
-            continue;
-        }
-        if cp == '\n' as u32 {
-            out.push(RichToken::Newline);
-        } else {
-            out.push(RichToken::Glyph {
-                cp,
-                color: *color_stack.last().unwrap_or(&base_color),
-                size_scale: *size_stack.last().unwrap_or(&1.0),
-                bold: bold_depth > 0,
-                italic: italic_depth > 0,
-            });
-        }
-    }
-    out
+        None
+    })
 }
 
 /// A glyph or inline sprite placed on a line.
@@ -2433,6 +2436,46 @@ fn tokenize_rich_text(text: &str, base_color: Color, base_size: f32, rich: bool)
 enum PlacedItem {
     Glyph { gi: GlyphInfo, x: f32, cp: u32, color: Color, size_scale: f32, bold: bool, italic: bool },
     Sprite { tex: Option<Arc<Texture>>, uv: [f32; 4], x: f32, width: f32, height: f32, color: Color },
+}
+
+/// One reusable glyph stream. Wrapped lines are ranges into it, excluding the breaking space.
+#[derive(Default)]
+struct TextScratch {
+    items: Vec<PlacedItem>,
+    lines: Vec<std::ops::Range<usize>>,
+    start: usize,
+    last_space: Option<usize>,
+}
+
+impl TextScratch {
+    fn newline(&mut self) {
+        self.lines.push(self.start..self.items.len());
+        self.start = self.items.len();
+        self.last_space = None;
+    }
+
+    fn wrap(&mut self, pen: &mut f32) {
+        let Some(space) = self.last_space.take() else {
+            self.newline();
+            *pen = 0.0;
+            return;
+        };
+        self.lines.push(self.start..space);
+        self.start = space + 1;
+        let carry = &mut self.items[self.start..];
+        let shift = carry.first().map_or(*pen, PlacedItem::x);
+        for g in carry {
+            *g.x_mut() -= shift;
+        }
+        *pen -= shift;
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.lines.clear();
+        self.start = 0;
+        self.last_space = None;
+    }
 }
 
 impl PlacedItem {
@@ -2508,6 +2551,7 @@ fn emit_text(
     comp_outline: Option<(Color, Vec2)>,
     sprite_index_ver: &mut u64,
     sprite_index: &mut FastMap<String, String>,
+    scratch: &mut TextScratch,
 ) -> Option<(Arc<FontAtlas>, bool)> {
     if tx.text.is_empty() || tx.font_size <= 0.5 {
         return None;
@@ -2520,38 +2564,16 @@ fn emit_text(
     let line_h = atlas.line_height * k;
 
     let tokens = tokenize_rich_text(&tx.text, tx.color, tx.font_size, tx.rich_text);
-    let mut lines: Vec<Vec<PlacedItem>> = vec![Vec::new()];
     let mut pen = 0.0f32;
-    let mut last_space: Option<usize> = None;
     let mut prev = 0u32;
     let max_w = if tx.wrap { n.size.x } else { 1e30 };
     let mut missing_sprite = false;
 
-    let wrap_line = |lines: &mut Vec<Vec<PlacedItem>>, pen: &mut f32, last_space: &mut Option<usize>| {
-        let Some(line) = lines.last_mut() else { return };
-        let mut carry = Vec::new();
-        if let Some(ls) = *last_space {
-            carry = line.split_off(ls + 1);
-            line.truncate(ls);
-        }
-        let shift = carry.first().map_or(*pen, PlacedItem::x);
-        for g in &mut carry {
-            *g.x_mut() -= shift;
-        }
-        *pen -= shift;
-        if carry.is_empty() {
-            *pen = 0.0;
-        }
-        lines.push(carry);
-        *last_space = None;
-    };
-
     for tok in tokens {
         match tok {
             RichToken::Newline => {
-                lines.push(Vec::new());
+                scratch.newline();
                 pen = 0.0;
-                last_space = None;
                 prev = 0;
             }
             RichToken::Glyph { cp, color, size_scale, bold, italic } => {
@@ -2561,39 +2583,36 @@ fn emit_text(
                 if prev != 0 {
                     pen += atlas.kerning(prev, cp) * sk;
                 }
-                if pen + adv > max_w && lines.last().is_some_and(|l| !l.is_empty()) {
-                    wrap_line(&mut lines, &mut pen, &mut last_space);
+                if pen + adv > max_w && scratch.start < scratch.items.len() {
+                    scratch.wrap(&mut pen);
                 }
-                if let Some(cur) = lines.last_mut() {
-                    cur.push(PlacedItem::Glyph { gi, x: pen, cp, color, size_scale, bold, italic });
-                    if cp == ' ' as u32 {
-                        last_space = Some(cur.len() - 1);
-                    }
+                scratch.items.push(PlacedItem::Glyph { gi, x: pen, cp, color, size_scale, bold, italic });
+                if cp == ' ' as u32 {
+                    scratch.last_space = Some(scratch.items.len() - 1);
                 }
                 pen += adv;
                 prev = cp;
             }
             RichToken::Sprite { name, color, size_scale } => {
                 let sz = line_h * size_scale * 0.9;
-                if pen + sz > max_w && lines.last().is_some_and(|l| !l.is_empty()) {
-                    wrap_line(&mut lines, &mut pen, &mut last_space);
+                if pen + sz > max_w && scratch.start < scratch.items.len() {
+                    scratch.wrap(&mut pen);
                 }
-                let (tex, uv) = resolve_inline_sprite(db, &name, sprite_index_ver, sprite_index);
+                let (tex, uv) = resolve_inline_sprite(db, name, sprite_index_ver, sprite_index);
                 if tex.is_none() {
                     missing_sprite = true;
                 }
-                if let Some(cur) = lines.last_mut() {
-                    cur.push(PlacedItem::Sprite { tex, uv, x: pen, width: sz, height: sz, color });
-                }
+                scratch.items.push(PlacedItem::Sprite { tex, uv, x: pen, width: sz, height: sz, color });
                 pen += sz;
                 prev = 0;
             }
         }
     }
 
+    scratch.newline();
     // Snapshot atlas texture AFTER all lazy glyphs in this text have been rasterised.
     let atlas_tex = atlas.current_texture();
-    let total = line_h * lines.len() as f32;
+    let total = line_h * scratch.lines.len() as f32;
     let (vert, horiz) = (tx.alignment / 3, tx.alignment % 3);
     let top = match vert {
         0 => 0.0,
@@ -2636,7 +2655,8 @@ fn emit_text(
         add_quad_linear(out, Some(atlas_tex.clone()), &p, gi.u0, gi.v0, gi.u1, gi.v1, color_lin, n.clip);
     };
 
-    for (li, line) in lines.iter().enumerate() {
+    for (li, range) in scratch.lines.iter().enumerate() {
+        let line = &scratch.items[range.clone()];
         let Some(last) = line.last() else { continue };
         let w = last.end_x(k);
         let left = match horiz {
@@ -2730,5 +2750,69 @@ fn emit_text(
             }
         }
     }
+    scratch.clear();
     Some((atlas, missing_sprite))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_spans_clip_the_last_tile_and_make_progress_at_large_coordinates() {
+        let spans = tile_spans(2., 12., 4.);
+        assert_eq!(spans.clone().collect::<Vec<_>>(), [(2., 6., 1.), (6., 10., 1.), (10., 12., 0.5)]);
+        assert_eq!(spans.count(), 3);
+        assert_eq!(tile_spans(2., 12., 0.).collect::<Vec<_>>(), [(2., 12., 1.)]);
+        assert_eq!(tile_spans(1.0e8, 1.0e8 + 64., 0.1).count(), 1);
+        assert_eq!(tile_spans(8., 8., 2.).count(), 0);
+    }
+
+    #[test]
+    fn rich_text_stream_restores_nested_styles_and_borrows_unicode_names() {
+        let base = Color::rgba(0., 0., 1., 0.5);
+        let input = "<b><color=#f00><size=20>Я<sprite=луна></size></color></b>\r\nZ";
+        let mut tokens = tokenize_rich_text(input, base, 10., true);
+        let Some(RichToken::Glyph { cp, color, size_scale, bold, .. }) = tokens.next() else { panic!() };
+        assert_eq!(cp, 'Я' as u32);
+        assert_eq!(color, Color::rgba(1., 0., 0., 0.5));
+        assert!(bold && size_scale == 2.);
+        let Some(RichToken::Sprite { name, .. }) = tokens.next() else { panic!() };
+        assert_eq!(name, "луна");
+        assert!(input.as_bytes().as_ptr_range().contains(&name.as_ptr()));
+        assert!(matches!(tokens.next(), Some(RichToken::Newline)));
+        let Some(RichToken::Glyph { color, size_scale, bold, .. }) = tokens.next() else { panic!() };
+        assert_eq!(color, base);
+        assert!(!bold && size_scale == 1.);
+        assert!(tokens.next().is_none());
+        assert!(parse_rich_color("#вфя", base).is_none());
+    }
+
+    #[test]
+    fn wrapping_rebases_only_the_carried_range_and_drops_sprite_references() {
+        let mut scratch = TextScratch::default();
+        let tex = Arc::new(Texture::default());
+        for i in 0..4 {
+            scratch.items.push(PlacedItem::Sprite {
+                tex: Some(tex.clone()),
+                uv: [0.; 4],
+                x: i as f32 * 6.,
+                width: 6.,
+                height: 6.,
+                color: Color::default(),
+            });
+        }
+        scratch.last_space = Some(1);
+        let mut pen = 24.;
+        scratch.wrap(&mut pen);
+        scratch.newline();
+        assert_eq!(scratch.lines, [0..1, 2..4]);
+        assert_eq!(scratch.items[2].x(), 0.);
+        assert_eq!(scratch.items[3].x(), 6.);
+        assert_eq!(pen, 12.);
+        let ptr = scratch.items.as_ptr();
+        scratch.clear();
+        assert_eq!(scratch.items.as_ptr(), ptr);
+        assert_eq!(Arc::strong_count(&tex), 1);
+    }
 }

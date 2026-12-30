@@ -184,7 +184,10 @@ fn hook_event(el: Element, ty: EventType, trickle: bool) {
         {
             j["rect"] = rect_json(t.layout());
         }
-        let r = scripts.call(&j);
+        let r = {
+            let _callback = zengine_platform::profile!("Scripts.UIToolkit");
+            scripts.call(&j)
+        };
         if r.get("stop").and_then(Json::as_bool) == Some(true) {
             ev.stop_propagation();
         }

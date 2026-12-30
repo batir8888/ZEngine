@@ -28,7 +28,7 @@ use zengine_platform::os;
 use zengine_project::PackageManager;
 use zengine_render::{CameraEvent, CommandBuffer, UiDrawData};
 use zengine_scene::Scene;
-use zengine_scene::components::{Camera, register_builtin_components};
+use zengine_scene::components::{Camera, EmitterTransform, register_builtin_components};
 use zengine_script::{NativeApi, ScriptSystem};
 use zengine_ui::{FontLibrary, UiSystem, install_asset_font_resolver};
 
@@ -134,6 +134,7 @@ pub struct Engine {
     ui: RefCell<UiSystem>,
     packages: RefCell<PackageManager>,
     ui_scratch: RefCell<UiDrawData>,
+    particle_emitters: RefCell<Vec<(usize, EmitterTransform)>>,
     /// `UiSystem::build_count` after the previous tick's layout.
     ui_builds_at_tick: Cell<u64>,
     physics_events: RefCell<Vec<PhysicsEvent>>,
@@ -262,6 +263,7 @@ impl Engine {
             ui: RefCell::new(UiSystem::new()),
             packages: RefCell::new(PackageManager::new()),
             ui_scratch: RefCell::new(UiDrawData::default()),
+            particle_emitters: RefCell::new(Vec::new()),
             ui_builds_at_tick: Cell::new(u64::MAX),
             physics_events: RefCell::new(Vec::new()),
             initialized: Cell::new(false),

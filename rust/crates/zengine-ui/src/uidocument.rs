@@ -388,27 +388,22 @@ impl UiDocumentSystem {
             install_asset_font_resolver();
         }
         self.size = (width, height);
-        let mut list: Vec<(i32, ObjectId)> = Vec::new();
-        for &cid in scene.view::<UIDocument>().iter() {
-            let Some(e) = scene.component(cid) else { continue };
-            if e.enabled
-                && scene.active_in_hierarchy(e.owner)
-                && let Some(d) = e.data.downcast_ref::<UIDocument>()
-            {
-                list.push((d.sorting_order, cid));
-            }
-        }
-        // Forget documents that went away.
-        self.docs.retain(|id, doc| {
-            list.iter().any(|&(_, cid)| {
-                cid == *id
-                    && scene.get_as::<UIDocument>(cid).is_some_and(|d| d as *const UIDocument as usize == doc.comp)
+        // Keep only active documents. Looking them up directly avoids a linear scan of the
+        // new list for each old panel, and the draw order doubles as the input order.
+        self.docs.retain(|&id, doc| {
+            scene.component(id).is_some_and(|e| {
+                e.enabled
+                    && scene.active_in_hierarchy(e.owner)
+                    && e.data.downcast_ref::<UIDocument>().is_some_and(|d| d as *const UIDocument as usize == doc.comp)
             })
         });
-        list.sort_by_key(|&(order, _)| order); // stable
         self.draw_order.clear();
-        for &(_, cid) in &list {
-            let Some(d) = scene.get_as::<UIDocument>(cid) else { continue };
+        for &cid in scene.view::<UIDocument>().iter() {
+            let Some(e) = scene.component(cid) else { continue };
+            if !e.enabled || !scene.active_in_hierarchy(e.owner) {
+                continue;
+            }
+            let Some(d) = e.data.downcast_ref::<UIDocument>() else { continue };
             let mut scale = d.scale_factor.max(0.01);
             if d.scale_mode == 1 && d.reference_resolution.x > 0.0 && d.reference_resolution.y > 0.0 {
                 let lw = (width.max(1) as f32 / d.reference_resolution.x).log2();
@@ -429,6 +424,7 @@ impl UiDocumentSystem {
             }
             self.draw_order.push(cid);
         }
+        self.draw_order.sort_by_key(|id| self.docs[id].sorting_order);
     }
 
     /// Advances the panels of the last [`Self::sync`] by the wall time since the previous call (styles, layout,
@@ -514,10 +510,9 @@ impl UiDocumentSystem {
         if self.docs.is_empty() {
             return false;
         }
-        let mut order: Vec<ObjectId> = self.docs.keys().copied().collect();
-        order.sort_by_key(|id| std::cmp::Reverse(self.docs[id].sorting_order)); // stable
+        // Pick in reverse paint order, including ties in sorting_order.
         if !enabled {
-            for id in &order {
+            for id in self.draw_order.iter().rev() {
                 let Some(d) = self.docs.get_mut(id) else { continue };
                 if d.hovered {
                     d.panel.pointer_left_panel();
@@ -532,12 +527,12 @@ impl UiDocumentSystem {
         // The topmost document with an element under the pointer (or the one holding the pointer) gets mouse input.
         let mut target = (self.pressed != 0 && self.docs.contains_key(&self.pressed)).then_some(self.pressed);
         if target.is_none() {
-            target = order.iter().copied().find(|id| {
+            target = self.draw_order.iter().rev().copied().find(|id| {
                 let d = &self.docs[id];
                 d.panel.pick(at(d)).is_some()
             });
         }
-        for id in &order {
+        for id in self.draw_order.iter().rev() {
             let Some(d) = self.docs.get_mut(id) else { continue };
             if Some(*id) == target {
                 d.panel.pointer_move(at(d), mods);
@@ -600,6 +595,7 @@ impl UiDocumentSystem {
 
     pub fn reset(&mut self) {
         self.docs.clear();
+        self.draw_order.clear();
         self.pressed = 0;
         self.focused = 0;
     }
