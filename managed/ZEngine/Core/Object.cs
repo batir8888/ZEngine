@@ -17,8 +17,6 @@ namespace ZEngine
         internal abstract bool Exists { get; }
 
         public abstract string name { get; set; }
-        [Obsolete("Instance IDs are replaced by EntityId: use GetEntityId()")]
-        public int GetInstanceID() => (int)id;
 
         public static bool operator ==(Object? a, Object? b)
         {

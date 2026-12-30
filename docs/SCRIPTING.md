@@ -244,15 +244,14 @@ Preferences → *Script changes while playing*: «Recompile and continue playing
 | `[OnCodeDeinitializing]` | перед сохранением состояния объектов для перезагрузки |
 | `[OnCodeUnloading]` | непосредственно перед выгрузкой старого кода |
 | `[OnCodeLoaded]` | после загрузки кода (старт редактора/плеера, каждая перезагрузка) |
-| `[OnCodeInitializing]` | после восстановления объектов — замена `[InitializeOnLoad]`/`[InitializeOnLoadMethod]` |
+| `[OnCodeInitializing]` | после восстановления объектов |
 | `[OnExitingEditMode]`, `[OnEnteringEditMode]` | переходы редактора из Edit mode / обратно |
 | `[OnEnteringPlayMode]`, `[OnExitingPlayMode]` (namespace `ZEngine`) | вход в Play (после отключения Edit‑объектов) / выход |
 
 Вход в Play: `OnExitingEditMode` → `OnCodeDeinitializing` → `OnCodeUnloading` → `OnCodeLoaded` → `OnCodeInitializing` →
 `OnEnteringPlayMode` → `RuntimeInitializeOnLoadMethod` (SubsystemRegistration, AfterAssembliesLoaded, BeforeSplashScreen,
 BeforeSceneLoad) → `Awake`/`OnEnable` → `RuntimeInitializeOnLoadMethod(AfterSceneLoad)` → `Start`. Выход:
-`OnExitingPlayMode` → `OnDisable`/`OnDestroy` → `OnEnteringEditMode`. `[InitializeOnLoad]` и `[InitializeOnLoadMethod]`
-работают, но помечены устаревшими (предупреждение компилятора).
+`OnExitingPlayMode` → `OnDisable`/`OnDestroy` → `OnEnteringEditMode`.
 
 Порядок выполнения скриптов: `[DefaultExecutionOrder(n)]` или Project Settings → *Script Execution Order* (меньше —
 раньше). `[ExecuteAlways]` (`[ExecuteInEditMode]`) — скрипт работает и в Edit mode (`Application.isPlaying` = false).
@@ -1233,7 +1232,7 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 |---|---|
 | `GameObject` | `name, tag, layer, activeSelf, activeInHierarchy, transform, SetActive, AddComponent<T>, GetComponent<T>, GetComponents/InChildren/InParent (includeInactive, в т. ч. по `Type`), SendMessage/BroadcastMessage/SendMessageUpwards, Find, FindWithTag, FindGameObjectsWithTag, CreatePrimitive` |
 | `Object` | `Destroy(obj[, delay]), Instantiate(go или компонент[, parent] / (…, pos, rot[, parent])), FindFirstObjectByType<T>, FindAnyObjectByType<T>, FindObjectsByType<T>(FindObjectsInactive, FindObjectsSortMode), FindObjectOfType<T>, FindObjectsOfType<T>, GetEntityId()` (неактивные объекты — только по запросу) |
-| `EntityId` | идентификатор объекта на 8 байт вместо `GetInstanceID()` (он устарел): `GetEntityId()`, `Resources.EntityIdToObject(id)` (и `<T>`), `Resources.EntityIdIsValid`, `EditorUtility.EntityIdToObject`, `ToULong`/`FromULong`, `EntityId.None`. В старшей половине — вид объекта (GameObject, компонент, ScriptableObject или ассет), в младшей — его номер: храните и сериализуйте значение целиком |
+| `EntityId` | идентификатор объекта на 8 байт: `GetEntityId()`, `Resources.EntityIdToObject(id)` (и `<T>`), `Resources.EntityIdIsValid`, `EditorUtility.EntityIdToObject`, `ToULong`/`FromULong`, `EntityId.None`. В старшей половине — вид объекта (GameObject, компонент, ScriptableObject или ассет), в младшей — его номер: храните и сериализуйте значение целиком |
 | `Transform` | `position, rotation, localPosition/Rotation/Scale, eulerAngles, forward/right/up, parent, childCount, GetChild, Find (в т. ч. путь `"a/b"`), IsChildOf, SetSiblingIndex/SetAsFirstSibling/SetAsLastSibling, DetachChildren, SetParent, Translate, Rotate, RotateAround, LookAt, TransformPoint/Direction/Vector (+Inverse), Set/GetPositionAndRotation, localToWorldMatrix/worldToLocalMatrix, пакетные TransformPoints/Vectors/Directions (SIMD, Span)` |
 | `MonoBehaviour` | `enabled, StartCoroutine, StopCoroutine, StopAllCoroutines, Invoke, InvokeRepeating, CancelInvoke, IsInvoking` |
 | `Camera` | `main, current, allCameras, fieldOfView, nearClipPlane, farClipPlane, orthographic, orthographicSize, aspect, pixelWidth/Height, pixelRect, cullingMask, backgroundColor, depth, clearFlags, rect, targetTexture, targetDisplay, useOcclusionCulling, Render()`; физическая камера: `usePhysicalProperties, focalLength, sensorSize, lensShift, gateFit, aperture, focusDistance, iso, shutterSpeed, FocalLengthToFieldOfView, FieldOfViewToFocalLength`; **`ScreenPointToRay`, `ViewportPointToRay`, `ScreenToWorldPoint`, `ViewportToWorldPoint`, `WorldToScreenPoint`, `WorldToViewportPoint`, `ScreenToViewportPoint`, `ViewportToScreenPoint`, `worldToCameraMatrix`, `projectionMatrix`, `cameraToWorldMatrix`** |

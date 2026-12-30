@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 zengine-render-shaders.workspace = true
-zengine-render-own.workspace = true
+zengine-render-core.workspace = true
 zengine-rhi.workspace = true
 zengine-core.workspace = true
 zengine-math.workspace = true

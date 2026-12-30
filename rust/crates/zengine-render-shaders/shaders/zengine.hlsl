@@ -7,7 +7,7 @@
 // - ZENGINE_NO_CUBE_ARRAYS: no cube map arrays, so no reflection probes;
 // - ZENGINE_NO_REALTIME_PROBES: no real-time probe grids (they need compute);
 // - ZENGINE_GLES: GLSL ES 3.0 through ANGLE: no textureQueryLevels, light arrays read at constant indices only.
-// ZENGINE_WEBGL (web builds on the wgpu renderer over WebGL 2) is all of them.
+// ZENGINE_WEBGL (web builds on the WebGL 2 backend) is all of them.
 #ifdef ZENGINE_WEBGL
 #ifndef ZENGINE_LIGHT_CONSTANTS
 #define ZENGINE_LIGHT_CONSTANTS 1
@@ -802,27 +802,6 @@ float3 ZEngineLightRadianceTo(int k, float3 N, float3 wpos, bool facing, out flo
 // Direction towards light k and the radiance reaching a point (colour * intensity * attenuation * shadow).
 float3 ZEngineLightRadiance(int k, float3 N, float3 wpos, out float3 L) {
     return ZEngineLightRadianceTo(k, N, wpos, false, L);
-}
-
-// Light k of ZEngineLights.
-void ZEngineAddLight(int k, float3 N, float3 V, float3 wpos, float specular, float shininess, inout float3 diffuse,
-                     inout float3 spec) {
-    float3 L;
-    float3 lc = ZEngineLightRadianceTo(k, N, wpos, true, L);
-    float ndl = saturate(dot(N, L));
-    float3 H = normalize(L + V);
-    diffuse += lc * ndl;
-    if (ndl > 0) spec += lc * pow(saturate(dot(N, H)), max(shininess, 1.0)) * specular;
-}
-
-// Diffuse and Blinn-Phong specular light reaching a surface (all lights, with shadows). Kept for shaders written
-// against the old lighting; ZEngineLit and the Standard material use ZEnginePBR.
-void ZEngineLights(float3 N, float3 V, float3 wpos, float specular, float shininess, out float3 diffuse, out float3 spec) {
-    diffuse = 0;
-    spec = 0;
-#define ZENGINE_LIGHT(k) ZEngineAddLight(k, N, V, wpos, specular, shininess, diffuse, spec)
-    ZENGINE_EACH_LIGHT_AT(wpos, ZENGINE_LIGHT)
-#undef ZENGINE_LIGHT
 }
 
 float3 ZEngineAmbient(float3 N) {

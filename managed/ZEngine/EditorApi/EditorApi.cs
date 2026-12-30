@@ -56,9 +56,6 @@ namespace ZEngineEditor
             set => m_title = value?.text ?? "";
         }
 
-        [Obsolete("Use titleContent instead.")]
-        public string title { get => titleContent.text; set => m_title = value ?? ""; }
-
         public float2 minSize = new(100, 100);
         public float2 maxSize = new(4000, 4000);
         public bool wantsMouseMove;

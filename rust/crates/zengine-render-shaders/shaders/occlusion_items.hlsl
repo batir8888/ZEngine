@@ -2,7 +2,7 @@
 // instanced runs seen last frame. `late` tests every object against the pyramid of what was drawn: it draws those seen now
 // and not drawn yet, and remembers what was seen for the next frame.
 //
-// [[vk::binding]] keeps the bindings of wgpu's layout (occlusion.rs); the registers fit the D3D12 root signature.
+// [[vk::binding]] matches the Vulkan/WebGPU descriptor layout (occlusion.rs); the registers fit the D3D12 root signature.
 
 [[vk::binding(0)]] cbuffer ItemParams : register(b0) {
     float4 rows[4];

@@ -1,7 +1,7 @@
 cbuffer MaterialCB : register(b2) {
     float4 matColor;
     float4 emission;
-    float4 misc;            // x: specular, y: shininess, z: unlit, w: has texture
+    float4 misc;            // x: specular, y: unused, z: unlit, w: has texture
     float4 tiling;          // xy, zw: of the detail maps
     float4 misc2;           // x: blend mode (0 opaque, 1 cutout, 2 transparent), y: alpha cutoff, z: maps on uv1 (MapUv), w: has detail mask
     float4 misc3;           // x: has normal map, y: normal scale, z: has detail normal map, w: its scale

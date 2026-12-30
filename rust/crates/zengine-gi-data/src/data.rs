@@ -111,14 +111,12 @@ pub struct LightingData {
     pub mesh_uvs: Vec<LightmapUvs>,
 }
 
-/// The start of the legacy packed form of a `.lighting` file (single zlib stream).
-pub const PACKED_MAGIC: &[u8; 8] = b"ZENGLGT2";
 /// Per-atlas packed form of a `.lighting` file (metadata chunk + independent zlib stream per atlas).
 pub const PACKED_MAGIC_V3: &[u8; 8] = b"ZENGLGT3";
 
-/// Whether `bytes` begin with a packed `.lighting` magic (`ZENGLGT2` or `ZENGLGT3`).
+/// Whether `bytes` begin with the packed `.lighting` magic (`ZENGLGT3`).
 pub fn is_packed_magic(bytes: &[u8]) -> bool {
-    bytes.starts_with(PACKED_MAGIC) || bytes.starts_with(PACKED_MAGIC_V3)
+    bytes.starts_with(PACKED_MAGIC_V3)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -206,25 +204,12 @@ fn span(j: &[Json]) -> Option<(u64, u64)> {
     }
 }
 
-/// The byte area binary fields point into: all of it in memory, or the packed form's decompressor read front to back
-/// as the fields ask for them. They are asked in the order [`LightingData::to_packed`] wrote them; what lies between
-/// is decompressed and dropped, so a read that skips the lightmaps never holds them.
-enum Area<'a> {
-    Bytes(&'a [u8]),
-    Stream {
-        r: &'a mut dyn Read,
-        /// Bytes read so far.
-        pos: u64,
-        /// The end of the furthest field skipped ([`Area::len`]): the area must reach it.
-        end: u64,
-        /// A field could not be read (the file is cut short, or the fields are out of order).
-        failed: bool,
-    },
-}
+/// The byte area binary fields point into (packed metadata buffer in memory).
+struct Area<'a>(&'a [u8]);
 
 impl<'a> Area<'a> {
     /// The bytes of a binary field (either form; empty when it is missing or cannot be read).
-    fn bytes(&mut self, j: Option<&Json>) -> Cow<'a, [u8]> {
+    fn bytes(&self, j: Option<&Json>) -> Cow<'a, [u8]> {
         let empty = Cow::Borrowed(&[][..]);
         let (at, len) = match j {
             Some(Json::String(s)) => return Cow::Owned(base64::decode(s)),
@@ -234,63 +219,21 @@ impl<'a> Area<'a> {
             },
             _ => return empty,
         };
-        match self {
-            Area::Bytes(area) => {
-                let area: &'a [u8] = area;
-                let range = usize::try_from(at).ok().zip(usize::try_from(at.saturating_add(len)).ok());
-                Cow::Borrowed(range.and_then(|(a, b)| area.get(a..b)).unwrap_or(&[]))
-            }
-            Area::Stream { r, pos, failed, .. } => {
-                let mut v = Vec::new();
-                let read = at >= *pos
-                    && std::io::copy(&mut (&mut **r).take(at - *pos), &mut std::io::sink()).ok() == Some(at - *pos)
-                    && usize::try_from(len).is_ok_and(|n| v.try_reserve_exact(n).is_ok())
-                    && (&mut **r).take(len).read_to_end(&mut v).is_ok();
-                if read && v.len() as u64 == len {
-                    *pos = at + len;
-                    Cow::Owned(v)
-                } else {
-                    *failed = true;
-                    empty
-                }
-            }
-        }
+        let range = usize::try_from(at).ok().zip(usize::try_from(at.saturating_add(len)).ok());
+        Cow::Borrowed(range.and_then(|(a, b)| self.0.get(a..b)).unwrap_or(&[]))
     }
 
     /// The length of a binary field, without reading it (0 when it is missing or outside the area).
-    fn len(&mut self, j: Option<&Json>) -> u64 {
-        match (j, self) {
-            (Some(Json::String(s)), _) => {
+    fn len(&self, j: Option<&Json>) -> u64 {
+        match j {
+            Some(Json::String(s)) => {
                 let pad = s.bytes().rev().take_while(|&c| c == b'=').count();
                 ((s.len() / 4 * 3).saturating_sub(pad)) as u64
             }
-            (Some(Json::Array(a)), Area::Bytes(area)) => {
-                span(a).filter(|&(at, len)| at.saturating_add(len) <= area.len() as u64).map_or(0, |(_, len)| len)
+            Some(Json::Array(a)) => {
+                span(a).filter(|&(at, len)| at.saturating_add(len) <= self.0.len() as u64).map_or(0, |(_, len)| len)
             }
-            (Some(Json::Array(a)), Area::Stream { end, .. }) => span(a).map_or(0, |(at, len)| {
-                *end = (*end).max(at.saturating_add(len));
-                len
-            }),
             _ => 0,
-        }
-    }
-
-    /// Whether every field read so far could be read.
-    fn ok(&self) -> bool {
-        !matches!(self, Area::Stream { failed: true, .. })
-    }
-
-    /// Whether every field could be read, and a streamed area reaches the end of each field skipped and ends whole.
-    fn finish(&mut self) -> bool {
-        match self {
-            Area::Bytes(_) => true,
-            Area::Stream { r, pos, end, failed } => {
-                let rest = end.saturating_sub(*pos);
-                let sink = &mut std::io::sink();
-                !*failed
-                    && std::io::copy(&mut (&mut **r).take(rest), sink).ok() == Some(rest)
-                    && std::io::copy(&mut **r, sink).is_ok()
-            }
         }
     }
 }
@@ -427,23 +370,6 @@ impl LightingData {
         self.pack_with_v3(Some(&mut encode))
     }
 
-    /// Legacy single-stream packed form ([`PACKED_MAGIC`], v2).
-    pub fn to_packed_v2(&self) -> Vec<u8> {
-        self.pack_with_v2(None)
-    }
-
-    fn pack_with_v2(&self, bc6h: Option<Bc6hEncoder<'_>>) -> Vec<u8> {
-        use std::io::Write;
-        let mut area = Vec::new();
-        let header = self.to_json_with(&mut Blobs::Area(&mut area), bc6h, None).to_string();
-        let mut z = flate2::write::ZlibEncoder::new(PACKED_MAGIC.to_vec(), flate2::Compression::default());
-        let written = z
-            .write_all(&(header.len() as u32).to_le_bytes())
-            .and_then(|_| z.write_all(header.as_bytes()))
-            .and_then(|_| z.write_all(&area));
-        written.and_then(|_| z.finish()).unwrap_or_default() // writing to memory does not fail
-    }
-
     fn pack_with_v3(&self, bc6h: Option<Bc6hEncoder<'_>>) -> Vec<u8> {
         let mut area = Vec::new();
         let mut atlases: Vec<(u32, u32, u8, Vec<u8>)> = Vec::with_capacity(self.lightmaps.len());
@@ -487,7 +413,7 @@ impl LightingData {
             let raw_meta = zlib_decompress(bytes.get(meta_start..meta_end)?)?;
             let len = u32::from_le_bytes(*raw_meta.first_chunk::<4>()?) as usize;
             let header: Json = serde_json::from_slice(raw_meta.get(4..4 + len)?).ok()?;
-            let mut data = Self::from_json_with(&header, &mut Area::Bytes(&raw_meta[4 + len..]), Texels::Skip)?;
+            let mut data = Self::from_json_with(&header, &Area(&raw_meta[4 + len..]), Texels::Skip)?;
             if data.lightmaps.len() != table.len() {
                 return None;
             }
@@ -515,14 +441,6 @@ impl LightingData {
             }
             return Some(data);
         }
-        if let Some(z) = bytes.strip_prefix(PACKED_MAGIC) {
-            let mut raw = Vec::new();
-            std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(z), &mut raw).ok()?;
-            let len = u32::from_le_bytes(*raw.first_chunk::<4>()?) as usize;
-            let header = raw.get(4..4 + len)?;
-            let header = serde_json::from_slice(header).ok()?;
-            return Self::from_json_with(&header, &mut Area::Bytes(&raw[4 + len..]), Texels::Keep);
-        }
         let text = bytes.trim_prefix(b"\xEF\xBB\xBF");
         Self::from_json(&serde_json::from_slice(text).ok()?)
     }
@@ -543,16 +461,13 @@ impl LightingData {
             let raw_meta = zlib_decompress(&meta_z)?;
             let len = u32::from_le_bytes(*raw_meta.first_chunk::<4>()?) as usize;
             let header = serde_json::from_slice(raw_meta.get(4..4 + len)?).ok()?;
-            let data = Self::from_json_with(&header, &mut Area::Bytes(&raw_meta[4 + len..]), Texels::Skip)?;
+            let data = Self::from_json_with(&header, &Area(&raw_meta[4 + len..]), Texels::Skip)?;
             if data.lightmaps.len() != table.len() {
                 return None;
             }
             return Some(data);
         }
-        if magic != *PACKED_MAGIC {
-            return Self::from_json_reader(ChainReader::new(&magic, &mut r), Texels::Skip);
-        }
-        Self::from_packed_stream(&mut flate2::read::ZlibDecoder::new(r), Texels::Skip)
+        Self::from_json_reader(ChainReader::new(&magic, &mut r), Texels::Skip)
     }
 
     /// The lightmap atlases of a `.lighting` file in either form one at a time, to `f` (width, height, halfs; returns
@@ -602,11 +517,7 @@ impl LightingData {
             }
             return true;
         }
-        let data = if magic == *PACKED_MAGIC {
-            Self::from_packed_stream(&mut flate2::read::ZlibDecoder::new(r), Texels::Each(&mut f))
-        } else {
-            Self::from_json_reader(ChainReader::new(&magic, &mut r), Texels::Each(&mut f))
-        };
+        let data = Self::from_json_reader(ChainReader::new(&magic, &mut r), Texels::Each(&mut f));
         data.is_some_and(|d| !d.lightmaps.is_empty())
     }
 
@@ -720,19 +631,6 @@ impl LightingData {
         Some(data)
     }
 
-    /// The packed form after its magic: the length of the header, the header, the area read as its fields ask.
-    fn from_packed_stream(r: &mut dyn Read, texels: Texels) -> Option<LightingData> {
-        let mut len = [0u8; 4];
-        r.read_exact(&mut len).ok()?;
-        let len = u32::from_le_bytes(len) as u64;
-        let mut header = Vec::new();
-        if (&mut *r).take(len).read_to_end(&mut header).ok()? as u64 != len {
-            return None;
-        }
-        let header = serde_json::from_slice(&header).ok()?;
-        Self::from_json_with(&header, &mut Area::Stream { r, pos: 0, end: 0, failed: false }, texels)
-    }
-
     fn to_json_with(
         &self,
         blobs: &mut Blobs,
@@ -823,10 +721,10 @@ impl LightingData {
 
     /// The data of the JSON form.
     pub fn from_json(j: &Json) -> Option<LightingData> {
-        Self::from_json_with(j, &mut Area::Bytes(&[]), Texels::Keep)
+        Self::from_json_with(j, &Area(&[]), Texels::Keep)
     }
 
-    fn from_json_with(j: &Json, area: &mut Area, mut texels: Texels) -> Option<LightingData> {
+    fn from_json_with(j: &Json, area: &Area, mut texels: Texels) -> Option<LightingData> {
         if j.get("format").and_then(Json::as_str) != Some("zengine.lighting") {
             return None;
         }
@@ -942,7 +840,7 @@ impl LightingData {
             data.lightmaps.push(Lightmap { width, height, texels });
         }
         if matches!(texels, Texels::Each(_)) {
-            return area.ok().then_some(data);
+            return Some(data);
         }
         for e in j.get("renderers").and_then(Json::as_array).into_iter().flatten() {
             let rect: Vec<u32> = e
@@ -981,7 +879,7 @@ impl LightingData {
                 uv2,
             });
         }
-        area.finish().then_some(data)
+        Some(data)
     }
 }
 

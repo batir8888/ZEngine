@@ -1118,7 +1118,6 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
         }
         "screen.setFullscreen" => {
             let on = f != 0.0;
-            e.fullscreen_request.set(i32::from(on));
             e.fullscreen_mode_request.set(if on { 1 } else { 3 });
             1
         }
@@ -1126,13 +1125,11 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
         "screen.setFullscreenMode" => {
             let mode = (f as i32).clamp(0, 3);
             e.fullscreen_mode_request.set(mode);
-            e.fullscreen_request.set(i32::from(mode == 0 || mode == 1));
             1
         }
         "screen.setResolution" => {
             e.resolution_request.set([f as i32, atoi(k)]);
             let on = atoi(v) != 0;
-            e.fullscreen_request.set(i32::from(on));
             e.fullscreen_mode_request.set(if on { 1 } else { 3 });
             e.refresh_rate_request.set(0);
             1
@@ -1146,7 +1143,6 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             e.resolution_request.set([f as i32, h]);
             e.refresh_rate_request.set(hz);
             e.fullscreen_mode_request.set(mode);
-            e.fullscreen_request.set(i32::from(mode == 0 || mode == 1));
             1
         }
         "screen.currentResolution" => {

@@ -43,16 +43,6 @@ namespace ZEngine
         public RuntimeInitializeOnLoadMethodAttribute(RuntimeInitializeLoadType loadType) { this.loadType = loadType; }
     }
 
-    // Older editor hooks, kept for existing code. New code uses the code lifecycle attributes below
-    // ([OnCodeInitializing] replaces both), as in the reference engine's code lifecycle API.
-    [AttributeUsage(AttributeTargets.Class)]
-    [Obsolete("Use [OnCodeInitializing] (ZEngine.Scripting.LifecycleManagement) on a static method.")]
-    public sealed class InitializeOnLoadAttribute : Attribute { }
-
-    [AttributeUsage(AttributeTargets.Method)]
-    [Obsolete("Use [OnCodeInitializing] (ZEngine.Scripting.LifecycleManagement).")]
-    public sealed class InitializeOnLoadMethodAttribute : Attribute { }
-
     // Play mode transitions (editor): static parameterless methods.
     [AttributeUsage(AttributeTargets.Method)]
     public sealed class OnEnteringPlayModeAttribute : Attribute { }   // after Edit-mode objects were disabled, before the scene wakes up
@@ -68,7 +58,7 @@ namespace ZEngine
     //   codeLoaded         - after code was loaded (editor start, every reload, player start)
     //   codeInitializing   - after objects were restored following a load/reload
     //   exitingEditMode / enteringPlayMode / exitingPlayMode / enteringEditMode - Play mode transitions
-    // Generic JSON commands from the host: {"cmd":"typeInfo"} | {"cmd":"runtimeInit","loadType":n} | {"cmd":"editorInit"}
+    // Generic JSON commands from the host: {"cmd":"typeInfo"} | {"cmd":"runtimeInit","loadType":n}
     internal static class Lifecycle
     {
         [ThreadStatic] static StringBuilder? t_gcStatsSb;
@@ -176,9 +166,6 @@ namespace ZEngine
 #endif
                 case "loadError":   // why the last LoadScripts failed
                     return "{\"error\":" + JsonSerializer.Serialize(ScriptHost.LastLoadError) + "}";
-                case "editorInit":
-                    EditorInit();
-                    return "{\"ok\":true}";
                 case "animationEvent":
                 {
                     int n = AnimationEvent(root.GetProperty("go").GetUInt32(), root.GetProperty("function").GetString() ?? "",
@@ -434,24 +421,19 @@ namespace ZEngine
 
         static IEnumerable<Type> AllTypes() => ScriptHost.CachedUserTypes;
 
-        // Pre-indexed reflection caches built once per ScriptHost.Load() so runtimeInit, editorInit and code lifecycle
+        // Pre-indexed reflection caches built once per ScriptHost.Load() so runtimeInit and code lifecycle
         // callbacks avoid repeated Assembly.GetTypes() and Type.GetMethods() scans.
         static readonly List<MethodInfo>[] s_runtimeInit = { new(), new(), new(), new(), new() };
         static readonly Dictionary<string, List<MethodInfo>> s_lifecycleMethods = new(StringComparer.Ordinal);
-        static readonly List<Type> s_initOnLoadTypes = new();
-        static readonly List<MethodInfo> s_initOnLoadMethods = new();
         static readonly List<Type> s_monoBehaviourTypes = new();
 
         internal static void ClearTypeIndex()
         {
             for (int i = 0; i < s_runtimeInit.Length; i++) s_runtimeInit[i].Clear();
             s_lifecycleMethods.Clear();
-            s_initOnLoadTypes.Clear();
-            s_initOnLoadMethods.Clear();
             s_monoBehaviourTypes.Clear();
         }
 
-#pragma warning disable CS0618   // the obsolete attributes are still honoured
         internal static void IndexTypes(Type[] types)
         {
             ClearTypeIndex();
@@ -470,8 +452,6 @@ namespace ZEngine
             {
                 if (!t.IsAbstract && !t.IsGenericTypeDefinition && typeof(MonoBehaviour).IsAssignableFrom(t))
                     s_monoBehaviourTypes.Add(t);
-                if (t.IsDefined(typeof(InitializeOnLoadAttribute), false))
-                    s_initOnLoadTypes.Add(t);
                 MethodInfo[] methods;
                 try { methods = t.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly); }
                 catch (Exception) { continue; }
@@ -483,8 +463,6 @@ namespace ZEngine
                         int idx = (int)ri.loadType;
                         if ((uint)idx < (uint)s_runtimeInit.Length) s_runtimeInit[idx].Add(m);
                     }
-                    if (m.IsDefined(typeof(InitializeOnLoadMethodAttribute)))
-                        s_initOnLoadMethods.Add(m);
                     for (int i = 0; i < attrToEvent.Length; i++)
                     {
                         if (m.IsDefined(attrToEvent[i].attr))
@@ -498,7 +476,6 @@ namespace ZEngine
                 }
             }
         }
-#pragma warning restore CS0618
 
         static void InvokeList(List<MethodInfo>? methods)
         {
@@ -615,16 +592,6 @@ namespace ZEngine
                 JsonValueKind.Number => a.TryGetInt32(out int i) ? (object)i : a.GetSingle(),
                 _ => null,
             };
-        }
-
-        static void EditorInit()
-        {
-            for (int i = 0; i < s_initOnLoadTypes.Count; i++)
-            {
-                try { RuntimeHelpers.RunClassConstructor(s_initOnLoadTypes[i].TypeHandle); }
-                catch (Exception e) { Debug.ReportException(e); }
-            }
-            InvokeList(s_initOnLoadMethods);
         }
     }
 }

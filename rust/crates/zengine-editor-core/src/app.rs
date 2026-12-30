@@ -740,7 +740,7 @@ pub struct EditorApp {
     bench_gc_before: Json,
     project_open_ms: f64,
 
-    // ---- panel modules (stubs until their port lands; see the crate docs)
+    // ---- panel modules
     pub panels: panels::panels::State,
     pub scene_view: panels::scene_view::State,
     pub inspector_uitk: panels::inspector_uitk::State,
@@ -2732,23 +2732,6 @@ impl EditorApp {
             body(self);
         }
         gui::end();
-    }
-
-    /// A window whose port has not landed: its content says so (used by the panel stubs).
-    pub fn placeholder_content(&mut self, name: &str) {
-        let title = name.split("##").next().unwrap_or(name).to_string();
-        self.toolkit_window(
-            &format!("{title} (placeholder)"),
-            move |f, _| {
-                f.begin_box("ed-window");
-                f.header(&title);
-                f.note("This window is not ported to Rust yet.");
-                f.end();
-            },
-            None,
-            0.0,
-            0.0,
-        );
     }
 
     /// A modal window with UI Toolkit content: blocks the editor, centred; the content sizes it (height 0: measured

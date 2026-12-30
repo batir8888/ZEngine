@@ -163,7 +163,7 @@ fn lightmaps_bake_and_round_trip() {
     };
     assert_eq!(atlases(&packed).unwrap(), back.lightmaps);
     assert_eq!(atlases(data.to_json().to_string().as_bytes()).unwrap(), back.lightmaps, "the JSON form, in halfs");
-    // Random-access single atlas read on v3 and legacy v2 backwards-compatibility.
+    // Random-access single atlas read on v3.
     let mut one = None;
     assert!(LightingData::read_atlas_at(std::io::Cursor::new(&packed), 0, |w, h, atlas| {
         if let zengine_gi::data::Atlas::Halfs(halfs) = atlas {
@@ -179,13 +179,6 @@ fn lightmaps_bake_and_round_trip() {
     let cut = atlases(&packed[..packed.len() / 3]);
     assert!(cut.is_none(), "{:?}", cut.map(|a| a.len()));
     assert!(LightingData::from_reader_light(&packed[..16 + 24 + 4]).is_none());
-
-    let packed_v2 = data.to_packed_v2();
-    assert!(packed_v2.starts_with(zengine_gi::data::PACKED_MAGIC));
-    assert_eq!(LightingData::from_bytes(&packed_v2).unwrap(), halfs);
-    assert_eq!(LightingData::from_reader_light(&packed_v2[..]).unwrap().lightmaps.len(), back.lightmaps.len());
-    assert_eq!(atlases(&packed_v2).unwrap(), back.lightmaps);
-    assert!(LightingData::from_reader_light(&packed_v2[..packed_v2.len() - 1]).is_none());
 
     // Multi-atlas v3 random-access skips earlier atlases cleanly (even if earlier atlas bytes were zeroed).
     let two = LightingData {

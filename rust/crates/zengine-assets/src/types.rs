@@ -1044,8 +1044,6 @@ pub struct Material {
     pub emission_map: String,
     /// Dielectric reflectance scale: F0 = 0.16 * specular (0.25 -> 4%).
     pub specular: f32,
-    /// Legacy Blinn-Phong exponent; roughness is derived from it for old materials.
-    pub shininess: f32,
     pub metallic: f32,
     /// Perceptual roughness (0 mirror .. 1 diffuse).
     pub roughness: f32,
@@ -1092,7 +1090,6 @@ impl Default for Material {
             emission: Color::BLACK,
             emission_map: String::new(),
             specular: 0.25,
-            shininess: 32.0,
             metallic: 0.0,
             roughness: 0.5,
             metallic_roughness_map: String::new(),
@@ -1208,7 +1205,6 @@ impl Material {
             j.insert("style".into(), serde_json::json!(style));
         }
         j.insert("specular".into(), self.specular.into());
-        j.insert("shininess".into(), self.shininess.into());
         j.insert("metallic".into(), self.metallic.into());
         j.insert("roughness".into(), self.roughness.into());
         j.insert("metallicRoughnessMap".into(), self.metallic_roughness_map.clone().into());
@@ -1264,15 +1260,8 @@ impl Material {
         m.normal_map = s("normalMap");
         m.normal_scale = f("normalScale", 1.0);
         m.specular = f("specular", m.specular);
-        m.shininess = f("shininess", m.shininess);
         m.metallic = clamp(f("metallic", 0.0), 0.0, 1.0);
-        // Materials saved before physically based shading only have a Blinn-Phong exponent:
-        // alpha = sqrt(2 / (n + 2)), perceptual roughness = sqrt(alpha).
-        m.roughness = if o.contains_key("roughness") {
-            clamp(f("roughness", 0.5), 0.0, 1.0)
-        } else {
-            clamp((2.0 / (m.shininess.max(0.0) + 2.0)).sqrt().sqrt(), 0.0, 1.0)
-        };
+        m.roughness = clamp(f("roughness", 0.5), 0.0, 1.0);
         m.metallic_roughness_map = s("metallicRoughnessMap");
         m.occlusion_map = s("occlusionMap");
         m.occlusion_strength = clamp(f("occlusionStrength", 1.0), 0.0, 1.0);

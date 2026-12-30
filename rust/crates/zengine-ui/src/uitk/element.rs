@@ -200,8 +200,7 @@ impl<T: Kind> Owned<T> {
     }
     /// The untyped owner.
     pub fn upcast(self) -> Owned {
-        let id = self.h.id;
-        std::mem::forget(self);
+        let id = std::mem::ManuallyDrop::new(self).h.id;
         Owned { h: Handle { id, _p: PhantomData } }
     }
 }
@@ -212,9 +211,7 @@ impl<T: ?Sized> Owned<T> {
     }
     /// Releases the ownership without destroying the element (it stays alive, detached, until `destroy`).
     pub fn into_handle(self) -> Handle<T> {
-        let h = self.h;
-        std::mem::forget(self);
-        h
+        std::mem::ManuallyDrop::new(self).h
     }
     pub(crate) fn from_handle(h: Handle<T>) -> Owned<T> {
         Owned { h }
@@ -225,8 +222,7 @@ impl Owned {
     /// The typed owner, if the element's kind is `U`.
     pub fn downcast<U: Kind>(self) -> Result<Owned<U>, Owned> {
         if self.h.is::<U>() {
-            let id = self.h.id;
-            std::mem::forget(self);
+            let id = std::mem::ManuallyDrop::new(self).h.id;
             Ok(Owned { h: Handle { id, _p: PhantomData } })
         } else {
             Err(self)

@@ -957,9 +957,6 @@ impl ScriptSystem {
         if ok {
             self.lifecycle("codeLoaded");
         }
-        if ok && self.is_editor() {
-            self.call(&json!({"cmd": "editorInit"})); // [InitializeOnLoad] / [InitializeOnLoadMethod]
-        }
         if ok && initialize {
             self.lifecycle("codeInitializing");
         }

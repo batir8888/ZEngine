@@ -1222,12 +1222,6 @@ fn cluster_grid() -> zengine_assets::Mesh {
 #[test]
 fn pipeline_geometry_switches_on_a_cached_mesh() {
     use zengine_render::GeometryMode::{Auto, Compute, MeshShader, Standard, VulkanDgc, WorkGraph};
-    if !crate::common::alone_with(
-        "draw_list::pipeline_geometry_switches_on_a_cached_mesh",
-        &[("ZENGINE_MESHLETS", "auto".as_ref()), ("ZENGINE_DGC", "0".as_ref())],
-    ) {
-        return;
-    }
     let Some(mut r) = renderer() else { return };
     let mut db = AssetDatabase::new();
     let mut s = scene();
@@ -1267,14 +1261,7 @@ fn pipeline_geometry_switches_on_a_cached_mesh() {
 
 #[test]
 fn partially_visible_meshlets_match_the_indexed_depth_pass() {
-    use crate::common::{ALONE, alone_with};
-    if std::env::var_os(ALONE).is_none() {
-        let name = "draw_list::partially_visible_meshlets_match_the_indexed_depth_pass";
-        for mode in ["compute", "mesh", "graph"] {
-            alone_with(name, &[("ZENGINE_MESHLETS", mode.as_ref()), ("ZENGINE_DGC", "1".as_ref())]);
-        }
-        return;
-    }
+    use zengine_render::GeometryMode::{Compute, MeshShader, VulkanDgc, WorkGraph};
     let Some(mut r) = renderer() else { return };
     let mut db = AssetDatabase::new();
     let mut scene = scene();
@@ -1290,35 +1277,40 @@ fn partially_visible_meshlets_match_the_indexed_depth_pass() {
     let expected = r.readback_rgba(&rt).unwrap();
     r.set_frame_capture(false, -1);
     assert!(expected.as_chunks::<4>().0.iter().filter(|p| p[0] > 10).count() > 60000);
-    let mut samples = Vec::new();
-    let mut main = Vec::new();
-    let mut paths = Vec::new();
-    for i in 0..72 {
-        r.render_scene(&mut db, &mut scene, &vp, &mut rt);
-        let times = r.collect_gpu_timings(true);
-        if i >= 8 {
-            for (name, ms) in times {
-                if name == "GPU.ZPrepass" {
-                    samples.push(ms);
-                }
-                if name == "GPU.Main" {
-                    main.push(ms);
-                }
-                if name.starts_with("GPU.Meshlets") && !paths.contains(&name) {
-                    paths.push(name);
+    for mode in [Compute, MeshShader, WorkGraph, VulkanDgc] {
+        vp.config.geometry_mode = mode;
+        let mut samples = Vec::new();
+        let mut main = Vec::new();
+        let mut paths = Vec::new();
+        for i in 0..24 {
+            r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+            let times = r.collect_gpu_timings(true);
+            if i >= 4 {
+                for (name, ms) in times {
+                    if name == "GPU.ZPrepass" {
+                        samples.push(ms);
+                    }
+                    if name == "GPU.Main" {
+                        main.push(ms);
+                    }
+                    if name.starts_with("GPU.Meshlets") && !paths.contains(&name) {
+                        paths.push(name);
+                    }
                 }
             }
         }
-    }
-    let got = r.readback_rgba(&rt).unwrap();
-    assert_eq!(got.iter().zip(&expected).filter(|(a, b)| a != b).count(), 0, "lost or shifted triangles");
-    if r.gpu_timing_available() {
-        samples.sort_by(f64::total_cmp);
-        main.sort_by(f64::total_cmp);
-        assert!(!samples.is_empty() && !main.is_empty());
-        eprintln!("NOTE: {paths:?}, ZPrepass {} ms, GPU.Main {} ms", samples[samples.len() / 2], main[main.len() / 2]);
-        if std::env::var("ZENGINE_MESHLETS").is_ok_and(|v| v != "off") {
-            assert!(!paths.is_empty(), "meshlet path was not exercised");
+        let got = r.readback_rgba(&rt).unwrap();
+        assert_eq!(got.iter().zip(&expected).filter(|(a, b)| a != b).count(), 0, "{mode:?}: lost or shifted triangles");
+        if r.gpu_timing_available() && r.compute_shaders() {
+            samples.sort_by(f64::total_cmp);
+            main.sort_by(f64::total_cmp);
+            assert!(!samples.is_empty() && !main.is_empty());
+            eprintln!(
+                "NOTE: {mode:?} {paths:?}, ZPrepass {} ms, GPU.Main {} ms",
+                samples[samples.len() / 2],
+                main[main.len() / 2]
+            );
+            assert!(!paths.is_empty(), "{mode:?}: meshlet path was not exercised");
         }
     }
     let messages = r.debug_messages();
@@ -1412,12 +1404,6 @@ fn instanced_meshlets_preserve_lod_and_occlusion() {
     use zengine_render::GeometryMode::{Auto, Compute, MeshShader, Standard, VulkanDgc};
     use zengine_render::PipelineRendererKind::{Deferred, Forward};
     use zengine_scene::InstanceLod;
-    if !crate::common::alone_with(
-        "draw_list::instanced_meshlets_preserve_lod_and_occlusion",
-        &[("ZENGINE_MESHLETS", "auto".as_ref()), ("ZENGINE_DGC", "0".as_ref())],
-    ) {
-        return;
-    }
     let Some(mut r) = renderer() else { return };
     let mut db = AssetDatabase::new();
     let mut s = scene();
@@ -1517,18 +1503,13 @@ fn instanced_meshlets_preserve_lod_and_occlusion() {
 #[test]
 fn work_graph_lod_materials_and_current_depth() {
     use zengine_scene::InstanceLod;
-    if !crate::common::alone_with(
-        "draw_list::work_graph_lod_materials_and_current_depth",
-        &[("ZENGINE_MESHLETS", "graph".as_ref())],
-    ) {
-        return;
-    }
     let Some(mut r) = renderer() else { return };
     let mut db = AssetDatabase::new();
     let mut scene = scene();
     let mut vp = view(None, -1);
     vp.history = 91;
     vp.occlusion_culling = true;
+    vp.config.geometry_mode = zengine_render::GeometryMode::WorkGraph;
     vp.config.occlusion_min_triangles = 0;
     let mut rt = r.create_render_target(256, 256);
     // Two alternating LODs, 32 x 24 visible objects, the rest outside the frustum or past the last cutoff.

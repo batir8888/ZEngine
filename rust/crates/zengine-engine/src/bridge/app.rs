@@ -103,7 +103,6 @@ unsafe extern "C" fn runtime_state_op(op: i32, value: i32) -> i32 {
         }
         7 => {
             let on = value != 0;
-            e.fullscreen_request.set(i32::from(on));
             e.fullscreen_mode_request.set(if on { 1 } else { 3 });
             1
         }
@@ -111,7 +110,6 @@ unsafe extern "C" fn runtime_state_op(op: i32, value: i32) -> i32 {
         9 => {
             let mode = value.clamp(0, 3);
             e.fullscreen_mode_request.set(mode);
-            e.fullscreen_request.set(i32::from(mode == 0 || mode == 1));
             1
         }
         10 => e.cursor_visible.get(),

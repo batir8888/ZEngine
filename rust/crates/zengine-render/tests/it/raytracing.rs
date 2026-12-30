@@ -30,7 +30,7 @@ fn renderer() -> Option<Renderer> {
 /// A renderer on a device with ray queries; None (skipped) when the GPU or graphics API has none.
 fn rt_renderer() -> Option<Renderer> {
     let r = Renderer::headless().unwrap();
-    assert!(r.is_own_d3d12() || r.is_own_vulkan(), "the own backend");
+    assert!(r.is_d3d12() || r.is_vulkan(), "the own backend");
     if !r.ray_tracing() {
         eprintln!("SKIP: no ray queries on the own device ({})", r.description());
         return None;

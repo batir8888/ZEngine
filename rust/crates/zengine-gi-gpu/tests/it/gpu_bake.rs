@@ -293,14 +293,14 @@ fn a_tracer_that_fails_stops_the_job_with_error() {
 #[cfg(windows)]
 #[test]
 fn gpu_bake_uses_own_d3d12_by_default() {
-    if std::env::var("ZENGINE_OWN_BACKEND").as_deref() == Ok("vulkan") {
+    if std::env::var("ZENGINE_BACKEND").as_deref() == Ok("vulkan") {
         return;
     }
     let mut db = AssetDatabase::new();
     let s = room(&mut db);
     let scene = BakeScene::from_scene(&mut db, &s);
     let Some(gpu) = baker(&scene) else { return };
-    assert!(gpu.is_own_d3d12(), "GPU bake should use the own D3D12 backend on Windows by default");
+    assert!(gpu.is_d3d12(), "GPU bake should use the own D3D12 backend on Windows by default");
 }
 
 #[cfg(windows)]
@@ -315,7 +315,7 @@ fn vulkan_bake_matches_d3d12_on_windows() {
     let vk_debug = std::env::var_os("ZENGINE_VULKAN_DEBUG").is_some_and(|v| v == "1");
     let vk_ok = match GpuBaker::new_vulkan(&scene, vk_debug) {
         Ok(b) => {
-            assert!(b.is_own_vulkan());
+            assert!(b.is_vulkan());
             true
         }
         Err(e) => {

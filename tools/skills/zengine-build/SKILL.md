@@ -55,7 +55,7 @@ if ($LASTEXITCODE) { throw 'Build failed' }
 
 ### Проверка режима геометрии
 
-Проверь активный ассет через `project settings get renderPipeline --json`. Выбор **Geometry** сохраняется в `.rpipeline` и применяется к игровым камерам. По умолчанию действует Auto. Для чистого замера проверь, что в окружении запуска нет `ZENGINE_MESHLETS` и `ZENGINE_DGC`. Эти переменные переопределяют Auto в нативных тестах. Явный режим ассета имеет приоритет.
+Проверь активный ассет через `project settings get renderPipeline --json`. Выбор **Geometry** сохраняется в `.rpipeline` и применяется к игровым камерам. По умолчанию действует Auto.
 
 - Зафиксируй GPU, бэкенд, камеру, размер и порядок запусков. Сравни со Standard на крупном частично видимом меше и отдельно на партии мелких объектов. Проверь полное время кадра и p95.
 - В обычном Shaded без захвата Frame Debugger проверь `GPU.Meshlets.Compute`, `GPU.Meshlets.MeshShader` или `GPU.Meshlets.WorkGraph` внутри `GPU.ZPrepass`. Трек `GPU.Meshlets.Compute` не подтверждает DGC. На Vulkan проверь запись `Vulkan DGC: executed` в журнале. Выбор в инспекторе сам по себе не доказывает аппаратную поддержку.

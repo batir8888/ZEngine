@@ -1,7 +1,6 @@
 //! Port of tests/smoke_lighting.cpp: physically based shading (metallic / roughness) and shadows of directional,
 //! spot and point lights (every cube face of a point light).
 
-use serde_json::json;
 use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Material, Texture};
@@ -149,12 +148,6 @@ fn material_round_trip_and_legacy_conversion() {
     assert_eq!(back.metallic_roughness_map, "mr-ref");
     assert_eq!(back.occlusion_map, "ao-ref");
     assert!((back.occlusion_strength - 0.5).abs() < 1e-5);
-
-    // A material saved before physically based shading.
-    let old = Material::from_json(&json!({"shininess": 32.0}), "old");
-    assert!(old.metallic == 0.0 && old.roughness > 0.45 && old.roughness < 0.55, "roughness {}", old.roughness);
-    let sharp = Material::from_json(&json!({"shininess": 256.0}), "sharp");
-    assert!(sharp.roughness < old.roughness - 0.15, "{} vs {}", sharp.roughness, old.roughness);
 }
 
 #[test]

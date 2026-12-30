@@ -7,9 +7,9 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-pub use zengine_render_own::capture;
-pub use zengine_render_own::gpu;
-pub use zengine_render_own::pipeline;
+pub use zengine_render_core::capture;
+pub use zengine_render_core::gpu;
+pub use zengine_render_core::pipeline;
 #[doc(hidden)]
 pub use zengine_render_shaders::builtin_hlsl;
 pub use zengine_render_shaders::cb;
@@ -22,11 +22,11 @@ pub use zengine_render_shaders::dxil_reflect;
 pub use zengine_render_shaders::glsl;
 pub use zengine_render_shaders::passthrough;
 pub mod precompile;
-pub use zengine_render_own::raytracing;
-pub use zengine_render_own::renderdoc;
+pub use zengine_render_core::raytracing;
+pub use zengine_render_core::renderdoc;
 pub use zengine_render_shaders::program;
 pub mod renderer;
-pub use zengine_render_own::sprites;
+pub use zengine_render_core::sprites;
 pub use zengine_render_shaders::resources;
 pub use zengine_render_shaders::rhi;
 pub use zengine_render_shaders::shader;

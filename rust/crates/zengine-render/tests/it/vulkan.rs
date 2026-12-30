@@ -875,7 +875,7 @@ fn builds_ship_what_its_own_vulkan_compiles() {
         return;
     }
     let own = [
-        ("ZENGINE_OWN_BACKEND", "vulkan".as_ref()),
+        ("ZENGINE_BACKEND", "vulkan".as_ref()),
         ("ZENGINE_VULKAN_DEBUG", "1".as_ref()),
         ("ZENGINE_VULKAN_STRICT", "1".as_ref()),
     ];
@@ -937,8 +937,8 @@ fn the_renderer_draws_the_same_on_vulkan_and_d3d12() {
     zengine_scene::components::register_builtin_components();
     let mut vulkan = Renderer::headless_vulkan(true).unwrap();
     let mut d3d12 = Renderer::headless_d3d12(false).unwrap();
-    assert!(vulkan.is_own_vulkan() && !vulkan.is_own_d3d12() && vulkan.description().starts_with("Vulkan on "));
-    assert!(d3d12.is_own_d3d12() && !d3d12.is_own_vulkan());
+    assert!(vulkan.is_vulkan() && !vulkan.is_d3d12() && vulkan.description().starts_with("Vulkan on "));
+    assert!(d3d12.is_d3d12() && !d3d12.is_vulkan());
     const SIZE: u32 = 64;
     let cam = Vec3::new(0.0, 0.0, -8.0);
     let frame = |r: &mut Renderer, light: i32| {

@@ -377,21 +377,13 @@ pub fn cursor_lock(mode: i32) -> CursorLock {
 /// Cursor.visible / lockState / SetCursor). `last_cursor` is `(visible, lock, custom_version)` applied so far.
 fn apply_window_requests(window: &mut Window, engine: &Engine, last_cursor: &mut (i32, i32, u64)) {
     let mode_req = engine.fullscreen_mode_request.get();
-    let legacy_fs = engine.fullscreen_request.get();
     let [rw, rh] = engine.resolution_request.get();
     let refresh_hz = engine.refresh_rate_request.get().max(0) as u32;
-    if mode_req >= 0 || legacy_fs >= 0 || rw > 0 {
-        let mode = if mode_req >= 0 {
-            FullScreenMode::from_i32(mode_req)
-        } else if legacy_fs >= 0 {
-            if legacy_fs != 0 { FullScreenMode::FullScreenWindow } else { FullScreenMode::Windowed }
-        } else {
-            window.fullscreen_mode()
-        };
+    if mode_req >= 0 || rw > 0 {
+        let mode = if mode_req >= 0 { FullScreenMode::from_i32(mode_req) } else { window.fullscreen_mode() };
         let size = (rw > 0 && rh > 0).then_some((rw as u32, rh as u32));
         window.set_fullscreen_mode(mode, size, refresh_hz);
         engine.fullscreen_mode_request.set(-1);
-        engine.fullscreen_request.set(-1);
         engine.resolution_request.set([0, 0]);
         engine.refresh_rate_request.set(0);
     }

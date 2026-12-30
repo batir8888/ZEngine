@@ -1,8 +1,8 @@
 //! The renderer behind one face for every graphics backend (backlog G-1). Each method picks the backend's state;
-//! the methods themselves are documented on the backends (`renderer/own`).
+//! the methods themselves are documented on the backends (`renderer/core`).
 //!
 //! Windows renders on the engine's own D3D12 or Vulkan backend, Linux on its own Vulkan, web builds on its own
-//! WebGPU or WebGL 2 (one renderer built for each, `renderer/own`).
+//! WebGPU or WebGL 2 (one renderer built for each, `renderer/core`).
 //! Parts the backends share move up here as plain data when the second backend needs them, as the UI pass shares
 //! [`super::merge_ui_batches`] and the pipeline cache [`crate::program::RenderStates`].
 
@@ -55,10 +55,10 @@ enum Backend {
     #[cfg(windows)]
     D3d12(D3d12State),
     /// The same renderer on the engine's own Vulkan backend (backlog G-1, stage 2): asked for by
-    /// [`OWN_BACKEND_VAR`] while it is brought up.
+    /// [`BACKEND_VAR`] while it is brought up.
     #[cfg(not(target_os = "emscripten"))]
     Vulkan(VulkanState),
-    /// The same renderer on the engine's own WebGPU backend (web builds; [`Backend::Wgpu`] is the WebGL 2 fallback).
+    /// WebGPU backend (web builds; [`Backend::WebGl`] is the WebGL 2 fallback).
     #[cfg(target_os = "emscripten")]
     WebGpu(WebGpuState),
     /// The same renderer on the engine's own WebGL 2 backend (web builds where the page gets no WebGPU device).
@@ -66,14 +66,14 @@ enum Backend {
     WebGl(WebGlState),
 }
 
-/// `ZENGINE_OWN_BACKEND=vulkan` runs the renderer on the engine's own Vulkan backend instead of the platform's API
+/// `ZENGINE_BACKEND=vulkan` runs the renderer on the engine's own Vulkan backend instead of the platform's API
 /// (`ZENGINE_VULKAN_DEBUG=1` adds the validation layer).
 #[cfg(not(target_os = "emscripten"))]
-pub const OWN_BACKEND_VAR: &str = "ZENGINE_OWN_BACKEND";
+pub const BACKEND_VAR: &str = "ZENGINE_BACKEND";
 
 #[cfg(not(target_os = "emscripten"))]
 fn own_vulkan_asked() -> bool {
-    std::env::var(OWN_BACKEND_VAR).is_ok_and(|v| v.eq_ignore_ascii_case("vulkan"))
+    std::env::var(BACKEND_VAR).is_ok_and(|v| v.eq_ignore_ascii_case("vulkan"))
 }
 
 #[cfg(not(target_os = "emscripten"))]
@@ -135,7 +135,7 @@ impl Renderer {
     }
 
     /// The renderer of the first of the engine's own APIs in `order` that opens (empty: the platform's order);
-    /// [`OWN_BACKEND_VAR`] puts Vulkan first.
+    /// [`BACKEND_VAR`] puts Vulkan first.
     #[cfg(not(target_os = "emscripten"))]
     fn first_own(
         order: &[GraphicsApi],
@@ -183,7 +183,7 @@ impl Renderer {
     }
 
     /// Whether this renderer runs on the engine's own Vulkan backend.
-    pub fn is_own_vulkan(&self) -> bool {
+    pub fn is_vulkan(&self) -> bool {
         match &self.backend {
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(_) => true,
@@ -197,7 +197,7 @@ impl Renderer {
     }
 
     /// Whether this renderer runs on the engine's own D3D12 backend.
-    pub fn is_own_d3d12(&self) -> bool {
+    pub fn is_d3d12(&self) -> bool {
         match &self.backend {
             #[cfg(windows)]
             Backend::D3d12(_) => true,

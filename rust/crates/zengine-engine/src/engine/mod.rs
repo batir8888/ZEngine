@@ -213,8 +213,6 @@ pub struct Engine {
     pub target_frame_rate: Cell<f32>,
     /// 0 = off, > 0 = on.
     pub v_sync_count: Cell<i32>,
-    /// Player: -1 nothing, 0 windowed, 1 fullscreen (legacy bool request).
-    pub fullscreen_request: Cell<i32>,
     /// Player: current window presentation mode (0 ExclusiveFullScreen, 1 FullScreenWindow, 2 MaximizedWindow, 3 Windowed).
     pub fullscreen_mode: Cell<i32>,
     /// Player: -1 nothing, 0..=3 requested `FullScreenMode`.
@@ -317,7 +315,6 @@ impl Engine {
             batch_mode: Cell::new(false),
             target_frame_rate: Cell::new(-1.0),
             v_sync_count: Cell::new(1),
-            fullscreen_request: Cell::new(-1),
             fullscreen_mode: Cell::new(3),
             fullscreen_mode_request: Cell::new(-1),
             resolution_request: Cell::new([0, 0]),

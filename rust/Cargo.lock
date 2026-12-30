@@ -4656,8 +4656,8 @@ dependencies = [
  "zengine-gi-gpu",
  "zengine-math",
  "zengine-platform",
+ "zengine-render-core",
  "zengine-render-d3d12",
- "zengine-render-own",
  "zengine-render-shaders",
  "zengine-render-vulkan",
  "zengine-render-webgl",
@@ -4668,14 +4668,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "zengine-render-d3d12"
-version = "0.6.0"
-dependencies = [
- "zengine-render-own",
-]
-
-[[package]]
-name = "zengine-render-own"
+name = "zengine-render-core"
 version = "0.6.0"
 dependencies = [
  "bytemuck",
@@ -4697,6 +4690,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zengine-render-d3d12"
+version = "0.6.0"
+dependencies = [
+ "zengine-render-core",
+]
+
+[[package]]
 name = "zengine-render-shaders"
 version = "0.6.0"
 dependencies = [
@@ -4715,21 +4715,21 @@ dependencies = [
 name = "zengine-render-vulkan"
 version = "0.6.0"
 dependencies = [
- "zengine-render-own",
+ "zengine-render-core",
 ]
 
 [[package]]
 name = "zengine-render-webgl"
 version = "0.6.0"
 dependencies = [
- "zengine-render-own",
+ "zengine-render-core",
 ]
 
 [[package]]
 name = "zengine-render-webgpu"
 version = "0.6.0"
 dependencies = [
- "zengine-render-own",
+ "zengine-render-core",
 ]
 
 [[package]]

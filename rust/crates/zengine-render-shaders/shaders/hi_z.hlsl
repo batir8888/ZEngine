@@ -1,7 +1,7 @@
 // Single-pass multi-level depth pyramid builder (SPD, G-11.1): writes up to 6 mip levels per dispatch using
 // groupshared memory (2 dispatches for a 1024x512 11-mip pyramid instead of 11). Level sizes are powers of two.
 //
-// [[vk::binding]] keeps the bindings of wgpu's layouts (occlusion.rs); the registers fit the D3D12 root signature.
+// [[vk::binding]] matches the Vulkan/WebGPU descriptor layout (occlusion.rs); the registers fit the D3D12 root signature.
 
 cbuffer HiZParams : register(b0) { uint4 hiZParams; };
 Texture2D<float> depth : register(t0);

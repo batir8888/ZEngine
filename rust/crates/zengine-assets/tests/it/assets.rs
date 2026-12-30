@@ -341,9 +341,8 @@ fn materials_and_builtins() {
     assert_eq!(db.load_material("builtin:Checker").unwrap().albedo_map, "builtin:Checker");
     let soft = db.load_texture("builtin:Soft").unwrap();
     assert!(soft.rgba[3] == 0 && soft.rgba[(32 * 64 + 32) * 4 + 3] > 240);
-    // Legacy materials derive roughness from the Blinn-Phong exponent.
-    let legacy = Material::from_json(&serde_json::json!({"shininess": 30.0, "blendMode": "Cutout"}), "Old");
-    assert!((legacy.roughness - (2.0f32 / 32.0).sqrt().sqrt()).abs() < 1e-6 && legacy.blend_mode == 1);
+    let cutout = Material::from_json(&serde_json::json!({"roughness": 0.4, "blendMode": "Cutout"}), "Cutout");
+    assert!((cutout.roughness - 0.4).abs() < 1e-6 && cutout.blend_mode == 1);
     let m = Material { keywords: vec!["_EMISSION".into()], metallic: 0.5, ..Default::default() };
     assert_eq!(Material::from_json(&m.to_json(), ""), m);
     assert!(m.to_json().get("properties").is_none());

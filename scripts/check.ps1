@@ -131,11 +131,11 @@ try {
 
     if ($Vulkan) {
         Step "Render tests on Vulkan (validation strict)" {
-            $prevBackend = $env:ZENGINE_OWN_BACKEND
+            $prevBackend = $env:ZENGINE_BACKEND
             $prevDebug = $env:ZENGINE_VULKAN_DEBUG
             $prevVkStrict = $env:ZENGINE_VULKAN_STRICT
             try {
-                $env:ZENGINE_OWN_BACKEND = "vulkan"
+                $env:ZENGINE_BACKEND = "vulkan"
                 $env:ZENGINE_VULKAN_DEBUG = "1"
                 $env:ZENGINE_VULKAN_STRICT = "1"
                 if ($hasNextest) {
@@ -150,7 +150,7 @@ try {
                     if ($LASTEXITCODE -ne 0) { throw "Vulkan model tests failed" }
                 }
             } finally {
-                $env:ZENGINE_OWN_BACKEND = $prevBackend
+                $env:ZENGINE_BACKEND = $prevBackend
                 $env:ZENGINE_VULKAN_DEBUG = $prevDebug
                 $env:ZENGINE_VULKAN_STRICT = $prevVkStrict
             }

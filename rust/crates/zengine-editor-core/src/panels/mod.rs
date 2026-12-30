@@ -1,8 +1,7 @@
-//! The editor's panels, windows and tools: one module per C++ source file of `editor/src`.
+//! The editor's panels, windows and tools.
 //!
 //! Each module owns a `State` struct (held by `EditorApp` in a field named after the module) and adds its entry
-//! points to `EditorApp` in `impl EditorApp` blocks. Until a module is ported its entry points are stubs: windows
-//! show a placeholder, queries return neutral values. The module docs list the C++ functions and members to port.
+//! points to `EditorApp` in `impl EditorApp` blocks.
 
 pub mod animation_editor;
 pub mod asset_tools_uitk;

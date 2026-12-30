@@ -1135,7 +1135,7 @@ fn the_renderer_presents_to_a_window_on_its_own_d3d12() {
             return;
         }
     };
-    assert!(r.is_own_d3d12(), "{}", r.description());
+    assert!(r.is_d3d12(), "{}", r.description());
     assert_eq!((r.backbuffer().width, r.backbuffer().height), (96, 64));
     for frame in 0..6 {
         if frame == 3 {
@@ -1179,9 +1179,9 @@ fn a_window_renders_on_the_first_api_of_the_list() {
         eprintln!("Opening renderer for {order:?}");
         let mut r = Renderer::for_window(order, &window).expect("the own backend");
         if order.first() == Some(&GraphicsApi::Vulkan) && vulkan {
-            assert!(r.is_own_vulkan() && r.description().starts_with("Vulkan on "), "{}", r.description());
+            assert!(r.is_vulkan() && r.description().starts_with("Vulkan on "), "{}", r.description());
         } else {
-            assert!(r.is_own_d3d12() && r.description().starts_with("Direct3D 12 on "), "{}", r.description());
+            assert!(r.is_d3d12() && r.description().starts_with("Direct3D 12 on "), "{}", r.description());
         }
         for _ in 0..3 {
             r.begin_backbuffer([0.2, 0.3, 0.4, 1.0]);
@@ -1199,12 +1199,12 @@ fn runs_without_a_window_render_on_the_own_d3d12() {
     if !alone("d3d12::runs_without_a_window_render_on_the_own_d3d12") {
         return;
     }
-    assert!(Renderer::headless_for(&[GraphicsApi::D3D12, GraphicsApi::Vulkan]).expect("own").is_own_d3d12());
+    assert!(Renderer::headless_for(&[GraphicsApi::D3D12, GraphicsApi::Vulkan]).expect("own").is_d3d12());
     if zengine_render::vulkan::Device::new(false).is_ok() {
-        assert!(Renderer::headless_for(&[GraphicsApi::Vulkan, GraphicsApi::D3D12]).expect("own").is_own_vulkan());
+        assert!(Renderer::headless_for(&[GraphicsApi::Vulkan, GraphicsApi::D3D12]).expect("own").is_vulkan());
     }
-    assert!(Renderer::headless_for(&[]).expect("own").is_own_d3d12());
-    assert!(Renderer::headless().expect("own").is_own_d3d12());
+    assert!(Renderer::headless_for(&[]).expect("own").is_d3d12());
+    assert!(Renderer::headless().expect("own").is_d3d12());
 }
 
 /// `WGPU_BACKEND` no longer takes Windows to wgpu, which the builds of the engine do not carry a backend of.
@@ -1215,8 +1215,8 @@ fn wgpu_backend_is_ignored_on_windows() {
         alone_with(test, &[("WGPU_BACKEND", "dx12".as_ref())]);
         return;
     }
-    assert!(Renderer::headless_for(&[GraphicsApi::D3D12]).expect("own").is_own_d3d12());
-    assert!(Renderer::headless().expect("own").is_own_d3d12());
+    assert!(Renderer::headless_for(&[GraphicsApi::D3D12]).expect("own").is_d3d12());
+    assert!(Renderer::headless().expect("own").is_d3d12());
 }
 
 /// Without a compiler or a build's DXIL there are no shaders, and the error says where to get them.
@@ -1234,12 +1234,11 @@ fn without_shaders_the_error_says_where_to_get_them() {
     assert!(e.contains("fetch-dxc"), "{e}");
 }
 
-/// Saved settings: `d3d12` is the own backend now, wherever the list was saved, and so is its name of the time when
-/// wgpu had `d3d12`.
+/// Saved settings: `d3d12` and `vulkan` map cleanly to their GraphicsApi keys.
 #[test]
 fn the_keys_of_the_graphics_apis_keep_their_meaning() {
     assert_eq!(GraphicsApi::from_key("d3d12"), Some(GraphicsApi::D3D12));
-    assert_eq!(GraphicsApi::from_key("d3d12-own"), Some(GraphicsApi::D3D12));
+    assert_eq!(GraphicsApi::from_key("d3d12-own"), None);
     assert_eq!(GraphicsApi::D3D12.key(), "d3d12");
     assert_eq!(GraphicsApi::supported(), [GraphicsApi::D3D12, GraphicsApi::Vulkan]);
     assert_eq!(GraphicsApi::from_key("vulkan"), Some(GraphicsApi::Vulkan));

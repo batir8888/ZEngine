@@ -35,8 +35,7 @@
 //! | [`platform`] | EditorPlatform.h, EditorUtil.h/.cpp | user folders, shell, trash, relaunch, dialogs |
 //! | [`undo`] | `UndoStack` of EditorApp.h | snapshot undo / redo |
 //!
-//! Panels ([`panels`], one module per C++ file; stubs until ported, see each module's docs for the C++ functions
-//! and members to port): `panels` (Panels.cpp), `scene_view`, `inspector_uitk`, `hierarchy_uitk`, `project_uitk`,
+//! Panels ([`panels`]): `panels`, `scene_view`, `inspector_uitk`, `hierarchy_uitk`, `project_uitk`,
 //! `console_uitk`, `animation_editor`, `timeline_window`, `timeline_uitk`, `shader_graph_window`,
 //! `shader_editor`, `tile_palette_window`, `ui_builder_window`, `ui_debugger_window`, `dev_tools_uitk`,
 //! `diagnostics_uitk`, `settings_uitk`, `dialogs_uitk`, `asset_tools_uitk`, `overlays_uitk`, `views_uitk`,
@@ -75,10 +74,8 @@
 //!   `app.shortcut_text(id)`.
 //! - **Automation.** Panel-specific `--test-script` commands go to the module's `*_test_command(&mut self, c)`
 //!   hook (called by `EditorApp::panel_test_command`).
-//! - **Between panel modules.** Functions one panel module calls in another (the Inspector calling
-//!   `draw_tilemap_inspector`, the Project window calling `create_shader_graph_asset`, the Scene view calling
-//!   `tilemap_scene_tool` ...) already exist as stubs with their final signatures in the owning module ("Entry
-//!   points other modules call"), so modules can be ported independently. Shared form helpers:
+//! - **Between panel modules.** Cross-panel entry points (`draw_tilemap_inspector`, `create_shader_graph_asset`,
+//!   `tilemap_scene_tool` ...) are dispatched through [`hooks`]. Shared form helpers:
 //!   `app.asset_field(form, ...)`, `app.scene_object_field(form, ...)` (`panels::settings_uitk`).
 //!
 //! # Deviations from the C++ editor

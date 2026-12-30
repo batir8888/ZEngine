@@ -406,12 +406,12 @@ pub struct GpuBaker {
 
 impl GpuBaker {
     /// Uploads `scene`; an error when there is no GPU that can do it. On Windows uses the engine's own D3D12 backend
-    /// by default (`ZENGINE_D3D12_DEBUG=1` adds the debug layer), or Vulkan when `ZENGINE_OWN_BACKEND=vulkan`
+    /// by default (`ZENGINE_D3D12_DEBUG=1` adds the debug layer), or Vulkan when `ZENGINE_BACKEND=vulkan`
     /// (`ZENGINE_VULKAN_DEBUG=1`). Elsewhere uses Vulkan.
     pub fn new(scene: &BakeScene) -> Result<GpuBaker, String> {
         #[cfg(windows)]
         {
-            if std::env::var("ZENGINE_OWN_BACKEND").as_deref() == Ok("vulkan") {
+            if std::env::var("ZENGINE_BACKEND").as_deref() == Ok("vulkan") {
                 return Self::new_vulkan(scene, std::env::var_os("ZENGINE_VULKAN_DEBUG").is_some_and(|v| v == "1"));
             }
             Self::new_d3d12(scene, std::env::var_os("ZENGINE_D3D12_DEBUG").is_some_and(|v| v == "1"))
@@ -473,7 +473,7 @@ impl GpuBaker {
     }
 
     /// Whether the baker runs on the engine's own D3D12 backend.
-    pub fn is_own_d3d12(&self) -> bool {
+    pub fn is_d3d12(&self) -> bool {
         #[cfg(windows)]
         {
             matches!(self.backend, Backend::D3d12(_))
@@ -485,7 +485,7 @@ impl GpuBaker {
     }
 
     /// Whether the baker runs on the engine's own Vulkan backend.
-    pub fn is_own_vulkan(&self) -> bool {
+    pub fn is_vulkan(&self) -> bool {
         matches!(self.backend, Backend::Vulkan(_))
     }
 

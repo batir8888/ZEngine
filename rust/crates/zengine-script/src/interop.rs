@@ -525,7 +525,7 @@ pub struct ManagedApi {
     /// did not fit). Commands: list, start, step, cancel, report.
     pub test_command: Option<unsafe extern "C" fn(json: Str, reply: Buf, reply_cap: i32) -> i32>,
 
-    /// Generic JSON commands (typeInfo, runtimeInit, editorInit); returns the reply length.
+    /// Generic JSON commands (typeInfo, runtimeInit, lifecycle, ...); returns the reply length.
     pub call: Option<unsafe extern "C" fn(json: Str, reply: Buf, reply_cap: i32) -> i32>,
 
     /// Per-frame work of the managed runtime without a JSON round trip: phase 0 = input actions (before Update),

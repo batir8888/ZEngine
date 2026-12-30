@@ -31,7 +31,7 @@ zengine-tilemap = { path = "crates/zengine-tilemap" }
 zengine-engine = { path = "crates/zengine-engine" }
 zengine-render = { path = "crates/zengine-render" }
 zengine-render-shaders = { path = "crates/zengine-render-shaders" }
-zengine-render-own = { path = "crates/zengine-render-own" }
+zengine-render-core = { path = "crates/zengine-render-core" }
 zengine-render-d3d12 = { path = "crates/zengine-render-d3d12" }
 zengine-render-vulkan = { path = "crates/zengine-render-vulkan" }
 zengine-render-webgpu = { path = "crates/zengine-render-webgpu" }
