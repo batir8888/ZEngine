@@ -231,19 +231,9 @@
     }
   }
 
-  // glow (wgpu's GL layer) links wasm-bindgen, whose imports come from modules of its own; on Emscripten they are
-  // never called, so they only need to exist.
-  function wasmBindgenStubs() {
-    return new Proxy({}, {
-      get: (_, name) => () => { throw new Error(`wasm-bindgen import called in a web build: ${String(name)}`); },
-    });
-  }
-
   var Module = {
     canvas,
     instantiateWasm(imports, receive) {
-      imports.__wbindgen_placeholder__ = wasmBindgenStubs();
-      imports.__wbindgen_externref_xform__ = wasmBindgenStubs();
       WebAssembly.instantiateStreaming(fetchWasm('zengine_player.wasm'), imports)
         .then((r) => receive(r.instance, r.module))
         .catch((e) => fail(`Could not start the engine: ${e.message}`));

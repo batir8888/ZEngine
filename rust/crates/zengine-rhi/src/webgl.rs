@@ -1,5 +1,5 @@
-//! The engine's own WebGL 2 backend (backlog G-1): web builds where the browser gives the page no WebGPU device, with
-//! the same interface as `webgpu.rs`, on glow over Emscripten's OpenGL ES 3.0 (the page canvas's WebGL 2 context):
+//! WebGL 2 backend: web builds where the browser gives the page no WebGPU device, with the same interface as
+//! `webgpu.rs`, directly over Emscripten's OpenGL ES 3.0 (`webgl/gl.rs`, the page canvas's WebGL 2 context):
 //! command lists, textures with views, samplers, uploads, clears, read-back and draws of programs linked from the
 //! GLSL ES 3.00 the build made of every stage ([`crate::glsl`]), and the canvas as a swap chain. No compute: the
 //! renderer runs in its mode without compute ([`crate::program::set_no_compute`]).
@@ -22,13 +22,14 @@
 //! copied into is read with `getBufferSubData` once the list is done ([`Device::read_buffer_now`]).
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int};
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use glow::HasContext;
+mod gl;
+use self::gl as glow;
 use smallvec::SmallVec;
 
 use crate::dxc::MAX_CB_SLOTS;
@@ -90,13 +91,10 @@ unsafe extern "C" {
     fn emscripten_webgl_create_context(target: *const c_char, attributes: *const ContextAttributes) -> isize;
     fn emscripten_webgl_make_context_current(context: isize) -> c_int;
     fn emscripten_webgl_enable_extension(context: isize, extension: *const c_char) -> bool;
-    fn emscripten_webgl_get_proc_address(name: *const c_char) -> *mut c_void;
     fn emscripten_webgl_get_drawing_buffer_size(context: isize, width: *mut c_int, height: *mut c_int) -> c_int;
     fn emscripten_run_script_int(script: *const c_char) -> c_int;
     fn emscripten_run_script_string(script: *const c_char) -> *const c_char;
-    /// Emscripten implements it but leaves it out of `emscripten_webgl_get_proc_address`.
-    fn glGetBufferSubData(target: u32, offset: isize, size: isize, data: *mut c_void);
-    /// `EXT_polygon_offset_clamp` (glow has no call for it).
+    /// `EXT_polygon_offset_clamp`.
     fn glPolygonOffsetClampEXT(factor: f32, units: f32, clamp: f32);
 }
 
@@ -800,13 +798,7 @@ impl Device {
                 .filter(|&(_, on)| on)
                 .fold(0, |families, (bit, _)| families | bit),
             );
-            let gl = glow::Context::from_loader_function_cstr(|name| {
-                let p = emscripten_webgl_get_proc_address(name.as_ptr()) as *const c_void;
-                match (p.is_null(), name.to_bytes()) {
-                    (true, b"glGetBufferSubData") => glGetBufferSubData as *const () as *const c_void,
-                    _ => p,
-                }
-            });
+            let gl = glow::Context::new();
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
             gl.enable(glow::SCISSOR_TEST);

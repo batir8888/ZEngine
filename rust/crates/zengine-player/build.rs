@@ -5,10 +5,6 @@
 //! frames, and the runtime functions the page's loader uses to unpack the game into the virtual file system (`FS`)
 //! before `main` runs.
 //!
-//! glow (the WebGL 2 backend's GL layer) links wasm-bindgen on every wasm32 target, but on Emscripten it calls the GL
-//! functions directly and never reaches wasm-bindgen's intrinsics: those stay undefined (a warning at link time; a call
-//! would abort with the symbol's name).
-//!
 //! The link runs Binaryen's wasm-opt (`-O2`: 18% smaller than rustc's code alone) and passes 64-bit integers to
 //! JavaScript as BigInt (`WASM_BIGINT`).
 //!
@@ -47,7 +43,6 @@ fn main() {
         "-sSTACK_SIZE=8388608",
         environment,
         "-sFORCE_FILESYSTEM=1",
-        "-sERROR_ON_UNDEFINED_SYMBOLS=0",
         "-sWASM_BIGINT=1",
         "-msimd128",
         "-O2",

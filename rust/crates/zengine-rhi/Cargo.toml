@@ -26,10 +26,7 @@ windows-core.workspace = true
 ash = "0.38"
 raw-window-handle = "0.6"
 
-# The engine's own WebGL 2 backend of web builds (webgl.rs; WebGPU goes through emdawnwebgpu, webgpu.rs).
 [target.'cfg(target_os = "emscripten")'.dependencies]
-glow = "0.17"
-
 zengine-assets.workspace = true
 
 [dev-dependencies]

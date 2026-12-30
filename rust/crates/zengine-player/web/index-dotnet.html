@@ -250,25 +250,6 @@
     }
   }
 
-  // glow (wgpu's GL layer) links wasm-bindgen, whose imports come from modules of its own; on Emscripten they are
-  // never called, so they only need to exist. The .NET loader instantiates the module, so its imports get them here.
-  function wasmBindgenStubs() {
-    return new Proxy({}, {
-      get: (_, name) => () => { throw new Error(`wasm-bindgen import called in a web build: ${String(name)}`); },
-    });
-  }
-  function withStubs(imports) {
-    if (imports && typeof imports === 'object' && 'env' in imports) {
-      imports.__wbindgen_placeholder__ ??= wasmBindgenStubs();
-      imports.__wbindgen_externref_xform__ ??= wasmBindgenStubs();
-    }
-    return imports;
-  }
-  const instantiate = WebAssembly.instantiate;
-  const instantiateStreaming = WebAssembly.instantiateStreaming;
-  WebAssembly.instantiate = (source, imports) => instantiate(source, withStubs(imports));
-  WebAssembly.instantiateStreaming = (source, imports) => instantiateStreaming(source, withStubs(imports));
-
   // In multithreaded .NET WASM, each worker grows its own WebAssembly.Table for Mono's jiterpreter (traces, jit-call
   // thunks, interp-entry wrappers), while the browser's main thread does not because .NET assumes managed code never
   // runs there. Since the engine ticks C# scripts on the main thread, grow and populate the main thread's table to
