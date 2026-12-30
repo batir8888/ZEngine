@@ -17,13 +17,19 @@ enum Command {
 /// Deferred command stream supporting placeholder entities (`index < 0`) resolved during [`EntityCommandBuffer::playback`].
 /// Variable-length payloads (`types` and raw component bytes) are packed into contiguous arenas to avoid per-command
 /// heap allocations.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct EntityCommandBuffer {
     commands: Vec<Command>,
     types_arena: Vec<i32>,
     bytes_arena: Vec<u8>,
     created_scratch: Vec<Entity>,
     next_placeholder: i32,
+}
+
+impl Default for EntityCommandBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EntityCommandBuffer {
@@ -102,16 +108,22 @@ impl EntityCommandBuffer {
             }
         };
 
+        let mut last_create: Option<(&[i32], i32)> = None;
         for &cmd in &self.commands {
             match cmd {
                 Command::Create { placeholder_index, types_off, types_len } => {
                     let types = &self.types_arena[types_off as usize..(types_off + types_len) as usize];
-                    let e = world.create_entity(types);
-                    let slot = (-placeholder_index - 1) as usize;
-                    if self.created_scratch.len() <= slot {
-                        self.created_scratch.resize(slot + 1, Entity::NULL);
-                    }
-                    self.created_scratch[slot] = e;
+                    let arch = match last_create {
+                        Some((last, arch)) if last == types => arch,
+                        _ => {
+                            let arch = world.create_archetype_from_types(types);
+                            last_create = Some((types, arch));
+                            arch
+                        }
+                    };
+                    let e = world.create_entity_in_archetype(arch);
+                    debug_assert_eq!(self.created_scratch.len(), (-placeholder_index - 1) as usize);
+                    self.created_scratch.push(e);
                 }
                 Command::Destroy(e) => {
                     let target = resolve(e, &self.created_scratch);

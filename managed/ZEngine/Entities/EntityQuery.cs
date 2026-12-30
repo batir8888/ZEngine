@@ -41,6 +41,29 @@ namespace ZEngine.Entities
         internal readonly List<Archetype> Matching = new();
         internal EnabledFilter Enabled;             // per entity, when the query involves enableable components
         readonly bool _includeDisabled, _includePrefab;
+        volatile int _countVersion = -1;
+        int _entities, _chunks;
+
+        // A structural edit can change the number of rows without adding or removing a chunk.
+        // Query wrappers share this count, but never filtered results or enable bits.
+        internal (int Entities, int Chunks) Counts(int version)
+        {
+            if (_countVersion != version)
+            {
+                // Multiple readers may miss together after a structural change. Finish both
+                // sums locally and publish the version last, so no reader sees partial counts.
+                int entities = 0, chunks = 0;
+                foreach (Archetype a in Matching)
+                {
+                    entities += a.EntityCount;
+                    chunks += a.ChunkCount;
+                }
+                _entities = entities;
+                _chunks = chunks;
+                _countVersion = version;
+            }
+            return (_entities, _chunks);
+        }
 
         internal EntityQueryData(int[] all, int[] any, int[] none, int[] present, int[] disabledTypes, int[] absent, int[] reads, int[] writes, EntityQueryOptions options)
         {
@@ -426,10 +449,17 @@ namespace ZEngine.Entities
             foreach (int t in _data.Writes) _manager._deps.CompleteRead(t);
         }
 
+        bool Plain => !_data.Enabled.Active && !HasFilter();
+
         public int CalculateEntityCount()
         {
+            if (Plain) return _data.Counts(_manager.StructuralVersion).Entities;
+            return Count(Chunks());
+        }
+
+        static int Count(ChunkIterator it)
+        {
             int n = 0;
-            ChunkIterator it = Chunks();
             while (it.Next(out _)) n += it.EntityCount;
             return n;
         }
@@ -437,30 +467,33 @@ namespace ZEngine.Entities
         // Without change and shared component filters (enableable components still count).
         public int CalculateEntityCountWithoutFiltering()
         {
-            if (_data.Enabled.Active) return new EntityQuery(_manager, _data, null).CalculateEntityCount();
-            int n = 0;
-            foreach (Archetype a in _data.Matching) n += a.EntityCount;
-            return n;
+            if (!_data.Enabled.Active) return _data.Counts(_manager.StructuralVersion).Entities;
+            CompleteBitWriters();
+            return Count(new ChunkIterator(_data, default));
         }
 
         // All the chunks of the matching archetypes: the range of IJobChunk's unfilteredChunkIndex.
-        public int CalculateChunkCountWithoutFiltering()
-        {
-            int n = 0;
-            foreach (Archetype a in _data.Matching) n += a.ChunkCount;
-            return n;
-        }
+        public int CalculateChunkCountWithoutFiltering() => _data.Counts(_manager.StructuralVersion).Chunks;
 
         public int CalculateChunkCount()
         {
+            if (Plain) return CalculateChunkCountWithoutFiltering();
             int n = 0;
             ChunkIterator it = Chunks();
             while (it.Next(out _)) n++;
             return n;
         }
 
-        public bool IsEmpty => CalculateEntityCount() == 0;
-        public bool IsEmptyIgnoreFilter => CalculateEntityCountWithoutFiltering() == 0;
+        public bool IsEmpty => Plain ? _data.Counts(_manager.StructuralVersion).Entities == 0 : !Chunks().Next(out _);
+        public bool IsEmptyIgnoreFilter
+        {
+            get
+            {
+                if (!_data.Enabled.Active) return _data.Counts(_manager.StructuralVersion).Entities == 0;
+                CompleteBitWriters();
+                return !new ChunkIterator(_data, default).Next(out _);
+            }
+        }
 
         // Whether the entity matches (change and shared component filters aside; enableable components count).
         public bool Matches(Entity entity)

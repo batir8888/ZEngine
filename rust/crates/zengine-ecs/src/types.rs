@@ -78,6 +78,9 @@ impl LocalTransform {
 
     #[inline]
     pub fn to_matrix(self) -> Mat4 {
+        if self.scale == 1.0 && self.rotation == Quat::IDENTITY {
+            return Mat4::from_translation(self.position);
+        }
         Mat4::trs(self.position, self.rotation, Vec3::new(self.scale, self.scale, self.scale))
     }
 }
@@ -232,8 +235,13 @@ impl TypeRegistry {
             index: idx,
             name: name.to_owned(),
             kind,
-            size_in_chunk: size_in_chunk.max(0),
-            element_size: element_size.max(0),
+            // Buffer columns always contain native headers, regardless of the script's element layout.
+            size_in_chunk: if kind == ComponentKind::Buffer {
+                size_of::<crate::chunk::BufferHeader>() as i32
+            } else {
+                size_in_chunk.max(0)
+            },
+            element_size: if kind == ComponentKind::Buffer { element_size.max(0) } else { 0 },
             align: align.max(1),
             enableable,
         });

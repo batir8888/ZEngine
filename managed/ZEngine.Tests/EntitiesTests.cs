@@ -21,6 +21,122 @@ public sealed class EntitiesTests
     }
 
     struct FrozenTag : IComponentData { }
+    struct Active : IComponentData, IEnableableComponent { }
+    struct Group : ISharedComponentData { public int Id; }
+    unsafe struct LargeA : IComponentData { public fixed byte Data[4096]; }
+    unsafe struct LargeB : IComponentData { public fixed byte Data[4096]; }
+    unsafe struct LargeC : IComponentData { public fixed byte Data[4096]; }
+    unsafe struct LargeD : IComponentData { public fixed byte Data[4096]; }
+
+    [Fact]
+    public void OversizedArchetypesCannotWritePastTheEndOfAChunk()
+    {
+        using var world = new World("Oversize");
+        var em = world.EntityManager;
+        Assert.Throws<ArgumentException>(() => em.CreateArchetype(typeof(LargeA), typeof(LargeB), typeof(LargeC), typeof(LargeD)));
+        var valid = em.CreateEntity(typeof(LargeA), typeof(LargeB), typeof(LargeC));
+        Assert.True(em.Exists(valid));
+    }
+
+    [Fact]
+    public void QueryCountsRespectStructureSharedFiltersAndEnabledBitsWithoutAllocation()
+    {
+        using var world = new World("Counts");
+        var em = world.EntityManager;
+        var all = em.CreateEntityQuery(typeof(Position));
+        var enabled = em.CreateEntityQuery(typeof(Position), typeof(Active));
+        var shared = em.CreateEntityQuery(typeof(Position), typeof(Group));
+        Assert.True(all.IsEmpty);
+        var a = em.CreateArchetype(typeof(Position), typeof(Active), typeof(Group));
+        var first = em.CreateEntity(a);
+        Assert.Equal(1, all.CalculateEntityCount());
+        var second = em.CreateEntity(a);
+        Assert.Equal(2, all.CalculateEntityCount());
+        Assert.Equal(1, all.CalculateChunkCount());
+        em.SetSharedComponent(second, new Group { Id = 7 });
+        Assert.Equal(2, all.CalculateChunkCount());
+        shared.SetSharedComponentFilter(new Group { Id = 7 });
+        Assert.Equal(1, shared.CalculateEntityCount());
+        Assert.Equal(2, shared.CalculateEntityCountWithoutFiltering());
+        Assert.Equal(1, shared.CalculateChunkCount());
+        em.SetComponentEnabled<Active>(first, false);
+        em.SetComponentEnabled<Active>(second, false);
+        Assert.True(enabled.IsEmptyIgnoreFilter);
+        Assert.True(enabled.IsEmpty);
+        em.SetComponentEnabled<Active>(second, true);
+        Assert.False(enabled.IsEmpty);
+        Assert.Equal(1, enabled.CalculateEntityCountWithoutFiltering());
+        int total = 0;
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 128; i++) total += all.CalculateEntityCount() + enabled.CalculateEntityCountWithoutFiltering();
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - start);
+        Assert.Equal(384, total);
+        em.DestroyEntity(second);
+        Assert.True(shared.IsEmpty);
+        Assert.False(shared.IsEmptyIgnoreFilter);
+        Assert.Equal(1, all.CalculateEntityCount());
+        Assert.Equal(1, all.CalculateChunkCount());
+    }
+
+    [Fact]
+    public void QueryCountsCanBeReadConcurrentlyAfterStructuralChanges()
+    {
+        using var world = new World("Parallel counts");
+        var em = world.EntityManager;
+        var a = em.CreateArchetype(typeof(Position), typeof(Group));
+        var first = em.CreateEntityQuery(typeof(Position));
+        var second = em.CreateEntityQuery(typeof(Position));
+        for (int i = 1; i <= 64; i++)
+        {
+            em.SetSharedComponent(em.CreateEntity(a), new Group { Id = i });
+            System.Threading.Tasks.Parallel.For(0, 16, worker =>
+            {
+                var query = (worker & 1) == 0 ? first : second;
+                Assert.Equal(i, query.CalculateEntityCount());
+                Assert.Equal(i, query.CalculateChunkCount());
+            });
+        }
+    }
+
+    [Fact]
+    public void SiblingsFollowPreviouslyUnusedRootsAndParentsWithoutWorldMatrices()
+    {
+        using var world = new World("Siblings");
+        var em = world.EntityManager;
+        var state = world.GetSystemState(world.CreateSystem<LocalToWorldSystem>());
+        var a = em.CreateEntity(typeof(LocalTransform), typeof(LocalToWorld));
+        var b = em.CreateEntity(typeof(LocalTransform));
+        em.SetComponentData(a, LocalTransform.FromPosition(1, 0, 0));
+        em.SetComponentData(b, LocalTransform.FromPosition(20, 0, 0));
+        var children = new Entity[350];
+        var arch = em.CreateArchetype(typeof(LocalTransform), typeof(LocalToWorld), typeof(Parent));
+        for (int i = 0; i < children.Length; i++)
+        {
+            children[i] = em.CreateEntity(arch);
+            em.SetComponentData(children[i], LocalTransform.FromPosition(i, 0, 0));
+            em.SetComponentData(children[i], new Parent { Value = a });
+        }
+        void Step()
+        {
+            world.UpdateSystem(state);
+            state.CompleteDependency();
+            em.BumpGlobalSystemVersion();
+        }
+        Step();
+        em.SetComponentData(children[1], new Parent { Value = b });
+        Step();
+        Assert.Equal(21, em.GetComponentData<LocalToWorld>(children[1]).Position.x);
+        em.SetComponentData(children[1], new Parent { Value = a });
+        Step();
+        em.SetComponentData(b, LocalTransform.FromPosition(50, 0, 0));
+        Step();
+        foreach (var e in children) em.SetComponentData(e, new Parent { Value = b });
+        Step();
+        for (int i = 0; i < children.Length; i++) Assert.Equal(50 + i, em.GetComponentData<LocalToWorld>(children[i]).Position.x);
+        em.DestroyEntity(b);
+        Step();
+        Assert.Equal(349, em.GetComponentData<LocalToWorld>(children[^1]).Position.x);
+    }
 
     [Fact]
     public void DeepHierarchySkipsIdleWritesAndFollowsParentChanges()

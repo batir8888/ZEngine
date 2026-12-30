@@ -1750,17 +1750,14 @@ unsafe extern "C" fn render_instances(refs: *const u8, batches: *const i32, coun
         let infos =
             if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(batches.cast::<[i32; 4]>(), count) } };
         let total: usize = infos.iter().map(|b| b[0].max(0) as usize).sum();
-        let all = if total == 0 {
-            &[][..]
-        } else {
-            unsafe { std::slice::from_raw_parts(matrices.cast::<[[f32; 4]; 4]>(), total) }
-        };
+        let all =
+            if total == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(matrices.cast::<Mat4>(), total) } };
         let mut text = refs;
         let mut next = || {
             // SAFETY: see above.
             let s = unsafe { std::ffi::CStr::from_ptr(text.cast()) };
             text = unsafe { text.add(s.to_bytes().len() + 1) };
-            s.to_string_lossy().into_owned()
+            s.to_string_lossy()
         };
         let mut s = e.scene().borrow_mut();
         // The same batches with other matrices: only the moved chunks change (the renderer keeps the rest).
@@ -1782,6 +1779,11 @@ unsafe extern "C" fn render_instances(refs: *const u8, batches: *const i32, coun
                 && old.layer == b[1]
                 && old.cast_shadows == (b[2] & 1 != 0)
                 && old.receive_shadows == (b[2] & 2 != 0)
+                && old.tints.is_empty()
+                && old.lods.is_empty()
+                && old.shadow_proxy_mesh.is_empty()
+                && old.shadow_distance == 0.
+                && old.shadow_lod_bias == 0
                 && old.mesh.as_bytes() == mesh.to_bytes()
                 && old.material.as_bytes() == material.to_bytes();
         }
@@ -1789,39 +1791,32 @@ unsafe extern "C" fn render_instances(refs: *const u8, batches: *const i32, coun
             let mut at = 0;
             for (k, b) in infos.iter().enumerate() {
                 let n = b[0].max(0) as usize;
-                // SAFETY: matrices are plain [[f32; 4]; 4].
-                let matrices = unsafe { std::slice::from_raw_parts(all[at..].as_ptr().cast::<Mat4>(), n) };
-                s.move_instances(k, 0, matrices);
+                s.move_instances(k, 0, &all[at..at + n]);
                 at += n;
             }
             return;
         }
-        // The previous batches' matrix buffers are reused: fresh large allocations each frame cost page faults.
-        let mut spare: Vec<Vec<Mat4>> = s.set_instances(Vec::new()).into_iter().map(|b| b.matrices).collect();
-        let mut out = Vec::with_capacity(count);
-        let mut at = 0;
-        for b in infos {
-            let n = b[0].max(0) as usize;
-            let (mesh, material) = (next(), next());
-            let mut matrices = spare.pop().unwrap_or_default();
-            matrices.clear();
-            matrices.extend(all[at..at + n].iter().map(|&m| Mat4 { m }));
-            out.push(InstanceBatch {
-                mesh,
-                material,
-                matrices,
-                tints: Vec::new(),
-                lods: Vec::new(),
-                layer: b[1],
-                cast_shadows: b[2] & 1 != 0,
-                receive_shadows: b[2] & 2 != 0,
-                shadow_distance: 0.0,
-                shadow_lod_bias: 0,
-                shadow_proxy_mesh: String::new(),
-            });
-            at += n;
-        }
-        s.set_instances(out);
+        // Keep batches in place. Their strings, matrices and the scene's per-chunk stamps retain capacity.
+        s.rebuild_instances(|out| {
+            out.resize_with(count, InstanceBatch::default);
+            let mut at = 0;
+            for (dst, b) in out.iter_mut().zip(infos) {
+                let n = b[0].max(0) as usize;
+                next().as_ref().clone_into(&mut dst.mesh);
+                next().as_ref().clone_into(&mut dst.material);
+                dst.matrices.clear();
+                dst.matrices.extend_from_slice(&all[at..at + n]);
+                dst.tints.clear();
+                dst.lods.clear();
+                dst.layer = b[1];
+                dst.cast_shadows = b[2] & 1 != 0;
+                dst.receive_shadows = b[2] & 2 != 0;
+                dst.shadow_distance = 0.;
+                dst.shadow_lod_bias = 0;
+                dst.shadow_proxy_mesh.clear();
+                at += n;
+            }
+        });
     })
 }
 /// Whether moved ECS instances only update their chunks; ZENGINE_ENTITY_MOVES=0 sets all batches anew instead (for
@@ -1849,7 +1844,7 @@ unsafe extern "C" fn move_instances(ranges: *const i32, count: i32, matrices: *c
             b >= 0
                 && first >= 0
                 && n >= 0
-                && s.instances().get(b as usize).is_some_and(|b| (first + n) as usize <= b.matrices.len())
+                && s.instances().get(b as usize).is_some_and(|b| first as usize + n as usize <= b.matrices.len())
         };
         if !ranges.iter().all(fits) {
             return 0;

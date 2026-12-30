@@ -239,6 +239,16 @@ pub fn alloc_archetype_data(
     store: isize,
 ) -> *mut ArchetypeData {
     let n = types.len();
+    assert_eq!(n, shared_values.len(), "one shared value per type");
+    // Validate a single row before allocating the layout. Clamping the capacity to one
+    // cannot make an oversized archetype fit and would allow a write beyond the chunk.
+    let mut minimum =
+        (CHUNK_HEADER_SIZE + size_of_val(types)).next_multiple_of(16) + size_of::<Entity>().next_multiple_of(16);
+    for &ty in types {
+        let info = registry.get(ty).expect("registered component type");
+        minimum += (info.size_in_chunk as usize).next_multiple_of(16) + usize::from(info.enableable) * 16;
+        assert!(minimum <= CHUNK_SIZE, "archetype does not fit in a 16 KiB chunk");
+    }
     let data = Box::into_raw(Box::new(ArchetypeData {
         type_count: n as i32,
         capacity: 1,
@@ -324,10 +334,11 @@ pub fn alloc_archetype_data(
                     at = align16(at + words * size_of::<u64>() as i32);
                 }
             }
-            if at <= CHUNK_SIZE as i32 || capacity == 1 {
+            if at <= CHUNK_SIZE as i32 {
                 (*data).capacity = capacity;
                 break;
             }
+            debug_assert!(capacity > 1);
             capacity -= 1;
         }
     }
@@ -365,6 +376,11 @@ pub unsafe fn alloc_chunk(data: *mut ArchetypeData, archetype_index: i32, list_i
     let layout = Layout::from_size_align(CHUNK_SIZE, CHUNK_ALIGN).expect("chunk layout");
     let raw = unsafe { alloc_zeroed(layout) as *mut Chunk };
     assert!(!raw.is_null(), "out of memory allocating 16 KiB ECS chunk");
+    unsafe { init_header(raw, data, archetype_index, list_index) };
+    raw
+}
+
+unsafe fn init_header(raw: *mut Chunk, data: *mut ArchetypeData, archetype_index: i32, list_index: i32) {
     unsafe {
         (*raw).archetype = data;
         (*raw).count = 0;
@@ -374,7 +390,6 @@ pub unsafe fn alloc_chunk(data: *mut ArchetypeData, archetype_index: i32, list_i
         (*raw).managed_index = -1;
         (*raw).archetype_index = archetype_index;
     }
-    raw
 }
 
 /// Frees a 16 KiB [`Chunk`] (caller must have already freed any `BufferHeader` allocations inside it).
@@ -387,4 +402,51 @@ pub unsafe fn free_chunk(chunk: *mut Chunk) {
     }
     let layout = Layout::from_size_align(CHUNK_SIZE, CHUNK_ALIGN).expect("chunk layout");
     unsafe { dealloc(chunk as *mut u8, layout) };
+}
+
+/// Empty chunks shared across a world's archetypes. Keep at most 256 KiB after a burst.
+#[derive(Default)]
+pub(crate) struct ChunkPool(smallvec::SmallVec<[*mut Chunk; 16]>);
+
+// SAFETY: the pool exclusively owns detached allocations. No live rows or buffer owners remain.
+unsafe impl Send for ChunkPool {}
+
+impl ChunkPool {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) unsafe fn take(&mut self, data: *mut ArchetypeData, arch: i32, index: i32) -> *mut Chunk {
+        let Some(c) = self.0.pop() else { return unsafe { alloc_chunk(data, arch, index) } };
+        // allocate_row overwrites every live column and version before handing out a row.
+        // Enable bits are read-modify-write, so initialize their words for the new layout.
+        unsafe {
+            init_header(c, data, arch, index);
+            if (*data).enableable_count != 0 {
+                for i in 0..(*data).type_count as usize {
+                    if *(*data).enable_offsets.add(i) != 0 {
+                        ptr::write_bytes(Chunk::enable_bits(c, i), 0, ((*data).capacity as usize).div_ceil(64));
+                    }
+                }
+            }
+        }
+        c
+    }
+
+    pub(crate) unsafe fn recycle(&mut self, c: *mut Chunk) {
+        if self.0.len() < 16 {
+            self.0.push(c);
+        } else {
+            unsafe { free_chunk(c) };
+        }
+    }
+}
+
+impl Drop for ChunkPool {
+    fn drop(&mut self) {
+        for c in self.0.drain(..) {
+            // SAFETY: recycling removed this empty allocation from its archetype.
+            unsafe { free_chunk(c) };
+        }
+    }
 }

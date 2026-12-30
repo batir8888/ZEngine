@@ -10,8 +10,8 @@ pub struct QueryOptions(pub u32);
 
 impl QueryOptions {
     pub const DEFAULT: Self = Self(0);
-    pub const INCLUDE_DISABLED: Self = Self(1);
-    pub const INCLUDE_PREFAB: Self = Self(2);
+    pub const INCLUDE_PREFAB: Self = Self(1);
+    pub const INCLUDE_DISABLED: Self = Self(2);
 
     #[inline]
     pub const fn contains(self, flag: Self) -> bool {
@@ -34,12 +34,14 @@ impl EntityQueryDesc {
     pub fn matches(&self, arch: &Archetype, builtin: &BuiltinTypes) -> bool {
         if !self.options.contains(QueryOptions::INCLUDE_DISABLED)
             && !self.all.contains(&builtin.disabled)
+            && !self.any.contains(&builtin.disabled)
             && arch.has_type(builtin.disabled)
         {
             return false;
         }
         if !self.options.contains(QueryOptions::INCLUDE_PREFAB)
             && !self.all.contains(&builtin.prefab)
+            && !self.any.contains(&builtin.prefab)
             && arch.has_type(builtin.prefab)
         {
             return false;
@@ -71,6 +73,8 @@ impl EntityQueryDesc {
 #[derive(Clone, Debug)]
 pub struct EntityQuery {
     pub desc: EntityQueryDesc,
+    structural_version: Option<i32>,
+    cached_count: Option<usize>,
     cached_archetype_count: usize,
     matching_archetypes: Vec<usize>,
     matching_chunk_versions: Vec<u64>,
@@ -83,6 +87,8 @@ impl EntityQuery {
     pub fn new(desc: EntityQueryDesc) -> Self {
         Self {
             desc,
+            structural_version: None,
+            cached_count: None,
             cached_archetype_count: 0,
             matching_archetypes: Vec::new(),
             matching_chunk_versions: Vec::new(),
@@ -90,7 +96,14 @@ impl EntityQuery {
         }
     }
 
-    pub fn refresh(&mut self, archetypes: &[Archetype], _structural_version: i32, builtin: &BuiltinTypes) {
+    pub fn refresh(&mut self, archetypes: &[Archetype], structural_version: i32, builtin: &BuiltinTypes) {
+        // A row can come or go without changing the chunk list. Invalidate the count on
+        // every structural change but rebuild the pointers only when a chunk changed.
+        if self.structural_version == Some(structural_version) {
+            return;
+        }
+        self.structural_version = Some(structural_version);
+        self.cached_count = None;
         let mut dirty = false;
         if self.cached_archetype_count < archetypes.len() {
             for (i, arch) in archetypes.iter().enumerate().skip(self.cached_archetype_count) {
@@ -137,5 +150,14 @@ impl EntityQuery {
 
     pub fn entity_count(&self, archetypes: &[Archetype]) -> usize {
         self.matching_archetypes.iter().map(|&i| archetypes[i].entity_count).sum()
+    }
+
+    pub(crate) fn refreshed_count(&mut self, archetypes: &[Archetype]) -> usize {
+        if let Some(count) = self.cached_count {
+            return count;
+        }
+        let count = self.entity_count(archetypes);
+        self.cached_count = Some(count);
+        count
     }
 }

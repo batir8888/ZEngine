@@ -123,7 +123,12 @@ namespace ZEngine.Entities
                     data->EnableOffsets[i] = at;
                     at = Align16(at + (capacity + 63) / 64 * sizeof(ulong));
                 }
-                if (at <= Chunk.Size || capacity == 1) break;
+                if (at <= Chunk.Size) break;
+                if (capacity == 1)
+                {
+                    FreeLayout(data);
+                    throw new ArgumentException("The archetype cannot fit even one entity in a 16 KiB chunk");
+                }
                 capacity--;
             }
             data->Capacity = capacity;

@@ -150,24 +150,36 @@ namespace ZEngine.Rendering
             at.Clear();
             int ranges = 0, total = 0;
             ChunkIterator it = _query.Chunks();
-            while (it.Next(out Chunk* c))
+            // The structure is unchanged, so the previous full submission reserved enough matrix storage.
+            fixed (float4x4* dst = _matrices)
             {
-                ArchetypeData* d = c->Archetype;
-                int b = _batchOf[d->SharedValues[d->IndexOf(shared)]];
-                if (ChangeFilter.DidChange(Chunk.ChangeVersions(c)[d->IndexOf(l2w)], since))
+                while (it.Next(out Chunk* c))
                 {
-                    if (_ranges.Length < (ranges + 1) * 3) Array.Resize(ref _ranges, _ranges.Length * 2);
-                    if (_matrices.Length < total + c->Count) Array.Resize(ref _matrices, Math.Max(total + c->Count, _matrices.Length * 2));
-                    _ranges[ranges * 3] = b;
-                    _ranges[ranges * 3 + 1] = at[b];
-                    _ranges[ranges * 3 + 2] = c->Count;
-                    ranges++;
-                    long bytes = (long)c->Count * sizeof(float4x4);
-                    fixed (float4x4* dst = _matrices)
-                        Buffer.MemoryCopy(Chunk.Column(c, d->IndexOf(l2w)), dst + total, bytes, bytes);
-                    total += c->Count;
+                    ArchetypeData* d = c->Archetype;
+                    int b = _batchOf[d->SharedValues[d->IndexOf(shared)]];
+                    int column = d->IndexOf(l2w);
+                    if (ChangeFilter.DidChange(Chunk.ChangeVersions(c)[column], since))
+                    {
+                        if (c->Count > _matrices.Length - total) return false;
+                        int prev = (ranges - 1) * 3;
+                        if (ranges != 0 && _ranges[prev] == b && _ranges[prev + 1] + _ranges[prev + 2] == at[b])
+                        {
+                            _ranges[prev + 2] += c->Count;
+                        }
+                        else
+                        {
+                            if (_ranges.Length < (ranges + 1) * 3) Array.Resize(ref _ranges, _ranges.Length * 2);
+                            _ranges[ranges * 3] = b;
+                            _ranges[ranges * 3 + 1] = at[b];
+                            _ranges[ranges * 3 + 2] = c->Count;
+                            ranges++;
+                        }
+                        long bytes = (long)c->Count * sizeof(float4x4);
+                        Buffer.MemoryCopy(Chunk.Column(c, column), dst + total, bytes, bytes);
+                        total += c->Count;
+                    }
+                    at[b] += c->Count;
                 }
-                at[b] += c->Count;
             }
             if (ranges == 0 || Native.Api.MoveInstances == null) return ranges == 0;
             fixed (int* r = _ranges)

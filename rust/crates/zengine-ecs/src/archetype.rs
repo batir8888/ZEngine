@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 
 use crate::Entity;
 use crate::chunk::{
-    ArchetypeData, BufferHeader, Chunk, alloc_archetype_data, alloc_chunk, free_archetype_data, free_chunk,
+    ArchetypeData, BufferHeader, Chunk, ChunkPool, alloc_archetype_data, free_archetype_data, free_chunk,
 };
 use crate::types::{ComponentKind, TypeRegistry};
 
@@ -26,6 +26,14 @@ pub struct ArchetypeKey {
     pub shared_values: Vec<i32>,
 }
 
+/// Immutable column indices for the transform system. A negative index means absent or excluded.
+#[derive(Clone, Copy)]
+pub(crate) struct TransformColumns {
+    pub local: i32,
+    pub world: i32,
+    pub parent: i32,
+}
+
 /// An archetype holding entities with the exact same set of component types and shared values.
 pub struct Archetype {
     pub index: i32,
@@ -39,6 +47,7 @@ pub struct Archetype {
     pub chunk_version: u64,
     /// Cached flag: archetype contains `RenderMesh` + `LocalToWorld` and neither `Disabled` nor `Prefab`.
     pub is_renderable: bool,
+    pub(crate) transform: TransformColumns,
     /// Cached flag: archetype contains `CompanionLink`.
     pub is_companion: bool,
     /// Transition cache: `type_index -> target archetype_index` on add/remove.
@@ -56,7 +65,14 @@ impl Archetype {
         let data = alloc_archetype_data(registry, &key.types, &key.shared_values, store);
         let b = registry.builtin;
         let has = |t: i32| key.types.binary_search(&t).is_ok();
-        let is_renderable = has(b.render_mesh) && has(b.local_to_world) && !has(b.disabled) && !has(b.prefab);
+        let active = !has(b.disabled) && !has(b.prefab);
+        let column = |t| key.types.binary_search(&t).map_or(-1, |col| col as i32);
+        let transform = TransformColumns {
+            local: column(b.local_transform),
+            world: if active { column(b.local_to_world) } else { -1 },
+            parent: column(b.parent),
+        };
+        let is_renderable = transform.world >= 0 && has(b.render_mesh);
         let is_companion = has(b.companion_link);
         Self {
             index,
@@ -67,6 +83,7 @@ impl Archetype {
             entity_count: 0,
             chunk_version: 0,
             is_renderable,
+            transform,
             is_companion,
             add_edges: FxHashMap::default(),
             remove_edges: FxHashMap::default(),
@@ -86,11 +103,15 @@ impl Archetype {
 
     /// Allocates one row in a non-full chunk (creating a new 16 KiB chunk if needed) and stamps initial versions.
     pub fn allocate_row(&mut self, entity: Entity, global_version: u32) -> (i32, i32) {
+        self.allocate_row_in(entity, global_version, &mut ChunkPool::default())
+    }
+
+    pub(crate) fn allocate_row_in(&mut self, entity: Entity, global_version: u32, pool: &mut ChunkPool) -> (i32, i32) {
         let chunk_idx = if let Some(&ci) = self.not_full.last() {
             ci
         } else {
             let ci = self.chunks.len();
-            let c = unsafe { alloc_chunk(self.data, self.index, ci as i32) };
+            let c = unsafe { pool.take(self.data, self.index, ci as i32) };
             unsafe {
                 (*c).not_full_index = self.not_full.len() as i32;
             }
@@ -138,6 +159,18 @@ impl Archetype {
         global_version: u32,
         free_buffers: bool,
     ) -> RowRemoveResult {
+        self.remove_row_in(chunk_idx, row, registry, global_version, free_buffers, &mut ChunkPool::default())
+    }
+
+    pub(crate) fn remove_row_in(
+        &mut self,
+        chunk_idx: usize,
+        row: i32,
+        registry: &TypeRegistry,
+        global_version: u32,
+        free_buffers: bool,
+        pool: &mut ChunkPool,
+    ) -> RowRemoveResult {
         let c = self.chunks[chunk_idx];
         unsafe {
             let last = (*c).count - 1;
@@ -184,20 +217,18 @@ impl Archetype {
             if last == 0 {
                 // Keep empty chunk out of `not_full` and recycle by removing it from `chunks` via swap-remove.
                 self.remove_from_not_full(c);
-                free_chunk(c);
                 self.chunk_version = self.chunk_version.wrapping_add(1);
-                let last_ci = self.chunks.len() - 1;
-                if chunk_idx < last_ci {
-                    let swapped = self.chunks.swap_remove(chunk_idx);
+                // swap_remove returns the removed allocation. Only the element left in its slot moved.
+                let empty = self.chunks.swap_remove(chunk_idx);
+                if let Some(&swapped) = self.chunks.get(chunk_idx) {
                     (*swapped).list_index = chunk_idx as i32;
                     let nfi = (*swapped).not_full_index;
                     if nfi >= 0 {
                         self.not_full[nfi as usize] = chunk_idx;
                     }
                     swapped_chunk = Some((swapped, chunk_idx as i32));
-                } else {
-                    self.chunks.pop();
                 }
+                pool.recycle(empty);
             } else if was_full {
                 (*c).not_full_index = self.not_full.len() as i32;
                 self.not_full.push(chunk_idx);
@@ -214,12 +245,9 @@ impl Archetype {
                 return;
             }
             let idx = nfi as usize;
-            let last_idx = self.not_full.len() - 1;
-            if idx < last_idx {
-                let moved_ci = self.not_full.swap_remove(idx);
+            self.not_full.swap_remove(idx);
+            if let Some(&moved_ci) = self.not_full.get(idx) {
                 (*self.chunks[moved_ci]).not_full_index = idx as i32;
-            } else {
-                self.not_full.pop();
             }
             (*c).not_full_index = -1;
         }

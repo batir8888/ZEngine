@@ -39,7 +39,8 @@ namespace ZEngine.Transforms
         public readonly float3 Up() => math.mul(Rotation, math.up());
         public readonly float3 Forward() => math.mul(Rotation, math.forward());
 
-        public readonly float4x4 ToMatrix() => float4x4.TRS(Position, Rotation, new float3(Scale));
+        public readonly float4x4 ToMatrix() => Scale == 1f && Rotation.Equals(quaternion.identity)
+            ? float4x4.Translate(Position) : float4x4.TRS(Position, Rotation, new float3(Scale));
         public readonly float4x4 ToInverseMatrix() => math.inverse(ToMatrix());
 
         public readonly float3 TransformPoint(float3 point) => Position + math.mul(Rotation, point * Scale);
@@ -117,14 +118,18 @@ namespace ZEngine.Transforms
 
         public void OnUpdate(ref SystemState state)
         {
-            if (!_roots.IsEmpty)
+            // Scheduled writers stamp the columns when they run, before the change filters are read.
+            _changed.CompleteDependency();
+            int rootCount = _roots.CalculateEntityCount();
+            if (rootCount > 0)
             {
                 var roots = new RootJob
                 {
                     Local = state.GetComponentTypeHandle<LocalTransform>(true),
                     World = state.GetComponentTypeHandle<LocalToWorld>(),
                 };
-                roots.ScheduleParallel(_roots);
+                if (rootCount < 2048) roots.Run(_roots);
+                else roots.ScheduleParallel(_roots);
             }
             bool structureChanged = _structure != state.EntityManager.StructuralVersion;
             _structure = state.EntityManager.StructuralVersion;
@@ -197,6 +202,8 @@ namespace ZEngine.Transforms
                         if (!node.Visiting) parent = node;
                         break;
                     }
+                    // A newly referenced parent may have changed while no child was using it.
+                    node.Changed = node.Pass == 0 || node.Pass + 1 != Tree.Pass;
                     node.Visiting = true;
                     node.Pass = Tree.Pass;
                     Tree.Nodes[e] = node;
@@ -209,12 +216,15 @@ namespace ZEngine.Transforms
                     Entity current = chain[i];
                     var node = Tree.Nodes[current];
                     node.Visiting = false;
-                    node.Changed = parent.Changed || Since == 0 || LocalLookup.DidChange(current, Since)
-                        || ParentLookup.DidChange(current, Since);
-                    if (node.Changed)
+                    bool refresh = node.Changed || Since == 0;
+                    if (refresh || parent.Changed || LocalLookup.DidChange(current, Since) || ParentLookup.DidChange(current, Since))
                     {
                         var local = LocalLookup[current];
-                        node.World = parent.Pass == 0 ? local : parent.World.TransformTransform(local);
+                        var next = parent.Pass == 0 ? local : parent.World.TransformTransform(local);
+                        // Change versions cover a whole chunk. Avoid dirtying unrelated sibling spans.
+                        node.Changed = refresh || next.Scale != node.World.Scale || !next.Position.Equals(node.World.Position)
+                            || !next.Rotation.Equals(node.World.Rotation);
+                        node.World = next;
                     }
                     Tree.Nodes[current] = node;
                     parent = node;
@@ -225,16 +235,45 @@ namespace ZEngine.Transforms
             public void Execute(in ArchetypeChunk chunk, int unfilteredChunkIndex)
             {
                 var entities = chunk.GetEntities();
+                var parents = chunk.GetReadOnlySpan(ref Parents);
+                var locals = chunk.GetReadOnlySpan(ref Local);
                 var old = chunk.GetReadOnlySpan(ref World);
+                bool dirty = chunk.DidChange(ref Local, Since) || chunk.DidChange(ref Parents, Since);
                 scoped Span<LocalToWorld> write = default;
-                for (int i = 0; i < entities.Length; i++)
+                for (int first = 0, end; first < entities.Length; first = end)
                 {
-                    var node = Resolve(entities[i]);
-                    if (!node.Changed) continue;
-                    var matrix = node.World.ToMatrix();
-                    if (old[i].Value.Equals(matrix)) continue;
-                    if (write.IsEmpty) write = chunk.GetSpan(ref World);
-                    write[i].Value = matrix;
+                    Entity parent = parents[first].Value;
+                    end = first + 1;
+                    while (end < parents.Length && parents[end].Value == parent) end++;
+
+                    // Resolve a common root only once. Deeper chains and cycles retain the iterative DFS order.
+                    if (end > first + 1 && !ParentLookup.HasComponent(parent))
+                    {
+                        var root = Resolve(parent);
+                        if (!dirty && !root.Changed) continue;
+                        var parentMatrix = root.Pass == 0 ? float4x4.identity : root.World.ToMatrix();
+                        for (int i = first; i < end; i++)
+                        {
+                            var local = locals[i];
+                            var matrix = local.Scale == 1f && local.Position.Equals(float3.zero) && local.Rotation.Equals(quaternion.identity)
+                                ? parentMatrix : (root.Pass == 0 ? local : root.World.TransformTransform(local)).ToMatrix();
+                            if (old[i].Value.Equals(matrix)) continue;
+                            if (write.IsEmpty) write = chunk.GetSpan(ref World);
+                            write[i].Value = matrix;
+                        }
+                    }
+                    else
+                    {
+                        for (int i = first; i < end; i++)
+                        {
+                            var node = Resolve(entities[i]);
+                            if (!node.Changed) continue;
+                            var matrix = node.World.ToMatrix();
+                            if (old[i].Value.Equals(matrix)) continue;
+                            if (write.IsEmpty) write = chunk.GetSpan(ref World);
+                            write[i].Value = matrix;
+                        }
+                    }
                 }
             }
         }
