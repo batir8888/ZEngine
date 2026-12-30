@@ -38,6 +38,18 @@ fn opt_session(g: &Global) -> Option<String> {
     g.session.as_deref().and_then(discovery::sanitize_session)
 }
 
+/// A packaged player publishes discovery data next to game.pak, without an editable project.
+/// Only accept an explicit package path for player control, never for offline or editor commands.
+fn control_root(g: &Global, player: bool) -> CliResult<PathBuf> {
+    if player
+        && let Some(root) = &g.project
+        && root.join("game.pak").is_file()
+    {
+        return std::path::absolute(root).map_err(|e| CliError::new(Kind::Internal, e.to_string()));
+    }
+    project::find(g.project.as_deref())
+}
+
 /// Attaches `--agent` / `ZENGINE_AGENT` and `--if-match-rev` / `ZENGINE_IF_MATCH_REV` to a client.
 fn with_meta(c: Client, g: &Global) -> Client {
     let agent = g.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -104,7 +116,7 @@ pub fn run_live(g: &Global, method: &str, params: Json) -> CliResult<Report> {
 /// Runs a scene, prefab, asset or project method on the files, or through the running editor (see the module docs).
 pub fn run_method(g: &Global, method: &str, mut params: Json) -> CliResult<Report> {
     let m = methods::find(method).expect("a method of the registry");
-    let root = project::find(g.project.as_deref())?;
+    let root = control_root(g, g.game)?;
     let dry_run = params.get("dryRun").and_then(Json::as_bool).unwrap_or(false);
     let takes_play_mode = m.params.iter().any(|p| p.name == "playMode");
     if g.game {
@@ -608,7 +620,7 @@ fn game_status_text(d: &Json) -> String {
 }
 
 pub fn player(g: &Global, c: &PlayerCmd, out: &Out) -> CliResult<Report> {
-    let root = project::find(g.project.as_deref())?;
+    let root = control_root(g, true)?;
     let session = opt_session(g);
     if let PlayerCmd::Logs { level, limit, .. } = c
         && discovery::find_session(&root, "player", session.as_deref()).is_none()
@@ -791,6 +803,7 @@ pub fn play(g: &Global, c: &PlayCmd) -> CliResult<Report> {
 }
 
 pub fn profile(g: &Global, c: &ProfileCmd) -> CliResult<Report> {
+    let connect = || client(g, &control_root(g, g.game)?);
     match c {
         ProfileCmd::Compare { base, new } => {
             let a = zengine_platform::profiler::load_recording(base).map_err(|e| CliError::new(Kind::NotFound, e))?;
@@ -817,7 +830,7 @@ pub fn profile(g: &Global, c: &ProfileCmd) -> CliResult<Report> {
             Ok(Report::new(data).human(human))
         }
         ProfileCmd::Trace { out } => {
-            let cl = client(g, &project::find(g.project.as_deref())?)?;
+            let cl = connect()?;
             let r = cl.call("profile.trace", json!({}))?;
             let file: PathBuf = std::path::absolute(out).unwrap_or_else(|_| out.clone());
             if let Some(d) = file.parent() {
@@ -830,7 +843,7 @@ pub fn profile(g: &Global, c: &ProfileCmd) -> CliResult<Report> {
                 .human(format!("Wrote Chrome Trace {}", file.display())))
         }
         ProfileCmd::Recording { out } => {
-            let cl = client(g, &project::find(g.project.as_deref())?)?;
+            let cl = connect()?;
             let r = cl.call("profile.recording", json!({}))?;
             let file: PathBuf = std::path::absolute(out).unwrap_or_else(|_| out.clone());
             if let Some(d) = file.parent() {
@@ -842,12 +855,10 @@ pub fn profile(g: &Global, c: &ProfileCmd) -> CliResult<Report> {
             Ok(Report::new(json!({"file": file.display().to_string()}))
                 .human(format!("Wrote recording {}", file.display())))
         }
-        ProfileCmd::Memory => client(g, &project::find(g.project.as_deref())?)?.call("memory.live", json!({})),
-        ProfileCmd::RdocCapture => {
-            client(g, &project::find(g.project.as_deref())?)?.call("render.rdoc_capture", json!({}))
-        }
+        ProfileCmd::Memory => connect()?.call("memory.live", json!({})),
+        ProfileCmd::RdocCapture => connect()?.call("render.rdoc_capture", json!({})),
         ProfileCmd::Capture { frames, out } => {
-            let cl = client(g, &project::find(g.project.as_deref())?)?;
+            let cl = connect()?;
             let mut r = cl.call("profile.capture", json!({"frames": frames}))?;
             if g.game && *frames > 0 {
                 r.warnings.push(
@@ -859,11 +870,11 @@ pub fn profile(g: &Global, c: &ProfileCmd) -> CliResult<Report> {
                 return Ok(r);
             };
             let file: PathBuf = std::path::absolute(file).unwrap_or_else(|_| file.clone());
-            let csv = r.data["csv"].as_str().unwrap_or("").to_owned();
+            let csv = r.data["csv"].as_str().unwrap_or("");
             if let Some(d) = file.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
-            std::fs::write(&file, &csv)
+            std::fs::write(&file, csv)
                 .map_err(|e| CliError::new(Kind::Internal, format!("Cannot write {}: {e}", file.display())))?;
             let rows = r.data["rows"].clone();
             let mut out = Report::new(json!({"file": file.display().to_string(), "rows": rows, "frames": frames}))

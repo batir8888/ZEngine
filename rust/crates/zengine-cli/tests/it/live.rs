@@ -76,6 +76,22 @@ fn new_project(dir: &Path, empty: bool) -> PathBuf {
 }
 
 #[test]
+fn packaged_player_accepts_live_profiling_without_an_editable_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("game.pak"), []).unwrap();
+    let (code, response) = zengine(root, &["player", "status"]);
+    assert_eq!(code, 0, "{response}");
+    assert_eq!(response["data"]["running"], false);
+    for args in [["profile", "capture"], ["scene", "tree"]] {
+        let (code, response) = zengine(root, &[args[0], args[1], "--game"]);
+        assert_eq!(code, 8, "expected an unreachable player: {response}");
+        let (_, response) = zengine(root, &args);
+        assert_eq!(response["errors"][0]["code"], "PROJECT_NOT_FOUND", "{response}");
+    }
+}
+
+#[test]
 fn compile_multiplayer_sample_without_opening_an_editor() {
     if std::env::var_os("ZENGINE_MANAGED_DIR").is_none() {
         skip_or_fail("ZENGINE_MANAGED_DIR is required for multiplayer compilation");

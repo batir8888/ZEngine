@@ -314,6 +314,15 @@ zengine cmd run level.spawn --arg count=3 --arg start=1,0,0
 
 Сервер управления плеера также обрабатывает команды профайлинга напрямую (`zengine profile capture/trace/recording/memory/rdoc-capture --game`; с `--session` / `ZENGINE_SESSION` можно запускать несколько плееров параллельно).
 
+Для уже запущенной сборки с `--remote` укажите через `-p` каталог с `game.pak`.
+Исходный проект для команд `player`, запросов к сцене и профилирования с `--game` не требуется.
+Если при запуске задано имя сессии, передавайте его и в CLI.
+
+```bat
+zengine -p C:\Games\Demo\Windows player status --session test
+zengine -p C:\Games\Demo\Windows profile capture --game --session test --out C:\Games\Demo\Temp\frame.csv
+```
+
 ## Примеры
 
 ```bat
