@@ -3,7 +3,7 @@
 //! (ComputeShader / ComputeBuffer).
 //!
 //! What both backends share is here ([`Compute`]: kernels by name, values set by name, buffers by id, what a dispatch
-//! binds); each backend builds the kernels' pipelines and records the dispatches (`renderer/own/compute.rs`).
+//! binds); each backend builds the kernels' pipelines and records the dispatches (`renderer/core/compute.rs`).
 
 use std::collections::{BTreeMap, HashMap};
 

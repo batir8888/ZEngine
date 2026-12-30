@@ -1,7 +1,9 @@
 //! What the tests of the engine's own backends share: running a test in a process of its own, the built-in programs
 //! and what their stages take and return.
 
-pub use crate::isolated::{ALONE, alone, alone_with};
+pub use crate::isolated::alone;
+#[cfg(windows)]
+pub use crate::isolated::{ALONE, alone_with};
 
 /// Prints `SKIP: {reason}` or panics when `ZENGINE_STRICT_TESTS=1` (prevents silent skips in strict checks).
 pub fn skip_or_fail(reason: &str) {

@@ -1534,7 +1534,7 @@ mod normal_tests {
     fn d3d12_position_only_normals_match_cpu() {
         // Enabling D3D12 validation invalidates devices already used by other unit tests.
         if crate::isolated::alone(
-            "renderer::own::scene::resources::normal_tests::d3d12_position_only_normals_match_cpu",
+            "renderer::core::scene::resources::normal_tests::d3d12_position_only_normals_match_cpu",
         ) {
             check_normals::<crate::renderer::backend::D3d12>();
         }
