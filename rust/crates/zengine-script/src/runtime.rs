@@ -208,8 +208,8 @@ fn registered_install_location() -> Option<PathBuf> {
         if rc != 0 {
             return None;
         }
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        (len > 0).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
+        let path = buf.split_once(|&c| c == 0).map_or(buf.as_slice(), |(path, _)| path);
+        (!path.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_wide(path)))
     }
 }
 

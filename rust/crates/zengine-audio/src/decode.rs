@@ -139,34 +139,6 @@ impl Pcm16 {
     }
 }
 
-#[cfg(test)]
-mod pcm_tests {
-    use super::*;
-
-    #[test]
-    fn normalize_and_resample_work() {
-        let mut p = Pcm { samples: vec![0.0, 0.25, -0.5, 0.25], channels: 1, sample_rate: 48_000 };
-        p.normalize();
-        assert!((p.samples[2] - -1.0).abs() < 1e-5);
-        assert!((p.samples[1] - 0.5).abs() < 1e-5);
-        p.resample(24_000);
-        assert_eq!(p.sample_rate, 24_000);
-        assert_eq!(p.frames(), 2);
-
-        let mut lossless = Pcm { samples: vec![0.123456, -0.654321], channels: 1, sample_rate: 48_000 };
-        let orig = lossless.samples.clone();
-        lossless.quantize(1.0);
-        assert_eq!(lossless.samples, orig);
-
-        let mut low = Pcm { samples: vec![0.123456, -0.654321], channels: 1, sample_rate: 48_000 };
-        low.quantize(0.0);
-        assert!((low.samples[0] - orig[0]).abs() > 1e-3);
-        assert!((low.samples[1] - orig[1]).abs() > 1e-3);
-        // 6-bit signed => 32 steps per half-range.
-        assert!((low.samples[0] * 32.0 - (low.samples[0] * 32.0).round()).abs() < 1e-5);
-    }
-}
-
 /// Where an incremental decoder reads from (reopened to loop when the format cannot seek).
 #[derive(Clone)]
 pub enum Origin {
@@ -410,4 +382,32 @@ pub fn decode_file(path: &Path, mono: bool) -> Option<Pcm> {
         }
     }
     Some(Pcm { samples, channels: d.channels, sample_rate: d.sample_rate })
+}
+
+#[cfg(test)]
+mod pcm_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_and_resample_work() {
+        let mut p = Pcm { samples: vec![0.0, 0.25, -0.5, 0.25], channels: 1, sample_rate: 48_000 };
+        p.normalize();
+        assert!((p.samples[2] - -1.0).abs() < 1e-5);
+        assert!((p.samples[1] - 0.5).abs() < 1e-5);
+        p.resample(24_000);
+        assert_eq!(p.sample_rate, 24_000);
+        assert_eq!(p.frames(), 2);
+
+        let mut lossless = Pcm { samples: vec![0.123456, -0.654321], channels: 1, sample_rate: 48_000 };
+        let orig = lossless.samples.clone();
+        lossless.quantize(1.0);
+        assert_eq!(lossless.samples, orig);
+
+        let mut low = Pcm { samples: vec![0.123456, -0.654321], channels: 1, sample_rate: 48_000 };
+        low.quantize(0.0);
+        assert!((low.samples[0] - orig[0]).abs() > 1e-3);
+        assert!((low.samples[1] - orig[1]).abs() > 1e-3);
+        // 6-bit signed => 32 steps per half-range.
+        assert!((low.samples[0] * 32.0 - (low.samples[0] * 32.0).round()).abs() < 1e-5);
+    }
 }

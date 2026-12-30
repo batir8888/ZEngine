@@ -199,6 +199,20 @@ fn drag_and_drop_payloads() {
 }
 
 #[test]
+fn payload_text_stops_at_the_first_nul_or_the_buffer_end() {
+    let mut payload = gui::Payload::default();
+    assert_eq!(payload.text(), "");
+    payload.data = "цвет".as_bytes().to_vec();
+    assert_eq!(payload.text(), "цвет");
+    payload.data.extend_from_slice(b"\0ignored\0");
+    assert_eq!(payload.text(), "цвет");
+    payload.data = b"\0ignored".to_vec();
+    assert_eq!(payload.text(), "");
+    payload.data = b"\xff\0".to_vec();
+    assert_eq!(payload.text(), "\u{fffd}");
+}
+
+#[test]
 fn clip_rectangles_and_batches() {
     gui::reset();
     gui::new_frame(1.0 / 60.0, SCREEN);

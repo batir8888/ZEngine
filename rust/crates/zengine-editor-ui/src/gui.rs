@@ -269,8 +269,8 @@ impl Payload {
     }
     /// The NUL-terminated text of an asset / property payload.
     pub fn text(&self) -> String {
-        let end = self.data.iter().position(|&b| b == 0).unwrap_or(self.data.len());
-        String::from_utf8_lossy(&self.data[..end]).into_owned()
+        let bytes = self.data.split_once(|&b| b == 0).map_or(self.data.as_slice(), |(bytes, _)| bytes);
+        String::from_utf8_lossy(bytes).into_owned()
     }
     /// The object of a "ZENGINE_GO" payload.
     pub fn object_id(&self) -> Option<zengine_core::ObjectId> {

@@ -14,7 +14,7 @@ use zengine_editor::panels::tile_palette_window::{compose_flags, orient_offset};
 use zengine_editor::panels::timeline_window::{binding_component, snap_time, timeline_doc_duration, track_color};
 use zengine_math::{Ray, Vec2, Vec3};
 use zengine_scene::components::{PlayableDirector, TILE_FLIP_X, Tilemap};
-use zengine_ui::uitk::{Button, Element};
+use zengine_ui::uitk::{Button, Element, Event, EventType};
 
 const SIZE: Vec2 = Vec2 { x: 1600.0, y: 900.0 };
 
@@ -288,6 +288,41 @@ fn timeline_documents_tracks_and_panels() {
 }
 
 // ------------------------------------------------------------------ shader graph
+
+#[test]
+fn shader_graph_double_click_removes_a_port_in_one_undo_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 2);
+    cmd(&mut app, "create-graph:lit");
+    let path = app.selected_asset.clone();
+    app.open_shader_graph(&path);
+    app.create_graph_node("Custom Function");
+    frames(&mut app, 3);
+
+    let id = app.shader_graph_window.selected;
+    let before = app.shader_graph_window.undo.len();
+    let inputs = |a: &EditorApp| a.shader_graph_window.graph.find(id).unwrap().params["inputs"].clone();
+    let original = inputs(&app);
+    assert_eq!(original.as_array().unwrap().len(), 1);
+    let remove = window_root(&app, "Shader Graph Inspector")
+        .query("", "", "Button")
+        .into_iter()
+        .find(|b| b.text() == "x")
+        .expect("remove input");
+    // Both callbacks see the same inspector before the next frame rebuilds it.
+    for _ in 0..2 {
+        let mut event = Event::new(EventType::Click);
+        event.target = Some(remove);
+        remove.send_event(&mut event);
+    }
+    frames(&mut app, 2);
+    assert_eq!(inputs(&app), json!([]));
+    assert_eq!(app.shader_graph_window.undo.len(), before + 1);
+    app.shader_graph_window.want_undo = true;
+    frames(&mut app, 1);
+    assert_eq!(inputs(&app), original);
+}
 
 #[test]
 fn shader_graph_create_edit_undo_and_save() {

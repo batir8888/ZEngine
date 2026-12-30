@@ -427,10 +427,10 @@ impl Score {
             let union = common + extra + missing;
             self.regions.push(RegionScore {
                 name: r.name,
-                iou: (union > 0).then(|| common as f32 / union as f32),
+                iou: if union > 0 { Some(common as f32 / union as f32) } else { None },
                 extra,
                 missing,
-                contour_mean_px: (count > 0).then(|| (total / count as f64) as f32),
+                contour_mean_px: if count > 0 { Some((total / count as f64) as f32) } else { None },
                 contour_max_px: (count > 0).then_some(max),
                 landmarks,
             });

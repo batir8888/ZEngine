@@ -1136,13 +1136,9 @@ impl Device {
                 if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_ok()
                     && let Some(device) = device
                 {
-                    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-                    found = Some((
-                        device,
-                        String::from_utf16_lossy(&desc.Description[..len]),
-                        desc.VendorId,
-                        desc.DeviceId,
-                    ));
+                    let name = desc.Description.as_slice();
+                    let name = name.split_once(|&c| c == 0).map_or(name, |(name, _)| name);
+                    found = Some((device, String::from_utf16_lossy(name), desc.VendorId, desc.DeviceId));
                     break;
                 }
             }

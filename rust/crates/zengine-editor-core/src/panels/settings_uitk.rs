@@ -1858,10 +1858,7 @@ impl EditorApp {
                     let remove = b.btn(
                         "",
                         move |a| {
-                            let l = &mut a.engine.settings_mut().sorting_layers;
-                            if i < l.len() {
-                                l.remove(i);
-                            }
+                            a.engine.settings_mut().sorting_layers.try_remove(i);
                         },
                         "ed-mini",
                     );
@@ -2347,10 +2344,7 @@ impl EditorApp {
                         b.btn(
                             "-",
                             move |a| {
-                                let areas = &mut a.engine.settings_mut().nav_areas;
-                                if i < areas.len() {
-                                    areas.remove(i);
-                                }
+                                a.engine.settings_mut().nav_areas.try_remove(i);
                             },
                             "ed-mini",
                         );

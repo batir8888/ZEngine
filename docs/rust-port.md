@@ -4,8 +4,8 @@
 > in favor of custom D3D12, Vulkan, WebGPU, and WebGL 2 backends (`renderer/own`), and `naga` moved into
 > `zengine-shader-web` (editor/build-time only). See [ARCHITECTURE.md](ARCHITECTURE.md) and [BACKLOG.md](BACKLOG.md).
 
-ZEngine was rewritten in Rust (toolchain pinned to **1.100.0** in `rust/rust-toolchain.toml`); the
-code lives in the `rust/` cargo workspace. Every module is ported (engine, player and editor) and the C++
+ZEngine was rewritten in Rust. The [workspace toolchain](../rust/rust-toolchain.toml) pins the compiler
+for the Cargo workspace in `rust/`. Every module is ported (engine, player and editor) and the C++
 tree has been removed from `main`: the last C++ version is the `cpp-deprecated` branch. C++ file names
 below and in the crates' docs (`engine/src/...`, `editor/src/...`, `tests/smoke_*.cpp`) refer to that
 branch.

@@ -1572,9 +1572,7 @@ impl ShaderGraphExt for EditorApp {
             b.btn(
                 "Remove",
                 move |a| {
-                    let ps = &mut a.shader_graph_window.graph.properties;
-                    if i < ps.len() {
-                        ps.remove(i);
+                    if a.shader_graph_window.graph.properties.try_remove(i).is_some() {
                         a.graph_commit();
                     }
                 },
@@ -1640,9 +1638,7 @@ impl ShaderGraphExt for EditorApp {
             b.btn(
                 "x",
                 move |a| {
-                    let kws = &mut a.shader_graph_window.graph.keywords;
-                    if i < kws.len() {
-                        kws.remove(i);
+                    if a.shader_graph_window.graph.keywords.try_remove(i).is_some() {
                         a.graph_commit();
                     }
                 },
@@ -2008,13 +2004,12 @@ impl ShaderGraphExt for EditorApp {
                         b.btn(
                             "x",
                             move |a| {
-                                if let Some(l) =
+                                if let Some(ports) =
                                     node(a, id).and_then(|n| n.params.get_mut(key)).and_then(Json::as_array_mut)
-                                    && i < l.len()
+                                    && ports.try_remove(i).is_some()
                                 {
-                                    l.remove(i);
+                                    commit(a);
                                 }
-                                commit(a);
                             },
                             "ed-mini",
                         );

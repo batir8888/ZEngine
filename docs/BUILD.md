@@ -16,7 +16,7 @@
 ## Требования
 
 * Windows 10/11 x64 с GPU Direct3D 12 (основная платформа) или Linux x86_64 с GPU Vulkan
-* Rust 1.100.0 (`rustup`), .NET 11 SDK
+* Rust 1.101.0 через `rustup`, .NET 11 SDK
 * DirectX Shader Compiler с выводом SPIR-V: `scripts\fetch-dxc.ps1` кладёт официальный релиз в `rust\.dxc`
   (dxc.exe из Windows SDK собран без SPIR-V); на Linux — см. [Сборка на Linux](#сборка-на-linux)
 * Доступ в интернет при первой сборке (crates.io, NuGet-пакет Roslyn)
@@ -108,7 +108,8 @@ release и кладёт рядом с бинарниками в `rust/target/rel
    ```
 
    Если в репозиториях дистрибутива нет .NET 11, поставьте SDK скриптом `dotnet-install.sh` с сайта Microsoft.
-2. Rust через [rustup](https://rustup.rs); нужная версия (1.100.0) подтянется сама по `rust/rust-toolchain.toml`.
+2. Установите [rustup](https://rustup.rs). При запуске Cargo из `rust/` rustup выберет компилятор
+   из [rust/rust-toolchain.toml](../rust/rust-toolchain.toml).
 3. DXC с выводом SPIR-V: из того же релиза, что берёт `scripts/fetch-dxc.ps1`
    ([v1.9.2609](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2609)), скачайте архив
    `linux_dxc_*.x86_x64.tar.gz` и распакуйте в `rust/.dxc`, чтобы получилось `rust/.dxc/bin/dxc`:
@@ -279,6 +280,12 @@ scripts\player-web.cmd                                                 rem со�
 ускорить холодные пересборки между сессиями можно подключить `sccache` через переменную `RUSTC_WRAPPER=sccache`.
 
 ## Версии
+
+**Версию Rust** для запуска команд из корня и из `rust/` задают [rust-toolchain.toml](../rust-toolchain.toml)
+и [rust/rust-toolchain.toml](../rust/rust-toolchain.toml). При обновлении меняйте `channel` в обоих файлах
+и `rust-version` в `[workspace.package]` файла [rust/Cargo.toml](../rust/Cargo.toml). Все крейты наследуют
+этот минимум. Проверьте `rustc -V` из обоих каталогов и повторите [тесты](#тесты), включая кросс-проверки
+Linux и Web. Для многопоточного плеера web-mt скрипт `players.ps1` отдельно выбирает nightly с `rust-src`.
 
 **Версия движка** одна на всё: `version` в `[workspace.package]` файла `rust/Cargo.toml`. Из неё берут значение все
 крейты, редактор (окно, `ProjectSettings/ProjectVersion.json`, поле `zengine` в `package.json` пакетов), `zengine` и

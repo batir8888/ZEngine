@@ -415,8 +415,8 @@ pub fn compile_project_with(
     let mut diag = vec![0u8; 64 * 1024];
     // SAFETY: NUL-terminated options; the diagnostics buffer holds `len` bytes.
     let ok = unsafe { f(input.as_ptr(), diag.as_mut_ptr().cast(), diag.len() as i32) };
-    let len = diag.iter().position(|&b| b == 0).unwrap_or(diag.len());
-    let text = String::from_utf8_lossy(&diag[..len]).into_owned();
+    let bytes = diag.split_once(|&b| b == 0).map_or(diag.as_slice(), |(bytes, _)| bytes);
+    let text = String::from_utf8_lossy(bytes).into_owned();
     if ok != 0 { Ok(text) } else { Err(text) }
 }
 

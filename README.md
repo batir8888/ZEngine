@@ -65,7 +65,7 @@
 
 ## Быстрый старт
 
-Нужны Windows 10/11 x64 с GPU Direct3D 12, [Rust](https://rustup.rs) (версию 1.100.0 задаёт `rust/rust-toolchain.toml`),
+Нужны Windows 10/11 x64 с GPU Direct3D 12, [Rust](https://rustup.rs) 1.101.0 (версию задаёт [rust-toolchain.toml](rust-toolchain.toml)),
 .NET 11 SDK и интернет при первой сборке.
 
 ```bat

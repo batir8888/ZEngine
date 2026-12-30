@@ -53,6 +53,34 @@ fn curves() {
 }
 
 #[test]
+fn removing_keys_and_bindings_preserves_order_and_ignores_stale_indices() {
+    let mut clip = AnimationClip::default();
+    for path in ["A", "B", "C", "D"] {
+        clip.get_or_add(path, "Light", "intensity");
+        clip.get_or_add_object(path, "SpriteRenderer", "sprite");
+    }
+    let curve = &mut clip.bindings[0].curve;
+    for time in [0.0, 1.0, 2.0, 3.0] {
+        key(curve, time, time, KeyMode::Linear);
+    }
+
+    curve.remove_key(1);
+    clip.remove(1);
+    clip.remove_object(1);
+    assert_eq!(clip.bindings[0].curve.keys.iter().map(|k| k.time).collect::<Vec<_>>(), [0.0, 2.0, 3.0]);
+    assert_eq!(clip.bindings.iter().map(|b| b.path.as_str()).collect::<Vec<_>>(), ["A", "C", "D"]);
+    assert_eq!(clip.object_bindings.iter().map(|b| b.path.as_str()).collect::<Vec<_>>(), ["A", "C", "D"]);
+
+    let after = clip.clone();
+    for stale in [3, usize::MAX] {
+        clip.bindings[0].curve.remove_key(stale);
+        clip.remove(stale);
+        clip.remove_object(stale);
+    }
+    assert_eq!(clip, after);
+}
+
+#[test]
 fn clip_and_sampling() {
     register_builtin_components();
     let mut scene = Scene::new();

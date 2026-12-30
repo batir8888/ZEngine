@@ -2184,9 +2184,8 @@ impl AnimationEditorExt for EditorApp {
                 "x",
                 move |a| {
                     if let Some(c) = a.animation_editor.ctl.as_mut()
-                        && i < c.params.len()
+                        && c.params.try_remove(i).is_some()
                     {
-                        c.params.remove(i);
                         ctl_dirty(a);
                     }
                 },
@@ -2345,9 +2344,8 @@ impl AnimationEditorExt for EditorApp {
                     "x",
                     move |a| {
                         if let Some(t) = transition_of(a, ti)
-                            && i < t.conditions.len()
+                            && t.conditions.try_remove(i).is_some()
                         {
-                            t.conditions.remove(i);
                             ctl_dirty(a);
                         }
                     },

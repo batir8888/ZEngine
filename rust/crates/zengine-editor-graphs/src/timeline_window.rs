@@ -856,10 +856,8 @@ impl TimelineWindowExt for EditorApp {
 
     /// Removes item `i` of a track's list.
     fn timeline_remove_item(&mut self, ti: usize, list: &str, i: usize) {
-        if let Some(l) = self.timeline_track(ti).and_then(|t| t.get_mut(list)).and_then(Json::as_array_mut)
-            && i < l.len()
-        {
-            l.remove(i);
+        if let Some(items) = self.timeline_track(ti).and_then(|t| t.get_mut(list)).and_then(Json::as_array_mut) {
+            items.try_remove(i);
         }
     }
 }

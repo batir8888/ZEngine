@@ -590,11 +590,7 @@ impl AssetToolsExt for EditorApp {
                     let glyph = b.btn(
                         "",
                         move |a| {
-                            let mut s = a.engine.settings_mut();
-                            let l = active_profile_scenes_mut(&mut s);
-                            if i < l.len() {
-                                l.remove(i);
-                            }
+                            active_profile_scenes_mut(&mut a.engine.settings_mut()).try_remove(i);
                         },
                         "ed-mini",
                     );

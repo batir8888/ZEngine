@@ -208,9 +208,7 @@ impl AnimationCurve {
     }
 
     pub fn remove_key(&mut self, index: usize) {
-        if index < self.keys.len() {
-            self.keys.remove(index);
-        }
+        self.keys.try_remove(index);
     }
 
     pub fn sort(&mut self) {
@@ -454,9 +452,7 @@ impl AnimationClip {
     }
 
     pub fn remove(&mut self, index: usize) {
-        if index < self.bindings.len() {
-            self.bindings.remove(index);
-        }
+        self.bindings.try_remove(index);
     }
 
     pub fn find_object(&self, path: &str, component: &str, property: &str) -> Option<usize> {
@@ -475,9 +471,7 @@ impl AnimationClip {
     }
 
     pub fn remove_object(&mut self, index: usize) {
-        if index < self.object_bindings.len() {
-            self.object_bindings.remove(index);
-        }
+        self.object_bindings.try_remove(index);
     }
 
     pub fn to_json(&self) -> Json {

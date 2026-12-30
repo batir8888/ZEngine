@@ -922,7 +922,7 @@ fn adapter(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Result<Ada
         let has = |name: &CStr| extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
         for needed in [ash::khr::swapchain::NAME, ash::khr::push_descriptor::NAME] {
             if !has(needed) {
-                return Err(format!("{name} has no {}", needed.to_string_lossy()));
+                return Err(format!("{name} has no {}", needed.display()));
             }
         }
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default();

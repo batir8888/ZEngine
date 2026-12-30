@@ -88,10 +88,9 @@ fn for_each_value(g: &mut VfxAsset, f: &mut dyn FnMut(&mut VfxValue)) {
 
 /// Removes operator `i`: settings bound to it get a value, later operators move up.
 fn remove_operator(g: &mut VfxAsset, i: usize) {
-    if i >= g.operators.len() {
+    if g.operators.try_remove(i).is_none() {
         return;
     }
-    g.operators.remove(i);
     for_each_value(g, &mut |v| match v {
         VfxValue::Operator(k) if *k == i => *v = VfxValue::Literal([0.0; 4]),
         VfxValue::Operator(k) if *k > i => *k -= 1,
@@ -288,10 +287,9 @@ impl VfxGraphExt for EditorApp {
             b.btn(
                 "Remove",
                 move |a| {
-                    if i < graph(a).properties.len() {
-                        graph(a).properties.remove(i);
+                    if graph(a).properties.try_remove(i).is_some() {
+                        a.vfx_commit();
                     }
-                    a.vfx_commit();
                 },
                 "",
             );
@@ -438,10 +436,9 @@ impl VfxGraphExt for EditorApp {
             b.btn(
                 "Remove",
                 move |a| {
-                    if i < graph(a).bursts.len() {
-                        graph(a).bursts.remove(i);
+                    if graph(a).bursts.try_remove(i).is_some() {
+                        a.vfx_commit();
                     }
-                    a.vfx_commit();
                 },
                 "",
             );
@@ -548,10 +545,9 @@ impl VfxGraphExt for EditorApp {
                 b.btn(
                     "x",
                     move |a| {
-                        if i < blocks(graph(a), c).len() {
-                            blocks_mut(graph(a), c).remove(i);
+                        if blocks_mut(graph(a), c).try_remove(i).is_some() {
+                            a.vfx_commit();
                         }
-                        a.vfx_commit();
                     },
                     "",
                 );
