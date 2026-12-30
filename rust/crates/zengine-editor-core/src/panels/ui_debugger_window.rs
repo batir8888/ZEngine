@@ -14,6 +14,6 @@ pub struct State {
 
 impl EditorApp {
     pub fn draw_ui_toolkit_debugger(&mut self) {
-        (crate::hooks::get().tools.draw_ui_toolkit_debugger)(self);
+        (self.extensions.tools.draw_ui_toolkit_debugger)(self);
     }
 }

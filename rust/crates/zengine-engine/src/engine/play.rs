@@ -6,7 +6,7 @@ use serde_json::json;
 use zengine_core::{ObjectId, log_error, log_warn};
 use zengine_math::Vec2;
 use zengine_physics::{PhysicsEvent, PhysicsEventKind};
-use zengine_platform::{input, keys, profile};
+use zengine_platform::{Key, input, profile};
 use zengine_render::UiDrawData;
 use zengine_scene::components::{Cloth, EmitterTransform, ParticleSystem, UIButton, WindZone};
 use zengine_script::{AnimationEventArgs, CollisionEvent, PhysicsMessage};
@@ -507,19 +507,19 @@ impl Engine {
         let enabled = self.input_enabled.get();
         let (m, down, wheel, nav_x, nav_y, tab_next, tab_prev, submit, cancel) = {
             let i = input::input();
-            let shift = i.key_down(keys::VK_SHIFT as i32);
+            let shift = i.is_key_down(Key::Shift);
             let mut nx = 0i32;
             let mut ny = 0i32;
-            if i.key_pressed(keys::VK_LEFT as i32) || i.gamepad_button_pressed(12) {
+            if i.is_key_pressed(Key::Left) || i.gamepad_button_pressed(12) {
                 nx -= 1;
             }
-            if i.key_pressed(keys::VK_RIGHT as i32) || i.gamepad_button_pressed(13) {
+            if i.is_key_pressed(Key::Right) || i.gamepad_button_pressed(13) {
                 nx += 1;
             }
-            if i.key_pressed(keys::VK_UP as i32) || i.gamepad_button_pressed(10) {
+            if i.is_key_pressed(Key::Up) || i.gamepad_button_pressed(10) {
                 ny += 1;
             }
-            if i.key_pressed(keys::VK_DOWN as i32) || i.gamepad_button_pressed(11) {
+            if i.is_key_pressed(Key::Down) || i.gamepad_button_pressed(11) {
                 ny -= 1;
             }
             // Quantized gamepad left-stick edge detection for discrete UI focus moves.
@@ -551,11 +551,9 @@ impl Engine {
             if sy != 0 && sy != psy {
                 ny = sy;
             }
-            let tab = i.key_pressed(keys::VK_TAB as i32);
-            let sub = i.key_pressed(keys::VK_RETURN as i32)
-                || i.key_pressed(keys::VK_SPACE as i32)
-                || i.gamepad_button_pressed(0);
-            let can = i.key_pressed(keys::VK_ESCAPE as i32) || i.gamepad_button_pressed(1);
+            let tab = i.is_key_pressed(Key::Tab);
+            let sub = i.is_key_pressed(Key::Enter) || i.is_key_pressed(Key::Space) || i.gamepad_button_pressed(0);
+            let can = i.is_key_pressed(Key::Escape) || i.gamepad_button_pressed(1);
             (i.mouse_position(), i.mouse_down(0), i.wheel(), nx, ny, tab && !shift, tab && shift, sub, can)
         };
         let origin = self.input_origin.get();

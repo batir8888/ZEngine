@@ -264,88 +264,85 @@ impl HandleCanvas for crate::panels::canvas_uitk::Canvas {
 
 impl EditorApp {
     pub fn install_editor_hooks(&mut self) {
-        (crate::hooks::get().scripting.install_editor_hooks)(self);
-    }
-    pub fn sync_service_mirror(&self) {
-        (crate::hooks::get().scripting.sync_service_mirror)(self);
+        (self.extensions.scripting.install_editor_hooks)(self);
     }
     pub fn script_call(&mut self, cmd: &Json) -> Json {
-        (crate::hooks::get().scripting.script_call)(self, cmd)
+        (self.extensions.scripting.script_call)(self, cmd)
     }
     pub fn refresh_script_menus(&mut self) {
-        (crate::hooks::get().scripting.refresh_script_menus)(self);
+        (self.extensions.scripting.refresh_script_menus)(self);
     }
     pub fn invoke_script_menu(&mut self, path: &str, context_component: u32) -> bool {
-        (crate::hooks::get().scripting.invoke_script_menu)(self, path, context_component)
+        (self.extensions.scripting.invoke_script_menu)(self, path, context_component)
     }
     pub fn draw_script_menu_items(&mut self, prefix: &str, context_component: u32, separator_first: bool) -> bool {
-        (crate::hooks::get().scripting.draw_script_menu_items)(self, prefix, context_component, separator_first)
+        (self.extensions.scripting.draw_script_menu_items)(self, prefix, context_component, separator_first)
     }
     pub fn draw_script_top_menus(&mut self) {
-        (crate::hooks::get().scripting.draw_script_top_menus)(self);
+        (self.extensions.scripting.draw_script_top_menus)(self);
     }
     pub fn run_pending_script_menus(&mut self) {
-        (crate::hooks::get().scripting.run_pending_script_menus)(self);
+        (self.extensions.scripting.run_pending_script_menus)(self);
     }
     pub fn update_script_windows(&mut self) {
-        (crate::hooks::get().scripting.update_script_windows)(self);
+        (self.extensions.scripting.update_script_windows)(self);
     }
     pub fn draw_script_window_menu(&mut self) {
-        (crate::hooks::get().scripting.draw_script_window_menu)(self);
+        (self.extensions.scripting.draw_script_window_menu)(self);
     }
     pub fn save_script_windows(&mut self) {
-        (crate::hooks::get().scripting.save_script_windows)(self);
+        (self.extensions.scripting.save_script_windows)(self);
     }
     pub fn restore_script_windows(&mut self) {
-        (crate::hooks::get().scripting.restore_script_windows)(self);
+        (self.extensions.scripting.restore_script_windows)(self);
     }
     pub fn refresh_script_extras(&mut self) {
-        (crate::hooks::get().scripting.refresh_script_extras)(self);
+        (self.extensions.scripting.refresh_script_extras)(self);
     }
     pub fn refresh_custom_tools(&mut self) {
-        (crate::hooks::get().scripting.refresh_custom_tools)(self);
+        (self.extensions.scripting.refresh_custom_tools)(self);
     }
     pub fn custom_tool_available(&self, type_name: &str) -> bool {
-        (crate::hooks::get().scripting.custom_tool_available)(self, type_name)
+        (self.extensions.scripting.custom_tool_available)(self, type_name)
     }
     pub fn set_custom_tool(&mut self, type_name: &str) {
-        (crate::hooks::get().scripting.set_custom_tool)(self, type_name);
+        (self.extensions.scripting.set_custom_tool)(self, type_name);
     }
     pub fn update_script_gizmos(&mut self) {
-        (crate::hooks::get().scripting.update_script_gizmos)(self);
+        (self.extensions.scripting.update_script_gizmos)(self);
     }
     pub fn draw_gizmo_menu(&mut self) {
-        (crate::hooks::get().scripting.draw_gizmo_menu)(self);
+        (self.extensions.scripting.draw_gizmo_menu)(self);
     }
     pub fn load_gizmo_settings(&mut self) {
-        (crate::hooks::get().scripting.load_gizmo_settings)(self);
+        (self.extensions.scripting.load_gizmo_settings)(self);
     }
     pub fn gizmo_settings_json(&self) -> Json {
-        (crate::hooks::get().scripting.gizmo_settings_json)(self)
+        (self.extensions.scripting.gizmo_settings_json)(self)
     }
     pub fn save_gizmo_settings(&mut self) {
-        (crate::hooks::get().scripting.save_gizmo_settings)(self);
+        (self.extensions.scripting.save_gizmo_settings)(self);
     }
     pub fn run_execute_method_batch(&mut self, project: &Path) -> i32 {
-        (crate::hooks::get().scripting.run_execute_method_batch)(self, project)
+        (self.extensions.scripting.run_execute_method_batch)(self, project)
     }
     pub fn execute_method(&mut self, method: &str) -> i32 {
-        (crate::hooks::get().scripting.execute_method)(self, method)
+        (self.extensions.scripting.execute_method)(self, method)
     }
     pub fn has_managed_inspector(&mut self, script_type: &str) -> bool {
-        (crate::hooks::get().scripting.has_managed_inspector)(self, script_type)
+        (self.extensions.scripting.has_managed_inspector)(self, script_type)
     }
     pub fn draw_managed_inspector(&mut self, script: ObjectId) {
-        (crate::hooks::get().scripting.draw_managed_inspector)(self, script);
+        (self.extensions.scripting.draw_managed_inspector)(self, script);
     }
     pub fn apply_script_changes(&mut self, changes: &Json) {
-        (crate::hooks::get().scripting.apply_script_changes)(self, changes);
+        (self.extensions.scripting.apply_script_changes)(self, changes);
     }
     pub fn begin_script_gui_pass(&mut self) {
-        (crate::hooks::get().scripting.begin_script_gui_pass)(self);
+        (self.extensions.scripting.begin_script_gui_pass)(self);
     }
     pub fn end_script_gui_pass(&mut self) {
-        (crate::hooks::get().scripting.end_script_gui_pass)(self);
+        (self.extensions.scripting.end_script_gui_pass)(self);
     }
     pub fn draw_scene_handles(
         &mut self,
@@ -356,6 +353,6 @@ impl EditorApp {
         view_proj: Mat4,
         builtin_hot: bool,
     ) -> bool {
-        (crate::hooks::get().scripting.draw_scene_handles)(self, view, img_min, w, h, view_proj, builtin_hot)
+        (self.extensions.scripting.draw_scene_handles)(self, view, img_min, w, h, view_proj, builtin_hot)
     }
 }

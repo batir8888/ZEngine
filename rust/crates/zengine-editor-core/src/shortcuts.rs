@@ -11,72 +11,113 @@ use crate::app::{EditorApp, Tool};
 use crate::gui;
 use crate::platform;
 
-const NAMED_KEYS: &[(&str, i32)] = &[
-    ("Delete", gui::key::DELETE),
-    ("Backspace", gui::key::BACKSPACE),
-    ("Enter", gui::key::ENTER),
-    ("Escape", gui::key::ESCAPE),
-    ("Space", gui::key::SPACE),
-    ("Tab", gui::key::TAB),
-    ("Insert", gui::key::INSERT),
-    ("Home", gui::key::HOME),
-    ("End", gui::key::END),
-    ("PageUp", gui::key::PAGE_UP),
-    ("PageDown", gui::key::PAGE_DOWN),
-    ("Left", gui::key::LEFT),
-    ("Right", gui::key::RIGHT),
-    ("Up", gui::key::UP),
-    ("Down", gui::key::DOWN),
-    ("Minus", gui::key::MINUS),
-    ("Equal", gui::key::EQUAL),
-    ("Comma", gui::key::COMMA),
-    ("Period", gui::key::PERIOD),
-    ("Slash", gui::key::SLASH),
-    ("Backquote", gui::key::GRAVE),
-    ("LeftBracket", gui::key::LEFT_BRACKET),
-    ("RightBracket", gui::key::RIGHT_BRACKET),
-    ("Semicolon", gui::key::SEMICOLON),
+const NAMED_KEYS: &[(&str, gui::Key)] = &[
+    ("Delete", gui::Key::Delete),
+    ("Backspace", gui::Key::Backspace),
+    ("Enter", gui::Key::Enter),
+    ("Escape", gui::Key::Escape),
+    ("Space", gui::Key::Space),
+    ("Tab", gui::Key::Tab),
+    ("Insert", gui::Key::Insert),
+    ("Home", gui::Key::Home),
+    ("End", gui::Key::End),
+    ("PageUp", gui::Key::PageUp),
+    ("PageDown", gui::Key::PageDown),
+    ("Left", gui::Key::Left),
+    ("Right", gui::Key::Right),
+    ("Up", gui::Key::Up),
+    ("Down", gui::Key::Down),
+    ("Minus", gui::Key::Minus),
+    ("Equal", gui::Key::Equal),
+    ("Comma", gui::Key::Comma),
+    ("Period", gui::Key::Period),
+    ("Slash", gui::Key::Slash),
+    ("Backquote", gui::Key::Grave),
+    ("LeftBracket", gui::Key::LeftBracket),
+    ("RightBracket", gui::Key::RightBracket),
+    ("Semicolon", gui::Key::Semicolon),
 ];
 
 /// The name of a key in shortcut text ("A", "5", "F3", "Delete"); empty for keys shortcuts cannot use.
-pub fn key_name(key: i32) -> String {
-    if (gui::letter('A')..=gui::letter('Z')).contains(&key) {
-        return ((b'A' + (key - gui::letter('A')) as u8) as char).to_string();
+pub fn key_name(key: gui::Key) -> String {
+    match key {
+        gui::Key::A
+        | gui::Key::B
+        | gui::Key::C
+        | gui::Key::D
+        | gui::Key::E
+        | gui::Key::F
+        | gui::Key::G
+        | gui::Key::H
+        | gui::Key::I
+        | gui::Key::J
+        | gui::Key::K
+        | gui::Key::L
+        | gui::Key::M
+        | gui::Key::N
+        | gui::Key::O
+        | gui::Key::P
+        | gui::Key::Q
+        | gui::Key::R
+        | gui::Key::S
+        | gui::Key::T
+        | gui::Key::U
+        | gui::Key::V
+        | gui::Key::W
+        | gui::Key::X
+        | gui::Key::Y
+        | gui::Key::Z
+        | gui::Key::Digit0
+        | gui::Key::Digit1
+        | gui::Key::Digit2
+        | gui::Key::Digit3
+        | gui::Key::Digit4
+        | gui::Key::Digit5
+        | gui::Key::Digit6
+        | gui::Key::Digit7
+        | gui::Key::Digit8
+        | gui::Key::Digit9
+        | gui::Key::F1
+        | gui::Key::F2
+        | gui::Key::F3
+        | gui::Key::F4
+        | gui::Key::F5
+        | gui::Key::F6
+        | gui::Key::F7
+        | gui::Key::F8
+        | gui::Key::F9
+        | gui::Key::F10
+        | gui::Key::F11
+        | gui::Key::F12 => gui::key_name(key),
+        _ => NAMED_KEYS.iter().find(|(_, k)| *k == key).map(|(n, _)| (*n).to_string()).unwrap_or_default(),
     }
-    if (gui::digit(0)..=gui::digit(9)).contains(&key) {
-        return ((b'0' + (key - gui::digit(0)) as u8) as char).to_string();
-    }
-    if (gui::function(1)..=gui::function(12)).contains(&key) {
-        return format!("F{}", key - gui::function(1) + 1);
-    }
-    NAMED_KEYS.iter().find(|(_, k)| *k == key).map(|(n, _)| n.to_string()).unwrap_or_default()
 }
 
-/// Ctrl, Shift, Alt (generic, left and right) and the Windows keys.
-pub fn is_modifier_key(k: i32) -> bool {
-    (0x10..=0x12).contains(&k) || (0xA0..=0xA5).contains(&k) || k == 0x5B || k == 0x5C
+/// Ctrl, Shift, Alt (generic, left and right) and the Super/Windows keys.
+pub fn is_modifier_key(k: gui::Key) -> bool {
+    k.is_modifier()
 }
 
 /// A key with modifiers ("Ctrl+Shift+S").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyCombo {
-    /// Virtual-key code, 0 = none.
-    pub key: i32,
+    /// Platform-neutral key (`Key::None` = unbound).
+    pub key: gui::Key,
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
 }
 
 impl KeyCombo {
-    pub fn new(key: i32, ctrl: bool, shift: bool, alt: bool) -> Self {
+    pub fn new(key: gui::Key, ctrl: bool, shift: bool, alt: bool) -> Self {
         Self { key, ctrl, shift, alt }
     }
     pub fn is_empty(&self) -> bool {
-        self.key == 0
+        self.key == gui::Key::None
     }
     /// The combination is pressed this frame (exact modifiers).
     pub fn pressed(&self) -> bool {
-        if self.key == 0 {
+        if self.key == gui::Key::None {
             return false;
         }
         let io = gui::io();
@@ -86,7 +127,7 @@ impl KeyCombo {
             && gui::is_key_pressed(self.key, false)
     }
     pub fn to_text(&self) -> String {
-        if self.key == 0 {
+        if self.key == gui::Key::None {
             return String::new();
         }
         let mut s = String::new();
@@ -131,8 +172,8 @@ impl KeyCombo {
                     } else {
                         for &(n, k) in NAMED_KEYS {
                             if n.to_ascii_uppercase() == up
-                                || (up == "DEL" && k == gui::key::DELETE)
-                                || (up == "ESC" && k == gui::key::ESCAPE)
+                                || (up == "DEL" && k == gui::Key::Delete)
+                                || (up == "ESC" && k == gui::Key::Escape)
                             {
                                 c.key = k;
                             }
@@ -511,13 +552,13 @@ impl EditorApp {
         }
         let io = gui::io();
         let id = self.shortcuts.capture_id.clone();
-        if gui::is_key_pressed(gui::key::ESCAPE, false) {
+        if gui::is_key_pressed(gui::Key::Escape, false) {
             self.shortcuts.capturing = false;
-        } else if gui::is_key_pressed(gui::key::BACKSPACE, false) && !io.key_ctrl && !io.key_shift && !io.key_alt {
+        } else if gui::is_key_pressed(gui::Key::Backspace, false) && !io.key_ctrl && !io.key_shift && !io.key_alt {
             self.set_binding(&id, KeyCombo::default());
             self.shortcuts.capturing = false;
         } else {
-            for k in 0x08..gui::key::COUNT {
+            for &k in gui::Key::ALL {
                 if is_modifier_key(k) || !gui::is_key_pressed(k, false) || key_name(k).is_empty() {
                     continue;
                 }

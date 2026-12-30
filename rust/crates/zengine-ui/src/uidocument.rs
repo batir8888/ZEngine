@@ -251,45 +251,45 @@ struct FrameInput {
     pressed: [bool; 3],
     released: [bool; 3],
     wheel: f32,
-    keys: Vec<i32>,
+    keys: Vec<zengine_platform::Key>,
     chars: Vec<char>,
 }
 
-const KEYS: [u8; 21] = [
-    keys::VK_TAB,
-    keys::VK_LEFT,
-    keys::VK_RIGHT,
-    keys::VK_UP,
-    keys::VK_DOWN,
-    keys::VK_HOME,
-    keys::VK_END,
-    keys::VK_PRIOR,
-    keys::VK_NEXT,
-    keys::VK_BACK,
-    keys::VK_DELETE,
-    keys::VK_RETURN,
-    keys::VK_ESCAPE,
-    keys::VK_SPACE,
-    b'A',
-    b'C',
-    b'V',
-    b'X',
-    b'Z',
-    b'Y',
-    keys::VK_F1 + 1, // F2
+const KEYS: [zengine_platform::Key; 21] = [
+    keys::Key::Tab,
+    keys::Key::Left,
+    keys::Key::Right,
+    keys::Key::Up,
+    keys::Key::Down,
+    keys::Key::Home,
+    keys::Key::End,
+    keys::Key::PageUp,
+    keys::Key::PageDown,
+    keys::Key::Backspace,
+    keys::Key::Delete,
+    keys::Key::Enter,
+    keys::Key::Escape,
+    keys::Key::Space,
+    keys::Key::A,
+    keys::Key::C,
+    keys::Key::V,
+    keys::Key::X,
+    keys::Key::Z,
+    keys::Key::Y,
+    keys::Key::F2,
 ];
 
 impl FrameInput {
     fn read() -> FrameInput {
         let i = input::input();
         let mut mods = 0;
-        if i.key_down(keys::VK_SHIFT as i32) {
+        if i.is_key_down(keys::Key::Shift) {
             mods |= modifiers::SHIFT;
         }
-        if i.key_down(keys::VK_CONTROL as i32) {
+        if i.is_key_down(keys::Key::Control) {
             mods |= modifiers::CTRL;
         }
-        if i.key_down(keys::VK_MENU as i32) {
+        if i.is_key_down(keys::Key::Alt) {
             mods |= modifiers::ALT;
         }
         FrameInput {
@@ -297,7 +297,7 @@ impl FrameInput {
             pressed: [0, 1, 2].map(|b| i.mouse_pressed(b)),
             released: [0, 1, 2].map(|b| i.mouse_released(b)),
             wheel: i.wheel(),
-            keys: KEYS.iter().map(|&k| k as i32).filter(|&k| i.key_pressed(k)).collect(),
+            keys: KEYS.iter().copied().filter(|&k| i.is_key_pressed(k)).collect(),
             chars: i.chars().to_vec(),
         }
     }
@@ -580,8 +580,8 @@ impl UiDocumentSystem {
             if d.panel.focused().is_none() {
                 self.focused = 0;
             } else {
-                for &vk in &inp.keys {
-                    d.panel.key_down(Key::from_vk(vk), mods);
+                for &key in &inp.keys {
+                    d.panel.key_down(Key::from_platform(key), mods);
                 }
                 if d.panel.wants_text_input() {
                     for &ch in &inp.chars {

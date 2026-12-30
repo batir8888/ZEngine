@@ -17,8 +17,7 @@ fn open_app(dir: &std::path::Path) -> EditorApp {
     gui::use_local_clipboard(true);
     let root = dir.join("Proj");
     assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
-    zengine_editor::register_panels();
-    let mut app = EditorApp::new(Args::default());
+    let mut app = zengine_editor::new_app(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.join("Shortcuts"));
     app.register_commands();
@@ -95,16 +94,16 @@ fn hierarchy_lists_selects_filters_and_renames() {
     assert!(tree.rows().iter().any(|r| r.id == child as u64));
 
     // Search: a flat list of matches.
-    app.hierarchy_uitk.filter = "chi".into();
+    app.workspace.hierarchy_uitk.filter = "chi".into();
     frames(&mut app, 2);
     let rows: Vec<u64> = tree.rows().iter().map(|r| r.id).collect();
     assert_eq!(rows, vec![child as u64]);
-    app.hierarchy_uitk.filter = "nothing like this".into();
+    app.workspace.hierarchy_uitk.filter = "nothing like this".into();
     frames(&mut app, 2);
     let empty = root.q_as::<Label>("empty", "").unwrap();
     assert_eq!(empty.text(), "No objects match the search");
     assert!(!empty.style().display_none);
-    app.hierarchy_uitk.filter.clear();
+    app.workspace.hierarchy_uitk.filter.clear();
     frames(&mut app, 2);
 
     // Selecting in the tree selects in the editor.
@@ -246,7 +245,7 @@ fn inspector_binds_fields_filters_and_menus() {
     assert!(layer.choices().iter().any(|c| c == "0: Default"), "{:?}", layer.choices());
 
     // Filter: only the matching rows and components stay.
-    app.inspector_uitk.filter = "scale".into();
+    app.workspace.inspector_uitk.filter = "scale".into();
     frames(&mut app, 3);
     let root = panel_root(&app, "Inspector");
     let shown: Vec<String> = root
@@ -259,7 +258,7 @@ fn inspector_binds_fields_filters_and_menus() {
     assert_eq!(shown, vec!["Transform".to_string(), "Mesh Renderer".to_string()]);
     let pos = root.query("", "", "").into_iter().find(|e| e.binding_path() == "position").unwrap();
     assert!(pos.has_class("insp-hidden"));
-    app.inspector_uitk.filter.clear();
+    app.workspace.inspector_uitk.filter.clear();
     frames(&mut app, 3);
     let root = panel_root(&app, "Inspector");
     assert!(root.query("", "insp-hidden", "").is_empty());
@@ -282,7 +281,7 @@ fn inspector_binds_fields_filters_and_menus() {
     assert!(app.scene().find_component_by_name(go, "Rigidbody").is_none());
 
     // Add Component popup opens a search list.
-    app.inspector_uitk.add_component = true;
+    app.workspace.inspector_uitk.add_component = true;
     frames(&mut app, 1);
     assert!(app.menus.popups.as_ref().is_some_and(|h| h.panel().overlay().child_count() > 0));
     app.shutdown();
@@ -327,11 +326,11 @@ fn project_shows_tiles_creates_renames_and_moves() {
     let sel: Vec<Element> = root.query("", "proj-tile--selected", "");
     assert_eq!(sel.len(), 1);
     // Search.
-    app.project_uitk.filter = "shader".into();
+    app.workspace.project_uitk.filter = "shader".into();
     frames(&mut app, 1);
     let n = root.query("", "proj-tile", "").len();
     assert_eq!(n, 1);
-    app.project_uitk.filter.clear();
+    app.workspace.project_uitk.filter.clear();
 
     // Rename keeps the extension and the .meta; moves go into folders.
     assert!(app.rename_asset("Assets/New Material.mat", "Brick"));
@@ -561,7 +560,7 @@ fn console_filters_collapses_and_shows_details() {
     log::info("hello world");
     log::error("NullReferenceException\n  at Player.Update () (at Assets/Player.cs:42)");
     frames(&mut app, 2);
-    let rows = app.console_uitk.rows();
+    let rows = app.workspace.console_uitk.rows();
     assert_eq!(rows.len(), 4);
     let root = panel_root(&app, "Console");
     assert_eq!(root.q_as::<Toggle>("f-info", "").unwrap().text_element().text(), "2");
@@ -570,26 +569,26 @@ fn console_filters_collapses_and_shows_details() {
     // Collapse groups identical messages.
     app.prefs.console_collapse = true;
     frames(&mut app, 1);
-    let rows = app.console_uitk.rows();
+    let rows = app.workspace.console_uitk.rows();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].count, 2);
     app.prefs.console_collapse = false;
     // Level filters and search.
-    app.console_uitk.show_info = false;
+    app.workspace.console_uitk.show_info = false;
     frames(&mut app, 1);
-    assert_eq!(app.console_uitk.rows().len(), 2);
-    app.console_uitk.show_info = true;
-    app.console_uitk.search = "CAREFUL".into();
+    assert_eq!(app.workspace.console_uitk.rows().len(), 2);
+    app.workspace.console_uitk.show_info = true;
+    app.workspace.console_uitk.search = "CAREFUL".into();
     frames(&mut app, 1);
-    assert_eq!(app.console_uitk.rows().len(), 1);
-    assert_eq!(app.console_uitk.row_message(0).as_deref(), Some("careful"));
-    app.console_uitk.search.clear();
+    assert_eq!(app.workspace.console_uitk.rows().len(), 1);
+    assert_eq!(app.workspace.console_uitk.row_message(0).as_deref(), Some("careful"));
+    app.workspace.console_uitk.search.clear();
     frames(&mut app, 1);
 
     // The detail pane shows the selected message; script locations are links.
-    app.console_uitk.selected_log = 3;
+    app.workspace.console_uitk.selected_log = 3;
     frames(&mut app, 1);
-    let lines = app.console_uitk.detail_lines();
+    let lines = app.workspace.console_uitk.detail_lines();
     assert_eq!(lines.len(), 2, "{lines:?}");
     let root = panel_root(&app, "Console");
     let links = root.query("", "con-line--link", "");
@@ -598,7 +597,7 @@ fn console_filters_collapses_and_shows_details() {
     // New messages are appended without refiltering.
     log::info("more");
     frames(&mut app, 1);
-    assert_eq!(app.console_uitk.rows().len(), 5);
+    assert_eq!(app.workspace.console_uitk.rows().len(), 5);
     app.shutdown();
 }
 
@@ -676,7 +675,7 @@ fn asset_inspectors_and_shader_assets() {
     frames(&mut app, 2);
     let root = panel_root(&app, "Asset Inspector");
     assert!(has_text(root, "Assembly References"));
-    assert_eq!(app.panels.asmdef_doc["name"], "Game");
+    assert_eq!(app.workspace.panels.asmdef_doc["name"], "Game");
 
     // Asset picker entries and names.
     let entries = asset_picker_entries(&mut app.db(), "Material");

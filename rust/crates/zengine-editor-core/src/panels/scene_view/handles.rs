@@ -9,7 +9,7 @@ impl EditorApp {
         let objs = self.selected_objects();
         let e = self.engine.clone();
         let scene = e.scene().borrow();
-        self.scene_view.group_start = objs
+        self.views.scene_view.group_start = objs
             .into_iter()
             .map(|g| GroupStart {
                 id: g,
@@ -22,7 +22,7 @@ impl EditorApp {
 
     pub(super) fn apply_to_group(&mut self, delta: Vec3) {
         let mut scene = self.scene_mut();
-        for gs in &self.scene_view.group_start {
+        for gs in &self.views.scene_view.group_start {
             if scene.is_alive(gs.id) {
                 scene.set_position(gs.id, gs.pos + delta);
             }
@@ -34,23 +34,23 @@ impl EditorApp {
     pub(super) fn update_gizmo(&mut self, io: &Canvas, go: ObjectId, ray: &Ray, hovered: bool) {
         let pos = self.handle_position(go);
         let size = self.gizmo_size(pos);
-        let view = self.scene_view.view_matrix;
-        let view_proj = view * self.scene_view.proj_matrix;
-        let (w, h) = (self.scene_view.image_size.x, self.scene_view.image_size.y);
+        let view = self.views.scene_view.view_matrix;
+        let view_proj = view * self.views.scene_view.proj_matrix;
+        let (w, h) = (self.views.scene_view.image_size.x, self.views.scene_view.image_size.y);
         let to_screen = |p: Vec3| {
             let n = view_proj.project(p);
             Vec2::new((n.x * 0.5 + 0.5) * w, (1.0 - (n.y * 0.5 + 0.5)) * h)
         };
         let in_front = |p: Vec3| view.transform_point(p).z > 0.01;
-        let img = self.scene_view.image_min;
+        let img = self.views.scene_view.image_min;
         let mouse = Vec2::new(io.mouse.x - img.x, io.mouse.y - img.y);
         let transform_tool = self.tool == Tool::Transform;
         let ring_r = if transform_tool { size * 1.4 } else { size * 0.9 };
         let scale_at = if transform_tool { size * 0.55 } else { size };
 
-        if !self.scene_view.gizmo.dragging {
+        if !self.views.scene_view.gizmo.dragging {
             {
-                let g = &mut self.scene_view.gizmo;
+                let g = &mut self.views.scene_view.gizmo;
                 g.hover_axis = -1;
                 g.hover_kind = -1;
                 g.vertex_marker = false;
@@ -61,7 +61,7 @@ impl EditorApp {
             // Vertex snapping: hold V, grab the selection's vertex nearest to the mouse.
             if io.key_held(Key::V) && (self.tool_has(K_MOVE) || self.tool_has(K_RECT_MOVE)) {
                 if let Some(v) = self.nearest_vertex(Some(go), mouse, 60.0) {
-                    let g = &mut self.scene_view.gizmo;
+                    let g = &mut self.views.scene_view.gizmo;
                     g.vertex_marker = true;
                     g.vertex_pos = v;
                     g.hover_kind = K_VERTEX;
@@ -149,8 +149,8 @@ impl EditorApp {
                     }
                 }
             }
-            self.scene_view.gizmo.hover_kind = hover.0;
-            self.scene_view.gizmo.hover_axis = hover.1;
+            self.views.scene_view.gizmo.hover_kind = hover.0;
+            self.views.scene_view.gizmo.hover_axis = hover.1;
             if hover.0 >= 0 && io.clicked(0) {
                 let a = hover.1;
                 let (rot, scale) = {
@@ -158,7 +158,7 @@ impl EditorApp {
                     (scene.rotation(go), scene.transform(go).local_scale)
                 };
                 {
-                    let g = &mut self.scene_view.gizmo;
+                    let g = &mut self.views.scene_view.gizmo;
                     g.active_axis = a;
                     g.active_kind = hover.0;
                     g.dragging = true;
@@ -174,7 +174,7 @@ impl EditorApp {
                 match hover.0 {
                     K_ROTATE => {
                         let dir = self.gizmo_axis(go, a as usize);
-                        let g = &mut self.scene_view.gizmo;
+                        let g = &mut self.views.scene_view.gizmo;
                         g.axis_dir = dir;
                         g.ref_vec = match ray_plane(ray, pos, dir) {
                             Some(t) => (ray.at(t) - pos).normalize(),
@@ -183,7 +183,7 @@ impl EditorApp {
                     }
                     K_MOVE | K_SCALE => {
                         let dir = self.gizmo_axis(go, a as usize);
-                        let g = &mut self.scene_view.gizmo;
+                        let g = &mut self.views.scene_view.gizmo;
                         g.axis_dir = dir;
                         g.start_param = ray_line_closest_param(ray, pos, dir);
                         if hover.0 == K_SCALE && transform_tool {
@@ -192,13 +192,13 @@ impl EditorApp {
                     }
                     K_FREE => {
                         let n = self.cam.forward();
-                        let g = &mut self.scene_view.gizmo;
+                        let g = &mut self.views.scene_view.gizmo;
                         g.plane_normal = n;
                         g.plane_start = ray_plane(ray, pos, n).map_or(pos, |t| ray.at(t));
                     }
                     K_RECT | K_RECT_MOVE => {
                         let r = self.rect_frame(go);
-                        let g = &mut self.scene_view.gizmo;
+                        let g = &mut self.views.scene_view.gizmo;
                         g.rect = r;
                         g.plane_normal = r.n;
                         g.plane_start = ray_plane(ray, pos, r.n).map_or(pos, |t| ray.at(t));
@@ -211,7 +211,7 @@ impl EditorApp {
 
         // ---- dragging
         if !io.down(0) {
-            let g = &mut self.scene_view.gizmo;
+            let g = &mut self.views.scene_view.gizmo;
             g.dragging = false;
             g.active_axis = -1;
             g.active_kind = -1;
@@ -231,7 +231,7 @@ impl EditorApp {
             }
             p
         };
-        let g = self.scene_view.gizmo;
+        let g = self.views.scene_view.gizmo;
         match g.active_kind {
             K_MOVE => {
                 let param = ray_line_closest_param(ray, g.start_pos, g.axis_dir);
@@ -243,7 +243,7 @@ impl EditorApp {
                 if !self.local_space && snap.grid {
                     np = snap_grid(np, g.active_axis);
                 }
-                self.scene_view.gizmo.drag_offset = np - g.start_pos;
+                self.views.scene_view.gizmo.drag_offset = np - g.start_pos;
                 self.apply_to_group(np - g.start_pos);
                 self.mark_changed("Move");
             }
@@ -255,7 +255,7 @@ impl EditorApp {
                     self.add_layer_ignores(&mut ignore, false);
                     {
                         let scene = self.scene();
-                        for gs in &self.scene_view.group_start {
+                        for gs in &self.views.scene_view.group_start {
                             if scene.is_alive(gs.id) {
                                 let mut sub = Vec::new();
                                 subtree(&scene, gs.id, &mut sub);
@@ -275,7 +275,7 @@ impl EditorApp {
                     }
                     np = snap_grid(g.start_pos + d, -1);
                 }
-                self.scene_view.gizmo.drag_offset = np - g.start_pos;
+                self.views.scene_view.gizmo.drag_offset = np - g.start_pos;
                 self.apply_to_group(np - g.start_pos);
                 self.mark_changed("Move");
             }
@@ -285,15 +285,15 @@ impl EditorApp {
                 if target.is_none() {
                     let mut ignore = self.scene_hidden.clone();
                     self.add_layer_ignores(&mut ignore, false);
-                    ignore.extend(self.scene_view.group_start.iter().map(|gs| gs.id));
+                    ignore.extend(self.views.scene_view.group_start.iter().map(|gs| gs.id));
                     target = self.raycast_scene(ray, &ignore).map(|h| h.point);
                 }
                 if let Some(t) = target {
                     let np = t - g.grab_offset;
-                    self.scene_view.gizmo.drag_offset = np - g.start_pos;
+                    self.views.scene_view.gizmo.drag_offset = np - g.start_pos;
                     self.apply_to_group(np - g.start_pos);
-                    self.scene_view.gizmo.vertex_marker = true;
-                    self.scene_view.gizmo.vertex_pos = t;
+                    self.views.scene_view.gizmo.vertex_marker = true;
+                    self.views.scene_view.gizmo.vertex_pos = t;
                     self.mark_changed("Vertex Snap");
                 }
             }
@@ -304,13 +304,13 @@ impl EditorApp {
                 if inc {
                     ang = (ang / snap.rotate).round() * snap.rotate;
                 }
-                self.scene_view.gizmo.drag_angle = ang;
+                self.views.scene_view.gizmo.drag_angle = ang;
                 let dq = Quat::angle_axis(ang, g.axis_dir);
                 let center = self.handle_center;
                 let mut scene = self.scene_mut();
                 scene.set_rotation(go, dq * g.start_rot);
                 // Pivot: the others turn around the active object; Center: everything turns around the centre.
-                for gs in &self.scene_view.group_start {
+                for gs in &self.views.scene_view.group_start {
                     if (gs.id == go && !center) || !scene.is_alive(gs.id) {
                         continue;
                     }
@@ -332,7 +332,7 @@ impl EditorApp {
                 if inc {
                     factor = snap.scale.max((factor / snap.scale).round() * snap.scale);
                 }
-                self.scene_view.gizmo.drag_scale = factor;
+                self.views.scene_view.gizmo.drag_scale = factor;
                 let axis = g.active_axis.clamp(0, 2) as usize;
                 let scaled = |s: Vec3| {
                     if all {
@@ -345,7 +345,7 @@ impl EditorApp {
                 let center = self.handle_center;
                 let mut scene = self.scene_mut();
                 scene.transform_mut(go).local_scale = scaled(g.start_scale);
-                for gs in &self.scene_view.group_start {
+                for gs in &self.views.scene_view.group_start {
                     if (gs.id == go && !center) || !scene.is_alive(gs.id) {
                         continue;
                     }
@@ -375,7 +375,7 @@ impl EditorApp {
                 }
                 if g.active_kind == K_RECT_MOVE {
                     let np = snap_grid(g.start_pos + r.u * du + r.v * dv, -1);
-                    self.scene_view.gizmo.drag_offset = np - g.start_pos;
+                    self.views.scene_view.gizmo.drag_offset = np - g.start_pos;
                     self.apply_to_group(np - g.start_pos);
                     self.mark_changed("Move");
                     return;
@@ -430,12 +430,12 @@ impl EditorApp {
         let size = self.gizmo_size(pos);
         let (cam_pos, cam_fwd, cam_right, cam_up) =
             (self.cam.position, self.cam.forward(), self.cam.right(), self.cam.up());
-        let view_proj = self.scene_view.view_matrix * self.scene_view.proj_matrix;
-        let o = self.scene_view.image_min;
-        let (w, h) = (self.scene_view.image_size.x, self.scene_view.image_size.y);
+        let view_proj = self.views.scene_view.view_matrix * self.views.scene_view.proj_matrix;
+        let o = self.views.scene_view.image_min;
+        let (w, h) = (self.views.scene_view.image_size.x, self.views.scene_view.image_size.y);
         let ortho = self.cam.ortho;
         let transform_tool = self.tool == Tool::Transform;
-        let g = self.scene_view.gizmo;
+        let g = self.views.scene_view.gizmo;
         let depth = |p: Vec3| (p - cam_pos).dot(cam_fwd);
         let proj = |p: Vec3| {
             let n = view_proj.project(p);

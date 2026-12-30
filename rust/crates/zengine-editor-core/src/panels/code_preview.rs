@@ -19,6 +19,6 @@ pub fn has_preview(rec: &AssetRecord) -> bool {
 
 impl EditorApp {
     pub fn draw_code_preview(&mut self, rec: &AssetRecord) {
-        (crate::hooks::get().tools.draw_code_preview)(self, rec);
+        (self.extensions.tools.draw_code_preview)(self, rec);
     }
 }

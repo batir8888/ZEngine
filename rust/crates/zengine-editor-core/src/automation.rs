@@ -61,20 +61,20 @@ impl EditorApp {
                         if !k.is_empty() {
                             if down {
                                 if k.ctrl {
-                                    gui::add_key_event(gui::key::CONTROL, true);
+                                    gui::add_key_event(gui::Key::Control, true);
                                 }
                                 if k.shift {
-                                    gui::add_key_event(gui::key::SHIFT, true);
+                                    gui::add_key_event(gui::Key::Shift, true);
                                 }
                                 if k.alt {
-                                    gui::add_key_event(gui::key::ALT, true);
+                                    gui::add_key_event(gui::Key::Alt, true);
                                 }
                                 gui::add_key_event(k.key, true);
                             } else {
                                 gui::add_key_event(k.key, false);
-                                gui::add_key_event(gui::key::CONTROL, false);
-                                gui::add_key_event(gui::key::SHIFT, false);
-                                gui::add_key_event(gui::key::ALT, false);
+                                gui::add_key_event(gui::Key::Control, false);
+                                gui::add_key_event(gui::Key::Shift, false);
+                                gui::add_key_event(gui::Key::Alt, false);
                             }
                         }
                     }
@@ -359,13 +359,13 @@ impl EditorApp {
 }
 
 /// The keys test scripts name directly.
-fn named_key(name: &str) -> Option<i32> {
+fn named_key(name: &str) -> Option<gui::Key> {
     Some(match name {
-        "Delete" => gui::key::DELETE,
+        "Delete" => gui::Key::Delete,
         "F2" => gui::function(2),
         "F" | "W" | "E" | "R" | "Q" => gui::letter(name.chars().next()?),
-        "Enter" => gui::key::ENTER,
-        "Escape" => gui::key::ESCAPE,
+        "Enter" => gui::Key::Enter,
+        "Escape" => gui::Key::Escape,
         _ => return None,
     })
 }

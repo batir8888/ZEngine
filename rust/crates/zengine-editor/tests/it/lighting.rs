@@ -25,8 +25,7 @@ fn open_app(dir: &std::path::Path) -> Option<EditorApp> {
     gui::use_local_clipboard(true);
     let root = dir.join("Proj");
     assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
-    zengine_editor::register_panels();
-    let mut app = EditorApp::new(Args::default());
+    let mut app = zengine_editor::new_app(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.join("Shortcuts"));
     app.register_commands();
@@ -51,7 +50,7 @@ fn generate_lighting_bakes_probe_volumes_next_to_the_scene() {
     assert_eq!(app.scene().path, "Assets/Scenes/Main.scene");
     // Without static objects or a probe volume nothing is baked.
     app.generate_lighting();
-    assert!(app.lighting_window.job.is_none());
+    assert!(app.views.lighting_window.job.is_none());
 
     let volume = {
         let mut s = app.scene_mut();
@@ -65,12 +64,12 @@ fn generate_lighting_bakes_probe_volumes_next_to_the_scene() {
         pv.spacing = 2.0;
         v
     };
-    app.lighting_window.settings.probe_samples = 64;
-    app.lighting_window.settings.lightmap_samples = 16;
-    app.lighting_window.settings.texels_per_unit = 2.0;
+    app.views.lighting_window.settings.probe_samples = 64;
+    app.views.lighting_window.settings.lightmap_samples = 16;
+    app.views.lighting_window.settings.texels_per_unit = 2.0;
     app.generate_lighting();
-    assert!(app.lighting_window.job.is_some());
-    app.lighting_window.job.as_mut().unwrap().wait();
+    assert!(app.views.lighting_window.job.is_some());
+    app.views.lighting_window.job.as_mut().unwrap().wait();
     app.poll_lighting_bake();
     let r = app.scene().settings.lighting_data.clone();
     assert!(!r.is_empty(), "the scene points at its baked lighting");

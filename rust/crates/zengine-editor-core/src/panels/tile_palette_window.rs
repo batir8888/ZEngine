@@ -77,45 +77,45 @@ impl Default for State {
 
 impl EditorApp {
     pub fn tile_target(&mut self) -> Option<ObjectId> {
-        (crate::hooks::get().graphs.tile_target)(self)
+        (self.extensions.graphs.tile_target)(self)
     }
     pub fn draw_tile_sprite(&mut self, tile_ref: &str, size: Vec2, frame_override: i32) -> bool {
-        (crate::hooks::get().graphs.draw_tile_sprite)(self, tile_ref, size, frame_override)
+        (self.extensions.graphs.draw_tile_sprite)(self, tile_ref, size, frame_override)
     }
     pub fn create_tile_asset(&mut self, folder: &str, name: &str, t: &TileAsset) -> String {
-        (crate::hooks::get().graphs.create_tile_asset)(self, folder, name, t)
+        (self.extensions.graphs.create_tile_asset)(self, folder, name, t)
     }
     pub fn paint_brush_at(&mut self, tm: ObjectId, x: i32, y: i32) {
-        (crate::hooks::get().graphs.paint_brush_at)(self, tm, x, y);
+        (self.extensions.graphs.paint_brush_at)(self, tm, x, y);
     }
     pub fn erase_brush_at(&mut self, tm: ObjectId, x: i32, y: i32) {
-        (crate::hooks::get().graphs.erase_brush_at)(self, tm, x, y);
+        (self.extensions.graphs.erase_brush_at)(self, tm, x, y);
     }
     pub fn box_fill_brush(&mut self, tm: ObjectId, x0: i32, y0: i32, x1: i32, y1: i32, erase: bool) {
-        (crate::hooks::get().graphs.box_fill_brush)(self, tm, x0, y0, x1, y1, erase);
+        (self.extensions.graphs.box_fill_brush)(self, tm, x0, y0, x1, y1, erase);
     }
     pub fn create_tilemap_object(&mut self, layout: i32) {
-        (crate::hooks::get().graphs.create_tilemap_object)(self, layout);
+        (self.extensions.graphs.create_tilemap_object)(self, layout);
     }
     pub fn draw_tile_palette_window(&mut self) {
-        (crate::hooks::get().graphs.draw_tile_palette_window)(self);
+        (self.extensions.graphs.draw_tile_palette_window)(self);
     }
     pub fn tile_test_command(&mut self, c: &str) -> bool {
-        (crate::hooks::get().graphs.tile_test_command)(self, c)
+        (self.extensions.graphs.tile_test_command)(self, c)
     }
     pub fn draw_tilemap_inspector(&mut self, tilemap: ObjectId) {
-        (crate::hooks::get().graphs.draw_tilemap_inspector)(self, tilemap);
+        (self.extensions.graphs.draw_tilemap_inspector)(self, tilemap);
     }
     pub fn draw_tile_asset_inspector(&mut self, asset_ref: &str) {
-        (crate::hooks::get().graphs.draw_tile_asset_inspector)(self, asset_ref);
+        (self.extensions.graphs.draw_tile_asset_inspector)(self, asset_ref);
     }
     pub fn tilemap_scene_tool(&mut self, ray: &Ray) -> bool {
-        (crate::hooks::get().graphs.tilemap_scene_tool)(self, ray)
+        (self.extensions.graphs.tilemap_scene_tool)(self, ray)
     }
     pub fn create_palette_asset(&mut self, folder: &str, name: &str) -> String {
-        (crate::hooks::get().graphs.create_palette_asset)(self, folder, name)
+        (self.extensions.graphs.create_palette_asset)(self, folder, name)
     }
     pub fn slice_sheet_into_palette(&mut self, palette_ref: &str, sheet_path: &str, columns: i32, rows: i32) -> i32 {
-        (crate::hooks::get().graphs.slice_sheet_into_palette)(self, palette_ref, sheet_path, columns, rows)
+        (self.extensions.graphs.slice_sheet_into_palette)(self, palette_ref, sheet_path, columns, rows)
     }
 }

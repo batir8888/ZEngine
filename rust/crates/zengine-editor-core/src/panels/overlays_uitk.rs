@@ -207,7 +207,7 @@ impl EditorApp {
                 f.text("V + drag: vertex snapping; Ctrl+Shift + drag the centre: surface snapping", "ov-note");
             }
             "camera" => {
-                f.range_at("Speed", |a| &mut a.overlays.cam_speed, 0.5, 50.0);
+                f.range_at("Speed", |a| &mut a.views.overlays.cam_speed, 0.5, 50.0);
                 f.range_at("FOV", |a| &mut a.cam.fov, 20.0, 110.0);
                 let ortho = f.bool_at("", |a| &mut a.cam.ortho);
                 ortho.set_text("Orthographic");
@@ -242,7 +242,7 @@ impl EditorApp {
 
     /// Creates the elements of one overlay in the overlay layer.
     fn create_overlay_ui(&mut self, layer: Element, idx: usize) -> SceneOverlayUi {
-        let o = self.overlays.overlays[idx].clone();
+        let o = self.views.overlays.overlays[idx].clone();
         let bx = VisualElement::new();
         bx.add_class("scene-ov");
         let bx_el = bx.el();
@@ -276,7 +276,7 @@ impl EditorApp {
             arrow.mark_dirty_repaint();
             let id = id.clone();
             defer(move |a| {
-                for ov in a.overlays.overlays.iter_mut().filter(|ov| ov.id == id) {
+                for ov in a.views.overlays.overlays.iter_mut().filter(|ov| ov.id == id) {
                     ov.collapsed.toggle();
                 }
                 a.save_overlays();
@@ -285,7 +285,7 @@ impl EditorApp {
         });
         let title = head.add(Label::new(&o.title));
         title.add_class("scene-ov__title");
-        let drag = self.overlays_uitk.drag.clone();
+        let drag = self.views.overlays_uitk.drag.clone();
         let id = o.id.clone();
         head.register_callback(EventType::PointerDown, move |e| {
             if e.button == 1 {
@@ -316,13 +316,13 @@ impl EditorApp {
             }
             let id = id.clone();
             defer(move |a| {
-                for ov in a.overlays.overlays.iter_mut().filter(|ov| ov.id == id) {
+                for ov in a.views.overlays.overlays.iter_mut().filter(|ov| ov.id == id) {
                     ov.pos = Vec2::new(b.x, b.y);
                 }
             });
             e.stop_propagation();
         });
-        let drag = self.overlays_uitk.drag.clone();
+        let drag = self.views.overlays_uitk.drag.clone();
         let id = o.id.clone();
         head.register_callback(EventType::PointerMove, move |e| {
             let captured = head.panel().is_some_and(|p| p.pointer_capture() == Some(head));
@@ -336,14 +336,14 @@ impl EditorApp {
             };
             let id = id.clone();
             defer(move |a| {
-                for ov in a.overlays.overlays.iter_mut().filter(|ov| ov.id == id) {
+                for ov in a.views.overlays.overlays.iter_mut().filter(|ov| ov.id == id) {
                     ov.dock = 0;
                     ov.pos = pos;
                 }
-                a.overlays.overlay_dragging = true;
+                a.views.overlays.overlay_dragging = true;
             });
         });
-        let drag = self.overlays_uitk.drag.clone();
+        let drag = self.views.overlays_uitk.drag.clone();
         let id = o.id.clone();
         head.register_callback(EventType::PointerUp, move |_| {
             if let Some(p) = head.panel() {
@@ -365,8 +365,8 @@ impl EditorApp {
             let b = bx_el.layout();
             let id = id.clone();
             defer(move |a| {
-                a.overlays.overlay_dragging = false;
-                for ov in a.overlays.overlays.iter_mut().filter(|ov| ov.id == id) {
+                a.views.overlays.overlay_dragging = false;
+                for ov in a.views.overlays.overlays.iter_mut().filter(|ov| ov.id == id) {
                     let (right, bottom) = (v.w - (ov.pos.x + b.w), v.h - (ov.pos.y + b.h));
                     const SNAP: f32 = 40.0;
                     if ov.pos.x < SNAP && ov.pos.y < SNAP {
@@ -405,27 +405,30 @@ impl EditorApp {
     pub fn update_scene_overlays_uitk(&mut self, view: &mut Canvas) -> bool {
         self.ensure_overlays();
         let (Some(root), Some(panel)) = (view.root(), view.panel().cloned()) else { return false };
-        let alive =
-            self.overlays_uitk.layer.is_some_and(|l| l.is_alive() && l.panel().is_some_and(|p| Rc::ptr_eq(&p, &panel)));
+        let alive = self
+            .views
+            .overlays_uitk
+            .layer
+            .is_some_and(|l| l.is_alive() && l.panel().is_some_and(|p| Rc::ptr_eq(&p, &panel)));
         if !alive {
             let layer = VisualElement::new();
             layer.add_class("scene-ovs");
             layer.set_picking_mode(PickingMode::Ignore);
             FRAME_SHEET.with(|s| layer.add_style_sheet(s.clone()));
             layer.add_style_sheet(form::form_sheet());
-            self.overlays_uitk.layer = Some(root.add(layer).el());
-            self.overlays_uitk.ui.clear();
+            self.views.overlays_uitk.layer = Some(root.add(layer).el());
+            self.views.overlays_uitk.ui.clear();
         }
-        let layer = self.overlays_uitk.layer.expect("overlay layer");
+        let layer = self.views.overlays_uitk.layer.expect("overlay layer");
         let s = panel.scale.get();
         let vs = Vec2::new(view.size().x / s, view.size().y / s);
         let mut stack_y = [0.0f32; 5];
         const MARGIN: f32 = 8.0;
         const SPACING: f32 = 6.0;
         let mut live = HashSet::new();
-        let mut ui = std::mem::take(&mut self.overlays_uitk.ui);
-        for idx in 0..self.overlays.overlays.len() {
-            let o = self.overlays.overlays[idx].clone();
+        let mut ui = std::mem::take(&mut self.views.overlays_uitk.ui);
+        for idx in 0..self.views.overlays.overlays.len() {
+            let o = self.views.overlays.overlays[idx].clone();
             if !o.visible || (o.custom && !o.available) {
                 continue;
             }
@@ -487,7 +490,7 @@ impl EditorApp {
                 u.bx.set_style("left", &format!("{}px", at.0));
                 u.bx.set_style("top", &format!("{}px", at.1));
             }
-            self.overlays.overlays[idx].last_size = size;
+            self.views.overlays.overlays[idx].last_size = size;
         }
         // Hidden or removed overlays go away.
         ui.retain(|id, u| {
@@ -497,7 +500,7 @@ impl EditorApp {
             }
             keep
         });
-        self.overlays_uitk.ui = ui;
-        self.overlays.overlay_dragging
+        self.views.overlays_uitk.ui = ui;
+        self.views.overlays.overlay_dragging
     }
 }

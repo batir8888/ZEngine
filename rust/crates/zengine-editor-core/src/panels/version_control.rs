@@ -131,34 +131,34 @@ impl EditorApp {
 
     /// The provider of the selected mode (None when version control is off).
     pub fn vcs_active(&self) -> Option<Arc<dyn VcsProvider>> {
-        if self.version_control.mode == "None" { None } else { vcs::find(&self.version_control.mode) }
+        if self.tools.version_control.mode == "None" { None } else { vcs::find(&self.tools.version_control.mode) }
     }
 
     pub fn load_vcs_settings(&mut self) {
         let root = self.vcs_root();
-        self.version_control.mode = "None".into();
+        self.tools.version_control.mode = "None".into();
         if let Ok(text) = zengine_core::files::read_text_file(self.vcs_settings_path()) {
             if let Ok(j) = serde_json::from_str::<Json>(&text)
                 && j.is_object()
             {
-                self.version_control.mode = j.get("mode").and_then(Json::as_str).unwrap_or("None").to_string();
+                self.tools.version_control.mode = j.get("mode").and_then(Json::as_str).unwrap_or("None").to_string();
             }
         } else if let Some(git) = vcs::find("Git")
             && git.available()
             && git.is_repository(&root)
         {
             // A project inside a Git work tree uses Git until told otherwise.
-            self.version_control.mode = "Git".into();
+            self.tools.version_control.mode = "Git".into();
         }
-        self.version_control.loaded = true;
-        self.version_control.next_refresh = 0.0;
+        self.tools.version_control.loaded = true;
+        self.tools.version_control.next_refresh = 0.0;
     }
 
     pub fn save_vcs_settings(&self) {
         if self.ephemeral {
             return;
         }
-        let j = serde_json::json!({"mode": self.version_control.mode, "serialization": "ForceText", "metaFiles": "Visible"});
+        let j = serde_json::json!({"mode": self.tools.version_control.mode, "serialization": "ForceText", "metaFiles": "Visible"});
         let p = self.vcs_settings_path();
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -167,7 +167,7 @@ impl EditorApp {
     }
 
     pub fn vcs_refresh(&mut self) {
-        self.version_control.next_refresh = 0.0;
+        self.tools.version_control.next_refresh = 0.0;
     }
 
     /// Runs a provider operation in the background (one at a time); `touched`: the files it changes on disk.
@@ -178,13 +178,13 @@ impl EditorApp {
         touched: Vec<String>,
     ) {
         let Some(p) = self.vcs_active() else { return };
-        if self.version_control.op.is_some() {
+        if self.tools.version_control.op.is_some() {
             return;
         }
         let root = self.vcs_root();
-        self.version_control.op_label = label.to_string();
-        self.version_control.op_touched = touched;
-        self.version_control.op = Some(spawn(move || op(p.as_ref(), &root)));
+        self.tools.version_control.op_label = label.to_string();
+        self.tools.version_control.op_touched = touched;
+        self.tools.version_control.op = Some(spawn(move || op(p.as_ref(), &root)));
     }
 
     /// Asks before discarding local changes (the confirmation is a modal).
@@ -192,41 +192,41 @@ impl EditorApp {
         if paths.is_empty() {
             return;
         }
-        self.version_control.confirm_revert = vcs::with_meta_files(&self.vcs_root(), paths);
+        self.tools.version_control.confirm_revert = vcs::with_meta_files(&self.vcs_root(), paths);
     }
 
     pub fn vcs_confirm_revert(&mut self) {
-        let files = std::mem::take(&mut self.version_control.confirm_revert);
+        let files = std::mem::take(&mut self.tools.version_control.confirm_revert);
         let f2 = files.clone();
         self.vcs_run("Revert", move |p, root| p.revert(root, &f2), files);
     }
 
     /// Background status refresh and finished operations (every frame).
     pub fn vcs_tick(&mut self) {
-        if !self.version_control.loaded {
+        if !self.tools.version_control.loaded {
             self.load_vcs_settings();
         }
         let p = self.vcs_active();
         // Finished operation: report, reload what it changed on disk, refresh the status.
-        if let Some(r) = poll(&mut self.version_control.op) {
-            let label = self.version_control.op_label.clone();
-            self.version_control.output =
+        if let Some(r) = poll(&mut self.tools.version_control.op) {
+            let label = self.tools.version_control.op_label.clone();
+            self.tools.version_control.output =
                 format!("{label}{}{}", if r.ok { ": done\n" } else { ": failed\n" }, r.output);
             self.set_status(&format!("{label}{}", if r.ok { " finished" } else { " failed (see Version Control)" }), 0);
             if r.ok && (label == "Revert" || label == "Pull") {
                 self.db().refresh();
                 let scene_path = self.scene().path.clone();
-                let touched = label == "Pull" || self.version_control.op_touched.contains(&scene_path);
+                let touched = label == "Pull" || self.tools.version_control.op_touched.contains(&scene_path);
                 if !scene_path.is_empty() && touched && self.editing() && !self.stage.active {
                     self.engine.clear_scene_dirty(); // the user confirmed losing the changes
                     self.request_open_scene(&scene_path);
                 }
             }
-            self.version_control.history.clear();
-            self.version_control.next_refresh = 0.0;
+            self.tools.version_control.history.clear();
+            self.tools.version_control.next_refresh = 0.0;
         }
         let Some(p) = p else {
-            let st = &mut self.version_control;
+            let st = &mut self.tools.version_control;
             st.files.clear();
             if !st.badges.is_empty() {
                 st.badges.clear();
@@ -234,7 +234,7 @@ impl EditorApp {
             }
             return;
         };
-        let st = &mut self.version_control;
+        let st = &mut self.tools.version_control;
         if let Some(s) = poll(&mut st.status) {
             st.is_repo = s.is_repo;
             st.available = s.available;
@@ -263,7 +263,7 @@ impl EditorApp {
         if st.status.is_none() && st.op.is_none() && now >= st.next_refresh {
             st.next_refresh = now + if self.show.vcs { 4.0 } else { 10.0 };
             let root = self.vcs_root();
-            self.version_control.status = Some(spawn(move || {
+            self.tools.version_control.status = Some(spawn(move || {
                 let mut s = VcsSnapshot { available: p.available(), ..Default::default() };
                 if !s.available {
                     return s;
@@ -285,7 +285,7 @@ impl EditorApp {
         let Some(p) = self.vcs_active() else { return };
         let root = self.vcs_root();
         if p.supports_locking(&root) {
-            let st = &mut self.version_control;
+            let st = &mut self.tools.version_control;
             st.locks_supported = true;
             st.locks.clear();
             if let Some(locks) = p.locks(&root) {
@@ -308,15 +308,15 @@ impl EditorApp {
 
     /// The revert confirmation (a modal while files wait for it).
     pub fn draw_vcs_popups(&mut self) {
-        if !self.version_control.confirm_revert.is_empty() {
+        if !self.tools.version_control.confirm_revert.is_empty() {
             self.toolkit_modal("Revert Changes##vcs", Vec2::new(520.0, 0.0), |f, app| app.build_vcs_revert_ui(f));
         }
     }
 
     pub fn vcs_test_command(&mut self, c: &str) -> bool {
         if let Some(m) = c.strip_prefix("vcs-mode:") {
-            self.version_control.loaded = true;
-            self.version_control.mode = m.to_string();
+            self.tools.version_control.loaded = true;
+            self.tools.version_control.mode = m.to_string();
             self.show.vcs = true;
             self.vcs_refresh();
         } else if c == "vcs-init" {
@@ -327,15 +327,16 @@ impl EditorApp {
             // Opens the confirmation only.
             self.vcs_request_revert(&[p.to_string()]);
         } else if c == "vcs-select-all" {
-            self.version_control.selected = self.version_control.files.iter().map(|f| f.path.clone()).collect();
+            self.tools.version_control.selected =
+                self.tools.version_control.files.iter().map(|f| f.path.clone()).collect();
         } else if let Some(p) = c.strip_prefix("vcs-diff:") {
-            self.version_control.diff_path = p.to_string();
+            self.tools.version_control.diff_path = p.to_string();
             if let Some(pr) = self.vcs_active() {
-                self.version_control.diff = pr.diff(&self.vcs_root(), p).output;
+                self.tools.version_control.diff = pr.diff(&self.vcs_root(), p).output;
             }
         } else if let Some(msg) = c.strip_prefix("vcs-commit:") {
             // Commits every changed file.
-            let all: Vec<String> = self.version_control.files.iter().map(|f| f.path.clone()).collect();
+            let all: Vec<String> = self.tools.version_control.files.iter().map(|f| f.path.clone()).collect();
             let msg = msg.to_string();
             self.vcs_run("Commit", move |p, r| p.commit(r, &all, &msg), Vec::new());
         } else {
@@ -349,24 +350,24 @@ impl EditorApp {
 impl EditorApp {
     /// The version control state of an asset (files and folders), if known.
     pub fn vcs_state_of(&self, path: &str) -> Option<VcsState> {
-        self.version_control.badges.get(path).copied()
+        self.tools.version_control.badges.get(path).copied()
     }
 
     /// The asset's version control line in the Inspector (immediate-mode items).
     pub fn draw_vcs_asset_info(&mut self, path: &str) {
         let Some(p) = self.vcs_active() else { return };
-        if !self.version_control.is_repo {
+        if !self.tools.version_control.is_repo {
             return;
         }
         let s = self.vcs_state_of(path);
-        let lock = self.version_control.locks.get(path).cloned();
+        let lock = self.tools.version_control.locks.get(path).cloned();
         ui::text_disabled(&format!(
             "{}: {}{}",
             p.name(),
             s.map_or("Unchanged", |s| s.name()),
             lock.as_ref().map(|l| format!(", locked by {l}")).unwrap_or_default()
         ));
-        ui::begin_disabled(self.version_control.op.is_some());
+        ui::begin_disabled(self.tools.version_control.op.is_some());
         if s.is_some_and(|s| s != VcsState::Untracked) {
             ui::same_line();
             if ui::small_button("Revert##vcsasset") {
@@ -376,12 +377,12 @@ impl EditorApp {
         ui::same_line();
         if ui::small_button("History##vcsasset") {
             self.show.vcs = true;
-            self.version_control.tab = 1;
-            self.version_control.history_path = path.to_string();
-            self.version_control.history.clear();
+            self.tools.version_control.tab = 1;
+            self.tools.version_control.history_path = path.to_string();
+            self.tools.version_control.history.clear();
             self.pending_focus_window = "Version Control".into();
         }
-        if self.version_control.locks_supported {
+        if self.tools.version_control.locks_supported {
             ui::same_line();
             let locked = lock.is_some();
             if ui::small_button(if locked { "Unlock##vcsasset" } else { "Lock##vcsasset" }) {

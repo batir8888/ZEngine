@@ -1,4 +1,4 @@
-//! Input state: keyboard (Win32 virtual-key codes), mouse, typed characters, gamepad, touch and pen.
+//! Input state: keyboard ([`Key`]), mouse, typed characters, gamepad, touch and pen.
 //!
 //! The window feeds [`InputEvent`]s; [`InputState::new_frame`] clears per-frame edges and deltas. One
 //! process-wide state is reachable through [`input`], like the static `Input` class of the C++ engine.
@@ -8,12 +8,14 @@ use std::time::Instant;
 
 use zengine_math::Vec2;
 
+use crate::keys::Key;
+
 /// What the window layer reports, already translated to the engine's conventions.
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
-    /// Win32 virtual-key code (0..255).
+    /// Platform-neutral keyboard key.
     Key {
-        vk: u8,
+        key: Key,
         down: bool,
     },
     /// A typed character (control characters are dropped).
@@ -209,9 +211,9 @@ pub enum CursorLock {
 }
 
 pub struct InputState {
-    keys: [bool; 256],
-    keys_pressed: [bool; 256],
-    keys_released: [bool; 256],
+    keys: [bool; Key::COUNT],
+    keys_pressed: [bool; Key::COUNT],
+    keys_released: [bool; Key::COUNT],
     mouse: [bool; 5],
     mouse_pressed: [bool; 5],
     mouse_released: [bool; 5],
@@ -238,9 +240,9 @@ pub struct InputState {
 impl Default for InputState {
     fn default() -> Self {
         Self {
-            keys: [false; 256],
-            keys_pressed: [false; 256],
-            keys_released: [false; 256],
+            keys: [false; Key::COUNT],
+            keys_pressed: [false; Key::COUNT],
+            keys_released: [false; Key::COUNT],
             mouse: [false; 5],
             mouse_pressed: [false; 5],
             mouse_released: [false; 5],
@@ -283,8 +285,8 @@ impl InputState {
             self.pad = p;
         }
         self.touch_new_frame();
-        self.keys_pressed = [false; 256];
-        self.keys_released = [false; 256];
+        self.keys_pressed = [false; Key::COUNT];
+        self.keys_released = [false; Key::COUNT];
         self.mouse_pressed = [false; 5];
         self.mouse_released = [false; 5];
         self.mouse_delta = Vec2::default();
@@ -293,14 +295,17 @@ impl InputState {
     }
 
     pub fn reset_all(&mut self) {
-        self.keys = [false; 256];
+        self.keys = [false; Key::COUNT];
         self.mouse = [false; 5];
     }
 
     pub fn on_event(&mut self, e: &InputEvent) {
         match *e {
-            InputEvent::Key { vk, down } => {
-                let k = vk as usize;
+            InputEvent::Key { key, down } => {
+                if key == Key::None {
+                    return;
+                }
+                let k = key.index();
                 if down && !self.keys[k] {
                     self.keys_pressed[k] = true;
                 }
@@ -353,20 +358,33 @@ impl InputState {
         self.have_last_mouse = false;
     }
 
-    pub fn key_down(&self, vk: i32) -> bool {
-        if (GAMEPAD_KEY_FIRST..GAMEPAD_KEY_FIRST + 16).contains(&vk) {
-            return self.gamepad_button_down(vk - GAMEPAD_KEY_FIRST);
-        }
-        (0..256).contains(&vk) && self.keys[vk as usize]
+    pub fn is_key_down(&self, key: Key) -> bool {
+        key != Key::None && self.keys[key.index()]
     }
-    pub fn key_pressed(&self, vk: i32) -> bool {
-        if (GAMEPAD_KEY_FIRST..GAMEPAD_KEY_FIRST + 16).contains(&vk) {
-            return self.gamepad_button_pressed(vk - GAMEPAD_KEY_FIRST);
-        }
-        (0..256).contains(&vk) && self.keys_pressed[vk as usize]
+    pub fn is_key_pressed(&self, key: Key) -> bool {
+        key != Key::None && self.keys_pressed[key.index()]
     }
-    pub fn key_released(&self, vk: i32) -> bool {
-        (0..256).contains(&vk) && self.keys_released[vk as usize]
+    pub fn is_key_released(&self, key: Key) -> bool {
+        key != Key::None && self.keys_released[key.index()]
+    }
+
+    /// Queries key state by managed `KeyCode` wire code (0..255) or gamepad button alias (330..345).
+    pub fn key_down(&self, code: i32) -> bool {
+        if (GAMEPAD_KEY_FIRST..GAMEPAD_KEY_FIRST + 16).contains(&code) {
+            return self.gamepad_button_down(code - GAMEPAD_KEY_FIRST);
+        }
+        (0..256).contains(&code) && Key::from_wire_code(code as u8).is_some_and(|k| self.is_key_down(k))
+    }
+    /// Queries key-pressed edge by managed `KeyCode` wire code (0..255) or gamepad button alias (330..345).
+    pub fn key_pressed(&self, code: i32) -> bool {
+        if (GAMEPAD_KEY_FIRST..GAMEPAD_KEY_FIRST + 16).contains(&code) {
+            return self.gamepad_button_pressed(code - GAMEPAD_KEY_FIRST);
+        }
+        (0..256).contains(&code) && Key::from_wire_code(code as u8).is_some_and(|k| self.is_key_pressed(k))
+    }
+    /// Queries key-released edge by managed `KeyCode` wire code (0..255).
+    pub fn key_released(&self, code: i32) -> bool {
+        (0..256).contains(&code) && Key::from_wire_code(code as u8).is_some_and(|k| self.is_key_released(k))
     }
     pub fn mouse_down(&self, b: i32) -> bool {
         (0..5).contains(&b) && self.mouse[b as usize]

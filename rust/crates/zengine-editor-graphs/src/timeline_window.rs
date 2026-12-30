@@ -164,27 +164,27 @@ pub fn timeline_test_command(app: &mut EditorApp, c: &str) -> bool {
 
 impl TimelineWindowExt for EditorApp {
     fn track_color_of(&self, ty: &str) -> gui::Col32 {
-        track_color(ty, &self.timeline_window.custom_types)
+        track_color(ty, &self.graphs.timeline_window.custom_types)
     }
     fn track_binding_component(&self, ty: &str) -> String {
-        binding_component(ty, &self.timeline_window.custom_types)
+        binding_component(ty, &self.graphs.timeline_window.custom_types)
     }
 
     /// The PlayableDirector component being edited.
     fn timeline_director(&self) -> Option<ObjectId> {
         let scene = self.scene();
-        scene.find_component::<PlayableDirector>(self.timeline_window.director_object)
+        scene.find_component::<PlayableDirector>(self.graphs.timeline_window.director_object)
     }
 
     /// The edited director's GameObject name.
     fn timeline_director_name(&self) -> Option<String> {
         self.timeline_director()?;
-        self.scene().get(self.timeline_window.director_object).map(|g| g.name.clone())
+        self.scene().get(self.graphs.timeline_window.director_object).map(|g| g.name.clone())
     }
 
     /// Reads `asset_ref` into the document (a new empty timeline when the file is missing or invalid).
     fn timeline_load(&mut self) {
-        let s = &mut self.timeline_window;
+        let s = &mut self.graphs.timeline_window;
         s.doc = Json::Null;
         s.loaded_ref = s.asset_ref.clone();
         if s.asset_ref.is_empty() {
@@ -192,9 +192,9 @@ impl TimelineWindowExt for EditorApp {
         }
         let file = {
             let db = self.db();
-            db.absolute_path(&db.path_from_ref(&self.timeline_window.asset_ref))
+            db.absolute_path(&db.path_from_ref(&self.graphs.timeline_window.asset_ref))
         };
-        let s = &mut self.timeline_window;
+        let s = &mut self.graphs.timeline_window;
         if let Ok(text) = files::read_text_file(&file) {
             s.doc = serde_json::from_str(&text).unwrap_or(Json::Null);
         }
@@ -207,23 +207,26 @@ impl TimelineWindowExt for EditorApp {
     }
 
     fn timeline_save(&mut self) {
-        if self.timeline_window.asset_ref.is_empty() || !self.timeline_window.doc.is_object() {
+        if self.graphs.timeline_window.asset_ref.is_empty() || !self.graphs.timeline_window.doc.is_object() {
             return;
         }
         let file = {
             let db = self.db();
-            db.absolute_path(&db.path_from_ref(&self.timeline_window.asset_ref))
+            db.absolute_path(&db.path_from_ref(&self.graphs.timeline_window.asset_ref))
         };
-        let _ = files::write_text_file(&file, &(zengine_editor_core::json_dump(&self.timeline_window.doc, 2) + "\n"));
-        self.timeline_window.dirty_doc = false;
-        if self.timeline_window.preview {
-            let t = self.timeline_window.time;
+        let _ = files::write_text_file(
+            &file,
+            &(zengine_editor_core::json_dump(&self.graphs.timeline_window.doc, 2) + "\n"),
+        );
+        self.graphs.timeline_window.dirty_doc = false;
+        if self.graphs.timeline_window.preview {
+            let t = self.graphs.timeline_window.time;
             self.timeline_preview_at(t, true);
         }
     }
 
     fn timeline_duration(&self) -> f64 {
-        timeline_doc_duration(&self.timeline_window.doc)
+        timeline_doc_duration(&self.graphs.timeline_window.doc)
     }
 
     /// Edit-mode preview at `time`: remembers only the objects bound/targeted by the timeline (and their
@@ -255,9 +258,9 @@ impl TimelineWindowExt for EditorApp {
         if e.state() != PlayState::Edit || !e.scripts().ready() {
             return;
         }
-        if !self.timeline_window.preview || rebuild {
+        if !self.graphs.timeline_window.preview || rebuild {
             let mut roots = Vec::new();
-            collect_json_refs(&self.timeline_window.doc, &mut roots);
+            collect_json_refs(&self.graphs.timeline_window.doc, &mut roots);
             let scene = e.scene().borrow_mut();
             if let Some(owner) = scene.component_owner(d) {
                 roots.push(owner);
@@ -273,7 +276,7 @@ impl TimelineWindowExt for EditorApp {
                 }
             }
             while let Some(go) = stack.pop() {
-                if !self.timeline_window.snapshot.contains_key(&go)
+                if !self.graphs.timeline_window.snapshot.contains_key(&go)
                     && let Some(g) = scene.get(go)
                 {
                     let active = g.active_self();
@@ -281,7 +284,7 @@ impl TimelineWindowExt for EditorApp {
                     let props = comps.into_iter().map(|c| (c, component_props(&scene, c))).collect();
                     let t = scene.transform(go);
                     let transform = (t.local_position, t.local_rotation, t.local_scale);
-                    self.timeline_window.snapshot.insert(go, Snap { active, props, transform });
+                    self.graphs.timeline_window.snapshot.insert(go, Snap { active, props, transform });
                 }
                 for &ch in scene.transform(go).children() {
                     if scene.is_alive(ch) && seen.insert(ch) {
@@ -289,9 +292,9 @@ impl TimelineWindowExt for EditorApp {
                     }
                 }
             }
-            if !self.timeline_window.preview {
-                self.timeline_window.preview = true;
-                self.timeline_window.was_dirty = e.scene_dirty();
+            if !self.graphs.timeline_window.preview {
+                self.graphs.timeline_window.preview = true;
+                self.graphs.timeline_window.was_dirty = e.scene_dirty();
             }
         }
         if rebuild {
@@ -302,14 +305,14 @@ impl TimelineWindowExt for EditorApp {
 
     /// Restores the scene posed by a timeline preview (before saving, playing, opening scenes).
     fn stop_timeline_preview(&mut self) {
-        if !self.timeline_window.preview {
+        if !self.graphs.timeline_window.preview {
             return;
         }
         let e = self.engine.clone();
         if e.scripts().ready() {
             e.scripts().call(&json!({"cmd": "timelinePreviewStop"}));
         }
-        let snapshot = std::mem::take(&mut self.timeline_window.snapshot);
+        let snapshot = std::mem::take(&mut self.graphs.timeline_window.snapshot);
         {
             let mut scene = e.scene().borrow_mut();
             for (id, snap) in &snapshot {
@@ -329,9 +332,9 @@ impl TimelineWindowExt for EditorApp {
                 scene.mark_dirty(*id);
             }
         }
-        self.timeline_window.preview = false;
-        self.timeline_window.playing = false;
-        if !self.timeline_window.was_dirty {
+        self.graphs.timeline_window.preview = false;
+        self.graphs.timeline_window.playing = false;
+        if !self.graphs.timeline_window.was_dirty {
             e.clear_scene_dirty();
         }
     }
@@ -355,9 +358,12 @@ impl TimelineWindowExt for EditorApp {
             let scene = self.scene();
             scene.is_alive(self.selected) && scene.find_component::<PlayableDirector>(self.selected).is_some()
         };
-        if sel_dir && self.selected != self.timeline_window.director_object && !self.timeline_window.locked {
+        if sel_dir
+            && self.selected != self.graphs.timeline_window.director_object
+            && !self.graphs.timeline_window.locked
+        {
             self.stop_timeline_preview();
-            self.timeline_window.director_object = self.selected;
+            self.graphs.timeline_window.director_object = self.selected;
         }
         let dir = self.timeline_director();
         let mut want = dir.and_then(|d| self.scene().get_as::<PlayableDirector>(d).map(|p| p.timeline.clone()));
@@ -374,29 +380,29 @@ impl TimelineWindowExt for EditorApp {
             self.toolkit_window("Timeline Start", |f, a| a.build_timeline_empty_ui(f), None, 0.0, 0.0);
             return;
         }
-        self.timeline_window.asset_ref = want;
-        if self.timeline_window.loaded_ref != self.timeline_window.asset_ref {
+        self.graphs.timeline_window.asset_ref = want;
+        if self.graphs.timeline_window.loaded_ref != self.graphs.timeline_window.asset_ref {
             self.stop_timeline_preview();
             self.timeline_load();
         }
-        if !self.timeline_window.doc.is_object() {
+        if !self.graphs.timeline_window.doc.is_object() {
             return;
         }
-        if e.scripts().ready() && self.timeline_window.types_gen != e.scripts().code_generation() {
-            self.timeline_window.types_gen = e.scripts().code_generation();
+        if e.scripts().ready() && self.graphs.timeline_window.types_gen != e.scripts().code_generation() {
+            self.graphs.timeline_window.types_gen = e.scripts().code_generation();
             let t = e.scripts().call(&json!({"cmd": "timelineTypes"}));
-            self.timeline_window.custom_types = if t.is_array() { t } else { Json::Array(Vec::new()) };
+            self.graphs.timeline_window.custom_types = if t.is_array() { t } else { Json::Array(Vec::new()) };
         }
-        let n_tracks = len_of(&self.timeline_window.doc, "tracks");
+        let n_tracks = len_of(&self.graphs.timeline_window.doc, "tracks");
 
         // ---- toolbar (a UI Toolkit strip)
         self.toolkit_window("Timeline Toolbar", |f, a| a.build_timeline_toolbar_ui(f), None, 24.0, 0.0);
-        if self.timeline_window.playing && self.timeline_window.preview {
-            self.timeline_window.time += self.delta_time as f64;
-            if self.timeline_window.time > self.timeline_duration() {
-                self.timeline_window.time = 0.0;
+        if self.graphs.timeline_window.playing && self.graphs.timeline_window.preview {
+            self.graphs.timeline_window.time += self.delta_time as f64;
+            if self.graphs.timeline_window.time > self.timeline_duration() {
+                self.graphs.timeline_window.time = 0.0;
             }
-            let t = self.timeline_window.time;
+            let t = self.graphs.timeline_window.time;
             self.timeline_preview_at(t, false);
         }
 
@@ -405,22 +411,22 @@ impl TimelineWindowExt for EditorApp {
         let (area_at, area_avail) = (gui::cursor_screen_pos(), gui::content_region_avail());
         let area_h = (area_avail.y - bottom_h).max(60.0);
         let content_h = RULER_H + n_tracks as f32 * TRACK_H + 40.0;
-        let s = &mut self.timeline_window;
+        let s = &mut self.graphs.timeline_window;
         s.scroll_y = s.scroll_y.clamp(0.0, (content_h - area_h).max(0.0));
         self.toolkit_panel("Timeline Tracks", |f, a| a.build_timeline_tracks_ui(f), None, area_h, HEADER_W);
         gui::set_cursor_screen_pos(Vec2::new(area_at.x + HEADER_W + 2.0, area_at.y));
-        let mut lanes = std::mem::take(&mut self.timeline_window.lanes);
+        let mut lanes = std::mem::take(&mut self.graphs.timeline_window.lanes);
         let mut changed = false;
         lanes.draw("##tl", Vec2::new((area_avail.x - HEADER_W - 2.0).max(50.0), area_h), |dl| {
             changed = self.draw_timeline_lanes(dl, area_h, content_h);
         });
-        self.timeline_window.lanes = lanes;
+        self.graphs.timeline_window.lanes = lanes;
         gui::set_cursor_screen_pos(Vec2::new(area_at.x, area_at.y + area_h + 6.0));
 
         // ---- inspector for the selected clip / marker
         let avail = gui::content_region_avail();
         self.toolkit_window("Timeline Inspector", |f, a| a.build_timeline_inspector_ui(f), None, avail.y, avail.x);
-        let s = &mut self.timeline_window;
+        let s = &mut self.graphs.timeline_window;
         changed |= std::mem::take(&mut s.changed);
         let edited = std::mem::take(&mut s.edited);
         if edited {
@@ -433,8 +439,8 @@ impl TimelineWindowExt for EditorApp {
         }
         if changed {
             self.timeline_save();
-        } else if edited && self.timeline_window.preview {
-            let t = self.timeline_window.time;
+        } else if edited && self.graphs.timeline_window.preview {
+            let t = self.graphs.timeline_window.time;
             self.timeline_preview_at(t, true);
         }
     }
@@ -443,11 +449,11 @@ impl TimelineWindowExt for EditorApp {
     fn draw_timeline_lanes(&mut self, dl: &mut Canvas, area_h: f32, content_h: f32) -> bool {
         let edit_mode = self.engine.state() == PlayState::Edit;
         let has_dir = self.timeline_director().is_some();
-        let fps = jf(&self.timeline_window.doc, "frameRate", 60.0);
+        let fps = jf(&self.graphs.timeline_window.doc, "frameRate", 60.0);
         let duration = self.timeline_duration();
         let mut changed = false;
         let (o, o1, m) = (dl.origin(), dl.max(), dl.mouse);
-        let s = &mut self.timeline_window;
+        let s = &mut self.graphs.timeline_window;
         let mut pps = s.pixels_per_second;
         let mut lane_x = o.x - s.scroll_x;
         let max_y = (content_h - area_h).max(0.0);
@@ -719,7 +725,7 @@ impl TimelineWindowExt for EditorApp {
                         }
                         _ => {}
                     }
-                    self.timeline_window.dragging = true;
+                    self.graphs.timeline_window.dragging = true;
                 }
             }
         }
@@ -727,8 +733,9 @@ impl TimelineWindowExt for EditorApp {
         let drop = dl.dropped().clone();
         if drop.get("type").and_then(Json::as_str) == Some("asset") && hit_track >= 0 {
             let path = js(&drop, "path", "");
-            let start = snap_time(x_to_time(m.x), fps, self.timeline_window.snap);
+            let start = snap_time(x_to_time(m.x), fps, self.graphs.timeline_window.snap);
             let ty = self
+                .graphs
                 .timeline_window
                 .doc
                 .get("tracks")
@@ -737,11 +744,11 @@ impl TimelineWindowExt for EditorApp {
                 .map(|tr| js(tr, "type", "Animation"))
                 .unwrap_or_else(|| "Animation".into());
             if let Some(clip) = self.timeline_clip_for_asset(&ty, &path, start) {
-                arr(&mut arr(&mut self.timeline_window.doc, "tracks")[hit_track as usize], "clips").push(clip);
+                arr(&mut arr(&mut self.graphs.timeline_window.doc, "tracks")[hit_track as usize], "clips").push(clip);
                 changed = true;
             }
         }
-        let s = &mut self.timeline_window;
+        let s = &mut self.graphs.timeline_window;
         if dl.focused
             && edit_mode
             && dl.key_pressed(Key::Delete)
@@ -765,7 +772,7 @@ impl TimelineWindowExt for EditorApp {
             changed |= self.timeline_lane_menu();
             menu::end_popup();
         }
-        let s = &mut self.timeline_window;
+        let s = &mut self.graphs.timeline_window;
         if s.dragging && !dl.down(0) {
             s.dragging = false;
             changed = true;
@@ -795,7 +802,7 @@ impl TimelineWindowExt for EditorApp {
 
     /// The lane context menu's items (menu code): true when a clip or marker was added.
     fn timeline_lane_menu(&mut self) -> bool {
-        let s = &self.timeline_window;
+        let s = &self.graphs.timeline_window;
         let ti = s.ctx_track;
         if ti < 0 || ti as usize >= len_of(&s.doc, "tracks") {
             return false;
@@ -823,15 +830,15 @@ impl TimelineWindowExt for EditorApp {
             add = Some(("clips", json!({"start": at, "duration": 1.0, "name": name, "data": {}})));
         }
         let Some((list, item)) = add else { return false };
-        arr(&mut arr(&mut self.timeline_window.doc, "tracks")[ti as usize], list).push(item);
+        arr(&mut arr(&mut self.graphs.timeline_window.doc, "tracks")[ti as usize], list).push(item);
         true
     }
 
     fn timeline_test_command(&mut self, c: &str) -> bool {
         if let Some(t) = c.strip_prefix("timeline-time:") {
             self.show.timeline = true;
-            self.timeline_window.time = t.trim().parse().unwrap_or(0.0);
-            let t = self.timeline_window.time;
+            self.graphs.timeline_window.time = t.trim().parse().unwrap_or(0.0);
+            let t = self.graphs.timeline_window.time;
             self.timeline_preview_at(t, false);
             return true;
         }
@@ -839,12 +846,12 @@ impl TimelineWindowExt for EditorApp {
             // timeline-select:<track index> <clip index>
             let v: Vec<i32> = a.split_whitespace().map_while(|x| x.parse().ok()).collect();
             if let Some(t) = v.first() {
-                self.timeline_window.sel_track = *t;
+                self.graphs.timeline_window.sel_track = *t;
             }
             if let Some(c) = v.get(1) {
-                self.timeline_window.sel_clip = *c;
+                self.graphs.timeline_window.sel_clip = *c;
             }
-            self.timeline_window.sel_marker = -1;
+            self.graphs.timeline_window.sel_marker = -1;
             return true;
         }
         if c == "timeline-stop" {

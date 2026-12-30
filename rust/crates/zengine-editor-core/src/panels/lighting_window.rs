@@ -55,12 +55,12 @@ impl EditorApp {
             Some((d, f)) => (d.to_string(), f.trim_end_matches(".scene").to_string()),
             None => (String::new(), scene_path.trim_end_matches(".scene").to_string()),
         };
-        self.lighting_window.target = format!("{dir}/{stem}/LightingData.lighting");
-        self.lighting_window.job = Some(BakeJob::start(
+        self.views.lighting_window.target = format!("{dir}/{stem}/LightingData.lighting");
+        self.views.lighting_window.job = Some(BakeJob::start(
             bake_scene,
             &volumes,
             &lightmapped,
-            self.lighting_window.settings,
+            self.views.lighting_window.settings,
             zengine_gi_gpu::tracer(),
         ));
         zengine_core::log_info!(
@@ -72,10 +72,10 @@ impl EditorApp {
 
     /// Writes the latest pass of the running bake and points the scene at it (called every frame).
     pub fn poll_lighting_bake(&mut self) {
-        let Some(job) = self.lighting_window.job.as_mut() else { return };
+        let Some(job) = self.views.lighting_window.job.as_mut() else { return };
         let Some(data) = job.take_result() else { return };
         let (pass, passes) = job.passes();
-        let target = self.lighting_window.target.clone();
+        let target = self.views.lighting_window.target.clone();
         let r = {
             let e = self.engine.clone();
             let mut db = e.db().borrow_mut();
@@ -102,7 +102,7 @@ impl EditorApp {
 
     /// Lighting > Clear Baked Data: the scene stops using its baked lighting (the file stays).
     pub fn clear_baked_lighting(&mut self) {
-        if let Some(job) = self.lighting_window.job.take() {
+        if let Some(job) = self.views.lighting_window.job.take() {
             job.cancel();
         }
         if !self.scene().settings.lighting_data.is_empty() {
@@ -113,7 +113,7 @@ impl EditorApp {
 
     /// "Baking 45% (pass 2 of 4)", "Cancelled at pass 1 of 4", "Done", or "" without a bake.
     pub fn lighting_bake_status(&self) -> String {
-        let Some(job) = self.lighting_window.job.as_ref() else { return String::new() };
+        let Some(job) = self.views.lighting_window.job.as_ref() else { return String::new() };
         let (pass, passes) = job.passes();
         if job.is_running() {
             format!("Baking {:.0}% (pass {} of {passes})", job.progress() * 100.0, (pass + 1).min(passes))

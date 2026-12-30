@@ -1,220 +1,515 @@
-//! Win32 virtual-key codes — the engine's key numbering on every platform (scripts use the same values).
+//! Platform-neutral keyboard keys with explicit boundary mappings to winit `KeyCode`, DOM `KeyboardEvent.code`,
+//! and the managed `KeyCode` wire numbering used by C# scripts and `.inputactions` assets.
 
 #[cfg(not(target_os = "emscripten"))]
 use winit::keyboard::KeyCode;
 
-pub const VK_BACK: u8 = 0x08;
-pub const VK_TAB: u8 = 0x09;
-pub const VK_RETURN: u8 = 0x0D;
-pub const VK_SHIFT: u8 = 0x10;
-pub const VK_CONTROL: u8 = 0x11;
-pub const VK_MENU: u8 = 0x12;
-pub const VK_PAUSE: u8 = 0x13;
-pub const VK_CAPITAL: u8 = 0x14;
-pub const VK_ESCAPE: u8 = 0x1B;
-pub const VK_SPACE: u8 = 0x20;
-pub const VK_PRIOR: u8 = 0x21;
-pub const VK_NEXT: u8 = 0x22;
-pub const VK_END: u8 = 0x23;
-pub const VK_HOME: u8 = 0x24;
-pub const VK_LEFT: u8 = 0x25;
-pub const VK_UP: u8 = 0x26;
-pub const VK_RIGHT: u8 = 0x27;
-pub const VK_DOWN: u8 = 0x28;
-pub const VK_SNAPSHOT: u8 = 0x2C;
-pub const VK_INSERT: u8 = 0x2D;
-pub const VK_DELETE: u8 = 0x2E;
-pub const VK_LWIN: u8 = 0x5B;
-pub const VK_RWIN: u8 = 0x5C;
-pub const VK_APPS: u8 = 0x5D;
-pub const VK_NUMPAD0: u8 = 0x60;
-pub const VK_MULTIPLY: u8 = 0x6A;
-pub const VK_ADD: u8 = 0x6B;
-pub const VK_SUBTRACT: u8 = 0x6D;
-pub const VK_DECIMAL: u8 = 0x6E;
-pub const VK_DIVIDE: u8 = 0x6F;
-pub const VK_F1: u8 = 0x70;
-pub const VK_NUMLOCK: u8 = 0x90;
-pub const VK_SCROLL: u8 = 0x91;
-pub const VK_LSHIFT: u8 = 0xA0;
-pub const VK_RSHIFT: u8 = 0xA1;
-pub const VK_LCONTROL: u8 = 0xA2;
-pub const VK_RCONTROL: u8 = 0xA3;
-pub const VK_LMENU: u8 = 0xA4;
-pub const VK_RMENU: u8 = 0xA5;
-pub const VK_OEM_1: u8 = 0xBA;
-pub const VK_OEM_PLUS: u8 = 0xBB;
-pub const VK_OEM_COMMA: u8 = 0xBC;
-pub const VK_OEM_MINUS: u8 = 0xBD;
-pub const VK_OEM_PERIOD: u8 = 0xBE;
-pub const VK_OEM_2: u8 = 0xBF;
-pub const VK_OEM_3: u8 = 0xC0;
-pub const VK_OEM_4: u8 = 0xDB;
-pub const VK_OEM_5: u8 = 0xDC;
-pub const VK_OEM_6: u8 = 0xDD;
-pub const VK_OEM_7: u8 = 0xDE;
-pub const VK_OEM_102: u8 = 0xE2;
-
-/// The physical keys the engine has a code for (US layout positions), named as winit's `KeyCode` and the DOM's
-/// `KeyboardEvent.code` (which winit follows), with their side-specific virtual-key codes.
-macro_rules! key_table {
-    ($($name:ident => $vk:expr,)*) => {
-        /// The virtual-key code of a physical key (US layout positions), or `None` for keys the engine has no code for.
-        ///
-        /// Returns the side-specific code; Win32 also reports the generic VK_SHIFT / VK_CONTROL / VK_MENU, so
-        /// [`generic_modifier`] gives the second code to report for modifiers.
-        #[cfg(not(target_os = "emscripten"))]
-        pub fn vk_from_keycode(k: KeyCode) -> Option<u8> {
-            Some(match k {
-                $(KeyCode::$name => $vk,)*
-                _ => return None,
-            })
+macro_rules! define_keys {
+    ($( $variant:ident => $wire:expr, )*) => {
+        /// Platform-neutral keyboard key.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum Key {
+            #[default]
+            None = 0,
+            $($variant,)*
         }
 
-        /// The virtual-key code of a DOM `KeyboardEvent.code` (web builds), as [`vk_from_keycode`] does for winit.
-        #[cfg(target_os = "emscripten")]
-        pub fn vk_from_dom_code(code: &str) -> Option<u8> {
-            // winit names the OS keys Super; browsers say Meta (older ones OS).
-            let code = match code {
-                "MetaLeft" | "OSLeft" => "SuperLeft",
-                "MetaRight" | "OSRight" => "SuperRight",
-                c => c,
-            };
-            Some(match code {
-                $(stringify!($name) => $vk,)*
-                _ => return None,
-            })
+        impl Key {
+            /// Total number of enum discriminants (including [`Key::None`]).
+            pub const COUNT: usize = 1 $(+ { let _ = Key::$variant; 1 })*;
+
+            /// All non-`None` keys in discriminant order.
+            pub const ALL: &'static [Key] = &[$(Key::$variant),*];
+
+            /// Index into a `[T; Key::COUNT]` table.
+            #[inline]
+            pub const fn index(self) -> usize {
+                self as usize
+            }
+
+            /// Wire code used by C# `KeyCode` and `.inputactions` bindings (`0` for [`Key::None`]).
+            #[inline]
+            pub const fn to_wire_code(self) -> u8 {
+                match self {
+                    Key::None => 0,
+                    $(Key::$variant => $wire,)*
+                }
+            }
+
+            /// Converts a C# `KeyCode` / `.inputactions` wire code to a [`Key`].
+            #[inline]
+            pub const fn from_wire_code(code: u8) -> Option<Key> {
+                match code {
+                    $($wire => Some(Key::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+define_keys! {
+    A => b'A',
+    B => b'B',
+    C => b'C',
+    D => b'D',
+    E => b'E',
+    F => b'F',
+    G => b'G',
+    H => b'H',
+    I => b'I',
+    J => b'J',
+    K => b'K',
+    L => b'L',
+    M => b'M',
+    N => b'N',
+    O => b'O',
+    P => b'P',
+    Q => b'Q',
+    R => b'R',
+    S => b'S',
+    T => b'T',
+    U => b'U',
+    V => b'V',
+    W => b'W',
+    X => b'X',
+    Y => b'Y',
+    Z => b'Z',
+    Digit0 => b'0',
+    Digit1 => b'1',
+    Digit2 => b'2',
+    Digit3 => b'3',
+    Digit4 => b'4',
+    Digit5 => b'5',
+    Digit6 => b'6',
+    Digit7 => b'7',
+    Digit8 => b'8',
+    Digit9 => b'9',
+    Numpad0 => 0x60,
+    Numpad1 => 0x61,
+    Numpad2 => 0x62,
+    Numpad3 => 0x63,
+    Numpad4 => 0x64,
+    Numpad5 => 0x65,
+    Numpad6 => 0x66,
+    Numpad7 => 0x67,
+    Numpad8 => 0x68,
+    Numpad9 => 0x69,
+    NumpadMultiply => 0x6A,
+    NumpadAdd => 0x6B,
+    NumpadSubtract => 0x6D,
+    NumpadDecimal => 0x6E,
+    NumpadDivide => 0x6F,
+    F1 => 0x70,
+    F2 => 0x71,
+    F3 => 0x72,
+    F4 => 0x73,
+    F5 => 0x74,
+    F6 => 0x75,
+    F7 => 0x76,
+    F8 => 0x77,
+    F9 => 0x78,
+    F10 => 0x79,
+    F11 => 0x7A,
+    F12 => 0x7B,
+    F13 => 0x7C,
+    F14 => 0x7D,
+    F15 => 0x7E,
+    F16 => 0x7F,
+    F17 => 0x80,
+    F18 => 0x81,
+    F19 => 0x82,
+    F20 => 0x83,
+    F21 => 0x84,
+    F22 => 0x85,
+    F23 => 0x86,
+    F24 => 0x87,
+    Backspace => 0x08,
+    Tab => 0x09,
+    Enter => 0x0D,
+    Shift => 0x10,
+    Control => 0x11,
+    Alt => 0x12,
+    Pause => 0x13,
+    CapsLock => 0x14,
+    Escape => 0x1B,
+    Space => 0x20,
+    PageUp => 0x21,
+    PageDown => 0x22,
+    End => 0x23,
+    Home => 0x24,
+    Left => 0x25,
+    Up => 0x26,
+    Right => 0x27,
+    Down => 0x28,
+    PrintScreen => 0x2C,
+    Insert => 0x2D,
+    Delete => 0x2E,
+    SuperLeft => 0x5B,
+    SuperRight => 0x5C,
+    ContextMenu => 0x5D,
+    NumLock => 0x90,
+    ScrollLock => 0x91,
+    ShiftLeft => 0xA0,
+    ShiftRight => 0xA1,
+    ControlLeft => 0xA2,
+    ControlRight => 0xA3,
+    AltLeft => 0xA4,
+    AltRight => 0xA5,
+    Semicolon => 0xBA,
+    Equal => 0xBB,
+    Comma => 0xBC,
+    Minus => 0xBD,
+    Period => 0xBE,
+    Slash => 0xBF,
+    Grave => 0xC0,
+    LeftBracket => 0xDB,
+    Backslash => 0xDC,
+    RightBracket => 0xDD,
+    Apostrophe => 0xDE,
+    IntlBackslash => 0xE2,
+}
+
+macro_rules! key_table {
+    ($($name:ident => $key:ident,)*) => {
+        impl Key {
+            /// Maps a physical key (US layout positions) from winit's `KeyCode` to [`Key`].
+            ///
+            /// Returns the side-specific modifier; use [`Key::generic_modifier`] to maintain generic
+            /// `Shift` / `Control` / `Alt` state alongside left/right keys.
+            #[cfg(not(target_os = "emscripten"))]
+            pub fn from_keycode(k: KeyCode) -> Option<Key> {
+                Some(match k {
+                    $(KeyCode::$name => Key::$key,)*
+                    _ => return None,
+                })
+            }
+
+            /// Maps a DOM `KeyboardEvent.code` (web builds) to [`Key`], matching [`Key::from_keycode`].
+            #[cfg(target_os = "emscripten")]
+            pub fn from_dom_code(code: &str) -> Option<Key> {
+                // winit names the OS keys Super; browsers say Meta (older ones OS).
+                let code = match code {
+                    "MetaLeft" | "OSLeft" => "SuperLeft",
+                    "MetaRight" | "OSRight" => "SuperRight",
+                    c => c,
+                };
+                Some(match code {
+                    $(stringify!($name) => Key::$key,)*
+                    _ => return None,
+                })
+            }
         }
     };
 }
 
 key_table! {
-    KeyA => b'A',
-    KeyB => b'A' + 1,
-    KeyC => b'A' + 2,
-    KeyD => b'A' + 3,
-    KeyE => b'A' + 4,
-    KeyF => b'A' + 5,
-    KeyG => b'A' + 6,
-    KeyH => b'A' + 7,
-    KeyI => b'A' + 8,
-    KeyJ => b'A' + 9,
-    KeyK => b'A' + 10,
-    KeyL => b'A' + 11,
-    KeyM => b'A' + 12,
-    KeyN => b'A' + 13,
-    KeyO => b'A' + 14,
-    KeyP => b'A' + 15,
-    KeyQ => b'A' + 16,
-    KeyR => b'A' + 17,
-    KeyS => b'A' + 18,
-    KeyT => b'A' + 19,
-    KeyU => b'A' + 20,
-    KeyV => b'A' + 21,
-    KeyW => b'A' + 22,
-    KeyX => b'A' + 23,
-    KeyY => b'A' + 24,
-    KeyZ => b'A' + 25,
-    Digit0 => b'0',
-    Digit1 => b'0' + 1,
-    Digit2 => b'0' + 2,
-    Digit3 => b'0' + 3,
-    Digit4 => b'0' + 4,
-    Digit5 => b'0' + 5,
-    Digit6 => b'0' + 6,
-    Digit7 => b'0' + 7,
-    Digit8 => b'0' + 8,
-    Digit9 => b'0' + 9,
-    Numpad0 => VK_NUMPAD0,
-    Numpad1 => VK_NUMPAD0 + 1,
-    Numpad2 => VK_NUMPAD0 + 2,
-    Numpad3 => VK_NUMPAD0 + 3,
-    Numpad4 => VK_NUMPAD0 + 4,
-    Numpad5 => VK_NUMPAD0 + 5,
-    Numpad6 => VK_NUMPAD0 + 6,
-    Numpad7 => VK_NUMPAD0 + 7,
-    Numpad8 => VK_NUMPAD0 + 8,
-    Numpad9 => VK_NUMPAD0 + 9,
-    NumpadMultiply => VK_MULTIPLY,
-    NumpadAdd => VK_ADD,
-    NumpadSubtract => VK_SUBTRACT,
-    NumpadDecimal => VK_DECIMAL,
-    NumpadDivide => VK_DIVIDE,
-    NumpadEnter => VK_RETURN,
-    F1 => VK_F1,
-    F2 => VK_F1 + 1,
-    F3 => VK_F1 + 2,
-    F4 => VK_F1 + 3,
-    F5 => VK_F1 + 4,
-    F6 => VK_F1 + 5,
-    F7 => VK_F1 + 6,
-    F8 => VK_F1 + 7,
-    F9 => VK_F1 + 8,
-    F10 => VK_F1 + 9,
-    F11 => VK_F1 + 10,
-    F12 => VK_F1 + 11,
-    F13 => VK_F1 + 12,
-    F14 => VK_F1 + 13,
-    F15 => VK_F1 + 14,
-    F16 => VK_F1 + 15,
-    F17 => VK_F1 + 16,
-    F18 => VK_F1 + 17,
-    F19 => VK_F1 + 18,
-    F20 => VK_F1 + 19,
-    F21 => VK_F1 + 20,
-    F22 => VK_F1 + 21,
-    F23 => VK_F1 + 22,
-    F24 => VK_F1 + 23,
-    Backspace => VK_BACK,
-    Tab => VK_TAB,
-    Enter => VK_RETURN,
-    Pause => VK_PAUSE,
-    CapsLock => VK_CAPITAL,
-    Escape => VK_ESCAPE,
-    Space => VK_SPACE,
-    PageUp => VK_PRIOR,
-    PageDown => VK_NEXT,
-    End => VK_END,
-    Home => VK_HOME,
-    ArrowLeft => VK_LEFT,
-    ArrowUp => VK_UP,
-    ArrowRight => VK_RIGHT,
-    ArrowDown => VK_DOWN,
-    PrintScreen => VK_SNAPSHOT,
-    Insert => VK_INSERT,
-    Delete => VK_DELETE,
-    SuperLeft => VK_LWIN,
-    SuperRight => VK_RWIN,
-    ContextMenu => VK_APPS,
-    NumLock => VK_NUMLOCK,
-    ScrollLock => VK_SCROLL,
-    ShiftLeft => VK_LSHIFT,
-    ShiftRight => VK_RSHIFT,
-    ControlLeft => VK_LCONTROL,
-    ControlRight => VK_RCONTROL,
-    AltLeft => VK_LMENU,
-    AltRight => VK_RMENU,
-    Semicolon => VK_OEM_1,
-    Equal => VK_OEM_PLUS,
-    Comma => VK_OEM_COMMA,
-    Minus => VK_OEM_MINUS,
-    Period => VK_OEM_PERIOD,
-    Slash => VK_OEM_2,
-    Backquote => VK_OEM_3,
-    BracketLeft => VK_OEM_4,
-    Backslash => VK_OEM_5,
-    BracketRight => VK_OEM_6,
-    Quote => VK_OEM_7,
-    IntlBackslash => VK_OEM_102,
+    KeyA => A,
+    KeyB => B,
+    KeyC => C,
+    KeyD => D,
+    KeyE => E,
+    KeyF => F,
+    KeyG => G,
+    KeyH => H,
+    KeyI => I,
+    KeyJ => J,
+    KeyK => K,
+    KeyL => L,
+    KeyM => M,
+    KeyN => N,
+    KeyO => O,
+    KeyP => P,
+    KeyQ => Q,
+    KeyR => R,
+    KeyS => S,
+    KeyT => T,
+    KeyU => U,
+    KeyV => V,
+    KeyW => W,
+    KeyX => X,
+    KeyY => Y,
+    KeyZ => Z,
+    Digit0 => Digit0,
+    Digit1 => Digit1,
+    Digit2 => Digit2,
+    Digit3 => Digit3,
+    Digit4 => Digit4,
+    Digit5 => Digit5,
+    Digit6 => Digit6,
+    Digit7 => Digit7,
+    Digit8 => Digit8,
+    Digit9 => Digit9,
+    Numpad0 => Numpad0,
+    Numpad1 => Numpad1,
+    Numpad2 => Numpad2,
+    Numpad3 => Numpad3,
+    Numpad4 => Numpad4,
+    Numpad5 => Numpad5,
+    Numpad6 => Numpad6,
+    Numpad7 => Numpad7,
+    Numpad8 => Numpad8,
+    Numpad9 => Numpad9,
+    NumpadMultiply => NumpadMultiply,
+    NumpadAdd => NumpadAdd,
+    NumpadSubtract => NumpadSubtract,
+    NumpadDecimal => NumpadDecimal,
+    NumpadDivide => NumpadDivide,
+    NumpadEnter => Enter,
+    F1 => F1,
+    F2 => F2,
+    F3 => F3,
+    F4 => F4,
+    F5 => F5,
+    F6 => F6,
+    F7 => F7,
+    F8 => F8,
+    F9 => F9,
+    F10 => F10,
+    F11 => F11,
+    F12 => F12,
+    F13 => F13,
+    F14 => F14,
+    F15 => F15,
+    F16 => F16,
+    F17 => F17,
+    F18 => F18,
+    F19 => F19,
+    F20 => F20,
+    F21 => F21,
+    F22 => F22,
+    F23 => F23,
+    F24 => F24,
+    Backspace => Backspace,
+    Tab => Tab,
+    Enter => Enter,
+    Pause => Pause,
+    CapsLock => CapsLock,
+    Escape => Escape,
+    Space => Space,
+    PageUp => PageUp,
+    PageDown => PageDown,
+    End => End,
+    Home => Home,
+    ArrowLeft => Left,
+    ArrowUp => Up,
+    ArrowRight => Right,
+    ArrowDown => Down,
+    PrintScreen => PrintScreen,
+    Insert => Insert,
+    Delete => Delete,
+    SuperLeft => SuperLeft,
+    SuperRight => SuperRight,
+    ContextMenu => ContextMenu,
+    NumLock => NumLock,
+    ScrollLock => ScrollLock,
+    ShiftLeft => ShiftLeft,
+    ShiftRight => ShiftRight,
+    ControlLeft => ControlLeft,
+    ControlRight => ControlRight,
+    AltLeft => AltLeft,
+    AltRight => AltRight,
+    Semicolon => Semicolon,
+    Equal => Equal,
+    Comma => Comma,
+    Minus => Minus,
+    Period => Period,
+    Slash => Slash,
+    Backquote => Grave,
+    BracketLeft => LeftBracket,
+    Backslash => Backslash,
+    BracketRight => RightBracket,
+    Quote => Apostrophe,
+    IntlBackslash => IntlBackslash,
 }
 
-/// VK_SHIFT / VK_CONTROL / VK_MENU for a side-specific modifier code.
-pub fn generic_modifier(vk: u8) -> Option<u8> {
-    match vk {
-        VK_LSHIFT | VK_RSHIFT => Some(VK_SHIFT),
-        VK_LCONTROL | VK_RCONTROL => Some(VK_CONTROL),
-        VK_LMENU | VK_RMENU => Some(VK_MENU),
-        _ => None,
+impl Key {
+    /// Generic `Shift` / `Control` / `Alt` modifier for a side-specific modifier key.
+    #[inline]
+    pub const fn generic_modifier(self) -> Option<Key> {
+        match self {
+            Key::ShiftLeft | Key::ShiftRight => Some(Key::Shift),
+            Key::ControlLeft | Key::ControlRight => Some(Key::Control),
+            Key::AltLeft | Key::AltRight => Some(Key::Alt),
+            _ => None,
+        }
+    }
+
+    /// Left/right modifier pair for a generic modifier key.
+    #[inline]
+    pub const fn modifier_sides(self) -> Option<(Key, Key)> {
+        match self {
+            Key::Shift => Some((Key::ShiftLeft, Key::ShiftRight)),
+            Key::Control => Some((Key::ControlLeft, Key::ControlRight)),
+            Key::Alt => Some((Key::AltLeft, Key::AltRight)),
+            _ => None,
+        }
+    }
+
+    /// Whether this key is a modifier (`Shift`, `Control`, `Alt`, left/right variants, or `Super`).
+    #[inline]
+    pub const fn is_modifier(self) -> bool {
+        matches!(
+            self,
+            Key::Shift
+                | Key::Control
+                | Key::Alt
+                | Key::ShiftLeft
+                | Key::ShiftRight
+                | Key::ControlLeft
+                | Key::ControlRight
+                | Key::AltLeft
+                | Key::AltRight
+                | Key::SuperLeft
+                | Key::SuperRight
+        )
+    }
+
+    /// Letter key (`'A'..='Z'` / `'a'..='z'`), or [`Key::None`].
+    #[inline]
+    pub const fn letter(c: char) -> Key {
+        match c.to_ascii_uppercase() {
+            'A' => Key::A,
+            'B' => Key::B,
+            'C' => Key::C,
+            'D' => Key::D,
+            'E' => Key::E,
+            'F' => Key::F,
+            'G' => Key::G,
+            'H' => Key::H,
+            'I' => Key::I,
+            'J' => Key::J,
+            'K' => Key::K,
+            'L' => Key::L,
+            'M' => Key::M,
+            'N' => Key::N,
+            'O' => Key::O,
+            'P' => Key::P,
+            'Q' => Key::Q,
+            'R' => Key::R,
+            'S' => Key::S,
+            'T' => Key::T,
+            'U' => Key::U,
+            'V' => Key::V,
+            'W' => Key::W,
+            'X' => Key::X,
+            'Y' => Key::Y,
+            'Z' => Key::Z,
+            _ => Key::None,
+        }
+    }
+
+    /// Top-row digit key (`0..=9`), or [`Key::None`].
+    #[inline]
+    pub const fn digit(d: u8) -> Key {
+        match d {
+            0 => Key::Digit0,
+            1 => Key::Digit1,
+            2 => Key::Digit2,
+            3 => Key::Digit3,
+            4 => Key::Digit4,
+            5 => Key::Digit5,
+            6 => Key::Digit6,
+            7 => Key::Digit7,
+            8 => Key::Digit8,
+            9 => Key::Digit9,
+            _ => Key::None,
+        }
+    }
+
+    /// Function key (`1..=24`), or [`Key::None`].
+    #[inline]
+    pub const fn function(n: u8) -> Key {
+        match n {
+            1 => Key::F1,
+            2 => Key::F2,
+            3 => Key::F3,
+            4 => Key::F4,
+            5 => Key::F5,
+            6 => Key::F6,
+            7 => Key::F7,
+            8 => Key::F8,
+            9 => Key::F9,
+            10 => Key::F10,
+            11 => Key::F11,
+            12 => Key::F12,
+            13 => Key::F13,
+            14 => Key::F14,
+            15 => Key::F15,
+            16 => Key::F16,
+            17 => Key::F17,
+            18 => Key::F18,
+            19 => Key::F19,
+            20 => Key::F20,
+            21 => Key::F21,
+            22 => Key::F22,
+            23 => Key::F23,
+            24 => Key::F24,
+            _ => Key::None,
+        }
+    }
+
+    /// Parses a human-readable key name or numeric wire code (for remote playtesting and scripts).
+    pub fn parse_name(raw: &str) -> Option<Key> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Ok(n) = s.parse::<u8>() {
+            return Key::from_wire_code(n);
+        }
+        let upper = s.to_ascii_uppercase();
+        if upper.len() == 1 {
+            let b = upper.as_bytes()[0];
+            if b.is_ascii_uppercase() {
+                return Some(Key::letter(b as char));
+            }
+            if b.is_ascii_digit() {
+                return Some(Key::digit(b - b'0'));
+            }
+        }
+        if let Some(rest) = upper.strip_prefix('F')
+            && let Ok(n) = rest.parse::<u8>()
+            && (1..=24).contains(&n)
+        {
+            return Some(Key::function(n));
+        }
+        Some(match upper.as_str() {
+            "ESC" | "ESCAPE" => Key::Escape,
+            "TAB" => Key::Tab,
+            "ENTER" | "RETURN" => Key::Enter,
+            "SPACE" | "SPACEBAR" => Key::Space,
+            "BACKSPACE" | "BACK" => Key::Backspace,
+            "SHIFT" | "LSHIFT" | "LEFTSHIFT" => Key::Shift,
+            "RSHIFT" | "RIGHTSHIFT" => Key::ShiftRight,
+            "CTRL" | "CONTROL" | "LCTRL" | "LEFTCONTROL" => Key::Control,
+            "RCTRL" | "RIGHTCONTROL" => Key::ControlRight,
+            "ALT" | "MENU" | "LALT" | "LEFTALT" => Key::Alt,
+            "RALT" | "RIGHTALT" => Key::AltRight,
+            "LEFT" | "LEFTARROW" => Key::Left,
+            "RIGHT" | "RIGHTARROW" => Key::Right,
+            "UP" | "UPARROW" => Key::Up,
+            "DOWN" | "DOWNARROW" => Key::Down,
+            "DELETE" | "DEL" => Key::Delete,
+            "INSERT" | "INS" => Key::Insert,
+            "HOME" => Key::Home,
+            "END" => Key::End,
+            "PAGEUP" | "PGUP" => Key::PageUp,
+            "PAGEDOWN" | "PGDN" => Key::PageDown,
+            "MINUS" => Key::Minus,
+            "EQUAL" => Key::Equal,
+            "COMMA" => Key::Comma,
+            "PERIOD" => Key::Period,
+            "SLASH" => Key::Slash,
+            "BACKQUOTE" | "GRAVE" | "GRAVEACCENT" => Key::Grave,
+            "LEFTBRACKET" => Key::LeftBracket,
+            "RIGHTBRACKET" => Key::RightBracket,
+            "SEMICOLON" => Key::Semicolon,
+            "APOSTROPHE" => Key::Apostrophe,
+            "BACKSLASH" => Key::Backslash,
+            _ => return None,
+        })
     }
 }
 
@@ -223,4 +518,20 @@ pub fn generic_modifier(vk: u8) -> Option<u8> {
 /// Ctrl+Alt and must still type.
 pub fn types_text(ctrl: bool, alt: bool) -> bool {
     !ctrl || alt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Key;
+
+    #[test]
+    fn wire_codes_round_trip_bijectively() {
+        for &k in Key::ALL {
+            let code = k.to_wire_code();
+            assert_ne!(code, 0, "key {k:?} has zero wire code");
+            assert_eq!(Key::from_wire_code(code), Some(k), "key {k:?} failed roundtrip");
+        }
+        assert_eq!(Key::None.to_wire_code(), 0);
+        assert_eq!(Key::from_wire_code(0), None);
+    }
 }

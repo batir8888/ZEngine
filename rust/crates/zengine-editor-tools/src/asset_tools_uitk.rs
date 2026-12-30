@@ -322,11 +322,11 @@ impl AssetToolsExt for EditorApp {
                 }
                 _ => {}
             }
-            if !a.build_pipeline.last_build_loaded {
-                a.build_pipeline.last_build_loaded = true;
+            if !a.tools.build_pipeline.last_build_loaded {
+                a.tools.build_pipeline.last_build_loaded = true;
                 let file = a.project_root.join("Library").join("LastBuildReport.json");
                 if let Ok(t) = zengine_core::files::read_text_file(file) {
-                    a.build_pipeline.last_build =
+                    a.tools.build_pipeline.last_build =
                         BuildReport::from_json(&serde_json::from_str(&t).unwrap_or(Json::Null));
                 }
             }
@@ -794,11 +794,11 @@ impl AssetToolsExt for EditorApp {
         // Last build report.
         f.rebuilding(
             |a| {
-                let r = &a.build_pipeline.last_build;
+                let r = &a.tools.build_pipeline.last_build;
                 format!("{}{}", r.time, if r.success { "1" } else { "0" })
             },
             |b, a| {
-                let r = a.build_pipeline.last_build.clone();
+                let r = a.tools.build_pipeline.last_build.clone();
                 if r.time.is_empty() {
                     return;
                 }
@@ -1030,16 +1030,16 @@ impl AssetToolsExt for EditorApp {
         };
         f.on_sync(|a| {
             let t = zengine_editor_core::gui::get_time();
-            if t - a.memory_profiler.live_time > 0.5 {
+            if t - a.tools.memory_profiler.live_time > 0.5 {
                 // Live numbers twice a second.
-                a.memory_profiler.live_time = t;
+                a.tools.memory_profiler.live_time = t;
                 let mut live = crate::memory_profiler::process_memory();
                 if a.engine.scripts().ready() {
                     live["managed"] = a.engine.scripts().call(&json!({"cmd": "memoryReport"}));
                 }
-                a.memory_profiler.live = live;
+                a.tools.memory_profiler.live = live;
             }
-            if a.memory_profiler.snapshots.is_empty() {
+            if a.tools.memory_profiler.snapshots.is_empty() {
                 let mut names: Vec<String> = std::fs::read_dir(a.memory_capture_dir())
                     .into_iter()
                     .flatten()
@@ -1051,12 +1051,12 @@ impl AssetToolsExt for EditorApp {
                 if names.is_empty() {
                     names.push(String::new());
                 }
-                a.memory_profiler.snapshots = names;
+                a.tools.memory_profiler.snapshots = names;
             }
         });
         f.dyn_text(
             |a| {
-                let l = &a.memory_profiler.live;
+                let l = &a.tools.memory_profiler.live;
                 let mut s = format!("Live: working set {}", bytes(num(l, "workingSet")));
                 if num(l, "private") > 0.0 {
                     s += &format!("   private {}", bytes(num(l, "private")));
@@ -1078,55 +1078,55 @@ impl AssetToolsExt for EditorApp {
         f.begin_toolbar();
         f.btn("Capture", |a| a.capture_memory_snapshot(), "");
         let snaps = |a: &EditorApp| -> Vec<String> {
-            a.memory_profiler.snapshots.iter().filter(|s| !s.is_empty()).cloned().collect()
+            a.tools.memory_profiler.snapshots.iter().filter(|s| !s.is_empty()).cloned().collect()
         };
         f.choice(
             "Snapshot",
             move |a| snaps(a),
-            move |a| snaps(a).iter().position(|s| *s == a.memory_profiler.selected).map_or(-1, |i| i as i32),
+            move |a| snaps(a).iter().position(|s| *s == a.tools.memory_profiler.selected).map_or(-1, |i| i as i32),
             move |a, i| {
                 if let Some(s) = snaps(a).get(i.max(0) as usize).filter(|_| i >= 0).cloned() {
-                    a.memory_profiler.snap_a = load(a, &s);
-                    a.memory_profiler.selected = s;
+                    a.tools.memory_profiler.snap_a = load(a, &s);
+                    a.tools.memory_profiler.selected = s;
                 }
             },
         );
         let others = move |a: &EditorApp| -> Vec<String> {
             let mut out = vec!["(none)".to_string()];
-            out.extend(snaps(a).into_iter().filter(|s| *s != a.memory_profiler.selected));
+            out.extend(snaps(a).into_iter().filter(|s| *s != a.tools.memory_profiler.selected));
             out
         };
         f.choice(
             "Compare with",
             move |a| others(a),
-            move |a| others(a).iter().position(|s| *s == a.memory_profiler.compare).unwrap_or(0) as i32,
+            move |a| others(a).iter().position(|s| *s == a.tools.memory_profiler.compare).unwrap_or(0) as i32,
             move |a, i| {
                 let s = others(a);
                 if i <= 0 || i as usize >= s.len() {
-                    a.memory_profiler.compare.clear();
-                    a.memory_profiler.snap_b = Json::Null;
+                    a.tools.memory_profiler.compare.clear();
+                    a.tools.memory_profiler.snap_b = Json::Null;
                 } else {
                     let name = s[i as usize].clone();
-                    a.memory_profiler.snap_b = load(a, &name);
-                    a.memory_profiler.compare = name;
+                    a.tools.memory_profiler.snap_b = load(a, &name);
+                    a.tools.memory_profiler.compare = name;
                 }
             },
         );
         f.end();
         let hint = f.note("Capture a snapshot to see what uses memory.");
-        f.show_if(hint, |a| !a.memory_profiler.snap_a.is_object());
+        f.show_if(hint, |a| !a.tools.memory_profiler.snap_a.is_object());
 
         let body = f.begin_box("");
         body.set_style("flex-grow", "1");
-        f.show_if(body, |a| a.memory_profiler.snap_a.is_object());
+        f.show_if(body, |a| a.tools.memory_profiler.snap_a.is_object());
         // Summary per category (rebuilt when the snapshots change).
         f.rebuilding(
             |a| {
-                let m = &a.memory_profiler;
+                let m = &a.tools.memory_profiler;
                 format!("{}|{}|{}{}", m.selected, m.compare, m.snap_a.is_object() as i32, m.snap_b.is_object() as i32)
             },
             |b, a| {
-                let m = &a.memory_profiler;
+                let m = &a.tools.memory_profiler;
                 if !m.snap_a.is_object() {
                     return;
                 }
@@ -1213,7 +1213,7 @@ impl AssetToolsExt for EditorApp {
         // Objects, largest first, and what references the selected one.
         f.begin_row("");
         f.header("Objects");
-        f.text_at("", |a| &mut a.memory_profiler.filter, false).set_inline_style("width: 200px; flex-grow: 0");
+        f.text_at("", |a| &mut a.tools.memory_profiler.filter, false).set_inline_style("width: 200px; flex-grow: 0");
         f.tip("Filter");
         f.end();
         let rows: Rc<RefCell<Vec<Json>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1221,7 +1221,7 @@ impl AssetToolsExt for EditorApp {
             let rows = rows.clone();
             let mut rows_key = String::new();
             f.on_sync(move |a| {
-                let m = &a.memory_profiler;
+                let m = &a.tools.memory_profiler;
                 let n = m.snap_a.get("items").and_then(Json::as_array).map_or(0, |v| v.len());
                 let k = format!(
                     "{}|{}|{}|{n}",
@@ -1280,7 +1280,7 @@ impl AssetToolsExt for EditorApp {
                 row.child_at(1).set_text(&text(it, "category"));
                 row.child_at(2).set_text(&bytes(num(it, "bytes")));
                 row.child_at(3).set_text(&bytes(num(it, "gpu")));
-                let m = &a.memory_profiler;
+                let m = &a.tools.memory_profiler;
                 let mut change = String::new();
                 if m.snap_b.is_object() {
                     change = "new".into();
@@ -1308,7 +1308,7 @@ impl AssetToolsExt for EditorApp {
             let q = f.queue();
             items.set_on_selection_changed(move |sel: &[i32]| {
                 if let Some(k) = sel.first().and_then(|&i| r3.borrow().get(i as usize).map(mem_key)) {
-                    q.push(move |a: &mut EditorApp| a.memory_profiler.item = k);
+                    q.push(move |a: &mut EditorApp| a.tools.memory_profiler.item = k);
                 }
             });
         }
@@ -1316,11 +1316,11 @@ impl AssetToolsExt for EditorApp {
         f.begin_scroll("mem-refs");
         f.rebuilding(
             |a| {
-                let m = &a.memory_profiler;
+                let m = &a.tools.memory_profiler;
                 format!("{}|{}|{}", m.item, m.selected, m.compare)
             },
             |b, a| {
-                let m = &a.memory_profiler;
+                let m = &a.tools.memory_profiler;
                 if !m.snap_a.is_object() {
                     return;
                 }

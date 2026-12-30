@@ -25,7 +25,7 @@ pub struct Remote {
     /// `player.quit` was called.
     pub quit: bool,
     /// Keys tapped via `player.input` without an explicit `down` flag: released on the next frame.
-    tap_releases: Vec<u8>,
+    tap_releases: Vec<zengine_platform::Key>,
     /// A dedicated server: nothing is drawn.
     server_mode: bool,
     /// Optional session name (`Temp/ZEngineRemote.player.<session>.json`).
@@ -147,8 +147,8 @@ impl Remote {
     pub fn drain(&mut self, engine: &Engine) {
         if !self.tap_releases.is_empty() {
             let mut inp = zengine_platform::input::input();
-            for vk in self.tap_releases.drain(..) {
-                inp.on_event(&zengine_platform::InputEvent::Key { vk, down: false });
+            for key in self.tap_releases.drain(..) {
+                inp.on_event(&zengine_platform::InputEvent::Key { key, down: false });
             }
         }
         if let Some((inc, left, total)) = self.step.take() {
@@ -395,65 +395,9 @@ fn scene_call(engine: &Engine, m: &methods::Method, params: &Json, meta: &CallMe
     Ok(Report::new(data).human(human).warnings(warnings))
 }
 
-/// Parses a human-readable key name or numeric Win32 virtual-key code for `player.input`.
-fn parse_vk(raw: &str) -> Option<u8> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Ok(n) = s.parse::<u8>() {
-        return Some(n);
-    }
-    let upper = s.to_ascii_uppercase();
-    if upper.len() == 1 {
-        let b = upper.as_bytes()[0];
-        if b.is_ascii_uppercase() || b.is_ascii_digit() {
-            return Some(b);
-        }
-    }
-    use zengine_platform::keys;
-    let vk = match upper.as_str() {
-        "ESC" | "ESCAPE" => keys::VK_ESCAPE,
-        "TAB" => keys::VK_TAB,
-        "ENTER" | "RETURN" => keys::VK_RETURN,
-        "SPACE" | "SPACEBAR" => keys::VK_SPACE,
-        "BACKSPACE" | "BACK" => keys::VK_BACK,
-        "SHIFT" | "LSHIFT" | "LEFTSHIFT" => keys::VK_SHIFT,
-        "RSHIFT" | "RIGHTSHIFT" => keys::VK_RSHIFT,
-        "CTRL" | "CONTROL" | "LCTRL" | "LEFTCONTROL" => keys::VK_CONTROL,
-        "RCTRL" | "RIGHTCONTROL" => keys::VK_RCONTROL,
-        "ALT" | "MENU" | "LALT" | "LEFTALT" => keys::VK_MENU,
-        "RALT" | "RIGHTALT" => keys::VK_RMENU,
-        "LEFT" | "LEFTARROW" => keys::VK_LEFT,
-        "RIGHT" | "RIGHTARROW" => keys::VK_RIGHT,
-        "UP" | "UPARROW" => keys::VK_UP,
-        "DOWN" | "DOWNARROW" => keys::VK_DOWN,
-        "DELETE" | "DEL" => keys::VK_DELETE,
-        "INSERT" | "INS" => keys::VK_INSERT,
-        "HOME" => keys::VK_HOME,
-        "END" => keys::VK_END,
-        "PAGEUP" | "PGUP" => keys::VK_PRIOR,
-        "PAGEDOWN" | "PGDN" => keys::VK_NEXT,
-        "F1" => keys::VK_F1,
-        "F2" => keys::VK_F1 + 1,
-        "F3" => keys::VK_F1 + 2,
-        "F4" => keys::VK_F1 + 3,
-        "F5" => keys::VK_F1 + 4,
-        "F6" => keys::VK_F1 + 5,
-        "F7" => keys::VK_F1 + 6,
-        "F8" => keys::VK_F1 + 7,
-        "F9" => keys::VK_F1 + 8,
-        "F10" => keys::VK_F1 + 9,
-        "F11" => keys::VK_F1 + 10,
-        "F12" => keys::VK_F1 + 11,
-        _ => return None,
-    };
-    Some(vk)
-}
-
 /// Injects synthetic input events into `zengine_platform::input::input()` for automated playtesting.
-fn handle_player_input(params: &Json, tap_releases: &mut Vec<u8>) -> CliResult<Report> {
-    use zengine_platform::InputEvent;
+fn handle_player_input(params: &Json, tap_releases: &mut Vec<zengine_platform::Key>) -> CliResult<Report> {
+    use zengine_platform::{InputEvent, Key};
     let mut injected = 0usize;
     {
         let mut inp = zengine_platform::input::input();
@@ -462,15 +406,15 @@ fn handle_player_input(params: &Json, tap_releases: &mut Vec<u8>) -> CliResult<R
             tap_releases.clear();
             injected += 1;
         }
-        if let Some(key) = params["key"].as_str() {
-            let Some(vk) = parse_vk(key) else {
-                return err(Kind::Usage, format!("player.input: unknown key '{key}'"));
+        if let Some(key_str) = params["key"].as_str() {
+            let Some(key) = Key::parse_name(key_str) else {
+                return err(Kind::Usage, format!("player.input: unknown key '{key_str}'"));
             };
             match params.get("down").and_then(Json::as_bool) {
-                Some(down) => inp.on_event(&InputEvent::Key { vk, down }),
+                Some(down) => inp.on_event(&InputEvent::Key { key, down }),
                 None => {
-                    inp.on_event(&InputEvent::Key { vk, down: true });
-                    tap_releases.push(vk);
+                    inp.on_event(&InputEvent::Key { key, down: true });
+                    tap_releases.push(key);
                 }
             }
             injected += 1;

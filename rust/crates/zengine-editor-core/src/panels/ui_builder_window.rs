@@ -14,21 +14,21 @@ pub struct State {
 
 impl EditorApp {
     pub fn draw_ui_builder(&mut self) {
-        (crate::hooks::get().tools.draw_ui_builder)(self);
+        (self.extensions.tools.draw_ui_builder)(self);
     }
     pub fn open_ui_builder(&mut self, uxml_path: &str) {
-        (crate::hooks::get().tools.open_ui_builder)(self, uxml_path);
+        (self.extensions.tools.open_ui_builder)(self, uxml_path);
     }
     pub fn save_ui_builder(&mut self) {
-        (crate::hooks::get().tools.save_ui_builder)(self);
+        (self.extensions.tools.save_ui_builder)(self);
     }
     pub fn apply_ui_builder_style_sheet(&mut self) {
-        (crate::hooks::get().tools.apply_ui_builder_style_sheet)(self);
+        (self.extensions.tools.apply_ui_builder_style_sheet)(self);
     }
     pub fn ui_builder_test_command(&mut self, c: &str) -> bool {
-        (crate::hooks::get().tools.ui_builder_test_command)(self, c)
+        (self.extensions.tools.ui_builder_test_command)(self, c)
     }
     pub fn create_ui_document_asset(&mut self, folder: &str) -> String {
-        (crate::hooks::get().tools.create_ui_document_asset)(self, folder)
+        (self.extensions.tools.create_ui_document_asset)(self, folder)
     }
 }

@@ -103,34 +103,35 @@ impl Default for State {
 
 impl EditorApp {
     pub fn timeline_load(&mut self) {
-        (crate::hooks::get().graphs.timeline_load)(self);
+        (self.extensions.graphs.timeline_load)(self);
     }
     pub fn timeline_save(&mut self) {
-        (crate::hooks::get().graphs.timeline_save)(self);
+        (self.extensions.graphs.timeline_save)(self);
     }
     pub fn timeline_duration(&self) -> f64 {
-        (crate::hooks::get().graphs.timeline_duration)(self)
+        (self.extensions.graphs.timeline_duration)(self)
     }
     pub fn timeline_preview_at(&mut self, time: f64, rebuild: bool) {
-        (crate::hooks::get().graphs.timeline_preview_at)(self, time, rebuild);
+        (self.extensions.graphs.timeline_preview_at)(self, time, rebuild);
     }
     pub fn stop_timeline_preview(&mut self) {
-        (crate::hooks::get().graphs.stop_timeline_preview)(self);
+        (self.extensions.graphs.stop_timeline_preview)(self);
     }
     pub fn draw_timeline_window(&mut self) {
-        (crate::hooks::get().graphs.draw_timeline_window)(self);
+        (self.extensions.graphs.draw_timeline_window)(self);
     }
     pub fn timeline_test_command(&mut self, c: &str) -> bool {
-        (crate::hooks::get().graphs.timeline_test_command)(self, c)
+        (self.extensions.graphs.timeline_test_command)(self, c)
     }
     pub fn timeline_track(&mut self, ti: usize) -> Option<&mut Json> {
-        self.timeline_window.doc.get_mut("tracks").and_then(Json::as_array_mut)?.get_mut(ti)
+        self.graphs.timeline_window.doc.get_mut("tracks").and_then(Json::as_array_mut)?.get_mut(ti)
     }
     pub fn timeline_item(&mut self, ti: usize, list: &str, i: usize) -> Option<&mut Json> {
         self.timeline_track(ti)?.get_mut(list).and_then(Json::as_array_mut)?.get_mut(i)
     }
     pub fn timeline_next_track_id(&self) -> i64 {
         let max = self
+            .graphs
             .timeline_window
             .doc
             .get("tracks")

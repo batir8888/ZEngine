@@ -4,19 +4,20 @@ use std::time::{Duration, Instant};
 use zengine_math::Vec2;
 use zengine_platform::input::{GamepadSnapshot, PointerKind};
 use zengine_platform::{
-    DirectoryWatcher, FrameLimiter, InputEvent, InputState, JobSystem, PointerSample, Profiler, TouchPhase, crash,
-    http, keys,
+    DirectoryWatcher, FrameLimiter, InputEvent, InputState, JobSystem, Key, PointerSample, Profiler, TouchPhase, crash,
+    http,
 };
 
 #[test]
 fn keys_and_mouse_edges() {
     let mut s = InputState::default();
-    s.on_event(&InputEvent::Key { vk: b'W', down: true });
+    s.on_event(&InputEvent::Key { key: Key::W, down: true });
+    assert!(s.is_key_down(Key::W) && s.is_key_pressed(Key::W));
     assert!(s.key_down(b'W' as i32) && s.key_pressed(b'W' as i32));
     s.new_frame(None);
-    assert!(s.key_down(b'W' as i32) && !s.key_pressed(b'W' as i32));
-    s.on_event(&InputEvent::Key { vk: b'W', down: false });
-    assert!(s.key_released(b'W' as i32) && !s.key_down(b'W' as i32));
+    assert!(s.is_key_down(Key::W) && !s.is_key_pressed(Key::W));
+    s.on_event(&InputEvent::Key { key: Key::W, down: false });
+    assert!(s.is_key_released(Key::W) && !s.is_key_down(Key::W));
 
     s.on_event(&InputEvent::MouseMove(Vec2::new(10.0, 10.0)));
     s.on_event(&InputEvent::MouseMove(Vec2::new(13.0, 6.0)));
@@ -78,13 +79,15 @@ fn touches_fingers_and_taps() {
 }
 
 #[test]
-fn key_mapping_matches_win32() {
+fn key_mapping_matches_platform_and_wire_codes() {
     use winit::keyboard::KeyCode;
-    assert_eq!(keys::vk_from_keycode(KeyCode::KeyA), Some(b'A'));
-    assert_eq!(keys::vk_from_keycode(KeyCode::Digit7), Some(b'7'));
-    assert_eq!(keys::vk_from_keycode(KeyCode::F12), Some(0x7B));
-    assert_eq!(keys::vk_from_keycode(KeyCode::ShiftRight), Some(keys::VK_RSHIFT));
-    assert_eq!(keys::generic_modifier(keys::VK_RSHIFT), Some(keys::VK_SHIFT));
+    assert_eq!(Key::from_keycode(KeyCode::KeyA), Some(Key::A));
+    assert_eq!(Key::from_keycode(KeyCode::Digit7), Some(Key::Digit7));
+    assert_eq!(Key::from_keycode(KeyCode::F12), Some(Key::F12));
+    assert_eq!(Key::from_keycode(KeyCode::ShiftRight), Some(Key::ShiftRight));
+    assert_eq!(Key::ShiftRight.generic_modifier(), Some(Key::Shift));
+    assert_eq!(Key::A.to_wire_code(), b'A');
+    assert_eq!(Key::F12.to_wire_code(), 0x7B);
 }
 
 #[test]

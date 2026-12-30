@@ -40,10 +40,10 @@ impl EditorApp {
     /// The inspector of an Audio Mixer asset (immediate-mode items).
     pub fn draw_audio_mixer_inspector(&mut self, path: &str) {
         let r = self.db().ref_from_path(path);
-        if self.audio_editor.mixer_path != path {
-            self.audio_editor.mixer_path = path.to_string();
+        if self.views.audio_editor.mixer_path != path {
+            self.views.audio_editor.mixer_path = path.to_string();
             let m = zengine_audio::load_mixer(&self.db(), &r);
-            self.audio_editor.mixer_edit = m;
+            self.views.audio_editor.mixer_edit = m;
         }
         let e = self.engine.clone();
         let is_project_mixer = e.settings().audio_mixer == r;
@@ -54,7 +54,7 @@ impl EditorApp {
                 e.settings_mut().audio_mixer = r.clone();
             }
         }
-        let m = &mut self.audio_editor.mixer_edit;
+        let m = &mut self.views.audio_editor.mixer_edit;
         let mut changed = false;
 
         // ---- groups
@@ -236,25 +236,25 @@ impl EditorApp {
         }
 
         if changed {
-            zengine_audio::save_mixer(&self.engine.db().borrow(), &r, &self.audio_editor.mixer_edit);
+            zengine_audio::save_mixer(&self.engine.db().borrow(), &r, &self.views.audio_editor.mixer_edit);
             if is_project_mixer && e.state() != PlayState::Edit {
                 // Hear changes while playing.
-                e.audio().borrow_mut().set_mixer(&self.audio_editor.mixer_edit);
+                e.audio().borrow_mut().set_mixer(&self.views.audio_editor.mixer_edit);
             }
         }
     }
 
     /// The import settings of an audio clip (immediate-mode items).
     pub fn draw_audio_clip_inspector(&mut self, path: &str) {
-        if self.audio_editor.audio_settings_path != path {
-            self.audio_editor.audio_settings_path = path.to_string();
+        if self.views.audio_editor.audio_settings_path != path {
+            self.views.audio_editor.audio_settings_path = path.to_string();
             let s = zengine_audio::audio_import_settings(&self.db(), path);
-            self.audio_editor.audio_settings = s.clone();
-            self.audio_editor.audio_settings_applied = s;
+            self.views.audio_editor.audio_settings = s.clone();
+            self.views.audio_editor.audio_settings_applied = s;
             let abs = self.db().absolute_path(path);
-            self.audio_editor.audio_info = zengine_audio::clip_info(&abs);
+            self.views.audio_editor.audio_info = zengine_audio::clip_info(&abs);
         }
-        match &self.audio_editor.audio_info {
+        match &self.views.audio_editor.audio_info {
             Some(i) => {
                 let channels = match i.channels {
                     1 => "mono".to_string(),
@@ -266,7 +266,7 @@ impl EditorApp {
             }
             None => ui::text_colored(Vec4::new(1.0, 0.45, 0.4, 1.0), "Unsupported or damaged audio file."),
         }
-        let st = &mut self.audio_editor;
+        let st = &mut self.views.audio_editor;
         ui::separator_text("Import Settings");
         ui::begin_field("Load Type");
         let mut lt = st.audio_settings.load_type as i32;
@@ -312,9 +312,9 @@ impl EditorApp {
         }
         ui::same_line();
         if ui::button("Apply") {
-            let s = self.audio_editor.audio_settings.clone();
+            let s = self.views.audio_editor.audio_settings.clone();
             if zengine_audio::set_audio_import_settings(&mut self.db(), path, &s) {
-                self.audio_editor.audio_settings_applied = s;
+                self.views.audio_editor.audio_settings_applied = s;
             }
         }
         ui::end_disabled();

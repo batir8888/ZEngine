@@ -17,7 +17,7 @@ use zengine_platform::Window;
 use zengine_render::Renderer;
 use zengine_ui::uitk::{Button, Element, Handle, Label, Painter, ProgressBar, Rect, StyleSheet, VisualElement};
 
-use crate::app::{EDITOR_VERSION, EditorApp, build_id};
+use crate::app::{EDITOR_VERSION, EditorApp};
 use crate::gui;
 use crate::host::UiHost;
 
@@ -141,7 +141,7 @@ fn ms_text(ms: f64) -> String {
 impl ProgressScreen {
     /// A screen titled `title` over `subtitle` (a project's path, a build's output). `splash`: the start-up screen
     /// that fills the window; otherwise a modal window over the editor, with Cancel when `cancellable`.
-    pub fn new(title: &str, subtitle: &str, splash: bool, cancellable: bool, ui_scale: f32) -> Self {
+    pub fn new(title: &str, subtitle: &str, splash: bool, cancellable: bool, ui_scale: f32, build_id: &str) -> Self {
         let host = UiHost::new("Progress");
         host.panel().add_theme_sheet(StyleSheet::parse(PROGRESS_USS, "builtin:progress.uss"));
         let root = host.root();
@@ -160,7 +160,7 @@ impl ProgressScreen {
             logo.set_generate_visual_content(paint_logo);
             let names = brand.add(VisualElement::new()).el();
             add_label(names, "ZEngine", "pg-brand");
-            add_label(names, &format!("Editor {EDITOR_VERSION} (build {})", build_id()), "pg-version");
+            add_label(names, &format!("Editor {EDITOR_VERSION} (build {build_id})"), "pg-version");
             title_label = add_label(card, title, "pg-name");
             add_label(card, subtitle, "pg-sub");
             step = add_label(card, "", "pg-step");
@@ -406,7 +406,7 @@ impl EditorApp {
         if self.window.is_none() || self.renderer.is_none() || self.args.headless || self.batch {
             return;
         }
-        let mut s = ProgressScreen::new(title, subtitle, splash, cancellable, self.ui_scale());
+        let mut s = ProgressScreen::new(title, subtitle, splash, cancellable, self.ui_scale(), self.build_id());
         s.focus = gui::focused_window();
         self.progress = Some(s);
     }

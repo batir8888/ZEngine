@@ -413,7 +413,7 @@ impl EditorApp {
                 "Inspector Search",
                 |f, _| {
                     f.root().set_inline_style("padding: 2px 4px 1px 4px");
-                    let search = f.text_at("", |a| &mut a.inspector_uitk.filter, false);
+                    let search = f.text_at("", |a| &mut a.workspace.inspector_uitk.filter, false);
                     search.input().set_placeholder("Search properties");
                     search.set_tooltip("Show the components and fields whose names contain this text");
                 },
@@ -422,7 +422,7 @@ impl EditorApp {
                 0.0,
             );
             self.draw_uitk_inspector();
-        } else if self.entities_window.selected.is_some() {
+        } else if self.tools.entities_window.selected.is_some() {
             self.draw_entity_inspector();
         } else if !self.selected_asset.is_empty() {
             // Asset inspectors build UI Toolkit elements (ImTk) in a scrolling panel.
@@ -456,7 +456,7 @@ impl EditorApp {
             Vec2::default(),
             |a| &mut a.show.project,
             |app| {
-                if app.dialogs_uitk.drawer_open || app.dialogs_uitk.drawer_t > 0.0 {
+                if app.workspace.dialogs_uitk.drawer_open || app.workspace.dialogs_uitk.drawer_t > 0.0 {
                     // The browser is in the Content Drawer (one Project panel is shown at a time).
                     app.toolkit_window(
                         "Project Placeholder",
@@ -465,8 +465,8 @@ impl EditorApp {
                             f.btn(
                                 "Dock It Here",
                                 |a| {
-                                    a.dialogs_uitk.drawer_open = false;
-                                    a.dialogs_uitk.drawer_t = 0.0;
+                                    a.workspace.dialogs_uitk.drawer_open = false;
+                                    a.workspace.dialogs_uitk.drawer_t = 0.0;
                                 },
                                 "",
                             );
@@ -801,17 +801,17 @@ impl EditorApp {
         let mut live_values = Json::Null;
         if live {
             let t = gui::get_time();
-            let fresh = match self.panels.live_field_cache.get(&sc) {
+            let fresh = match self.workspace.panels.live_field_cache.get(&sc) {
                 Some((at, _)) => *at == 0.0 || t - *at > 0.1 || t < *at,
                 None => true,
             };
             if fresh {
                 let v = e.scripts().live_fields(handle);
-                self.panels.live_field_cache.insert(sc, (t, v));
+                self.workspace.panels.live_field_cache.insert(sc, (t, v));
             }
-            live_values = self.panels.live_field_cache.get(&sc).map(|(_, v)| v.clone()).unwrap_or(Json::Null);
-            if self.panels.live_field_cache.len() > 64 {
-                self.panels.live_field_cache.clear();
+            live_values = self.workspace.panels.live_field_cache.get(&sc).map(|(_, v)| v.clone()).unwrap_or(Json::Null);
+            if self.workspace.panels.live_field_cache.len() > 64 {
+                self.workspace.panels.live_field_cache.clear();
             }
         }
         let go = self.scene().component_owner(sc).unwrap_or(0);
@@ -837,11 +837,11 @@ impl EditorApp {
                 scope: &ty,
                 invoke: Default::default(),
             };
-            let edits = script_fields::draw_script_members(&fields, extras, &values, &ctx);
+            let edits = self.draw_script_members(&fields, extras, &values, &ctx);
             (edits, ctx.invoke.into_inner())
         };
         if !edits.is_empty() {
-            self.panels.inspector_state_cache.remove(&sc);
+            self.workspace.panels.inspector_state_cache.remove(&sc);
         }
         for (name, out) in edits {
             if let Some(s) = self.scene_mut().get_as_mut::<ScriptComponent>(sc) {
@@ -853,7 +853,7 @@ impl EditorApp {
             if live {
                 // Play mode: change the running instance too (shown fresh on the next frame).
                 e.scripts().apply_live_field(handle, &name, &out);
-                self.panels.live_field_cache.remove(&sc);
+                self.workspace.panels.live_field_cache.remove(&sc);
             }
             self.mark_changed("Edit Script Field");
         }
@@ -862,8 +862,8 @@ impl EditorApp {
             self.script_call(
                 &serde_json::json!({"cmd": "inspectorInvoke", "type": ty, "comp": sc, "go": go, "method": method}),
             );
-            self.panels.live_field_cache.remove(&sc);
-            self.panels.inspector_state_cache.remove(&sc);
+            self.workspace.panels.live_field_cache.remove(&sc);
+            self.workspace.panels.inspector_state_cache.remove(&sc);
         }
     }
 
@@ -871,10 +871,10 @@ impl EditorApp {
     /// the code reloads.
     fn script_inspector_members(&mut self, ty: &str) -> Rc<Json> {
         let generation = self.engine.scripts().code_generation();
-        if self.panels.script_members.0 != generation {
-            self.panels.script_members = (generation, HashMap::new());
+        if self.workspace.panels.script_members.0 != generation {
+            self.workspace.panels.script_members = (generation, HashMap::new());
         }
-        if let Some(m) = self.panels.script_members.1.get(ty) {
+        if let Some(m) = self.workspace.panels.script_members.1.get(ty) {
             return m.clone();
         }
         let r = if self.engine.scripts().ready() {
@@ -883,7 +883,7 @@ impl EditorApp {
             Json::Null
         };
         let r = Rc::new(r);
-        self.panels.script_members.1.insert(ty.to_string(), r.clone());
+        self.workspace.panels.script_members.1.insert(ty.to_string(), r.clone());
         r
     }
 
@@ -891,17 +891,17 @@ impl EditorApp {
     /// second.
     fn script_inspector_state(&mut self, ty: &str, sc: ObjectId, go: ObjectId) -> Json {
         let t = gui::get_time();
-        if let Some((at, v)) = self.panels.inspector_state_cache.get(&sc)
+        if let Some((at, v)) = self.workspace.panels.inspector_state_cache.get(&sc)
             && t >= *at
             && t - *at <= 0.1
         {
             return v.clone();
         }
         let v = self.script_call(&serde_json::json!({"cmd": "inspectorState", "type": ty, "comp": sc, "go": go}));
-        if self.panels.inspector_state_cache.len() > 64 {
-            self.panels.inspector_state_cache.clear();
+        if self.workspace.panels.inspector_state_cache.len() > 64 {
+            self.workspace.panels.inspector_state_cache.clear();
         }
-        self.panels.inspector_state_cache.insert(sc, (t, v.clone()));
+        self.workspace.panels.inspector_state_cache.insert(sc, (t, v.clone()));
         v
     }
 
@@ -930,18 +930,18 @@ impl EditorApp {
     /// every edit (keys the class does not know are kept). Instances loaded from the asset (edit mode or a running
     /// game) take the new values at once.
     fn draw_render_pipeline_inspector(&mut self, path: &str) {
-        if self.panels.pipeline_path != path {
-            self.panels.pipeline_path = path.to_owned();
+        if self.workspace.panels.pipeline_path != path {
+            self.workspace.panels.pipeline_path = path.to_owned();
             let abs = self.db().absolute_path(path);
             let parsed = zengine_core::files::read_text_file(&abs)
                 .ok()
                 .and_then(|t| serde_json::from_str::<Json>(&t).ok())
                 .and_then(|j| zengine_render::RenderPipelineAsset::from_json(&j))
                 .unwrap_or_default();
-            self.panels.pipeline_doc = parsed.clone();
-            self.panels.pipeline_applied = parsed;
+            self.workspace.panels.pipeline_doc = parsed.clone();
+            self.workspace.panels.pipeline_applied = parsed;
         }
-        let doc = &mut self.panels.pipeline_doc;
+        let doc = &mut self.workspace.panels.pipeline_doc;
         ui::separator_text("Render Pipeline Asset");
         ui::begin_field("Name");
         ui::input_text("##rpname", &mut doc.name, 1);
@@ -1180,17 +1180,17 @@ impl EditorApp {
             doc.features.push(zengine_render::RendererFeature::default());
         }
 
-        let dirty = self.panels.pipeline_doc != self.panels.pipeline_applied;
+        let dirty = self.workspace.panels.pipeline_doc != self.workspace.panels.pipeline_applied;
         ui::begin_disabled(!dirty);
         if ui::button("Revert") {
-            self.panels.pipeline_doc = self.panels.pipeline_applied.clone();
+            self.workspace.panels.pipeline_doc = self.workspace.panels.pipeline_applied.clone();
         }
         ui::same_line();
         if ui::button("Apply") {
-            let text =
-                serde_json::to_string_pretty(&self.panels.pipeline_doc.to_json()).unwrap_or_else(|_| "{}".into());
+            let text = serde_json::to_string_pretty(&self.workspace.panels.pipeline_doc.to_json())
+                .unwrap_or_else(|_| "{}".into());
             write_text(&self.db().absolute_path(path), &format!("{text}\n"));
-            self.panels.pipeline_applied = self.panels.pipeline_doc.clone();
+            self.workspace.panels.pipeline_applied = self.workspace.panels.pipeline_doc.clone();
             *self.engine.pipeline_asset_cache.borrow_mut() = None;
             self.set_status(&format!("Saved render pipeline {path}"), 0);
         }
@@ -1207,12 +1207,12 @@ impl EditorApp {
         let warn = Vec4::new(1.0, 0.6, 0.3, 1.0);
         let abs = self.db().absolute_path(path);
         let modified = std::fs::metadata(&abs).and_then(|m| m.modified()).ok();
-        let cached = matches!(&self.panels.scriptable_doc, Some((p, t, _)) if p == path && *t == modified);
+        let cached = matches!(&self.workspace.panels.scriptable_doc, Some((p, t, _)) if p == path && *t == modified);
         if !cached {
             let doc = files::read_text_file(&abs).ok().and_then(|t| serde_json::from_str::<Json>(&t).ok());
-            self.panels.scriptable_doc = doc.map(|d| (path.to_owned(), modified, d));
+            self.workspace.panels.scriptable_doc = doc.map(|d| (path.to_owned(), modified, d));
         }
-        let Some((_, _, mut doc)) = self.panels.scriptable_doc.clone() else {
+        let Some((_, _, mut doc)) = self.workspace.panels.scriptable_doc.clone() else {
             ui::text_colored(warn, "This file is not a ScriptableObject asset (invalid JSON).");
             return;
         };
@@ -1249,7 +1249,7 @@ impl EditorApp {
                 scope: &class,
                 invoke: Default::default(),
             };
-            script_fields::draw_script_members(&fields, &[], &values, &ctx)
+            self.draw_script_members(&fields, &[], &values, &ctx)
         };
         if edits.is_empty() {
             return;
@@ -1262,7 +1262,7 @@ impl EditorApp {
         }
         if write_text(&abs, &(crate::json_dump(&doc, 2) + "\n")) {
             let modified = std::fs::metadata(&abs).and_then(|m| m.modified()).ok();
-            self.panels.scriptable_doc = Some((path.to_owned(), modified, doc));
+            self.workspace.panels.scriptable_doc = Some((path.to_owned(), modified, doc));
             let guid = self.db().ref_from_path(path);
             e.scripts().scriptable_changed(&guid);
         }
@@ -1276,11 +1276,11 @@ impl EditorApp {
             let text = files::read_text_file(db.absolute_path(p)).ok()?;
             crate::automation::parse_json_with_comments(&text)
         };
-        if self.panels.asmdef_path != path {
-            self.panels.asmdef_path = path.to_string();
+        if self.workspace.panels.asmdef_path != path {
+            self.workspace.panels.asmdef_path = path.to_string();
             let j = read(&self.db(), path).filter(Json::is_object).unwrap_or_else(|| Json::Object(Default::default()));
-            self.panels.asmdef_doc = j.clone();
-            self.panels.asmdef_applied = j;
+            self.workspace.panels.asmdef_doc = j.clone();
+            self.workspace.panels.asmdef_applied = j;
         }
         // Names of every assembly definition in the project.
         let mut names: Vec<String> = {
@@ -1295,7 +1295,7 @@ impl EditorApp {
                 .collect()
         };
         names.sort();
-        let j = &mut self.panels.asmdef_doc;
+        let j = &mut self.workspace.panels.asmdef_doc;
         let str_list = |j: &Json, key: &str| -> Vec<String> {
             j.get(key)
                 .and_then(Json::as_array)
@@ -1376,17 +1376,17 @@ impl EditorApp {
             }
         }
         ui::spacing();
-        let unchanged = self.panels.asmdef_doc == self.panels.asmdef_applied;
+        let unchanged = self.workspace.panels.asmdef_doc == self.workspace.panels.asmdef_applied;
         ui::begin_disabled(unchanged);
         if ui::button("Revert") {
-            self.panels.asmdef_doc = self.panels.asmdef_applied.clone();
+            self.workspace.panels.asmdef_doc = self.workspace.panels.asmdef_applied.clone();
         }
         ui::same_line();
         if ui::button("Apply") {
-            let text = crate::json_dump(&self.panels.asmdef_doc, 4) + "\n";
+            let text = crate::json_dump(&self.workspace.panels.asmdef_doc, 4) + "\n";
             let file = self.db().absolute_path(path);
             if files::write_text_file(&file, &text).is_ok() {
-                self.panels.asmdef_applied = self.panels.asmdef_doc.clone();
+                self.workspace.panels.asmdef_applied = self.workspace.panels.asmdef_doc.clone();
                 self.set_status(&format!("Saved {path}; scripts will be recompiled"), 0);
             }
         }
@@ -1440,11 +1440,15 @@ impl EditorApp {
         }
         if terrain {
             ui::spacing();
-            ui::checkbox("Sculpt in Scene view", &mut self.scene_view.terrain_sculpt);
-            if self.scene_view.terrain_sculpt {
-                ui::combo("Brush", &mut self.panels.terrain_mode, &["Raise / Lower (Shift)", "Smooth", "Flatten"]);
-                ui::slider_float("Radius", &mut self.panels.terrain_radius, 1.0, 40.0);
-                ui::slider_float("Strength", &mut self.panels.terrain_strength, 0.5, 30.0);
+            ui::checkbox("Sculpt in Scene view", &mut self.views.scene_view.terrain_sculpt);
+            if self.views.scene_view.terrain_sculpt {
+                ui::combo(
+                    "Brush",
+                    &mut self.workspace.panels.terrain_mode,
+                    &["Raise / Lower (Shift)", "Smooth", "Flatten"],
+                );
+                ui::slider_float("Radius", &mut self.workspace.panels.terrain_radius, 1.0, 40.0);
+                ui::slider_float("Strength", &mut self.workspace.panels.terrain_strength, 0.5, 30.0);
             }
             if ui::button("Flatten All") {
                 if let Some(t) = self.scene_mut().get_as_mut::<Terrain>(c) {
@@ -2096,13 +2100,13 @@ impl EditorApp {
 
     /// Texture import settings: edited on a copy and written to the .meta on Apply.
     fn draw_texture_inspector(&mut self, rec: &AssetRecord, r: &str) {
-        if self.panels.tex_settings_path != rec.path {
-            self.panels.tex_settings_path = rec.path.clone();
+        if self.workspace.panels.tex_settings_path != rec.path {
+            self.workspace.panels.tex_settings_path = rec.path.clone();
             let s = self.db().texture_import_settings(&rec.path);
-            self.panels.tex_settings = s;
-            self.panels.tex_settings_applied = s;
+            self.workspace.panels.tex_settings = s;
+            self.workspace.panels.tex_settings_applied = s;
         }
-        let s = &mut self.panels.tex_settings;
+        let s = &mut self.workspace.panels.tex_settings;
         ui::separator_text("Import Settings");
         ui::begin_field("Texture Type");
         let mut t = s.texture_type;
@@ -2224,16 +2228,16 @@ impl EditorApp {
                 }
             }
         }
-        let dirty = s != self.panels.tex_settings_applied;
+        let dirty = s != self.workspace.panels.tex_settings_applied;
         ui::begin_disabled(!dirty);
         if ui::button("Revert") {
-            self.panels.tex_settings = self.panels.tex_settings_applied;
+            self.workspace.panels.tex_settings = self.workspace.panels.tex_settings_applied;
         }
         ui::same_line();
         if ui::button("Apply") {
             let ok = self.db().set_texture_import_settings(&rec.path, &s);
             if ok {
-                self.panels.tex_settings_applied = s;
+                self.workspace.panels.tex_settings_applied = s;
                 self.set_status(&format!("Reimported {}", rec.path), 0);
             } else {
                 self.set_status(&format!("Could not write import settings for {}", rec.path), 0);
@@ -2288,8 +2292,8 @@ impl EditorApp {
             self.draw_zmodel_source_inspector(rec, r);
             ui::separator();
         }
-        if self.panels.model_settings_path != rec.path {
-            self.panels.model_settings_path = rec.path.clone();
+        if self.workspace.panels.model_settings_path != rec.path {
+            self.workspace.panels.model_settings_path = rec.path.clone();
             let s = zengine_anim::model_import_settings(&self.db(), &rec.path);
             // Clip names as they are in the file (an import without renames/exclusions).
             let mut names = Vec::new();
@@ -2309,9 +2313,9 @@ impl EditorApp {
                     names.push(name);
                 }
             }
-            self.panels.model_clip_names = names;
-            self.panels.model_settings = s.clone();
-            self.panels.model_settings_applied = s;
+            self.workspace.panels.model_clip_names = names;
+            self.workspace.panels.model_settings = s.clone();
+            self.workspace.panels.model_settings_applied = s;
         }
         let model = zengine_anim::load_model(&mut self.db(), r);
         let Some(model) = model else {
@@ -2340,7 +2344,7 @@ impl EditorApp {
         ));
         if ui::begin_tab_bar("##modeltabs") {
             if ui::begin_tab_item("Model") {
-                let s = &mut self.panels.model_settings;
+                let s = &mut self.workspace.panels.model_settings;
                 ui::begin_field("Scale Factor");
                 ui::drag_float("##mscale", &mut s.scale, 0.0001, 10000.0);
                 ui::begin_field("Normals");
@@ -2368,7 +2372,7 @@ impl EditorApp {
                 ui::end_tab_item();
             }
             if ui::begin_tab_item("Rig") {
-                let s = &mut self.panels.model_settings;
+                let s = &mut self.workspace.panels.model_settings;
                 ui::begin_field("Animation Type");
                 ui::combo("##mrig", &mut s.rig, &["None", "Generic"]);
                 if s.rig == 0 {
@@ -2377,8 +2381,8 @@ impl EditorApp {
                 ui::end_tab_item();
             }
             if ui::begin_tab_item("Animation") {
-                let names = self.panels.model_clip_names.clone();
-                let s = &mut self.panels.model_settings;
+                let names = self.workspace.panels.model_clip_names.clone();
+                let s = &mut self.workspace.panels.model_settings;
                 ui::begin_field("Import Animation");
                 ui::checkbox("##manim", &mut s.import_animation);
                 ui::begin_disabled(!s.import_animation);
@@ -2423,37 +2427,44 @@ impl EditorApp {
                 ui::begin_field("Material Creation");
                 ui::combo(
                     "##mmats",
-                    &mut self.panels.model_settings.materials,
+                    &mut self.workspace.panels.model_settings.materials,
                     &["Import (embedded)", "None (default material)"],
                 );
-                if self.panels.model_settings.materials == 0 {
+                if self.workspace.panels.model_settings.materials == 0 {
                     ui::separator_text("Remapped Materials");
                     for mat in model.materials.iter().flatten() {
                         // Show the original name: a remapped slot already holds the external material.
                         let mut original = mat.name.clone();
-                        let remap: Vec<(String, String)> =
-                            self.panels.model_settings.remap.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                        let remap: Vec<(String, String)> = self
+                            .workspace
+                            .panels
+                            .model_settings
+                            .remap
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
                         for (k, v) in &remap {
                             let loaded = self.db().load_material(v);
                             if loaded.is_some_and(|l| Arc::ptr_eq(&l, mat)) {
                                 original = k.clone();
                             }
                         }
-                        let mut cur = self.panels.model_settings.remap.get(&original).cloned().unwrap_or_default();
+                        let mut cur =
+                            self.workspace.panels.model_settings.remap.get(&original).cloned().unwrap_or_default();
                         let label = if original.is_empty() { "(unnamed)".to_string() } else { original.clone() };
                         if self.asset_picker(&label, &mut cur, "Material") {
                             if cur.is_empty() {
-                                self.panels.model_settings.remap.remove(&original);
+                                self.workspace.panels.model_settings.remap.remove(&original);
                             } else {
-                                self.panels.model_settings.remap.insert(original, cur);
+                                self.workspace.panels.model_settings.remap.insert(original, cur);
                             }
                         }
                     }
                     if ui::button("Extract Materials...") {
                         let n = zengine_anim::extract_model_materials(&mut self.db(), &rec.path);
                         let s = zengine_anim::model_import_settings(&self.db(), &rec.path);
-                        self.panels.model_settings = s.clone();
-                        self.panels.model_settings_applied = s;
+                        self.workspace.panels.model_settings = s.clone();
+                        self.workspace.panels.model_settings_applied = s;
                         self.set_status(&format!("{n} material(s) extracted next to {}", rec.path), 0);
                     }
                     ui::same_line();
@@ -2464,17 +2475,17 @@ impl EditorApp {
             ui::end_tab_bar();
         }
         ui::spacing();
-        let dirty = self.panels.model_settings != self.panels.model_settings_applied;
+        let dirty = self.workspace.panels.model_settings != self.workspace.panels.model_settings_applied;
         ui::begin_disabled(!dirty);
         if ui::button("Revert") {
-            self.panels.model_settings = self.panels.model_settings_applied.clone();
+            self.workspace.panels.model_settings = self.workspace.panels.model_settings_applied.clone();
         }
         ui::same_line();
         if ui::button("Apply") {
-            let s = self.panels.model_settings.clone();
+            let s = self.workspace.panels.model_settings.clone();
             let ok = zengine_anim::set_model_import_settings(&mut self.db(), &rec.path, &s);
             if ok {
-                self.panels.model_settings_applied = s;
+                self.workspace.panels.model_settings_applied = s;
                 self.set_status(&format!("Reimported {}", rec.path), 0);
             }
         }
@@ -2487,18 +2498,18 @@ impl EditorApp {
 
     fn draw_zmodel_source_inspector(&mut self, rec: &AssetRecord, r: &str) {
         let stamp = self.db().asset_file_stamp(r);
-        if self.panels.zmodel_summary_path != rec.path
-            || self.panels.zmodel_summary_stamp != stamp
-            || self.panels.zmodel_summary.is_none()
+        if self.workspace.panels.zmodel_summary_path != rec.path
+            || self.workspace.panels.zmodel_summary_stamp != stamp
+            || self.workspace.panels.zmodel_summary.is_none()
         {
             let abs = self.db().absolute_path(&rec.path);
-            self.panels.zmodel_summary_path = rec.path.clone();
-            self.panels.zmodel_summary_stamp = stamp;
-            self.panels.zmodel_summary = Some(ZModelSummary::from_file(&abs));
+            self.workspace.panels.zmodel_summary_path = rec.path.clone();
+            self.workspace.panels.zmodel_summary_stamp = stamp;
+            self.workspace.panels.zmodel_summary = Some(ZModelSummary::from_file(&abs));
         }
 
         ui::separator_text("ZModel Source");
-        if let Some(s) = self.panels.zmodel_summary.clone() {
+        if let Some(s) = self.workspace.panels.zmodel_summary.clone() {
             if let Some(err) = &s.error {
                 ui::text_colored(red_text(), &format!("Failed to read .zmodel: {err}"));
             } else {
@@ -2554,7 +2565,7 @@ impl EditorApp {
                 }
                 n
             };
-            self.panels.zmodel_summary_stamp = 0;
+            self.workspace.panels.zmodel_summary_stamp = 0;
             if synced > 0 {
                 self.engine.mark_scene_dirty();
             }

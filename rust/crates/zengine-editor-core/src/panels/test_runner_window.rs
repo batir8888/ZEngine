@@ -37,29 +37,30 @@ impl EditorApp {
 
     /// "edit" or "play" for the selected tab.
     pub fn test_mode(&self) -> &'static str {
-        if self.test_runner_window.tab == 0 { "edit" } else { "play" }
+        if self.tools.test_runner_window.tab == 0 { "edit" } else { "play" }
     }
 
     pub fn refresh_test_list(&mut self) {
-        self.test_runner_window.list = TestSession::list(&self.engine);
-        self.test_runner_window.list_stamp = self.test_list_stamp();
+        self.tools.test_runner_window.list = TestSession::list(&self.engine);
+        self.tools.test_runner_window.list_stamp = self.test_list_stamp();
     }
 
     /// The list is missing or the assemblies changed since it was made.
     pub fn test_list_outdated(&self) -> bool {
-        self.test_runner_window.list.is_null() || self.test_list_stamp() != self.test_runner_window.list_stamp
+        self.tools.test_runner_window.list.is_null()
+            || self.test_list_stamp() != self.tools.test_runner_window.list_stamp
     }
 
     /// Runs tests of the selected tab's mode (`ids` empty: all of them).
     pub fn start_tests(&mut self, ids: &[String]) {
         let mode = self.test_mode();
         let e = self.engine.clone();
-        if let Err(err) = self.test_runner_window.session.start(&e, mode, ids, "", &[]) {
+        if let Err(err) = self.tools.test_runner_window.session.start(&e, mode, ids, "", &[]) {
             self.set_status(&format!("Cannot run tests: {err}"), 1);
             log_warn!("Cannot run tests: {err}");
             return;
         }
-        let st = &mut self.test_runner_window;
+        let st = &mut self.tools.test_runner_window;
         for id in ids {
             st.results.remove(id);
         }
@@ -89,17 +90,17 @@ impl EditorApp {
 
     /// A test run in progress (keeps the editor at full frame rate).
     pub fn test_session_running(&self) -> bool {
-        self.test_runner_window.session.running()
+        self.tools.test_runner_window.session.running()
     }
 
     /// Advances a running test session (every frame while one runs).
     pub fn update_tests(&mut self) {
-        if !self.test_runner_window.session.running() {
+        if !self.tools.test_runner_window.session.running() {
             return;
         }
         let e = self.engine.clone();
         let dt = self.delta_time;
-        let st = &mut self.test_runner_window;
+        let st = &mut self.tools.test_runner_window;
         let before = st.session.results().len();
         st.session.update(&e, dt);
         for r in &st.session.results()[before.min(st.session.results().len())..] {
@@ -124,7 +125,7 @@ impl EditorApp {
             _ => return false,
         };
         self.show.test_runner = true;
-        self.test_runner_window.tab = tab;
+        self.tools.test_runner_window.tab = tab;
         self.refresh_test_list();
         self.start_tests(&[]);
         true

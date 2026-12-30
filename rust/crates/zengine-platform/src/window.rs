@@ -587,24 +587,21 @@ impl State {
             WindowEvent::KeyboardInput { event: k, .. } => {
                 let down = k.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = k.physical_key
-                    && let Some(vk) = keys::vk_from_keycode(code)
+                    && let Some(key) = keys::Key::from_keycode(code)
                 {
                     let mut st = input::input();
-                    st.on_event(&InputEvent::Key { vk, down });
-                    if let Some(generic) = keys::generic_modifier(vk) {
-                        // Win32 keeps the generic modifier down while either side is.
-                        let (l, r) = match generic {
-                            keys::VK_SHIFT => (keys::VK_LSHIFT, keys::VK_RSHIFT),
-                            keys::VK_CONTROL => (keys::VK_LCONTROL, keys::VK_RCONTROL),
-                            _ => (keys::VK_LMENU, keys::VK_RMENU),
-                        };
-                        let any = st.key_down(l as i32) || st.key_down(r as i32);
-                        st.on_event(&InputEvent::Key { vk: generic, down: any });
+                    st.on_event(&InputEvent::Key { key, down });
+                    if let Some(generic) = key.generic_modifier()
+                        && let Some((l, r)) = generic.modifier_sides()
+                    {
+                        // Keep the generic modifier down while either side is held.
+                        let any = st.is_key_down(l) || st.is_key_down(r);
+                        st.on_event(&InputEvent::Key { key: generic, down: any });
                     }
                 }
                 if down && let Some(text) = &k.text {
                     let mut st = input::input();
-                    if keys::types_text(st.key_down(keys::VK_CONTROL as i32), st.key_down(keys::VK_MENU as i32)) {
+                    if keys::types_text(st.is_key_down(keys::Key::Control), st.is_key_down(keys::Key::Alt)) {
                         for c in text.chars() {
                             st.on_event(&InputEvent::Char(c));
                         }

@@ -26,6 +26,7 @@ pub mod window;
 pub use frame_limiter::FrameLimiter;
 pub use input::{InputEvent, InputState, PenState, PointerSample, TouchPhase, TouchPoint};
 pub use jobs::{JobSystem, lower_thread_priority};
+pub use keys::Key;
 pub use profiler::Profiler;
 pub use wake::WakeSignal;
 pub use watcher::DirectoryWatcher;

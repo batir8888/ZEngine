@@ -12,7 +12,7 @@ impl EditorApp {
     /// The built-in Game view sizes, then the custom ones and the view settings of `Library/GameView.json`.
     pub fn load_game_view_settings(&mut self) {
         let size = |name: &str, w, h, aspect| GameViewSize { name: name.into(), w, h, aspect };
-        let sv = &mut self.scene_view;
+        let sv = &mut self.views.scene_view;
         sv.game_sizes = vec![
             size("Free Aspect", 0, 0, 0.0),
             size("16:9", 0, 0, 16.0 / 9.0),
@@ -32,7 +32,7 @@ impl EditorApp {
         if !j.is_object() {
             return;
         }
-        let sv = &mut self.scene_view;
+        let sv = &mut self.views.scene_view;
         if let Some(a) = j.get("custom").and_then(|c| c.as_array()) {
             for c in a.iter().filter(|c| c.is_object()) {
                 let int = |k: &str| c.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -49,13 +49,13 @@ impl EditorApp {
         sv.game_render = boolean("render", true);
         sv.game_display = (j.get("display").and_then(|v| v.as_i64()).unwrap_or(0) as i32).clamp(0, 7);
         self.maximize_on_play = boolean("maximizeOnPlay", false);
-        self.scene_view.mute_audio = boolean("muteAudio", false);
+        self.views.scene_view.mute_audio = boolean("muteAudio", false);
     }
 
     /// The Game view settings as `Library/GameView.json` holds them (C++ key order; "display" only when it is not
     /// Display 1).
     pub fn game_view_settings_json(&self) -> Json {
-        let sv = &self.scene_view;
+        let sv = &self.views.scene_view;
         let custom: Vec<Json> = sv
             .game_sizes
             .iter()
@@ -80,7 +80,7 @@ impl EditorApp {
 
     /// The Game view's scale: the chosen one within the slider's range, else the one that fits the window.
     pub fn game_view_scale(&self) -> f32 {
-        let sv = &self.scene_view;
+        let sv = &self.views.scene_view;
         if sv.game_scale > 0.0 { sv.game_scale.clamp(sv.game_fit_scale, sv.game_max_scale) } else { sv.game_fit_scale }
     }
 
@@ -134,23 +134,23 @@ impl EditorApp {
             self.game_focused = false;
             return;
         }
-        if self.scene_view.game_sizes.is_empty() {
+        if self.views.scene_view.game_sizes.is_empty() {
             self.load_game_view_settings();
         }
         self.game_shown = true; // its tab is in front (the target is rendered even when too small to show)
 
         // ---- toolbar (UI Toolkit)
         let clamp_index = |a: &mut EditorApp| {
-            let n = a.scene_view.game_sizes.len() as i32;
-            a.scene_view.game_size_index = a.scene_view.game_size_index.clamp(0, (n - 1).max(0));
+            let n = a.views.scene_view.game_sizes.len() as i32;
+            a.views.scene_view.game_size_index = a.views.scene_view.game_size_index.clamp(0, (n - 1).max(0));
         };
         clamp_index(self);
-        let toolbar_h = if self.views_uitk.game_custom_row { 44.0 } else { 22.0 };
+        let toolbar_h = if self.views.views_uitk.game_custom_row { 44.0 } else { 22.0 };
         self.toolkit_window("Game Toolbar", |f, app| app.build_game_toolbar_ui(f), None, toolbar_h, 0.0);
         clamp_index(self);
-        let size = self.scene_view.game_sizes[self.scene_view.game_size_index as usize].clone();
-        self.engine.audio().borrow_mut().set_muted(self.scene_view.mute_audio);
-        self.editor_scripting.game_gizmos = self.scene_view.game_gizmos; // script gizmos are collected for it too
+        let size = self.views.scene_view.game_sizes[self.views.scene_view.game_size_index as usize].clone();
+        self.engine.audio().borrow_mut().set_muted(self.views.scene_view.mute_audio);
+        self.workspace.editor_scripting.game_gizmos = self.views.scene_view.game_gizmos; // script gizmos are collected for it too
 
         // ---- size of the render target and of its display
         let avail = gui::content_region_avail();
@@ -176,8 +176,8 @@ impl EditorApp {
             fit = fit.min(1.0);
         }
         let max_scale = fit.max(1.0) * 5.0;
-        self.scene_view.game_fit_scale = fit;
-        self.scene_view.game_max_scale = max_scale;
+        self.views.scene_view.game_fit_scale = fit;
+        self.views.scene_view.game_max_scale = max_scale;
         let mut scale = self.game_view_scale();
         // Aspect / free sizes render at the fitted size (sharp, at device resolution) and zooming magnifies those
         // pixels; fixed resolutions render at their own size.
@@ -189,12 +189,12 @@ impl EditorApp {
         }
         let (iw, ih) = ((rw as i32).max(1), (rh as i32).max(1));
         if let Some(r) = self.renderer.as_ref() {
-            match self.scene_view.game_rt.as_mut() {
+            match self.views.scene_view.game_rt.as_mut() {
                 Some(rt) => r.resize_render_target(rt, iw as u32, ih as u32),
-                None => self.scene_view.game_rt = Some(r.create_render_target(iw as u32, ih as u32)),
+                None => self.views.scene_view.game_rt = Some(r.create_render_target(iw as u32, ih as u32)),
             }
         }
-        self.scene_view.game_size = Vec2::new(iw as f32, ih as f32);
+        self.views.scene_view.game_size = Vec2::new(iw as f32, ih as f32);
         let (dw, dh) = (iw as f32 * scale, ih as f32 * scale);
 
         // The picture is centred in the view; when it is larger, only its middle part is visible.
@@ -207,13 +207,13 @@ impl EditorApp {
         let uv1 = Vec2::new((vis_max.x - img_min.x) / dw, (vis_max.y - img_min.y) / dh);
         gui::set_cursor_screen_pos(vis_min);
         // The view is a canvas (the rendered image and its labels); UI editing draws over it afterwards.
-        let mut view = std::mem::take(&mut self.scene_view.game_canvas);
+        let mut view = std::mem::take(&mut self.views.scene_view.game_canvas);
         view.draw("##gameview", Vec2::new(vw, vh), |dl| {
             self.game_hovered = dl.hovered;
             let (img_min, img_max, dw, dh) = (vis_min, vis_max, vw, vh);
             let state = self.engine.state();
-            if self.scene_view.game_render {
-                if let Some(rt) = &self.scene_view.game_rt {
+            if self.views.scene_view.game_render {
+                if let Some(rt) = &self.views.scene_view.game_rt {
                     dl.add_view_image(&rt.unorm_view, img_min, img_max, uv0, uv1, gui::WHITE);
                 }
             } else {
@@ -234,8 +234,8 @@ impl EditorApp {
                 };
                 dl.add_rect(img_min, img_max, c, 0.0, 2.0);
             }
-            let display = self.scene_view.game_display;
-            if self.scene_view.game_render && !zengine_engine::display_has_camera(&self.scene(), display) {
+            let display = self.views.scene_view.game_display;
+            if self.views.scene_view.game_render && !zengine_engine::display_has_camera(&self.scene(), display) {
                 let msg = format!("Display {} No cameras rendering", display + 1);
                 let msg = msg.as_str();
                 let ts = dl.calc_text_size(msg);
@@ -246,7 +246,7 @@ impl EditorApp {
                 );
             }
         });
-        self.scene_view.game_canvas = view;
+        self.views.scene_view.game_canvas = view;
         self.game_focused = gui::is_window_focused();
 
         // Input mapping for scripts (pixels of the render target).
@@ -258,11 +258,11 @@ impl EditorApp {
 
         self.update_ui_editing(img_min, iw, ih, scale);
 
-        if self.scene_view.show_stats {
+        if self.views.scene_view.show_stats {
             // Statistics panel (top-right of the view), above the Game window.
             let (wp, ws) = (gui::window_pos(), gui::window_size());
-            self.scene_view.game_stats_screen = (iw, ih);
-            self.scene_view.game_stats_scale = scale;
+            self.views.scene_view.game_stats_screen = (iw, ih);
+            self.views.scene_view.game_stats_scale = scale;
             gui::set_next_window_pos(Vec2::new(wp.x + ws.x - 10.0 - 220.0, wp.y + 66.0));
             gui::set_next_window_size(Vec2::new(220.0, 162.0));
             gui::begin("##gamestats", gui::flags::NO_FOCUS_ON_APPEARING);

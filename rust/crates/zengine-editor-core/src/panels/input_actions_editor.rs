@@ -156,8 +156,8 @@ impl EditorApp {
 
     /// The inspector of an Input Actions asset (immediate-mode items); changes are saved at once.
     pub fn draw_input_actions_inspector(&mut self, path: &str) {
-        if self.input_actions_editor.path != path {
-            let st = &mut self.input_actions_editor;
+        if self.workspace.input_actions_editor.path != path {
+            let st = &mut self.workspace.input_actions_editor;
             st.path = path.to_string();
             let text = files::read_text_file(self.engine.db().borrow().absolute_path(path)).unwrap_or_default();
             st.doc = serde_json::from_str::<Json>(&text).ok().filter(Json::is_object).unwrap_or_else(|| json!({}));
@@ -170,7 +170,7 @@ impl EditorApp {
             st.map = 0;
             st.action = 0;
         }
-        let st = &mut self.input_actions_editor;
+        let st = &mut self.workspace.input_actions_editor;
         let mut changed = false;
         ui::text_disabled(&format!("Scripts: InputActionAsset.Load(\"{path}\")"));
 
@@ -256,7 +256,7 @@ impl EditorApp {
         }
 
         if changed {
-            let text = crate::json_dump(&self.input_actions_editor.doc, 2) + "\n";
+            let text = crate::json_dump(&self.workspace.input_actions_editor.doc, 2) + "\n";
             let file = self.db().absolute_path(path);
             let _ = files::write_text_file(&file, &text);
         }

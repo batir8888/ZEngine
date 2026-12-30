@@ -110,12 +110,12 @@ impl State {
 
 impl EditorApp {
     pub fn draw_profiler(&mut self) {
-        (crate::hooks::get().tools.draw_profiler)(self);
+        (self.extensions.tools.draw_profiler)(self);
     }
     pub fn select_profiler_frame(&mut self, ago: Option<usize>) {
-        (crate::hooks::get().tools.select_profiler_frame)(self, ago);
+        (self.extensions.tools.select_profiler_frame)(self, ago);
     }
     pub fn export_profiler_csv(&mut self, path: &Path) -> bool {
-        (crate::hooks::get().tools.export_profiler_csv)(self, path)
+        (self.extensions.tools.export_profiler_csv)(self, path)
     }
 }

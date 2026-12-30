@@ -46,7 +46,7 @@ impl EditorApp {
         let (bodies, contacts): (Vec<DebugBody>, Vec<DebugContact>) = self.engine.physics().borrow().debug_state();
         let by_go: HashMap<ObjectId, DebugBody> = bodies.iter().map(|b| (b.go, *b)).collect();
         let mut stats = PhysicsDebugStats::default();
-        let opts = self.scene_view.phys_debug;
+        let opts = self.views.scene_view.phys_debug;
         if opts.colliders {
             let objects: Vec<ObjectId> = self.scene().objects().to_vec();
             for go in objects {
@@ -105,17 +105,17 @@ impl EditorApp {
             }
             stats.contacts = contacts.len() as i32;
         }
-        self.scene_view.phys_debug_stats = stats;
+        self.views.scene_view.phys_debug_stats = stats;
     }
 
     /// The bindings of the Physics Debugger's content (`settings_uitk`).
     pub fn physics_debugger_binding() -> PhysicsDebuggerBinding {
         PhysicsDebuggerBinding {
-            colliders: |a| &mut a.scene_view.phys_debug.colliders,
-            contacts: |a| &mut a.scene_view.phys_debug.contacts,
-            selected_only: |a| &mut a.scene_view.phys_debug.selected_only,
+            colliders: |a| &mut a.views.scene_view.phys_debug.colliders,
+            contacts: |a| &mut a.views.scene_view.phys_debug.contacts,
+            selected_only: |a| &mut a.views.scene_view.phys_debug.selected_only,
             stats: |a| {
-                let s = a.scene_view.phys_debug_stats;
+                let s = a.views.scene_view.phys_debug_stats;
                 [s.colliders, s.awake, s.sleeping, s.contacts]
             },
         }

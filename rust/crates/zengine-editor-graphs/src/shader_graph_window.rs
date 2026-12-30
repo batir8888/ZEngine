@@ -277,16 +277,16 @@ fn use_graph_styles(f: &Form<EditorApp>) {
 
 /// Property `i` of the graph.
 fn prop(a: &mut EditorApp, i: usize) -> Option<&mut SGProperty> {
-    a.shader_graph_window.graph.properties.get_mut(i)
+    a.graphs.shader_graph_window.graph.properties.get_mut(i)
 }
 
 /// Node `id` of the graph.
 fn node(a: &mut EditorApp, id: i32) -> Option<&mut SGNode> {
-    a.shader_graph_window.graph.find_mut(id)
+    a.graphs.shader_graph_window.graph.find_mut(id)
 }
 
 fn edit(a: &mut EditorApp) {
-    a.shader_graph_window.value_edit = true;
+    a.graphs.shader_graph_window.value_edit = true;
 }
 
 // Entry points other modules call (Project window).
@@ -324,13 +324,13 @@ impl ShaderGraphExt for EditorApp {
             self.set_status(&format!("Not a shader graph: {path}"), 0);
             return;
         };
-        if self.shader_graph_window.dirty && self.shader_graph_window.path != path {
+        if self.graphs.shader_graph_window.dirty && self.graphs.shader_graph_window.path != path {
             self.save_shader_graph();
         }
-        let canvas = std::mem::take(&mut self.shader_graph_window.canvas);
-        let drag_installed = self.shader_graph_window.drag_installed;
+        let canvas = std::mem::take(&mut self.graphs.shader_graph_window.canvas);
+        let drag_installed = self.graphs.shader_graph_window.drag_installed;
         let saved = g.to_json();
-        self.shader_graph_window = State {
+        self.graphs.shader_graph_window = State {
             open: true,
             path: path.to_string(),
             graph: g,
@@ -344,14 +344,14 @@ impl ShaderGraphExt for EditorApp {
     }
 
     fn save_shader_graph(&mut self) {
-        let s = &self.shader_graph_window;
+        let s = &self.graphs.shader_graph_window;
         if s.path.is_empty() {
             return;
         }
         let file = self.db().absolute_path(&s.path);
         let j = s.graph.to_json();
         if files::write_text_file(&file, &(zengine_editor_core::json_dump(&j, 2) + "\n")).is_ok() {
-            let s = &mut self.shader_graph_window;
+            let s = &mut self.graphs.shader_graph_window;
             s.dirty = false;
             s.last_saved = j;
             let msg = format!("Saved {}", s.path);
@@ -361,7 +361,7 @@ impl ShaderGraphExt for EditorApp {
 
     /// One undo step of the graph (the state before is kept).
     fn graph_commit(&mut self) {
-        let s = &mut self.shader_graph_window;
+        let s = &mut self.graphs.shader_graph_window;
         s.undo.push(std::mem::take(&mut s.last_state));
         if s.undo.len() > 100 {
             s.undo.remove(0);
@@ -378,7 +378,7 @@ impl ShaderGraphExt for EditorApp {
         let e = self.engine.clone();
         let db = e.db().borrow();
         let loader = database_loader(&db);
-        let s = &mut self.shader_graph_window;
+        let s = &mut self.graphs.shader_graph_window;
         let ty = if created.starts_with("Property:") { "Property" } else { created };
         let id = s.graph.add_node(ty, s.add_at.x, s.add_at.y);
         let n = s.graph.find_mut(id).expect("added");
@@ -407,7 +407,7 @@ impl ShaderGraphExt for EditorApp {
                 .filter(move |t| t.category == cat)
                 .map(move |t| (format!("{cat} / {}", t.node_type), json!(t.node_type)))
         });
-        let properties = self.shader_graph_window.graph.properties.iter();
+        let properties = self.graphs.shader_graph_window.graph.properties.iter();
         let items: Vec<(String, Json)> = nodes
             .chain(properties.map(|p| (format!("Property / {}", p.name), json!(format!("Property:{}", p.name)))))
             .collect();
@@ -428,7 +428,7 @@ impl ShaderGraphExt for EditorApp {
         const RECOMPILE_DEBOUNCE_SECS: f64 = 0.12;
         let e = self.engine.clone();
         let Some(r) = self.renderer.as_mut() else { return };
-        let s = &mut self.shader_graph_window;
+        let s = &mut self.graphs.shader_graph_window;
         let (shader_ref, mat_ref) =
             if node { (NODE_SHADER_REF, NODE_MATERIAL_REF) } else { (MAIN_SHADER_REF, MAIN_MATERIAL_REF) };
         let built = if node { s.node_preview_version } else { s.main_preview_version };
@@ -570,26 +570,26 @@ impl ShaderGraphExt for EditorApp {
         self.dock_window(
             "Shader Graph###ShaderGraph",
             Vec2::new(1200.0, 720.0),
-            |a| &mut a.shader_graph_window.open,
+            |a| &mut a.graphs.shader_graph_window.open,
             |app| app.draw_shader_graph_content(),
         );
-        if self.shader_graph_window.show_code {
+        if self.graphs.shader_graph_window.show_code {
             self.dock_window(
                 "Generated Shader Code",
                 Vec2::new(640.0, 560.0),
-                |a| &mut a.shader_graph_window.show_code,
+                |a| &mut a.graphs.shader_graph_window.show_code,
                 |app| app.toolkit_window("Generated Shader Code", |f, a| a.build_shader_code_ui(f), None, 0.0, 0.0),
             );
         }
         // Closing keeps the work.
-        if !self.shader_graph_window.open && self.shader_graph_window.dirty {
+        if !self.graphs.shader_graph_window.open && self.graphs.shader_graph_window.dirty {
             self.save_shader_graph();
         }
     }
 
     fn draw_shader_graph_content(&mut self) {
-        if self.shader_graph_window.last_state.is_null() {
-            self.shader_graph_window.last_state = self.shader_graph_window.graph.to_json();
+        if self.graphs.shader_graph_window.last_state.is_null() {
+            self.graphs.shader_graph_window.last_state = self.graphs.shader_graph_window.graph.to_json();
         }
         let focused = gui::is_window_focused();
         let io = gui::io();
@@ -599,7 +599,7 @@ impl ShaderGraphExt for EditorApp {
         if focused && io.key_ctrl && gui::is_key_pressed(gui::letter('S'), false) {
             self.save_shader_graph();
         }
-        let s = &mut self.shader_graph_window;
+        let s = &mut self.graphs.shader_graph_window;
         if focused && io.key_ctrl && gui::is_key_pressed(gui::letter('Z'), false) && !io.want_text_input {
             s.want_undo = true;
         }
@@ -635,11 +635,11 @@ impl ShaderGraphExt for EditorApp {
         let at = gui::cursor_screen_pos();
         let h = gui::content_region_avail().y;
         self.toolkit_window("Shader Graph Blackboard", |f, a| a.build_shader_graph_blackboard_ui(f), None, h, 250.0);
-        if !self.shader_graph_window.drag_installed
+        if !self.graphs.shader_graph_window.drag_installed
             && let Some(host) = self.uitk_windows.get_mut("Shader Graph Blackboard").and_then(|w| w.host_mut())
         {
             // Properties drag onto the canvas to create Property nodes.
-            self.shader_graph_window.drag_installed = true;
+            self.graphs.shader_graph_window.drag_installed = true;
             host.drag_source = Some(Box::new(|pressed: Element| -> Option<DragPayload> {
                 let mut e = Some(pressed);
                 while let Some(x) = e {
@@ -663,16 +663,16 @@ impl ShaderGraphExt for EditorApp {
         let mut delete = Vec::new();
         let mut open_add = false;
         let mut changed = false;
-        let mut canvas = std::mem::take(&mut self.shader_graph_window.canvas);
+        let mut canvas = std::mem::take(&mut self.graphs.shader_graph_window.canvas);
         canvas.draw("##canvas", Vec2::new(canvas_w, avail.y), |dl| {
             changed = self.draw_graph_canvas(dl, &mut delete, &mut open_add);
         });
-        self.shader_graph_window.canvas = canvas;
+        self.graphs.shader_graph_window.canvas = canvas;
         if open_add {
             self.open_add_node_menu();
         }
         if !delete.is_empty() {
-            let s = &mut self.shader_graph_window;
+            let s = &mut self.graphs.shader_graph_window;
             let mut removed = false;
             for id in delete {
                 let fixed = s.graph.find(id).is_none_or(|n| n.node_type == "Master" || n.node_type == "SubgraphOutput");
@@ -700,7 +700,7 @@ impl ShaderGraphExt for EditorApp {
             side.y,
             side.x,
         );
-        let s = &mut self.shader_graph_window;
+        let s = &mut self.graphs.shader_graph_window;
         let uniform_changed = std::mem::take(&mut s.uniform_edit);
         if std::mem::take(&mut s.value_edit) {
             changed = true;
@@ -731,7 +731,7 @@ impl ShaderGraphExt for EditorApp {
         let mut changed = false;
         let (c0, csize, m) = (dl.origin(), dl.size(), dl.mouse);
         let c1 = c0 + csize;
-        let s = &mut self.shader_graph_window;
+        let s = &mut self.graphs.shader_graph_window;
         let infos = node_infos(&s.graph, &db);
         let node_idx: HashMap<i32, usize> = s.graph.nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
         let connected_inputs: HashSet<(i32, i32)> = s.graph.edges.iter().map(|e| (e.to_node, e.to_port)).collect();
@@ -1321,7 +1321,7 @@ impl ShaderGraphExt for EditorApp {
             self.save_shader_graph();
             return true;
         }
-        let open = self.shader_graph_window.open;
+        let open = self.graphs.shader_graph_window.open;
         if let Some(a) = c.strip_prefix("graph-add:")
             && open
         {
@@ -1329,8 +1329,8 @@ impl ShaderGraphExt for EditorApp {
             let (ty, rest) = a.split_once('|').unwrap_or((a, ""));
             let v: Vec<f32> = rest.split_whitespace().map_while(|x| x.parse().ok()).collect();
             let (x, y) = (v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0));
-            let id = self.shader_graph_window.graph.add_node(ty, x, y);
-            self.shader_graph_window.select_node(id);
+            let id = self.graphs.shader_graph_window.graph.add_node(ty, x, y);
+            self.graphs.shader_graph_window.select_node(id);
             self.graph_commit();
             return true;
         }
@@ -1338,7 +1338,7 @@ impl ShaderGraphExt for EditorApp {
         if let Some(a) = c.strip_prefix("graph-select:")
             && open
         {
-            let s = &mut self.shader_graph_window;
+            let s = &mut self.graphs.shader_graph_window;
             s.selection = ids(a);
             s.selected = s.selection.last().copied().unwrap_or(-1);
             s.selected_group = -1;
@@ -1347,7 +1347,7 @@ impl ShaderGraphExt for EditorApp {
         if let Some(a) = c.strip_prefix("graph-group:")
             && open
         {
-            let s = &mut self.shader_graph_window;
+            let s = &mut self.graphs.shader_graph_window;
             s.selected_group = s.graph.add_group("Group", &ids(a));
             s.select_node(-1);
             self.graph_commit();
@@ -1356,13 +1356,13 @@ impl ShaderGraphExt for EditorApp {
         if let Some(a) = c.strip_prefix("graph-zoom:")
             && open
         {
-            self.shader_graph_window.zoom = a.trim().parse::<f32>().unwrap_or(1.0).clamp(MIN_ZOOM, MAX_ZOOM);
+            self.graphs.shader_graph_window.zoom = a.trim().parse::<f32>().unwrap_or(1.0).clamp(MIN_ZOOM, MAX_ZOOM);
             return true;
         }
         if c == "graph-frame" && open {
             let e = self.engine.clone();
-            let infos = node_infos(&self.shader_graph_window.graph, &e.db().borrow());
-            let s = &mut self.shader_graph_window;
+            let infos = node_infos(&self.graphs.shader_graph_window.graph, &e.db().borrow());
+            let s = &mut self.graphs.shader_graph_window;
             let all: Vec<i32> = s.graph.nodes.iter().map(|n| n.id).collect();
             let size = s.canvas.size();
             frame_nodes(s, &all, &infos, size);
@@ -1377,7 +1377,7 @@ impl ShaderGraphExt for EditorApp {
                 let ok = {
                     let db = e.db().borrow();
                     let loader = database_loader(&db);
-                    self.shader_graph_window.graph.connect(v[0], v[1], v[2], v[3], &loader)
+                    self.graphs.shader_graph_window.graph.connect(v[0], v[1], v[2], v[3], &loader)
                 };
                 if ok {
                     self.graph_commit();
@@ -1388,7 +1388,7 @@ impl ShaderGraphExt for EditorApp {
         if let Some(a) = c.strip_prefix("graph-preview:")
             && open
         {
-            self.shader_graph_window.preview_node = a.trim().parse().unwrap_or(0);
+            self.graphs.shader_graph_window.preview_node = a.trim().parse().unwrap_or(0);
             return true;
         }
         false
@@ -1398,17 +1398,23 @@ impl ShaderGraphExt for EditorApp {
         use_graph_styles(f);
         f.begin_box("sg-bar");
         f.dyn_text(
-            |a| format!("{}{}", a.shader_graph_window.path, if a.shader_graph_window.dirty { " *" } else { "" }),
+            |a| {
+                format!(
+                    "{}{}",
+                    a.graphs.shader_graph_window.path,
+                    if a.graphs.shader_graph_window.dirty { " *" } else { "" }
+                )
+            },
             "sg-path",
         );
         f.btn("Save", |a| a.save_shader_graph(), "");
-        let undo = f.btn("Undo", |a| a.shader_graph_window.want_undo = true, "");
-        f.enable_if(undo, |a| !a.shader_graph_window.undo.is_empty());
-        let redo = f.btn("Redo", |a| a.shader_graph_window.want_redo = true, "");
-        f.enable_if(redo, |a| !a.shader_graph_window.redo.is_empty());
-        f.bool_at("", |a| &mut a.shader_graph_window.show_code).set_text("Generated Code");
-        f.bool_at("", |a| &mut a.shader_graph_window.minimap).set_text("Minimap");
-        f.dyn_text(|a| format!("{:.0}%", a.shader_graph_window.zoom * 100.0), "sg-path");
+        let undo = f.btn("Undo", |a| a.graphs.shader_graph_window.want_undo = true, "");
+        f.enable_if(undo, |a| !a.graphs.shader_graph_window.undo.is_empty());
+        let redo = f.btn("Redo", |a| a.graphs.shader_graph_window.want_redo = true, "");
+        f.enable_if(redo, |a| !a.graphs.shader_graph_window.redo.is_empty());
+        f.bool_at("", |a| &mut a.graphs.shader_graph_window.show_code).set_text("Generated Code");
+        f.bool_at("", |a| &mut a.graphs.shader_graph_window.minimap).set_text("Minimap");
+        f.dyn_text(|a| format!("{:.0}%", a.graphs.shader_graph_window.zoom * 100.0), "sg-path");
         f.end();
     }
 
@@ -1417,7 +1423,7 @@ impl ShaderGraphExt for EditorApp {
         f.begin_scroll("sg-panel");
         f.rebuilding(
             |a| {
-                let g = &a.shader_graph_window.graph;
+                let g = &a.graphs.shader_graph_window.graph;
                 let mut k = format!("{}|{}|", g.subgraph as i32, g.properties.len());
                 k.extend(g.properties.iter().map(|p| format!("{}{},", p.name, prop_type_index(p.prop_type))));
                 k += "|";
@@ -1431,26 +1437,30 @@ impl ShaderGraphExt for EditorApp {
     }
 
     fn build_blackboard_block(&mut self, b: &mut Form<EditorApp>) {
-        let g = self.shader_graph_window.graph.clone();
+        let g = self.graphs.shader_graph_window.graph.clone();
         if !g.subgraph {
             b.text("Graph", "sg-title");
             b.choice(
                 "Target",
                 |_| vec!["Lit".into(), "Unlit".into()],
-                |a| (a.shader_graph_window.graph.target == "Unlit") as i32,
+                |a| (a.graphs.shader_graph_window.graph.target == "Unlit") as i32,
                 |a, i| {
-                    a.shader_graph_window.graph.target = if i == 1 { "Unlit" } else { "Lit" }.into();
+                    a.graphs.shader_graph_window.graph.target = if i == 1 { "Unlit" } else { "Lit" }.into();
                     a.graph_commit();
                 },
             );
             b.choice_at_with(
                 "Cull",
                 vec!["Off".into(), "Front".into(), "Back".into()],
-                |a| &mut a.shader_graph_window.graph.cull,
+                |a| &mut a.graphs.shader_graph_window.graph.cull,
                 |a| a.graph_commit(),
             );
-            b.bool_at_with("Transparent", |a| &mut a.shader_graph_window.graph.transparent, |a| a.graph_commit());
-            b.bool_at_with("Alpha Clip", |a| &mut a.shader_graph_window.graph.alpha_clip, |a| a.graph_commit());
+            b.bool_at_with(
+                "Transparent",
+                |a| &mut a.graphs.shader_graph_window.graph.transparent,
+                |a| a.graph_commit(),
+            );
+            b.bool_at_with("Alpha Clip", |a| &mut a.graphs.shader_graph_window.graph.alpha_clip, |a| a.graph_commit());
             b.note("Pipeline: built-in forward");
         }
         b.text(if g.subgraph { "Inputs" } else { "Properties" }, "sg-title");
@@ -1467,7 +1477,7 @@ impl ShaderGraphExt for EditorApp {
                         return;
                     }
                     let Some(old) = prop(a, i).map(|p| p.name.clone()) else { return };
-                    for n in &mut a.shader_graph_window.graph.nodes {
+                    for n in &mut a.graphs.shader_graph_window.graph.nodes {
                         if n.node_type == "Property" && pstr(n, "property", "") == old {
                             n.params["property"] = json!(v);
                         }
@@ -1506,7 +1516,7 @@ impl ShaderGraphExt for EditorApp {
                 if let Some(p) = prop(a, i) {
                     p.value = v;
                 }
-                a.shader_graph_window.uniform_edit = true;
+                a.graphs.shader_graph_window.uniform_edit = true;
             };
             match p.prop_type {
                 PropertyType::Color => {
@@ -1572,7 +1582,7 @@ impl ShaderGraphExt for EditorApp {
             b.btn(
                 "Remove",
                 move |a| {
-                    if a.shader_graph_window.graph.properties.try_remove(i).is_some() {
+                    if a.graphs.shader_graph_window.graph.properties.try_remove(i).is_some() {
                         a.graph_commit();
                     }
                 },
@@ -1591,7 +1601,7 @@ impl ShaderGraphExt for EditorApp {
                     let q = q.clone();
                     MenuItem::new(SG_TYPES[t], move || {
                         q.push(move |a: &mut EditorApp| {
-                            let gg = &mut a.shader_graph_window.graph;
+                            let gg = &mut a.graphs.shader_graph_window.graph;
                             let base = if gg.subgraph { "In".to_string() } else { format!("_{}", SG_TYPES[t]) };
                             let mut name = base.clone();
                             let mut k = 1;
@@ -1622,15 +1632,15 @@ impl ShaderGraphExt for EditorApp {
             b.begin_row("sg-row");
             let on = b.bool(
                 "",
-                move |a| a.shader_graph_window.preview_keywords.contains(&n1),
+                move |a| a.graphs.shader_graph_window.preview_keywords.contains(&n1),
                 move |a, v| {
-                    let pk = &mut a.shader_graph_window.preview_keywords;
+                    let pk = &mut a.graphs.shader_graph_window.preview_keywords;
                     if v {
                         pk.push(n2.clone());
                     } else {
                         pk.retain(|k| *k != n2);
                     }
-                    a.shader_graph_window.version += 1;
+                    a.graphs.shader_graph_window.version += 1;
                 },
             );
             on.set_tooltip("Enabled in the preview");
@@ -1638,7 +1648,7 @@ impl ShaderGraphExt for EditorApp {
             b.btn(
                 "x",
                 move |a| {
-                    if a.shader_graph_window.graph.keywords.try_remove(i).is_some() {
+                    if a.graphs.shader_graph_window.graph.keywords.try_remove(i).is_some() {
                         a.graph_commit();
                     }
                 },
@@ -1654,7 +1664,7 @@ impl ShaderGraphExt for EditorApp {
                 if v.is_empty() {
                     return;
                 }
-                a.shader_graph_window.graph.keywords.push(SGKeyword { name: v, shader_feature: false });
+                a.graphs.shader_graph_window.graph.keywords.push(SGKeyword { name: v, shader_feature: false });
                 a.graph_commit();
             },
             true,
@@ -1669,7 +1679,7 @@ impl ShaderGraphExt for EditorApp {
             |a| {
                 let e = a.engine.clone();
                 let db = e.db().borrow();
-                let s = &a.shader_graph_window;
+                let s = &a.graphs.shader_graph_window;
                 let g = &s.graph;
                 let mut k = format!("{}|{}|{}|", s.selected, s.preview_node, s.selected_group);
                 if let Some(n) = g.find(s.selected) {
@@ -1692,13 +1702,13 @@ impl ShaderGraphExt for EditorApp {
         f.imgui(|a| a.draw_shader_graph_previews());
         f.rebuilding(
             |a| {
-                let mut k: String = a.shader_graph_window.errors.iter().map(|e| format!("{e}\n")).collect();
+                let mut k: String = a.graphs.shader_graph_window.errors.iter().map(|e| format!("{e}\n")).collect();
                 k += &a.graph_render_error();
                 k
             },
             |b, app| {
                 let rerr = app.graph_render_error();
-                let errors = app.shader_graph_window.errors.clone();
+                let errors = app.graphs.shader_graph_window.errors.clone();
                 if errors.is_empty() && rerr.is_empty() {
                     return;
                 }
@@ -1717,23 +1727,23 @@ impl ShaderGraphExt for EditorApp {
 
     /// The renderer's compile error of the main preview.
     fn graph_render_error(&self) -> String {
-        let p = format!("{}#main", self.shader_graph_window.path);
+        let p = format!("{}#main", self.graphs.shader_graph_window.path);
         self.renderer.as_ref().map(|r| r.shader_error(&p).to_string()).unwrap_or_default()
     }
 
     fn build_graph_inspector_block(&mut self, b: &mut Form<EditorApp>) {
         let e = self.engine.clone();
-        let g = self.shader_graph_window.graph.clone();
-        let Some(n) = g.find(self.shader_graph_window.selected).cloned() else {
-            let gid = self.shader_graph_window.selected_group;
+        let g = self.graphs.shader_graph_window.graph.clone();
+        let Some(n) = g.find(self.graphs.shader_graph_window.selected).cloned() else {
+            let gid = self.graphs.shader_graph_window.selected_group;
             if let Some(group) = g.group(gid) {
                 b.text("Group", "sg-title");
                 b.note(&format!("{} node(s)", group.nodes.len()));
                 b.text_in(
                     "Title",
-                    move |a| a.shader_graph_window.graph.group(gid).map(|g| g.title.clone()).unwrap_or_default(),
+                    move |a| a.graphs.shader_graph_window.graph.group(gid).map(|g| g.title.clone()).unwrap_or_default(),
                     move |a, v| {
-                        if let Some(g) = a.shader_graph_window.graph.group_mut(gid) {
+                        if let Some(g) = a.graphs.shader_graph_window.graph.group_mut(gid) {
                             g.title = v;
                         }
                         a.graph_commit();
@@ -1743,7 +1753,7 @@ impl ShaderGraphExt for EditorApp {
                 b.btn(
                     "Ungroup",
                     move |a| {
-                        let s = &mut a.shader_graph_window;
+                        let s = &mut a.graphs.shader_graph_window;
                         let nodes = s.graph.group(gid).map(|g| g.nodes.clone()).unwrap_or_default();
                         s.graph.ungroup_nodes(&nodes);
                         s.selected_group = -1;
@@ -1829,7 +1839,7 @@ impl ShaderGraphExt for EditorApp {
             "Property" | "Keyword" => {
                 let is_prop = ty == "Property";
                 let names = move |a: &EditorApp| -> Vec<String> {
-                    let g = &a.shader_graph_window.graph;
+                    let g = &a.graphs.shader_graph_window.graph;
                     if is_prop {
                         g.properties.iter().map(|p| p.name.clone()).collect()
                     } else {
@@ -1865,7 +1875,7 @@ impl ShaderGraphExt for EditorApp {
                 let refresh = move |a: &EditorApp, cache: &RefCell<SubCache>| {
                     let db = a.db();
                     let ver = db.version();
-                    let own = a.shader_graph_window.path.as_str();
+                    let own = a.graphs.shader_graph_window.path.as_str();
                     let mut c = cache.borrow_mut();
                     if c.0 == ver && c.1 == own {
                         return;
@@ -2076,26 +2086,26 @@ impl ShaderGraphExt for EditorApp {
                 json_vector_field(b, &p.name, dims, read, write).el()
             };
             let port = i as i32;
-            b.show_if(field, move |a| a.shader_graph_window.graph.input_edge(id, port).is_none());
+            b.show_if(field, move |a| a.graphs.shader_graph_window.graph.input_edge(id, port).is_none());
         }
         if !outs.is_empty() {
             b.begin_row("sg-row");
             b.btn(
                 "Preview this node",
                 move |a| {
-                    a.shader_graph_window.preview_node = id;
-                    a.shader_graph_window.preview_port = 0;
+                    a.graphs.shader_graph_window.preview_node = id;
+                    a.graphs.shader_graph_window.preview_port = 0;
                 },
                 "",
             );
-            if self.shader_graph_window.preview_node == id && outs.len() > 1 {
+            if self.graphs.shader_graph_window.preview_node == id && outs.len() > 1 {
                 let names: Vec<String> = outs.iter().map(|o| o.name.clone()).collect();
                 let count = names.len() as i32;
                 b.choice(
                     "",
                     move |_| names.clone(),
-                    move |a| a.shader_graph_window.preview_port.min(count - 1),
-                    |a, p| a.shader_graph_window.preview_port = p,
+                    move |a| a.graphs.shader_graph_window.preview_port.min(count - 1),
+                    |a, p| a.graphs.shader_graph_window.preview_port = p,
                 );
             }
             b.end();
@@ -2105,13 +2115,13 @@ impl ShaderGraphExt for EditorApp {
     fn build_shader_code_ui(&mut self, f: &mut Form<EditorApp>) {
         use_graph_styles(f);
         f.begin_toolbar();
-        f.btn("Copy", |a| gui::set_clipboard_text(&a.shader_graph_window.code), "");
+        f.btn("Copy", |a| gui::set_clipboard_text(&a.graphs.shader_graph_window.code), "");
         f.end();
         f.begin_scroll("sg-code");
         let lbl = f.text("", "sg-code__text");
         let last = Cell::new((u64::MAX, 0usize));
         f.on_sync(move |a| {
-            let s = &a.shader_graph_window;
+            let s = &a.graphs.shader_graph_window;
             let key = (s.main_preview_version, s.code.len());
             if last.get() != key {
                 last.set(key);
@@ -2129,34 +2139,34 @@ impl ShaderGraphExt for EditorApp {
         }
         ui::separator_text("Main Preview");
         self.render_graph_preview(false, ps as u32);
-        if let Some(rt) = &self.shader_graph_window.main_rt {
+        if let Some(rt) = &self.graphs.shader_graph_window.main_rt {
             let tex = zengine_editor_core::host::view_texture(&rt.unorm_view);
             // Drag to orbit.
             let d = ui::drag_image("##orbit", &tex, Vec2::new(ps, ps));
             if d.x != 0.0 || d.y != 0.0 {
-                let s = &mut self.shader_graph_window;
+                let s = &mut self.graphs.shader_graph_window;
                 s.yaw += d.x * 0.5;
                 s.pitch = (s.pitch + d.y * 0.5).clamp(-80.0, 80.0);
             }
         }
-        let pn = self.shader_graph_window.preview_node;
-        if pn >= 0 && self.shader_graph_window.graph.find(pn).is_some() {
+        let pn = self.graphs.shader_graph_window.preview_node;
+        if pn >= 0 && self.graphs.shader_graph_window.graph.find(pn).is_some() {
             let title = {
                 let e = self.engine.clone();
                 let db = e.db().borrow();
-                let g = &self.shader_graph_window.graph;
+                let g = &self.graphs.shader_graph_window.graph;
                 node_title(g, g.find(pn).expect("node"), &db)
             };
             ui::separator_text(&format!("Node Preview: {title}"));
             let s2 = ps * 0.6;
             self.render_graph_preview(true, s2 as u32);
-            if let Some(rt) = &self.shader_graph_window.node_rt {
+            if let Some(rt) = &self.graphs.shader_graph_window.node_rt {
                 let tex = zengine_editor_core::host::view_texture(&rt.unorm_view);
                 ui::image(&tex, Vec2::new(s2, s2), Vec2::default(), Vec2::new(1.0, 1.0));
             }
             ui::same_line();
             if ui::small_button("Close##np") {
-                self.shader_graph_window.preview_node = -1;
+                self.graphs.shader_graph_window.preview_node = -1;
             }
         }
     }

@@ -48,11 +48,11 @@ impl EditorApp {
     /// Loads the hidden / pick-locked objects of the open scene when the scene changed.
     pub fn sync_scene_visibility(&mut self) {
         let path = self.scene().path.clone();
-        if self.scene_view.visibility_loaded && path == self.scene_view.visibility_scene {
+        if self.views.scene_view.visibility_loaded && path == self.views.scene_view.visibility_scene {
             return;
         }
-        self.scene_view.visibility_loaded = true;
-        self.scene_view.visibility_scene = path.clone();
+        self.views.scene_view.visibility_loaded = true;
+        self.views.scene_view.visibility_scene = path.clone();
         self.scene_hidden.clear();
         self.scene_pick_locked.clear();
         if path.is_empty() {
@@ -74,7 +74,7 @@ impl EditorApp {
     /// Writes the open scene's hidden / pick-locked objects to `Library/SceneVisibility.json` (other scenes' entries
     /// are kept).
     pub fn save_scene_visibility(&mut self) {
-        if self.scene_view.visibility_scene.is_empty() || self.ephemeral {
+        if self.views.scene_view.visibility_scene.is_empty() || self.ephemeral {
             return;
         }
         let file = self.visibility_file();
@@ -88,7 +88,7 @@ impl EditorApp {
             v.sort_unstable();
             Json::from(v)
         };
-        let key = self.scene_view.visibility_scene.clone();
+        let key = self.views.scene_view.visibility_scene.clone();
         if let Some(o) = j.as_object_mut() {
             if self.scene_hidden.is_empty() && self.scene_pick_locked.is_empty() {
                 o.remove(&key);
@@ -112,8 +112,8 @@ impl EditorApp {
         let x1 = (a.x.max(b.x) - img_min.x) / img_size.x * 2.0 - 1.0;
         let y0 = 1.0 - (a.y.max(b.y) - img_min.y) / img_size.y * 2.0;
         let y1 = 1.0 - (a.y.min(b.y) - img_min.y) / img_size.y * 2.0;
-        let view = self.scene_view.view_matrix;
-        let view_proj = view * self.scene_view.proj_matrix;
+        let view = self.views.scene_view.view_matrix;
+        let view_proj = view * self.views.scene_view.proj_matrix;
         let objects: Vec<ObjectId> = self.scene().objects().to_vec();
         let mut hits = Vec::new();
         for go in objects {
@@ -158,7 +158,7 @@ impl EditorApp {
     /// Starts the animated turn of the Scene camera to look along `forward` (orientation gizmo).
     pub fn align_scene_view(&mut self, forward: Vec3) {
         let f = forward.normalize();
-        let sv = &mut self.scene_view;
+        let sv = &mut self.views.scene_view;
         sv.view_from_yaw = self.cam.yaw;
         sv.view_from_pitch = self.cam.pitch;
         sv.view_to_pitch = (-f.y).clamp(-1.0, 1.0).asin() * RAD2DEG;

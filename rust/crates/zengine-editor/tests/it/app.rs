@@ -11,8 +11,7 @@ fn open_app(dir: &std::path::Path) -> EditorApp {
     gui::use_local_clipboard(true);
     let root = dir.join("Proj");
     assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
-    zengine_editor::register_panels();
-    let mut app = EditorApp::new(Args::default());
+    let mut app = zengine_editor::new_app(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.join("Shortcuts"));
     app.register_commands();
@@ -59,9 +58,9 @@ fn search_popup_opens_and_finds_commands_and_objects() {
     let hits = app.search_hits();
     assert!(hits.iter().any(|h| h.kind == 1 && h.label.contains("Camera")), "{hits:?}");
     // Escape closes it.
-    gui::add_key_event(gui::key::ESCAPE, true);
+    gui::add_key_event(gui::Key::Escape, true);
     frames(&mut app, 1);
-    gui::add_key_event(gui::key::ESCAPE, false);
+    gui::add_key_event(gui::Key::Escape, false);
     frames(&mut app, 2);
     assert!(!app.show.search);
     app.shutdown();
@@ -121,11 +120,11 @@ fn shortcuts_run_commands() {
     frames(&mut app, 1);
     // Ctrl+Shift+N creates an object; W (Scene View context) needs the Scene view to be active.
     let n = app.scene().objects().len();
-    gui::add_key_event(gui::key::CONTROL, true);
-    gui::add_key_event(gui::key::SHIFT, true);
+    gui::add_key_event(gui::Key::Control, true);
+    gui::add_key_event(gui::Key::Shift, true);
     gui::add_key_event(gui::letter('N'), true);
     frames(&mut app, 1);
-    for k in [gui::letter('N'), gui::key::SHIFT, gui::key::CONTROL] {
+    for k in [gui::letter('N'), gui::Key::Shift, gui::Key::Control] {
         gui::add_key_event(k, false);
     }
     frames(&mut app, 1);
@@ -388,8 +387,7 @@ fn ray_tracing_project_opened_later_asks_for_a_restart() {
     let file = root.join("ProjectSettings").join("ProjectSettings.json");
     std::fs::write(&file, serde_json::to_string_pretty(&settings.to_json()).unwrap()).unwrap();
     assert!(zengine_engine::ProjectSettings::read(&root).ray_tracing);
-    zengine_editor::register_panels();
-    let mut app = EditorApp::new(Args::default());
+    let mut app = zengine_editor::new_app(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.path().join("Shortcuts"));
     app.register_commands();

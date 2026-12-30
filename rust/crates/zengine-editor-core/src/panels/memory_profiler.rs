@@ -40,12 +40,12 @@ impl EditorApp {
         self.project_root.join("Library/MemoryCaptures")
     }
     pub fn capture_memory_snapshot(&mut self) {
-        (crate::hooks::get().tools.capture_memory_snapshot)(self);
+        (self.extensions.tools.capture_memory_snapshot)(self);
     }
     pub fn draw_memory_profiler(&mut self) {
-        (crate::hooks::get().tools.draw_memory_profiler)(self);
+        (self.extensions.tools.draw_memory_profiler)(self);
     }
     pub fn memory_profiler_test_command(&mut self, c: &str) -> bool {
-        (crate::hooks::get().tools.memory_profiler_test_command)(self, c)
+        (self.extensions.tools.memory_profiler_test_command)(self, c)
     }
 }

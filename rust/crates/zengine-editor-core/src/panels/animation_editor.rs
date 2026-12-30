@@ -147,27 +147,27 @@ impl State {
 
 impl EditorApp {
     pub fn open_clip_in_editor(&mut self, path: &str) {
-        (crate::hooks::get().graphs.open_clip_in_editor)(self, path);
+        (self.extensions.graphs.open_clip_in_editor)(self, path);
     }
     pub fn open_controller_in_editor(&mut self, path: &str) {
-        (crate::hooks::get().graphs.open_controller_in_editor)(self, path);
+        (self.extensions.graphs.open_controller_in_editor)(self, path);
     }
     pub fn animation_automation(&mut self, c: &str) -> bool {
-        (crate::hooks::get().graphs.animation_automation)(self, c)
+        (self.extensions.graphs.animation_automation)(self, c)
     }
     pub fn stop_animation_preview(&mut self) {
-        (crate::hooks::get().graphs.stop_animation_preview)(self);
+        (self.extensions.graphs.stop_animation_preview)(self);
     }
     pub fn animation_preview_playing(&self) -> bool {
-        (crate::hooks::get().graphs.animation_preview_playing)(self)
+        (self.extensions.graphs.animation_preview_playing)(self)
     }
     pub fn update_animation_preview(&mut self) {
-        (crate::hooks::get().graphs.update_animation_preview)(self);
+        (self.extensions.graphs.update_animation_preview)(self);
     }
     pub fn draw_animation_window(&mut self) {
-        (crate::hooks::get().graphs.draw_animation_window)(self);
+        (self.extensions.graphs.draw_animation_window)(self);
     }
     pub fn draw_animator_window(&mut self) {
-        (crate::hooks::get().graphs.draw_animator_window)(self);
+        (self.extensions.graphs.draw_animator_window)(self);
     }
 }

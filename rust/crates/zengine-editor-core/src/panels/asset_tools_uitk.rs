@@ -96,18 +96,18 @@ pub fn glyph_button(b: Handle<Button>, glyph: u8, tooltip: &str) {
 
 impl EditorApp {
     pub fn build_build_profiles_ui(&mut self, f: &mut Form<EditorApp>) {
-        (crate::hooks::get().tools.build_build_profiles_ui)(self, f);
+        (self.extensions.tools.build_build_profiles_ui)(self, f);
     }
     pub fn build_references_ui(&mut self, f: &mut Form<EditorApp>) {
-        (crate::hooks::get().tools.build_references_ui)(self, f);
+        (self.extensions.tools.build_references_ui)(self, f);
     }
     pub fn build_export_package_ui(&mut self, f: &mut Form<EditorApp>) {
-        (crate::hooks::get().tools.build_export_package_ui)(self, f);
+        (self.extensions.tools.build_export_package_ui)(self, f);
     }
     pub fn build_import_package_ui(&mut self, f: &mut Form<EditorApp>) {
-        (crate::hooks::get().tools.build_import_package_ui)(self, f);
+        (self.extensions.tools.build_import_package_ui)(self, f);
     }
     pub fn build_memory_profiler_ui(&mut self, f: &mut Form<EditorApp>) {
-        (crate::hooks::get().tools.build_memory_profiler_ui)(self, f);
+        (self.extensions.tools.build_memory_profiler_ui)(self, f);
     }
 }

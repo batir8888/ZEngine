@@ -306,11 +306,11 @@ impl ProfilerExt for EditorApp {
         let recorded = Profiler::get().recorded();
         match ago {
             Some(a) if recorded > 0 => {
-                self.profiler_window.selected_frame = Some(a.min(recorded - 1));
+                self.tools.profiler_window.selected_frame = Some(a.min(recorded - 1));
                 self.profiler_paused = true;
             }
             _ => {
-                if self.profiler_window.selected_frame.take().is_some() {
+                if self.tools.profiler_window.selected_frame.take().is_some() {
                     self.profiler_paused = false;
                 }
             }
@@ -347,10 +347,10 @@ pub fn export_profiler_csv(app: &mut EditorApp, path: &Path) -> bool {
 pub fn save_profiler_recording(app: &mut EditorApp, path: &Path) -> bool {
     let meta = zengine_platform::profiler::RecordingMeta {
         engine_version: env!("CARGO_PKG_VERSION").to_owned(),
-        target: if app.profiler_window.remote_player_url.is_empty() {
+        target: if app.tools.profiler_window.remote_player_url.is_empty() {
             "Editor".into()
         } else {
-            app.profiler_window.remote_player_url.clone()
+            app.tools.profiler_window.remote_player_url.clone()
         },
         scene: app.scene().name.clone(),
         backend: app.renderer.as_ref().map_or_else(|| "none".into(), |r| r.description()),
@@ -363,8 +363,8 @@ pub fn save_profiler_recording(app: &mut EditorApp, path: &Path) -> bool {
     };
     match zengine_platform::profiler::save_recording(&rec, path) {
         Ok(()) => {
-            app.profiler_window.recording_a = Some(rec);
-            app.profiler_window.recording_label_a =
+            app.tools.profiler_window.recording_a = Some(rec);
+            app.tools.profiler_window.recording_label_a =
                 path.file_name().map_or_else(|| "saved".into(), |n| n.to_string_lossy().into_owned());
             app.set_status(&format!("Recording saved to {}", path.display()), 0);
             true
@@ -382,11 +382,11 @@ pub fn load_profiler_recording(app: &mut EditorApp, path: &Path, as_compare: boo
         Ok(rec) => {
             let label = path.file_name().map_or_else(|| "loaded".into(), |n| n.to_string_lossy().into_owned());
             if as_compare {
-                app.profiler_window.recording_b = Some(rec);
-                app.profiler_window.recording_label_b = label;
+                app.tools.profiler_window.recording_b = Some(rec);
+                app.tools.profiler_window.recording_label_b = label;
             } else {
-                app.profiler_window.recording_a = Some(rec);
-                app.profiler_window.recording_label_a = label;
+                app.tools.profiler_window.recording_a = Some(rec);
+                app.tools.profiler_window.recording_label_a = label;
             }
             app.set_status(&format!("Loaded recording {}", path.display()), 0);
             true
@@ -437,7 +437,7 @@ pub fn run_project_audit(app: &mut EditorApp) -> serde_json::Value {
         crate::project_audit::audit_project(&root, &mut db, &settings)
     };
     let val = serde_json::to_value(&rep).unwrap_or_else(|_| serde_json::json!({}));
-    app.profiler_window.audit_json = Some(val.clone());
+    app.tools.profiler_window.audit_json = Some(val.clone());
     app.set_status(&format!("Audit: {} err, {} warn, {} info", rep.errors, rep.warnings, rep.infos), 0);
     val
 }
@@ -502,7 +502,7 @@ pub fn run_shader_analysis(app: &mut EditorApp) -> Vec<serde_json::Value> {
             reports.push(v);
         }
     }
-    app.profiler_window.shader_reports = reports.clone();
+    app.tools.profiler_window.shader_reports = reports.clone();
     app.set_status(&format!("Analyzed {} shader(s)", reports.len()), 0);
     reports
 }

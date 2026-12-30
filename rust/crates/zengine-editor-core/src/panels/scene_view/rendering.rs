@@ -62,7 +62,7 @@ impl EditorApp {
         for l in e.gizmo_lines().iter() {
             r.draw_line(l.a, l.b, l.color, true); // OnDrawGizmos...
         }
-        let cats = self.editor_scripting.gizmo_cats.clone();
+        let cats = self.workspace.editor_scripting.gizmo_cats.clone();
         // Cameras and lights (dense component columns instead of scanning every object in the scene).
         {
             let scene = self.scene();
@@ -136,7 +136,7 @@ impl EditorApp {
         }
         // Colliders, audio ranges and local volumes of the selected object.
         if let Some(sel) = self.selected_object() {
-            let skip_colliders = !cats.colliders || self.scene_view.phys_debug.colliders; // the debugger draws them
+            let skip_colliders = !cats.colliders || self.views.scene_view.phys_debug.colliders; // the debugger draws them
             let comps: Vec<ObjectId> = self.scene().get(sel).map(|g| g.components().to_vec()).unwrap_or_default();
             let gc = Color::rgba(0.35, 0.95, 0.45, 1.0);
             for cid in comps {
@@ -242,7 +242,7 @@ impl EditorApp {
         if let Some(sel) = self.selected_object() {
             self.draw_cloth_gizmos(r, sel, cats.colliders);
         }
-        let pd = self.scene_view.phys_debug;
+        let pd = self.views.scene_view.phys_debug;
         if pd.colliders || pd.contacts {
             self.draw_physics_debug(r);
         }
@@ -331,16 +331,16 @@ impl EditorApp {
         !self.editing()
             || !self.args.bench.as_os_str().is_empty()
             || self.auto.active
-            || self.frame_debugger.enabled
+            || self.tools.frame_debugger.enabled
             || !self.args.screenshot.as_os_str().is_empty()
             || !self.auto.pending_shot.as_os_str().is_empty()
             || !self.engine.screenshot_requests.borrow().is_empty()
             || !self.engine.camera_render_requests.borrow().is_empty()
             || self.particle_preview_live
-            || self.animation_editor.preview
-            || self.timeline_window.preview
-            || self.scene_view.phys_debug.colliders
-            || self.scene_view.phys_debug.contacts
+            || self.graphs.animation_editor.preview
+            || self.graphs.timeline_window.preview
+            || self.views.scene_view.phys_debug.colliders
+            || self.views.scene_view.phys_debug.contacts
             || self.db().has_pending_background_loads()
             || !self.engine.debug_lines().is_empty()
             || !self.engine.gizmo_lines().is_empty()
@@ -359,8 +359,8 @@ impl EditorApp {
         rt.width.hash(&mut h);
         rt.height.hash(&mut h);
         rt.unorm_view.id.hash(&mut h);
-        self.scene_view.game_display.hash(&mut h);
-        self.scene_view.game_gizmos.hash(&mut h);
+        self.views.scene_view.game_display.hash(&mut h);
+        self.views.scene_view.game_gizmos.hash(&mut h);
         let ui = self.engine.ui().borrow();
         (ui.hovered(), ui.pressed(), ui.selected()).hash(&mut h);
         h.finish()
@@ -405,24 +405,24 @@ impl EditorApp {
             self.selected,
             self.extra_selection.len(),
             self.tool,
-            self.scene_view.gizmo.hover_axis,
-            self.scene_view.gizmo.hover_kind,
-            self.scene_view.gizmo.active_axis,
-            self.scene_view.gizmo.active_kind,
-            self.scene_view.gizmo.dragging,
-            self.scene_view.gizmo.vertex_marker,
+            self.views.scene_view.gizmo.hover_axis,
+            self.views.scene_view.gizmo.hover_kind,
+            self.views.scene_view.gizmo.active_axis,
+            self.views.scene_view.gizmo.active_kind,
+            self.views.scene_view.gizmo.dragging,
+            self.views.scene_view.gizmo.vertex_marker,
         )
             .hash(&mut h);
         (
-            self.scene_view.terrain_sculpt,
-            self.scene_view.cloth_paint,
-            self.editor_scripting.gizmo_cats.cameras,
-            self.editor_scripting.gizmo_cats.lights,
-            self.editor_scripting.gizmo_cats.colliders,
-            self.editor_scripting.gizmo_cats.audio,
-            self.editor_scripting.gizmo_cats.scripts,
-            self.navigation_window.show_nav_mesh,
-            self.navigation_window.show_nav_paths,
+            self.views.scene_view.terrain_sculpt,
+            self.views.scene_view.cloth_paint,
+            self.workspace.editor_scripting.gizmo_cats.cameras,
+            self.workspace.editor_scripting.gizmo_cats.lights,
+            self.workspace.editor_scripting.gizmo_cats.colliders,
+            self.workspace.editor_scripting.gizmo_cats.audio,
+            self.workspace.editor_scripting.gizmo_cats.scripts,
+            self.views.navigation_window.show_nav_mesh,
+            self.views.navigation_window.show_nav_paths,
             queued_lines,
         )
             .hash(&mut h);
@@ -434,7 +434,7 @@ impl EditorApp {
             hidden_xor ^= (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }
         hidden_xor.hash(&mut h);
-        if let Some((go, _, _, _, pt)) = self.scene_view.terrain_hover_cache {
+        if let Some((go, _, _, _, pt)) = self.views.scene_view.terrain_hover_cache {
             go.hash(&mut h);
             if let Some(p) = pt {
                 [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()].hash(&mut h);
@@ -453,16 +453,16 @@ impl EditorApp {
         let e = self.engine.clone();
         if (self.show.game || self.game_maximized())
             && self.game_shown
-            && self.scene_view.game_render
-            && let Some(mut rt) = self.scene_view.game_rt.take()
+            && self.views.scene_view.game_render
+            && let Some(mut rt) = self.views.scene_view.game_rt.take()
         {
             let sig = self.game_view_signature(&rt);
-            if must_render || self.scene_view.game_render_sig != Some(sig) {
+            if must_render || self.views.scene_view.game_render_sig != Some(sig) {
                 r.stash_lines();
                 for l in e.debug_lines().iter() {
                     r.draw_line(l.a, l.b, l.color, true);
                 }
-                if self.scene_view.game_gizmos {
+                if self.views.scene_view.game_gizmos {
                     for l in e.gizmo_lines().iter() {
                         r.draw_line(l.a, l.b, l.color, true);
                     }
@@ -472,9 +472,9 @@ impl EditorApp {
                 base.temporal_upscale = e.settings().temporal_upscale();
                 // The scene's cameras: render texture cameras, then those of the shown display by depth.
                 let passes =
-                    zengine_engine::camera_passes(&e, rt.width, rt.height, self.scene_view.game_display, &base);
+                    zengine_engine::camera_passes(&e, rt.width, rt.height, self.views.scene_view.game_display, &base);
                 // The Frame Debugger records the Game view (all of its cameras).
-                r.set_frame_capture(self.frame_debugger.enabled, self.frame_debugger.selected);
+                r.set_frame_capture(self.tools.frame_debugger.enabled, self.tools.frame_debugger.selected);
                 if !zengine_engine::draw_camera_passes(&mut r, &e, &passes, &mut rt) {
                     let aspect = rt.width as f32 / rt.height.max(1) as f32;
                     let vp = ViewParams {
@@ -499,31 +499,33 @@ impl EditorApp {
                 {
                     zengine_engine::Engine::save_screenshots(&shots, rt.width, rt.height, &px);
                 }
-                self.scene_view.game_render_sig = (!must_render).then_some(sig);
-                self.scene_view.game_render_count += 1;
+                self.views.scene_view.game_render_sig = (!must_render).then_some(sig);
+                self.views.scene_view.game_render_count += 1;
             }
-            self.scene_view.game_rt = Some(rt);
+            self.views.scene_view.game_rt = Some(rt);
         }
 
         if self.show.scene && self.scene_shown && !self.game_maximized() && !self.safe_mode {
             let queued_lines = r.queued_line_count();
-            let scene_must =
-                must_render || self.scene_view.view_anim || self.camera_drag != 0 || self.scene_view.gizmo.dragging;
+            let scene_must = must_render
+                || self.views.scene_view.view_anim
+                || self.camera_drag != 0
+                || self.views.scene_view.gizmo.dragging;
             let skip_scene = !scene_must
-                && self.scene_view.scene_rt.as_ref().is_some_and(|rt| {
+                && self.views.scene_view.scene_rt.as_ref().is_some_and(|rt| {
                     let sig = self.scene_view_signature(rt, queued_lines);
-                    self.scene_view.scene_render_sig == Some(sig)
+                    self.views.scene_view.scene_render_sig == Some(sig)
                 });
             if skip_scene {
                 // Drop lines queued by Scene view tools during the skipped frame so they do not accumulate.
                 r.clear_lines();
             } else {
-                let sig = self.scene_view.scene_rt.as_ref().map(|rt| self.scene_view_signature(rt, queued_lines));
+                let sig = self.views.scene_view.scene_rt.as_ref().map(|rt| self.scene_view_signature(rt, queued_lines));
                 self.renderer = Some(r);
                 self.build_scene_overlays();
                 let Some(rr) = self.renderer.take() else { return };
                 r = rr;
-                if let Some(mut rt) = self.scene_view.scene_rt.take() {
+                if let Some(mut rt) = self.views.scene_view.scene_rt.take() {
                     let aspect = rt.width as f32 / rt.height.max(1) as f32;
                     let hidden = std::mem::take(&mut self.scene_hidden);
                     {
@@ -571,9 +573,9 @@ impl EditorApp {
                         r.render_scene(&mut e.db().borrow_mut(), &mut e.scene().borrow_mut(), &vp, &mut rt);
                     }
                     self.scene_hidden = hidden;
-                    self.scene_view.scene_rt = Some(rt);
-                    self.scene_view.scene_render_sig = (!scene_must).then_some(sig).flatten();
-                    self.scene_view.scene_render_count += 1;
+                    self.views.scene_view.scene_rt = Some(rt);
+                    self.views.scene_view.scene_render_sig = (!scene_must).then_some(sig).flatten();
+                    self.views.scene_view.scene_render_count += 1;
                 }
             }
         }
@@ -599,7 +601,7 @@ impl EditorApp {
 
     /// GameObject > 3D Object > Terrain turns sculpting on.
     pub fn terrain_sculpt_requested(&mut self) {
-        self.scene_view.terrain_sculpt = true;
+        self.views.scene_view.terrain_sculpt = true;
     }
 
     /// Automation: "physics-debug" (debugger with colliders and contacts), "align-view:x y z" (orientation gizmo),
@@ -607,8 +609,8 @@ impl EditorApp {
     pub fn scene_view_test_command(&mut self, c: &str) -> bool {
         if c == "physics-debug" {
             self.show.physics_debugger = true;
-            self.scene_view.phys_debug.colliders = true;
-            self.scene_view.phys_debug.contacts = true;
+            self.views.scene_view.phys_debug.colliders = true;
+            self.views.scene_view.phys_debug.contacts = true;
             return true;
         }
         if c == "toggle-visibility" {
@@ -626,7 +628,7 @@ impl EditorApp {
         if let Some(v) = c.strip_prefix("box-select:") {
             let v = nums(v);
             if v.len() == 4 {
-                let (o, s) = (self.scene_view.image_min, self.scene_view.image_size);
+                let (o, s) = (self.views.scene_view.image_min, self.views.scene_view.image_size);
                 self.box_select(Vec2::new(o.x + v[0], o.y + v[1]), Vec2::new(o.x + v[2], o.y + v[3]), o, s, false);
             }
             return true;

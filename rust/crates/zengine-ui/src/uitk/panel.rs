@@ -205,7 +205,8 @@ impl Panel {
 
 impl Drop for Panel {
     fn drop(&mut self) {
-        PANELS.with(|p| p.borrow_mut().retain(|w| w.upgrade().is_some_and(|x| !Rc::ptr_eq(&x, &self.inner))));
+        let _ =
+            PANELS.try_with(|p| p.borrow_mut().retain(|w| w.upgrade().is_some_and(|x| !Rc::ptr_eq(&x, &self.inner))));
         {
             let mut st = self.inner.st.borrow_mut();
             st.hovered = None;
@@ -219,7 +220,13 @@ impl Drop for Panel {
         drop(scheduled);
         // Elements must not call back into a half-destroyed panel.
         for r in [self.inner.root, self.inner.overlay] {
-            r.visit(&mut |e| node_of(e).d.borrow_mut().panel = Weak::new());
+            if r.is_alive() {
+                r.visit(&mut |e| {
+                    if let Some(n) = try_node(e.handle()) {
+                        n.d.borrow_mut().panel = Weak::new();
+                    }
+                });
+            }
         }
         drop(super::element::Owned::from_handle(self.inner.root));
         drop(super::element::Owned::from_handle(self.inner.overlay));

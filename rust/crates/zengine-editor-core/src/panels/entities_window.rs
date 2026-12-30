@@ -205,13 +205,13 @@ impl EditorApp {
     /// `filter` is the Hierarchy search; `expanded` tells which worlds' entities are needed (all while searching).
     pub fn refresh_ecs_worlds(&mut self, filter: &str, expanded: &dyn Fn(usize) -> bool, force: bool) {
         let now = gui::get_time();
-        let st = &mut self.entities_window;
+        let st = &mut self.tools.entities_window;
         if !force && st.worlds_time >= 0.0 && now - st.worlds_time < REFRESH && now >= st.worlds_time {
             return;
         }
         st.worlds_time = now;
         if !self.ecs_available() {
-            self.entities_window.worlds.clear();
+            self.tools.entities_window.worlds.clear();
             return;
         }
         let worlds = self.engine.scripts().call(&json!({"cmd": "entitiesWorlds"}));
@@ -242,15 +242,15 @@ impl EditorApp {
             }
             out.push(rows);
         }
-        self.entities_window.worlds = out;
+        self.tools.entities_window.worlds = out;
     }
 
     /// Selects an entity for the Inspector (None: no entity).
     pub fn select_entity(&mut self, e: Option<EntityRef>) {
-        if self.entities_window.selected != e {
-            self.entities_window.selected = e;
-            self.entities_window.inspect = Json::Null;
-            self.entities_window.inspect_time = -1.0;
+        if self.tools.entities_window.selected != e {
+            self.tools.entities_window.selected = e;
+            self.tools.entities_window.inspect = Json::Null;
+            self.tools.entities_window.inspect_time = -1.0;
         }
         if e.is_some() {
             self.selected = 0;
@@ -262,7 +262,7 @@ impl EditorApp {
     /// The Hierarchy row of a listed entity: its full version comes from the listing.
     /// `version` is the low 24 bits of the version, as the row id holds it.
     pub fn entity_of_row(&self, world: usize, index: u32, version: u32) -> Option<EntityRef> {
-        let w = self.entities_window.worlds.iter().find(|w| w.index == world)?;
+        let w = self.tools.entities_window.worlds.iter().find(|w| w.index == world)?;
         let e = w.listed.iter().find(|e| e.0 == index && e.1 & 0xFF_FFFF == version)?;
         Some(EntityRef { world, index, version: e.1 })
     }
@@ -270,20 +270,20 @@ impl EditorApp {
     /// Re-reads the selected entity's components (four times a second unless `force`); clears the selection when
     /// Play mode ends or the entity is gone.
     pub fn refresh_entity_inspector(&mut self, force: bool) {
-        let Some(e) = self.entities_window.selected else { return };
+        let Some(e) = self.tools.entities_window.selected else { return };
         if !self.ecs_available() {
             self.select_entity(None);
             return;
         }
         let now = gui::get_time();
-        let st = &mut self.entities_window;
+        let st = &mut self.tools.entities_window;
         if !force && st.inspect_time >= 0.0 && now - st.inspect_time < REFRESH * 0.5 && now >= st.inspect_time {
             return;
         }
         st.inspect_time = now;
         let j = self.engine.scripts().call(&json!({
             "cmd": "entitiesInspect", "world": e.world, "index": e.index, "version": e.version}));
-        self.entities_window.inspect = j;
+        self.tools.entities_window.inspect = j;
     }
 
     /// The Inspector's content while an entity is selected (read-only).
@@ -292,7 +292,7 @@ impl EditorApp {
         self.toolkit_panel(
             "Entity Inspector",
             |f, _| {
-                f.rebuilding(|a| a.entities_window.inspect.to_string(), |f, a| a.build_entity_inspector(f), "");
+                f.rebuilding(|a| a.tools.entities_window.inspect.to_string(), |f, a| a.build_entity_inspector(f), "");
             },
             None,
             0.0,
@@ -301,20 +301,27 @@ impl EditorApp {
     }
 
     fn build_entity_inspector(&mut self, f: &mut Form<EditorApp>) {
-        let j = self.entities_window.inspect.clone();
+        let j = self.tools.entities_window.inspect.clone();
         f.begin_scroll("");
         if !j.get("exists").and_then(Json::as_bool).unwrap_or(false) {
             f.note(if j.is_null() { "Reading the entity…" } else { "The entity no longer exists." });
             f.end();
             return;
         }
-        let world = self.entities_window.selected.map(|e| e.world).unwrap_or(0);
-        let world_name =
-            self.entities_window.worlds.iter().find(|w| w.index == world).map(|w| w.name.clone()).unwrap_or_default();
+        let world = self.tools.entities_window.selected.map(|e| e.world).unwrap_or(0);
+        let world_name = self
+            .tools
+            .entities_window
+            .worlds
+            .iter()
+            .find(|w| w.index == world)
+            .map(|w| w.name.clone())
+            .unwrap_or_default();
         f.header(&text(&j, "name"));
         f.note(&format!("{} in {}, chunk capacity {}", text(&j, "entity"), world_name, num(&j, "chunkCapacity")));
         // One-click jump from a linked Entity to its companion GameObject in the Hierarchy/Inspector.
         let linked_go = self
+            .tools
             .entities_window
             .selected
             .and_then(|sel| {
@@ -340,7 +347,7 @@ impl EditorApp {
             f.btn(
                 "Select Companion GameObject",
                 move |a| {
-                    a.entities_window.selected = None;
+                    a.tools.entities_window.selected = None;
                     a.selected = go_id;
                 },
                 "",
@@ -380,30 +387,30 @@ impl EditorApp {
     /// Re-reads the systems of the shown world (twice a second unless `force`).
     pub fn refresh_ecs_systems(&mut self, force: bool) {
         let now = gui::get_time();
-        let st = &mut self.entities_window;
+        let st = &mut self.tools.entities_window;
         if !force && st.systems_time >= 0.0 && now - st.systems_time < REFRESH && now >= st.systems_time {
             return;
         }
         st.systems_time = now;
         if !self.ecs_available() {
-            self.entities_window.systems.clear();
+            self.tools.entities_window.systems.clear();
             return;
         }
-        let world = self.entities_window.systems_world;
+        let world = self.tools.entities_window.systems_world;
         let j = self.engine.scripts().call(&json!({"cmd": "entitiesSystems", "world": world}));
         let mut rows = Vec::new();
         if let Some(list) = j.get("systems") {
             flatten(list, 0, &mut rows);
         }
-        self.entities_window.systems = rows;
+        self.tools.entities_window.systems = rows;
     }
 
     /// Turns a system of the shown world on or off.
     pub fn set_ecs_system_enabled(&mut self, type_name: &str, on: bool) {
-        let world = self.entities_window.systems_world;
+        let world = self.tools.entities_window.systems_world;
         self.engine.scripts().call(&json!({
             "cmd": "entitiesSetSystemEnabled", "world": world, "type": type_name, "enabled": on}));
-        if let Some(s) = self.entities_window.systems.iter_mut().find(|s| s.type_name == type_name) {
+        if let Some(s) = self.tools.entities_window.systems.iter_mut().find(|s| s.type_name == type_name) {
             s.enabled = on;
         }
     }
@@ -424,30 +431,31 @@ impl EditorApp {
         });
         f.begin_toolbar();
         let names =
-            |a: &EditorApp| -> Vec<String> { a.entities_window.worlds.iter().map(|w| w.name.clone()).collect() };
+            |a: &EditorApp| -> Vec<String> { a.tools.entities_window.worlds.iter().map(|w| w.name.clone()).collect() };
         f.choice(
             "World",
             move |a| names(a),
             |a| {
-                a.entities_window
+                a.tools
+                    .entities_window
                     .worlds
                     .iter()
-                    .position(|w| w.index == a.entities_window.systems_world)
+                    .position(|w| w.index == a.tools.entities_window.systems_world)
                     .map_or(-1, |i| i as i32)
             },
             |a, i| {
-                if let Some(w) = a.entities_window.worlds.get(i.max(0) as usize) {
-                    a.entities_window.systems_world = w.index;
+                if let Some(w) = a.tools.entities_window.worlds.get(i.max(0) as usize) {
+                    a.tools.entities_window.systems_world = w.index;
                     a.refresh_ecs_systems(true);
                 }
             },
         );
-        let search = f.text_at("", |a| &mut a.entities_window.systems_filter, false);
+        let search = f.text_at("", |a| &mut a.tools.entities_window.systems_filter, false);
         search.input().set_placeholder("Search systems");
         search.add_class("sys-search");
         f.end();
         let hint = f.note("Enter Play mode to see the systems of the ECS worlds.");
-        f.show_if(hint, |a| a.entities_window.systems.is_empty());
+        f.show_if(hint, |a| a.tools.entities_window.systems.is_empty());
 
         f.begin_row("ed-table-header");
         for (name, cls, w) in [("", "", 22.0), ("System", "ed-cell--grow", 0.0), ("Entities", "ed-cell--right", 70.0)]
@@ -465,7 +473,7 @@ impl EditorApp {
         // Rows are rebuilt when the tree changes; their numbers follow every frame.
         f.rebuilding(
             |a| {
-                let st = &a.entities_window;
+                let st = &a.tools.entities_window;
                 let mut k = format!("{}|{}|", st.systems_world, st.systems_filter);
                 for s in &st.systems {
                     k += &format!("{}:{};", s.type_name, s.depth);
@@ -478,7 +486,7 @@ impl EditorApp {
         f.end();
         f.rebuilding(
             |a| {
-                let st = &a.entities_window;
+                let st = &a.tools.entities_window;
                 let s = st.systems.iter().find(|s| s.type_name == st.selected_system);
                 format!("{}|{:?}", st.selected_system, s.map(|s| (&s.queries, &s.before, &s.after)))
             },
@@ -495,9 +503,9 @@ impl EditorApp {
     }
 
     fn build_system_rows(&mut self, f: &mut Form<EditorApp>) {
-        let filter = self.entities_window.systems_filter.to_ascii_lowercase();
+        let filter = self.tools.entities_window.systems_filter.to_ascii_lowercase();
         let q = f.queue();
-        for (i, s) in self.entities_window.systems.iter().enumerate() {
+        for (i, s) in self.tools.entities_window.systems.iter().enumerate() {
             if !filter.is_empty() && !s.name.to_ascii_lowercase().contains(&filter) {
                 continue;
             }
@@ -508,11 +516,11 @@ impl EditorApp {
                 row.register_callback(EventType::PointerDown, move |e| {
                     if e.button == 0 {
                         let ty = ty.clone();
-                        q.push(move |a: &mut EditorApp| a.entities_window.selected_system = ty);
+                        q.push(move |a: &mut EditorApp| a.tools.entities_window.selected_system = ty);
                     }
                 });
             }
-            let at = move |a: &EditorApp| a.entities_window.systems.get(i).cloned().unwrap_or_default();
+            let at = move |a: &EditorApp| a.tools.entities_window.systems.get(i).cloned().unwrap_or_default();
             let toggle = f.bool(
                 "",
                 move |a| at(a).enabled,
@@ -537,7 +545,7 @@ impl EditorApp {
             cell(f, 80.0, "ed-cell--right", Box::new(|s| if s.running { format!("{:.3}", s.ms) } else { "-".into() }));
             cell(f, 220.0, "", Box::new(|s| s.scheduling()));
             f.on_sync(move |a| {
-                let sel = a.entities_window.selected_system == ty;
+                let sel = a.tools.entities_window.selected_system == ty;
                 if row.has_class("sys-row--selected") != sel {
                     row.enable_class("sys-row--selected", sel);
                 }
@@ -551,7 +559,7 @@ impl EditorApp {
     }
 
     fn build_system_details(&mut self, f: &mut Form<EditorApp>) {
-        let st = &self.entities_window;
+        let st = &self.tools.entities_window;
         let Some(s) = st.systems.iter().find(|s| s.type_name == st.selected_system).cloned() else {
             f.note("Select a system to see its queries.");
             return;

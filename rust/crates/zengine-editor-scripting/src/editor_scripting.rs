@@ -5,12 +5,9 @@
 //! scene GUI and handles ([`handles`]), gizmos, `[EditorTool]` classes, `[SettingsProvider]` pages and `[Shortcut]`
 //! commands, script window persistence and `--execute-method`.
 //!
-//! Managed code calls the editor while the editor itself is in the middle of a frame (`&mut EditorApp` is borrowed
-//! by whatever made the script call). The bridge hooks therefore never touch the `EditorApp`: queries read a mirror
-//! of the editor state (selection, tool, flags) refreshed before the editor calls scripts and at every script
-//! window update, and changes update the mirror and are queued with [`zengine_editor_core::app::defer`] (applied at the next safe
-//! point of the frame; the C++ editor applied them at once). Engine services (assets, play state) are used
-//! directly.
+//! Managed code calls the editor while `&mut EditorApp` is borrowed by the call site. Queries and mutations
+//! therefore flow through the instance-owned [`EditorServiceBridge`] held on [`EditorApp`], queueing typed
+//! [`EditorCommand`]s applied at [`EditorApp::run_deferred`]. Engine services (assets, play state) are used directly.
 
 pub mod handles;
 
@@ -20,7 +17,6 @@ use std::ffi::{CStr, c_char};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Instant;
 
 use serde_json::json;
 use zengine_core::{Json, ObjectId, log_error, log_info};
@@ -30,10 +26,9 @@ use zengine_math::Vec2;
 use zengine_scene::components::ScriptComponent;
 use zengine_ui::uitk::Element;
 
-use zengine_editor_core::app::{EditorApp, SceneFx, SnapSettings, Tool};
-use zengine_editor_core::form::Form;
+use zengine_editor_core::app::{EditorApp, EditorCommand, EditorServiceBridge, SceneFx, SnapSettings, Tool};
 use zengine_editor_core::gui;
-use zengine_editor_core::host::{ImmediateGui, LeakOnExit, UiHost};
+use zengine_editor_core::host::{ImmediateGui, UiHost};
 use zengine_editor_core::imtk;
 use zengine_editor_core::menu;
 use zengine_editor_core::platform;
@@ -43,23 +38,7 @@ pub use zengine_editor_core::panels::editor_scripting::{
     CanvasInput, CustomTool, GizmoCategories, HandleCanvas, HandleDraw, RecordingCanvas, ScriptWindow, State,
 };
 
-// ------------------------------------------------------------------ per-thread state of the bridge hooks
-
-/// What the "editor.*" services read (refreshed by [`EditorApp::sync_service_mirror`]).
-struct Mirror {
-    selected: ObjectId,
-    extra: Vec<ObjectId>,
-    selected_asset: String,
-    /// The `[EditorTool]` class when the custom tool is active, else "".
-    custom_tool: String,
-    /// Batch, automation, ephemeral or windowless run: dialogs answer by themselves.
-    quiet: bool,
-    batch: bool,
-    start: Instant,
-    /// EditorUtility.DisplayProgressBar (< 0: hidden).
-    progress: f32,
-    progress_text: String,
-}
+// ------------------------------------------------------------------ per-thread UI state of script windows
 
 /// UI Toolkit panels of script windows (EditorWindow.rootVisualElement), by window id.
 #[derive(Default)]
@@ -81,25 +60,20 @@ struct PassState {
 }
 
 thread_local! {
-    static MIRROR: RefCell<Mirror> = RefCell::new(Mirror {
-        selected: 0,
-        extra: Vec::new(),
-        selected_asset: String::new(),
-        custom_tool: String::new(),
-        quiet: true,
-        batch: false,
-        start: Instant::now(),
-        progress: -1.0,
-        progress_text: String::new(),
-    });
-    static WINDOWS: RefCell<LeakOnExit<WindowPanels>> = RefCell::new(LeakOnExit(Some(WindowPanels::default())));
+    static WINDOWS: RefCell<Option<WindowPanels>> = const { RefCell::new(None) };
     /// The "windowGUI" command of the script window being drawn (C++ `scriptWindowCmd_`).
     static WINDOW_CMD: RefCell<Json> = const { RefCell::new(Json::Null) };
     static PASS: RefCell<PassState> = RefCell::new(PassState::default());
 }
 
 fn with_windows<R>(f: impl FnOnce(&mut WindowPanels) -> R) -> R {
-    WINDOWS.with(|w| f(w.borrow_mut().0.get_or_insert_with(WindowPanels::default)))
+    WINDOWS.with(|w| f(w.borrow_mut().get_or_insert_with(WindowPanels::default)))
+}
+
+/// Drops cached script-window UI Toolkit hosts deterministically on editor shutdown.
+pub fn shutdown_windows() {
+    let dropped = WINDOWS.with(|w| w.borrow_mut().take());
+    drop(dropped);
 }
 
 /// Opens the GUI pass of script code (OnGUI, OnInspectorGUI, settings pages) in the element given to
@@ -178,14 +152,6 @@ pub fn script_window_root(id: i32) -> Element {
         w.roots.insert(id, root);
     });
     root
-}
-
-/// EditorUtility.DisplayProgressBar state: (progress, text); progress < 0 when hidden.
-pub fn script_progress() -> (f32, String) {
-    MIRROR.with(|m| {
-        let m = m.borrow();
-        (m.progress, m.progress_text.clone())
-    })
 }
 
 // ------------------------------------------------------------------ the GUI hook (GuiOp)
@@ -267,17 +233,13 @@ unsafe extern "C" fn gui_call(
 
 // ------------------------------------------------------------------ the service hook ("editor.*")
 
-fn defer(f: impl FnOnce(&mut EditorApp) + 'static) {
-    zengine_editor_core::app::defer(f);
-}
-
 /// The selected objects as `SelectedObjects` lists them (primary first, descendants of other selected objects left
-/// out), from the mirror — O(S * depth) via a hash set instead of O(S^2 * depth).
-fn mirror_selection(e: &Engine) -> Vec<ObjectId> {
-    let (sel, extra) = MIRROR.with(|m| {
-        let m = m.borrow();
-        (m.selected, m.extra.clone())
-    });
+/// out), from the instance-owned [`EditorServiceBridge`] — O(S * depth) via a hash set instead of O(S^2 * depth).
+fn bridge_selection(bridge: &RefCell<EditorServiceBridge>, e: &Engine) -> Vec<ObjectId> {
+    let (sel, extra) = {
+        let b = bridge.borrow();
+        (b.selected, b.extra.clone())
+    };
     let Ok(scene) = e.scene().try_borrow() else { return Vec::new() };
     let mut all = Vec::with_capacity(1 + extra.len());
     if sel != 0 && scene.is_alive(sel) {
@@ -302,20 +264,28 @@ fn mirror_selection(e: &Engine) -> Vec<ObjectId> {
 }
 
 /// "editor.*" engine calls of managed code (C++ `EditorService`). False: not an editor service.
-pub fn editor_service(s: &str, a1: &str, a2: &str, f: f32, r: &mut f32, out: &mut String) -> bool {
+pub fn editor_service(
+    bridge: &RefCell<EditorServiceBridge>,
+    s: &str,
+    a1: &str,
+    a2: &str,
+    f: f32,
+    r: &mut f32,
+    out: &mut String,
+) -> bool {
     let Some(e) = Engine::current() else { return false };
     let editing = e.state() == PlayState::Edit;
-    let mirror = |f: &mut dyn FnMut(&mut Mirror)| MIRROR.with(|m| f(&mut m.borrow_mut()));
     match s {
-        "editor.selection.active" => mirror(&mut |m| {
-            *out = if m.selected != 0 { m.selected.to_string() } else { String::new() };
-        }),
+        "editor.selection.active" => {
+            let sel = bridge.borrow().selected;
+            *out = if sel != 0 { sel.to_string() } else { String::new() };
+        }
         "editor.window.root" => {
             // EditorWindow.rootVisualElement
             *r = script_window_root(a1.trim().parse().unwrap_or(0)).handle() as f32;
         }
         "editor.selection.all" => {
-            *out = mirror_selection(&e).iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+            *out = bridge_selection(bridge, &e).iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
         }
         "editor.selection.set" => {
             let ids: Vec<ObjectId> = {
@@ -327,50 +297,43 @@ pub fn editor_service(s: &str, a1: &str, a2: &str, f: f32, r: &mut f32, out: &mu
             };
             let first = ids.first().copied().unwrap_or(0);
             let rest: Vec<ObjectId> = ids.iter().skip(1).copied().collect();
-            mirror(&mut |m| {
-                m.selected = first;
-                m.extra = rest.clone();
-                m.selected_asset.clear();
-            });
-            defer(move |a| {
-                a.select(first);
-                a.extra_selection.extend(rest);
-            });
+            let mut b = bridge.borrow_mut();
+            b.selected = first;
+            b.extra.clone_from(&rest);
+            b.selected_asset.clear();
+            b.commands.push(EditorCommand::Select { active: first, extra: rest });
         }
-        "editor.selection.asset" => mirror(&mut |m| *out = m.selected_asset.clone()),
-        "editor.tool.get" => mirror(&mut |m| *out = m.custom_tool.clone()),
+        "editor.selection.asset" => *out = bridge.borrow().selected_asset.clone(),
+        "editor.tool.get" => *out = bridge.borrow().custom_tool.clone(),
         "editor.tool.set" => {
             let t = a1.to_string();
-            mirror(&mut |m| m.custom_tool = t.clone());
-            defer(move |a| a.set_custom_tool(&t));
+            let mut b = bridge.borrow_mut();
+            b.custom_tool.clone_from(&t);
+            b.commands.push(EditorCommand::SetCustomTool(t));
         }
         "editor.undo.record" => {
             let label = if a1.is_empty() { "Script Change".to_string() } else { a1.to_string() };
             if editing {
                 e.mark_scene_dirty();
             }
-            defer(move |a| {
-                a.change_label = label;
-                a.changed_this_frame = true;
-            });
+            bridge.borrow_mut().commands.push(EditorCommand::RecordUndo(label));
         }
         "editor.undo.name" => {
             if !a1.is_empty() {
-                let label = a1.to_string();
-                defer(move |a| a.change_label = label);
+                bridge.borrow_mut().commands.push(EditorCommand::SetUndoName(a1.to_string()));
             }
         }
-        "editor.undo.undo" => defer(|a| a.do_undo()),
-        "editor.undo.redo" => defer(|a| a.do_redo()),
+        "editor.undo.undo" => bridge.borrow_mut().commands.push(EditorCommand::Undo),
+        "editor.undo.redo" => bridge.borrow_mut().commands.push(EditorCommand::Redo),
         "editor.setDirty" => {
             if editing {
                 e.mark_scene_dirty();
             }
-            defer(|a| a.changed_this_frame = true);
+            bridge.borrow_mut().commands.push(EditorCommand::MarkDirty);
         }
         // Applied between frames, never inside a script callback.
-        "editor.play.enter" => defer(|a| a.pending_play = 1),
-        "editor.play.exit" => defer(|a| a.pending_play = -1),
+        "editor.play.enter" => bridge.borrow_mut().commands.push(EditorCommand::SetPendingPlay(1)),
+        "editor.play.exit" => bridge.borrow_mut().commands.push(EditorCommand::SetPendingPlay(-1)),
         "editor.play.isPaused" => *r = if e.state() == PlayState::Paused { 1.0 } else { 0.0 },
         "editor.play.pause" => {
             if !editing {
@@ -382,36 +345,27 @@ pub fn editor_service(s: &str, a1: &str, a2: &str, f: f32, r: &mut f32, out: &mu
                 e.request_step();
             }
         }
-        "editor.time" => *r = MIRROR.with(|m| m.borrow().start.elapsed().as_secs_f64()) as f32,
+        "editor.time" => *r = bridge.borrow().start.elapsed().as_secs_f64() as f32,
         "editor.applicationPath" => {
             *out = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         }
         "editor.exit" => {
-            let code = f as i32;
-            defer(move |a| {
-                a.exit_code = code;
-                a.exit_requested = true;
-                if !a.batch
-                    && let Some(w) = a.window.as_mut()
-                {
-                    w.request_close();
-                }
-            });
+            bridge.borrow_mut().commands.push(EditorCommand::Exit(f as i32));
         }
         "editor.status" => {
-            let t = a1.to_string();
-            defer(move |a| a.set_status(&t, 0));
+            bridge.borrow_mut().commands.push(EditorCommand::Status(a1.to_string()));
         }
-        "editor.progress" => mirror(&mut |m| {
-            m.progress = f;
-            m.progress_text = if f < 0.0 { String::new() } else { a1.to_string() };
-        }),
+        "editor.progress" => {
+            let mut b = bridge.borrow_mut();
+            b.progress = f;
+            b.progress_text = if f < 0.0 { String::new() } else { a1.to_string() };
+        }
         "editor.dialog" => {
             // payload: message \x1f ok \x1f cancel \x1f alt
             let mut parts: Vec<String> = a2.split('\x1f').map(str::to_string).collect();
             parts.resize(4, String::new());
             let (has_cancel, has_alt) = (!parts[2].is_empty(), !parts[3].is_empty());
-            if MIRROR.with(|m| m.borrow().quiet) {
+            if bridge.borrow().quiet {
                 log_info!("Dialog '{a1}': {} -> {}", parts[0], parts[1]);
                 *r = 0.0;
                 return true;
@@ -449,7 +403,7 @@ pub fn editor_service(s: &str, a1: &str, a2: &str, f: f32, r: &mut f32, out: &mu
             platform::open_with_shell(&p);
         }
         "editor.pickFolder" => {
-            if !MIRROR.with(|m| m.borrow().quiet)
+            if !bridge.borrow().quiet
                 && let Some(p) = platform::pick_folder(if a1.is_empty() { "Select folder" } else { a1 })
             {
                 *out = p.to_string_lossy().into_owned();
@@ -851,27 +805,27 @@ pub fn parse_menu_shortcut(spec: &str) -> KeyCombo {
             c.key = gui::function(n);
         }
     } else {
-        use gui::key;
+        use gui::Key;
         let named = [
-            ("LEFT", key::LEFT),
-            ("RIGHT", key::RIGHT),
-            ("UP", key::UP),
-            ("DOWN", key::DOWN),
-            ("HOME", key::HOME),
-            ("END", key::END),
-            ("PGUP", key::PAGE_UP),
-            ("PGDN", key::PAGE_DOWN),
-            ("INS", key::INSERT),
-            ("DEL", key::DELETE),
-            ("TAB", key::TAB),
-            ("SPACE", key::SPACE),
-            ("BACKSPACE", key::BACKSPACE),
+            ("LEFT", Key::Left),
+            ("RIGHT", Key::Right),
+            ("UP", Key::Up),
+            ("DOWN", Key::Down),
+            ("HOME", Key::Home),
+            ("END", Key::End),
+            ("PGUP", Key::PageUp),
+            ("PGDN", Key::PageDown),
+            ("INS", Key::Insert),
+            ("DEL", Key::Delete),
+            ("TAB", Key::Tab),
+            ("SPACE", Key::Space),
+            ("BACKSPACE", Key::Backspace),
         ];
         if let Some(&(_, kc)) = named.iter().find(|(n, _)| *n == k) {
             c.key = kc;
         }
     }
-    if c.key == 0 { KeyCombo::default() } else { c }
+    if c.key == gui::Key::None { KeyCombo::default() } else { c }
 }
 
 fn jbool(j: &Json, k: &str, d: bool) -> bool {
@@ -887,22 +841,10 @@ fn jf32(j: &Json, k: &str, d: f32) -> f32 {
     j.get(k).and_then(Json::as_f64).map_or(d, |v| v as f32)
 }
 
-fn build_script_progress_ui(f: &mut Form<EditorApp>) {
-    zengine_editor_core::shell::use_styles(f);
-    f.begin_box("progress");
-    f.dyn_text(|_| script_progress().1, "");
-    f.progress(
-        |_| script_progress().0.clamp(0.0, 1.0),
-        Some(Box::new(|_| format!("{:.0}%", script_progress().0.clamp(0.0, 1.0) * 100.0))),
-    );
-    f.end();
-}
-
 // Entry points other modules call (Inspector, Scene view, settings pages).
 
 pub(crate) trait EditorScriptingExt {
     fn install_editor_hooks(&mut self);
-    fn sync_service_mirror(&self);
     fn script_call(&mut self, cmd: &Json) -> Json;
     fn refresh_script_menus(&mut self);
     fn invoke_script_menu(&mut self, path: &str, context_component: u32) -> bool;
@@ -936,28 +878,17 @@ impl EditorScriptingExt for EditorApp {
 
     /// Installs the editor API for managed code (before scripts load: `[InitializeOnLoad]` code may use it).
     fn install_editor_hooks(&mut self) {
-        bridge::set_editor_hooks(EditorHooks { gui: Some(gui_call), service: Some(Rc::new(editor_service)) });
-        self.sync_service_mirror();
-    }
-
-    /// Copies the editor state the "editor.*" services read (selection, custom tool, run mode) into their mirror.
-    /// Called before the editor calls scripts.
-    fn sync_service_mirror(&self) {
-        let quiet = self.batch || self.auto.active || self.ephemeral || self.window.is_none();
-        MIRROR.with(|m| {
-            let mut m = m.borrow_mut();
-            m.selected = self.selected;
-            m.extra.clone_from(&self.extra_selection);
-            m.selected_asset.clone_from(&self.selected_asset);
-            m.custom_tool = if self.tool == Tool::Custom { self.custom_tool.clone() } else { String::new() };
-            m.quiet = quiet;
-            m.batch = self.batch;
+        let service_bridge = Rc::clone(&self.service_bridge);
+        bridge::set_editor_hooks(EditorHooks {
+            gui: Some(gui_call),
+            service: Some(Rc::new(move |s, a1, a2, f, r, out| editor_service(&service_bridge, s, a1, a2, f, r, out))),
         });
+        self.sync_service_bridge();
     }
 
     /// A call into the scripts, with the renderer lent to them ([`EditorApp::with_scripts_renderer`]).
     fn script_call(&mut self, cmd: &Json) -> Json {
-        self.sync_service_mirror();
+        self.sync_service_bridge();
         self.with_scripts_renderer(|a| a.engine.scripts().call(cmd))
     }
 
@@ -966,10 +897,10 @@ impl EditorScriptingExt for EditorApp {
     /// Refreshes `script_menus` from the scripts when their code changed.
     fn refresh_script_menus(&mut self) {
         let generation = self.engine.scripts().code_generation();
-        if generation == self.editor_scripting.script_menus_gen {
+        if generation == self.workspace.editor_scripting.script_menus_gen {
             return;
         }
-        self.editor_scripting.script_menus_gen = generation;
+        self.workspace.editor_scripting.script_menus_gen = generation;
         self.script_menus.clear();
         let list =
             if self.engine.scripts().ready() { self.script_call(&json!({"cmd": "editorMenus"})) } else { Json::Null };
@@ -1090,7 +1021,7 @@ impl EditorScriptingExt for EditorApp {
         if !e.scripts().ready() {
             return;
         }
-        self.sync_service_mirror();
+        self.sync_service_bridge();
         self.run_pending_script_menus();
         if self.pending_play > 0 && e.state() == PlayState::Edit {
             self.enter_play();
@@ -1107,7 +1038,7 @@ impl EditorScriptingExt for EditorApp {
         let sel_hash = hasher.finish();
         let objects = self.scene().objects().len();
         let assets = self.db().all().len();
-        let st = &mut self.editor_scripting;
+        let st = &mut self.workspace.editor_scripting;
         let flags = if sel_hash != st.last_selection_hash { 1 } else { 0 }
             | if objects != st.last_object_count || self.hierarchy_dirty { 2 } else { 0 }
             | if assets != st.last_asset_count { 4 } else { 0 };
@@ -1118,12 +1049,12 @@ impl EditorScriptingExt for EditorApp {
         // Direct call: no JSON either way while no script windows or Progress tasks are open (the reply then is empty).
         let reply = match e.scripts().editor_tick(flags) {
             Some(r) => {
-                self.editor_scripting.script_progress_active =
+                self.workspace.editor_scripting.script_progress_active =
                     Some(r.get("hasProgress").and_then(Json::as_bool).unwrap_or(false));
                 r
             }
             None => {
-                self.editor_scripting.script_progress_active = None;
+                self.workspace.editor_scripting.script_progress_active = None;
                 // Older managed code.
                 let mut tick = json!({"cmd": "editorTick"});
                 if flags & 1 != 0 {
@@ -1165,7 +1096,7 @@ impl EditorScriptingExt for EditorApp {
             gone.iter().filter_map(|id| p.hosts.remove(id)).collect()
         });
         drop(dropped);
-        self.editor_scripting.script_windows = windows.clone();
+        self.workspace.editor_scripting.script_windows = windows.clone();
 
         for w in &windows {
             let name = w.window_name();
@@ -1208,7 +1139,7 @@ impl EditorScriptingExt for EditorApp {
             }
         }
 
-        let (progress, _) = script_progress();
+        let (progress, _) = self.script_progress();
         if progress >= 0.0 {
             // EditorUtility.DisplayProgressBar
             let vp = gui::main_viewport();
@@ -1218,18 +1149,24 @@ impl EditorScriptingExt for EditorApp {
             ));
             gui::set_next_window_size(Vec2::new(420.0, 70.0));
             gui::begin("##scriptprogress", gui::flags::TOPMOST);
-            self.toolkit_window("Progress", |f, _| build_script_progress_ui(f), None, 0.0, 0.0);
+            self.toolkit_window(
+                "Progress",
+                |f, app| app.build_script_progress_ui(f, EditorApp::script_progress),
+                None,
+                0.0,
+                0.0,
+            );
             gui::end();
         }
     }
 
     /// Window > (script windows).
     fn draw_script_window_menu(&mut self) {
-        if self.editor_scripting.script_windows.is_empty() {
+        if self.workspace.editor_scripting.script_windows.is_empty() {
             return;
         }
         menu::separator();
-        for w in self.editor_scripting.script_windows.clone() {
+        for w in self.workspace.editor_scripting.script_windows.clone() {
             if menu::menu_item(&format!("{}##ewm{}", w.title, w.id), None, false, true) {
                 self.focus_window(&w.window_name());
             }
@@ -1270,12 +1207,12 @@ impl EditorScriptingExt for EditorApp {
     /// `[SettingsProvider]` pages and `[Shortcut]` commands from scripts (commands "Scripts/`<id>`").
     fn refresh_script_extras(&mut self) {
         let generation = self.engine.scripts().code_generation();
-        if generation == self.editor_scripting.script_extras_gen {
+        if generation == self.workspace.editor_scripting.script_extras_gen {
             return;
         }
-        self.editor_scripting.script_extras_gen = generation;
+        self.workspace.editor_scripting.script_extras_gen = generation;
         let ready = self.engine.scripts().ready();
-        self.editor_scripting.script_settings =
+        self.workspace.editor_scripting.script_settings =
             if ready { self.script_call(&json!({"cmd": "settingsProviders"})) } else { Json::Array(Vec::new()) };
         self.shortcuts.commands.retain(|c| !c.id.starts_with("Scripts/"));
         let list = if ready { self.script_call(&json!({"cmd": "scriptShortcuts"})) } else { Json::Null };
@@ -1293,13 +1230,13 @@ impl EditorScriptingExt for EditorApp {
 
     fn refresh_custom_tools(&mut self) {
         let generation = self.engine.scripts().code_generation();
-        if generation == self.editor_scripting.custom_tools_gen {
+        if generation == self.workspace.editor_scripting.custom_tools_gen {
             return;
         }
-        self.editor_scripting.custom_tools_gen = generation;
+        self.workspace.editor_scripting.custom_tools_gen = generation;
         let list =
             if self.engine.scripts().ready() { self.script_call(&json!({"cmd": "editorTools"})) } else { Json::Null };
-        self.editor_scripting.custom_tools = list
+        self.workspace.editor_scripting.custom_tools = list
             .as_array()
             .into_iter()
             .flatten()
@@ -1310,7 +1247,7 @@ impl EditorScriptingExt for EditorApp {
             })
             .collect();
         if self.tool == Tool::Custom
-            && !self.editor_scripting.custom_tools.iter().any(|t| t.type_name == self.custom_tool)
+            && !self.workspace.editor_scripting.custom_tools.iter().any(|t| t.type_name == self.custom_tool)
         {
             self.tool = self.previous_tool;
         }
@@ -1319,7 +1256,7 @@ impl EditorScriptingExt for EditorApp {
     /// The tool exists and applies to the selection (a component tool needs a selected object carrying its target
     /// component or script).
     fn custom_tool_available(&self, type_name: &str) -> bool {
-        let Some(t) = self.editor_scripting.custom_tools.iter().find(|t| t.type_name == type_name) else {
+        let Some(t) = self.workspace.editor_scripting.custom_tools.iter().find(|t| t.type_name == type_name) else {
             return false;
         };
         if t.target.is_empty() {
@@ -1366,19 +1303,20 @@ impl EditorScriptingExt for EditorApp {
     fn update_script_gizmos(&mut self) {
         let e = self.engine.clone();
         e.gizmo_lines().clear();
-        let st = &self.editor_scripting;
+        let st = &self.workspace.editor_scripting;
         if !e.scripts().ready() || !(self.show_gizmos || st.game_gizmos) || !st.gizmo_cats.scripts {
             return;
         }
         let generation = e.scripts().code_generation();
-        if generation != self.editor_scripting.gizmo_types_gen {
-            self.editor_scripting.gizmo_types_gen = generation;
+        if generation != self.workspace.editor_scripting.gizmo_types_gen {
+            self.workspace.editor_scripting.gizmo_types_gen = generation;
             let t = self.script_call(&json!({"cmd": "gizmoTypes"}));
-            self.editor_scripting.gizmo_types =
+            self.workspace.editor_scripting.gizmo_types =
                 t.as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
-            self.editor_scripting.gizmo_types_set = self.editor_scripting.gizmo_types.iter().cloned().collect();
+            self.workspace.editor_scripting.gizmo_types_set =
+                self.workspace.editor_scripting.gizmo_types.iter().cloned().collect();
         }
-        if self.editor_scripting.gizmo_types_set.is_empty() {
+        if self.workspace.editor_scripting.gizmo_types_set.is_empty() {
             return;
         }
         let mut items = Vec::new();
@@ -1388,7 +1326,7 @@ impl EditorScriptingExt for EditorApp {
             if comps.is_empty() {
                 return;
             }
-            let st = &self.editor_scripting;
+            let st = &self.workspace.editor_scripting;
             let sel_set: Option<zengine_core::FastSet<ObjectId>> = (!self.extra_selection.is_empty()).then(|| {
                 let mut s = zengine_core::FastSet::default();
                 if self.selected != 0 {
@@ -1442,7 +1380,7 @@ impl EditorScriptingExt for EditorApp {
     /// The Scene view's Gizmos menu (menu adapter calls).
     fn draw_gizmo_menu(&mut self) {
         let mut changed = false;
-        let c = &mut self.editor_scripting.gizmo_cats;
+        let c = &mut self.workspace.editor_scripting.gizmo_cats;
         changed |= menu::checkbox("Cameras", &mut c.cameras);
         changed |= menu::checkbox("Lights", &mut c.lights);
         changed |= menu::checkbox("Colliders", &mut c.colliders);
@@ -1450,8 +1388,8 @@ impl EditorScriptingExt for EditorApp {
         menu::separator();
         changed |= menu::checkbox("Scripts", &mut c.scripts);
         let scripts_on = c.scripts;
-        for t in self.editor_scripting.gizmo_types.clone() {
-            let c = &mut self.editor_scripting.gizmo_cats;
+        for t in self.workspace.editor_scripting.gizmo_types.clone() {
+            let c = &mut self.workspace.editor_scripting.gizmo_cats;
             let mut on = !c.hidden_scripts.contains(&t);
             if menu::menu_item_toggle(&format!("    {t}##gz"), None, &mut on, scripts_on) {
                 if on {
@@ -1462,7 +1400,7 @@ impl EditorScriptingExt for EditorApp {
                 changed = true;
             }
         }
-        if self.editor_scripting.gizmo_types.is_empty() {
+        if self.workspace.editor_scripting.gizmo_types.is_empty() {
             menu::caption("    (no script gizmos)");
         }
         if changed {
@@ -1473,7 +1411,7 @@ impl EditorScriptingExt for EditorApp {
     /// Gizmo switches, snapping, Scene view effects, layer visibility and the handle position
     /// (`Library/GizmoSettings.json`).
     fn load_gizmo_settings(&mut self) {
-        self.editor_scripting.gizmo_cats = GizmoCategories::default();
+        self.workspace.editor_scripting.gizmo_cats = GizmoCategories::default();
         self.snap = SnapSettings::default();
         self.scene_fx = SceneFx::default();
         self.layer_hidden = 0;
@@ -1488,7 +1426,7 @@ impl EditorScriptingExt for EditorApp {
         if !j.is_object() {
             return;
         }
-        let c = &mut self.editor_scripting.gizmo_cats;
+        let c = &mut self.workspace.editor_scripting.gizmo_cats;
         c.cameras = jbool(&j, "cameras", true);
         c.lights = jbool(&j, "lights", true);
         c.colliders = jbool(&j, "colliders", true);
@@ -1524,7 +1462,7 @@ impl EditorScriptingExt for EditorApp {
 
     /// The content of `Library/GizmoSettings.json` (key order of the C++ editor).
     fn gizmo_settings_json(&self) -> Json {
-        let c = &self.editor_scripting.gizmo_cats;
+        let c = &self.workspace.editor_scripting.gizmo_cats;
         let (s, fx) = (&self.snap, &self.scene_fx);
         json!({
             "cameras": c.cameras, "lights": c.lights, "colliders": c.colliders, "audio": c.audio, "scripts": c.scripts,
@@ -1606,7 +1544,7 @@ impl EditorScriptingExt for EditorApp {
     /// A `[CustomEditor]` (or a property drawer) exists for the script class.
     fn has_managed_inspector(&mut self, script_type: &str) -> bool {
         let generation = self.engine.scripts().code_generation();
-        let st = &mut self.editor_scripting;
+        let st = &mut self.workspace.editor_scripting;
         if generation != st.managed_inspector_gen {
             st.managed_inspector.clear();
             st.managed_inspector_multi.clear();
@@ -1621,7 +1559,7 @@ impl EditorScriptingExt for EditorApp {
             Json::Null
         };
         let custom = jbool(&r, "custom", false);
-        self.editor_scripting.managed_inspector.insert(script_type.to_string(), custom);
+        self.workspace.editor_scripting.managed_inspector.insert(script_type.to_string(), custom);
         custom
     }
 
@@ -1629,10 +1567,10 @@ impl EditorScriptingExt for EditorApp {
     /// element of [`run_toolkit_gui`]: the selected objects carrying the same script are edited together.
     fn draw_managed_inspector(&mut self, script: ObjectId) {
         let generation = self.engine.scripts().code_generation();
-        if generation != self.editor_scripting.managed_inspector_gen {
-            self.editor_scripting.managed_inspector.clear();
-            self.editor_scripting.managed_inspector_multi.clear();
-            self.editor_scripting.managed_inspector_gen = generation;
+        if generation != self.workspace.editor_scripting.managed_inspector_gen {
+            self.workspace.editor_scripting.managed_inspector.clear();
+            self.workspace.editor_scripting.managed_inspector_multi.clear();
+            self.workspace.editor_scripting.managed_inspector_gen = generation;
         }
         let target = |scene: &zengine_scene::Scene, c: ObjectId| -> Option<(Json, String)> {
             let sc = scene.get_as::<ScriptComponent>(c)?;
@@ -1644,7 +1582,7 @@ impl EditorScriptingExt for EditorApp {
             let Some((first, ty)) = target(&scene, script) else { return };
             (first, ty, scene.component_owner(script).unwrap_or(0))
         };
-        let allow_multi = self.editor_scripting.managed_inspector_multi.get(&ty).copied().unwrap_or(true);
+        let allow_multi = self.workspace.editor_scripting.managed_inspector_multi.get(&ty).copied().unwrap_or(true);
         let mut others = Vec::new();
         if allow_multi && !self.extra_selection.is_empty() && owner != 0 && self.is_selected(owner) {
             let selection = self.selected_objects();
@@ -1667,18 +1605,18 @@ impl EditorScriptingExt for EditorApp {
         targets.push(first);
         targets.extend(others);
         let mut cmd = json!({"cmd": "inspectorGUI", "type": ty, "targets": targets});
-        self.sync_service_mirror();
+        self.sync_service_bridge();
         begin_gui_pass();
         let mut r = self.with_scripts_renderer(|a| a.engine.scripts().call(&cmd));
         if r.get("multi").and_then(Json::as_bool) == Some(false) {
             // An editor without [CanEditMultipleObjects]: cache so subsequent frames skip the failing multi call.
-            self.editor_scripting.managed_inspector_multi.insert(ty, false);
+            self.workspace.editor_scripting.managed_inspector_multi.insert(ty, false);
             if let Some(first_only) = fallback_first {
                 cmd["targets"] = json!([first_only]);
                 r = self.with_scripts_renderer(|a| a.engine.scripts().call(&cmd));
             }
         } else if multi_sent {
-            self.editor_scripting.managed_inspector_multi.entry(ty).or_insert(true);
+            self.workspace.editor_scripting.managed_inspector_multi.entry(ty).or_insert(true);
         }
         end_gui_pass();
         if let Some(changes) = r.get("changes") {
@@ -1715,7 +1653,7 @@ impl EditorScriptingExt for EditorApp {
 
     /// Starts / ends the script GUI pass of a frame (OnSceneGUI, Handles, settings pages).
     fn begin_script_gui_pass(&mut self) {
-        self.sync_service_mirror();
+        self.sync_service_bridge();
         begin_gui_pass();
     }
     fn end_script_gui_pass(&mut self) {
@@ -1725,9 +1663,6 @@ impl EditorScriptingExt for EditorApp {
 
 pub fn install_editor_hooks(app: &mut EditorApp) {
     <EditorApp as EditorScriptingExt>::install_editor_hooks(app);
-}
-pub fn sync_service_mirror(app: &EditorApp) {
-    <EditorApp as EditorScriptingExt>::sync_service_mirror(app);
 }
 pub fn script_call(app: &mut EditorApp, cmd: &Json) -> Json {
     <EditorApp as EditorScriptingExt>::script_call(app, cmd)

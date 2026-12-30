@@ -231,7 +231,7 @@ impl ShaderEditorExt for EditorApp {
         let db = self.engine.db().borrow();
         match self.renderer.as_mut() {
             Some(rd) => rd.shaders().load(&db, r),
-            None => self.shader_editor.library.load(&db, r),
+            None => self.graphs.shader_editor.library.load(&db, r),
         }
     }
 
@@ -240,7 +240,7 @@ impl ShaderEditorExt for EditorApp {
         let mut db = self.engine.db().borrow_mut();
         match self.renderer.as_mut() {
             Some(rd) => rd.shaders().load_compute(&mut db, r),
-            None => self.shader_editor.library.load_compute(&mut db, r),
+            None => self.graphs.shader_editor.library.load_compute(&mut db, r),
         }
     }
 

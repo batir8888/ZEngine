@@ -374,29 +374,30 @@ extern "C" fn on_key(kind: c_int, e: *const EmscriptenKeyboardEvent, _: *mut c_v
     let down = kind == EMSCRIPTEN_EVENT_KEYDOWN;
     let code = utf8_field(&e.code);
     let mut handled = false;
-    if let Some(vk) = keys::vk_from_dom_code(code) {
+    if let Some(key) = keys::Key::from_dom_code(code) {
         let mut st = input::input();
-        st.on_event(&InputEvent::Key { vk, down });
-        if let Some(generic) = keys::generic_modifier(vk) {
-            let (l, r) = match generic {
-                keys::VK_SHIFT => (keys::VK_LSHIFT, keys::VK_RSHIFT),
-                keys::VK_CONTROL => (keys::VK_LCONTROL, keys::VK_RCONTROL),
-                _ => (keys::VK_LMENU, keys::VK_RMENU),
-            };
-            let any = st.key_down(l as i32) || st.key_down(r as i32);
-            st.on_event(&InputEvent::Key { vk: generic, down: any });
+        st.on_event(&InputEvent::Key { key, down });
+        if let Some(generic) = key.generic_modifier()
+            && let Some((l, r)) = generic.modifier_sides()
+        {
+            let any = st.is_key_down(l) || st.is_key_down(r);
+            st.on_event(&InputEvent::Key { key: generic, down: any });
         }
         // Keys the page would otherwise act on (scrolling, focus changes, going back).
         handled = matches!(
-            vk,
-            keys::VK_SPACE
-                | keys::VK_TAB
-                | keys::VK_BACK
-                | keys::VK_LEFT
-                | keys::VK_UP
-                | keys::VK_RIGHT
-                | keys::VK_DOWN
-        ) || (keys::VK_PRIOR..=keys::VK_HOME).contains(&vk);
+            key,
+            keys::Key::Space
+                | keys::Key::Tab
+                | keys::Key::Backspace
+                | keys::Key::Left
+                | keys::Key::Up
+                | keys::Key::Right
+                | keys::Key::Down
+                | keys::Key::PageUp
+                | keys::Key::PageDown
+                | keys::Key::End
+                | keys::Key::Home
+        );
     }
     // `key` is the typed text for printable keys ("a", "Ф", " "), a name otherwise ("Shift", "ArrowLeft").
     let key = utf8_field(&e.key);

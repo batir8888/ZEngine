@@ -231,7 +231,7 @@ pub fn set_mode_2d(a: &mut EditorApp, mode_2d: bool) {
         return;
     }
     a.cam.mode_2d = mode_2d;
-    a.scene_view.view_anim = false;
+    a.views.scene_view.view_anim = false;
     let c = &mut a.cam;
     if mode_2d {
         // Look straight along +Z at the point the 3D view orbits (the Scene view keeps z at -50).
@@ -362,7 +362,7 @@ impl EditorApp {
         tool(f, "Transform Tool (Y)", Tool::Transform);
         f.rebuilding(
             |a| {
-                let tools = &a.editor_scripting.custom_tools;
+                let tools = &a.workspace.editor_scripting.custom_tools;
                 tools
                     .iter()
                     .filter(|t| a.custom_tool_available(&t.type_name))
@@ -372,6 +372,7 @@ impl EditorApp {
             |b, a| {
                 b.current().set_style("flex-direction", "row");
                 let tools: Vec<_> = a
+                    .workspace
                     .editor_scripting
                     .custom_tools
                     .iter()
@@ -556,9 +557,9 @@ impl EditorApp {
         tog(
             f,
             "",
-            |a| !a.scene_view.mute_audio,
+            |a| !a.views.scene_view.mute_audio,
             |a, on| {
-                a.scene_view.mute_audio = !on;
+                a.views.scene_view.mute_audio = !on;
                 a.save_game_view_settings();
             },
             Some(icon_glyph(icons::Id::Audio)),
@@ -629,7 +630,7 @@ impl EditorApp {
                     |p, _| {
                         p.header("Scene Camera");
                         p.range_at("Field of View", |a| &mut a.cam.fov, 20.0, 110.0);
-                        p.range_at("Camera Speed", |a| &mut a.overlays.cam_speed, 0.5, 50.0);
+                        p.range_at("Camera Speed", |a| &mut a.views.overlays.cam_speed, 0.5, 50.0);
                         let ortho = p.bool_at("", |a| &mut a.cam.ortho);
                         ortho.set_text("Orthographic");
                         p.show_if(ortho, |a| !a.cam.mode_2d);
@@ -675,9 +676,9 @@ impl EditorApp {
         let display = f.choice(
             "",
             |_| (1..=8).map(|i| format!("Display {i}")).collect(),
-            |a| a.scene_view.game_display.clamp(0, 7),
+            |a| a.views.scene_view.game_display.clamp(0, 7),
             move |a, i| {
-                a.scene_view.game_display = i;
+                a.views.scene_view.game_display = i;
                 save(a);
             },
         );
@@ -685,15 +686,15 @@ impl EditorApp {
         display.set_tooltip("The display whose cameras the Game view shows (Camera.targetDisplay)");
         f.choice(
             "",
-            |a| a.scene_view.game_sizes.iter().map(|s| s.name.clone()).collect(),
-            |a| a.scene_view.game_size_index.clamp(0, (a.scene_view.game_sizes.len() as i32 - 1).max(0)),
+            |a| a.views.scene_view.game_sizes.iter().map(|s| s.name.clone()).collect(),
+            |a| a.views.scene_view.game_size_index.clamp(0, (a.views.scene_view.game_sizes.len() as i32 - 1).max(0)),
             move |a, i| {
-                a.scene_view.game_size_index = i;
+                a.views.scene_view.game_size_index = i;
                 save(a);
             },
         )
         .set_style("width", "170px");
-        let plus = f.btn("+", |a| a.views_uitk.game_custom_row = !a.views_uitk.game_custom_row, "vt-icon");
+        let plus = f.btn("+", |a| a.views.views_uitk.game_custom_row = !a.views.views_uitk.game_custom_row, "vt-icon");
         plus.set_tooltip("Custom sizes");
         // The range follows the window: from the scale that fits the picture in it up to a few times that.
         let scale = f.range(
@@ -702,13 +703,13 @@ impl EditorApp {
             5.0,
             |a| a.game_view_scale(),
             move |a, v| {
-                a.scene_view.game_scale = v;
+                a.views.scene_view.game_scale = v;
                 save(a);
             },
             false,
         );
         f.on_sync(move |a| {
-            let (lo, hi) = (a.scene_view.game_fit_scale, a.scene_view.game_max_scale);
+            let (lo, hi) = (a.views.scene_view.game_fit_scale, a.views.scene_view.game_max_scale);
             if lo != scale.low_value() || hi != scale.high_value() {
                 scale.set_range(lo, hi);
             }
@@ -724,7 +725,7 @@ impl EditorApp {
         scale.register_callback_ex(EventType::PointerDown, true, move |e| {
             if e.click_count == 2 {
                 q.push(move |a: &mut EditorApp| {
-                    a.scene_view.game_scale = 0.0;
+                    a.views.scene_view.game_scale = 0.0;
                     save(a);
                 });
             }
@@ -743,23 +744,23 @@ impl EditorApp {
             );
         };
         flag(f, "Maximize On Play", |a| &mut a.maximize_on_play);
-        flag(f, "Mute Audio", |a| &mut a.scene_view.mute_audio);
-        flag(f, "Stats", |a| &mut a.scene_view.show_stats);
-        flag(f, "Gizmos", |a| &mut a.scene_view.game_gizmos);
-        flag(f, "Render", |a| &mut a.scene_view.game_render);
+        flag(f, "Mute Audio", |a| &mut a.views.scene_view.mute_audio);
+        flag(f, "Stats", |a| &mut a.views.scene_view.show_stats);
+        flag(f, "Gizmos", |a| &mut a.views.scene_view.game_gizmos);
+        flag(f, "Render", |a| &mut a.views.scene_view.game_render);
         f.end();
 
         // Custom sizes: add one, or remove the selected custom size.
         let custom = f.begin_row("vt-row");
-        f.show_if(custom, |a| a.views_uitk.game_custom_row);
+        f.show_if(custom, |a| a.views.views_uitk.game_custom_row);
         f.text("Custom size", "ed-cell ed-cell--dim");
-        f.int_at("", |a| &mut a.scene_view.custom_game_w, -100000, 100000).add_class("vt-num");
+        f.int_at("", |a| &mut a.views.scene_view.custom_game_w, -100000, 100000).add_class("vt-num");
         f.text("x", "ed-cell");
-        f.int_at("", |a| &mut a.scene_view.custom_game_h, -100000, 100000).add_class("vt-num");
+        f.int_at("", |a| &mut a.views.scene_view.custom_game_h, -100000, 100000).add_class("vt-num");
         f.btn(
             "Add",
             move |a| {
-                let sv = &mut a.scene_view;
+                let sv = &mut a.views.scene_view;
                 let (w, h) = (sv.custom_game_w, sv.custom_game_h);
                 if w <= 0 || h <= 0 {
                     return;
@@ -773,7 +774,7 @@ impl EditorApp {
         let remove = f.btn(
             "Remove Selected",
             move |a| {
-                let sv = &mut a.scene_view;
+                let sv = &mut a.views.scene_view;
                 if sv.game_size_index < sv.builtin_game_sizes
                     || sv.game_sizes.try_remove(sv.game_size_index as usize).is_none()
                 {
@@ -786,7 +787,7 @@ impl EditorApp {
             },
             "",
         );
-        f.enable_if(remove, |a| a.scene_view.game_size_index >= a.scene_view.builtin_game_sizes);
+        f.enable_if(remove, |a| a.views.scene_view.game_size_index >= a.views.scene_view.builtin_game_sizes);
         f.end();
         f.end();
     }
@@ -794,19 +795,19 @@ impl EditorApp {
     /// Automation: "snap-menu" (the Snap popup at the mouse), `"game-size:<name>"`, "game-stats" (Statistics on).
     pub fn views_test_command(&mut self, c: &str) -> bool {
         if c == "snap-menu" {
-            self.views_uitk.snap_menu_request = true;
+            self.views.views_uitk.snap_menu_request = true;
             return true;
         }
         if c == "game-stats" {
-            self.scene_view.show_stats = true;
+            self.views.scene_view.show_stats = true;
             return true;
         }
         if let Some(name) = c.strip_prefix("game-size:") {
-            if self.scene_view.game_sizes.is_empty() {
+            if self.views.scene_view.game_sizes.is_empty() {
                 self.load_game_view_settings();
             }
-            if let Some(i) = self.scene_view.game_sizes.iter().position(|s| s.name == name) {
-                self.scene_view.game_size_index = i as i32;
+            if let Some(i) = self.views.scene_view.game_sizes.iter().position(|s| s.name == name) {
+                self.views.scene_view.game_size_index = i as i32;
             }
             return true;
         }

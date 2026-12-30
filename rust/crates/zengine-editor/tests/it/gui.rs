@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use zengine_editor::gui::{self, flags, key};
+use zengine_editor::gui::{self, Key, flags};
 use zengine_editor::host::UiHost;
 use zengine_math::Vec2;
 use zengine_ui::uitk::{Button, EventType};
@@ -144,7 +144,7 @@ fn items_keep_the_mouse_and_double_clicks_count() {
 #[test]
 fn keys_modifiers_text_and_repeat() {
     gui::reset();
-    gui::add_key_event(key::CONTROL, true);
+    gui::add_key_event(Key::Control, true);
     gui::add_key_event(gui::letter('S'), true);
     gui::add_input_character('x' as u32);
     gui::new_frame(0.1, SCREEN);
@@ -163,9 +163,9 @@ fn keys_modifiers_text_and_repeat() {
     // Losing the focus releases every key.
     gui::add_focus_event(false);
     gui::new_frame(0.1, SCREEN);
-    assert!(!gui::is_key_down(key::CONTROL));
+    assert!(!gui::is_key_down(Key::Control));
     assert_eq!(gui::key_name(gui::function(5)), "F5");
-    assert_eq!(gui::key_name(key::LEFT), "LeftArrow");
+    assert_eq!(gui::key_name(Key::Left), "LeftArrow");
 }
 
 #[test]
@@ -282,9 +282,9 @@ fn hosted_panel_receives_clicks_and_text() {
     draw(&mut host);
     assert!(gui::want_text_input());
     assert_eq!(field.input().text(), "hey");
-    gui::add_key_event(key::ENTER, true);
+    gui::add_key_event(Key::Enter, true);
     draw(&mut host);
-    gui::add_key_event(key::ENTER, false);
+    gui::add_key_event(Key::Enter, false);
     draw(&mut host);
     assert_eq!(field.value(), "hey");
     assert!(changes.get() >= 1);

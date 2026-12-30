@@ -6,13 +6,13 @@
 pub mod editor_scripting;
 pub mod script_fields;
 
-use zengine_editor_core::hooks::ScriptingHooks;
+use zengine_editor_core::hooks::ScriptingExtensions;
 
-/// Builds the [`ScriptingHooks`] table for `zengine-editor-core`.
-pub fn hooks() -> ScriptingHooks {
-    ScriptingHooks {
+/// Builds the [`ScriptingExtensions`] table for `zengine-editor-core`.
+pub fn extensions() -> ScriptingExtensions {
+    ScriptingExtensions {
         install_editor_hooks: editor_scripting::install_editor_hooks,
-        sync_service_mirror: editor_scripting::sync_service_mirror,
+        shutdown_windows: editor_scripting::shutdown_windows,
         script_call: editor_scripting::script_call,
         refresh_script_menus: editor_scripting::refresh_script_menus,
         invoke_script_menu: editor_scripting::invoke_script_menu,

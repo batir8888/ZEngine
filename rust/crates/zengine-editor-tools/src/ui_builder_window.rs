@@ -757,7 +757,7 @@ impl UiBuilderExt for EditorApp {
     }
 
     fn draw_ui_builder_content(&mut self) {
-        let ub = ub(&mut self.ui_builder_window);
+        let ub = ub(&mut self.tools.ui_builder_window);
         if ub.borrow().doc.is_none() {
             self.toolkit_panel(
                 "UI Builder Empty",
@@ -780,7 +780,7 @@ impl UiBuilderExt for EditorApp {
             );
             return;
         }
-        let host = self.ui_builder_window.host.get_or_insert_with(|| build_builder(&ub));
+        let host = self.tools.ui_builder_window.host.get_or_insert_with(|| build_builder(&ub));
         let root = host.root();
         let (Some(file), Some(hier), Some(canvas), Some(insp)) = (
             root.q_as::<Label>("file", ""),
@@ -855,7 +855,7 @@ impl UiBuilderExt for EditorApp {
         }
 
         // Inspector of the selected node.
-        let host = self.ui_builder_window.host.as_mut().expect("builder host");
+        let host = self.tools.ui_builder_window.host.as_mut().expect("builder host");
         let editing = host.panel().focused().is_some_and(|f| insp.is_ancestor_of(f));
         let rebuild = ub.borrow().rebuild_inspector && !editing;
         if rebuild {
@@ -889,15 +889,15 @@ impl UiBuilderExt for EditorApp {
             st.uss_path = uitk::resolve_asset_path(uxml_path, src);
             st.uss_text = read_text_file(self.db().absolute_path(&st.uss_path)).unwrap_or_default();
         }
-        *ub(&mut self.ui_builder_window).borrow_mut() = st;
+        *ub(&mut self.tools.ui_builder_window).borrow_mut() = st;
         self.show.ui_builder = true;
-        self.ui_builder_window.host = None; // rebuild the window for the new document
+        self.tools.ui_builder_window.host = None; // rebuild the window for the new document
     }
 
     /// Writes the document (and the edited style sheet) back to the project.
     fn save_ui_builder(&mut self) {
         let (path, text, uss) = {
-            let ub = ub(&mut self.ui_builder_window);
+            let ub = ub(&mut self.tools.ui_builder_window);
             let u = ub.borrow();
             if u.doc.is_none() {
                 return;
@@ -910,7 +910,7 @@ impl UiBuilderExt for EditorApp {
             ok &= write_text_file(self.db().absolute_path(&p), &t).is_ok();
         }
         if ok {
-            let ub = ub(&mut self.ui_builder_window);
+            let ub = ub(&mut self.tools.ui_builder_window);
             let mut u = ub.borrow_mut();
             u.dirty = false;
             u.uss_dirty = false;
@@ -925,7 +925,7 @@ impl UiBuilderExt for EditorApp {
     /// "Apply Style Sheet": writes the edited sheet and refreshes the preview.
     fn apply_ui_builder_style_sheet(&mut self) {
         let (p, t) = {
-            let ub = ub(&mut self.ui_builder_window);
+            let ub = ub(&mut self.tools.ui_builder_window);
             let u = ub.borrow();
             (u.uss_path.clone(), u.uss_text.clone())
         };
@@ -933,7 +933,7 @@ impl UiBuilderExt for EditorApp {
             return;
         }
         let _ = write_text_file(self.db().absolute_path(&p), &t);
-        let ub = ub(&mut self.ui_builder_window);
+        let ub = ub(&mut self.tools.ui_builder_window);
         let mut u = ub.borrow_mut();
         u.uss_dirty = false;
         u.rebuild_preview = true;
@@ -946,7 +946,7 @@ impl UiBuilderExt for EditorApp {
             self.open_ui_builder(p);
             return true;
         }
-        let ub = ub(&mut self.ui_builder_window);
+        let ub = ub(&mut self.tools.ui_builder_window);
         if ub.borrow().doc.is_none() {
             return false;
         }

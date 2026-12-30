@@ -11,11 +11,11 @@ pub mod timeline_uitk;
 pub mod timeline_window;
 pub mod vfx_graph_window;
 
-use zengine_editor_core::hooks::GraphHooks;
+use zengine_editor_core::hooks::GraphExtensions;
 
-/// Builds the [`GraphHooks`] table for `zengine-editor-core`.
-pub fn hooks() -> GraphHooks {
-    GraphHooks {
+/// Builds the [`GraphExtensions`] table for `zengine-editor-core`.
+pub fn extensions() -> GraphExtensions {
+    GraphExtensions {
         open_clip_in_editor: animation_editor::open_clip_in_editor,
         open_controller_in_editor: animation_editor::open_controller_in_editor,
         animation_automation: animation_editor::animation_automation,

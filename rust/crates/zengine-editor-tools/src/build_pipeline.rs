@@ -1469,7 +1469,7 @@ impl BuildPipelineExt for EditorApp {
         }
         // "Build And Run" starts the game (a build for another OS does not run here; a web build opens in the
         // browser through the editor's web server).
-        self.build_pipeline.last_build_exe = if web {
+        self.tools.build_pipeline.last_build_exe = if web {
             web_out.join("index.html")
         } else if target == Target::host() {
             out_dir.join(&exe_name)
@@ -1508,7 +1508,7 @@ impl BuildPipelineExt for EditorApp {
     /// Starts the last build: its executable, or a web build's page, served by the editor (see
     /// [`crate::web_server`]), in the default browser. False when there is none to run on this machine.
     fn run_last_build(&mut self) -> bool {
-        let exe = self.build_pipeline.last_build_exe.clone();
+        let exe = self.tools.build_pipeline.last_build_exe.clone();
         if exe.as_os_str().is_empty() {
             return false;
         }
@@ -1544,9 +1544,9 @@ impl BuildPipelineExt for EditorApp {
             lib.join("LastBuildReport.json"),
             &zengine_editor_core::json_dump(&report.to_json(), 2),
         );
-        self.build_pipeline.last_build = report;
-        self.build_pipeline.last_build_loaded = true;
-        let r = &self.build_pipeline.last_build;
+        self.tools.build_pipeline.last_build = report;
+        self.tools.build_pipeline.last_build_loaded = true;
+        let r = &self.tools.build_pipeline.last_build;
         if !r.success {
             return (false, r.error.clone());
         }
@@ -1565,7 +1565,7 @@ impl BuildPipelineExt for EditorApp {
 
     /// Build Profiles' Build / Build And Run: builds into the output folder of the active profile at the next frame.
     fn request_build(&mut self, run: bool) {
-        self.build_pipeline.requested = Some(Box::new(move |a: &mut EditorApp| {
+        self.tools.build_pipeline.requested = Some(Box::new(move |a: &mut EditorApp| {
             let out = {
                 let s = a.engine.settings();
                 let profile = s.effective_build_profile(None).expect("default profile");
@@ -1585,14 +1585,14 @@ impl BuildPipelineExt for EditorApp {
 
     /// Runs the build [`EditorApp::request_build`] asked for (called before a frame starts).
     fn run_requested_build(&mut self) {
-        if let Some(build) = self.build_pipeline.requested.take() {
+        if let Some(build) = self.tools.build_pipeline.requested.take() {
             build(self);
         }
     }
 
     /// The Build Player dialog's Build button: builds at the next frame.
     fn request_build_from_dialog(&mut self) {
-        self.build_pipeline.requested = Some(Box::new(|a: &mut EditorApp| a.build_from_dialog()));
+        self.tools.build_pipeline.requested = Some(Box::new(|a: &mut EditorApp| a.build_from_dialog()));
     }
 
     /// Builds into `path_buf` and shows the result in the Build Player dialog.

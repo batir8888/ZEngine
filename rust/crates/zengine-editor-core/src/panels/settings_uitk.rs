@@ -598,7 +598,8 @@ impl EditorApp {
     /// whose guiHandler builds its UI in an immediate-mode block.
     fn script_settings_pages(&mut self, f: &mut Form<EditorApp>, pages: &Pages, scope: i64) {
         let list = move |a: &EditorApp| -> Vec<(String, i64)> {
-            a.editor_scripting
+            a.workspace
+                .editor_scripting
                 .script_settings
                 .as_array()
                 .map(|v| {
@@ -2121,20 +2122,20 @@ impl EditorApp {
         f.number(
             "Samples per probe",
             true,
-            |a| a.lighting_window.settings.probe_samples as f64,
-            |a, v| a.lighting_window.settings.probe_samples = v.clamp(16.0, 65536.0) as u32,
+            |a| a.views.lighting_window.settings.probe_samples as f64,
+            |a, v| a.views.lighting_window.settings.probe_samples = v.clamp(16.0, 65536.0) as u32,
         );
         f.number(
             "Samples per texel",
             true,
-            |a| a.lighting_window.settings.lightmap_samples as f64,
-            |a, v| a.lighting_window.settings.lightmap_samples = v.clamp(16.0, 65536.0) as u32,
+            |a| a.views.lighting_window.settings.lightmap_samples as f64,
+            |a, v| a.views.lighting_window.settings.lightmap_samples = v.clamp(16.0, 65536.0) as u32,
         );
         f.number(
             "Bounces",
             true,
-            |a| a.lighting_window.settings.bounces as f64,
-            |a, v| a.lighting_window.settings.bounces = v.clamp(0.0, 8.0) as u32,
+            |a| a.views.lighting_window.settings.bounces as f64,
+            |a, v| a.views.lighting_window.settings.bounces = v.clamp(0.0, 8.0) as u32,
         );
         // Bright specks a few rays hit (the ceiling right above a lamp) stay out of the probes, and their light with
         // them; 0 (the default) keeps all of it.
@@ -2142,50 +2143,50 @@ impl EditorApp {
             "Max bounced light",
             false,
             |a| {
-                let m = a.lighting_window.settings.max_bounced;
+                let m = a.views.lighting_window.settings.max_bounced;
                 if m.is_finite() { m as f64 } else { 0.0 }
             },
-            |a, v| a.lighting_window.settings.max_bounced = if v > 0.0 { v as f32 } else { f32::INFINITY },
+            |a, v| a.views.lighting_window.settings.max_bounced = if v > 0.0 { v as f32 } else { f32::INFINITY },
         );
         f.number(
             "Lightmap texels per unit",
             false,
-            |a| a.lighting_window.settings.texels_per_unit as f64,
-            |a, v| a.lighting_window.settings.texels_per_unit = v.clamp(0.25, 256.0) as f32,
+            |a| a.views.lighting_window.settings.texels_per_unit as f64,
+            |a, v| a.views.lighting_window.settings.texels_per_unit = v.clamp(0.25, 256.0) as f32,
         );
         f.choice(
             "Max lightmap size",
             |_| ["256", "512", "1024", "2048", "4096"].map(String::from).to_vec(),
-            |a| (a.lighting_window.settings.max_lightmap_size.max(256).ilog2() as i32 - 8).clamp(0, 4),
-            |a, i| a.lighting_window.settings.max_lightmap_size = 256 << i.clamp(0, 4),
+            |a| (a.views.lighting_window.settings.max_lightmap_size.max(256).ilog2() as i32 - 8).clamp(0, 4),
+            |a, i| a.views.lighting_window.settings.max_lightmap_size = 256 << i.clamp(0, 4),
         );
         f.progress(
-            |a| a.lighting_window.job.as_ref().map_or(0.0, |j| j.progress()),
+            |a| a.views.lighting_window.job.as_ref().map_or(0.0, |j| j.progress()),
             Some(Box::new(|a: &mut EditorApp| a.lighting_bake_status())),
         );
         f.begin_row("");
         let generate = f.btn("Generate Lighting", |a| a.generate_lighting(), "");
-        f.enable_if(generate, |a| a.lighting_window.job.as_ref().is_none_or(|j| !j.is_running()));
+        f.enable_if(generate, |a| a.views.lighting_window.job.as_ref().is_none_or(|j| !j.is_running()));
         let cancel = f.btn(
             "Cancel",
             |a| {
-                if let Some(j) = a.lighting_window.job.as_ref() {
+                if let Some(j) = a.views.lighting_window.job.as_ref() {
                     j.cancel();
                 }
             },
             "",
         );
-        f.enable_if(cancel, |a| a.lighting_window.job.as_ref().is_some_and(|j| j.is_running()));
+        f.enable_if(cancel, |a| a.views.lighting_window.job.as_ref().is_some_and(|j| j.is_running()));
         let resume = f.btn(
             "Resume",
             |a| {
-                if let Some(j) = a.lighting_window.job.as_mut() {
+                if let Some(j) = a.views.lighting_window.job.as_mut() {
                     j.resume();
                 }
             },
             "",
         );
-        f.enable_if(resume, |a| a.lighting_window.job.as_ref().is_some_and(|j| !j.is_running() && !j.is_done()));
+        f.enable_if(resume, |a| a.views.lighting_window.job.as_ref().is_some_and(|j| !j.is_running() && !j.is_done()));
         let clear = f.btn("Clear Baked Data", |a| a.clear_baked_lighting(), "");
         f.enable_if(clear, |a| !a.scene().settings.lighting_data.is_empty());
         f.end();

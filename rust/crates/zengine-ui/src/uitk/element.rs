@@ -486,10 +486,13 @@ pub(crate) fn try_with_node<R>(id: u32, f: impl FnOnce(&Node) -> R) -> Option<R>
     if id == 0 {
         return None;
     }
-    REGISTRY.with(|r| {
-        let r = r.borrow();
-        Some(f(r.get_ref(id)?))
-    })
+    REGISTRY
+        .try_with(|r| {
+            let r = r.borrow();
+            Some(f(r.get_ref(id)?))
+        })
+        .ok()
+        .flatten()
 }
 
 /// Runs `f` on a direct `&Node` borrow from the slab, panicking if destroyed.
@@ -503,7 +506,7 @@ pub(crate) fn try_node(id: u32) -> Option<Rc<Node>> {
     if id == 0 {
         return None;
     }
-    REGISTRY.with(|r| r.borrow().get_rc(id))
+    REGISTRY.try_with(|r| r.borrow().get_rc(id)).ok().flatten()
 }
 
 #[inline]
@@ -534,7 +537,7 @@ fn destroy(id: u32) {
 /// Collects and removes `id` and all its descendants from `REGISTRY` in a single batch.
 fn collect_and_remove_subtree(root_id: u32, dropped: &mut Vec<Rc<Node>>) {
     let mut stack = vec![root_id];
-    REGISTRY.with(|r| {
+    let _ = REGISTRY.try_with(|r| {
         let mut r = r.borrow_mut();
         while let Some(id) = stack.pop() {
             let Some(node) = r.remove(id) else { continue };

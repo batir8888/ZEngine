@@ -449,8 +449,8 @@ impl UiDebuggerExt for EditorApp {
     }
 
     fn draw_ui_toolkit_debugger_content(&mut self) {
-        let dbg = dbg_state(&mut self.ui_debugger_window);
-        let host = self.ui_debugger_window.host.get_or_insert_with(|| build_debugger(&dbg));
+        let dbg = dbg_state(&mut self.tools.ui_debugger_window);
+        let host = self.tools.ui_debugger_window.host.get_or_insert_with(|| build_debugger(&dbg));
         let root = host.root();
         let (Some(panels), Some(tree), Some(details)) = (
             root.q_as::<DropdownField>("panels", ""),

@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use serde_json::json;
 use zengine_editor::app::{Args, EditorApp};
-use zengine_editor::gui::{self, key};
+use zengine_editor::gui::{self, Key};
 use zengine_editor::menu;
 use zengine_editor::shortcuts::{KeyCombo, ScriptMenuItem, key_name};
 use zengine_editor::undo::UndoStack;
@@ -17,21 +17,20 @@ fn key_combos_parse_and_print() {
     assert_eq!(k.to_text(), "Ctrl+Shift+S");
     assert_eq!(KeyCombo::parse("ctrl+alt+p").to_text(), "Ctrl+Alt+P");
     assert_eq!(KeyCombo::parse("F5").key, gui::function(5));
-    assert_eq!(KeyCombo::parse("Del").key, key::DELETE);
-    assert_eq!(KeyCombo::parse("Esc").key, key::ESCAPE);
+    assert_eq!(KeyCombo::parse("Del").key, Key::Delete);
+    assert_eq!(KeyCombo::parse("Esc").key, Key::Escape);
     assert_eq!(KeyCombo::parse("Ctrl+Space").to_text(), "Ctrl+Space");
     assert_eq!(KeyCombo::parse("%#t"), KeyCombo::default(), "single-part Unity syntax is not a combo");
     assert_eq!(KeyCombo::parse("%+#+T"), KeyCombo::new(gui::letter('T'), true, true, false));
     assert_eq!(KeyCombo::parse("Ctrl+1").to_text(), "Ctrl+1");
     assert!(KeyCombo::parse("").is_empty() && KeyCombo::default().to_text().is_empty());
-    assert_eq!(key_name(key::GRAVE), "Backquote");
-    assert_eq!(key_name(0x5B), "");
+    assert_eq!(key_name(Key::Grave), "Backquote");
+    assert_eq!(key_name(Key::SuperLeft), "");
 }
 
 fn app(dir: &std::path::Path) -> EditorApp {
     zengine_editor::platform::set_thread_user_data_dir(Some(dir.join("user")));
-    zengine_editor::register_panels();
-    let mut a = EditorApp::new(Args::default());
+    let mut a = zengine_editor::new_app(Args::default());
     a.ephemeral = true;
     a.shortcuts.dir = Some(dir.join("Shortcuts"));
     a.register_commands();

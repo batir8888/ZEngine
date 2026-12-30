@@ -15,8 +15,7 @@ use zengine_editor::host::{self, UiHost};
 use zengine_editor::imtk::ui;
 use zengine_editor::menu;
 use zengine_editor::panels::editor_scripting::{
-    self, CanvasInput, HandleDraw, RecordingCanvas, editor_service, parse_menu_shortcut, script_progress,
-    script_window_root,
+    self, CanvasInput, HandleDraw, RecordingCanvas, editor_service, parse_menu_shortcut, script_window_root,
 };
 use zengine_editor::panels::script_ide::{
     SolutionFormat, parse_solution_format, rider_args, solution_for, solution_format_name, vs_code_args,
@@ -35,8 +34,7 @@ fn open_app(dir: &Path, exe_dir: Option<&Path>) -> (EditorApp, PathBuf) {
     if !root.exists() {
         assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
     }
-    zengine_editor::register_panels();
-    let mut app = EditorApp::new(Args::default());
+    let mut app = zengine_editor::new_app(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.join("Shortcuts"));
     if let Some(e) = exe_dir {
@@ -71,9 +69,9 @@ fn find_text(root: Element, text: &str) -> bool {
     found
 }
 
-fn service(s: &str, a1: &str, a2: &str, f: f32) -> (bool, f32, String) {
+fn service(app: &EditorApp, s: &str, a1: &str, a2: &str, f: f32) -> (bool, f32, String) {
     let (mut r, mut out) = (f, String::new());
-    let ok = editor_service(s, a1, a2, f, &mut r, &mut out);
+    let ok = editor_service(&app.service_bridge, s, a1, a2, f, &mut r, &mut out);
     (ok, r, out)
 }
 
@@ -83,7 +81,7 @@ fn menu_item_shortcuts_parse() {
     assert_eq!(k, KeyCombo::new(gui::letter('K'), true, true, false));
     assert_eq!(k.to_text(), "Ctrl+Shift+K");
     assert_eq!(parse_menu_shortcut("^&F5").to_text(), "Ctrl+Alt+F5");
-    assert_eq!(parse_menu_shortcut("_DEL").key, gui::key::DELETE);
+    assert_eq!(parse_menu_shortcut("_DEL").key, gui::Key::Delete);
     assert_eq!(parse_menu_shortcut("#pgdn").to_text(), "Shift+PageDown");
     assert_eq!(parse_menu_shortcut("&3").to_text(), "Alt+3");
     assert!(parse_menu_shortcut("%#").is_empty());
@@ -119,8 +117,8 @@ fn ide_command_lines() {
 fn gizmo_settings_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, root) = open_app(dir.path(), None);
-    app.editor_scripting.gizmo_cats.lights = false;
-    app.editor_scripting.gizmo_cats.hidden_scripts.insert("Beacon".into());
+    app.workspace.editor_scripting.gizmo_cats.lights = false;
+    app.workspace.editor_scripting.gizmo_cats.hidden_scripts.insert("Beacon".into());
     app.snap.move_ = 0.5;
     app.snap.grid = true;
     app.scene_fx.fog = false;
@@ -162,7 +160,8 @@ fn gizmo_settings_round_trip() {
     assert_eq!(text, expected);
     app.load_gizmo_settings();
     assert!(
-        !app.editor_scripting.gizmo_cats.lights && app.editor_scripting.gizmo_cats.hidden_scripts.contains("Beacon")
+        !app.workspace.editor_scripting.gizmo_cats.lights
+            && app.workspace.editor_scripting.gizmo_cats.hidden_scripts.contains("Beacon")
     );
     assert!(app.snap.grid && app.snap.move_ == 0.5 && !app.scene_fx.fog && app.layer_hidden == 5 && app.handle_center);
     // The Gizmos menu.
@@ -180,26 +179,26 @@ fn editor_services_without_scripts() {
     frames(&mut app, 1);
     let (a, b) = (app.create_object("A", None), app.create_object("B", None));
     frames(&mut app, 1);
-    app.sync_service_mirror();
-    // Selection: the mirror answers at once, the editor follows at the next safe point.
-    assert!(service("editor.selection.set", &format!("{a},999999,{b}"), "", 0.0).0);
-    assert_eq!(service("editor.selection.active", "", "", 0.0).2, a.to_string());
-    assert_eq!(service("editor.selection.all", "", "", 0.0).2, format!("{a},{b}"));
+    app.sync_service_bridge();
+    // Selection: the service bridge answers at once, the editor follows at the next safe point.
+    assert!(service(&app, "editor.selection.set", &format!("{a},999999,{b}"), "", 0.0).0);
+    assert_eq!(service(&app, "editor.selection.active", "", "", 0.0).2, a.to_string());
+    assert_eq!(service(&app, "editor.selection.all", "", "", 0.0).2, format!("{a},{b}"));
     app.run_deferred();
     assert_eq!(app.selected_objects(), vec![a, b]);
     // Tools.
-    service("editor.tool.set", "MyTool", "", 0.0);
-    assert_eq!(service("editor.tool.get", "", "", 0.0).2, "MyTool");
+    service(&app, "editor.tool.set", "MyTool", "", 0.0);
+    assert_eq!(service(&app, "editor.tool.get", "", "", 0.0).2, "MyTool");
     app.run_deferred();
     assert_eq!((app.tool, app.custom_tool.as_str()), (Tool::Custom, "MyTool"));
-    service("editor.tool.set", "", "", 0.0);
+    service(&app, "editor.tool.set", "", "", 0.0);
     app.run_deferred();
     assert_eq!(app.tool, Tool::Move);
     // Undo, status, play requests, exit.
-    service("editor.undo.record", "Nudge", "", 0.0);
-    service("editor.status", "Hello", "", 0.0);
-    service("editor.play.enter", "", "", 0.0);
-    service("editor.exit", "", "", 4.0);
+    service(&app, "editor.undo.record", "Nudge", "", 0.0);
+    service(&app, "editor.status", "Hello", "", 0.0);
+    service(&app, "editor.play.enter", "", "", 0.0);
+    service(&app, "editor.exit", "", "", 4.0);
     app.run_deferred();
     assert!(app.changed_this_frame && app.change_label == "Nudge" && app.status == "Hello");
     assert_eq!(app.pending_play, 1);
@@ -208,34 +207,33 @@ fn editor_services_without_scripts() {
     app.exit_requested = false;
     app.exit_code = -1;
     // Progress, dialogs (answered by themselves without a window), play state.
-    service("editor.progress", "Work: half", "", 0.5);
-    assert_eq!(script_progress(), (0.5, "Work: half".to_string()));
-    service("editor.progress", "", "", -1.0);
-    assert!(script_progress().0 < 0.0);
-    assert_eq!(service("editor.dialog", "Q", "Go?\x1fYes\x1fNo\x1f", 0.0).1, 0.0);
-    assert_eq!(service("editor.play.isPaused", "", "", 0.0).1, 0.0);
-    assert!(service("editor.time", "", "", 0.0).1 >= 0.0);
+    service(&app, "editor.progress", "Work: half", "", 0.5);
+    assert_eq!(app.script_progress(), (0.5, "Work: half".to_string()));
+    service(&app, "editor.progress", "", "", -1.0);
+    assert!(app.script_progress().0 < 0.0);
+    assert_eq!(service(&app, "editor.dialog", "Q", "Go?\x1fYes\x1fNo\x1f", 0.0).1, 0.0);
+    assert_eq!(service(&app, "editor.play.isPaused", "", "", 0.0).1, 0.0);
+    assert!(service(&app, "editor.time", "", "", 0.0).1 >= 0.0);
     // Assets.
-    let (_, _, guid) = service("editor.assets.createFolder", "Assets", "Made", 0.0);
+    let (_, _, guid) = service(&app, "editor.assets.createFolder", "Assets", "Made", 0.0);
     assert!(!guid.is_empty());
-    assert_eq!(service("editor.assets.pathOf", &guid, "", 0.0).2, "Assets/Made");
-    assert_eq!(service("editor.assets.guidOf", "Assets/Made", "", 0.0).2, guid);
-    assert_eq!(service("editor.assets.isFolder", "Assets/Made", "", 0.0).1, 1.0);
-    assert_eq!(service("editor.assets.isFolder", "Assets/Nope", "", 0.0).1, 0.0);
+    assert_eq!(service(&app, "editor.assets.pathOf", &guid, "", 0.0).2, "Assets/Made");
+    assert_eq!(service(&app, "editor.assets.guidOf", "Assets/Made", "", 0.0).2, guid);
+    assert_eq!(service(&app, "editor.assets.isFolder", "Assets/Made", "", 0.0).1, 1.0);
+    assert_eq!(service(&app, "editor.assets.isFolder", "Assets/Nope", "", 0.0).1, 0.0);
     zengine_core::files::write_text_file(app.db().absolute_path("Assets/Made/Hero Data.txt"), "x").unwrap();
-    service("editor.assets.refresh", "", "", 0.0);
-    let found = service("editor.assets.find", "hero", "Assets/Made", 0.0).2;
-    let hero = service("editor.assets.guidOf", "Assets/Made/Hero Data.txt", "", 0.0).2;
+    service(&app, "editor.assets.refresh", "", "", 0.0);
+    let found = service(&app, "editor.assets.find", "hero", "Assets/Made", 0.0).2;
+    let hero = service(&app, "editor.assets.guidOf", "Assets/Made/Hero Data.txt", "", 0.0).2;
     assert_eq!(found, format!("{hero}\n"));
-    assert_eq!(service("editor.assets.find", "t:Folder made", "", 0.0).2, format!("{guid}\n"));
-    assert!(service("editor.assets.find", "hero", "Assets/Other", 0.0).2.is_empty());
-    assert!(service("editor.assets.all", "", "", 0.0).2.contains("Assets/Made/Hero Data.txt\n"));
+    assert_eq!(service(&app, "editor.assets.find", "t:Folder made", "", 0.0).2, format!("{guid}\n"));
+    assert!(service(&app, "editor.assets.find", "hero", "Assets/Other", 0.0).2.is_empty());
+    assert!(service(&app, "editor.assets.all", "", "", 0.0).2.contains("Assets/Made/Hero Data.txt\n"));
     // Not an editor service.
-    assert!(!service("editor.nope", "", "", 0.0).0);
+    assert!(!service(&app, "editor.nope", "", "", 0.0).0);
     // Without scripts nothing runs and the batch needs a project.
     assert!(!app.has_managed_inspector("Anything"));
-    zengine_editor::register_panels();
-    let mut batch = EditorApp::new(Args::default());
+    let mut batch = zengine_editor::new_app(Args::default());
     assert_eq!(batch.run_execute_method_batch(Path::new("")), 2);
     app.shutdown();
 }
@@ -258,20 +256,20 @@ fn ui_builder_edits_and_saves_documents() {
     assert!(!app.ui_builder_test_command("ub-add:Label"), "no document yet");
     assert!(app.run_test_command(&format!("ub-open:{path}")));
     {
-        let ub_rc = zengine_editor::panels::ui_builder_window::ub(&mut app.ui_builder_window);
+        let ub_rc = zengine_editor::panels::ui_builder_window::ub(&mut app.tools.ui_builder_window);
         let ub = ub_rc.borrow();
         assert_eq!(ub.uss_path, "Assets/NewUIDocument.uss");
         assert!(ub.uss_text.contains("flex-grow"));
         assert_eq!(ub.element_paths().len(), 1);
     }
     frames(&mut app, 2);
-    assert!(app.ui_builder_window.host.is_some());
+    assert!(app.tools.ui_builder_window.host.is_some());
     for c in ["ub-select:0", "ub-add:Button", "ub-attr:name=ok", "ub-style:width=100px", "ub-style:height=20px"] {
         assert!(app.ui_builder_test_command(c), "{c}");
     }
     assert!(app.ui_builder_test_command("ub-style:width=120px"));
     {
-        let ub_rc = zengine_editor::panels::ui_builder_window::ub(&mut app.ui_builder_window);
+        let ub_rc = zengine_editor::panels::ui_builder_window::ub(&mut app.tools.ui_builder_window);
         let ub = ub_rc.borrow();
         assert_eq!(ub.selected, vec![1, 0]);
         let n = ub.selected_node().unwrap();
@@ -282,7 +280,7 @@ fn ui_builder_edits_and_saves_documents() {
     }
     frames(&mut app, 3);
     // The preview shows the new button, outlined as the selection.
-    let host_root = app.ui_builder_window.host.as_ref().unwrap().root();
+    let host_root = app.tools.ui_builder_window.host.as_ref().unwrap().root();
     let canvas = host_root.q_name("canvas").unwrap();
     let button = canvas.q_name("ok").expect("preview button");
     assert_eq!(button.type_name(), "Button");
@@ -295,10 +293,10 @@ fn ui_builder_edits_and_saves_documents() {
     let text = std::fs::read_to_string(root.join("Assets/NewUIDocument.uxml")).unwrap();
     assert!(text.contains("<ui:Button text=\"Button\" name=\"ok\" style=\"width: 120px; height: 20px;\" />"), "{text}");
     assert!(text.contains("<ui:Style src=\"NewUIDocument.uss\" />"), "{text}");
-    assert!(!zengine_editor::panels::ui_builder_window::ub(&mut app.ui_builder_window).borrow().dirty);
+    assert!(!zengine_editor::panels::ui_builder_window::ub(&mut app.tools.ui_builder_window).borrow().dirty);
     // Undo restores the document before the last edit; deleting and duplicating work on the selection.
     {
-        let ub_rc = zengine_editor::panels::ui_builder_window::ub(&mut app.ui_builder_window);
+        let ub_rc = zengine_editor::panels::ui_builder_window::ub(&mut app.tools.ui_builder_window);
         let mut ub = ub_rc.borrow_mut();
         assert!(ub.can_undo());
         ub.undo();
@@ -342,18 +340,26 @@ fn toolkit_debugger_inspects_the_samples_window() {
     app.show.uitk_samples = true;
     app.show.uitk_debugger = true;
     frames(&mut app, 3);
-    let samples = app.ui_toolkit_windows.host.as_ref().expect("samples panel").root();
+    let samples = app.tools.ui_toolkit_windows.host.as_ref().expect("samples panel").root();
     let counter = samples.q_name("counter").expect("counter label");
     assert_eq!(counter.text(), "Clicked 0 times");
     let list = samples.q_as::<zengine_ui::uitk::ListView>("list", "").unwrap();
     assert_eq!(list.item_count(), 10000);
     // The Pick Element button toggles the pick mode of every panel.
-    let pick =
-        app.ui_debugger_window.host.as_ref().unwrap().root().q_as::<zengine_ui::uitk::Button>("pick", "").unwrap();
+    let pick = app
+        .tools
+        .ui_debugger_window
+        .host
+        .as_ref()
+        .unwrap()
+        .root()
+        .q_as::<zengine_ui::uitk::Button>("pick", "")
+        .unwrap();
     assert_eq!(pick.text(), "Pick Element");
-    let dbg = zengine_editor::panels::ui_debugger_window::dbg_state(&mut app.ui_debugger_window);
+    let dbg = zengine_editor::panels::ui_debugger_window::dbg_state(&mut app.tools.ui_debugger_window);
     // Choose the samples panel in the dropdown, as a user would.
     let dd = app
+        .tools
         .ui_debugger_window
         .host
         .as_ref()
@@ -366,7 +372,7 @@ fn toolkit_debugger_inspects_the_samples_window() {
     dbg.borrow_mut().selected = counter.handle();
     frames(&mut app, 2);
     assert_eq!(host::highlight(), counter.handle());
-    let details = app.ui_debugger_window.host.as_ref().unwrap().root().q_name("details").unwrap();
+    let details = app.tools.ui_debugger_window.host.as_ref().unwrap().root().q_name("details").unwrap();
     assert!(find_text(details, &zengine_editor::panels::ui_debugger_window::describe(counter)));
     assert!(
         find_text(details, "Layout") && find_text(details, "Computed style") && find_text(details, "Matched rules")
@@ -775,11 +781,12 @@ int offset;
     assert_eq!(log_count("folder Assets/Made valid=True"), 1);
     assert_eq!(log_count("dialog=True"), 1);
     assert_eq!(log_count("spin active=True"), 1);
-    assert_eq!(script_progress(), (0.5, "Work: half".to_string()));
+    assert_eq!(app.script_progress(), (0.5, "Work: half".to_string()));
     frames(&mut app, 2);
     assert_eq!((app.tool, app.custom_tool.as_str()), (Tool::Custom, "SpinTool"));
     app.refresh_custom_tools();
-    let spin = app.editor_scripting.custom_tools.iter().find(|t| t.type_name == "SpinTool").expect("SpinTool");
+    let spin =
+        app.workspace.editor_scripting.custom_tools.iter().find(|t| t.type_name == "SpinTool").expect("SpinTool");
     assert_eq!(spin.name, "Spin");
     assert!(app.custom_tool_available("SpinTool") && !app.custom_tool_available("Nope"));
     app.set_custom_tool("");
@@ -787,12 +794,12 @@ int offset;
     // The progress bar window shows while the script keeps it open.
     assert!(gui::find_window_by_name("##scriptprogress").is_some());
     let (mut r, mut out) = (0.0, String::new());
-    editor_service("editor.progress", "", "", -1.0, &mut r, &mut out);
+    editor_service(&app.service_bridge, "editor.progress", "", "", -1.0, &mut r, &mut out);
 
     // ---- EditorWindow: opened by a menu, drawn as a dock window, OnGUI building UI Toolkit elements
     app.choose_menu_item(&mut |a: &mut EditorApp| a.draw_script_top_menus(), "Tools/Open Window");
     frames(&mut app, 4);
-    let w = app.editor_scripting.script_windows.first().cloned().expect("script window");
+    let w = app.workspace.editor_scripting.script_windows.first().cloned().expect("script window");
     assert_eq!((w.title.as_str(), w.type_name.as_str()), ("My Win", "MyWindow"));
     assert!(gui::find_window_by_name(&w.window_name()).is_some());
     let wroot = script_window_root(w.id);
@@ -846,7 +853,7 @@ int offset;
         "{fields}"
     );
     assert!(app.changed_this_frame, "the button's changes are recorded for undo");
-    app.panels.inspector_state_cache.clear();
+    app.workspace.panels.inspector_state_cache.clear();
     pass(&mut app);
     assert!(shown_text(r, "Retire"), "ShowIf on a property, read from the edit-mode instance");
     // A [CustomEditor] drawing the default inspector honours the attributes too.
@@ -862,12 +869,12 @@ int offset;
     // ---- gizmos and scene handles
     let (beacon, bcomp) = add_script(&app, "Beacon", "Beacon", serde_json::json!({"radius": 3}));
     frames(&mut app, 2);
-    assert!(app.editor_scripting.gizmo_types.iter().any(|t| t == "Beacon"));
+    assert!(app.workspace.editor_scripting.gizmo_types.iter().any(|t| t == "Beacon"));
     assert_eq!(app.engine.gizmo_lines().len(), 96, "three 32-segment circles");
-    app.editor_scripting.gizmo_cats.hidden_scripts.insert("Beacon".into());
+    app.workspace.editor_scripting.gizmo_cats.hidden_scripts.insert("Beacon".into());
     app.update_script_gizmos();
     assert!(app.engine.gizmo_lines().is_empty());
-    app.editor_scripting.gizmo_cats.hidden_scripts.clear();
+    app.workspace.editor_scripting.gizmo_cats.hidden_scripts.clear();
     app.select(beacon);
     let mut canvas = RecordingCanvas {
         input: CanvasInput { mouse: Vec2::new(-100.0, -100.0), ..Default::default() },
@@ -883,7 +890,7 @@ int offset;
 
     // ---- [SettingsProvider] pages and [Shortcut] commands
     app.refresh_script_extras();
-    let pages = app.editor_scripting.script_settings.as_array().cloned().unwrap_or_default();
+    let pages = app.workspace.editor_scripting.script_settings.as_array().cloned().unwrap_or_default();
     assert!(pages.iter().any(|p| p["label"] == "My Game"), "{pages:?}");
     assert_eq!(app.shortcut_text("Scripts/My Tools/Spawn").as_deref(), Some("Ctrl+Alt+S"));
     assert!(app.run_command("Scripts/My Tools/Spawn"));
@@ -904,7 +911,7 @@ int offset;
     app.enter_play();
     assert!(app.engine.state() != zengine_engine::PlayState::Edit, "{}", app.engine.script_diagnostics());
     frames(&mut app, 40);
-    let worlds = app.entities_window.worlds.clone();
+    let worlds = app.tools.entities_window.worlds.clone();
     let world = worlds.iter().find(|w| w.name == "Default World").expect("the default world in the Hierarchy");
     assert_eq!(world.game_objects, 1, "{world:?}");
     let names: Vec<&str> = world.listed.iter().map(|e| e.2.as_str()).collect();
@@ -922,7 +929,7 @@ int offset;
     let e = app.entity_of_row(world.index, probe.0, probe.1);
     app.select_entity(e);
     frames(&mut app, 3);
-    let insp = app.entities_window.inspect.clone();
+    let insp = app.tools.entities_window.inspect.clone();
     assert_eq!(insp["exists"], serde_json::json!(true), "{insp}");
     let comps = insp["components"].as_array().unwrap();
     let comp = |ty: &str| comps.iter().find(|c| c["type"] == ty).unwrap_or_else(|| panic!("{ty}: {insp}")).clone();
@@ -937,25 +944,25 @@ int offset;
     // Selecting a GameObject drops the entity.
     app.select(spawner);
     frames(&mut app, 2);
-    assert!(app.entities_window.selected.is_none());
+    assert!(app.tools.entities_window.selected.is_none());
 
     // "t:Type" searches by component type: entities and GameObjects.
-    app.hierarchy_uitk.filter = "t:ProbeStunned".into();
+    app.workspace.hierarchy_uitk.filter = "t:ProbeStunned".into();
     frames(&mut app, 40);
-    let w = app.entities_window.worlds.iter().find(|w| w.name == "Default World").unwrap();
+    let w = app.tools.entities_window.worlds.iter().find(|w| w.name == "Default World").unwrap();
     assert_eq!(w.total, 3, "{w:?}");
     let hier = app.toolkit_host("Hierarchy").unwrap().root();
     assert!(shown_text(hier, "Probe 0") && !shown_text(hier, "Bare") && !shown_text(hier, "EcsSpawnerHost"));
-    app.hierarchy_uitk.filter = "t:EcsSpawner".into();
+    app.workspace.hierarchy_uitk.filter = "t:EcsSpawner".into();
     frames(&mut app, 40);
     let hier = app.toolkit_host("Hierarchy").unwrap().root();
     assert!(shown_text(hier, "EcsSpawnerHost") && !shown_text(hier, "Probe 0"));
-    app.hierarchy_uitk.filter.clear();
+    app.workspace.hierarchy_uitk.filter.clear();
 
     // The Systems window: groups and systems in update order, entity counts, timings, scheduling, queries.
     app.show.entity_systems = true;
     frames(&mut app, 40);
-    let systems = app.entities_window.systems.clone();
+    let systems = app.tools.entities_window.systems.clone();
     let at = |name: &str| systems.iter().position(|s| s.name == name).unwrap_or_else(|| panic!("{name}: {systems:?}"));
     let sim = at("SimulationSystemGroup");
     let mover = &systems[at("ProbeMoveSystem")];
@@ -973,18 +980,18 @@ int offset;
     let sys = app.toolkit_host("Systems").expect("Systems window").root();
     assert!(find_text(sys, "ProbeMoveSystem") && find_text(sys, "after ProbeSpawnSystem"));
     let ty = mover.type_name.clone();
-    app.entities_window.selected_system = ty.clone();
+    app.tools.entities_window.selected_system = ty.clone();
     frames(&mut app, 2);
     let sys = app.toolkit_host("Systems").unwrap().root();
     assert!(!texts_starting(sys, "All: RW LocalTransform").is_empty(), "the selected system's queries");
     // Turning a system off stops it.
     app.set_ecs_system_enabled(&ty, false);
     frames(&mut app, 40);
-    let mover = app.entities_window.systems.iter().find(|s| s.type_name == ty).unwrap().clone();
+    let mover = app.tools.entities_window.systems.iter().find(|s| s.type_name == ty).unwrap().clone();
     assert!(!mover.enabled && !mover.running, "{mover:?}");
     let ticks = |app: &mut EditorApp| {
         app.refresh_entity_inspector(true);
-        app.entities_window.inspect["components"]
+        app.tools.entities_window.inspect["components"]
             .as_array()
             .and_then(|c| c.iter().find(|c| c["type"] == "ProbeVelocity"))
             .and_then(|c| {
@@ -1002,7 +1009,7 @@ int offset;
 
     app.exit_play();
     frames(&mut app, 40);
-    assert!(app.entities_window.worlds.is_empty() && app.entities_window.selected.is_none());
+    assert!(app.tools.entities_window.worlds.is_empty() && app.tools.entities_window.selected.is_none());
     let hier = app.toolkit_host("Hierarchy").unwrap().root();
     assert!(texts_starting(hier, "World: ").is_empty(), "no worlds in Edit mode");
     app.show.entity_systems = false;
@@ -1038,7 +1045,7 @@ int offset;
     app.engine.settings_mut().scripting_backend = 1;
     let (ok, msg) = app.build_player(&web_out);
     assert!(ok, "{msg}");
-    assert_eq!(app.build_pipeline.last_build.scripting_backend, "Mono");
+    assert_eq!(app.tools.build_pipeline.last_build.scripting_backend, "Mono");
     assert!(!web_out.join("zengine_player.wasm").exists() && !web_out.join("zengine_player.wasm.z").exists());
     let js = std::fs::read_to_string(web_out.join("_framework/dotnet.js")).unwrap();
     assert!(js.starts_with("start(/*json-start*/{") && js.ends_with("}/*json-end*/);"), "{js}");

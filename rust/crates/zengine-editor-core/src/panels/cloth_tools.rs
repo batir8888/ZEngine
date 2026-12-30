@@ -145,7 +145,12 @@ impl EditorApp {
     /// Interactive Scene view pin-painting brush for mesh cloths in Edit mode; returns true when it owns the mouse.
     pub(crate) fn cloth_paint_frame(&mut self, dl: &Canvas, sel: Option<ObjectId>, ray: &Ray) -> bool {
         let Some(sel) = sel else { return false };
-        if !self.scene_view.cloth_paint || !self.scene_hovered || self.camera_drag != 0 || dl.alt || !self.editing() {
+        if !self.views.scene_view.cloth_paint
+            || !self.scene_hovered
+            || self.camera_drag != 0
+            || dl.alt
+            || !self.editing()
+        {
             return false;
         }
         let Some(cid) = ({
@@ -178,7 +183,7 @@ impl EditorApp {
         }
         let dir = ray.dir.normalize();
         let hit = ray_triangle_hit(ray.origin, dir, &vertices, &triangles).or_else(|| {
-            let r_pick = (self.panels.cloth_brush_radius * 1.5).max(0.05);
+            let r_pick = (self.workspace.panels.cloth_brush_radius * 1.5).max(0.05);
             vertices
                 .iter()
                 .filter_map(|v| {
@@ -194,8 +199,8 @@ impl EditorApp {
                 .map(|(_, p)| p)
         });
         let Some(center) = hit else { return true };
-        let radius = self.panels.cloth_brush_radius.max(0.01);
-        let brush_color = match self.panels.cloth_brush_mode {
+        let radius = self.workspace.panels.cloth_brush_radius.max(0.01);
+        let brush_color = match self.workspace.panels.cloth_brush_mode {
             0 => Color::rgba(1.0, 0.35, 0.25, 1.0),
             1 => Color::rgba(0.35, 1.0, 0.45, 1.0),
             2 => Color::rgba(0.65, 0.65, 0.65, 1.0),
@@ -205,7 +210,7 @@ impl EditorApp {
             ball(r, center, radius, brush_color, false, 28);
         }
         if dl.down(0) {
-            let value = match self.panels.cloth_brush_mode {
+            let value = match self.workspace.panels.cloth_brush_mode {
                 0 => CLOTH_PAINT_FIXED,
                 1 => CLOTH_PAINT_MOVE,
                 2 => CLOTH_PAINT_OUT,
@@ -250,14 +255,14 @@ impl EditorApp {
         }
         let is_mesh = self.scene().get_as::<Cloth>(component).is_some_and(|c| c.cloth_type == CLOTH_MESH);
         if is_mesh && self.engine.state() == PlayState::Edit {
-            ui::checkbox("Paint Pins in Scene view", &mut self.scene_view.cloth_paint);
-            if self.scene_view.cloth_paint {
+            ui::checkbox("Paint Pins in Scene view", &mut self.views.scene_view.cloth_paint);
+            if self.views.scene_view.cloth_paint {
                 ui::combo(
                     "Brush Mode",
-                    &mut self.panels.cloth_brush_mode,
+                    &mut self.workspace.panels.cloth_brush_mode,
                     &["Pin (Fixed)", "Simulate (Move)", "Exclude (Out)", "Erase (Default)"],
                 );
-                ui::slider_float("Brush Radius", &mut self.panels.cloth_brush_radius, 0.01, 1.0);
+                ui::slider_float("Brush Radius", &mut self.workspace.panels.cloth_brush_radius, 0.01, 1.0);
                 if ui::button("Clear Painted Pins") {
                     if let Some(c) = self.scene_mut().get_as_mut::<Cloth>(component) {
                         c.paint_mask.clear();
@@ -287,10 +292,10 @@ impl EditorApp {
         ui::separator_text("Depth Curves");
         ui::combo(
             "Parameter",
-            &mut self.panels.cloth_curve_slot,
+            &mut self.workspace.panels.cloth_curve_slot,
             &["Restoration", "Radius", "Damping", "Inertia", "Max Distance"],
         );
-        let slot = self.panels.cloth_curve_slot.clamp(0, 4);
+        let slot = self.workspace.panels.cloth_curve_slot.clamp(0, 4);
         let (mut curve, base_end) = {
             let scene = self.scene();
             let Some(cloth) = scene.get_as::<Cloth>(component) else { return };

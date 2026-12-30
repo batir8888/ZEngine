@@ -192,7 +192,7 @@ impl TimelineUitkExt for EditorApp {
                         d.timeline = r;
                     }
                 }
-                a.timeline_window.director_object = sel;
+                a.graphs.timeline_window.director_object = sel;
                 a.mark_changed("Create Timeline");
             },
             "",
@@ -242,23 +242,25 @@ impl TimelineUitkExt for EditorApp {
         f.root().add_class("tl-tracks");
         f.root().register_callback(
             EventType::Wheel,
-            f.callback(|a, e| a.timeline_window.scroll_y = (a.timeline_window.scroll_y + e.delta.y * 40.0).max(0.0)),
+            f.callback(|a, e| {
+                a.graphs.timeline_window.scroll_y = (a.graphs.timeline_window.scroll_y + e.delta.y * 40.0).max(0.0)
+            }),
         );
         f.begin_box("tl-tracks__ruler");
         f.text("Tracks", "tl-dim");
         f.end();
         let body = f.begin_box("tl-tracks__body");
-        f.on_sync(move |a| body.set_style("top", &format!("{}px", 24.0 - a.timeline_window.scroll_y.round())));
+        f.on_sync(move |a| body.set_style("top", &format!("{}px", 24.0 - a.graphs.timeline_window.scroll_y.round())));
         f.rebuilding(
             |a| {
-                let tracks = a.timeline_window.doc.get("tracks").and_then(Json::as_array).into_iter().flatten();
+                let tracks = a.graphs.timeline_window.doc.get("tracks").and_then(Json::as_array).into_iter().flatten();
                 let k: String = tracks
                     .map(|t| format!("{}{};", t.get("id").and_then(Json::as_i64).unwrap_or(0), js(t, "type", "")))
                     .collect();
                 k + if a.timeline_director().is_some() { "d" } else { "" }
             },
             |b, app| {
-                let n = app.timeline_window.doc.get("tracks").and_then(Json::as_array).map_or(0, Vec::len);
+                let n = app.graphs.timeline_window.doc.get("tracks").and_then(Json::as_array).map_or(0, Vec::len);
                 for ti in 0..n {
                     app.build_timeline_track_row(b, ti);
                 }
@@ -275,12 +277,12 @@ impl TimelineUitkExt for EditorApp {
         row.register_callback(
             EventType::PointerDown,
             b.callback(move |a, _| {
-                a.timeline_window.sel_track = ti as i32;
-                a.timeline_window.sel_clip = -1;
-                a.timeline_window.sel_marker = -1;
+                a.graphs.timeline_window.sel_track = ti as i32;
+                a.graphs.timeline_window.sel_clip = -1;
+                a.graphs.timeline_window.sel_marker = -1;
             }),
         );
-        b.on_sync(move |a| row.enable_class("tl-track--sel", a.timeline_window.sel_track == ti as i32));
+        b.on_sync(move |a| row.enable_class("tl-track--sel", a.graphs.timeline_window.sel_track == ti as i32));
         let strip = b.add(zengine_ui::uitk::VisualElement::new()).el();
         strip.add_class("tl-track__strip");
         let c = self.track_color_of(&ty);
@@ -297,7 +299,7 @@ impl TimelineUitkExt for EditorApp {
             move |a, v| {
                 if let Some(t) = a.timeline_track(ti) {
                     t["name"] = json!(v);
-                    a.timeline_window.changed = true;
+                    a.graphs.timeline_window.changed = true;
                 }
             },
             false,
@@ -367,7 +369,7 @@ impl TimelineUitkExt for EditorApp {
             move |a| {
                 if let Some(t) = a.timeline_track(ti) {
                     t["muted"] = json!(!jb(t, "muted", false));
-                    a.timeline_window.changed = true;
+                    a.graphs.timeline_window.changed = true;
                 }
             },
             "tl-mini",
@@ -389,10 +391,10 @@ impl TimelineUitkExt for EditorApp {
                         o.shift_remove(&id.to_string());
                     }
                 });
-                if let Some(t) = a.timeline_window.doc.get_mut("tracks").and_then(Json::as_array_mut) {
+                if let Some(t) = a.graphs.timeline_window.doc.get_mut("tracks").and_then(Json::as_array_mut) {
                     t.remove(ti);
                 }
-                let s = &mut a.timeline_window;
+                let s = &mut a.graphs.timeline_window;
                 s.sel_track = -1;
                 s.sel_clip = -1;
                 s.sel_marker = -1;
@@ -413,10 +415,10 @@ impl TimelineUitkExt for EditorApp {
         f.begin_box("tl");
         let preview = f.bool(
             "",
-            |a| a.timeline_window.preview,
+            |a| a.graphs.timeline_window.preview,
             |a, on| {
                 if on {
-                    let t = a.timeline_window.time;
+                    let t = a.graphs.timeline_window.time;
                     a.timeline_preview_at(t, false);
                 } else {
                     a.stop_timeline_preview();
@@ -428,21 +430,21 @@ impl TimelineUitkExt for EditorApp {
         let play = f.btn(
             "Play",
             |a| {
-                a.timeline_window.playing.toggle();
-                if a.timeline_window.playing && !a.timeline_window.preview {
-                    let t = a.timeline_window.time;
+                a.graphs.timeline_window.playing.toggle();
+                if a.graphs.timeline_window.playing && !a.graphs.timeline_window.preview {
+                    let t = a.graphs.timeline_window.time;
                     a.timeline_preview_at(t, false);
                 }
             },
             "",
         );
         f.enable_if(play, can_preview);
-        f.on_sync(move |a| play.set_text(if a.timeline_window.playing { "Pause" } else { "Play" }));
+        f.on_sync(move |a| play.set_text(if a.graphs.timeline_window.playing { "Pause" } else { "Play" }));
         f.btn(
             "|<",
             |a| {
-                a.timeline_window.time = 0.0;
-                if a.timeline_window.preview {
+                a.graphs.timeline_window.time = 0.0;
+                if a.graphs.timeline_window.preview {
                     a.timeline_preview_at(0.0, false);
                 }
             },
@@ -451,11 +453,11 @@ impl TimelineUitkExt for EditorApp {
         let time = f.number(
             "",
             false,
-            |a| a.timeline_window.time,
+            |a| a.graphs.timeline_window.time,
             |a, t| {
-                a.timeline_window.time = t.max(0.0);
-                if a.timeline_window.preview {
-                    let t = a.timeline_window.time;
+                a.graphs.timeline_window.time = t.max(0.0);
+                if a.graphs.timeline_window.preview {
+                    let t = a.graphs.timeline_window.time;
                     a.timeline_preview_at(t, false);
                 }
             },
@@ -464,16 +466,20 @@ impl TimelineUitkExt for EditorApp {
         time.set_style("width", "96px");
         f.dyn_text(
             |a| {
-                let fps = jf(&a.timeline_window.doc, "frameRate", 60.0);
-                format!("frame {} / {:.2} s", (a.timeline_window.time * fps).round() as i64, a.timeline_duration())
+                let fps = jf(&a.graphs.timeline_window.doc, "frameRate", 60.0);
+                format!(
+                    "frame {} / {:.2} s",
+                    (a.graphs.timeline_window.time * fps).round() as i64,
+                    a.timeline_duration()
+                )
             },
             "tl-dim",
         );
-        let zoom = f.range_at("", |a| &mut a.timeline_window.pixels_per_second, 30.0, 600.0);
+        let zoom = f.range_at("", |a| &mut a.graphs.timeline_window.pixels_per_second, 30.0, 600.0);
         zoom.set_style("width", "120px");
         zoom.set_tooltip("Zoom (pixels per second)");
-        f.bool_at("", |a| &mut a.timeline_window.snap).set_text("Snap");
-        let lock = f.bool_at("", |a| &mut a.timeline_window.locked);
+        f.bool_at("", |a| &mut a.graphs.timeline_window.snap).set_text("Snap");
+        let lock = f.bool_at("", |a| &mut a.graphs.timeline_window.locked);
         lock.set_text("Lock");
         lock.set_tooltip("Keep showing this director when the selection changes");
         let add = f.btn_plain("+ Track", "");
@@ -481,7 +487,7 @@ impl TimelineUitkExt for EditorApp {
         let t2 = types.clone();
         let last_custom = std::cell::Cell::new(usize::MAX);
         f.on_sync(move |a| {
-            let custom_slice = a.timeline_window.custom_types.as_array().map_or(&[][..], Vec::as_slice);
+            let custom_slice = a.graphs.timeline_window.custom_types.as_array().map_or(&[][..], Vec::as_slice);
             if last_custom.get() == custom_slice.len() && !t2.borrow().is_empty() {
                 return;
             }
@@ -508,8 +514,8 @@ impl TimelineUitkExt for EditorApp {
                         q.push(move |a: &mut EditorApp| {
                             let id = a.timeline_next_track_id();
                             let track = json!({"id": id, "type": tt, "name": format!("{tt} Track"), "clips": [], "markers": []});
-                            crate::timeline_window::arr(&mut a.timeline_window.doc, "tracks").push(track);
-                            a.timeline_window.changed = true;
+                            crate::timeline_window::arr(&mut a.graphs.timeline_window.doc, "tracks").push(track);
+                            a.graphs.timeline_window.changed = true;
                         })
                     })
                 })
@@ -518,7 +524,7 @@ impl TimelineUitkExt for EditorApp {
         });
         f.dyn_text(
             |a| {
-                let p = a.db().path_from_ref(&a.timeline_window.asset_ref);
+                let p = a.db().path_from_ref(&a.graphs.timeline_window.asset_ref);
                 match a.timeline_director_name() {
                     Some(n) => format!("{p}  ->  {n}"),
                     None => format!("{p}  (no director: bindings unavailable)"),
@@ -534,7 +540,7 @@ impl TimelineUitkExt for EditorApp {
         f.begin_scroll("tl-insp");
         f.rebuilding(
             |a| {
-                let s = &a.timeline_window;
+                let s = &a.graphs.timeline_window;
                 let tracks: &[Json] = s.doc.get("tracks").and_then(Json::as_array).map_or(&[], Vec::as_slice);
                 let mut k = format!("{}|{}|{}|{}", s.sel_track, s.sel_clip, s.sel_marker, tracks.len());
                 if s.sel_track >= 0
@@ -553,9 +559,12 @@ impl TimelineUitkExt for EditorApp {
     }
 
     fn build_timeline_inspector_block(&mut self, b: &mut Form<EditorApp>) {
-        let fps = jf(&self.timeline_window.doc, "frameRate", 60.0);
-        let (st, sc, sm) =
-            (self.timeline_window.sel_track, self.timeline_window.sel_clip, self.timeline_window.sel_marker);
+        let fps = jf(&self.graphs.timeline_window.doc, "frameRate", 60.0);
+        let (st, sc, sm) = (
+            self.graphs.timeline_window.sel_track,
+            self.graphs.timeline_window.sel_clip,
+            self.graphs.timeline_window.sel_marker,
+        );
         let track = if st >= 0 { self.timeline_track(st as usize).cloned() } else { None };
         match track {
             None => {
@@ -577,7 +586,7 @@ impl TimelineUitkExt for EditorApp {
                             move |a, v| {
                                 if let Some(m) = a.timeline_item(ti, "markers", mi) {
                                     m[k] = json!(v);
-                                    a.timeline_window.edited = true;
+                                    a.graphs.timeline_window.edited = true;
                                 }
                             },
                             false,
@@ -593,7 +602,7 @@ impl TimelineUitkExt for EditorApp {
                         move |a, v| {
                             if let Some(m) = a.timeline_item(ti, "markers", mi) {
                                 m["time"] = json!(v.max(0.0));
-                                a.timeline_window.edited = true;
+                                a.graphs.timeline_window.edited = true;
                             }
                         },
                     );
@@ -602,8 +611,8 @@ impl TimelineUitkExt for EditorApp {
                         "Delete Marker",
                         move |a| {
                             a.timeline_remove_item(ti, "markers", mi);
-                            a.timeline_window.sel_marker = -1;
-                            a.timeline_window.changed = true;
+                            a.graphs.timeline_window.sel_marker = -1;
+                            a.graphs.timeline_window.changed = true;
                         },
                         "ed-mini",
                     );
@@ -620,7 +629,7 @@ impl TimelineUitkExt for EditorApp {
                         move |a, k| {
                             if let (Some(t), Some(o)) = (a.timeline_track(ti), OPTS.get(k.max(0) as usize)) {
                                 t["postPlayback"] = json!(o);
-                                a.timeline_window.changed = true;
+                                a.graphs.timeline_window.changed = true;
                             }
                         },
                     );
@@ -670,7 +679,7 @@ impl TimelineUitkExt for EditorApp {
             move |a, v| {
                 if let Some(c) = a.timeline_item(ti, "clips", ci) {
                     c["name"] = json!(v);
-                    a.timeline_window.edited = true;
+                    a.graphs.timeline_window.edited = true;
                 }
             },
             false,
@@ -679,8 +688,8 @@ impl TimelineUitkExt for EditorApp {
             "Delete Clip",
             move |a| {
                 a.timeline_remove_item(ti, "clips", ci);
-                a.timeline_window.sel_clip = -1;
-                a.timeline_window.changed = true;
+                a.graphs.timeline_window.sel_clip = -1;
+                a.graphs.timeline_window.changed = true;
             },
             "ed-mini",
         );
@@ -702,7 +711,7 @@ impl TimelineUitkExt for EditorApp {
                 move |a, v| {
                     if let Some(c) = a.timeline_item(ti, "clips", ci) {
                         c[key] = json!(v.max(min_v));
-                        a.timeline_window.edited = true;
+                        a.graphs.timeline_window.edited = true;
                     }
                 },
             );
@@ -712,7 +721,7 @@ impl TimelineUitkExt for EditorApp {
         let set_key = move |a: &mut EditorApp, k: &str, v: Json| {
             if let Some(c) = a.timeline_item(ti, "clips", ci) {
                 c[k] = v;
-                a.timeline_window.edited = true;
+                a.graphs.timeline_window.edited = true;
             }
         };
         if ty == "Animation" || ty == "Audio" {
@@ -733,7 +742,7 @@ impl TimelineUitkExt for EditorApp {
                 move |a, id| set_key(a, "target", json!(id)),
             );
         } else {
-            let custom = self.timeline_window.custom_types.as_array().cloned().unwrap_or_default();
+            let custom = self.graphs.timeline_window.custom_types.as_array().cloned().unwrap_or_default();
             for ct in custom.iter().filter(|c| js(c, "name", "") == ty) {
                 let Some(fields) = ct.get("fields").and_then(Json::as_array) else { continue };
                 for fd in fields {
@@ -756,7 +765,7 @@ impl TimelineUitkExt for EditorApp {
         let set = move |a: &mut EditorApp, v: Json| {
             if let Some(d) = data(a, ti, ci) {
                 d[n2.as_str()] = v;
-                a.timeline_window.edited = true;
+                a.graphs.timeline_window.edited = true;
             }
         };
         let get = move |a: &mut EditorApp| data(a, ti, ci).and_then(|d| d.get(&n1).cloned()).unwrap_or(Json::Null);

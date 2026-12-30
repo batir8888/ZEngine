@@ -42,7 +42,7 @@ impl EditorApp {
         let e = self.engine.clone();
         self.poll_lighting_bake();
         self.tasks.clear();
-        if let Some(job) = self.lighting_window.job.as_ref().filter(|j| j.is_running()) {
+        if let Some(job) = self.views.lighting_window.job.as_ref().filter(|j| j.is_running()) {
             let (pass, passes) = job.passes();
             self.tasks.push(BackgroundTask {
                 id: -2,
@@ -62,7 +62,7 @@ impl EditorApp {
                 ..Default::default()
             });
         }
-        let poll_progress = match self.editor_scripting.script_progress_active {
+        let poll_progress = match self.workspace.editor_scripting.script_progress_active {
             Some(false) => false,
             Some(true) => true,
             None => {
@@ -88,7 +88,7 @@ impl EditorApp {
                     });
                 }
             }
-        } else if self.editor_scripting.script_progress_active == Some(false) {
+        } else if self.workspace.editor_scripting.script_progress_active == Some(false) {
             self.last_script_progress_active = false;
         }
     }
@@ -150,7 +150,7 @@ impl EditorApp {
                 Color::rgba(0.84, 0.68, 0.36, 1.0),
             )
         });
-        self.dialogs_uitk.drawer_button = Some(drawer.el());
+        self.workspace.dialogs_uitk.drawer_button = Some(drawer.el());
         f.on_sync(move |a| drawer.enable_class("sb-btn--on", a.content_drawer_open()));
         // Console button with the warning and error counts.
         let console = f.btn(

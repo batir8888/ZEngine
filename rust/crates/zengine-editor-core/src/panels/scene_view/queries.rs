@@ -167,8 +167,8 @@ impl EditorApp {
     /// (the snap target).
     pub fn nearest_vertex(&self, only: Option<ObjectId>, mouse: Vec2, max_px: f32) -> Option<Vec3> {
         let (view, view_proj) =
-            (self.scene_view.view_matrix, self.scene_view.view_matrix * self.scene_view.proj_matrix);
-        let (w, h) = (self.scene_view.image_size.x, self.scene_view.image_size.y);
+            (self.views.scene_view.view_matrix, self.views.scene_view.view_matrix * self.views.scene_view.proj_matrix);
+        let (w, h) = (self.views.scene_view.image_size.x, self.views.scene_view.image_size.y);
         let mut best = max_px * max_px;
         let mut out = None;
         let candidates: Vec<(ObjectId, String, Mat4)> = {

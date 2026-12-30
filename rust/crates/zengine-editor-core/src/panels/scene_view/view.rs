@@ -30,9 +30,9 @@ impl EditorApp {
         }
         // Options row: a UI Toolkit strip; its menus are toolkit popups.
         self.toolkit_window("Scene Toolbar", |f, app| app.build_scene_toolbar_ui(f), None, 26.0, 0.0);
-        if self.views_uitk.snap_menu_request {
+        if self.views.views_uitk.snap_menu_request {
             self.open_snap_popup(gui::mouse_pos());
-            self.views_uitk.snap_menu_request = false;
+            self.views.views_uitk.snap_menu_request = false;
         }
         let pos = gui::cursor_screen_pos();
         let avail = gui::content_region_avail();
@@ -46,20 +46,20 @@ impl EditorApp {
         let ratio = gui::pixel_ratio();
         let (rtw, rth) = ((avail.x * ratio.x).round().max(1.0) as u32, (avail.y * ratio.y).round().max(1.0) as u32);
         if let Some(r) = self.renderer.as_ref() {
-            match self.scene_view.scene_rt.as_mut() {
+            match self.views.scene_view.scene_rt.as_mut() {
                 Some(rt) => r.resize_render_target(rt, rtw, rth),
-                None => self.scene_view.scene_rt = Some(r.create_render_target(rtw, rth)),
+                None => self.views.scene_view.scene_rt = Some(r.create_render_target(rtw, rth)),
             }
         }
-        self.scene_view.scene_size = Vec2::new(w, h);
-        self.scene_view.image_size = Vec2::new(w, h);
-        self.scene_view.image_min = pos;
+        self.views.scene_view.scene_size = Vec2::new(w, h);
+        self.views.scene_view.image_size = Vec2::new(w, h);
+        self.views.scene_view.image_min = pos;
         self.scene_focused = gui::is_window_focused();
         // The view is a canvas: the rendered image, camera navigation, picking and box selection, the transform
         // handles, script Handles, orientation gizmo and labels. The overlays are elements above it.
-        let mut view = std::mem::take(&mut self.scene_view.scene_canvas);
+        let mut view = std::mem::take(&mut self.views.scene_view.scene_canvas);
         view.draw("##sceneview", Vec2::new(w, h), |dl| self.scene_view_frame(dl, pos, w, h));
-        self.scene_view.scene_canvas = view;
+        self.views.scene_view.scene_canvas = view;
         gui::end();
     }
 
@@ -68,7 +68,7 @@ impl EditorApp {
         let dt = gui::io().delta_time;
         let aspect = w / h;
         let full = Vec2::new(pos.x + w, pos.y + h);
-        if let Some(rt) = &self.scene_view.scene_rt {
+        if let Some(rt) = &self.views.scene_view.scene_rt {
             dl.add_view_image(&rt.unorm_view, pos, full, Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0), gui::WHITE);
         }
         self.update_scene_overlays_uitk(dl); // overlay panels: elements over the view
@@ -83,7 +83,7 @@ impl EditorApp {
         }
 
         // ---- camera control
-        if self.scene_hovered && self.camera_drag == 0 && !self.scene_view.gizmo.dragging {
+        if self.scene_hovered && self.camera_drag == 0 && !self.views.scene_view.gizmo.dragging {
             if dl.clicked(1) {
                 self.camera_drag = 1;
             } else if dl.clicked(2) {
@@ -93,7 +93,7 @@ impl EditorApp {
             }
         }
         if self.camera_drag != 0 {
-            self.scene_view.view_anim = false; // manual navigation cancels a view alignment
+            self.views.scene_view.view_anim = false; // manual navigation cancels a view alignment
             let btn = match self.camera_drag {
                 1 => 1,
                 2 => 2,
@@ -101,11 +101,11 @@ impl EditorApp {
             };
             if !dl.down(btn) {
                 self.camera_drag = 0;
-                self.scene_view.warp_skip = 0;
+                self.views.scene_view.warp_skip = 0;
             } else {
                 let mut d = dl.mouse_delta;
-                if self.scene_view.warp_skip > 0 {
-                    self.scene_view.warp_skip -= 1;
+                if self.views.scene_view.warp_skip > 0 {
+                    self.views.scene_view.warp_skip -= 1;
                     d = Vec2::default(); // the jump of a cursor wrap
                 }
                 // Endless navigation: the cursor wraps around the view's edges while the camera is dragged.
@@ -126,14 +126,14 @@ impl EditorApp {
                     }
                     if (t.x != m.x || t.y != m.y) && x1 > x0 + 8.0 && y1 > y0 + 8.0 {
                         gui::warp_mouse(t);
-                        self.scene_view.warp_skip = 2;
+                        self.views.scene_view.warp_skip = 2;
                     }
                 }
                 match self.camera_drag {
                     1 => {
                         self.cam.yaw += d.x * 0.15;
                         self.cam.pitch = (self.cam.pitch + d.y * 0.15).clamp(-89.0, 89.0);
-                        let speed = self.overlays.cam_speed * if dl.shift { 3.0 } else { 1.0 } * dt;
+                        let speed = self.views.overlays.cam_speed * if dl.shift { 3.0 } else { 1.0 } * dt;
                         let mut mv = Vec3::ZERO;
                         if dl.key_held(Key::W) {
                             mv += self.cam.forward();
@@ -176,9 +176,9 @@ impl EditorApp {
         // Tool and view keys (Q W E R X F H) are "Scene View" commands of the shortcut manager.
 
         // ---- matrices, picking, gizmo
-        if self.scene_view.view_anim {
+        if self.views.scene_view.view_anim {
             let pivot = self.cam.pivot();
-            let sv = &mut self.scene_view;
+            let sv = &mut self.views.scene_view;
             sv.view_anim_t = (sv.view_anim_t + dt / 0.25).min(1.0);
             let t = sv.view_anim_t * sv.view_anim_t * (3.0 - 2.0 * sv.view_anim_t);
             self.cam.yaw = sv.view_from_yaw + (sv.view_to_yaw - sv.view_from_yaw) * t;
@@ -194,17 +194,18 @@ impl EditorApp {
             self.cam.pitch = 0.0;
             self.cam.position.z = -50.0;
         }
-        self.scene_view.view_matrix = self.cam.view();
-        self.scene_view.proj_matrix = self.cam.projection(aspect);
+        self.views.scene_view.view_matrix = self.cam.view();
+        self.views.scene_view.proj_matrix = self.cam.projection(aspect);
         let mouse = Vec2::new(dl.mouse.x - pos.x, dl.mouse.y - pos.y);
         let (nx, ny) = (mouse.x / w * 2.0 - 1.0, 1.0 - mouse.y / h * 2.0);
-        let ray = zengine_assets::screen_ray(&self.scene_view.view_matrix, &self.scene_view.proj_matrix, nx, ny);
+        let ray =
+            zengine_assets::screen_ray(&self.views.scene_view.view_matrix, &self.views.scene_view.proj_matrix, nx, ny);
 
         let sel = self.selected_object();
         let mut gizmo_hot = false;
         let mut sculpting = self.terrain_sculpt_frame(dl, sel, &ray);
         if !dl.down(0) {
-            self.scene_view.terrain_stroke = false;
+            self.views.scene_view.terrain_stroke = false;
         }
         if !sculpting && self.tilemap_scene_tool(&ray) {
             sculpting = true; // tile painting owns the mouse
@@ -219,10 +220,10 @@ impl EditorApp {
             Some(s) if self.tool != Tool::Hand && self.tool != Tool::Custom && self.show_gizmos && !sculpting => {
                 let hovered = self.scene_hovered;
                 self.update_gizmo(dl, s, &ray, hovered);
-                gizmo_hot = self.scene_view.gizmo.hover_axis >= 0 || self.scene_view.gizmo.dragging;
+                gizmo_hot = self.views.scene_view.gizmo.hover_axis >= 0 || self.views.scene_view.gizmo.dragging;
             }
             _ => {
-                let g = &mut self.scene_view.gizmo;
+                let g = &mut self.views.scene_view.gizmo;
                 g.hover_axis = -1;
                 g.dragging = false;
                 g.active_axis = -1;
@@ -235,7 +236,7 @@ impl EditorApp {
         {
             self.draw_gizmo(dl, s);
         }
-        let view_proj = self.scene_view.view_matrix * self.scene_view.proj_matrix;
+        let view_proj = self.views.scene_view.view_matrix * self.views.scene_view.proj_matrix;
         if self.show_gizmos && self.draw_scene_handles(dl, pos, w as i32, h as i32, view_proj, gizmo_hot) {
             gizmo_hot = true; // Editor.OnSceneGUI / Handles
         }
@@ -244,21 +245,21 @@ impl EditorApp {
         }
         // Click selects on release; dragging from empty space draws a selection rectangle.
         if self.scene_hovered && dl.clicked(0) && !dl.alt && self.camera_drag == 0 && !gizmo_hot {
-            self.scene_view.box_armed = true;
-            self.scene_view.box_active = false;
-            self.scene_view.box_start = dl.mouse;
+            self.views.scene_view.box_armed = true;
+            self.views.scene_view.box_active = false;
+            self.views.scene_view.box_start = dl.mouse;
         }
-        if self.scene_view.box_armed {
-            if self.camera_drag != 0 || self.scene_view.gizmo.dragging {
-                self.scene_view.box_armed = false;
-                self.scene_view.box_active = false;
+        if self.views.scene_view.box_armed {
+            if self.camera_drag != 0 || self.views.scene_view.gizmo.dragging {
+                self.views.scene_view.box_armed = false;
+                self.views.scene_view.box_active = false;
             } else if dl.down(0) {
-                let bs = self.scene_view.box_start;
+                let bs = self.views.scene_view.box_start;
                 let (dx, dy) = (dl.mouse.x - bs.x, dl.mouse.y - bs.y);
-                if !self.scene_view.box_active && dx * dx + dy * dy > 25.0 {
-                    self.scene_view.box_active = true;
+                if !self.views.scene_view.box_active && dx * dx + dy * dy > 25.0 {
+                    self.views.scene_view.box_active = true;
                 }
-                if self.scene_view.box_active {
+                if self.views.scene_view.box_active {
                     let a = Vec2::new(bs.x.min(dl.mouse.x), bs.y.min(dl.mouse.y));
                     let b = Vec2::new(bs.x.max(dl.mouse.x), bs.y.max(dl.mouse.y));
                     dl.push_clip_rect(pos, full);
@@ -267,8 +268,8 @@ impl EditorApp {
                     dl.pop_clip_rect();
                 }
             } else {
-                if self.scene_view.box_active {
-                    let bs = self.scene_view.box_start;
+                if self.views.scene_view.box_active {
+                    let bs = self.views.scene_view.box_start;
                     self.box_select(bs, dl.mouse, pos, Vec2::new(w, h), dl.shift || dl.ctrl);
                 } else {
                     // Icons win over geometry.
@@ -283,13 +284,13 @@ impl EditorApp {
                         _ => self.select(hit.unwrap_or(0)),
                     }
                 }
-                self.scene_view.box_armed = false;
-                self.scene_view.box_active = false;
+                self.views.scene_view.box_armed = false;
+                self.views.scene_view.box_active = false;
             }
         }
 
         // Stats label (the Statistics overlay shows more).
-        let stats_overlay = self.overlays.overlays.iter().any(|o| o.id == "stats" && o.visible);
+        let stats_overlay = self.views.overlays.overlays.iter().any(|o| o.id == "stats" && o.visible);
         if !stats_overlay {
             let s = self.renderer.as_ref().map(|r| *r.stats()).unwrap_or_default();
             let txt = format!("{} draw calls   {} tris   {} lights", s.draw_calls, s.triangles, s.lights);
@@ -305,7 +306,12 @@ impl EditorApp {
             return;
         }
         let (dnx, dny) = ((m.x - pos.x) / w * 2.0 - 1.0, 1.0 - (m.y - pos.y) / h * 2.0);
-        let dray = zengine_assets::screen_ray(&self.scene_view.view_matrix, &self.scene_view.proj_matrix, dnx, dny);
+        let dray = zengine_assets::screen_ray(
+            &self.views.scene_view.view_matrix,
+            &self.views.scene_view.proj_matrix,
+            dnx,
+            dny,
+        );
         // Where the cursor points: the first surface, else the ground (XZ plane, XY in 2D mode), else in front of
         // the camera.
         let mut at = dray.origin + dray.dir * 10.0;
@@ -361,24 +367,24 @@ impl EditorApp {
     /// the mouse.
     pub(super) fn terrain_sculpt_frame(&mut self, dl: &Canvas, sel: Option<ObjectId>, ray: &Ray) -> bool {
         let Some(sel) = sel else {
-            self.scene_view.terrain_hover_cache = None;
+            self.views.scene_view.terrain_hover_cache = None;
             return false;
         };
         let tid = self.scene().find_component::<Terrain>(sel);
-        if !self.scene_view.terrain_sculpt
+        if !self.views.scene_view.terrain_sculpt
             || tid.is_none()
             || !self.scene_hovered
             || self.camera_drag != 0
             || dl.alt
             || !self.editing()
         {
-            self.scene_view.terrain_hover_cache = None;
+            self.views.scene_view.terrain_hover_cache = None;
             return false;
         }
         let Some(tid) = tid else { return false };
         let painting = dl.down(0);
         let hit_point = if painting {
-            self.scene_view.terrain_hover_cache = None;
+            self.views.scene_view.terrain_hover_cache = None;
             zengine_assets::raycast_terrain(&mut self.scene_mut(), sel, ray, 0.0).map(|h| h.point)
         } else {
             // Only raycast the selected terrain when the mouse, camera, or terrain actually changed.
@@ -401,7 +407,7 @@ impl EditorApp {
                 let s = self.scene();
                 s.component_version(tid) ^ s.transform_version(sel).rotate_left(17)
             };
-            if let Some((c_sel, c_mouse, c_cam, c_ver, c_pt)) = self.scene_view.terrain_hover_cache
+            if let Some((c_sel, c_mouse, c_cam, c_ver, c_pt)) = self.views.scene_view.terrain_hover_cache
                 && c_sel == sel
                 && c_mouse == mouse_bits
                 && c_cam == cam_sig
@@ -410,14 +416,17 @@ impl EditorApp {
                 c_pt
             } else {
                 let pt = zengine_assets::raycast_terrain(&mut self.scene_mut(), sel, ray, 0.0).map(|h| h.point);
-                self.scene_view.terrain_hover_cache = Some((sel, mouse_bits, cam_sig, terrain_ver, pt));
+                self.views.scene_view.terrain_hover_cache = Some((sel, mouse_bits, cam_sig, terrain_ver, pt));
                 pt
             }
         };
         let Some(hit_point) = hit_point else { return false };
         let local = self.scene().local_to_world(sel).inverse().transform_point(hit_point);
-        let (mode, radius, strength) =
-            (self.panels.terrain_mode, self.panels.terrain_radius, self.panels.terrain_strength);
+        let (mode, radius, strength) = (
+            self.workspace.panels.terrain_mode,
+            self.workspace.panels.terrain_radius,
+            self.workspace.panels.terrain_strength,
+        );
         let ring =
             if dl.shift && mode == 0 { Color::rgba(1.0, 0.4, 0.3, 1.0) } else { Color::rgba(0.4, 0.9, 1.0, 1.0) };
         if let Some(r) = self.renderer.as_mut() {
@@ -432,20 +441,20 @@ impl EditorApp {
             );
         }
         if painting {
-            if !self.scene_view.terrain_stroke {
-                self.scene_view.terrain_stroke = true;
-                self.scene_view.terrain_flatten_target = local.y;
+            if !self.views.scene_view.terrain_stroke {
+                self.views.scene_view.terrain_stroke = true;
+                self.views.scene_view.terrain_flatten_target = local.y;
             }
             let dir = if dl.shift && mode == 0 { -1.0 } else { 1.0 };
             let amount =
                 if mode == 0 { strength * self.delta_time * dir } else { (strength * self.delta_time * 0.5).min(1.0) };
-            let target = self.scene_view.terrain_flatten_target;
+            let target = self.views.scene_view.terrain_flatten_target;
             if let Some(t) = self.scene_mut().get_as_mut::<Terrain>(tid) {
                 t.brush(local.x, local.z, radius, amount, mode, target);
             }
             self.mark_changed("Sculpt Terrain");
         } else {
-            self.scene_view.terrain_stroke = false;
+            self.views.scene_view.terrain_stroke = false;
         }
         true
     }
@@ -461,11 +470,11 @@ impl EditorApp {
             selected: bool,
             tint: Color,
         }
-        let view_proj = self.scene_view.view_matrix * self.scene_view.proj_matrix;
-        let o = self.scene_view.image_min;
-        let (w, h) = (self.scene_view.image_size.x, self.scene_view.image_size.y);
+        let view_proj = self.views.scene_view.view_matrix * self.views.scene_view.proj_matrix;
+        let o = self.views.scene_view.image_min;
+        let (w, h) = (self.views.scene_view.image_size.x, self.views.scene_view.image_size.y);
         let (cam_pos, cam_fwd) = (self.cam.position, self.cam.forward());
-        let cats = self.editor_scripting.gizmo_cats.clone();
+        let cats = self.workspace.editor_scripting.gizmo_cats.clone();
         let mut icons = Vec::new();
         let mut names = HashMap::new();
         {

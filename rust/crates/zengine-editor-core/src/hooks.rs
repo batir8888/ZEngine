@@ -1,9 +1,9 @@
-//! Panel hook tables: allow leaf editor crates (`zengine-editor-graphs`, `zengine-editor-tools`,
-//! `zengine-editor-scripting`) to register their window/inspector/test-command implementations with
-//! `zengine-editor-core` without cyclic crate dependencies.
+//! Instance-owned extension tables allowing leaf editor crates (`zengine-editor-graphs`, `zengine-editor-tools`,
+//! `zengine-editor-scripting`) to inject their window, inspector, and command implementations into an [`EditorApp`]
+//! without cyclic crate dependencies or process-global statics.
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use zengine_assets::{AssetRecord, Material};
 use zengine_core::Json;
@@ -19,8 +19,9 @@ use crate::panels::build_pipeline::BuildReport;
 use crate::panels::editor_scripting::HandleCanvas;
 use crate::panels::script_fields::ValueCtx;
 
-/// Hooks supplied by `zengine-editor-graphs`.
-pub struct GraphHooks {
+/// Extensions supplied by `zengine-editor-graphs`.
+#[derive(Clone, Copy)]
+pub struct GraphExtensions {
     pub open_clip_in_editor: fn(&mut EditorApp, &str),
     pub open_controller_in_editor: fn(&mut EditorApp, &str),
     pub animation_automation: fn(&mut EditorApp, &str) -> bool,
@@ -78,7 +79,7 @@ pub struct GraphHooks {
     pub draw_shader_asset_inspector: fn(&mut EditorApp, &str),
 }
 
-impl Default for GraphHooks {
+impl Default for GraphExtensions {
     fn default() -> Self {
         Self {
             open_clip_in_editor: |_, _| {},
@@ -140,8 +141,9 @@ impl Default for GraphHooks {
     }
 }
 
-/// Hooks supplied by `zengine-editor-tools`.
-pub struct ToolHooks {
+/// Extensions supplied by `zengine-editor-tools`.
+#[derive(Clone, Copy)]
+pub struct ToolExtensions {
     pub run_build: fn(&mut EditorApp, &Path, bool) -> BuildReport,
     pub run_last_build: fn(&mut EditorApp) -> bool,
     pub build_player: fn(&mut EditorApp, &Path) -> (bool, String),
@@ -182,7 +184,7 @@ pub struct ToolHooks {
     pub draw_ui_toolkit_samples: fn(&mut EditorApp),
 }
 
-impl Default for ToolHooks {
+impl Default for ToolExtensions {
     fn default() -> Self {
         Self {
             run_build: |_, _, _| BuildReport::default(),
@@ -227,10 +229,11 @@ impl Default for ToolHooks {
     }
 }
 
-/// Hooks supplied by `zengine-editor-scripting`.
-pub struct ScriptingHooks {
+/// Extensions supplied by `zengine-editor-scripting`.
+#[derive(Clone, Copy)]
+pub struct ScriptingExtensions {
     pub install_editor_hooks: fn(&mut EditorApp),
-    pub sync_service_mirror: fn(&EditorApp),
+    pub shutdown_windows: fn(),
     pub script_call: fn(&mut EditorApp, &Json) -> Json,
     pub refresh_script_menus: fn(&mut EditorApp),
     pub invoke_script_menu: fn(&mut EditorApp, &str, u32) -> bool,
@@ -261,11 +264,11 @@ pub struct ScriptingHooks {
     pub draw_script_members: fn(&[ScriptFieldInfo], &[Json], &Json, &ValueCtx<'_>) -> Vec<(String, Json)>,
 }
 
-impl Default for ScriptingHooks {
+impl Default for ScriptingExtensions {
     fn default() -> Self {
         Self {
             install_editor_hooks: |_| {},
-            sync_service_mirror: |_| {},
+            shutdown_windows: || {},
             script_call: |_, _| Json::Null,
             refresh_script_menus: |_| {},
             invoke_script_menu: |_, _, _| false,
@@ -298,34 +301,22 @@ impl Default for ScriptingHooks {
     }
 }
 
-/// Function pointers supplied by the top-level `zengine-editor` crate when registering panel crates.
-pub struct PanelHooks {
-    pub build_id: fn() -> &'static str,
-    pub graphs: GraphHooks,
-    pub tools: ToolHooks,
-    pub scripting: ScriptingHooks,
+/// Instance-owned extension table supplied by the top-level `zengine-editor` crate (or tests).
+#[derive(Clone, Copy)]
+pub struct EditorExtensions {
+    pub build_id: &'static str,
+    pub graphs: GraphExtensions,
+    pub tools: ToolExtensions,
+    pub scripting: ScriptingExtensions,
 }
 
-impl Default for PanelHooks {
+impl Default for EditorExtensions {
     fn default() -> Self {
         Self {
-            build_id: || "dev",
-            graphs: GraphHooks::default(),
-            tools: ToolHooks::default(),
-            scripting: ScriptingHooks::default(),
+            build_id: "dev",
+            graphs: GraphExtensions::default(),
+            tools: ToolExtensions::default(),
+            scripting: ScriptingExtensions::default(),
         }
     }
-}
-
-static HOOKS: OnceLock<PanelHooks> = OnceLock::new();
-static DEFAULT_HOOKS: OnceLock<PanelHooks> = OnceLock::new();
-
-/// Installs the panel hooks. Safe to call multiple times (only the first call takes effect).
-pub fn install(hooks: PanelHooks) {
-    let _ = HOOKS.set(hooks);
-}
-
-/// Returns the installed panel hooks (or default no-ops if `install` has not been called).
-pub fn get() -> &'static PanelHooks {
-    HOOKS.get().unwrap_or_else(|| DEFAULT_HOOKS.get_or_init(PanelHooks::default))
 }

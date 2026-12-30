@@ -183,7 +183,7 @@ impl MemoryProfilerExt for EditorApp {
         let _ = std::fs::create_dir_all(&dir);
         let name = format!("Snapshot {stamp}.json");
         let _ = zengine_core::files::write_text_file(dir.join(&name), &zengine_editor_core::json_dump(&snap, 1));
-        let st = &mut self.memory_profiler;
+        let st = &mut self.tools.memory_profiler;
         st.snapshots.clear(); // re-listed
         st.selected = name.clone();
         st.snap_a = snap;
@@ -230,7 +230,7 @@ impl MemoryProfilerExt for EditorApp {
                 if let Some(r) = self.renderer.as_ref()
                     && let Some(idx) = r.frame_events().iter().position(|e| e.pass.to_ascii_lowercase().contains(&want))
                 {
-                    self.frame_debugger.selected = idx as i32;
+                    self.tools.frame_debugger.selected = idx as i32;
                     true
                 } else {
                     false
@@ -242,13 +242,13 @@ impl MemoryProfilerExt for EditorApp {
             }
             "profiler-audit" => {
                 self.show.profiler = true;
-                self.profiler_window.tab = ProfilerTab::Audit;
+                self.tools.profiler_window.tab = ProfilerTab::Audit;
                 crate::profiler_window::run_project_audit(self);
                 true
             }
             "profiler-shaders" => {
                 self.show.profiler = true;
-                self.profiler_window.tab = ProfilerTab::Shaders;
+                self.tools.profiler_window.tab = ProfilerTab::Shaders;
                 crate::profiler_window::run_shader_analysis(self);
                 true
             }
@@ -258,8 +258,9 @@ impl MemoryProfilerExt for EditorApp {
                     scene: self.scene().name.clone(),
                     ..Default::default()
                 };
-                self.profiler_window.recording_a = Some(zengine_platform::Profiler::get().snapshot_recording(meta));
-                self.profiler_window.recording_label_a = "Baseline".into();
+                self.tools.profiler_window.recording_a =
+                    Some(zengine_platform::Profiler::get().snapshot_recording(meta));
+                self.tools.profiler_window.recording_label_a = "Baseline".into();
                 true
             }
             "profiler-snap-b" => {
@@ -268,8 +269,9 @@ impl MemoryProfilerExt for EditorApp {
                     scene: self.scene().name.clone(),
                     ..Default::default()
                 };
-                self.profiler_window.recording_b = Some(zengine_platform::Profiler::get().snapshot_recording(meta));
-                self.profiler_window.recording_label_b = "Current".into();
+                self.tools.profiler_window.recording_b =
+                    Some(zengine_platform::Profiler::get().snapshot_recording(meta));
+                self.tools.profiler_window.recording_label_b = "Current".into();
                 true
             }
             "profiler-deep-on" => {
@@ -289,7 +291,7 @@ impl MemoryProfilerExt for EditorApp {
                     "shaders" => ProfilerTab::Shaders,
                     _ => return false,
                 };
-                self.profiler_window.tab = tab;
+                self.tools.profiler_window.tab = tab;
                 true
             }
             _ => false,

@@ -42,99 +42,97 @@ pub fn from_color(c: Color) -> Col32 {
     rgba(b(c.r), b(c.g), b(c.b), b(c.a))
 }
 
-/// Keys (Win32 virtual-key codes, as `zengine_platform` reports them on every platform).
-pub mod key {
-    pub const NONE: i32 = 0;
-    pub const BACKSPACE: i32 = 0x08;
-    pub const TAB: i32 = 0x09;
-    pub const ENTER: i32 = 0x0D;
-    pub const SHIFT: i32 = 0x10;
-    pub const CONTROL: i32 = 0x11;
-    pub const ALT: i32 = 0x12;
-    pub const ESCAPE: i32 = 0x1B;
-    pub const SPACE: i32 = 0x20;
-    pub const PAGE_UP: i32 = 0x21;
-    pub const PAGE_DOWN: i32 = 0x22;
-    pub const END: i32 = 0x23;
-    pub const HOME: i32 = 0x24;
-    pub const LEFT: i32 = 0x25;
-    pub const UP: i32 = 0x26;
-    pub const RIGHT: i32 = 0x27;
-    pub const DOWN: i32 = 0x28;
-    pub const INSERT: i32 = 0x2D;
-    pub const DELETE: i32 = 0x2E;
-    pub const K0: i32 = 0x30;
-    pub const A: i32 = 0x41;
-    pub const F1: i32 = 0x70;
-    pub const LSHIFT: i32 = 0xA0;
-    pub const RSHIFT: i32 = 0xA1;
-    pub const LCONTROL: i32 = 0xA2;
-    pub const RCONTROL: i32 = 0xA3;
-    pub const LMENU: i32 = 0xA4;
-    pub const RMENU: i32 = 0xA5;
-    pub const MINUS: i32 = 0xBD;
-    pub const EQUAL: i32 = 0xBB;
-    pub const COMMA: i32 = 0xBC;
-    pub const PERIOD: i32 = 0xBE;
-    pub const SLASH: i32 = 0xBF;
-    pub const SEMICOLON: i32 = 0xBA;
-    pub const APOSTROPHE: i32 = 0xDE;
-    pub const BACKSLASH: i32 = 0xDC;
-    pub const GRAVE: i32 = 0xC0;
-    pub const LEFT_BRACKET: i32 = 0xDB;
-    pub const RIGHT_BRACKET: i32 = 0xDD;
-    pub const COUNT: i32 = 256;
-}
+/// Platform-neutral keyboard key.
+pub use zengine_platform::Key;
 
-pub fn letter(c: char) -> i32 {
-    key::A + (c.to_ascii_uppercase() as i32 - 'A' as i32)
+pub fn letter(c: char) -> Key {
+    Key::letter(c)
 }
-pub fn digit(d: i32) -> i32 {
-    key::K0 + d
+pub fn digit(d: i32) -> Key {
+    if (0..=9).contains(&d) { Key::digit(d as u8) } else { Key::None }
 }
-/// F1..F12.
-pub fn function(n: i32) -> i32 {
-    key::F1 + n - 1
+/// F1..F24.
+pub fn function(n: i32) -> Key {
+    if (1..=24).contains(&n) { Key::function(n as u8) } else { Key::None }
 }
 
 /// Display name of a key ("A", "F5", "LeftArrow"); empty for unknown keys.
-pub fn key_name(k: i32) -> String {
-    if (key::A..=key::A + 25).contains(&k) {
-        return ((b'A' + (k - key::A) as u8) as char).to_string();
-    }
-    if (key::K0..=key::K0 + 9).contains(&k) {
-        return ((b'0' + (k - key::K0) as u8) as char).to_string();
-    }
-    if (key::F1..=key::F1 + 11).contains(&k) {
-        return format!("F{}", k - key::F1 + 1);
-    }
+pub fn key_name(k: Key) -> String {
     match k {
-        key::BACKSPACE => "Backspace",
-        key::TAB => "Tab",
-        key::ENTER => "Enter",
-        key::ESCAPE => "Escape",
-        key::SPACE => "Space",
-        key::PAGE_UP => "PageUp",
-        key::PAGE_DOWN => "PageDown",
-        key::END => "End",
-        key::HOME => "Home",
-        key::LEFT => "LeftArrow",
-        key::UP => "UpArrow",
-        key::RIGHT => "RightArrow",
-        key::DOWN => "DownArrow",
-        key::INSERT => "Insert",
-        key::DELETE => "Delete",
-        key::MINUS => "Minus",
-        key::EQUAL => "Equal",
-        key::COMMA => "Comma",
-        key::PERIOD => "Period",
-        key::SLASH => "Slash",
-        key::SEMICOLON => "Semicolon",
-        key::APOSTROPHE => "Apostrophe",
-        key::BACKSLASH => "Backslash",
-        key::GRAVE => "GraveAccent",
-        key::LEFT_BRACKET => "LeftBracket",
-        key::RIGHT_BRACKET => "RightBracket",
+        Key::A => "A",
+        Key::B => "B",
+        Key::C => "C",
+        Key::D => "D",
+        Key::E => "E",
+        Key::F => "F",
+        Key::G => "G",
+        Key::H => "H",
+        Key::I => "I",
+        Key::J => "J",
+        Key::K => "K",
+        Key::L => "L",
+        Key::M => "M",
+        Key::N => "N",
+        Key::O => "O",
+        Key::P => "P",
+        Key::Q => "Q",
+        Key::R => "R",
+        Key::S => "S",
+        Key::T => "T",
+        Key::U => "U",
+        Key::V => "V",
+        Key::W => "W",
+        Key::X => "X",
+        Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Digit0 => "0",
+        Key::Digit1 => "1",
+        Key::Digit2 => "2",
+        Key::Digit3 => "3",
+        Key::Digit4 => "4",
+        Key::Digit5 => "5",
+        Key::Digit6 => "6",
+        Key::Digit7 => "7",
+        Key::Digit8 => "8",
+        Key::Digit9 => "9",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        Key::Backspace => "Backspace",
+        Key::Tab => "Tab",
+        Key::Enter => "Enter",
+        Key::Escape => "Escape",
+        Key::Space => "Space",
+        Key::PageUp => "PageUp",
+        Key::PageDown => "PageDown",
+        Key::End => "End",
+        Key::Home => "Home",
+        Key::Left => "LeftArrow",
+        Key::Up => "UpArrow",
+        Key::Right => "RightArrow",
+        Key::Down => "DownArrow",
+        Key::Insert => "Insert",
+        Key::Delete => "Delete",
+        Key::Minus => "Minus",
+        Key::Equal => "Equal",
+        Key::Comma => "Comma",
+        Key::Period => "Period",
+        Key::Slash => "Slash",
+        Key::Semicolon => "Semicolon",
+        Key::Apostrophe => "Apostrophe",
+        Key::Backslash => "Backslash",
+        Key::Grave => "GraveAccent",
+        Key::LeftBracket => "LeftBracket",
+        Key::RightBracket => "RightBracket",
         _ => "",
     }
     .to_string()
@@ -312,7 +310,7 @@ enum Ev {
     MousePos(f32, f32),
     MouseButton(usize, bool),
     Wheel(f32, f32),
-    Key(i32, bool),
+    Key(Key, bool),
     Char(u32),
     Focus(bool),
 }
@@ -332,9 +330,9 @@ struct Context {
     next_pos: Option<Vec2>,
     next_size: Option<Vec2>,
     next_focus: bool,
-    key_down: [bool; 256],
-    key_prev_down: [bool; 256],
-    key_down_duration: [f32; 256],
+    key_down: [bool; Key::COUNT],
+    key_prev_down: [bool; Key::COUNT],
+    key_down_duration: [f32; Key::COUNT],
     mouse_prev_down: [bool; 3],
     mouse_clicked: [bool; 3],
     mouse_released: [bool; 3],
@@ -377,9 +375,9 @@ impl Default for Context {
             next_pos: None,
             next_size: None,
             next_focus: false,
-            key_down: [false; 256],
-            key_prev_down: [false; 256],
-            key_down_duration: [-1.0; 256],
+            key_down: [false; Key::COUNT],
+            key_prev_down: [false; Key::COUNT],
+            key_down_duration: [-1.0; Key::COUNT],
             mouse_prev_down: [false; 3],
             mouse_clicked: [false; 3],
             mouse_released: [false; 3],
@@ -546,7 +544,7 @@ pub fn add_mouse_button_event(button: i32, down: bool) {
 pub fn add_mouse_wheel_event(wheel_h: f32, wheel: f32) {
     with(|c| c.queue.push(Ev::Wheel(wheel_h, wheel)));
 }
-pub fn add_key_event(k: i32, down: bool) {
+pub fn add_key_event(k: Key, down: bool) {
     with(|c| c.queue.push(Ev::Key(k, down)));
 }
 pub fn add_input_character(ch: u32) {
@@ -594,23 +592,18 @@ pub fn process_event(
         E::KeyboardInput { event: k, .. } => {
             let down = k.state == ElementState::Pressed;
             if let PhysicalKey::Code(code) = k.physical_key
-                && let Some(vk) = zengine_platform::keys::vk_from_keycode(code)
+                && let Some(key) = Key::from_keycode(code)
             {
-                let vk = vk as i32;
-                add_key_event(vk, down);
-                // Win32 keeps the generic modifier down while either side is.
-                if let Some(generic) = zengine_platform::keys::generic_modifier(vk as u8) {
-                    let generic = generic as i32;
-                    let (l, r) = match generic {
-                        key::SHIFT => (key::LSHIFT, key::RSHIFT),
-                        key::CONTROL => (key::LCONTROL, key::RCONTROL),
-                        _ => (key::LMENU, key::RMENU),
-                    };
+                add_key_event(key, down);
+                // Keep the generic modifier down while either side is held.
+                if let Some(generic) = key.generic_modifier()
+                    && let Some((l, r)) = generic.modifier_sides()
+                {
                     let any = with(|c| c.queued_key_state(l)) || with(|c| c.queued_key_state(r));
                     add_key_event(generic, any);
                 }
             }
-            let (ctrl, alt) = with(|c| (c.queued_key_state(key::CONTROL), c.queued_key_state(key::ALT)));
+            let (ctrl, alt) = with(|c| (c.queued_key_state(Key::Control), c.queued_key_state(Key::Alt)));
             if down
                 && let Some(text) = &k.text
                 && zengine_platform::keys::types_text(ctrl, alt)
@@ -676,8 +669,8 @@ pub fn apply_cursor(window: &zengine_platform::window::NativeWindow) {
 
 impl Context {
     /// A key's state after the queued events (left/right modifier tracking).
-    fn queued_key_state(&self, k: i32) -> bool {
-        let mut down = (0..256).contains(&k) && self.key_down[k as usize];
+    fn queued_key_state(&self, k: Key) -> bool {
+        let mut down = k != Key::None && self.key_down[k.index()];
         for e in &self.queue {
             if let Ev::Key(kk, d) = *e
                 && kk == k
@@ -746,15 +739,15 @@ pub fn new_frame(delta_time: f32, display: Vec2) {
                     c.io.mouse_wheel += v;
                 }
                 Ev::Key(k, d) => {
-                    if k > 0 && k < key::COUNT {
-                        c.key_down[k as usize] = d;
+                    if k != Key::None {
+                        c.key_down[k.index()] = d;
                     }
                 }
                 Ev::Char(ch) => c.io.input_chars.push(ch),
                 Ev::Focus(f) => {
                     c.app_focused = f;
                     if !f {
-                        c.key_down = [false; 256];
+                        c.key_down = [false; Key::COUNT];
                     }
                 }
             }
@@ -766,10 +759,10 @@ pub fn new_frame(delta_time: f32, display: Vec2) {
         } else {
             c.raw_mouse
         };
-        let kd = |k: i32| c.key_down[k as usize];
-        c.io.key_ctrl = kd(key::CONTROL) || kd(key::LCONTROL) || kd(key::RCONTROL);
-        c.io.key_shift = kd(key::SHIFT) || kd(key::LSHIFT) || kd(key::RSHIFT);
-        c.io.key_alt = kd(key::ALT) || kd(key::LMENU) || kd(key::RMENU);
+        let kd = |k: Key| c.key_down[k.index()];
+        c.io.key_ctrl = kd(Key::Control) || kd(Key::ControlLeft) || kd(Key::ControlRight);
+        c.io.key_shift = kd(Key::Shift) || kd(Key::ShiftLeft) || kd(Key::ShiftRight);
+        c.io.key_alt = kd(Key::Alt) || kd(Key::AltLeft) || kd(Key::AltRight);
         let valid_prev = c.prev_mouse.x > -1e5 && c.io.mouse_pos.x > -1e5;
         c.io.mouse_delta = if valid_prev { c.io.mouse_pos - c.prev_mouse } else { Vec2::default() };
         c.prev_mouse = c.io.mouse_pos;
@@ -788,7 +781,7 @@ pub fn new_frame(delta_time: f32, display: Vec2) {
             c.mouse_prev_down[b] = c.io.mouse_down[b];
         }
         let dt = c.io.delta_time;
-        for k in 0..256 {
+        for k in 0..Key::COUNT {
             let prev = c.key_down_duration[k];
             c.key_down_duration[k] = if c.key_down[k] { if prev < 0.0 { 0.0 } else { prev + dt } } else { -1.0 };
         }
@@ -896,16 +889,16 @@ pub fn is_mouse_dragging(b: i32, threshold: Option<f32>) -> bool {
     })
 }
 
-pub fn is_key_down(k: i32) -> bool {
-    k > 0 && k < key::COUNT && with(|c| c.key_down[k as usize])
+pub fn is_key_down(k: Key) -> bool {
+    k != Key::None && with(|c| c.key_down[k.index()])
 }
 /// Pressed this frame (with `repeat`: also the auto-repeat of a held key).
-pub fn is_key_pressed(k: i32, repeat: bool) -> bool {
-    if k <= 0 || k >= key::COUNT {
+pub fn is_key_pressed(k: Key, repeat: bool) -> bool {
+    if k == Key::None {
         return false;
     }
     with(|c| {
-        let t = c.key_down_duration[k as usize];
+        let t = c.key_down_duration[k.index()];
         let dt = c.io.delta_time;
         if t == 0.0 {
             return true;
@@ -923,8 +916,8 @@ pub fn is_key_pressed(k: i32, repeat: bool) -> bool {
         if t - dt < DELAY { true } else { a != b }
     })
 }
-pub fn is_key_released(k: i32) -> bool {
-    k > 0 && k < key::COUNT && with(|c| c.key_prev_down[k as usize] && !c.key_down[k as usize])
+pub fn is_key_released(k: Key) -> bool {
+    k != Key::None && with(|c| c.key_prev_down[k.index()] && !c.key_down[k.index()])
 }
 
 pub fn set_mouse_cursor(cur: Cursor) {

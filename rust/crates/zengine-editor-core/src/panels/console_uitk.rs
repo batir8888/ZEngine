@@ -152,15 +152,15 @@ impl EditorApp {
 
     fn build_uitk_console(&mut self, f: &mut Form<EditorApp>) {
         let q = f.queue();
-        self.console_uitk.queue = q.clone();
-        let data = self.console_uitk.data.clone();
+        self.workspace.console_uitk.queue = q.clone();
+        let data = self.workspace.console_uitk.data.clone();
         f.begin_box("con-toolbar");
         f.btn(
             "Clear",
             |a| {
                 log::clear();
-                a.console_uitk.log_version = log::NO_VERSION;
-                a.console_uitk.selected_log = -1;
+                a.workspace.console_uitk.log_version = log::NO_VERSION;
+                a.workspace.console_uitk.selected_log = -1;
             },
             "",
         );
@@ -198,29 +198,29 @@ impl EditorApp {
         search.set_name("search");
         search.add_class("con-search");
         search.input().set_placeholder("Search...");
-        search.set_value(&self.console_uitk.search, false);
+        search.set_value(&self.workspace.console_uitk.search, false);
         {
             let q = q.clone();
             search.register_callback(EventType::Change, move |e| {
                 if e.target == Some(search.el()) {
                     let v = search.value();
-                    q.push(move |a: &mut EditorApp| a.console_uitk.search = v);
+                    q.push(move |a: &mut EditorApp| a.workspace.console_uitk.search = v);
                 }
             });
         }
         // Level filters: toggle buttons with the level's icon and its count (like Unity's).
         let filters: [(&str, icons::Id, &str, bool, fn(&mut EditorApp) -> &mut bool); 3] = [
-            ("f-info", icons::Id::Info, "Show messages", self.console_uitk.show_info, |a| {
-                &mut a.console_uitk.show_info
+            ("f-info", icons::Id::Info, "Show messages", self.workspace.console_uitk.show_info, |a| {
+                &mut a.workspace.console_uitk.show_info
             }),
-            ("f-warn", icons::Id::Warning, "Show warnings", self.console_uitk.show_warn, |a| {
-                &mut a.console_uitk.show_warn
+            ("f-warn", icons::Id::Warning, "Show warnings", self.workspace.console_uitk.show_warn, |a| {
+                &mut a.workspace.console_uitk.show_warn
             }),
-            ("f-error", icons::Id::Error, "Show errors", self.console_uitk.show_error, |a| {
-                &mut a.console_uitk.show_error
+            ("f-error", icons::Id::Error, "Show errors", self.workspace.console_uitk.show_error, |a| {
+                &mut a.workspace.console_uitk.show_error
             }),
         ];
-        self.console_uitk.filters.clear();
+        self.workspace.console_uitk.filters.clear();
         for (name, icon, tip, value, field) in filters {
             let t = f.add(Toggle::new(""));
             t.set_name(name);
@@ -245,7 +245,7 @@ impl EditorApp {
                 t.mark_dirty_repaint();
                 q.push(move |a: &mut EditorApp| *field(a) = v);
             });
-            self.console_uitk.filters.push(t);
+            self.workspace.console_uitk.filters.push(t);
         }
         f.end();
 
@@ -301,7 +301,7 @@ impl EditorApp {
             list.set_on_selection_changed(move |sel| {
                 let idx = sel.first().and_then(|&s| data.borrow().rows.get(s as usize).map(|r| r.index as i32));
                 let idx = idx.unwrap_or(-1);
-                q.push(move |a: &mut EditorApp| a.console_uitk.selected_log = idx);
+                q.push(move |a: &mut EditorApp| a.workspace.console_uitk.selected_log = idx);
             });
         }
         {
@@ -346,22 +346,22 @@ impl EditorApp {
         detail.content().add_class("con-detail-content");
         detail.set_style("display", "none");
         f.on_sync(|a| a.sync_uitk_console());
-        self.console_uitk.list = Some(list);
-        self.console_uitk.detail = Some(detail);
-        self.console_uitk.empty = Some(empty);
+        self.workspace.console_uitk.list = Some(list);
+        self.workspace.console_uitk.detail = Some(detail);
+        self.workspace.console_uitk.empty = Some(empty);
         // A rebuilt panel shows everything again.
-        self.console_uitk.filter_key = None;
-        self.console_uitk.detail_for = -2;
+        self.workspace.console_uitk.filter_key = None;
+        self.workspace.console_uitk.detail_for = -2;
     }
 
     /// Per frame before the panel is drawn: the log copy, counts, rows and the detail pane.
     fn sync_uitk_console(&mut self) {
         let (Some(list), Some(detail), Some(empty)) =
-            (self.console_uitk.list, self.console_uitk.detail, self.console_uitk.empty)
+            (self.workspace.console_uitk.list, self.workspace.console_uitk.detail, self.workspace.console_uitk.empty)
         else {
             return;
         };
-        let st = &mut self.console_uitk;
+        let st = &mut self.workspace.console_uitk;
         // The log copy is brought up to date incrementally: only new messages are copied and filtered.
         let dropped: i64 = {
             let mut d = st.data.borrow_mut();

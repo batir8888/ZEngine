@@ -407,7 +407,7 @@ impl EditorApp {
             0.0,
         );
         // Menus that stay popups.
-        if std::mem::take(&mut self.inspector_uitk.add_component) {
+        if std::mem::take(&mut self.workspace.inspector_uitk.add_component) {
             let mut items: Vec<(String, Json)> = zengine_scene::ComponentRegistry::addable_names()
                 .into_iter()
                 .map(|n| (n.clone(), serde_json::json!({"name": n, "script": false})))
@@ -433,7 +433,7 @@ impl EditorApp {
                 280.0,
             );
         }
-        let comp = std::mem::take(&mut self.inspector_uitk.component_menu);
+        let comp = std::mem::take(&mut self.workspace.inspector_uitk.component_menu);
         if comp != 0 {
             self.open_menu(
                 move |a| {
@@ -487,11 +487,11 @@ impl EditorApp {
                 scene.component_type_version::<ScriptComponent>(),
                 scene.component_type_version::<Cloth>(),
                 self.engine.state() == PlayState::Edit,
-                self.inspector_uitk.nonce,
-                self.inspector_uitk.filter.is_empty(),
+                self.workspace.inspector_uitk.nonce,
+                self.workspace.inspector_uitk.filter.is_empty(),
             )
         };
-        if let Some((prev, cached)) = &self.inspector_uitk.cached_key
+        if let Some((prev, cached)) = &self.workspace.inspector_uitk.cached_key
             && *prev == stamp
         {
             return cached.clone();
@@ -499,22 +499,22 @@ impl EditorApp {
         let key = format!(
             "{}#{}#{}",
             self.inspector_signature(go),
-            self.inspector_uitk.nonce,
-            self.inspector_uitk.filter.is_empty()
+            self.workspace.inspector_uitk.nonce,
+            self.workspace.inspector_uitk.filter.is_empty()
         );
-        self.inspector_uitk.cached_key = Some((stamp, key.clone()));
+        self.workspace.inspector_uitk.cached_key = Some((stamp, key.clone()));
         key
     }
 
     /// Builds the panel for the selected object (C++ `BuildUITKInspector`).
     fn build_uitk_inspector(&mut self, f: &mut Form<EditorApp>) {
         let Some(go) = self.selected_object() else { return };
-        self.inspector_uitk.sig = self.inspector_signature(go);
-        self.inspector_uitk.rebuilt = true;
+        self.workspace.inspector_uitk.sig = self.inspector_signature(go);
+        self.workspace.inspector_uitk.rebuilt = true;
         let weak = Rc::downgrade(&self.engine);
         let scroll = f.begin_scroll("zengine-inspector");
         scroll.content().add_class("zengine-inspector__content");
-        self.inspector_uitk.root = Some(scroll.el());
+        self.workspace.inspector_uitk.root = Some(scroll.el());
         let (name, instance, prefab_asset, is_root) = {
             let scene = self.scene();
             let g = scene.get(go).expect("selected");
@@ -670,7 +670,7 @@ impl EditorApp {
                         crate::app::defer(|a| {
                             a.show.settings = true;
                             a.settings_section = "Tags".into();
-                            a.inspector_uitk.nonce += 1;
+                            a.workspace.inspector_uitk.nonce += 1;
                         });
                         return false;
                     }
@@ -717,7 +717,7 @@ impl EditorApp {
             self.build_component_box(f, go, target, &weak);
         }
 
-        f.btn("Add Component", |a| a.inspector_uitk.add_component = true, "zengine-add-component");
+        f.btn("Add Component", |a| a.workspace.inspector_uitk.add_component = true, "zengine-add-component");
         f.end();
         // After the build (and every frame): prefab overrides and the search filter.
         f.on_sync(move |a| a.inspector_post_sync(go));
@@ -749,7 +749,7 @@ impl EditorApp {
             Some(s) => format!("Script:{s}"),
             None => type_name.to_string(),
         };
-        let folds = self.inspector_uitk.folds.clone();
+        let folds = self.workspace.inspector_uitk.folds.clone();
         let is_open = {
             let folds = folds.clone();
             let key = fold_key.clone();
@@ -804,7 +804,7 @@ impl EditorApp {
         }
         f.text(&title, "zengine-component__title");
         if let Target::Component(c) = target {
-            let menu = f.btn("", move |a| a.inspector_uitk.component_menu = c, "zengine-component__menu");
+            let menu = f.btn("", move |a| a.workspace.inspector_uitk.component_menu = c, "zengine-component__menu");
             menu.set_tooltip("Component menu");
             let me = menu.el();
             menu.set_generate_visual_content(move |p, r| {
@@ -818,7 +818,10 @@ impl EditorApp {
                     );
                 }
             });
-            hdr.register_callback(EventType::ContextClick, f.callback(move |a, _| a.inspector_uitk.component_menu = c));
+            hdr.register_callback(
+                EventType::ContextClick,
+                f.callback(move |a, _| a.workspace.inspector_uitk.component_menu = c),
+            );
         }
         f.end();
         let body = f.begin_box("zengine-component__body");
@@ -1078,16 +1081,16 @@ impl EditorApp {
     /// After a rebuild and whenever the scene or database changes: prefab override highlights; the search filter
     /// when it or the panel changed.
     fn inspector_post_sync(&mut self, go: ObjectId) {
-        let rebuilt = std::mem::take(&mut self.inspector_uitk.rebuilt);
-        let Some(root) = self.inspector_uitk.root.filter(|r| r.is_alive()) else { return };
+        let rebuilt = std::mem::take(&mut self.workspace.inspector_uitk.rebuilt);
+        let Some(root) = self.workspace.inspector_uitk.root.filter(|r| r.is_alive()) else { return };
         // Diffing against the prefab serializes every component: only recompute when versions actually changed.
         let stamp = {
             let scene = self.scene();
             let db = self.db();
             (go, scene.content_version(), db.version(), scene.structure_version())
         };
-        if rebuilt || stamp != self.inspector_uitk.overrides_stamp {
-            self.inspector_uitk.overrides_stamp = stamp;
+        if rebuilt || stamp != self.workspace.inspector_uitk.overrides_stamp {
+            self.workspace.inspector_uitk.overrides_stamp = stamp;
             let (is_prefab, overrides) = {
                 let mut db = self.engine.db().borrow_mut();
                 let mut scene = self.engine.scene().borrow_mut();
@@ -1097,7 +1100,7 @@ impl EditorApp {
                     (false, HashSet::new())
                 }
             };
-            if is_prefab || !self.inspector_uitk.overrides.is_empty() {
+            if is_prefab || !self.workspace.inspector_uitk.overrides.is_empty() {
                 root.visit(&mut |e| {
                     let on_opt =
                         e.read_user_json(|j| j.get("override").and_then(|v| v.as_str()).map(|o| overrides.contains(o)));
@@ -1108,9 +1111,9 @@ impl EditorApp {
                     }
                 });
             }
-            self.inspector_uitk.overrides = overrides;
+            self.workspace.inspector_uitk.overrides = overrides;
         }
-        if rebuilt || self.inspector_uitk.filter != self.inspector_uitk.filter_applied {
+        if rebuilt || self.workspace.inspector_uitk.filter != self.workspace.inspector_uitk.filter_applied {
             self.apply_inspector_filter();
         }
     }
@@ -1118,12 +1121,12 @@ impl EditorApp {
     /// Shows the components and rows whose labels contain the filter text (a matching component title shows the
     /// whole component; a search opens folded components).
     pub fn apply_inspector_filter(&mut self) {
-        self.inspector_uitk.filter_applied = self.inspector_uitk.filter.clone();
-        let Some(root) = self.inspector_uitk.root.filter(|r| r.is_alive()) else { return };
-        if self.inspector_uitk.filter.is_empty() {
+        self.workspace.inspector_uitk.filter_applied = self.workspace.inspector_uitk.filter.clone();
+        let Some(root) = self.workspace.inspector_uitk.root.filter(|r| r.is_alive()) else { return };
+        if self.workspace.inspector_uitk.filter.is_empty() {
             return; // the rebuild cleared every mark
         }
-        let f = self.inspector_uitk.filter.to_lowercase();
+        let f = self.workspace.inspector_uitk.filter.to_lowercase();
         let mut boxes = Vec::new();
         root.visit(&mut |e| {
             if e.has_class("zengine-component") {

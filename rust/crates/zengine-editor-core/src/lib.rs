@@ -49,7 +49,7 @@
 //!   EditorApp` blocks). Shared state is in public fields with the C++ names in snake case (`selected`,
 //!   `extra_selection`, `selected_asset`, `current_folder`, `undo`, `cam`, `tool`, `show.<window>`, `prefs`,
 //!   `dialog`, `stage` ...). State that belongs to one panel module is that module's `State` struct, in the field
-//!   named after the module (`app.timeline_window`, `app.version_control` ...): a panel port adds fields there and
+//!   named after the module (`app.graphs.timeline_window`, `app.tools.version_control` ...): a panel port adds fields there and
 //!   methods in its own file, without touching `app.rs`.
 //! - **Engine.** `app.engine` (`Rc<Engine>`); `app.scene()` / `app.scene_mut()` / `app.db()` borrow the scene and
 //!   the asset database. Never hold a borrow across a call into scripts or across another `app` method that
@@ -112,4 +112,5 @@ pub mod stages;
 pub mod tasks;
 pub mod windows;
 
-pub use app::{Args, EditorApp, main_with_args};
+pub use app::{Args, EditorApp, EditorCommand, EditorServiceBridge, run_with_args};
+pub use hooks::EditorExtensions;

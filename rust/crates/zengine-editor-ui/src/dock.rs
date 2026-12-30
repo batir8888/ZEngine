@@ -20,7 +20,7 @@ use zengine_math::{Color, Vec2};
 use zengine_ui::uitk::{Element, EventType, Label, Painter, Rect, StyleSheet, VisualElement};
 
 use crate::gui;
-use crate::host::{LeakOnExit, UiHost};
+use crate::host::UiHost;
 use crate::theme;
 
 const TAB_BAR_H: f32 = 26.0;
@@ -349,20 +349,20 @@ impl Default for DockManager {
 }
 
 thread_local! {
-    static DOCK: RefCell<LeakOnExit<DockManager>> = const { RefCell::new(LeakOnExit(None)) };
+    static DOCK: RefCell<Option<DockManager>> = const { RefCell::new(None) };
 }
 
 /// The thread's dock manager (C++ `Dock()`). Do not call dock functions from inside `f`.
 pub fn with_dock<R>(f: impl FnOnce(&mut DockManager) -> R) -> R {
-    let mut d = DOCK.with(|d| d.borrow_mut().0.take()).unwrap_or_default();
+    let mut d = DOCK.with(|d| d.borrow_mut().take()).unwrap_or_default();
     let r = f(&mut d);
-    DOCK.with(|slot| slot.borrow_mut().0 = Some(d));
+    DOCK.with(|slot| *slot.borrow_mut() = Some(d));
     r
 }
 
-/// Drops the manager (tests).
+/// Drops the manager (tests and editor shutdown).
 pub fn reset_dock() {
-    let d = DOCK.with(|d| d.borrow_mut().0.take());
+    let d = DOCK.with(|d| d.borrow_mut().take());
     drop(d);
 }
 
@@ -1671,7 +1671,7 @@ impl DockManager {
         if self.drag_cancelled && !gui::is_mouse_down(0) {
             self.drag_cancelled = false;
         }
-        if gui::is_key_pressed(gui::key::ESCAPE, false) {
+        if gui::is_key_pressed(gui::Key::Escape, false) {
             self.cancel_drag();
         }
         // Splitters.

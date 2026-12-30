@@ -238,10 +238,10 @@ impl EditorApp {
     /// The window content (called inside the Hierarchy dock window).
     pub fn draw_uitk_hierarchy(&mut self) {
         self.toolkit_window("Hierarchy", |f, a| a.build_uitk_hierarchy(f), Some(HIERARCHY_USS), 0.0, 0.0);
-        if !self.hierarchy_uitk.drag_installed
+        if !self.workspace.hierarchy_uitk.drag_installed
             && let Some(host) = self.uitk_windows.get_mut("Hierarchy").and_then(|w| w.host_mut())
         {
-            self.hierarchy_uitk.drag_installed = true;
+            self.workspace.hierarchy_uitk.drag_installed = true;
             let weak = Rc::downgrade(&self.engine);
             host.drag_source = Some(Box::new(move |pressed: Element| -> Option<DragPayload> {
                 let row = row_of(Some(pressed))?;
@@ -257,11 +257,11 @@ impl EditorApp {
         }
 
         // Menus: toolkit menus recorded from the shared menu code (it includes script-registered items).
-        if std::mem::take(&mut self.hierarchy_uitk.pending_create) {
+        if std::mem::take(&mut self.workspace.hierarchy_uitk.pending_create) {
             self.open_menu(|a| a.draw_hierarchy_create_items(), None);
         }
-        if std::mem::take(&mut self.hierarchy_uitk.pending_context) {
-            let id = self.hierarchy_uitk.context_object;
+        if std::mem::take(&mut self.workspace.hierarchy_uitk.pending_context) {
+            let id = self.workspace.hierarchy_uitk.context_object;
             self.open_menu(
                 move |a| {
                     if a.scene().is_alive(id) {
@@ -271,7 +271,7 @@ impl EditorApp {
                 None,
             );
         }
-        let typing = self.hierarchy_uitk.tree.and_then(|t| t.panel()).is_some_and(|p| p.wants_text_input());
+        let typing = self.workspace.hierarchy_uitk.tree.and_then(|t| t.panel()).is_some_and(|p| p.wants_text_input());
         if gui::is_window_focused() && !typing {
             if gui::is_key_pressed(gui::function(2), false) && self.selected != 0 {
                 self.renaming_object = self.selected;
@@ -286,8 +286,8 @@ impl EditorApp {
     fn build_uitk_hierarchy(&mut self, f: &mut Form<EditorApp>) {
         let q = f.queue();
         let weak = Rc::downgrade(&self.engine);
-        let shared = self.hierarchy_uitk.shared.clone();
-        self.hierarchy_uitk.queue = q.clone();
+        let shared = self.workspace.hierarchy_uitk.shared.clone();
+        self.workspace.hierarchy_uitk.queue = q.clone();
 
         f.begin_box("hier-toolbar");
         let search = f.add(TextField::new(""));
@@ -299,11 +299,11 @@ impl EditorApp {
             search.register_callback(EventType::Change, move |e| {
                 if e.target == Some(search.el()) {
                     let v = search.value();
-                    q.push(move |a: &mut EditorApp| a.hierarchy_uitk.filter = v);
+                    q.push(move |a: &mut EditorApp| a.workspace.hierarchy_uitk.filter = v);
                 }
             });
         }
-        let add = f.btn("+", |a| a.hierarchy_uitk.pending_create = true, "hier-add");
+        let add = f.btn("+", |a| a.workspace.hierarchy_uitk.pending_create = true, "hier-add");
         add.set_tooltip("Create");
         f.end();
         let stage_bar = f.imgui(|a| a.draw_stage_bar(true));
@@ -433,11 +433,11 @@ impl EditorApp {
                         if !a.is_selected(id) {
                             a.select(id);
                         }
-                        a.hierarchy_uitk.context_object = id;
-                        a.hierarchy_uitk.pending_context = true;
+                        a.workspace.hierarchy_uitk.context_object = id;
+                        a.workspace.hierarchy_uitk.pending_context = true;
                     });
                 }
-                None => q.push(|a: &mut EditorApp| a.hierarchy_uitk.pending_create = true),
+                None => q.push(|a: &mut EditorApp| a.workspace.hierarchy_uitk.pending_create = true),
             });
         }
         {
@@ -461,11 +461,11 @@ impl EditorApp {
             });
         }
         f.on_sync(|a| a.sync_uitk_hierarchy());
-        self.hierarchy_uitk.tree = Some(tree);
-        self.hierarchy_uitk.search = Some(search);
-        self.hierarchy_uitk.empty = Some(empty);
-        self.hierarchy_uitk.stage_bar = Some(stage_bar);
-        self.hierarchy_uitk.built = None;
+        self.workspace.hierarchy_uitk.tree = Some(tree);
+        self.workspace.hierarchy_uitk.search = Some(search);
+        self.workspace.hierarchy_uitk.empty = Some(empty);
+        self.workspace.hierarchy_uitk.stage_bar = Some(stage_bar);
+        self.workspace.hierarchy_uitk.built = None;
     }
 
     /// Per frame before the panel is drawn: mirrors the editor state for the callbacks, rebuilds or rebinds the
@@ -473,10 +473,10 @@ impl EditorApp {
     fn sync_uitk_hierarchy(&mut self) {
         self.sync_scene_visibility();
         let (Some(tree), Some(search), Some(empty), Some(stage_bar)) = (
-            self.hierarchy_uitk.tree,
-            self.hierarchy_uitk.search,
-            self.hierarchy_uitk.empty,
-            self.hierarchy_uitk.stage_bar,
+            self.workspace.hierarchy_uitk.tree,
+            self.workspace.hierarchy_uitk.search,
+            self.workspace.hierarchy_uitk.empty,
+            self.workspace.hierarchy_uitk.stage_bar,
         ) else {
             return;
         };
@@ -485,8 +485,8 @@ impl EditorApp {
             tree.set_item_height(theme::row_height());
         }
         {
-            let mut sh = self.hierarchy_uitk.shared.borrow_mut();
-            sh.filter = self.hierarchy_uitk.filter.clone();
+            let mut sh = self.workspace.hierarchy_uitk.shared.borrow_mut();
+            sh.filter = self.workspace.hierarchy_uitk.filter.clone();
             sh.stage_light = self.stage.active.then_some(self.stage.light);
             if sh.hidden != self.scene_hidden {
                 sh.hidden = self.scene_hidden.clone();
@@ -499,8 +499,9 @@ impl EditorApp {
         if stage_bar.style().display_none == self.stage.active {
             stage_bar.set_style("display", if self.stage.active { "" } else { "none" });
         }
-        if !search.has_focus() && !search.input().has_focus() && search.value() != self.hierarchy_uitk.filter {
-            search.set_value(&self.hierarchy_uitk.filter, false);
+        if !search.has_focus() && !search.input().has_focus() && search.value() != self.workspace.hierarchy_uitk.filter
+        {
+            search.set_value(&self.workspace.hierarchy_uitk.filter, false);
         }
 
         // Rebuild when the scene structure or the search changes; rebind visible rows when what they show changed
@@ -509,27 +510,27 @@ impl EditorApp {
         let (sv, ecs_hash, need_rebuild) = {
             let scene = self.scene();
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            self.hierarchy_uitk.shared.borrow().ecs.hash(&mut h);
+            self.workspace.hierarchy_uitk.shared.borrow().ecs.hash(&mut h);
             let ecs_h = h.finish();
             let sv = scene.structure_version();
-            let same =
-                self.hierarchy_uitk.built.as_ref().is_some_and(|b| {
-                    b.0 == sv && b.1 == scene.path && b.2 == self.hierarchy_uitk.filter && b.3 == ecs_h
-                });
+            let same = self.workspace.hierarchy_uitk.built.as_ref().is_some_and(|b| {
+                b.0 == sv && b.1 == scene.path && b.2 == self.workspace.hierarchy_uitk.filter && b.3 == ecs_h
+            });
             (sv, ecs_h, !same)
         };
         if need_rebuild {
             let scene_path = self.scene().path.clone();
-            self.hierarchy_uitk.built = Some((sv, scene_path, self.hierarchy_uitk.filter.clone(), ecs_hash));
+            self.workspace.hierarchy_uitk.built =
+                Some((sv, scene_path, self.workspace.hierarchy_uitk.filter.clone(), ecs_hash));
             tree.rebuild();
-            let none = tree_children(&Rc::downgrade(&self.engine), &self.hierarchy_uitk.shared, 0).is_empty();
-            empty.set_text(if self.hierarchy_uitk.filter.is_empty() {
+            let none = tree_children(&Rc::downgrade(&self.engine), &self.workspace.hierarchy_uitk.shared, 0).is_empty();
+            empty.set_text(if self.workspace.hierarchy_uitk.filter.is_empty() {
                 "The scene is empty. Use + to create objects."
             } else {
                 "No objects match the search"
             });
             empty.set_style("display", if none { "" } else { "none" });
-            self.hierarchy_uitk.rows_sig = 0;
+            self.workspace.hierarchy_uitk.rows_sig = 0;
         } else {
             let lv = tree.list();
             let row_h = lv.kind().fixed_item_height.get().max(1.0);
@@ -560,8 +561,8 @@ impl EditorApp {
             });
             drop(scene);
             let sig = h.finish();
-            if sig != self.hierarchy_uitk.rows_sig {
-                self.hierarchy_uitk.rows_sig = sig;
+            if sig != self.workspace.hierarchy_uitk.rows_sig {
+                self.workspace.hierarchy_uitk.rows_sig = sig;
                 tree.refresh_items();
             }
         }
@@ -572,10 +573,10 @@ impl EditorApp {
             want.push(self.selected as u64);
         }
         want.extend(self.extra_selection.iter().map(|&i| i as u64));
-        if let Some(e) = self.entities_window.selected {
+        if let Some(e) = self.tools.entities_window.selected {
             want.push(entity_row(e.world, e.index, e.version));
         }
-        let mut have = self.hierarchy_uitk.shared.borrow().last_selection.clone();
+        let mut have = self.workspace.hierarchy_uitk.shared.borrow().last_selection.clone();
         want.sort_unstable();
         have.sort_unstable();
         if want != have {
@@ -586,7 +587,7 @@ impl EditorApp {
             if self.selected != 0 {
                 tree.scroll_to_id(self.selected as u64);
             }
-            self.hierarchy_uitk.shared.borrow_mut().last_selection = want;
+            self.workspace.hierarchy_uitk.shared.borrow_mut().last_selection = want;
         }
         let order_changed = tree.with_rows(|rows| {
             let mut n = 0usize;
@@ -614,7 +615,7 @@ impl EditorApp {
         }
 
         // Rename in place: a text field over the row (F2, context menu "Rename").
-        if self.renaming_object != 0 && self.hierarchy_uitk.renaming != self.renaming_object {
+        if self.renaming_object != 0 && self.workspace.hierarchy_uitk.renaming != self.renaming_object {
             self.start_hierarchy_rename(tree);
         }
     }
@@ -622,20 +623,20 @@ impl EditorApp {
     /// Play mode's ECS worlds: re-reads them (the entities of the open world nodes, or all matches of the search),
     /// opens worlds the first time they show, and drops the entity selection when an object or asset is selected.
     fn sync_hierarchy_ecs(&mut self, tree: Handle<TreeView>) {
-        if self.entities_window.selected.is_some() && (self.selected != 0 || !self.selected_asset.is_empty()) {
+        if self.tools.entities_window.selected.is_some() && (self.selected != 0 || !self.selected_asset.is_empty()) {
             self.select_entity(None);
         }
         if self.editing()
-            && self.entities_window.worlds.is_empty()
-            && self.hierarchy_uitk.shared.borrow().ecs.is_empty()
+            && self.tools.entities_window.worlds.is_empty()
+            && self.workspace.hierarchy_uitk.shared.borrow().ecs.is_empty()
         {
             return;
         }
-        let filter = self.hierarchy_uitk.filter.trim().to_string();
+        let filter = self.workspace.hierarchy_uitk.filter.trim().to_string();
         self.refresh_ecs_worlds(&filter, &|w| tree.is_expanded(world_row(w)), false);
         let mut opened = false;
-        for w in &self.entities_window.worlds {
-            if self.hierarchy_uitk.seen_worlds.insert(w.name.clone()) {
+        for w in &self.tools.entities_window.worlds {
+            if self.workspace.hierarchy_uitk.seen_worlds.insert(w.name.clone()) {
                 tree.set_expanded(world_row(w.index), true);
                 opened = true;
             }
@@ -643,17 +644,17 @@ impl EditorApp {
         if opened {
             self.refresh_ecs_worlds(&filter, &|w| tree.is_expanded(world_row(w)), true);
         }
-        if self.entities_window.worlds.is_empty() {
-            self.hierarchy_uitk.seen_worlds.clear();
+        if self.tools.entities_window.worlds.is_empty() {
+            self.workspace.hierarchy_uitk.seen_worlds.clear();
         }
-        let mut sh = self.hierarchy_uitk.shared.borrow_mut();
-        if sh.ecs != self.entities_window.worlds {
-            sh.ecs = self.entities_window.worlds.clone();
+        let mut sh = self.workspace.hierarchy_uitk.shared.borrow_mut();
+        if sh.ecs != self.tools.entities_window.worlds {
+            sh.ecs = self.tools.entities_window.worlds.clone();
         }
     }
 
     fn start_hierarchy_rename(&mut self, tree: Handle<TreeView>) {
-        if let Some(old) = self.hierarchy_uitk.rename_field.take() {
+        if let Some(old) = self.workspace.hierarchy_uitk.rename_field.take() {
             old.remove();
         }
         let target = self.renaming_object;
@@ -683,7 +684,7 @@ impl EditorApp {
         ));
         let raw = panel.overlay().hierarchy_add(field);
         raw.set_value(&name, false);
-        let q = self.hierarchy_uitk.queue.clone();
+        let q = self.workspace.hierarchy_uitk.queue.clone();
         let done = Rc::new(std::cell::Cell::new(false));
         raw.input().set_on_commit(move || {
             if done.replace(true) {
@@ -691,7 +692,7 @@ impl EditorApp {
             }
             let v = raw.value();
             q.push(move |a: &mut EditorApp| {
-                if a.hierarchy_uitk.rename_field != Some(raw) {
+                if a.workspace.hierarchy_uitk.rename_field != Some(raw) {
                     return;
                 }
                 let current = a.scene().get(target).map(|g| g.name.clone());
@@ -702,15 +703,15 @@ impl EditorApp {
                     a.mark_changed("Rename");
                 }
                 a.renaming_object = 0;
-                a.hierarchy_uitk.renaming = 0;
-                a.hierarchy_uitk.rename_field = None;
+                a.workspace.hierarchy_uitk.renaming = 0;
+                a.workspace.hierarchy_uitk.rename_field = None;
                 raw.remove();
             });
         });
         raw.input().focus();
         raw.input().select_all();
-        self.hierarchy_uitk.rename_field = Some(raw);
-        self.hierarchy_uitk.renaming = target;
+        self.workspace.hierarchy_uitk.rename_field = Some(raw);
+        self.workspace.hierarchy_uitk.renaming = target;
     }
 }
 

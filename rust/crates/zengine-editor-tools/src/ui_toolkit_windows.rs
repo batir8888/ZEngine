@@ -160,7 +160,7 @@ impl UiToolkitWindowsExt for EditorApp {
             Vec2::new(460.0, 640.0),
             |a| &mut a.show.uitk_samples,
             |app| {
-                let host = app.ui_toolkit_windows.host.get_or_insert_with(build_samples);
+                let host = app.tools.ui_toolkit_windows.host.get_or_insert_with(build_samples);
                 host.draw("samples", Vec2::default());
             },
         );

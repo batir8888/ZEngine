@@ -191,7 +191,7 @@ pub struct PhysicsDebugStats {
 
 pub struct State {
     /// GameObject > 3D Object > Terrain turns sculpting on (the brush settings are the Terrain inspector's,
-    /// `app.panels.terrain_*`).
+    /// `app.workspace.panels.terrain_*`).
     pub terrain_sculpt: bool,
     terrain_flatten_target: f32,
     terrain_stroke: bool,
@@ -204,7 +204,7 @@ pub struct State {
     /// Counters incremented whenever Scene/Game view render actually executes (for tests & profiling).
     pub scene_render_count: u64,
     pub game_render_count: u64,
-    /// Cloth Inspector toggles Edit-mode Scene view pin painting for mesh cloths (`app.panels.cloth_*`).
+    /// Cloth Inspector toggles Edit-mode Scene view pin painting for mesh cloths (`app.workspace.panels.cloth_*`).
     pub cloth_paint: bool,
     pub scene_rt: Option<RenderTarget>,
     pub game_rt: Option<RenderTarget>,

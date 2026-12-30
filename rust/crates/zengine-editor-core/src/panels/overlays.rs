@@ -68,7 +68,7 @@ impl Default for State {
 impl EditorApp {
     /// The built-in overlays, and the script overlays of the current code (listed once per code load).
     pub fn ensure_overlays(&mut self) {
-        let list = &mut self.overlays.overlays;
+        let list = &mut self.views.overlays.overlays;
         // The transform tools live in the Scene view toolbar (they were a floating "Tools" overlay).
         list.retain(|o| o.id != "tools");
         let mut add = |id: &str, title: &str, visible: bool, dock: i32| {
@@ -83,12 +83,12 @@ impl EditorApp {
         // Script overlays ([Overlay]).
         let e = self.engine.clone();
         let generation = e.scripts().code_generation();
-        if generation == self.overlays.overlays_gen {
+        if generation == self.views.overlays.overlays_gen {
             return;
         }
-        self.overlays.overlays_gen = generation;
+        self.views.overlays.overlays_gen = generation;
         let reply = if e.scripts().ready() { e.scripts().call(&json!({"cmd": "overlays"})) } else { Json::Null };
-        let list = &mut self.overlays.overlays;
+        let list = &mut self.views.overlays.overlays;
         for o in list.iter_mut().filter(|o| o.custom) {
             o.available = false;
         }
@@ -119,8 +119,8 @@ impl EditorApp {
 
     /// Reads `Library/Overlays.json` (then adds the missing built-in and script overlays).
     pub fn load_overlays(&mut self) {
-        self.overlays.overlays.clear();
-        self.overlays.overlays_gen = -1;
+        self.views.overlays.overlays.clear();
+        self.views.overlays.overlays_gen = -1;
         let file = self.project_root.join("Library").join("Overlays.json");
         if let Ok(text) = zengine_core::files::read_text_file(&file)
             && let Ok(Json::Array(a)) = serde_json::from_str::<Json>(&text)
@@ -142,7 +142,7 @@ impl EditorApp {
                     ..Default::default()
                 };
                 if !s.id.is_empty() {
-                    self.overlays.overlays.push(s);
+                    self.views.overlays.overlays.push(s);
                 }
             }
         }
@@ -152,7 +152,8 @@ impl EditorApp {
     /// The overlays file content (C++ key order).
     pub fn overlays_json(&self) -> Json {
         Json::Array(
-            self.overlays
+            self.views
+                .overlays
                 .overlays
                 .iter()
                 .map(|o| {
@@ -175,7 +176,7 @@ impl EditorApp {
     pub fn draw_overlay_menu(&mut self) {
         self.ensure_overlays();
         let mut changed = false;
-        for o in &mut self.overlays.overlays {
+        for o in &mut self.views.overlays.overlays {
             if o.custom && !o.available {
                 continue;
             }
@@ -183,7 +184,7 @@ impl EditorApp {
         }
         menu::separator();
         if menu::menu_item("Reset positions", None, false, true) {
-            for o in &mut self.overlays.overlays {
+            for o in &mut self.views.overlays.overlays {
                 o.dock = match o.id.as_str() {
                     "tools" => 1,
                     "camera" => 4,
@@ -201,7 +202,7 @@ impl EditorApp {
 
     /// The overlay header's context menu (dock place, collapse, hide) for overlay `id`: true when it changed.
     pub fn overlay_context_items(&mut self, id: &str) -> bool {
-        let Some(o) = self.overlays.overlays.iter_mut().find(|o| o.id == id) else { return false };
+        let Some(o) = self.views.overlays.overlays.iter_mut().find(|o| o.id == id) else { return false };
         let mut changed = false;
         for (d, name) in DOCK_NAMES.iter().enumerate() {
             if menu::menu_item(name, None, o.dock == d as i32, true) {
@@ -229,7 +230,7 @@ impl EditorApp {
             None => (rest, None),
         };
         self.ensure_overlays();
-        for o in self.overlays.overlays.iter_mut().filter(|o| o.id == id) {
+        for o in self.views.overlays.overlays.iter_mut().filter(|o| o.id == id) {
             o.visible = true;
             if let Some(d) = dock {
                 o.dock = d;

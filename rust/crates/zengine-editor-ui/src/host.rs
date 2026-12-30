@@ -46,18 +46,6 @@ impl ImmediateGui {
 
 // ------------------------------------------------------------------ shared state
 
-/// A per-thread value that is not dropped when its thread ends: panels it holds would reach the toolkit's
-/// per-thread registry after that was destroyed (the C++ statics were leaked the same way).
-pub struct LeakOnExit<T>(pub Option<T>);
-
-impl<T> Drop for LeakOnExit<T> {
-    fn drop(&mut self) {
-        if let Some(v) = self.0.take() {
-            std::mem::forget(v);
-        }
-    }
-}
-
 thread_local! {
     static HIGHLIGHT: Cell<u32> = const { Cell::new(0) };
     static PICK_MODE: Cell<bool> = const { Cell::new(false) };
@@ -67,7 +55,7 @@ thread_local! {
     static EXTERNAL_VIEWS: RefCell<HashMap<usize, (Arc<Texture>, View)>> = RefCell::new(HashMap::new());
     static VIEW_TEXTURES: RefCell<HashMap<u64, Arc<Texture>>> = RefCell::new(HashMap::new());
     static TIP: RefCell<TipState> = RefCell::new(TipState::default());
-    static TIP_HOST: RefCell<LeakOnExit<(UiHost, Handle<Label>)>> = const { RefCell::new(LeakOnExit(None)) };
+    static TIP_HOST: RefCell<Option<(UiHost, Handle<Label>)>> = const { RefCell::new(None) };
     /// The editor sheet and the [`theme::generation`] it was built for.
     static EDITOR_SHEET: RefCell<Option<(u64, Rc<StyleSheet>)>> = const { RefCell::new(None) };
 }
@@ -121,6 +109,16 @@ pub fn view_texture(view: &View) -> Arc<Texture> {
     VIEW_TEXTURES.with(|m| m.borrow_mut().insert(view.id, t.clone()));
     EXTERNAL_VIEWS.with(|m| m.borrow_mut().insert(Arc::as_ptr(&t) as usize, (t.clone(), view.clone())));
     t
+}
+
+/// Drops thread-local tooltip host, external GPU views, and callbacks deterministically on editor shutdown.
+pub fn shutdown() {
+    let tip = TIP_HOST.with(|h| h.borrow_mut().take());
+    drop(tip);
+    release_external_views();
+    ON_PICK.with(|c| *c.borrow_mut() = None);
+    TEXTURE_LOADER.with(|c| *c.borrow_mut() = None);
+    EDITOR_SHEET.with(|s| *s.borrow_mut() = None);
 }
 
 /// Forgets the GPU views behind placeholder textures (see [`crate::gui::release_gpu_resources`]).
@@ -449,7 +447,7 @@ impl UiHost {
             }
             // A click outside the panel and its popups closes them (not the click that opened them); Escape too.
             let click_outside = !hovered && !active && (gui::is_mouse_clicked(0) || gui::is_mouse_clicked(1));
-            if self.overlay_frames > 0 && (click_outside || gui::is_key_pressed(gui::key::ESCAPE, false)) {
+            if self.overlay_frames > 0 && (click_outside || gui::is_key_pressed(gui::Key::Escape, false)) {
                 uitk::close_menus(&p);
             }
             self.overlay_frames += 1;
@@ -598,7 +596,7 @@ impl UiHost {
         }
         if self.focused && p.focused().is_some() && window_focused {
             for &k in KEYS {
-                let key = Key::from_vk(k);
+                let key = Key::from_platform(k);
                 if gui::is_key_pressed(k, true) {
                     p.key_down(key, mods);
                 }
@@ -682,50 +680,50 @@ impl UiHost {
 }
 
 /// The keys forwarded to a focused panel.
-const KEYS: &[i32] = &[
-    gui::key::TAB,
-    gui::key::LEFT,
-    gui::key::RIGHT,
-    gui::key::UP,
-    gui::key::DOWN,
-    gui::key::HOME,
-    gui::key::END,
-    gui::key::PAGE_UP,
-    gui::key::PAGE_DOWN,
-    gui::key::BACKSPACE,
-    gui::key::DELETE,
-    gui::key::ENTER,
-    gui::key::ESCAPE,
-    gui::key::SPACE,
-    gui::key::F1 + 1,
-    gui::key::LEFT_BRACKET,
-    gui::key::RIGHT_BRACKET,
-    0x41,
-    0x42,
-    0x43,
-    0x44,
-    0x45,
-    0x46,
-    0x47,
-    0x48,
-    0x49,
-    0x4A,
-    0x4B,
-    0x4C,
-    0x4D,
-    0x4E,
-    0x4F,
-    0x50,
-    0x51,
-    0x52,
-    0x53,
-    0x54,
-    0x55,
-    0x56,
-    0x57,
-    0x58,
-    0x59,
-    0x5A,
+const KEYS: &[gui::Key] = &[
+    gui::Key::Tab,
+    gui::Key::Left,
+    gui::Key::Right,
+    gui::Key::Up,
+    gui::Key::Down,
+    gui::Key::Home,
+    gui::Key::End,
+    gui::Key::PageUp,
+    gui::Key::PageDown,
+    gui::Key::Backspace,
+    gui::Key::Delete,
+    gui::Key::Enter,
+    gui::Key::Escape,
+    gui::Key::Space,
+    gui::Key::F2,
+    gui::Key::LeftBracket,
+    gui::Key::RightBracket,
+    gui::Key::A,
+    gui::Key::B,
+    gui::Key::C,
+    gui::Key::D,
+    gui::Key::E,
+    gui::Key::F,
+    gui::Key::G,
+    gui::Key::H,
+    gui::Key::I,
+    gui::Key::J,
+    gui::Key::K,
+    gui::Key::L,
+    gui::Key::M,
+    gui::Key::N,
+    gui::Key::O,
+    gui::Key::P,
+    gui::Key::Q,
+    gui::Key::R,
+    gui::Key::S,
+    gui::Key::T,
+    gui::Key::U,
+    gui::Key::V,
+    gui::Key::W,
+    gui::Key::X,
+    gui::Key::Y,
+    gui::Key::Z,
 ];
 
 /// A drag payload as the JSON toolkit elements receive in DragUpdated / DragPerform.
@@ -819,7 +817,7 @@ pub fn draw_tooltip_layer() {
     if text.is_empty() {
         return;
     }
-    let mut slot = TIP_HOST.with(|h| h.borrow_mut().0.take());
+    let mut slot = TIP_HOST.with(|h| h.borrow_mut().take());
     let (host, label) = slot.get_or_insert_with(|| {
         let host = UiHost::new("Tooltips");
         host.root().set_inline_style("background-color: rgba(0, 0, 0, 0); align-items: flex-start");
@@ -847,7 +845,7 @@ pub fn draw_tooltip_layer() {
     gui::begin("##uitktooltips", gui::flags::NO_INPUTS | gui::flags::TOPMOST);
     host.draw("tips", Vec2::new(440.0, size.y));
     gui::end();
-    TIP_HOST.with(|h| h.borrow_mut().0 = slot);
+    TIP_HOST.with(|h| *h.borrow_mut() = slot);
 }
 
 /// Screen position of a panel-space point of an element's panel hosted at `host_origin`.

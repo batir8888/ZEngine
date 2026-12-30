@@ -18,27 +18,27 @@ pub struct State {
 
 impl EditorApp {
     pub fn vfx_graph_open(&self) -> bool {
-        self.vfx_graph_window.open
+        self.graphs.vfx_graph_window.open
     }
     pub fn open_vfx_graph(&mut self, path: &str) {
-        (crate::hooks::get().graphs.open_vfx_graph)(self, path);
+        (self.extensions.graphs.open_vfx_graph)(self, path);
     }
     pub fn save_vfx_graph(&mut self) {
-        (crate::hooks::get().graphs.save_vfx_graph)(self);
+        (self.extensions.graphs.save_vfx_graph)(self);
     }
     pub fn vfx_commit(&mut self) {
-        (crate::hooks::get().graphs.vfx_commit)(self);
+        (self.extensions.graphs.vfx_commit)(self);
     }
     pub fn vfx_undo(&mut self, redo: bool) {
-        (crate::hooks::get().graphs.vfx_undo)(self, redo);
+        (self.extensions.graphs.vfx_undo)(self, redo);
     }
     pub fn create_vfx_asset(&mut self, folder: &str) -> String {
-        (crate::hooks::get().graphs.create_vfx_asset)(self, folder)
+        (self.extensions.graphs.create_vfx_asset)(self, folder)
     }
     pub fn draw_vfx_graph_window(&mut self) {
-        (crate::hooks::get().graphs.draw_vfx_graph_window)(self);
+        (self.extensions.graphs.draw_vfx_graph_window)(self);
     }
     pub fn vfx_graph_test_command(&mut self, c: &str) -> bool {
-        (crate::hooks::get().graphs.vfx_graph_test_command)(self, c)
+        (self.extensions.graphs.vfx_graph_test_command)(self, c)
     }
 }

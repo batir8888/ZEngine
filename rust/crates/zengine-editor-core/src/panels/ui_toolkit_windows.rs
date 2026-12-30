@@ -10,6 +10,6 @@ pub struct State {
 
 impl EditorApp {
     pub fn draw_ui_toolkit_samples(&mut self) {
-        (crate::hooks::get().tools.draw_ui_toolkit_samples)(self);
+        (self.extensions.tools.draw_ui_toolkit_samples)(self);
     }
 }

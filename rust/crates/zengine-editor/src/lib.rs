@@ -2,9 +2,9 @@
 //! executable.
 
 pub use zengine_editor_core::{
-    Args, EditorApp, app, asset_ops, automation, component_ops, dock, edit, form, frame, gui, host, icons, imtk,
-    json_dump, layouts, menu, menus, platform, progress, remote, search, shell, shortcuts, stages, tasks, theme, undo,
-    windows,
+    Args, EditorApp, EditorCommand, EditorExtensions, EditorServiceBridge, app, asset_ops, automation, component_ops,
+    dock, edit, form, frame, gui, host, icons, imtk, json_dump, layouts, menu, menus, platform, progress, remote,
+    search, shell, shortcuts, stages, tasks, theme, undo, windows,
 };
 
 pub mod panels {
@@ -27,18 +27,22 @@ pub mod panels {
     };
 }
 
-/// Registers all panel crate hooks with `zengine-editor-core`. Idempotent.
-pub fn register_panels() {
-    zengine_editor_core::hooks::install(zengine_editor_core::hooks::PanelHooks {
-        build_id: zengine_build::id,
-        graphs: zengine_editor_graphs::hooks(),
-        tools: zengine_editor_tools::hooks(),
-        scripting: zengine_editor_scripting::hooks(),
-    });
+/// Builds the full [`EditorExtensions`] bundle wiring all panel crates into an [`EditorApp`].
+pub fn extensions() -> EditorExtensions {
+    EditorExtensions {
+        build_id: zengine_build::id(),
+        graphs: zengine_editor_graphs::extensions(),
+        tools: zengine_editor_tools::extensions(),
+        scripting: zengine_editor_scripting::extensions(),
+    }
 }
 
-/// Runs the editor with command-line arguments (registers panel hooks first).
+/// Creates an [`EditorApp`] with all panel extensions attached.
+pub fn new_app(args: Args) -> EditorApp {
+    EditorApp::with_extensions(args, extensions())
+}
+
+/// Runs the editor with command-line arguments and all panel extensions attached.
 pub fn main_with_args(args: Vec<String>) -> i32 {
-    register_panels();
-    zengine_editor_core::main_with_args(args)
+    zengine_editor_core::run_with_args(args, extensions())
 }

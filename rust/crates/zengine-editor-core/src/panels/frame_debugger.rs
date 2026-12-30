@@ -25,15 +25,15 @@ impl EditorApp {
 
     /// The window is closed: capture is off.
     pub fn frame_debugger_disabled(&mut self) {
-        self.frame_debugger.enabled = false;
+        self.tools.frame_debugger.enabled = false;
     }
 
     /// Automation: "frame-debug" (window open, capture on, Game view focused), `"frame-event:<n>"`.
     pub fn frame_debugger_test_command(&mut self, c: &str) -> bool {
         if c == "frame-debug" {
             self.show.frame_debugger = true;
-            self.frame_debugger.enabled = true;
-            self.frame_debugger.selected = -1;
+            self.tools.frame_debugger.enabled = true;
+            self.tools.frame_debugger.selected = -1;
             self.show.game = true;
             self.pending_focus_window = "Game".into();
             return true;
@@ -47,7 +47,7 @@ impl EditorApp {
                 .take_while(|(i, ch)| ch.is_ascii_digit() || (*i == 0 && *ch == '-'))
                 .map(|x| x.1)
                 .collect();
-            self.frame_debugger.selected = digits.parse().unwrap_or(0);
+            self.tools.frame_debugger.selected = digits.parse().unwrap_or(0);
             return true;
         }
         false

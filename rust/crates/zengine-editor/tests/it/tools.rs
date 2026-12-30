@@ -22,8 +22,7 @@ fn open_app(dir: &Path) -> EditorApp {
     gui::use_local_clipboard(true);
     let root = dir.join("Proj");
     assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
-    zengine_editor::register_panels();
-    let mut app = EditorApp::new(Args::default());
+    let mut app = zengine_editor::new_app(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.join("Shortcuts"));
     app.register_commands();
@@ -328,15 +327,15 @@ fn dialogs_show_and_close() {
     app.set_status("Hello toast", 1);
     frames(&mut app, 1);
     assert!(gui::find_window_by_name("##Toasts").is_some());
-    let host = app.dialogs_uitk.toast_host.as_ref().expect("toast host");
+    let host = app.workspace.dialogs_uitk.toast_host.as_ref().expect("toast host");
     assert!(has_label(host.root(), "Hello toast"));
     // Content Drawer slides in and closes with Escape.
     app.toggle_content_drawer();
     frames(&mut app, 3);
-    assert!(app.dialogs_uitk.drawer_t > 0.0);
-    gui::add_key_event(gui::key::ESCAPE, true);
+    assert!(app.workspace.dialogs_uitk.drawer_t > 0.0);
+    gui::add_key_event(gui::Key::Escape, true);
     frames(&mut app, 1);
-    gui::add_key_event(gui::key::ESCAPE, false);
+    gui::add_key_event(gui::Key::Escape, false);
     frames(&mut app, 1);
     assert!(!app.content_drawer_open());
     app.shutdown();
@@ -431,8 +430,8 @@ fn player_build_copies_the_game_incrementally() {
     assert!(!dotnet.join("shared/Microsoft.NETCore.App/10.0.2").exists());
     assert!(!dotnet.join("shared/Microsoft.NETCore.App/9.0.0").exists());
     assert!(dotnet.join("LICENSE.txt").is_file() && !dotnet.join("dotnet.exe").exists());
-    assert_eq!(app.build_pipeline.last_build_exe, out.join(exe));
-    let r = app.build_pipeline.last_build.clone();
+    assert_eq!(app.tools.build_pipeline.last_build_exe, out.join(exe));
+    let r = app.tools.build_pipeline.last_build.clone();
     assert!(r.success && r.copied > 0 && r.files.iter().any(|f| f.1 == "Scenes"));
     // The shaders are precompiled inside game.pak: at least the built-in programs' stages.
     let shaders = r.files.iter().filter(|f| f.1 == "Shaders").count();
@@ -456,7 +455,7 @@ fn player_build_copies_the_game_incrementally() {
     std::fs::write(out.join("Logs").join("player.log"), b"log").unwrap();
     let (ok, msg) = app.build_player(&out);
     assert!(ok, "{msg}");
-    let r = &app.build_pipeline.last_build;
+    let r = &app.tools.build_pipeline.last_build;
     assert!(r.copied <= 1, "{r:?}");
     assert!(r.skipped > 0);
     assert_eq!(r.removed, 1);
@@ -498,8 +497,8 @@ fn player_build_copies_the_game_incrementally() {
     assert_eq!(std::fs::read(other_out.join(exe)).unwrap(), b"other player");
     assert!(other_out.join("dotnet/host/fxr/10.0.7").join(other_fxr).is_file());
     assert!(!other_out.join("dotnet/host/fxr/10.0.5").exists(), "not this machine's runtime");
-    assert_eq!(app.build_pipeline.last_build.platform, other.platform());
-    assert!(app.build_pipeline.last_build_exe.as_os_str().is_empty(), "a build for another OS does not run here");
+    assert_eq!(app.tools.build_pipeline.last_build.platform, other.platform());
+    assert!(app.tools.build_pipeline.last_build_exe.as_os_str().is_empty(), "a build for another OS does not run here");
     if other == Target::Linux {
         // Linux builds ship SPIR-V + compact `.refl` (no DXIL) packed inside game.pak.
         let linux_pak = zengine_core::pak::PakArchive::open(&other_out.join("game.pak")).expect("linux game.pak");
@@ -538,7 +537,7 @@ fn player_build_copies_the_game_incrementally() {
     app.engine.settings_mut().scripting_backend = 1;
     let (ok, msg) = app.build_player(&other_out);
     assert!(!ok && msg.contains("NativeAOT compiles for the OS it runs on only"), "{msg}");
-    assert_eq!(app.build_pipeline.last_build.scripting_backend, "NativeAOT");
+    assert_eq!(app.tools.build_pipeline.last_build.scripting_backend, "NativeAOT");
     app.engine.settings_mut().build_target = -1;
     let (ok, msg) = app.build_player(&out);
     assert!(!ok && msg.contains(&format!("aot{}ZEngine.dll", std::path::MAIN_SEPARATOR)), "{msg}");
@@ -623,8 +622,8 @@ fn player_build_copies_the_game_incrementally() {
     // Rebuilding unchanged web build hits incremental game.pak reuse (0 recompressed entries).
     let (ok, msg) = app.build_player(&web_out);
     assert!(ok, "{msg}");
-    assert_eq!(app.build_pipeline.last_build.copied, 0, "incremental web pak skips unchanged entries");
-    assert!(app.build_pipeline.last_build.skipped > 0);
+    assert_eq!(app.tools.build_pipeline.last_build.copied, 0, "incremental web pak skips unchanged entries");
+    assert!(app.tools.build_pipeline.last_build.skipped > 0);
     // If the project already has a BC7 desktop cache, a web build keeps it intact while shipping Basis in game.pak.
     app.db().import_textures(std::slice::from_ref(&web_tex), false);
     let (ok, msg) = app.build_player(&web_out);
@@ -634,10 +633,10 @@ fn player_build_copies_the_game_incrementally() {
     assert!(!paths.iter().any(|p| p.starts_with("managed/") || p.starts_with("dotnet/")), "{paths:?}");
     let shaders = paths.iter().filter(|p| p.starts_with("Library/ShaderCache/")).count();
     assert!(shaders >= zengine_render::renderer::BUILTIN_STAGES.len(), "{shaders} precompiled stages");
-    let r = &app.build_pipeline.last_build;
+    let r = &app.tools.build_pipeline.last_build;
     assert_eq!(r.platform, "WebGL");
     assert!(r.steps.iter().any(|s| s.0 == "Pack web") && r.steps.iter().any(|s| s.0 == "Encode web textures"));
-    assert_eq!(app.build_pipeline.last_build_exe, web_out.join("index.html"));
+    assert_eq!(app.tools.build_pipeline.last_build_exe, web_out.join("index.html"));
     // Build And Run serves the folder: the page, the player, nothing outside the folder.
     let url = zengine_editor::panels::web_server::serve(&web_out).unwrap();
     let addr = url.trim_start_matches("http://").trim_end_matches('/').to_owned();
@@ -891,8 +890,8 @@ fn build_profiles_window_lists_profiles_scenes_and_report() {
     };
     click(button(root, "Build"));
     frames(&mut app, 2);
-    assert!(app.build_pipeline.last_build.success, "{:?}", app.build_pipeline.last_build);
-    assert_eq!(app.build_pipeline.last_build.profile, expected_active);
+    assert!(app.tools.build_pipeline.last_build.success, "{:?}", app.tools.build_pipeline.last_build);
+    assert_eq!(app.tools.build_pipeline.last_build.profile, expected_active);
     assert!(out.is_dir());
     assert!(has_label(root, "Last Build"));
 
@@ -924,7 +923,7 @@ fn build_profiles_window_lists_profiles_scenes_and_report() {
     let override_out = dir.path().join("OverrideOut");
     let (ok, msg) = app.build_player(&override_out);
     assert!(ok, "{msg}");
-    assert_eq!(app.build_pipeline.last_build.scenes, vec![alt_scene]);
+    assert_eq!(app.tools.build_pipeline.last_build.scenes, vec![alt_scene]);
     let shipped = zengine_engine::ProjectSettings::read(&override_out);
     assert_eq!(shipped.scenes_in_build(), vec![alt_scene]);
 
@@ -933,8 +932,8 @@ fn build_profiles_window_lists_profiles_scenes_and_report() {
     let host_out = dir.path().join("HostOut");
     let (ok, msg) = app.build_player(&host_out);
     assert!(ok, "{msg}");
-    assert_eq!(app.build_pipeline.last_build.profile, expected_active);
-    assert_eq!(app.build_pipeline.last_build.scenes, vec![start]);
+    assert_eq!(app.tools.build_pipeline.last_build.profile, expected_active);
+    assert_eq!(app.tools.build_pipeline.last_build.scenes, vec![start]);
     app.args.build_profile = "MissingProfile".into();
     let (ok, msg) = app.build_player(&host_out);
     assert!(!ok && msg.contains("MissingProfile"), "{msg}");
@@ -995,7 +994,7 @@ fn memory_profiler_captures_snapshots() {
     frames(&mut app, 3);
     let root = window_root(&app, "Memory Profiler");
     assert!(has_label(root, "Summary"));
-    assert!(app.memory_profiler.selected.starts_with("Snapshot "));
+    assert!(app.tools.memory_profiler.selected.starts_with("Snapshot "));
     app.shutdown();
 }
 
@@ -1119,14 +1118,14 @@ fn profiler_and_shortcuts_windows() {
     assert!(has_prefix(root, "Frame -2: "), "{:?}", labels(root));
     click(button(root, "Live"));
     frames(&mut app, 1);
-    assert!(!app.profiler_paused && app.profiler_window.selected_frame.is_none());
+    assert!(!app.profiler_paused && app.tools.profiler_window.selected_frame.is_none());
     // A header sorts the table.
     let header = root.query("", "prof-sortable", "").into_iter().find(|l| l.text() == "Self ms").expect("header");
     let mut ev = Event::new(EventType::PointerDown);
     ev.target = Some(header);
     header.send_event(&mut ev);
     frames(&mut app, 2);
-    assert_eq!(app.profiler_window.sort, SortBy::SelfTime);
+    assert_eq!(app.tools.profiler_window.sort, SortBy::SelfTime);
     assert!(has_label(root, "Self ms ↓"), "{:?}", labels(root));
     // Export writes the history as CSV.
     let csv = dir.path().join("profiler.csv");
@@ -1162,7 +1161,7 @@ fn test_runner_reports_when_tests_cannot_run() {
     assert!(labels(root).iter().any(|l| l.starts_with("No Edit Mode tests")));
     // No managed runtime in tests: the run does not start.
     assert!(app.run_test_command("run-play-tests"));
-    assert_eq!(app.test_runner_window.tab, 1);
+    assert_eq!(app.tools.test_runner_window.tab, 1);
     assert!(!app.test_session_running());
     frames(&mut app, 2);
     assert!(labels(root).iter().any(|l| l.starts_with("No Play Mode tests")));
@@ -1184,7 +1183,11 @@ fn package_manager_adds_and_removes_local_packages() {
     let spec = format!("file:{}", pkg.to_string_lossy().replace('\\', "/"));
     assert!(app.run_test_command(&format!("pkg-add:com.test.local={spec}")));
     app.packages_wait();
-    assert!(app.engine.packages().borrow().find("com.test.local").is_some(), "{:?}", app.package_manager_window.errors);
+    assert!(
+        app.engine.packages().borrow().find("com.test.local").is_some(),
+        "{:?}",
+        app.tools.package_manager_window.errors
+    );
     assert!(app.run_test_command("pkg-select:com.test.local"));
     frames(&mut app, 3);
     let root = window_root(&app, "Package Manager");
@@ -1210,7 +1213,7 @@ fn version_control_with_git() {
     let wait_op = |app: &mut EditorApp| {
         for _ in 0..600 {
             frames(app, 1);
-            if app.version_control.op.is_none() && app.version_control.status.is_none() {
+            if app.tools.version_control.op.is_none() && app.tools.version_control.status.is_none() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1221,20 +1224,20 @@ fn version_control_with_git() {
     // fresh project its own repository before checking status or asking for a revert.
     assert!(app.run_test_command("vcs-init"));
     wait_op(&mut app);
-    assert!(app.version_control.output.starts_with("Init"), "{}", app.version_control.output);
+    assert!(app.tools.version_control.output.starts_with("Init"), "{}", app.tools.version_control.output);
     app.vcs_refresh();
     wait_op(&mut app);
-    assert!(app.version_control.is_repo);
+    assert!(app.tools.version_control.is_repo);
     let scene = app.engine.settings().start_scene.clone();
-    assert!(!app.version_control.files.is_empty());
-    assert!(app.vcs_state_of(&scene).is_some(), "{:?}", app.version_control.files);
+    assert!(!app.tools.version_control.files.is_empty());
+    assert!(app.vcs_state_of(&scene).is_some(), "{:?}", app.tools.version_control.files);
     assert!(app.vcs_state_of("Assets").is_some(), "folders get a badge");
     // The revert request asks first.
     assert!(app.run_test_command(&format!("vcs-revert-request:{scene}")));
-    assert!(app.version_control.confirm_revert.contains(&scene));
+    assert!(app.tools.version_control.confirm_revert.contains(&scene));
     frames(&mut app, 2);
     assert!(gui::find_window_by_name("Revert Changes##vcs").is_some_and(gui::window_visible));
-    app.version_control.confirm_revert.clear();
+    app.tools.version_control.confirm_revert.clear();
     let root = window_root(&app, "Version Control");
     assert!(labels(root).iter().any(|l| l.ends_with("changed file(s)")));
     app.shutdown();

@@ -8,6 +8,8 @@ use zengine_core::Json;
 use zengine_scene::Scene;
 use zengine_script::{ScriptFieldInfo, ScriptableClass};
 
+use crate::app::EditorApp;
+
 pub struct ValueCtx<'a> {
     pub scene: &'a Scene,
     pub db: &'a AssetDatabase,
@@ -20,13 +22,16 @@ pub struct ValueCtx<'a> {
     pub invoke: RefCell<Vec<String>>,
 }
 
-pub fn draw_script_members(
-    fields: &[ScriptFieldInfo],
-    extras: &[Json],
-    values: &Json,
-    ctx: &ValueCtx<'_>,
-) -> Vec<(String, Json)> {
-    (crate::hooks::get().scripting.draw_script_members)(fields, extras, values, ctx)
+impl EditorApp {
+    pub fn draw_script_members(
+        &self,
+        fields: &[ScriptFieldInfo],
+        extras: &[Json],
+        values: &Json,
+        ctx: &ValueCtx<'_>,
+    ) -> Vec<(String, Json)> {
+        (self.extensions.scripting.draw_script_members)(fields, extras, values, ctx)
+    }
 }
 
 /// The current value of every field: `live` values while playing, else the stored ones, else the defaults.

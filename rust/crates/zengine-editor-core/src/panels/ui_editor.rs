@@ -156,7 +156,7 @@ impl EditorApp {
     /// rectangle and its handles in the current window.
     pub fn update_ui_editing(&mut self, img_min: Vec2, iw: i32, ih: i32, scale: f32) {
         if !self.editing() {
-            self.ui_editor.ui_drag_mode = 0;
+            self.views.ui_editor.ui_drag_mode = 0;
             return;
         }
         let io = gui::io();
@@ -194,7 +194,7 @@ impl EditorApp {
                 gui::add_rect_filled(Vec2::new(h.2.x - 4.0, h.2.y - 4.0), Vec2::new(h.2.x + 4.0, h.2.y + 4.0), col);
             }
         }
-        let st = &mut self.ui_editor;
+        let st = &mut self.views.ui_editor;
         if st.ui_drag_mode == 0 && inside && gui::is_mouse_clicked(0) {
             let hit = handles.iter().position(|h| {
                 let (dx, dy) = (io.mouse_pos.x - h.2.x, io.mouse_pos.y - h.2.y);
@@ -208,22 +208,22 @@ impl EditorApp {
                 let picked = self.engine.ui().borrow().pick(&self.scene(), mouse);
                 if let Some(p) = picked {
                     self.select(p);
-                    self.ui_editor.ui_drag_mode = 1;
+                    self.views.ui_editor.ui_drag_mode = 1;
                 }
             }
         }
-        if self.ui_editor.ui_drag_mode == 0 {
+        if self.views.ui_editor.ui_drag_mode == 0 {
             return;
         }
         let (Some(go), Some(rt)) = (
             self.selected_object(),
             self.selected_object().and_then(|g| self.scene().find_component::<RectTransform>(g)),
         ) else {
-            self.ui_editor.ui_drag_mode = 0;
+            self.views.ui_editor.ui_drag_mode = 0;
             return;
         };
         if !gui::is_mouse_down(0) {
-            self.ui_editor.ui_drag_mode = 0;
+            self.views.ui_editor.ui_drag_mode = 0;
             return;
         }
         if io.mouse_delta.x == 0.0 && io.mouse_delta.y == 0.0 {
@@ -232,7 +232,7 @@ impl EditorApp {
         let ppu = self.engine.ui().borrow().pixels_per_unit(go).max(1e-4);
         // Canvas units, y up.
         let (dx, dy) = (io.mouse_delta.x / (ppu * s), -io.mouse_delta.y / (ppu * s));
-        let st = &self.ui_editor;
+        let st = &self.views.ui_editor;
         let (mode, hx, hy) = (st.ui_drag_mode, st.ui_handle_x, st.ui_handle_y);
         if let Some(r) = self.scene_mut().get_as_mut::<RectTransform>(rt) {
             if mode == 1 {

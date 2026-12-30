@@ -590,18 +590,18 @@ impl EditorApp {
         // Keyboard: arrows move the selection, Enter opens it, Escape closes.
         let mut activate: Option<usize> = None;
         if n > 0 {
-            if gui::is_key_pressed(gui::key::DOWN, true) {
+            if gui::is_key_pressed(gui::Key::Down, true) {
                 self.search.selected = (self.search.selected + 1).min(n as i32 - 1);
             }
-            if gui::is_key_pressed(gui::key::UP, true) {
+            if gui::is_key_pressed(gui::Key::Up, true) {
                 self.search.selected = (self.search.selected - 1).max(0);
             }
         }
         self.search.selected = self.search.selected.clamp(0, (n as i32 - 1).max(0));
-        if gui::is_key_pressed(gui::key::ENTER, false) {
+        if gui::is_key_pressed(gui::Key::Enter, false) {
             activate = Some(self.search.selected as usize);
         }
-        if gui::is_key_pressed(gui::key::ESCAPE, false) {
+        if gui::is_key_pressed(gui::Key::Escape, false) {
             self.show.search = false;
         }
         self.toolkit_window(

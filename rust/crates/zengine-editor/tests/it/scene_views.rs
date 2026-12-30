@@ -78,11 +78,11 @@ fn canvas_input_shapes_and_keyboard() {
     // Wheel and keys (the canvas has the keyboard after the click).
     gui::add_mouse_wheel_event(0.0, 1.0);
     canvas_frame(&mut c, &mut |c| record(c, &mut log));
-    gui::add_key_event(0x57, true);
+    gui::add_key_event(gui::Key::W, true);
     canvas_frame(&mut c, &mut |c| record(c, &mut log));
     assert!(c.key_held(Key::W));
     assert!(any_has_keyboard());
-    gui::add_key_event(0x57, false);
+    gui::add_key_event(gui::Key::W, false);
     canvas_frame(&mut c, &mut |c| record(c, &mut log));
     assert!(!c.key_held(Key::W));
     assert_eq!(log, vec!["click 150 160", "release", "wheel 1", "W"]);
@@ -100,8 +100,7 @@ fn open_app(dir: &std::path::Path) -> EditorApp {
     gui::use_local_clipboard(true);
     let root = dir.join("Proj");
     assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
-    zengine_editor::register_panels();
-    let mut app = EditorApp::new(Args::default());
+    let mut app = zengine_editor::new_app(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.join("Shortcuts"));
     app.register_commands();
@@ -118,8 +117,8 @@ fn frames(app: &mut EditorApp, n: usize) {
 
 /// Screen position of a world point in the Scene view image (last frame's matrices).
 fn scene_point(app: &EditorApp, p: Vec3) -> Vec2 {
-    let n = (app.scene_view.view_matrix * app.scene_view.proj_matrix).project(p);
-    let (o, s) = (app.scene_view.image_min, app.scene_view.image_size);
+    let n = (app.views.scene_view.view_matrix * app.views.scene_view.proj_matrix).project(p);
+    let (o, s) = (app.views.scene_view.image_min, app.views.scene_view.image_size);
     v(o.x + (n.x * 0.5 + 0.5) * s.x, o.y + (0.5 - n.y * 0.5) * s.y)
 }
 
@@ -146,14 +145,14 @@ fn scene_view_picks_moves_and_box_selects() {
     let mut app = open_app(dir.path());
     frames(&mut app, 3);
     assert!(app.scene_shown);
-    assert!(app.scene_view.image_size.x > 100.0 && app.scene_view.image_size.y > 100.0);
+    assert!(app.views.scene_view.image_size.x > 100.0 && app.views.scene_view.image_size.y > 100.0);
     // Clicking an object selects it; clicking empty space clears the selection.
     let capsule = find(&app, "Capsule");
     let p = scene_point(&app, Vec3::new(2.0, 1.0, 0.0));
     click(&mut app, p);
     assert!(app.scene_hovered);
     assert_eq!(app.selected, capsule);
-    let sky = app.scene_view.image_min + v(app.scene_view.image_size.x * 0.5, 15.0);
+    let sky = app.views.scene_view.image_min + v(app.views.scene_view.image_size.x * 0.5, 15.0);
     click(&mut app, sky);
     assert_eq!(app.selected, 0);
 
@@ -165,10 +164,14 @@ fn scene_view_picks_moves_and_box_selects() {
     let size = app.gizmo_size(pos);
     let handle = scene_point(&app, pos + Vec3::new(size * 0.8, 0.0, 0.0));
     mouse_to(&mut app, handle);
-    assert_eq!((app.scene_view.gizmo.hover_kind, app.scene_view.gizmo.hover_axis), (0, 0), "X arrow hovered");
+    assert_eq!(
+        (app.views.scene_view.gizmo.hover_kind, app.views.scene_view.gizmo.hover_axis),
+        (0, 0),
+        "X arrow hovered"
+    );
     gui::add_mouse_button_event(0, true);
     frames(&mut app, 1);
-    assert!(app.scene_view.gizmo.dragging);
+    assert!(app.views.scene_view.gizmo.dragging);
     mouse_to(&mut app, handle + v(60.0, 0.0));
     gui::add_mouse_button_event(0, false);
     frames(&mut app, 2);
@@ -176,15 +179,13 @@ fn scene_view_picks_moves_and_box_selects() {
     assert!(moved.x > pos.x + 0.2, "moved along X: {moved:?}");
     assert!((moved.y - pos.y).abs() < 1e-4 && (moved.z - pos.z).abs() < 1e-4);
     assert_eq!(app.undo.undo_label(), "Move");
-    assert!(!app.scene_view.gizmo.dragging);
+    assert!(!app.views.scene_view.gizmo.dragging);
 
     // Box selection over the whole view selects the visible objects.
-    assert!(
-        app.run_test_command(&format!(
-            "box-select:0 0 {} {}",
-            app.scene_view.image_size.x, app.scene_view.image_size.y
-        ))
-    );
+    assert!(app.run_test_command(&format!(
+        "box-select:0 0 {} {}",
+        app.views.scene_view.image_size.x, app.views.scene_view.image_size.y
+    )));
     let mut sel = app.selected_objects();
     sel.sort();
     for name in ["Cube", "Sphere", "Capsule"] {
@@ -207,7 +208,7 @@ fn scene_camera_navigates_and_aligns() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = open_app(dir.path());
     frames(&mut app, 2);
-    let center = app.scene_view.image_min + app.scene_view.image_size * 0.5;
+    let center = app.views.scene_view.image_min + app.views.scene_view.image_size * 0.5;
     mouse_to(&mut app, center);
     // Wheel zooms towards the pivot.
     let d0 = app.cam.pivot_distance;
@@ -227,7 +228,7 @@ fn scene_camera_navigates_and_aligns() {
     // The orientation gizmo's alignment animates to the axis view.
     assert!(app.run_test_command("align-view:0 -1 0"));
     frames(&mut app, 20);
-    assert!(!app.scene_view.view_anim);
+    assert!(!app.views.scene_view.view_anim);
     assert!((app.cam.pitch - 90.0).abs() < 1e-3 && app.cam.yaw.abs() < 1e-3, "{:?}", app.cam);
     // 2D mode: orthographic along +Z.
     app.cam.pitch = 30.0;
@@ -286,22 +287,22 @@ fn game_view_sizes_and_settings() {
     app.pending_focus_window = "Game".into();
     frames(&mut app, 3);
     assert!(app.game_shown);
-    assert_eq!(app.scene_view.builtin_game_sizes, 11);
+    assert_eq!(app.views.scene_view.builtin_game_sizes, 11);
     // A fixed resolution renders at its own size, scaled to fit.
     assert!(app.run_test_command("game-size:HD (1280x720)"));
     frames(&mut app, 2);
-    assert_eq!(app.scene_view.game_size, v(1280.0, 720.0));
-    assert!(app.scene_view.game_fit_scale < 1.0);
+    assert_eq!(app.views.scene_view.game_size, v(1280.0, 720.0));
+    assert!(app.views.scene_view.game_fit_scale < 1.0);
     assert_eq!(app.engine.screen_width.get(), 1280);
     // Custom sizes and the toggles are saved in Library/GameView.json.
-    app.scene_view.game_sizes.push(zengine_editor::panels::scene_view::GameViewSize {
+    app.views.scene_view.game_sizes.push(zengine_editor::panels::scene_view::GameViewSize {
         name: "640x480".into(),
         w: 640,
         h: 480,
         aspect: 0.0,
     });
-    app.scene_view.game_size_index = 11;
-    app.scene_view.show_stats = true;
+    app.views.scene_view.game_size_index = 11;
+    app.views.scene_view.show_stats = true;
     app.save_game_view_settings();
     let text = std::fs::read_to_string(app.project_root.join("Library").join("GameView.json")).unwrap();
     assert_eq!(
@@ -310,13 +311,13 @@ fn game_view_sizes_and_settings() {
          \"maximizeOnPlay\": false,\n  \"muteAudio\": false,\n  \"custom\": [\n    {\n      \"name\": \"640x480\",\n      \
          \"w\": 640,\n      \"h\": 480\n    }\n  ]\n}"
     );
-    app.scene_view.game_sizes.clear();
+    app.views.scene_view.game_sizes.clear();
     app.load_game_view_settings();
-    assert_eq!(app.scene_view.game_sizes.len(), 12);
-    assert_eq!(app.scene_view.game_size_index, 11);
-    assert!(app.scene_view.show_stats);
+    assert_eq!(app.views.scene_view.game_sizes.len(), 12);
+    assert_eq!(app.views.scene_view.game_size_index, 11);
+    assert!(app.views.scene_view.show_stats);
     frames(&mut app, 2);
-    assert_eq!(app.scene_view.game_stats_screen, (640, 480));
+    assert_eq!(app.views.scene_view.game_stats_screen, (640, 480));
     assert!(gui::find_window_by_name("##gamestats").is_some_and(gui::window_visible));
     app.ephemeral = true;
     app.shutdown();
@@ -328,13 +329,13 @@ fn overlays_persist_and_show_in_the_scene_view() {
     let mut app = open_app(dir.path());
     app.ephemeral = false;
     frames(&mut app, 2);
-    let ids: Vec<&str> = app.overlays.overlays.iter().map(|o| o.id.as_str()).collect();
+    let ids: Vec<&str> = app.views.overlays.overlays.iter().map(|o| o.id.as_str()).collect();
     // The transform tools are in the Scene view toolbar, not an overlay.
     assert_eq!(ids, ["view", "snapping", "camera", "stats"]);
     assert!(app.run_test_command("overlay:camera|1"));
     assert!(app.run_test_command("overlay:stats"));
     frames(&mut app, 3);
-    let cam = app.overlays.overlays.iter().find(|o| o.id == "camera").unwrap();
+    let cam = app.views.overlays.overlays.iter().find(|o| o.id == "camera").unwrap();
     assert!(cam.visible && cam.dock == 1);
     // Docked top-left: it has been laid out.
     assert!(cam.last_size.y > 20.0, "{:?}", cam.last_size);
@@ -343,27 +344,27 @@ fn overlays_persist_and_show_in_the_scene_view() {
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.starts_with("[\n {\n  \"id\": \"view\",\n  \"title\": \"View Options\",\n"), "{text}");
     assert!(!text.contains("\"tools\""));
-    app.overlays.overlays.clear();
+    app.views.overlays.overlays.clear();
     app.load_overlays();
-    let cam = app.overlays.overlays.iter().find(|o| o.id == "camera").unwrap();
+    let cam = app.views.overlays.overlays.iter().find(|o| o.id == "camera").unwrap();
     assert!(cam.visible && cam.dock == 1);
     // The header's context menu docks and hides; hidden overlays leave the view.
-    let stats = app.overlays.overlays.iter().position(|o| o.id == "stats").unwrap();
-    assert!(app.overlays.overlays[stats].visible);
+    let stats = app.views.overlays.overlays.iter().position(|o| o.id == "stats").unwrap();
+    assert!(app.views.overlays.overlays[stats].visible);
     app.choose_menu_item(
         &mut |a: &mut EditorApp| {
             a.overlay_context_items("stats");
         },
         "Bottom Right",
     );
-    assert_eq!(app.overlays.overlays[stats].dock, 4);
+    assert_eq!(app.views.overlays.overlays[stats].dock, 4);
     app.choose_menu_item(
         &mut |a: &mut EditorApp| {
             a.overlay_context_items("stats");
         },
         "Hide",
     );
-    assert!(!app.overlays.overlays[stats].visible);
+    assert!(!app.views.overlays.overlays[stats].visible);
     frames(&mut app, 1);
     app.ephemeral = true;
     app.shutdown();
@@ -413,14 +414,18 @@ fn navigation_bakes_surfaces_into_assets() {
     };
     assert!(app.run_test_command("nav-bake"));
     assert!(app.show.navigation);
-    assert!(app.navigation_window.nav_report.starts_with("Ground: "), "{}", app.navigation_window.nav_report);
+    assert!(
+        app.views.navigation_window.nav_report.starts_with("Ground: "),
+        "{}",
+        app.views.navigation_window.nav_report
+    );
     let asset = app.scene().get_as::<NavMeshSurface>(surface).unwrap().nav_mesh_data.clone();
     assert!(!asset.is_empty());
     let path = app.db().path_from_ref(&asset);
     assert_eq!(path, "Assets/Scenes/Main/NavMesh-Ground.navmesh");
     let data = app.nav_surface_data(surface).expect("baked data");
     assert!(!data.spans.is_empty());
-    assert!(app.navigation_window.show_nav_mesh);
+    assert!(app.views.navigation_window.show_nav_mesh);
     frames(&mut app, 2); // the Navigation window draws its content
     app.clear_nav_surface(surface);
     assert!(app.nav_surface_data(surface).is_none());
@@ -434,11 +439,15 @@ fn view_windows_and_automation_commands() {
     frames(&mut app, 2);
     assert!(app.toolkit_host("Scene Toolbar").is_some());
     assert!(app.run_test_command("physics-debug"));
-    assert!(app.show.physics_debugger && app.scene_view.phys_debug.colliders && app.scene_view.phys_debug.contacts);
+    assert!(
+        app.show.physics_debugger
+            && app.views.scene_view.phys_debug.colliders
+            && app.views.scene_view.phys_debug.contacts
+    );
     assert!(app.run_test_command("frame-debug"));
-    assert!(app.frame_debugger.enabled && app.show.game);
+    assert!(app.tools.frame_debugger.enabled && app.show.game);
     assert!(app.run_test_command("frame-event:3"));
-    assert_eq!(app.frame_debugger.selected, 3);
+    assert_eq!(app.tools.frame_debugger.selected, 3);
     assert!(app.run_test_command("snap-menu"));
     assert!(app.run_test_command("game-stats"));
     app.show.lighting = true;
@@ -447,11 +456,11 @@ fn view_windows_and_automation_commands() {
     for w in ["Physics Debugger", "Frame Debugger", "Lighting", "Navigation"] {
         assert!(gui::find_window_by_name(w).is_some(), "window {w}");
     }
-    assert!(!app.views_uitk.snap_menu_request, "the snap popup opened");
+    assert!(!app.views.views_uitk.snap_menu_request, "the snap popup opened");
     // Closing the Frame Debugger turns capture off.
     app.show.frame_debugger = false;
     frames(&mut app, 1);
-    assert!(!app.frame_debugger.enabled);
+    assert!(!app.tools.frame_debugger.enabled);
     app.shutdown();
 }
 
@@ -466,9 +475,9 @@ fn delete_key_deletes_objects_selected_in_the_hierarchy() {
     assert!(app.run_test_command("focus:Hierarchy"));
     frames(&mut app, 2);
     assert!(!app.scene_hovered && !app.scene_focused);
-    gui::add_key_event(gui::key::DELETE, true);
+    gui::add_key_event(gui::Key::Delete, true);
     frames(&mut app, 1);
-    gui::add_key_event(gui::key::DELETE, false);
+    gui::add_key_event(gui::Key::Delete, false);
     frames(&mut app, 1);
     assert!(!app.scene().is_alive(go));
     app.shutdown();

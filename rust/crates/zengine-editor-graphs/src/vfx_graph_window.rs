@@ -52,7 +52,7 @@ fn blocks(a: &VfxAsset, c: VfxContext) -> &[VfxBlock] {
 
 /// The graph of the window.
 fn graph(a: &mut EditorApp) -> &mut VfxAsset {
-    &mut a.vfx_graph_window.asset
+    &mut a.graphs.vfx_graph_window.asset
 }
 
 /// Burst `i` of the spawn context.
@@ -124,23 +124,24 @@ impl VfxGraphExt for EditorApp {
             self.set_status(&format!("Not a visual effect graph: {path}"), 0);
             return;
         };
-        if self.vfx_graph_window.dirty && self.vfx_graph_window.path != path {
+        if self.graphs.vfx_graph_window.dirty && self.graphs.vfx_graph_window.path != path {
             self.save_vfx_graph();
         }
         let last_state = asset.to_json();
-        self.vfx_graph_window = State { open: true, path: path.to_string(), asset, last_state, ..Default::default() };
+        self.graphs.vfx_graph_window =
+            State { open: true, path: path.to_string(), asset, last_state, ..Default::default() };
         self.pending_focus_window = "Visual Effect Graph".into();
     }
 
     fn save_vfx_graph(&mut self) {
-        let s = &self.vfx_graph_window;
+        let s = &self.graphs.vfx_graph_window;
         if s.path.is_empty() {
             return;
         }
         let text = zengine_editor_core::json_dump(&s.asset.to_json(), 2) + "\n";
         let file = self.db().absolute_path(&s.path);
         if files::write_text_file(file, &text).is_ok() {
-            self.vfx_graph_window.dirty = false;
+            self.graphs.vfx_graph_window.dirty = false;
             self.db().refresh();
         } else {
             let p = s.path.clone();
@@ -151,7 +152,7 @@ impl VfxGraphExt for EditorApp {
     /// One undo step for the change just made (capped to bound JSON undo history memory).
     fn vfx_commit(&mut self) {
         const MAX_VFX_UNDO: usize = 64;
-        let s = &mut self.vfx_graph_window;
+        let s = &mut self.graphs.vfx_graph_window;
         let now = s.asset.to_json();
         if now == s.last_state {
             return;
@@ -165,7 +166,7 @@ impl VfxGraphExt for EditorApp {
     }
 
     fn vfx_undo(&mut self, redo: bool) {
-        let s = &mut self.vfx_graph_window;
+        let s = &mut self.graphs.vfx_graph_window;
         let (from, to) = if redo { (&mut s.redo, &mut s.undo) } else { (&mut s.undo, &mut s.redo) };
         let Some(prev) = from.pop() else { return };
         to.push(s.asset.to_json());
@@ -192,11 +193,11 @@ impl VfxGraphExt for EditorApp {
         self.dock_window(
             "Visual Effect Graph",
             Vec2::new(1100.0, 640.0),
-            |a| &mut a.vfx_graph_window.open,
+            |a| &mut a.graphs.vfx_graph_window.open,
             |app| app.toolkit_window("Visual Effect Graph", |f, a| a.build_vfx_ui(f), None, 0.0, 0.0),
         );
         // Closing keeps the work.
-        if !self.vfx_graph_window.open && self.vfx_graph_window.dirty {
+        if !self.graphs.vfx_graph_window.open && self.graphs.vfx_graph_window.dirty {
             self.save_vfx_graph();
         }
     }
@@ -205,19 +206,21 @@ impl VfxGraphExt for EditorApp {
         VFX_SHEET.with(|s| f.root().add_style_sheet(s.clone()));
         f.begin_box("vfx-bar");
         f.dyn_text(
-            |a| format!("{}{}", a.vfx_graph_window.path, if a.vfx_graph_window.dirty { " *" } else { "" }),
+            |a| {
+                format!("{}{}", a.graphs.vfx_graph_window.path, if a.graphs.vfx_graph_window.dirty { " *" } else { "" })
+            },
             "vfx-path",
         );
         f.btn("Save", |a| a.save_vfx_graph(), "");
         let undo = f.btn("Undo", |a| a.vfx_undo(false), "");
-        f.enable_if(undo, |a| !a.vfx_graph_window.undo.is_empty());
+        f.enable_if(undo, |a| !a.graphs.vfx_graph_window.undo.is_empty());
         let redo = f.btn("Redo", |a| a.vfx_undo(true), "");
-        f.enable_if(redo, |a| !a.vfx_graph_window.redo.is_empty());
+        f.enable_if(redo, |a| !a.graphs.vfx_graph_window.redo.is_empty());
         f.end();
         f.begin_row("vfx-row");
         // Structure changes (blocks, bindings, properties, bursts) rebuild the columns; values are synced in place.
         let key = |a: &mut EditorApp| {
-            let g = &a.vfx_graph_window.asset;
+            let g = &a.graphs.vfx_graph_window.asset;
             let bound = |n: &str, v: &VfxValue| match v {
                 VfxValue::Property(p) => format!("{n}={p};"),
                 VfxValue::Operator(i) => format!("{n}=#{i};"),
@@ -243,7 +246,7 @@ impl VfxGraphExt for EditorApp {
     }
 
     fn build_vfx_columns(&mut self, b: &mut Form<EditorApp>) {
-        let g = self.vfx_graph_window.asset.clone();
+        let g = self.graphs.vfx_graph_window.asset.clone();
         // ---- blackboard
         b.begin_scroll("vfx-col");
         b.text("Properties", "vfx-title");
@@ -588,7 +591,7 @@ impl VfxGraphExt for EditorApp {
             self.selected_asset = self.create_vfx_asset(&folder);
             return true;
         }
-        let open = self.vfx_graph_window.open;
+        let open = self.graphs.vfx_graph_window.open;
         if let Some(a) = c.strip_prefix("vfx-add:")
             && open
         {

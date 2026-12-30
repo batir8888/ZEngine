@@ -31,7 +31,7 @@ use zengine_remote::{
 };
 use zengine_scene::Scene;
 
-use crate::app::{Dialog, EDITOR_VERSION, EditorApp, build_id};
+use crate::app::{Dialog, EDITOR_VERSION, EditorApp};
 
 /// Main-thread time spent on queued calls per frame (at least one call runs).
 const FRAME_BUDGET: Duration = Duration::from_millis(8);
@@ -213,7 +213,7 @@ impl EditorApp {
             "kind": "editor",
             "pid": std::process::id(),
             "version": EDITOR_VERSION,
-            "build": build_id(),
+            "build": self.build_id(),
             "project": self.project_root.display().to_string(),
             "headless": self.args.headless,
             "ready": self.has_project && compile != "compiling" && self.frame_counter > 0,
@@ -1412,7 +1412,7 @@ impl EditorApp {
                                 0
                             }
                         };
-                        self.panels.zmodel_summary_stamp = 0;
+                        self.workspace.panels.zmodel_summary_stamp = 0;
                         if synced > 0 {
                             self.engine.mark_scene_dirty();
                         }

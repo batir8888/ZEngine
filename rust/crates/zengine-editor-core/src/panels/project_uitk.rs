@@ -223,10 +223,10 @@ impl EditorApp {
     /// The window content (called inside the Project dock window and the Content Drawer).
     pub fn draw_uitk_project(&mut self) {
         self.toolkit_window("Project", |f, a| a.build_uitk_project(f), Some(PROJECT_USS), 0.0, 0.0);
-        if !self.project_uitk.drag_installed
+        if !self.workspace.project_uitk.drag_installed
             && let Some(host) = self.uitk_windows.get_mut("Project").and_then(|w| w.host_mut())
         {
-            self.project_uitk.drag_installed = true;
+            self.workspace.project_uitk.drag_installed = true;
             host.drag_source = Some(Box::new(|pressed: Element| -> Option<DragPayload> {
                 let t = ancestor_with(Some(pressed), "proj-tile")?;
                 let path = user_str(t, "path");
@@ -237,11 +237,11 @@ impl EditorApp {
         }
 
         // Menus: toolkit menus recorded from the shared menu code (it includes script-registered items).
-        if std::mem::take(&mut self.project_uitk.pending_create) {
+        if std::mem::take(&mut self.workspace.project_uitk.pending_create) {
             self.open_menu(|a| a.draw_project_plus_create_items(), None);
         }
-        if std::mem::take(&mut self.project_uitk.pending_context) {
-            let path = self.project_uitk.context_path.clone();
+        if std::mem::take(&mut self.workspace.project_uitk.pending_context) {
+            let path = self.workspace.project_uitk.context_path.clone();
             self.open_menu(
                 move |a| {
                     let mut delete_request = String::new();
@@ -256,17 +256,17 @@ impl EditorApp {
                 None,
             );
         }
-        if std::mem::take(&mut self.project_uitk.pending_background) {
+        if std::mem::take(&mut self.workspace.project_uitk.pending_background) {
             self.open_menu(|a| a.draw_project_background_items(), None);
         }
-        let typing = self.project_uitk.grid.and_then(|g| g.panel()).is_some_and(|p| p.wants_text_input());
+        let typing = self.workspace.project_uitk.grid.and_then(|g| g.panel()).is_some_and(|p| p.wants_text_input());
         // The Content Drawer's window is not focused like a dock window: it takes the keys while it is open.
         let has_keys = gui::is_window_focused() || self.content_drawer_open();
         if has_keys && !typing && !self.selected_asset.is_empty() && self.renaming_asset.is_empty() {
             if gui::is_key_pressed(gui::function(2), false) {
                 self.renaming_asset = self.selected_asset.clone();
                 self.focus_rename = true;
-            } else if gui::is_key_pressed(gui::key::DELETE, false) && !gui::want_text_input() {
+            } else if gui::is_key_pressed(gui::Key::Delete, false) && !gui::want_text_input() {
                 let path = self.selected_asset.clone();
                 self.request_delete_asset(&path);
             }
@@ -275,12 +275,12 @@ impl EditorApp {
 
     fn build_uitk_project(&mut self, f: &mut Form<EditorApp>) {
         let q = f.queue();
-        self.project_uitk.queue = q.clone();
+        self.workspace.project_uitk.queue = q.clone();
         let weak = Rc::downgrade(&self.engine);
-        let folders = self.project_uitk.folders.clone();
+        let folders = self.workspace.project_uitk.folders.clone();
 
         f.begin_box("proj-toolbar");
-        f.btn("+ Create", |a| a.project_uitk.pending_create = true, "");
+        f.btn("+ Create", |a| a.workspace.project_uitk.pending_create = true, "");
         let crumbs = f.begin_box("proj-crumbs");
         crumbs.set_name("crumbs");
         f.end();
@@ -293,21 +293,21 @@ impl EditorApp {
             search.register_callback(EventType::Change, move |e| {
                 if e.target == Some(search.el()) {
                     let v = search.value();
-                    q.push(move |a: &mut EditorApp| a.project_uitk.filter = v);
+                    q.push(move |a: &mut EditorApp| a.workspace.project_uitk.filter = v);
                 }
             });
         }
         let size = f.add(Slider::new("", 48.0, 120.0));
         size.set_name("size");
         size.add_class("proj-size");
-        size.set_value(self.project_uitk.tile_size, false);
+        size.set_value(self.workspace.project_uitk.tile_size, false);
         size.set_tooltip("Tile size");
         {
             let q = q.clone();
             size.register_callback(EventType::Change, move |e| {
                 if e.target == Some(size.el()) {
                     let v = size.value();
-                    q.push(move |a: &mut EditorApp| a.project_uitk.tile_size = v);
+                    q.push(move |a: &mut EditorApp| a.workspace.project_uitk.tile_size = v);
                 }
             });
         }
@@ -348,7 +348,7 @@ impl EditorApp {
             row.upcast()
         });
         {
-            let (folders, cut) = (folders.clone(), self.project_uitk.cut_tree.clone());
+            let (folders, cut) = (folders.clone(), self.workspace.project_uitk.cut_tree.clone());
             tree.set_bind_item(move |row, id, _| {
                 let path = folders.borrow().path(id).unwrap_or_default();
                 row.child_at(1).set_text(&file_name(&path));
@@ -379,11 +379,11 @@ impl EditorApp {
                 Some(row) => {
                     let path = user_str(row, "path");
                     q.push(move |a: &mut EditorApp| {
-                        a.project_uitk.context_path = path;
-                        a.project_uitk.pending_context = true;
+                        a.workspace.project_uitk.context_path = path;
+                        a.workspace.project_uitk.pending_context = true;
                     });
                 }
-                None => q.push(|a: &mut EditorApp| a.project_uitk.pending_background = true),
+                None => q.push(|a: &mut EditorApp| a.workspace.project_uitk.pending_background = true),
             });
         }
         {
@@ -449,11 +449,11 @@ impl EditorApp {
                     Some(t) => {
                         let path = user_str(t, "path");
                         q.push(move |a: &mut EditorApp| {
-                            a.project_uitk.context_path = path;
-                            a.project_uitk.pending_context = true;
+                            a.workspace.project_uitk.context_path = path;
+                            a.workspace.project_uitk.pending_context = true;
                         });
                     }
-                    None => q.push(|a: &mut EditorApp| a.project_uitk.pending_background = true),
+                    None => q.push(|a: &mut EditorApp| a.workspace.project_uitk.pending_background = true),
                 }
             });
         }
@@ -484,39 +484,39 @@ impl EditorApp {
         }
         f.end();
         f.on_sync(|a| a.sync_uitk_project());
-        self.project_uitk.tree = Some(tree);
-        self.project_uitk.grid_scroll = Some(grid_scroll);
-        self.project_uitk.grid = Some(grid);
-        self.project_uitk.crumbs = Some(crumbs);
-        self.project_uitk.search = Some(search);
-        self.project_uitk.items_key = None;
-        self.project_uitk.window_built = None;
-        self.project_uitk.crumbs_for = None;
-        self.project_uitk.folders_version = u64::MAX;
+        self.workspace.project_uitk.tree = Some(tree);
+        self.workspace.project_uitk.grid_scroll = Some(grid_scroll);
+        self.workspace.project_uitk.grid = Some(grid);
+        self.workspace.project_uitk.crumbs = Some(crumbs);
+        self.workspace.project_uitk.search = Some(search);
+        self.workspace.project_uitk.items_key = None;
+        self.workspace.project_uitk.window_built = None;
+        self.workspace.project_uitk.crumbs_for = None;
+        self.workspace.project_uitk.folders_version = u64::MAX;
     }
 
     /// Per frame before the panel is drawn: folder tree, breadcrumb, virtualised tiles, selection and rename.
     fn sync_uitk_project(&mut self) {
         let (Some(tree), Some(grid_scroll), Some(grid), Some(crumbs), Some(search)) = (
-            self.project_uitk.tree,
-            self.project_uitk.grid_scroll,
-            self.project_uitk.grid,
-            self.project_uitk.crumbs,
-            self.project_uitk.search,
+            self.workspace.project_uitk.tree,
+            self.workspace.project_uitk.grid_scroll,
+            self.workspace.project_uitk.grid,
+            self.workspace.project_uitk.crumbs,
+            self.workspace.project_uitk.search,
         ) else {
             return;
         };
-        if !search.has_focus() && !search.input().has_focus() && search.value() != self.project_uitk.filter {
-            search.set_value(&self.project_uitk.filter, false);
+        if !search.has_focus() && !search.input().has_focus() && search.value() != self.workspace.project_uitk.filter {
+            search.set_value(&self.workspace.project_uitk.filter, false);
         }
         if tree.list().kind().fixed_item_height.get() != theme::row_height() {
             tree.set_item_height(theme::row_height());
         }
         let db_version = self.db().version();
-        let folders = self.project_uitk.folders.clone();
-        let db_changed = self.project_uitk.folders_version != db_version;
+        let folders = self.workspace.project_uitk.folders.clone();
+        let db_changed = self.workspace.project_uitk.folders_version != db_version;
         if db_changed {
-            self.project_uitk.folders_version = db_version;
+            self.workspace.project_uitk.folders_version = db_version;
             tree.rebuild();
         }
         let cur_id = folders.borrow_mut().id(&self.current_folder);
@@ -528,8 +528,8 @@ impl EditorApp {
 
         // Breadcrumb.
         let crumbs_key = (self.current_folder.clone(), db_version);
-        if self.project_uitk.crumbs_for.as_ref() != Some(&crumbs_key) {
-            self.project_uitk.crumbs_for = Some(crumbs_key);
+        if self.workspace.project_uitk.crumbs_for.as_ref() != Some(&crumbs_key) {
+            self.workspace.project_uitk.crumbs_for = Some(crumbs_key);
             crumbs.clear();
             let mut acc = String::new();
             for (i, part) in self.current_folder.split('/').filter(|p| !p.is_empty()).enumerate() {
@@ -540,7 +540,7 @@ impl EditorApp {
                 if i > 0 {
                     crumbs.add(Label::new("/")).add_class("proj-sep");
                 }
-                let (target, q) = (acc.clone(), self.project_uitk.queue.clone());
+                let (target, q) = (acc.clone(), self.workspace.project_uitk.queue.clone());
                 let b = crumbs.add(Button::with_click(part, move || {
                     let t = target.clone();
                     q.push(move |a: &mut EditorApp| a.current_folder = t);
@@ -550,11 +550,11 @@ impl EditorApp {
         }
 
         // Refresh cached sorted item list when folder, filter, or asset database changed.
-        let items_key = (self.current_folder.clone(), self.project_uitk.filter.clone(), db_version);
-        if self.project_uitk.items_key.as_ref() != Some(&items_key) {
-            self.project_uitk.items_key = Some(items_key);
-            self.project_uitk.items_rev = self.project_uitk.items_rev.wrapping_add(1);
-            let f = self.project_uitk.filter.to_ascii_lowercase();
+        let items_key = (self.current_folder.clone(), self.workspace.project_uitk.filter.clone(), db_version);
+        if self.workspace.project_uitk.items_key.as_ref() != Some(&items_key) {
+            self.workspace.project_uitk.items_key = Some(items_key);
+            self.workspace.project_uitk.items_rev = self.workspace.project_uitk.items_rev.wrapping_add(1);
+            let f = self.workspace.project_uitk.filter.to_ascii_lowercase();
             let mut items: Vec<AssetRecord> = self
                 .db()
                 .all()
@@ -564,24 +564,24 @@ impl EditorApp {
                 .cloned()
                 .collect();
             items.sort_by(|a, b| b.is_folder.cmp(&a.is_folder).then_with(|| a.path.cmp(&b.path)));
-            self.project_uitk.items = items;
-            self.project_uitk.window_built = None;
+            self.workspace.project_uitk.items = items;
+            self.workspace.project_uitk.window_built = None;
             grid_scroll.set_scroll_offset(Vec2::new(0.0, 0.0));
         }
-        if self.project_uitk.mat_colors_ver != db_version {
-            self.project_uitk.mat_colors_ver = db_version;
-            self.project_uitk.mat_colors.clear();
+        if self.workspace.project_uitk.mat_colors_ver != db_version {
+            self.workspace.project_uitk.mat_colors_ver = db_version;
+            self.workspace.project_uitk.mat_colors.clear();
         }
 
         // Virtualised tile window: only construct UITK tiles for rows inside (or adjacent to) the scroll viewport.
-        let tile = self.project_uitk.tile_size;
+        let tile = self.workspace.project_uitk.tile_size;
         let vp_rect = grid_scroll.viewport().layout();
         let vp_w = if vp_rect.w > 1.0 { vp_rect.w } else { 640.0 };
         let vp_h = if vp_rect.h > 1.0 { vp_rect.h } else { 480.0 };
         let cell_w = tile + 6.0;
         let row_h = tile + 22.0 + 6.0;
         let cols = ((vp_w - 12.0) / cell_w).floor().max(1.0) as usize;
-        let n_items = self.project_uitk.items.len();
+        let n_items = self.workspace.project_uitk.items.len();
         let total_rows = n_items.div_ceil(cols);
         let (first_row, end_row) = if n_items <= 64 {
             (0, total_rows)
@@ -595,12 +595,18 @@ impl EditorApp {
         };
         let first_idx = (first_row * cols).min(n_items);
         let end_idx = (end_row * cols).min(n_items);
-        let win_key =
-            (first_idx, end_idx, cols, tile.to_bits(), self.version_control.badge_version, self.project_uitk.items_rev);
-        if self.project_uitk.window_built != Some(win_key) {
-            self.project_uitk.window_built = Some(win_key);
-            self.project_uitk.selected_shown.clear();
-            self.project_uitk.cut_shown.clear();
+        let win_key = (
+            first_idx,
+            end_idx,
+            cols,
+            tile.to_bits(),
+            self.tools.version_control.badge_version,
+            self.workspace.project_uitk.items_rev,
+        );
+        if self.workspace.project_uitk.window_built != Some(win_key) {
+            self.workspace.project_uitk.window_built = Some(win_key);
+            self.workspace.project_uitk.selected_shown.clear();
+            self.workspace.project_uitk.cut_shown.clear();
             let top_h = first_row as f32 * row_h;
             let bot_h = total_rows.saturating_sub(end_row) as f32 * row_h;
             self.build_project_tiles(grid, tile, first_idx, end_idx, top_h, bot_h);
@@ -609,8 +615,8 @@ impl EditorApp {
         // Complete any pending asynchronous texture thumbnails and budgeted material swatch colours.
         self.pump_project_thumbnails();
 
-        if self.project_uitk.selected_shown != self.selected_asset {
-            self.project_uitk.selected_shown = self.selected_asset.clone();
+        if self.workspace.project_uitk.selected_shown != self.selected_asset {
+            self.workspace.project_uitk.selected_shown = self.selected_asset.clone();
             for t in grid.children() {
                 if !t.has_class("proj-tile") {
                     continue;
@@ -623,8 +629,8 @@ impl EditorApp {
         if !self.cut_asset.is_empty() && self.db().find_by_path(&self.cut_asset).is_none() {
             self.cut_asset.clear();
         }
-        if self.project_uitk.cut_shown != self.cut_asset {
-            self.project_uitk.cut_shown = self.cut_asset.clone();
+        if self.workspace.project_uitk.cut_shown != self.cut_asset {
+            self.workspace.project_uitk.cut_shown = self.cut_asset.clone();
             for t in grid.children() {
                 if !t.has_class("proj-tile") {
                     continue;
@@ -634,24 +640,24 @@ impl EditorApp {
             }
         }
         // The same for the folder tree: the rows read the path when they are bound, so rebind them on a change.
-        if self.project_uitk.tree_cut_shown != self.cut_asset {
-            self.project_uitk.tree_cut_shown = self.cut_asset.clone();
-            *self.project_uitk.cut_tree.borrow_mut() = self.cut_asset.clone();
+        if self.workspace.project_uitk.tree_cut_shown != self.cut_asset {
+            self.workspace.project_uitk.tree_cut_shown = self.cut_asset.clone();
+            *self.workspace.project_uitk.cut_tree.borrow_mut() = self.cut_asset.clone();
             tree.refresh_items();
         }
 
         // Rename in place (F2, context menu "Rename", new folders).
-        if !self.renaming_asset.is_empty() && self.project_uitk.renaming != self.renaming_asset {
+        if !self.renaming_asset.is_empty() && self.workspace.project_uitk.renaming != self.renaming_asset {
             self.start_project_rename(grid);
         }
     }
 
     fn pump_project_thumbnails(&mut self) {
-        if !self.project_uitk.pending_thumbs.is_empty() {
+        if !self.workspace.project_uitk.pending_thumbs.is_empty() {
             let db_rc = self.engine.db();
             let mut db = db_rc.borrow_mut();
             db.poll_background_loads();
-            self.project_uitk.pending_thumbs.retain(|(img, gref)| {
+            self.workspace.project_uitk.pending_thumbs.retain(|(img, gref)| {
                 if !img.is_alive() {
                     return false;
                 }
@@ -662,16 +668,16 @@ impl EditorApp {
                 db.has_pending_background_loads()
             });
         }
-        if !self.project_uitk.pending_mats.is_empty() {
+        if !self.workspace.project_uitk.pending_mats.is_empty() {
             const MAT_BUDGET_PER_FRAME: usize = 6;
             let mut loaded = 0usize;
-            let mut pending = std::mem::take(&mut self.project_uitk.pending_mats);
+            let mut pending = std::mem::take(&mut self.workspace.project_uitk.pending_mats);
             let mut remaining = Vec::new();
             for (icon, gref, cell) in pending.drain(..) {
                 if !icon.is_alive() {
                     continue;
                 }
-                if let Some(&c) = self.project_uitk.mat_colors.get(&gref) {
+                if let Some(&c) = self.workspace.project_uitk.mat_colors.get(&gref) {
                     cell.set(c);
                     icon.mark_dirty_repaint();
                     continue;
@@ -688,14 +694,14 @@ impl EditorApp {
                     } else {
                         Color::rgba(0.0, 0.0, 0.0, 0.0)
                     };
-                    self.project_uitk.mat_colors.insert(gref, c);
+                    self.workspace.project_uitk.mat_colors.insert(gref, c);
                     cell.set(c);
                     icon.mark_dirty_repaint();
                 } else {
                     remaining.push((icon, gref, cell));
                 }
             }
-            self.project_uitk.pending_mats = remaining;
+            self.workspace.project_uitk.pending_mats = remaining;
         }
     }
 
@@ -709,10 +715,10 @@ impl EditorApp {
         bottom_spacer_h: f32,
     ) {
         grid.clear();
-        self.project_uitk.pending_thumbs.clear();
-        self.project_uitk.pending_mats.clear();
-        if self.project_uitk.items.is_empty() {
-            let text = if self.project_uitk.filter.is_empty() {
+        self.workspace.project_uitk.pending_thumbs.clear();
+        self.workspace.project_uitk.pending_mats.clear();
+        if self.workspace.project_uitk.items.is_empty() {
+            let text = if self.workspace.project_uitk.filter.is_empty() {
                 "This folder is empty."
             } else {
                 "No assets match the search."
@@ -725,7 +731,7 @@ impl EditorApp {
             sp.set_picking_mode(PickingMode::Ignore);
             sp.set_inline_style(&format!("width: 100%; height: {}", crate::form::px(top_spacer_h)));
         }
-        let items: Vec<AssetRecord> = self.project_uitk.items[first_idx..end_idx].to_vec();
+        let items: Vec<AssetRecord> = self.workspace.project_uitk.items[first_idx..end_idx].to_vec();
         let size = format!("width: {}; height: {}", crate::form::px(tile), crate::form::px(tile + 22.0));
         for r in &items {
             let t = grid.add(VisualElement::new()).el();
@@ -745,7 +751,7 @@ impl EditorApp {
                     img.set_texture(Some(tex));
                 } else {
                     self.db().request_texture(&gref);
-                    self.project_uitk.pending_thumbs.push((img, gref.clone()));
+                    self.workspace.project_uitk.pending_thumbs.push((img, gref.clone()));
                 }
             } else {
                 let icon = t.add(VisualElement::new()).el();
@@ -754,10 +760,10 @@ impl EditorApp {
                 let col = project_asset_color(ty);
                 let mat_cell = Rc::new(std::cell::Cell::new(Color::rgba(0.0, 0.0, 0.0, 0.0)));
                 if ty == AssetType::Material {
-                    if let Some(&c) = self.project_uitk.mat_colors.get(&gref) {
+                    if let Some(&c) = self.workspace.project_uitk.mat_colors.get(&gref) {
                         mat_cell.set(c);
                     } else {
-                        self.project_uitk.pending_mats.push((icon, gref.clone(), mat_cell.clone()));
+                        self.workspace.project_uitk.pending_mats.push((icon, gref.clone(), mat_cell.clone()));
                     }
                 }
                 // The type's icon (a material shows its colour as a sphere once lazily loaded).
@@ -770,7 +776,7 @@ impl EditorApp {
             }
             // Version-control badge.
             let vs = self.vcs_state_of(&r.path).filter(|s| *s != VcsState::Unchanged);
-            let locked = self.version_control.locks.contains_key(&r.path);
+            let locked = self.tools.version_control.locks.contains_key(&r.path);
             if vs.is_some() || locked {
                 let (glyph, bc) = if locked {
                     ("L", gui::rgba(220, 90, 90, 255))
@@ -813,7 +819,7 @@ impl EditorApp {
     }
 
     fn start_project_rename(&mut self, grid: Element) {
-        if let Some(old) = self.project_uitk.rename_field.take() {
+        if let Some(old) = self.workspace.project_uitk.rename_field.take() {
             old.remove();
         }
         let target = self.renaming_asset.clone();
@@ -822,7 +828,7 @@ impl EditorApp {
         // The name is edited on the tile; a folder picked in the tree has no tile (its contents are shown), so its
         // row is used instead.
         let tile = grid.children().into_iter().find(|t| user_str(*t, "path") == target).or_else(|| {
-            let tree = self.project_uitk.tree?;
+            let tree = self.workspace.project_uitk.tree?;
             tree.query("", "proj-folder", "").into_iter().find(|r| user_str(*r, "path") == target)
         });
         let Some(tile) = tile else {
@@ -845,7 +851,7 @@ impl EditorApp {
             .unwrap_or(false);
         let raw = panel.overlay().hierarchy_add(field);
         raw.set_value(&if folder { file_name(&target) } else { stem(&target) }, false);
-        let q = self.project_uitk.queue.clone();
+        let q = self.workspace.project_uitk.queue.clone();
         let done = Rc::new(std::cell::Cell::new(false));
         let t2 = target.clone();
         raw.input().set_on_commit(move || {
@@ -855,20 +861,20 @@ impl EditorApp {
             let v = raw.value();
             let target = t2.clone();
             q.push(move |a: &mut EditorApp| {
-                if a.project_uitk.rename_field != Some(raw) {
+                if a.workspace.project_uitk.rename_field != Some(raw) {
                     return;
                 }
                 a.rename_asset(&target, &v);
                 a.renaming_asset.clear();
-                a.project_uitk.renaming.clear();
-                a.project_uitk.rename_field = None;
+                a.workspace.project_uitk.renaming.clear();
+                a.workspace.project_uitk.rename_field = None;
                 raw.remove();
             });
         });
         raw.input().focus();
         raw.input().select_all();
-        self.project_uitk.rename_field = Some(raw);
-        self.project_uitk.renaming = target;
+        self.workspace.project_uitk.rename_field = Some(raw);
+        self.workspace.project_uitk.renaming = target;
     }
 }
 

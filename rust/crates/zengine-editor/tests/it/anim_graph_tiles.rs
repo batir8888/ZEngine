@@ -24,8 +24,7 @@ fn open_app(dir: &Path) -> EditorApp {
     gui::use_local_clipboard(true);
     let root = dir.join("Proj");
     assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
-    zengine_editor::register_panels();
-    let mut app = EditorApp::new(Args::default());
+    let mut app = zengine_editor::new_app(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.join("Shortcuts"));
     app.register_commands();
@@ -114,17 +113,17 @@ fn tiles_paint_box_erase_flood_palettes_and_inspector() {
     let map = find(&app, "Tilemap");
     let grid = find(&app, "Grid");
     assert_eq!(app.scene().transform(map).parent(), Some(grid));
-    let tm = app.tile_palette_window.target;
+    let tm = app.graphs.tile_palette_window.target;
     assert!(app.scene().get_as::<Tilemap>(tm).is_some());
     assert!(app.show.tile_palette);
-    assert_eq!(app.tile_palette_window.tool, 1);
+    assert_eq!(app.graphs.tile_palette_window.tool, 1);
 
     // A tile asset and a palette.
     let t = zengine_tilemap::TileAsset::default();
     let tile = app.create_tile_asset("Assets", "Grass", &t);
     assert_eq!(tile, "Assets/Grass.tile");
     cmd(&mut app, "create-palette:Assets|Ground");
-    assert_eq!(app.db().path_from_ref(&app.tile_palette_window.palette), "Assets/Ground.palette");
+    assert_eq!(app.db().path_from_ref(&app.graphs.tile_palette_window.palette), "Assets/Ground.palette");
     let pal = read_json(&app, "Assets/Ground.palette");
     assert_eq!(pal["format"], "zengine.palette");
 
@@ -144,9 +143,9 @@ fn tiles_paint_box_erase_flood_palettes_and_inspector() {
     assert_eq!(app.scene().get_as::<Tilemap>(tm).unwrap().cell_count(), 6);
     // Flood fill stays inside the painted border.
     cmd(&mut app, "tile-tool:0");
-    assert_eq!(app.tile_palette_window.tool, 0);
+    assert_eq!(app.graphs.tile_palette_window.tool, 0);
     cmd(&mut app, "tile-flags:5");
-    assert_eq!(app.tile_palette_window.flags, 5);
+    assert_eq!(app.graphs.tile_palette_window.flags, 5);
     cmd(&mut app, "tile-paint:10 10");
     let m = app.scene().get_as::<Tilemap>(tm).unwrap().cell(10, 10).map(|c| c.flags);
     assert_eq!(m, Some(5));
@@ -157,7 +156,7 @@ fn tiles_paint_box_erase_flood_palettes_and_inspector() {
     let png = app.db().absolute_path("Assets/Sheet.png");
     assert!(zengine_assets::save_png(&png, 64, 32, &vec![255u8; 64 * 32 * 4]));
     app.db().refresh();
-    let pal_ref = app.tile_palette_window.palette.clone();
+    let pal_ref = app.graphs.tile_palette_window.palette.clone();
     assert_eq!(app.slice_sheet_into_palette(&pal_ref, "Assets/Sheet.png", 2, 1), 2);
     let pal = read_json(&app, "Assets/Ground.palette");
     assert_eq!(pal["cells"].as_array().unwrap().len(), 2);
@@ -165,8 +164,8 @@ fn tiles_paint_box_erase_flood_palettes_and_inspector() {
     assert_eq!(tile1["frames"], json!([1]));
     // A brush from a block of the palette.
     cmd(&mut app, "tile-brush:palette 0 0 1 0");
-    assert_eq!(app.tile_palette_window.brush.len(), 2);
-    assert!(app.tile_palette_window.brush_from_palette);
+    assert_eq!(app.graphs.tile_palette_window.brush.len(), 2);
+    assert!(app.graphs.tile_palette_window.brush_from_palette);
 
     // The window: header (tools, tilemap, palette), canvas and status.
     frames(&mut app, 3);
@@ -176,13 +175,13 @@ fn tiles_paint_box_erase_flood_palettes_and_inspector() {
     }
     let status = window_root(&app, "Tile Palette Status");
     assert!(labels(status).iter().any(|l| l.starts_with("Sheet_0 +1")), "{:?}", labels(status));
-    assert!(app.tile_palette_window.canvas.shape_count() > 0);
+    assert!(app.graphs.tile_palette_window.canvas.shape_count() > 0);
 
     // The slice dialog.
     cmd(&mut app, "slice-dialog:Assets/Sheet.png");
     frames(&mut app, 2);
     assert!(app.toolkit_host("Modal Slice Sprite Sheet").is_some());
-    app.tile_palette_window.slice.open = false;
+    app.graphs.tile_palette_window.slice.open = false;
 
     // Tile edits through the library (and the inspector of the tile asset).
     cmd(&mut app, "tile-edit:Assets/Grass.tile|{\"kind\": \"rule\"}");
@@ -199,7 +198,7 @@ fn tiles_paint_box_erase_flood_palettes_and_inspector() {
     let ray = Ray { origin: Vec3::new(7.5, 7.5, -10.0), dir: Vec3::new(0.0, 0.0, 1.0) };
     assert!(app.tilemap_scene_tool(&ray));
     // The cell under the ray (the next frames follow the real mouse in the Scene view).
-    assert_eq!((app.tile_palette_window.hover_x, app.tile_palette_window.hover_y), (7, 7));
+    assert_eq!((app.graphs.tile_palette_window.hover_x, app.graphs.tile_palette_window.hover_y), (7, 7));
     gui::add_mouse_button_event(0, false);
     frames(&mut app, 1);
     assert_eq!(app.scene().get_as::<Tilemap>(tm).unwrap().tile(7, 7), grass);
@@ -233,9 +232,9 @@ fn timeline_documents_tracks_and_panels() {
         scene.get_as_mut::<PlayableDirector>(c).unwrap().timeline = r.clone();
     }
     frames(&mut app, 3);
-    assert_eq!(app.timeline_window.director_object, go);
-    assert_eq!(app.timeline_window.asset_ref, r);
-    assert!(app.timeline_window.doc.is_object());
+    assert_eq!(app.graphs.timeline_window.director_object, go);
+    assert_eq!(app.graphs.timeline_window.asset_ref, r);
+    assert!(app.graphs.timeline_window.doc.is_object());
     let toolbar = window_root(&app, "Timeline Toolbar");
     assert!(has_button(toolbar, "+ Track"));
     assert!(labels(toolbar).iter().any(|l| l == &format!("{path}  ->  Director")), "{:?}", labels(toolbar));
@@ -243,7 +242,7 @@ fn timeline_documents_tracks_and_panels() {
     // A track with a clip and a marker track; saved with the C++ layout.
     let id = app.timeline_next_track_id();
     assert_eq!(id, 1);
-    let tracks = app.timeline_window.doc["tracks"].as_array_mut().unwrap();
+    let tracks = app.graphs.timeline_window.doc["tracks"].as_array_mut().unwrap();
     tracks.push(json!({"id": 1, "type": "Activation", "name": "Activation Track", "clips": [
         {"start": 0.5, "duration": 2.0, "name": "Active", "data": {}}], "markers": []}));
     tracks.push(json!({"id": 2, "type": "Signal", "name": "Signal Track", "clips": [], "markers": [
@@ -267,13 +266,13 @@ fn timeline_documents_tracks_and_panels() {
     if let Some(c) = app.timeline_item(0, "clips", 0) {
         c["duration"] = json!(4.0);
     }
-    app.timeline_window.edited = true;
+    app.graphs.timeline_window.edited = true;
     frames(&mut app, 2);
     assert_eq!(read_json(&app, path)["tracks"][0]["clips"][0]["duration"], 4.0);
     // Markers and the activation track settings.
-    app.timeline_window.sel_track = 1;
-    app.timeline_window.sel_clip = -1;
-    app.timeline_window.sel_marker = 0;
+    app.graphs.timeline_window.sel_track = 1;
+    app.graphs.timeline_window.sel_clip = -1;
+    app.graphs.timeline_window.sel_marker = 0;
     frames(&mut app, 3);
     assert!(has_button(window_root(&app, "Timeline Inspector"), "Delete Marker"));
     cmd(&mut app, "timeline-select:0 -1");
@@ -281,10 +280,10 @@ fn timeline_documents_tracks_and_panels() {
     assert!(labels(window_root(&app, "Timeline Inspector")).iter().any(|l| l == "Post-playback state"));
     // Scrubbing and stopping without scripts: nothing is previewed.
     cmd(&mut app, "timeline-time:1.5");
-    assert_eq!(app.timeline_window.time, 1.5);
+    assert_eq!(app.graphs.timeline_window.time, 1.5);
     cmd(&mut app, "timeline-stop");
-    assert!(!app.timeline_window.preview);
-    assert!(app.timeline_window.lanes.shape_count() > 0);
+    assert!(!app.graphs.timeline_window.preview);
+    assert!(app.graphs.timeline_window.lanes.shape_count() > 0);
 }
 
 // ------------------------------------------------------------------ shader graph
@@ -300,9 +299,9 @@ fn shader_graph_double_click_removes_a_port_in_one_undo_step() {
     app.create_graph_node("Custom Function");
     frames(&mut app, 3);
 
-    let id = app.shader_graph_window.selected;
-    let before = app.shader_graph_window.undo.len();
-    let inputs = |a: &EditorApp| a.shader_graph_window.graph.find(id).unwrap().params["inputs"].clone();
+    let id = app.graphs.shader_graph_window.selected;
+    let before = app.graphs.shader_graph_window.undo.len();
+    let inputs = |a: &EditorApp| a.graphs.shader_graph_window.graph.find(id).unwrap().params["inputs"].clone();
     let original = inputs(&app);
     assert_eq!(original.as_array().unwrap().len(), 1);
     let remove = window_root(&app, "Shader Graph Inspector")
@@ -318,8 +317,8 @@ fn shader_graph_double_click_removes_a_port_in_one_undo_step() {
     }
     frames(&mut app, 2);
     assert_eq!(inputs(&app), json!([]));
-    assert_eq!(app.shader_graph_window.undo.len(), before + 1);
-    app.shader_graph_window.want_undo = true;
+    assert_eq!(app.graphs.shader_graph_window.undo.len(), before + 1);
+    app.graphs.shader_graph_window.want_undo = true;
     frames(&mut app, 1);
     assert_eq!(inputs(&app), original);
 }
@@ -342,30 +341,30 @@ fn shader_graph_create_edit_undo_and_save() {
     let bb = window_root(&app, "Shader Graph Blackboard");
     assert!(labels(bb).iter().any(|l| l == "Properties"));
     assert!(app.toolkit_host("Shader Graph Toolbar").is_some());
-    assert!(app.shader_graph_window.canvas.shape_count() > 0);
+    assert!(app.graphs.shader_graph_window.canvas.shape_count() > 0);
 
     // Nodes and links, one undo step each.
     cmd(&mut app, "graph-add:Multiply|300 100");
-    let mul = app.shader_graph_window.selected;
+    let mul = app.graphs.shader_graph_window.selected;
     assert!(mul >= 0);
     cmd(&mut app, &format!("graph-connect:2 0 {mul} 0"));
-    assert!(app.shader_graph_window.graph.input_edge(mul, 0).is_some());
-    assert!(app.shader_graph_window.dirty);
+    assert!(app.graphs.shader_graph_window.graph.input_edge(mul, 0).is_some());
+    assert!(app.graphs.shader_graph_window.dirty);
     frames(&mut app, 3);
     let insp = window_root(&app, "Shader Graph Inspector");
     assert!(labels(insp).iter().any(|l| l == "Multiply"), "{:?}", labels(insp));
     assert!(has_button(insp, "Preview this node"));
     // Undo removes the link, redo puts it back.
-    app.shader_graph_window.want_undo = true;
+    app.graphs.shader_graph_window.want_undo = true;
     frames(&mut app, 1);
-    assert!(app.shader_graph_window.graph.input_edge(mul, 0).is_none());
-    app.shader_graph_window.want_redo = true;
+    assert!(app.graphs.shader_graph_window.graph.input_edge(mul, 0).is_none());
+    app.graphs.shader_graph_window.want_redo = true;
     frames(&mut app, 1);
-    assert!(app.shader_graph_window.graph.input_edge(mul, 0).is_some());
+    assert!(app.graphs.shader_graph_window.graph.input_edge(mul, 0).is_some());
     cmd(&mut app, &format!("graph-preview:{mul}"));
-    assert_eq!(app.shader_graph_window.preview_node, mul);
+    assert_eq!(app.graphs.shader_graph_window.preview_node, mul);
     cmd(&mut app, "graph-save");
-    assert!(!app.shader_graph_window.dirty);
+    assert!(!app.graphs.shader_graph_window.dirty);
     let text = std::fs::read_to_string(app.db().absolute_path(&path)).unwrap();
     assert!(text.ends_with("}\n"));
     let j: Json = serde_json::from_str(&text).unwrap();
@@ -375,40 +374,40 @@ fn shader_graph_create_edit_undo_and_save() {
 
     // Groups: the inspector edits the selected one; one undo step.
     cmd(&mut app, &format!("graph-group:2 {mul}"));
-    let gid = app.shader_graph_window.selected_group;
-    assert_eq!(app.shader_graph_window.graph.group(gid).map(|g| g.nodes.clone()), Some(vec![2, mul]));
+    let gid = app.graphs.shader_graph_window.selected_group;
+    assert_eq!(app.graphs.shader_graph_window.graph.group(gid).map(|g| g.nodes.clone()), Some(vec![2, mul]));
     frames(&mut app, 3);
     let insp = window_root(&app, "Shader Graph Inspector");
     assert!(has_button(insp, "Ungroup"), "{:?}", labels(insp));
-    app.shader_graph_window.want_undo = true;
+    app.graphs.shader_graph_window.want_undo = true;
     frames(&mut app, 1);
-    assert!(app.shader_graph_window.graph.groups.is_empty());
-    app.shader_graph_window.want_redo = true;
+    assert!(app.graphs.shader_graph_window.graph.groups.is_empty());
+    app.graphs.shader_graph_window.want_redo = true;
     frames(&mut app, 1);
-    assert_eq!(app.shader_graph_window.graph.groups.len(), 1);
+    assert_eq!(app.graphs.shader_graph_window.graph.groups.len(), 1);
     // Zoom and framing: the canvas draws at any zoom; framing fits the nodes.
     cmd(&mut app, "graph-zoom:0.5");
     frames(&mut app, 2);
-    assert!(app.shader_graph_window.canvas.shape_count() > 0);
-    assert_eq!(app.shader_graph_window.zoom, 0.5);
+    assert!(app.graphs.shader_graph_window.canvas.shape_count() > 0);
+    assert_eq!(app.graphs.shader_graph_window.zoom, 0.5);
     cmd(&mut app, "graph-frame");
-    let z = app.shader_graph_window.zoom;
+    let z = app.graphs.shader_graph_window.zoom;
     assert!((0.25..=1.0).contains(&z) && z != 0.5, "{z}");
     // Deleting a node takes it out of its group.
     cmd(&mut app, &format!("graph-select:{mul}"));
-    assert_eq!(app.shader_graph_window.selection, [mul]);
+    assert_eq!(app.graphs.shader_graph_window.selection, [mul]);
     cmd(&mut app, "graph-save");
     let j = read_json(&app, &path);
     assert_eq!(j["groups"][0]["nodes"], json!([2, mul]));
-    app.shader_graph_window.graph.remove_node(mul);
-    assert_eq!(app.shader_graph_window.graph.groups[0].nodes, [2]);
+    app.graphs.shader_graph_window.graph.remove_node(mul);
+    assert_eq!(app.graphs.shader_graph_window.graph.groups[0].nodes, [2]);
 
     // Sub graphs.
     let sub = app.create_shader_graph_asset("Assets", true, "Lit");
     assert_eq!(sub, "Assets/NewSubGraph.shadersubgraph");
     assert_eq!(read_json(&app, &sub)["format"], "zengine.shadersubgraph");
     // The generated code window.
-    app.shader_graph_window.show_code = true;
+    app.graphs.shader_graph_window.show_code = true;
     frames(&mut app, 2);
     assert!(app.toolkit_host("Generated Shader Code").is_some());
 }
@@ -437,18 +436,21 @@ fn vfx_graph_create_edit_undo_save_and_play() {
     cmd(&mut app, "vfx-property:Tint|Color");
     frames(&mut app, 2);
     assert!(labels(window_root(&app, "Visual Effect Graph")).iter().any(|x| x == "Turbulence"));
-    assert!(app.vfx_graph_window.dirty);
+    assert!(app.graphs.vfx_graph_window.dirty);
     cmd(&mut app, "vfx-undo");
-    assert!(app.vfx_graph_window.asset.properties.is_empty());
-    assert!(app.vfx_graph_window.asset.update.iter().any(|b| b.block_type == "Turbulence"));
+    assert!(app.graphs.vfx_graph_window.asset.properties.is_empty());
+    assert!(app.graphs.vfx_graph_window.asset.update.iter().any(|b| b.block_type == "Turbulence"));
     // An operator bound to a setting: Initialize block 0 (Set Lifetime) min = #0 Multiply.
     cmd(&mut app, "vfx-operator:Multiply");
     cmd(&mut app, "vfx-bind:Initialize|0|min|0");
     frames(&mut app, 2);
-    assert_eq!(app.vfx_graph_window.asset.operators.len(), 1);
-    assert_eq!(app.vfx_graph_window.asset.initialize[0].settings["min"], zengine_render::vfx::VfxValue::Operator(0));
+    assert_eq!(app.graphs.vfx_graph_window.asset.operators.len(), 1);
+    assert_eq!(
+        app.graphs.vfx_graph_window.asset.initialize[0].settings["min"],
+        zengine_render::vfx::VfxValue::Operator(0)
+    );
     cmd(&mut app, "vfx-save");
-    assert!(!app.vfx_graph_window.dirty);
+    assert!(!app.graphs.vfx_graph_window.dirty);
     let j = read_json(&app, &path);
     assert_eq!(j["operators"][0]["type"], "Multiply");
     assert_eq!(j["initialize"]["blocks"][0]["settings"]["min"]["operator"], 0);
@@ -492,7 +494,7 @@ fn animation_preview_record_keys_and_events() {
     frames(&mut app, 1);
     cmd(&mut app, "focus:Animation");
     frames(&mut app, 3);
-    assert_eq!(app.animation_editor.root_id, go);
+    assert_eq!(app.graphs.animation_editor.root_id, go);
     let toolbar = window_root(&app, "Animation Toolbar");
     assert!(labels(toolbar).iter().any(|l| l == "Length 1.00s"));
     let props = window_root(&app, "Animation Properties");
@@ -500,7 +502,7 @@ fn animation_preview_record_keys_and_events() {
     assert!(has_button(props, "Add Property"));
     frames(&mut app, 1);
     assert!(labels(props).iter().any(|l| l == "Transform.localPosition.x"), "{:?}", labels(props));
-    assert!(app.animation_editor.sheet.shape_count() > 0);
+    assert!(app.graphs.animation_editor.sheet.shape_count() > 0);
 
     // Preview poses the object; stopping restores it.
     cmd(&mut app, "anim-preview");
@@ -518,7 +520,7 @@ fn animation_preview_record_keys_and_events() {
     frames(&mut app, 2);
     cmd(&mut app, "set-pos:Mover:2.5,3,0");
     frames(&mut app, 2);
-    let clip = app.animation_editor.clip.clone().unwrap();
+    let clip = app.graphs.animation_editor.clip.clone().unwrap();
     let y = clip.find("", "Transform", "localPosition.y").expect("recorded binding");
     assert_eq!(clip.bindings[y].curve.keys.len(), 2);
     assert_eq!(clip.bindings[y].curve.keys[1].time, 0.25);
@@ -533,7 +535,7 @@ fn animation_preview_record_keys_and_events() {
     cmd(&mut app, "anim-select:0:1");
     frames(&mut app, 2);
     assert!(labels(window_root(&app, "Animation Properties")).iter().any(|l| l == "Key"));
-    app.animation_editor.time = 0.5;
+    app.graphs.animation_editor.time = 0.5;
     let add = window_root(&app, "Animation Properties")
         .query("", "", "Button")
         .into_iter()
@@ -543,10 +545,10 @@ fn animation_preview_record_keys_and_events() {
     ev.target = Some(add);
     add.send_event(&mut ev);
     frames(&mut app, 3);
-    let c = app.animation_editor.clip.as_ref().unwrap();
+    let c = app.graphs.animation_editor.clip.as_ref().unwrap();
     assert_eq!(c.events.len(), 1);
     assert_eq!(c.events[0].function, "OnAnimationEvent");
-    assert_eq!(app.animation_editor.sel_event, 0);
+    assert_eq!(app.graphs.animation_editor.sel_event, 0);
     assert!(has_button(window_root(&app, "Animation Properties"), "0.50s   OnAnimationEvent"));
     // The selected event's fields are labelled, one per line.
     let props = labels(window_root(&app, "Animation Properties"));
@@ -556,23 +558,23 @@ fn animation_preview_record_keys_and_events() {
 
     // Space plays and pauses the preview while the Animation window has the focus (a clicked button does not
     // keep it: Space must not click "+ Event" again).
-    assert!(!app.animation_editor.playing);
+    assert!(!app.graphs.animation_editor.playing);
     let root = window_root(&app, "Animation Properties");
     let b = root.world_bound();
     let over = app.to_screen(root, Vec2::new(b.x + 20.0, b.y + 40.0));
     gui::add_mouse_pos_event(over.x, over.y);
     frames(&mut app, 1);
-    gui::add_key_event(gui::key::SPACE, true);
+    gui::add_key_event(gui::Key::Space, true);
     frames(&mut app, 1);
-    gui::add_key_event(gui::key::SPACE, false);
+    gui::add_key_event(gui::Key::Space, false);
     frames(&mut app, 1);
-    assert!(app.animation_editor.preview && app.animation_editor.playing);
-    assert_eq!(app.animation_editor.clip.as_ref().unwrap().events.len(), 1);
-    gui::add_key_event(gui::key::SPACE, true);
+    assert!(app.graphs.animation_editor.preview && app.graphs.animation_editor.playing);
+    assert_eq!(app.graphs.animation_editor.clip.as_ref().unwrap().events.len(), 1);
+    gui::add_key_event(gui::Key::Space, true);
     frames(&mut app, 1);
-    gui::add_key_event(gui::key::SPACE, false);
+    gui::add_key_event(gui::Key::Space, false);
     frames(&mut app, 1);
-    assert!(!app.animation_editor.playing);
+    assert!(!app.graphs.animation_editor.playing);
 }
 
 #[test]
@@ -587,7 +589,7 @@ fn animator_controller_panels_and_graph() {
     assert!(app.show.animator);
     // States, a transition and parameters (as the graph's menus and the panels make them).
     {
-        let c = app.animation_editor.ctl.as_mut().unwrap();
+        let c = app.graphs.animation_editor.ctl.as_mut().unwrap();
         c.states.push(zengine_anim::AnimState { name: "Idle".into(), ..Default::default() });
         c.states.push(zengine_anim::AnimState {
             name: "Run".into(),
@@ -601,7 +603,7 @@ fn animator_controller_panels_and_graph() {
             ..Default::default()
         });
         c.params.push(zengine_anim::AnimParam { name: "Speed".into(), ..Default::default() });
-        app.animation_editor.ctl_dirty = true;
+        app.graphs.animation_editor.ctl_dirty = true;
     }
     frames(&mut app, 1);
     cmd(&mut app, "focus:Animator");
@@ -609,30 +611,30 @@ fn animator_controller_panels_and_graph() {
     let params = window_root(&app, "Animator Parameters");
     assert!(labels(params).iter().any(|l| l == "Parameters"));
     assert!(has_button(params, "Base Layer"));
-    assert!(app.animation_editor.graph.shape_count() > 0);
+    assert!(app.graphs.animation_editor.graph.shape_count() > 0);
     let saved = read_json(&app, &path);
     assert!(saved.to_string().contains("\"Run\""), "{saved}");
 
     // The details of a transition, then of a state.
-    app.animation_editor.sel_transition = 0;
+    app.graphs.animation_editor.sel_transition = 0;
     frames(&mut app, 3);
     let details = window_root(&app, "Animator Details");
     assert!(labels(details).iter().any(|l| l == "Transition: Idle -> Run"), "{:?}", labels(details));
-    app.animation_editor.sel_transition = -1;
-    app.animation_editor.sel_state = 1;
+    app.graphs.animation_editor.sel_transition = -1;
+    app.graphs.animation_editor.sel_state = 1;
     frames(&mut app, 3);
     assert!(labels(window_root(&app, "Animator Details")).iter().any(|l| l == "State"));
 
     // A second layer is edited through the base fields and saved separately.
     {
-        let c = app.animation_editor.ctl.as_mut().unwrap();
+        let c = app.graphs.animation_editor.ctl.as_mut().unwrap();
         c.layers.push(zengine_anim::AnimLayer { name: "Upper".into(), weight: 1.0, ..Default::default() });
     }
-    app.animation_editor.layer = 1;
-    app.animation_editor.sel_state = -1;
-    app.animation_editor.ctl_dirty = true;
+    app.graphs.animation_editor.layer = 1;
+    app.graphs.animation_editor.sel_state = -1;
+    app.graphs.animation_editor.ctl_dirty = true;
     frames(&mut app, 3);
-    let c = app.animation_editor.ctl.as_ref().unwrap();
+    let c = app.graphs.animation_editor.ctl.as_ref().unwrap();
     assert_eq!(c.states.len(), 2, "the base layer is back in place");
     assert!(c.layers[0].states.is_empty());
     let saved = read_json(&app, &path);

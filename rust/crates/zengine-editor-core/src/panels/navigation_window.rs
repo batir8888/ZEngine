@@ -69,9 +69,9 @@ impl EditorApp {
     /// The bindings of the Navigation window's content (`settings_uitk`).
     pub fn navigation_ui_binding() -> NavigationUiBinding {
         NavigationUiBinding {
-            show_nav_mesh: |a| &mut a.navigation_window.show_nav_mesh,
-            show_nav_paths: |a| &mut a.navigation_window.show_nav_paths,
-            report: |a| a.navigation_window.nav_report.clone(),
+            show_nav_mesh: |a| &mut a.views.navigation_window.show_nav_mesh,
+            show_nav_paths: |a| &mut a.views.navigation_window.show_nav_paths,
+            report: |a| a.views.navigation_window.nav_report.clone(),
         }
     }
 
@@ -154,7 +154,7 @@ impl EditorApp {
         }
         ui::end_disabled();
         ui::same_line();
-        ui::checkbox("Show NavMesh", &mut self.navigation_window.show_nav_mesh);
+        ui::checkbox("Show NavMesh", &mut self.views.navigation_window.show_nav_mesh);
     }
 
     /// Bakes one NavMeshSurface component (`surface`: the component id): true on success. In edit mode the data is
@@ -168,8 +168,8 @@ impl EditorApp {
             let go = scene.component_owner(surface);
             (go.and_then(|g| scene.get(g)).map(|g| g.name.clone()).unwrap_or_default(), scene.path.clone())
         };
-        self.navigation_window.nav_report = format!("{name}: {report}");
-        log_info!("NavMesh bake {}", self.navigation_window.nav_report);
+        self.views.navigation_window.nav_report = format!("{name}: {report}");
+        log_info!("NavMesh bake {}", self.views.navigation_window.nav_report);
         let Some(data) = data else { return false };
         if let Some(s) = e.scene().borrow_mut().get_as_mut::<NavMeshSurface>(surface) {
             zengine_nav::set_surface_data(s, Some(data.clone()));
@@ -194,7 +194,7 @@ impl EditorApp {
             // While playing: a dynamic rebuild.
             e.navigation().borrow_mut().attach(&mut e.db().borrow_mut(), &mut e.scene().borrow_mut());
         }
-        self.navigation_window.show_nav_mesh = true;
+        self.views.navigation_window.show_nav_mesh = true;
         true
     }
 
@@ -218,7 +218,7 @@ impl EditorApp {
                 || scene.find_component::<NavMeshAgent>(go).is_some()
                 || scene.find_component::<NavMeshObstacle>(go).is_some()
         });
-        let st = &self.navigation_window;
+        let st = &self.views.navigation_window;
         let (show_mesh, show_paths) = (st.show_nav_mesh || selected_nav, st.show_nav_paths || selected_nav);
         let mut lines: Vec<(Vec3, Vec3, Color, bool)> = Vec::new();
         if show_mesh {

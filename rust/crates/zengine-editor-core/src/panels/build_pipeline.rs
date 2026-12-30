@@ -186,27 +186,27 @@ impl Target {
 
 impl EditorApp {
     pub fn run_build(&mut self, out_dir: &Path, development: bool) -> BuildReport {
-        (crate::hooks::get().tools.run_build)(self, out_dir, development)
+        (self.extensions.tools.run_build)(self, out_dir, development)
     }
     pub fn run_last_build(&mut self) -> bool {
-        (crate::hooks::get().tools.run_last_build)(self)
+        (self.extensions.tools.run_last_build)(self)
     }
     pub fn build_player(&mut self, out_dir: &Path) -> (bool, String) {
-        (crate::hooks::get().tools.build_player)(self, out_dir)
+        (self.extensions.tools.build_player)(self, out_dir)
     }
     pub fn request_build(&mut self, run: bool) {
-        (crate::hooks::get().tools.request_build)(self, run);
+        (self.extensions.tools.request_build)(self, run);
     }
     pub fn run_requested_build(&mut self) {
-        (crate::hooks::get().tools.run_requested_build)(self);
+        (self.extensions.tools.run_requested_build)(self);
     }
     pub fn request_build_from_dialog(&mut self) {
-        (crate::hooks::get().tools.request_build_from_dialog)(self);
+        (self.extensions.tools.request_build_from_dialog)(self);
     }
     pub fn build_from_dialog(&mut self) {
-        (crate::hooks::get().tools.build_from_dialog)(self);
+        (self.extensions.tools.build_from_dialog)(self);
     }
     pub fn draw_build_window(&mut self) {
-        (crate::hooks::get().tools.draw_build_window)(self);
+        (self.extensions.tools.draw_build_window)(self);
     }
 }

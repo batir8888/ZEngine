@@ -823,7 +823,7 @@ impl HandlesExt for EditorApp {
         // a second and whenever the code or the selection's scripts change (a handler may subscribe at any time).
         let custom_tool = self.tool == Tool::Custom && !self.custom_tool.is_empty();
         let generation = e.scripts().code_generation();
-        let st = &mut self.editor_scripting;
+        let st = &mut self.workspace.editor_scripting;
         if comps.is_empty() && !custom_tool && st.scene_gui_idle && st.scene_gui_gen == generation && {
             st.scene_gui_skipped += 1;
             st.scene_gui_skipped < 30
@@ -882,7 +882,7 @@ impl HandlesExt for EditorApp {
                 "alt": io.alt,
             },
         });
-        self.sync_service_mirror();
+        self.sync_service_bridge();
         super::begin_gui_pass();
         let r = self.with_scripts_renderer(|_| e.scripts().call(&cmd));
         end_scene_gui();
@@ -924,7 +924,7 @@ impl HandlesExt for EditorApp {
             let changes = r.get("changes").cloned().unwrap_or(Json::Array(Vec::new()));
             self.apply_script_changes(&changes);
         }
-        self.editor_scripting.scene_gui_idle = r.get("idle").and_then(Json::as_bool).unwrap_or(false);
+        self.workspace.editor_scripting.scene_gui_idle = r.get("idle").and_then(Json::as_bool).unwrap_or(false);
         let used = r.get("used").and_then(Json::as_bool).unwrap_or(false);
         used || gui_hovered || hot != 0 || active != 0
     }

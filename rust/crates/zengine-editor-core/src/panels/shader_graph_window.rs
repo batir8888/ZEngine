@@ -152,27 +152,27 @@ impl State {
 
 impl EditorApp {
     pub fn shader_graph_open(&self) -> bool {
-        self.shader_graph_window.open
+        self.graphs.shader_graph_window.open
     }
     pub fn open_shader_graph(&mut self, path: &str) {
-        (crate::hooks::get().graphs.open_shader_graph)(self, path);
+        (self.extensions.graphs.open_shader_graph)(self, path);
     }
     pub fn save_shader_graph(&mut self) {
-        (crate::hooks::get().graphs.save_shader_graph)(self);
+        (self.extensions.graphs.save_shader_graph)(self);
     }
     pub fn graph_commit(&mut self) {
-        (crate::hooks::get().graphs.graph_commit)(self);
+        (self.extensions.graphs.graph_commit)(self);
     }
     pub fn create_graph_node(&mut self, created: &str) {
-        (crate::hooks::get().graphs.create_graph_node)(self, created);
+        (self.extensions.graphs.create_graph_node)(self, created);
     }
     pub fn draw_shader_graph_window(&mut self) {
-        (crate::hooks::get().graphs.draw_shader_graph_window)(self);
+        (self.extensions.graphs.draw_shader_graph_window)(self);
     }
     pub fn shader_graph_test_command(&mut self, c: &str) -> bool {
-        (crate::hooks::get().graphs.shader_graph_test_command)(self, c)
+        (self.extensions.graphs.shader_graph_test_command)(self, c)
     }
     pub fn create_shader_graph_asset(&mut self, folder: &str, subgraph: bool, target: &str) -> String {
-        (crate::hooks::get().graphs.create_shader_graph_asset)(self, folder, subgraph, target)
+        (self.extensions.graphs.create_shader_graph_asset)(self, folder, subgraph, target)
     }
 }

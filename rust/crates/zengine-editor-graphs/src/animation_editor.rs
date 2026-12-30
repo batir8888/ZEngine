@@ -187,14 +187,14 @@ fn is_editing(a: &mut EditorApp) -> bool {
     a.engine.state() == PlayState::Edit
 }
 fn has_root(a: &mut EditorApp) -> bool {
-    let r = a.animation_editor.root_id;
+    let r = a.graphs.animation_editor.root_id;
     a.scene().is_alive(r)
 }
 fn clip_dirty(a: &mut EditorApp) {
-    a.animation_editor.clip_dirty = true;
+    a.graphs.animation_editor.clip_dirty = true;
 }
 fn key_changed(a: &mut EditorApp) {
-    let s = &mut a.animation_editor;
+    let s = &mut a.graphs.animation_editor;
     if let Some(c) = s.clip.as_mut()
         && let Some(b) = c.bindings.get_mut(s.sel_binding.max(0) as usize)
     {
@@ -207,23 +207,23 @@ fn key_changed(a: &mut EditorApp) {
 
 /// Lenses on the selected animation event (a scratch value when there is none).
 fn ev_time(a: &mut EditorApp) -> &mut f32 {
-    let s = &mut a.animation_editor;
+    let s = &mut a.graphs.animation_editor;
     if s.event_valid() { &mut s.selected_event().expect("event").time } else { &mut s.scratch_f }
 }
 fn ev_function(a: &mut EditorApp) -> &mut String {
-    let s = &mut a.animation_editor;
+    let s = &mut a.graphs.animation_editor;
     if s.event_valid() { &mut s.selected_event().expect("event").function } else { &mut s.scratch_s }
 }
 fn ev_string(a: &mut EditorApp) -> &mut String {
-    let s = &mut a.animation_editor;
+    let s = &mut a.graphs.animation_editor;
     if s.event_valid() { &mut s.selected_event().expect("event").string_parameter } else { &mut s.scratch_s }
 }
 fn ev_float(a: &mut EditorApp) -> &mut f32 {
-    let s = &mut a.animation_editor;
+    let s = &mut a.graphs.animation_editor;
     if s.event_valid() { &mut s.selected_event().expect("event").float_parameter } else { &mut s.scratch_f }
 }
 fn ev_int(a: &mut EditorApp) -> &mut i32 {
-    let s = &mut a.animation_editor;
+    let s = &mut a.graphs.animation_editor;
     if s.event_valid() { &mut s.selected_event().expect("event").int_parameter } else { &mut s.scratch_i }
 }
 
@@ -260,36 +260,44 @@ fn with_asset_list<R>(a: &EditorApp, t: AssetType, f: impl FnOnce(&[(String, Str
 // ------------------------------------------------------------------ Animator window on UI Toolkit
 
 fn ctl_dirty(a: &mut EditorApp) {
-    a.animation_editor.ctl_dirty = true;
+    a.graphs.animation_editor.ctl_dirty = true;
 }
 
 /// Lens on extra layer `layer - 1` (scratch when it is gone).
 fn layer_of(a: &mut EditorApp) -> Option<&mut AnimLayer> {
-    let s = &mut a.animation_editor;
+    let s = &mut a.graphs.animation_editor;
     let l = s.layer;
     s.ctl.as_mut()?.layers.get_mut((l - 1).max(0) as usize).filter(|_| l > 0)
 }
 fn layer_name(a: &mut EditorApp) -> &mut String {
-    if layer_of(a).is_some() { &mut layer_of(a).expect("layer").name } else { &mut a.animation_editor.scratch_s }
+    if layer_of(a).is_some() { &mut layer_of(a).expect("layer").name } else { &mut a.graphs.animation_editor.scratch_s }
 }
 fn layer_weight(a: &mut EditorApp) -> &mut f32 {
-    if layer_of(a).is_some() { &mut layer_of(a).expect("layer").weight } else { &mut a.animation_editor.scratch_f }
+    if layer_of(a).is_some() {
+        &mut layer_of(a).expect("layer").weight
+    } else {
+        &mut a.graphs.animation_editor.scratch_f
+    }
 }
 fn layer_blending(a: &mut EditorApp) -> &mut i32 {
-    if layer_of(a).is_some() { &mut layer_of(a).expect("layer").blending } else { &mut a.animation_editor.scratch_i }
+    if layer_of(a).is_some() {
+        &mut layer_of(a).expect("layer").blending
+    } else {
+        &mut a.graphs.animation_editor.scratch_i
+    }
 }
 
 fn param_of(a: &mut EditorApp, i: usize) -> Option<&mut AnimParam> {
-    a.animation_editor.ctl.as_mut()?.params.get_mut(i)
+    a.graphs.animation_editor.ctl.as_mut()?.params.get_mut(i)
 }
 fn transition_of(a: &mut EditorApp, i: usize) -> Option<&mut AnimTransition> {
-    a.animation_editor.ctl.as_mut()?.transitions.get_mut(i)
+    a.graphs.animation_editor.ctl.as_mut()?.transitions.get_mut(i)
 }
 fn condition_of(a: &mut EditorApp, t: usize, i: usize) -> Option<&mut AnimCondition> {
     transition_of(a, t)?.conditions.get_mut(i)
 }
 fn state_of(a: &mut EditorApp, i: usize) -> Option<&mut AnimState> {
-    a.animation_editor.ctl.as_mut()?.states.get_mut(i)
+    a.graphs.animation_editor.ctl.as_mut()?.states.get_mut(i)
 }
 fn child_of(a: &mut EditorApp, s: usize, i: usize) -> Option<&mut BlendChild> {
     state_of(a, s)?.tree.children.get_mut(i)
@@ -299,13 +307,14 @@ fn child_of(a: &mut EditorApp, s: usize, i: usize) -> Option<&mut BlendChild> {
 macro_rules! lens_f {
     ($get:expr) => {
         move |a: &mut EditorApp| -> &mut f32 {
-            if $get(a).is_some() { $get(a).expect("target") } else { &mut a.animation_editor.scratch_f }
+            if $get(a).is_some() { $get(a).expect("target") } else { &mut a.graphs.animation_editor.scratch_f }
         }
     };
 }
 
 fn param_names(a: &EditorApp, floats_only: bool) -> Vec<String> {
-    a.animation_editor
+    a.graphs
+        .animation_editor
         .ctl
         .as_ref()
         .map(|c| c.params.iter().filter(|p| !floats_only || p.ty == 0).map(|p| p.name.clone()).collect())
@@ -342,7 +351,7 @@ impl AnimationEditorExt for EditorApp {
         let Some(guid) = self.db().find_by_path(path).map(|r| r.guid.to_string()) else { return };
         self.stop_animation_preview();
         let clip = zengine_anim::load_clip(&mut self.db(), &guid).map(|c| (*c).clone());
-        let a = &mut self.animation_editor;
+        let a = &mut self.graphs.animation_editor;
         a.clip_ref = guid;
         if clip.is_some() {
             a.clip = clip;
@@ -359,7 +368,7 @@ impl AnimationEditorExt for EditorApp {
     fn open_controller_in_editor(&mut self, path: &str) {
         let Some(guid) = self.db().find_by_path(path).map(|r| r.guid.to_string()) else { return };
         let ctl = zengine_anim::load_controller(&mut self.db(), &guid).map(|c| (*c).clone());
-        let a = &mut self.animation_editor;
+        let a = &mut self.graphs.animation_editor;
         a.ctl_ref = guid;
         if ctl.is_some() {
             a.ctl = ctl;
@@ -384,7 +393,7 @@ impl AnimationEditorExt for EditorApp {
         }
         match c {
             "anim-preview" => {
-                let a = &mut self.animation_editor;
+                let a = &mut self.graphs.animation_editor;
                 a.preview = true;
                 a.need_pose = true;
                 a.applied_time = -1.0;
@@ -392,15 +401,15 @@ impl AnimationEditorExt for EditorApp {
                 return true;
             }
             "anim-record" => {
-                self.animation_editor.record = true;
+                self.graphs.animation_editor.record = true;
                 return true;
             }
             "anim-play" => {
-                self.animation_editor.playing = true;
+                self.graphs.animation_editor.playing = true;
                 return true;
             }
             "anim-curves" => {
-                self.animation_editor.curves.toggle();
+                self.graphs.animation_editor.curves.toggle();
                 return true;
             }
             "create-terrain" => {
@@ -458,8 +467,8 @@ impl AnimationEditorExt for EditorApp {
             _ => {}
         }
         if let Some(t) = arg("anim-time:") {
-            self.animation_editor.time = t.trim().parse().unwrap_or(0.0);
-            self.animation_editor.need_pose = true;
+            self.graphs.animation_editor.time = t.trim().parse().unwrap_or(0.0);
+            self.graphs.animation_editor.need_pose = true;
             return true;
         }
         if let Some(k) = arg("ui-create:") {
@@ -555,8 +564,8 @@ impl AnimationEditorExt for EditorApp {
         }
         if let Some(p) = arg("anim-select:") {
             let (b, k) = p.split_once(':').map_or((p.as_str(), None), |(b, k)| (b, Some(k)));
-            self.animation_editor.sel_binding = b.trim().parse().unwrap_or(-1);
-            self.animation_editor.sel_key = k.and_then(|k| k.trim().parse().ok()).unwrap_or(-1);
+            self.graphs.animation_editor.sel_binding = b.trim().parse().unwrap_or(-1);
+            self.graphs.animation_editor.sel_key = k.and_then(|k| k.trim().parse().ok()).unwrap_or(-1);
             return true;
         }
         false
@@ -566,7 +575,7 @@ impl AnimationEditorExt for EditorApp {
 
     /// Restores the scene posed by a preview (before saving, playing, opening scenes).
     fn stop_animation_preview(&mut self) {
-        let originals = std::mem::take(&mut self.animation_editor.originals);
+        let originals = std::mem::take(&mut self.graphs.animation_editor.originals);
         {
             let mut scene = self.scene_mut();
             for (id, snap) in &originals {
@@ -586,7 +595,7 @@ impl AnimationEditorExt for EditorApp {
                 scene.mark_dirty(*id);
             }
         }
-        let a = &mut self.animation_editor;
+        let a = &mut self.graphs.animation_editor;
         a.baseline.clear();
         a.baseline_valid = false;
         a.preview = false;
@@ -596,25 +605,25 @@ impl AnimationEditorExt for EditorApp {
     }
 
     fn animation_preview_playing(&self) -> bool {
-        self.animation_editor.preview && self.animation_editor.playing
+        self.graphs.animation_editor.preview && self.graphs.animation_editor.playing
     }
 
     /// Edit mode: the previewed clip poses the scene (and plays while previewing); recording turns changes into keys.
     fn update_animation_preview(&mut self) {
-        if !self.animation_editor.preview {
+        if !self.graphs.animation_editor.preview {
             return;
         }
-        let root = self.animation_editor.root_id;
+        let root = self.graphs.animation_editor.root_id;
         if self.engine.state() != PlayState::Edit
             || !self.scene().is_alive(root)
-            || self.animation_editor.clip.is_none()
+            || self.graphs.animation_editor.clip.is_none()
         {
             self.stop_animation_preview();
             return;
         }
         let dt = self.delta_time;
         let e = self.engine.clone();
-        let a = &mut self.animation_editor;
+        let a = &mut self.graphs.animation_editor;
         let clip = a.clip.as_mut().expect("clip");
         if a.playing && !a.record {
             a.time += dt;
@@ -716,11 +725,11 @@ impl AnimationEditorExt for EditorApp {
     fn draw_animation_content(&mut self) {
         // Pick the animation root from the selection: nearest object with an Animator, else the selection.
         if let Some(sel) = self.selected_object()
-            && self.animation_editor.root_id != sel
+            && self.graphs.animation_editor.root_id != sel
         {
             let new_root = {
                 let scene = self.scene();
-                let cur = self.animation_editor.root_id;
+                let cur = self.graphs.animation_editor.root_id;
                 let under = scene.is_alive(cur) && (sel == cur || scene.is_descendant_of(sel, cur));
                 if under {
                     None
@@ -738,17 +747,17 @@ impl AnimationEditorExt for EditorApp {
                 }
             };
             if let Some(r) = new_root
-                && r != self.animation_editor.root_id
+                && r != self.graphs.animation_editor.root_id
             {
                 self.stop_animation_preview();
-                self.animation_editor.root_id = r;
+                self.graphs.animation_editor.root_id = r;
             }
         }
-        let root = self.animation_editor.root_id;
+        let root = self.graphs.animation_editor.root_id;
         let has_root = self.scene().is_alive(root);
 
         // If the root's Animator references a clip and none is loaded, show it.
-        if self.animation_editor.clip.is_none() && has_root {
+        if self.graphs.animation_editor.clip.is_none() && has_root {
             let an = self.scene().get_component::<Animator>(root).map(|a| (a.clip.clone(), a.controller.clone()));
             if let Some((mut r, ctl)) = an {
                 if r.is_empty()
@@ -760,10 +769,10 @@ impl AnimationEditorExt for EditorApp {
                 }
                 if !r.is_empty() {
                     let clip = zengine_anim::load_clip(&mut self.db(), &r).map(|c| (*c).clone());
-                    self.animation_editor.clip_ref = r;
+                    self.graphs.animation_editor.clip_ref = r;
                     if clip.is_some() {
-                        self.animation_editor.clip = clip;
-                        self.animation_editor.cached_clip = None;
+                        self.graphs.animation_editor.clip = clip;
+                        self.graphs.animation_editor.cached_clip = None;
                     }
                 }
             }
@@ -771,7 +780,7 @@ impl AnimationEditorExt for EditorApp {
 
         // ---- header (a toolkit strip; events and keys are edited in the left column)
         self.toolkit_window("Animation Toolbar", |f, a| a.build_animation_toolbar_ui(f), None, 30.0, 0.0);
-        if self.animation_editor.clip.is_none() || !has_root {
+        if self.graphs.animation_editor.clip.is_none() || !has_root {
             return;
         }
 
@@ -780,9 +789,9 @@ impl AnimationEditorExt for EditorApp {
         for (slot, n) in ["Animation Toolbar", "Animation Properties"].into_iter().enumerate() {
             let info = self.toolkit_host(n).map(|h| (h.panel().structure_version(), h.root()));
             if let Some((sv, root_el)) = info
-                && self.animation_editor.focusable_ver[slot] != sv
+                && self.graphs.animation_editor.focusable_ver[slot] != sv
             {
-                self.animation_editor.focusable_ver[slot] = sv;
+                self.graphs.animation_editor.focusable_ver[slot] = sv;
                 let mut stack = vec![root_el];
                 while let Some(e) = stack.pop() {
                     if e.is::<zengine_ui::uitk::Button>() || e.is::<zengine_ui::uitk::Toggle>() {
@@ -798,8 +807,8 @@ impl AnimationEditorExt for EditorApp {
             || zengine_editor_core::dock::with_dock(|d| {
                 d.focused_key() == key || d.hovered_key().is_some_and(|k| k == key)
             });
-        if window_active && self.editing() && !gui::want_text_input() && gui::is_key_pressed(gui::key::SPACE, false) {
-            let s = &mut self.animation_editor;
+        if window_active && self.editing() && !gui::want_text_input() && gui::is_key_pressed(gui::Key::Space, false) {
+            let s = &mut self.graphs.animation_editor;
             if !s.record {
                 if !s.preview {
                     s.preview = true;
@@ -811,7 +820,7 @@ impl AnimationEditorExt for EditorApp {
         }
 
         // ---- add property
-        if std::mem::take(&mut self.animation_editor.add_property) {
+        if std::mem::take(&mut self.graphs.animation_editor.add_property) {
             menu::open_popup("##addprop");
         }
         if menu::begin_popup("##addprop") {
@@ -825,12 +834,12 @@ impl AnimationEditorExt for EditorApp {
         let h = gui::content_region_avail().y;
         self.toolkit_window("Animation Properties", |f, a| a.build_animation_properties_ui(f), None, h, list_w);
         gui::set_cursor_screen_pos(Vec2::new(at.x + list_w + 6.0, at.y));
-        let mut sheet = std::mem::take(&mut self.animation_editor.sheet);
+        let mut sheet = std::mem::take(&mut self.graphs.animation_editor.sheet);
         sheet.draw("##timeline", Vec2::default(), |dl| self.draw_dope_sheet(dl));
-        self.animation_editor.sheet = sheet;
+        self.graphs.animation_editor.sheet = sheet;
 
         // Persist edits when no drag is in progress.
-        let a = &mut self.animation_editor;
+        let a = &mut self.graphs.animation_editor;
         if a.clip_dirty && a.drag == Drag::None && !gui::is_mouse_down(0) {
             let clip = a.clip.as_mut().expect("clip");
             clip.recalculate_length();
@@ -858,7 +867,7 @@ impl AnimationEditorExt for EditorApp {
         menu::caption(&name);
         let mut last_comp = String::new();
         for p in props {
-            let a = &mut self.animation_editor;
+            let a = &mut self.graphs.animation_editor;
             let Some(clip) = a.clip.as_mut() else { return };
             if clip.find(&path, &p.component, &p.property).is_some() {
                 continue;
@@ -887,7 +896,7 @@ impl AnimationEditorExt for EditorApp {
     /// The dope sheet / curve canvas.
     fn draw_dope_sheet(&mut self, dl: &mut Canvas) {
         let editing = self.engine.state() == PlayState::Edit;
-        let a = &mut self.animation_editor;
+        let a = &mut self.graphs.animation_editor;
         let Some(clip) = a.clip.as_mut() else { return };
         let (p0, p1) = (dl.origin(), dl.max());
         let ruler_h = 22.0;
@@ -1191,22 +1200,24 @@ impl AnimationEditorExt for EditorApp {
 
     fn draw_animator_content(&mut self) {
         // Follow the selected object's controller when nothing is loaded.
-        if self.animation_editor.ctl.is_none()
+        if self.graphs.animation_editor.ctl.is_none()
             && let Some(sel) = self.selected_object()
         {
             let r = self.scene().get_component::<Animator>(sel).map(|a| a.controller.clone()).unwrap_or_default();
             let c = if r.is_empty() { None } else { zengine_anim::load_controller(&mut self.db(), &r) };
             if let Some(c) = c {
-                self.animation_editor.ctl_ref = r;
-                self.animation_editor.ctl = Some((*c).clone());
+                self.graphs.animation_editor.ctl_ref = r;
+                self.graphs.animation_editor.ctl = Some((*c).clone());
             }
         }
 
         // ---- header (a toolkit strip)
         self.toolkit_window("Animator Toolbar", |f, a| a.build_animator_toolbar_ui(f), None, 24.0, 0.0);
-        let Some(layer_count) = self.animation_editor.ctl.as_ref().map(|c| c.layer_count() as i32) else { return };
-        if self.animation_editor.layer >= layer_count {
-            self.animation_editor.layer = 0;
+        let Some(layer_count) = self.graphs.animation_editor.ctl.as_ref().map(|c| c.layer_count() as i32) else {
+            return;
+        };
+        if self.graphs.animation_editor.layer >= layer_count {
+            self.graphs.animation_editor.layer = 0;
         }
 
         // Live state of the selected animator while playing.
@@ -1216,7 +1227,7 @@ impl AnimationEditorExt for EditorApp {
         {
             let an = self.scene().find_component::<Animator>(sel);
             if let Some(an) = an {
-                live = self.engine.animation().borrow().current_state(an, self.animation_editor.layer as usize);
+                live = self.engine.animation().borrow().current_state(an, self.graphs.animation_editor.layer as usize);
             }
         }
 
@@ -1226,8 +1237,8 @@ impl AnimationEditorExt for EditorApp {
         self.toolkit_window("Animator Parameters", |f, a| a.build_animator_params_ui(f), None, h, 210.0);
         gui::set_cursor_screen_pos(Vec2::new(at.x + 216.0, at.y));
         // Extra layers are edited through the base-layer fields: swap in now, swap back before saving.
-        let swapped = self.animation_editor.layer.max(0) as usize;
-        if let Some(c) = self.animation_editor.ctl.as_mut() {
+        let swapped = self.graphs.animation_editor.layer.max(0) as usize;
+        if let Some(c) = self.graphs.animation_editor.ctl.as_mut() {
             c.swap_with_base(swapped);
         }
 
@@ -1235,14 +1246,14 @@ impl AnimationEditorExt for EditorApp {
         let graph_at = gui::cursor_screen_pos();
         let graph_w = (gui::content_region_avail().x - 310.0).max(50.0);
         let mut changed = false;
-        let mut graph = std::mem::take(&mut self.animation_editor.graph);
+        let mut graph = std::mem::take(&mut self.graphs.animation_editor.graph);
         graph.draw("##graph", Vec2::new(graph_w, 0.0), |dl| changed = self.draw_animator_graph(dl, live.as_ref()));
-        self.animation_editor.graph = graph;
+        self.graphs.animation_editor.graph = graph;
         gui::set_cursor_screen_pos(Vec2::new(graph_at.x + graph_w + 6.0, graph_at.y));
         let avail = gui::content_region_avail();
         self.toolkit_window("Animator Details", |f, a| a.build_animator_details_ui(f), None, avail.y, avail.x);
 
-        let a = &mut self.animation_editor;
+        let a = &mut self.graphs.animation_editor;
         if let Some(c) = a.ctl.as_mut() {
             c.swap_with_base(swapped);
         }
@@ -1261,7 +1272,7 @@ impl AnimationEditorExt for EditorApp {
     /// The state graph canvas: true when the controller changed.
     fn draw_animator_graph(&mut self, dl: &mut Canvas, live: Option<&(String, f32)>) -> bool {
         let editing = self.engine.state() == PlayState::Edit;
-        let a = &mut self.animation_editor;
+        let a = &mut self.graphs.animation_editor;
         let Some(ctl) = a.ctl.as_mut() else { return false };
         let mut changed = false;
         let (p0, avail) = (dl.origin(), dl.size());
@@ -1545,7 +1556,7 @@ impl AnimationEditorExt for EditorApp {
             "",
             |a| with_asset_list(a, AssetType::Animation, |l| l.iter().map(|c| c.0.clone()).collect()),
             |a| {
-                let cur = a.animation_editor.clip_ref.as_str();
+                let cur = a.graphs.animation_editor.clip_ref.as_str();
                 with_asset_list(a, AssetType::Animation, |l| l.iter().position(|c| c.2 == cur).map_or(-1, |i| i as i32))
             },
             |a, i| {
@@ -1559,7 +1570,7 @@ impl AnimationEditorExt for EditorApp {
         );
         clip.set_style("width", "180px");
         f.on_sync(move |a| {
-            if a.animation_editor.clip.is_none() {
+            if a.graphs.animation_editor.clip.is_none() {
                 clip.text_element().set_text("(no clip)");
             }
         });
@@ -1571,7 +1582,7 @@ impl AnimationEditorExt for EditorApp {
                 if let Some(sel) = a.selected_object() {
                     let has = a.scene().find_component::<Animator>(sel).is_some();
                     if !has {
-                        let r = a.animation_editor.clip_ref.clone();
+                        let r = a.graphs.animation_editor.clip_ref.clone();
                         let mut scene = a.scene_mut();
                         if let Some(c) = scene.add_component(sel, "Animator")
                             && let Some(an) = scene.get_as_mut::<Animator>(c)
@@ -1581,17 +1592,17 @@ impl AnimationEditorExt for EditorApp {
                         drop(scene);
                         a.mark_changed("Add Animator");
                     }
-                    a.animation_editor.root_id = sel;
+                    a.graphs.animation_editor.root_id = sel;
                 }
             },
             "",
         );
         let preview = f.bool(
             "",
-            |a| a.animation_editor.preview,
+            |a| a.graphs.animation_editor.preview,
             |a, on| {
                 if on {
-                    let s = &mut a.animation_editor;
+                    let s = &mut a.graphs.animation_editor;
                     s.preview = true;
                     s.need_pose = true;
                     s.applied_time = -1.0;
@@ -1601,11 +1612,11 @@ impl AnimationEditorExt for EditorApp {
             },
         );
         preview.set_text("Preview");
-        f.enable_if(preview, |a| is_editing(a) && a.animation_editor.clip.is_some() && has_root(a));
+        f.enable_if(preview, |a| is_editing(a) && a.graphs.animation_editor.clip.is_some() && has_root(a));
         let record = f.btn(
             "Record",
             |a| {
-                let s = &mut a.animation_editor;
+                let s = &mut a.graphs.animation_editor;
                 s.record.toggle();
                 s.playing = false;
                 s.baseline_valid = false;
@@ -1615,19 +1626,22 @@ impl AnimationEditorExt for EditorApp {
         let play = f.btn(
             "Play",
             |a| {
-                if !a.animation_editor.record {
-                    a.animation_editor.playing.toggle();
+                if !a.graphs.animation_editor.record {
+                    a.graphs.animation_editor.playing.toggle();
                 }
             },
             "",
         );
         let can_preview = |a: &mut EditorApp| {
-            is_editing(a) && a.animation_editor.clip.is_some() && has_root(a) && a.animation_editor.preview
+            is_editing(a)
+                && a.graphs.animation_editor.clip.is_some()
+                && has_root(a)
+                && a.graphs.animation_editor.preview
         };
         f.enable_if(record, can_preview);
         f.enable_if(play, can_preview);
         f.on_sync(move |a| {
-            let s = &a.animation_editor;
+            let s = &a.graphs.animation_editor;
             record.set_text(if s.record { "Recording" } else { "Record" });
             record.enable_class("an-record--on", s.record);
             play.set_text(if s.playing { "Pause" } else { "Play" });
@@ -1635,10 +1649,10 @@ impl AnimationEditorExt for EditorApp {
         let time = f.number(
             "",
             false,
-            |a| a.animation_editor.time as f64,
+            |a| a.graphs.animation_editor.time as f64,
             |a, v| {
-                a.animation_editor.time = (v as f32).max(0.0);
-                a.animation_editor.need_pose = true;
+                a.graphs.animation_editor.time = (v as f32).max(0.0);
+                a.graphs.animation_editor.need_pose = true;
             },
         );
         *time.kind().format.borrow_mut() = "%.2fs".into();
@@ -1647,30 +1661,30 @@ impl AnimationEditorExt for EditorApp {
         clip_bits.set_style("height", "auto");
         f.bool(
             "",
-            |a| a.animation_editor.clip.as_ref().is_some_and(|c| c.looping),
+            |a| a.graphs.animation_editor.clip.as_ref().is_some_and(|c| c.looping),
             |a, on| {
-                if let Some(c) = a.animation_editor.clip.as_mut() {
+                if let Some(c) = a.graphs.animation_editor.clip.as_mut() {
                     c.looping = on;
-                    a.animation_editor.clip_dirty = true;
+                    a.graphs.animation_editor.clip_dirty = true;
                 }
             },
         )
         .set_text("Loop");
         f.dyn_text(
-            |a| a.animation_editor.clip.as_ref().map(|c| format!("Length {:.2}s", c.length)).unwrap_or_default(),
+            |a| a.graphs.animation_editor.clip.as_ref().map(|c| format!("Length {:.2}s", c.length)).unwrap_or_default(),
             "an-dim",
         );
-        f.bool_at("", |a| &mut a.animation_editor.curves).set_text("Curves");
+        f.bool_at("", |a| &mut a.graphs.animation_editor.curves).set_text("Curves");
         f.end();
-        f.show_if(clip_bits, |a| a.animation_editor.clip.is_some());
+        f.show_if(clip_bits, |a| a.graphs.animation_editor.clip.is_some());
         f.flex();
         let warn = f.text("Editing is disabled in Play Mode.", "an-warn");
-        f.show_if(warn, |a| !is_editing(a) && a.animation_editor.clip.is_some() && has_root(a));
+        f.show_if(warn, |a| !is_editing(a) && a.graphs.animation_editor.clip.is_some() && has_root(a));
         let t =
             f.text("Select an object and press New Clip, or pick an Animation asset in the Project panel.", "an-dim");
-        f.show_if(t, |a| a.animation_editor.clip.is_none());
+        f.show_if(t, |a| a.graphs.animation_editor.clip.is_none());
         let t = f.text("Select the object that should be animated.", "an-dim");
-        f.show_if(t, |a| a.animation_editor.clip.is_some() && !has_root(a));
+        f.show_if(t, |a| a.graphs.animation_editor.clip.is_some() && !has_root(a));
         f.end();
 
         f.end();
@@ -1697,7 +1711,7 @@ impl AnimationEditorExt for EditorApp {
         spacer.set_style("height", "25px");
         let q = f.queue();
         let list = f.list(
-            |a| a.animation_editor.clip.as_ref().map_or(0, |c| c.bindings.len() as i32),
+            |a| a.graphs.animation_editor.clip.as_ref().map_or(0, |c| c.bindings.len() as i32),
             move || {
                 let row = VisualElement::new();
                 row.add_class("an-prop");
@@ -1720,7 +1734,7 @@ impl AnimationEditorExt for EditorApp {
                         let q2 = q.clone();
                         let item = MenuItem::new("Remove Property", move || {
                             q2.push(move |a: &mut EditorApp| {
-                                let s = &mut a.animation_editor;
+                                let s = &mut a.graphs.animation_editor;
                                 let Some(c) = s.clip.as_mut() else { return };
                                 if i < 0 || i as usize >= c.bindings.len() {
                                     return;
@@ -1738,7 +1752,7 @@ impl AnimationEditorExt for EditorApp {
                 row.upcast()
             },
             |a, row, i| {
-                let s = &a.animation_editor;
+                let s = &a.graphs.animation_editor;
                 let Some(b) = s.clip.as_ref().and_then(|c| c.bindings.get(i as usize)).cloned() else { return };
                 let time = s.time;
                 let root = s.root_id;
@@ -1774,7 +1788,7 @@ impl AnimationEditorExt for EditorApp {
         );
         list.set_fixed_item_height(ROW_H);
         f.on_sync(move |a| {
-            let s = a.animation_editor.sel_binding;
+            let s = a.graphs.animation_editor.sel_binding;
             let cur = list.selected_indices();
             let want: Vec<i32> = if s >= 0 && s < list.item_count() { vec![s] } else { Vec::new() };
             if cur != want {
@@ -1785,14 +1799,14 @@ impl AnimationEditorExt for EditorApp {
         list.set_on_selection_changed(move |sel| {
             if let Some(&i) = sel.first() {
                 q.push(move |a: &mut EditorApp| {
-                    a.animation_editor.sel_binding = i;
-                    a.animation_editor.sel_key = -1;
+                    a.graphs.animation_editor.sel_binding = i;
+                    a.graphs.animation_editor.sel_key = -1;
                 });
             }
         });
         let note = f.note("No properties. Use Add Property or enable Record.");
-        f.show_if(note, |a| a.animation_editor.clip.as_ref().is_some_and(|c| c.bindings.is_empty()));
-        let add_prop = f.btn("Add Property", |a| a.animation_editor.add_property = true, "an-wide");
+        f.show_if(note, |a| a.graphs.animation_editor.clip.as_ref().is_some_and(|c| c.bindings.is_empty()));
+        let add_prop = f.btn("Add Property", |a| a.graphs.animation_editor.add_property = true, "an-wide");
         f.enable_if(add_prop, is_editing);
 
         // ---- details: events and the selected key, one field per line
@@ -1803,7 +1817,7 @@ impl AnimationEditorExt for EditorApp {
         let add_event = f.btn(
             "+ Event",
             |a| {
-                let s = &mut a.animation_editor;
+                let s = &mut a.graphs.animation_editor;
                 let time = s.time;
                 let Some(c) = s.clip.as_mut() else { return };
                 let ev = AnimationEvent { time, function: "OnAnimationEvent".into(), ..Default::default() };
@@ -1823,7 +1837,7 @@ impl AnimationEditorExt for EditorApp {
         f.end();
         f.rebuilding(
             |a| {
-                let s = &a.animation_editor;
+                let s = &a.graphs.animation_editor;
                 let mut k = format!("{}|", s.sel_event);
                 if let Some(c) = &s.clip {
                     k.extend(c.events.iter().map(|e| format!("{:.3}{};", e.time, e.function)));
@@ -1831,7 +1845,7 @@ impl AnimationEditorExt for EditorApp {
                 k
             },
             |b, app| {
-                let s = &app.animation_editor;
+                let s = &app.graphs.animation_editor;
                 let Some(c) = &s.clip else { return };
                 if c.events.is_empty() {
                     b.text("No events", "an-dim");
@@ -1840,7 +1854,7 @@ impl AnimationEditorExt for EditorApp {
                     let chip = b.btn(
                         &format!("{:.2}s   {}", ev.time, ev.function),
                         move |a| {
-                            let s = &mut a.animation_editor;
+                            let s = &mut a.graphs.animation_editor;
                             let Some(t) = s.clip.as_ref().and_then(|c| c.events.get(i)).map(|e| e.time) else { return };
                             s.sel_event = i as i32;
                             s.time = t;
@@ -1859,7 +1873,7 @@ impl AnimationEditorExt for EditorApp {
             false,
             |a| *ev_time(a) as f64,
             |a, v| {
-                if a.animation_editor.event_valid() {
+                if a.graphs.animation_editor.event_valid() {
                     *ev_time(a) = (v as f32).max(0.0);
                     clip_dirty(a);
                 }
@@ -1872,7 +1886,7 @@ impl AnimationEditorExt for EditorApp {
         f.btn(
             "Delete Event",
             |a| {
-                let s = &mut a.animation_editor;
+                let s = &mut a.graphs.animation_editor;
                 if !s.event_valid() {
                     return;
                 }
@@ -1886,7 +1900,7 @@ impl AnimationEditorExt for EditorApp {
             "an-wide",
         );
         f.end();
-        f.show_if(ev_fields, |a| a.animation_editor.event_valid());
+        f.show_if(ev_fields, |a| a.graphs.animation_editor.event_valid());
         f.enable_if(ev_fields, is_editing);
 
         let key_fields = f.begin_box("an-fields");
@@ -1896,9 +1910,9 @@ impl AnimationEditorExt for EditorApp {
         f.number(
             "Time",
             false,
-            |a| a.animation_editor.selected_key().map_or(0.0, |k| k.time as f64),
+            |a| a.graphs.animation_editor.selected_key().map_or(0.0, |k| k.time as f64),
             |a, v| {
-                if let Some(k) = a.animation_editor.selected_key() {
+                if let Some(k) = a.graphs.animation_editor.selected_key() {
                     k.time = (v as f32).clamp(0.0, 600.0);
                     key_changed(a);
                 }
@@ -1907,9 +1921,9 @@ impl AnimationEditorExt for EditorApp {
         f.number(
             "Value",
             false,
-            |a| a.animation_editor.selected_key().map_or(0.0, |k| k.value as f64),
+            |a| a.graphs.animation_editor.selected_key().map_or(0.0, |k| k.value as f64),
             |a, v| {
-                if let Some(k) = a.animation_editor.selected_key() {
+                if let Some(k) = a.graphs.animation_editor.selected_key() {
                     k.value = v as f32;
                     key_changed(a);
                 }
@@ -1918,16 +1932,16 @@ impl AnimationEditorExt for EditorApp {
         f.choice_static(
             "Mode",
             KEY_MODES.map(String::from).to_vec(),
-            |a| a.animation_editor.selected_key().map_or(0, |k| k.mode),
+            |a| a.graphs.animation_editor.selected_key().map_or(0, |k| k.mode),
             |a, m| {
-                if let Some(k) = a.animation_editor.selected_key() {
+                if let Some(k) = a.graphs.animation_editor.selected_key() {
                     k.mode = m;
                     key_changed(a);
                 }
             },
         );
         f.end();
-        f.show_if(key_fields, |a| a.animation_editor.key_valid() && is_editing(a));
+        f.show_if(key_fields, |a| a.graphs.animation_editor.key_valid() && is_editing(a));
         f.end();
         f.end();
     }
@@ -1940,7 +1954,7 @@ impl AnimationEditorExt for EditorApp {
             "",
             |a| with_asset_list(a, AssetType::Controller, |l| l.iter().map(|c| c.0.clone()).collect()),
             |a| {
-                let cur = a.animation_editor.ctl_ref.as_str();
+                let cur = a.graphs.animation_editor.ctl_ref.as_str();
                 with_asset_list(a, AssetType::Controller, |l| {
                     l.iter().position(|c| c.2 == cur).map_or(-1, |i| i as i32)
                 })
@@ -1956,7 +1970,7 @@ impl AnimationEditorExt for EditorApp {
         );
         pick.set_style("width", "200px");
         f.on_sync(move |a| {
-            if a.animation_editor.ctl.is_none() {
+            if a.graphs.animation_editor.ctl.is_none() {
                 pick.text_element().set_text("(no controller)");
             }
         });
@@ -1967,7 +1981,7 @@ impl AnimationEditorExt for EditorApp {
                 let p = zengine_anim::create_controller_asset(&mut a.db(), &folder, "New Controller");
                 a.open_controller_in_editor(&p);
                 if let Some(sel) = a.selected_object() {
-                    let r = a.animation_editor.ctl_ref.clone();
+                    let r = a.graphs.animation_editor.ctl_ref.clone();
                     let mut scene = a.scene_mut();
                     let an = scene.find_component::<Animator>(sel).or_else(|| scene.add_component(sel, "Animator"));
                     if let Some(an) = an.and_then(|c| scene.get_as_mut::<Animator>(c)) {
@@ -1980,7 +1994,7 @@ impl AnimationEditorExt for EditorApp {
             "",
         );
         let t = f.text("Create or pick an Animator Controller asset.", "an-dim");
-        f.show_if(t, |a| a.animation_editor.ctl.is_none());
+        f.show_if(t, |a| a.graphs.animation_editor.ctl.is_none());
         f.end();
         f.end();
     }
@@ -1994,7 +2008,7 @@ impl AnimationEditorExt for EditorApp {
         f.btn(
             "+",
             |a| {
-                let s = &mut a.animation_editor;
+                let s = &mut a.graphs.animation_editor;
                 let Some(c) = s.ctl.as_mut() else { return };
                 c.layers.push(AnimLayer { name: format!("Layer {}", c.layer_count()), ..Default::default() });
                 s.layer = c.layer_count() as i32 - 1;
@@ -2007,7 +2021,7 @@ impl AnimationEditorExt for EditorApp {
         f.end();
         f.rebuilding(
             |a| {
-                let s = &a.animation_editor;
+                let s = &a.graphs.animation_editor;
                 let Some(c) = &s.ctl else { return String::new() };
                 let mut k = format!("{}|{}", s.layer, c.base_layer_name);
                 k.extend(c.layers.iter().map(|l| format!("|{}#{}", l.name, l.mask.len())));
@@ -2030,7 +2044,7 @@ impl AnimationEditorExt for EditorApp {
                     let q = q.clone();
                     MenuItem::new(PARAM_TYPE_NAMES[t], move || {
                         q.push(move |a: &mut EditorApp| {
-                            let Some(c) = a.animation_editor.ctl.as_mut() else { return };
+                            let Some(c) = a.graphs.animation_editor.ctl.as_mut() else { return };
                             let base = format!("New{}", PARAM_TYPE_NAMES[t]);
                             let mut name = base.clone();
                             let mut n = 1;
@@ -2039,7 +2053,7 @@ impl AnimationEditorExt for EditorApp {
                                 n += 1;
                             }
                             c.params.push(AnimParam { name, ty: t as i32, ..Default::default() });
-                            a.animation_editor.ctl_dirty = true;
+                            a.graphs.animation_editor.ctl_dirty = true;
                         })
                     })
                 })
@@ -2049,7 +2063,7 @@ impl AnimationEditorExt for EditorApp {
         f.end();
         f.rebuilding(
             |a| {
-                let Some(c) = &a.animation_editor.ctl else { return String::new() };
+                let Some(c) = &a.graphs.animation_editor.ctl else { return String::new() };
                 c.params.iter().map(|p| format!("{},", p.ty)).collect()
             },
             |b, app| app.build_animator_params_block(b),
@@ -2059,7 +2073,7 @@ impl AnimationEditorExt for EditorApp {
     }
 
     fn build_animator_layers_block(&mut self, b: &mut Form<EditorApp>) {
-        let s = &self.animation_editor;
+        let s = &self.graphs.animation_editor;
         let Some(c) = &s.ctl else { return };
         let layer = s.layer;
         for li in 0..c.layer_count() as i32 {
@@ -2067,7 +2081,7 @@ impl AnimationEditorExt for EditorApp {
             let row = b.btn(
                 &ln,
                 move |a| {
-                    let s = &mut a.animation_editor;
+                    let s = &mut a.graphs.animation_editor;
                     s.layer = li;
                     s.sel_state = -1;
                     s.sel_transition = -1;
@@ -2107,7 +2121,10 @@ impl AnimationEditorExt for EditorApp {
             let scene = a.scene();
             let mut t = Some(sel);
             while let Some(g) = t {
-                if scene.get_component::<Animator>(g).is_some_and(|an| an.controller == a.animation_editor.ctl_ref) {
+                if scene
+                    .get_component::<Animator>(g)
+                    .is_some_and(|an| an.controller == a.graphs.animation_editor.ctl_ref)
+                {
                     return Some(g);
                 }
                 t = scene.transform(g).parent();
@@ -2133,7 +2150,7 @@ impl AnimationEditorExt for EditorApp {
         b.btn(
             "Delete Layer",
             |a| {
-                let s = &mut a.animation_editor;
+                let s = &mut a.graphs.animation_editor;
                 if s.layer <= 0 {
                     return;
                 }
@@ -2150,7 +2167,7 @@ impl AnimationEditorExt for EditorApp {
     }
 
     fn build_animator_params_block(&mut self, b: &mut Form<EditorApp>) {
-        let Some(c) = self.animation_editor.ctl.clone() else { return };
+        let Some(c) = self.graphs.animation_editor.ctl.clone() else { return };
         for (i, p) in c.params.iter().enumerate() {
             b.begin_row("am-param");
             b.text_in(
@@ -2159,7 +2176,7 @@ impl AnimationEditorExt for EditorApp {
                 move |a, v| {
                     // Keep references in transitions consistent.
                     let Some(old) = param_of(a, i).map(|p| p.name.clone()) else { return };
-                    if let Some(c) = a.animation_editor.ctl.as_mut() {
+                    if let Some(c) = a.graphs.animation_editor.ctl.as_mut() {
                         for t in &mut c.transitions {
                             for cnd in &mut t.conditions {
                                 if cnd.param == old {
@@ -2179,7 +2196,7 @@ impl AnimationEditorExt for EditorApp {
             b.btn(
                 "x",
                 move |a| {
-                    if let Some(c) = a.animation_editor.ctl.as_mut()
+                    if let Some(c) = a.graphs.animation_editor.ctl.as_mut()
                         && c.params.try_remove(i).is_some()
                     {
                         ctl_dirty(a);
@@ -2210,7 +2227,7 @@ impl AnimationEditorExt for EditorApp {
         panel.add_class("am-details");
         f.rebuilding(
             |a| {
-                let s = &a.animation_editor;
+                let s = &a.graphs.animation_editor;
                 let Some(c) = &s.ctl else { return String::new() };
                 let mut k = format!("{}|{}|{}|", s.layer, s.sel_transition, s.sel_state);
                 if s.sel_transition >= 0
@@ -2233,7 +2250,7 @@ impl AnimationEditorExt for EditorApp {
     }
 
     fn build_animator_details_block(&mut self, b: &mut Form<EditorApp>) {
-        let s = &self.animation_editor;
+        let s = &self.graphs.animation_editor;
         let Some(c) = s.ctl.clone() else { return };
         let (st, si) = (s.sel_transition, s.sel_state);
         if st >= 0 && (st as usize) < c.transitions.len() {
@@ -2245,10 +2262,10 @@ impl AnimationEditorExt for EditorApp {
             b.btn(
                 "Delete",
                 move |a| {
-                    if let Some(c) = a.animation_editor.ctl.as_mut() {
+                    if let Some(c) = a.graphs.animation_editor.ctl.as_mut() {
                         c.transitions.try_remove(ti);
                     }
-                    a.animation_editor.sel_transition = -1;
+                    a.graphs.animation_editor.sel_transition = -1;
                     ctl_dirty(a);
                 },
                 "ed-mini",
@@ -2284,7 +2301,8 @@ impl AnimationEditorExt for EditorApp {
             b.btn(
                 "+ Condition",
                 move |a| {
-                    let Some(p0) = a.animation_editor.ctl.as_ref().and_then(|c| c.params.first()).cloned() else {
+                    let Some(p0) = a.graphs.animation_editor.ctl.as_ref().and_then(|c| c.params.first()).cloned()
+                    else {
                         return;
                     };
                     let mode = if p0.ty == 0 || p0.ty == 1 { 2 } else { 0 };
@@ -2355,7 +2373,7 @@ impl AnimationEditorExt for EditorApp {
                 "Name",
                 move |a| state_of(a, si).map(|s| s.name.clone()).unwrap_or_default(),
                 move |a, v| {
-                    let Some(c) = a.animation_editor.ctl.as_mut() else { return };
+                    let Some(c) = a.graphs.animation_editor.ctl.as_mut() else { return };
                     let Some(s) = c.states.get_mut(si) else { return };
                     let old = std::mem::replace(&mut s.name, v.clone());
                     for t in &mut c.transitions {
@@ -2504,7 +2522,7 @@ impl AnimationEditorExt for EditorApp {
                 // Live weights for the parameter defaults.
                 b.dyn_text(
                     move |a| {
-                        let Some(c) = a.animation_editor.ctl.as_ref() else { return String::new() };
+                        let Some(c) = a.graphs.animation_editor.ctl.as_ref() else { return String::new() };
                         let Some(s) = c.states.get(si) else { return String::new() };
                         if s.tree.children.is_empty() {
                             return String::new();

@@ -38,7 +38,7 @@ pub struct State {
 impl EditorApp {
     /// Resolves the manifest in the background (C++ `PackagesResolveAsync`).
     pub fn packages_resolve_async(&mut self) {
-        if self.package_manager_window.resolving.is_some() {
+        if self.tools.package_manager_window.resolving.is_some() {
             return;
         }
         let mut pm = std::mem::take(&mut *self.engine.packages().borrow_mut());
@@ -48,29 +48,29 @@ impl EditorApp {
             let ok = pm.resolve(&mut errors);
             let _ = tx.send((ok, errors, pm));
         });
-        self.package_manager_window.resolving = Some(rx);
+        self.tools.package_manager_window.resolving = Some(rx);
     }
 
     /// A resolve is running.
     pub fn packages_busy(&self) -> bool {
-        self.package_manager_window.resolving.is_some()
+        self.tools.package_manager_window.resolving.is_some()
     }
 
     /// A finished background resolve is applied (every frame).
     pub fn packages_tick(&mut self) {
-        let Some(rx) = self.package_manager_window.resolving.as_ref() else { return };
+        let Some(rx) = self.tools.package_manager_window.resolving.as_ref() else { return };
         let (ok, errors, pm) = match rx.try_recv() {
             Ok(r) => r,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
-                self.package_manager_window.resolving = None;
+                self.tools.package_manager_window.resolving = None;
                 return;
             }
         };
-        self.package_manager_window.resolving = None;
+        self.tools.package_manager_window.resolving = None;
         let mounts = pm.mounts();
         *self.engine.packages().borrow_mut() = pm;
-        self.package_manager_window.errors = errors.clone();
+        self.tools.package_manager_window.errors = errors.clone();
         if ok {
             let mut db = self.db();
             db.set_package_mounts(mounts);
@@ -116,10 +116,10 @@ impl EditorApp {
             self.packages_resolve_async();
         } else if let Some(name) = c.strip_prefix("pkg-select:") {
             self.show.packages = true;
-            self.package_manager_window.selected = name.to_string();
+            self.tools.package_manager_window.selected = name.to_string();
         } else if let Some(n) = c.strip_prefix("pkg-filter:") {
             self.show.packages = true;
-            self.package_manager_window.filter = n.trim().parse().unwrap_or(0);
+            self.tools.package_manager_window.filter = n.trim().parse().unwrap_or(0);
         } else {
             return false;
         }

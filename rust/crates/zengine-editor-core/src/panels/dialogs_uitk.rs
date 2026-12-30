@@ -409,9 +409,9 @@ impl EditorApp {
     pub fn build_vcs_revert_ui(&mut self, f: &mut Form<EditorApp>) {
         use_dialog_styles(f);
         f.rebuilding(
-            |a| a.version_control.confirm_revert.iter().map(|p| format!("{p}\n")).collect(),
+            |a| a.tools.version_control.confirm_revert.iter().map(|p| format!("{p}\n")).collect(),
             |b, a| {
-                let files = a.version_control.confirm_revert.clone();
+                let files = a.tools.version_control.confirm_revert.clone();
                 b.begin_box("dlg");
                 b.text(
                     &format!("Discard local changes to {} file(s)? This cannot be undone.", files.len()),
@@ -427,7 +427,7 @@ impl EditorApp {
                 b.end();
                 b.begin_box("dlg-buttons");
                 b.btn("Revert", |a| a.vcs_confirm_revert(), "");
-                b.btn("Cancel", |a| a.version_control.confirm_revert.clear(), "");
+                b.btn("Cancel", |a| a.tools.version_control.confirm_revert.clear(), "");
                 b.end();
                 b.end();
             },
@@ -496,31 +496,31 @@ impl EditorApp {
             f,
             "Screen",
             Box::new(|a| {
-                let (w, h) = a.scene_view.game_stats_screen;
-                format!("{w}x{h} (x{:.2})", a.scene_view.game_stats_scale)
+                let (w, h) = a.views.scene_view.game_stats_screen;
+                format!("{w}x{h} (x{:.2})", a.views.scene_view.game_stats_scale)
             }),
         );
         row(f, "Objects", Box::new(|a| a.scene().objects().len().to_string()));
-        row(f, "Audio", Box::new(|a| if a.scene_view.mute_audio { "muted" } else { "on" }.to_string()));
+        row(f, "Audio", Box::new(|a| if a.views.scene_view.mute_audio { "muted" } else { "on" }.to_string()));
         f.end();
     }
 
     // ------------------------------------------------------------------ Content Drawer
 
     pub fn toggle_content_drawer(&mut self) {
-        self.dialogs_uitk.drawer_open.toggle();
-        if self.dialogs_uitk.drawer_open {
-            self.dialogs_uitk.drawer_open_frame = gui::frame_count();
+        self.workspace.dialogs_uitk.drawer_open.toggle();
+        if self.workspace.dialogs_uitk.drawer_open {
+            self.workspace.dialogs_uitk.drawer_open_frame = gui::frame_count();
         }
     }
 
     pub fn content_drawer_open(&self) -> bool {
-        self.dialogs_uitk.drawer_open
+        self.workspace.dialogs_uitk.drawer_open
     }
 
     /// The Project browser sliding up over the bottom of the dock area; Escape or a click outside closes it.
     pub fn draw_content_drawer(&mut self) {
-        let st = &mut self.dialogs_uitk;
+        let st = &mut self.workspace.dialogs_uitk;
         let target = if st.drawer_open { 1.0 } else { 0.0 };
         let step = gui::delta_time() * 7.0;
         st.drawer_t =
@@ -551,15 +551,15 @@ impl EditorApp {
                 f.btn(
                     "Dock in Layout",
                     |a| {
-                        a.dialogs_uitk.drawer_open = false;
-                        a.dialogs_uitk.drawer_t = 0.0;
+                        a.workspace.dialogs_uitk.drawer_open = false;
+                        a.workspace.dialogs_uitk.drawer_t = 0.0;
                         a.show.project = true;
                         a.pending_focus_window = "Project".into();
                     },
                     "",
                 )
                 .set_tooltip("Show the Project window in the layout");
-                f.btn("Close", |a| a.dialogs_uitk.drawer_open = false, "").set_tooltip("Close (Escape)");
+                f.btn("Close", |a| a.workspace.dialogs_uitk.drawer_open = false, "").set_tooltip("Close (Escape)");
                 f.end();
             },
             None,
@@ -568,7 +568,9 @@ impl EditorApp {
         );
         self.draw_uitk_project();
         gui::end();
-        if !self.dialogs_uitk.drawer_open || gui::frame_count() == self.dialogs_uitk.drawer_open_frame {
+        if !self.workspace.dialogs_uitk.drawer_open
+            || gui::frame_count() == self.workspace.dialogs_uitk.drawer_open_frame
+        {
             return;
         }
         // Close on Escape or a click outside, unless a menu, popup or rename field of the browser is open.
@@ -583,17 +585,17 @@ impl EditorApp {
             return; // a dialog opened from the drawer (Delete, ...) keeps it open
         }
         let m = gui::mouse_pos();
-        let on_button = self.dialogs_uitk.drawer_button.filter(|b| b.is_alive()).is_some_and(|b| {
+        let on_button = self.workspace.dialogs_uitk.drawer_button.filter(|b| b.is_alive()).is_some_and(|b| {
             let r = b.world_bound();
             let (b0, b1) =
                 (self.to_screen(b, Vec2::new(r.x, r.y)), self.to_screen(b, Vec2::new(r.right(), r.bottom())));
             m.x >= b0.x && m.y >= b0.y && m.x < b1.x && m.y < b1.y
         });
         let inside = (m.x >= pos.x && m.y >= pos.y && m.y < pos.y + h) || on_button;
-        if gui::is_key_pressed(gui::key::ESCAPE, false)
+        if gui::is_key_pressed(gui::Key::Escape, false)
             || ((gui::is_mouse_clicked(0) || gui::is_mouse_clicked(1)) && !inside && gui::drag_payload().is_none())
         {
-            self.dialogs_uitk.drawer_open = false;
+            self.workspace.dialogs_uitk.drawer_open = false;
         }
     }
 
@@ -608,7 +610,7 @@ impl EditorApp {
         if self.toasts.is_empty() {
             return;
         }
-        let st = &mut self.dialogs_uitk;
+        let st = &mut self.workspace.dialogs_uitk;
         let host = st.toast_host.get_or_insert_with(|| {
             let h = UiHost::new("Toasts");
             h.root().add_style_sheet(DIALOG_SHEET.with(|s| s.clone()));
@@ -657,7 +659,7 @@ impl EditorApp {
             "##Toasts",
             gui::flags::TOPMOST | gui::flags::NO_FOCUS_ON_APPEARING | gui::flags::NO_BRING_TO_FRONT_ON_FOCUS,
         );
-        if let Some(host) = self.dialogs_uitk.toast_host.as_mut() {
+        if let Some(host) = self.workspace.dialogs_uitk.toast_host.as_mut() {
             host.draw("toasts", Vec2::new(w, h));
         }
         gui::end();

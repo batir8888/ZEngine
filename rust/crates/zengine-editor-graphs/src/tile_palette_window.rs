@@ -182,13 +182,13 @@ pub fn slice_sheet_into_palette(
 impl TilePaletteExt for EditorApp {
     /// The Tilemap component being painted (else the selected object's tilemap, which becomes the target).
     fn tile_target(&mut self) -> Option<ObjectId> {
-        let t = self.tile_palette_window.target;
+        let t = self.graphs.tile_palette_window.target;
         if t != 0 && self.scene().get_as::<Tilemap>(t).is_some() {
             return Some(t);
         }
         let sel = self.selected_object()?;
         let tm = self.scene().find_component::<Tilemap>(sel)?;
-        self.tile_palette_window.target = tm;
+        self.graphs.tile_palette_window.target = tm;
         Some(tm)
     }
 
@@ -215,7 +215,7 @@ impl TilePaletteExt for EditorApp {
         let (uv0, uv1, _) = sheet_uv(columns, rows, frame);
         let col = gui::from_color(tint);
         let tex: Option<Arc<Texture>> = if sheet.is_empty() { None } else { self.db().load_texture(sheet) };
-        let outline = std::mem::take(&mut self.tile_palette_window.sheet_cell_outline);
+        let outline = std::mem::take(&mut self.graphs.tile_palette_window.sheet_cell_outline);
         ui::draw("##cell", size, move |d| {
             match &tex {
                 Some(t) => d.image(t, Vec2::default(), size, uv0, uv1, col),
@@ -237,7 +237,7 @@ impl TilePaletteExt for EditorApp {
     }
 
     fn paint_brush_at(&mut self, tm: ObjectId, x: i32, y: i32) {
-        let s = &self.tile_palette_window;
+        let s = &self.graphs.tile_palette_window;
         let (brush, flags) = (s.brush.clone(), s.flags);
         let mut scene = self.scene_mut();
         let Some(map) = scene.get_as_mut::<Tilemap>(tm) else { return };
@@ -248,7 +248,7 @@ impl TilePaletteExt for EditorApp {
     }
 
     fn erase_brush_at(&mut self, tm: ObjectId, x: i32, y: i32) {
-        let s = &self.tile_palette_window;
+        let s = &self.graphs.tile_palette_window;
         let (brush, flags) = (s.brush.clone(), s.flags);
         let mut scene = self.scene_mut();
         let Some(map) = scene.get_as_mut::<Tilemap>(tm) else { return };
@@ -266,7 +266,7 @@ impl TilePaletteExt for EditorApp {
     fn box_fill_brush(&mut self, tm: ObjectId, x0: i32, y0: i32, x1: i32, y1: i32, erase: bool) {
         let (x0, x1) = (x0.min(x1), x0.max(x1));
         let (y0, y1) = (y0.min(y1), y0.max(y1));
-        let s = &self.tile_palette_window;
+        let s = &self.graphs.tile_palette_window;
         let (brush, flags) = (s.brush.clone(), s.flags);
         let mut scene = self.scene_mut();
         let Some(map) = scene.get_as_mut::<Tilemap>(tm) else { return };
@@ -331,10 +331,10 @@ impl TilePaletteExt for EditorApp {
             (map, tm)
         };
         self.select(map);
-        self.tile_palette_window.target = tm;
+        self.graphs.tile_palette_window.target = tm;
         self.show.tile_palette = true;
-        if self.tile_palette_window.tool == 0 {
-            self.tile_palette_window.tool = 1;
+        if self.graphs.tile_palette_window.tool == 0 {
+            self.graphs.tile_palette_window.tool = 1;
         }
         self.mark_changed("Create Tilemap");
     }
@@ -356,21 +356,21 @@ impl TilePaletteExt for EditorApp {
         let h = self.tile_palette_header_height();
         self.toolkit_window("Tile Palette Header", |f, a| a.build_tile_palette_header_ui(f), None, h, 0.0);
         self.tile_target();
-        let pal = library::load_palette(&self.db(), &self.tile_palette_window.palette);
+        let pal = library::load_palette(&self.db(), &self.graphs.tile_palette_window.palette);
 
         let avail = gui::content_region_avail();
         let info_h = 54.0;
         let c0 = gui::cursor_screen_pos();
         let csz = Vec2::new(avail.x.max(50.0), (avail.y - info_h).max(60.0));
         let c1 = Vec2::new(c0.x + csz.x, c0.y + csz.y);
-        let mut canvas = std::mem::take(&mut self.tile_palette_window.canvas);
+        let mut canvas = std::mem::take(&mut self.graphs.tile_palette_window.canvas);
         canvas.draw("##palcanvas", csz, |dl| self.draw_palette_canvas(dl, pal.as_deref()));
-        self.tile_palette_window.canvas = canvas;
+        self.graphs.tile_palette_window.canvas = canvas;
 
-        if self.tile_palette_window.slice.open {
-            self.tile_palette_window.slice.palette = self.tile_palette_window.palette.clone();
+        if self.graphs.tile_palette_window.slice.open {
+            self.graphs.tile_palette_window.slice.palette = self.graphs.tile_palette_window.palette.clone();
             self.toolkit_modal("Slice Sprite Sheet", Vec2::new(460.0, 0.0), |f, a| {
-                a.build_slice_sheet_ui(f, |a| &mut a.tile_palette_window.slice)
+                a.build_slice_sheet_ui(f, |a| &mut a.graphs.tile_palette_window.slice)
             });
         }
 
@@ -385,7 +385,7 @@ impl TilePaletteExt for EditorApp {
         let (p0, p1) = (dl.origin(), dl.max());
         dl.add_rect_filled(p0, p1, zengine_editor_core::theme::color("canvas"), 0.0);
         dl.push_clip_rect(p0, p1);
-        let st = &mut self.tile_palette_window;
+        let st = &mut self.graphs.tile_palette_window;
         let z = st.zoom;
         if hovered && dl.wheel != 0.0 {
             st.zoom = (z * if dl.wheel > 0.0 { 1.15 } else { 1.0 / 1.15 }).clamp(16.0, 128.0);
@@ -424,7 +424,7 @@ impl TilePaletteExt for EditorApp {
                     None => dl.add_rect(p, corner(p), gui::rgba(200, 80, 80, 255), 0.0, 1.0),
                 }
             }
-            let st = &self.tile_palette_window;
+            let st = &self.graphs.tile_palette_window;
             // Brush highlight.
             if st.brush_from_palette {
                 for c in &pal.cells {
@@ -447,7 +447,7 @@ impl TilePaletteExt for EditorApp {
             dl.add_text(Vec2::new(p0.x + 12.0, p0.y + 30.0), c, "then drop a sprite sheet or tiles here.");
         }
         // Selection: click picks one tile, drag picks a block (the brush keeps its layout).
-        let st = &mut self.tile_palette_window;
+        let st = &mut self.graphs.tile_palette_window;
         if pal.is_some() && dl.clicked(0) {
             st.pal_drag = true;
             st.pal_x0 = mx;
@@ -485,9 +485,9 @@ impl TilePaletteExt for EditorApp {
             }
         }
         // Editing the palette: right-click removes, drops add.
-        let palette = self.tile_palette_window.palette.clone();
+        let palette = self.graphs.tile_palette_window.palette.clone();
         if let Some(pal) = pal
-            && self.tile_palette_window.edit_palette
+            && self.graphs.tile_palette_window.edit_palette
             && dl.clicked(1)
         {
             let mut p = pal.clone();
@@ -515,7 +515,7 @@ impl TilePaletteExt for EditorApp {
                 Some(r) if r.asset_type == AssetType::Texture => {
                     // Ask how to cut the sheet; default: 32 px cells when the size allows.
                     let tex = self.db().load_texture(&r.guid.to_string());
-                    let s = &mut self.tile_palette_window.slice;
+                    let s = &mut self.graphs.tile_palette_window.slice;
                     s.path = path;
                     if let Some(t) = tex {
                         let (w, h) = (t.width, t.height);
@@ -535,23 +535,23 @@ impl TilePaletteExt for EditorApp {
         f.begin_row("tp-row");
         for (i, name) in TOOL_NAMES.iter().enumerate() {
             let i = i as i32;
-            let b = f.btn(name, move |a| a.tile_palette_window.tool = i, "");
+            let b = f.btn(name, move |a| a.graphs.tile_palette_window.tool = i, "");
             b.set_tooltip(&format!("{name} ({})", TOOL_KEYS[i as usize]));
-            f.on_sync(move |a| b.enable_class("tp-tool--on", a.tile_palette_window.tool == i));
+            f.on_sync(move |a| b.enable_class("tp-tool--on", a.graphs.tile_palette_window.tool == i));
         }
         f.space(8.0);
-        f.btn("Rot", |a| a.tile_palette_window.flags = rotate_flags(a.tile_palette_window.flags, 1), "");
+        f.btn("Rot", |a| a.graphs.tile_palette_window.flags = rotate_flags(a.graphs.tile_palette_window.flags, 1), "");
         f.tip("Rotate the brush 90 degrees ([ / ])");
         f.bool(
             "",
-            |a| a.tile_palette_window.flags & TILE_FLIP_X != 0,
-            |a, _| a.tile_palette_window.flags ^= TILE_FLIP_X,
+            |a| a.graphs.tile_palette_window.flags & TILE_FLIP_X != 0,
+            |a, _| a.graphs.tile_palette_window.flags ^= TILE_FLIP_X,
         )
         .set_text("X");
         f.bool(
             "",
-            |a| a.tile_palette_window.flags & TILE_FLIP_Y != 0,
-            |a, _| a.tile_palette_window.flags ^= TILE_FLIP_Y,
+            |a| a.graphs.tile_palette_window.flags & TILE_FLIP_Y != 0,
+            |a, _| a.graphs.tile_palette_window.flags ^= TILE_FLIP_Y,
         )
         .set_text("Y");
         f.end();
@@ -577,7 +577,7 @@ impl TilePaletteExt for EditorApp {
             },
             move |a, i| {
                 if let Some((c, _)) = maps(a).get(i.max(0) as usize).filter(|_| i >= 0) {
-                    a.tile_palette_window.target = *c;
+                    a.graphs.tile_palette_window.target = *c;
                 }
             },
         );
@@ -602,22 +602,22 @@ impl TilePaletteExt for EditorApp {
                 n
             },
             move |a| {
-                let cur = a.tile_palette_window.palette.clone();
+                let cur = a.graphs.tile_palette_window.palette.clone();
                 palettes(a).iter().position(|p| p.1 == cur).map_or(-1, |i| i as i32)
             },
             move |a, i| {
                 let p = palettes(a);
                 if i >= 0 && (i as usize) < p.len() {
-                    a.tile_palette_window.palette = p[i as usize].1.clone();
+                    a.graphs.tile_palette_window.palette = p[i as usize].1.clone();
                 } else if i as usize == p.len() {
                     let folder = a.current_folder.clone();
                     let path = a.create_palette_asset(&folder, "New Palette");
                     let r = a.db().ref_from_path(&path);
-                    a.tile_palette_window.palette = r;
+                    a.graphs.tile_palette_window.palette = r;
                 }
             },
         );
-        let edit = f.bool_at("", |a| &mut a.tile_palette_window.edit_palette);
+        let edit = f.bool_at("", |a| &mut a.graphs.tile_palette_window.edit_palette);
         edit.set_text("Edit");
         edit.set_tooltip("Edit the palette: drop tiles or sprite sheets, right-click a tile to remove it");
         f.end();
@@ -642,9 +642,9 @@ impl TilePaletteExt for EditorApp {
                 }
             }
         });
-        f.show_if(brush, |a| !a.tile_palette_window.brush.is_empty());
+        f.show_if(brush, |a| !a.graphs.tile_palette_window.brush.is_empty());
         f.on_sync(move |a| {
-            let first = a.tile_palette_window.brush.first().map(|b| b.tile.clone());
+            let first = a.graphs.tile_palette_window.brush.first().map(|b| b.tile.clone());
             let t = first.and_then(|r| library::load(&a.db(), &r));
             *look.borrow_mut() = t.map(|t| {
                 let (uv0, uv1, _) = sheet_uv(t.columns, t.rows, t.frames.first().copied().unwrap_or(0));
@@ -656,7 +656,7 @@ impl TilePaletteExt for EditorApp {
         f.begin_box("tp-status__text");
         f.dyn_text(
             |a| {
-                let s = &a.tile_palette_window;
+                let s = &a.graphs.tile_palette_window;
                 let Some(b) = s.brush.first() else {
                     return "Pick a tile in the palette, then paint in the Scene view.".into();
                 };
@@ -668,7 +668,7 @@ impl TilePaletteExt for EditorApp {
         );
         let info = f.dyn_text(
             |a| {
-                let s = &a.tile_palette_window;
+                let s = &a.graphs.tile_palette_window;
                 format!(
                     "rot {}{}{}   cell ({}, {})",
                     (s.flags & TILE_ROT_MASK) as i32 * 90,
@@ -680,7 +680,7 @@ impl TilePaletteExt for EditorApp {
             },
             "tp-dim",
         );
-        f.show_if(info, |a| !a.tile_palette_window.brush.is_empty());
+        f.show_if(info, |a| !a.graphs.tile_palette_window.brush.is_empty());
         f.end();
         f.end();
     }
@@ -694,7 +694,7 @@ impl TilePaletteExt for EditorApp {
         if c == "new-scene" {
             self.engine.new_scene("Untitled");
             self.select(0);
-            self.tile_palette_window.target = 0;
+            self.graphs.tile_palette_window.target = 0;
             return true;
         }
         if let Some(a) = arg("scene-2d:") {
@@ -717,7 +717,7 @@ impl TilePaletteExt for EditorApp {
                 scene.find_by_name(&name).and_then(|go| scene.find_component::<Tilemap>(go))
             };
             if let Some(tm) = tm {
-                self.tile_palette_window.target = tm;
+                self.graphs.tile_palette_window.target = tm;
                 self.show.tile_palette = true;
             }
             return true;
@@ -726,13 +726,13 @@ impl TilePaletteExt for EditorApp {
             let (folder, name) = a.split_once('|').unwrap_or((&a, "New Palette"));
             let p = self.create_palette_asset(folder, name);
             let r = self.db().ref_from_path(&p);
-            self.tile_palette_window.palette = r;
+            self.graphs.tile_palette_window.palette = r;
             self.show.tile_palette = true;
             return true;
         }
         if let Some(p) = arg("palette-select:") {
             let r = self.db().ref_from_path(&p);
-            self.tile_palette_window.palette = r;
+            self.graphs.tile_palette_window.palette = r;
             self.show.tile_palette = true;
             return true;
         }
@@ -740,14 +740,14 @@ impl TilePaletteExt for EditorApp {
             let (sheet, rest) = a.split_once('|').unwrap_or((&a, ""));
             let v = ints(rest);
             if v.len() >= 2 {
-                let pal = self.tile_palette_window.palette.clone();
+                let pal = self.graphs.tile_palette_window.palette.clone();
                 self.slice_sheet_into_palette(&pal, sheet, v[0], v[1]);
             }
             return true;
         }
         if let Some(path) = arg("slice-dialog:") {
             // Opens the Slice Sprite Sheet dialog.
-            let s = &mut self.tile_palette_window.slice;
+            let s = &mut self.graphs.tile_palette_window.slice;
             s.path = path;
             s.columns = 4;
             s.rows = 4;
@@ -756,17 +756,17 @@ impl TilePaletteExt for EditorApp {
             return true;
         }
         if let Some(a) = arg("tile-brush:") {
-            self.tile_palette_window.brush.clear();
-            self.tile_palette_window.flags = 0;
+            self.graphs.tile_palette_window.brush.clear();
+            self.graphs.tile_palette_window.flags = 0;
             if let Some(rest) = a.strip_prefix("palette ") {
                 let v = ints(rest);
-                let pal = library::load_palette(&self.db(), &self.tile_palette_window.palette);
+                let pal = library::load_palette(&self.db(), &self.graphs.tile_palette_window.palette);
                 if let Some(pal) = pal
                     && v.len() >= 4
                 {
                     for pc in &pal.cells {
                         if pc.x >= v[0] && pc.x <= v[2] && pc.y >= v[1] && pc.y <= v[3] {
-                            self.tile_palette_window.brush.push(BrushCell {
+                            self.graphs.tile_palette_window.brush.push(BrushCell {
                                 dx: pc.x - v[0],
                                 dy: pc.y - v[1],
                                 tile: pc.tile.clone(),
@@ -775,26 +775,26 @@ impl TilePaletteExt for EditorApp {
                         }
                     }
                 }
-                self.tile_palette_window.brush_from_palette = true;
+                self.graphs.tile_palette_window.brush_from_palette = true;
             } else {
                 let tile = self.db().ref_from_path(&a);
-                self.tile_palette_window.brush.push(BrushCell { dx: 0, dy: 0, tile, flags: 0 });
-                self.tile_palette_window.brush_from_palette = false;
+                self.graphs.tile_palette_window.brush.push(BrushCell { dx: 0, dy: 0, tile, flags: 0 });
+                self.graphs.tile_palette_window.brush_from_palette = false;
                 // Shows the tile in the Inspector.
                 self.selected_asset = a;
                 self.selected = 0;
             }
-            if self.tile_palette_window.tool == 0 {
-                self.tile_palette_window.tool = 1;
+            if self.graphs.tile_palette_window.tool == 0 {
+                self.graphs.tile_palette_window.tool = 1;
             }
             return true;
         }
         if let Some(a) = arg("tile-flags:") {
-            self.tile_palette_window.flags = a.trim().parse::<i32>().unwrap_or(0) as u8;
+            self.graphs.tile_palette_window.flags = a.trim().parse::<i32>().unwrap_or(0) as u8;
             return true;
         }
         if let Some(a) = arg("tile-tool:") {
-            self.tile_palette_window.tool = a.trim().parse::<i32>().unwrap_or(0).clamp(0, 5);
+            self.graphs.tile_palette_window.tool = a.trim().parse::<i32>().unwrap_or(0).clamp(0, 5);
             return true;
         }
         if let Some(a) = arg("tile-edit:") {
@@ -831,8 +831,9 @@ impl TilePaletteExt for EditorApp {
                 self.erase_brush_at(tm, v[0], v[1]);
                 self.mark_changed("Paint Tiles");
             }
-            "tile-flood:" if v.len() >= 2 && !self.tile_palette_window.brush.is_empty() => {
-                let (tile, flags) = (self.tile_palette_window.brush[0].tile.clone(), self.tile_palette_window.flags);
+            "tile-flood:" if v.len() >= 2 && !self.graphs.tile_palette_window.brush.is_empty() => {
+                let (tile, flags) =
+                    (self.graphs.tile_palette_window.brush[0].tile.clone(), self.graphs.tile_palette_window.flags);
                 if let Some(map) = self.scene_mut().get_as_mut::<Tilemap>(tm) {
                     map.flood_fill(v[0], v[1], &tile, flags, 100000);
                 }
@@ -856,9 +857,9 @@ impl TilePaletteExt for EditorApp {
         }
         if ui::button("Open Tile Palette") {
             self.show.tile_palette = true;
-            self.tile_palette_window.target = tilemap;
-            if self.tile_palette_window.tool == 0 {
-                self.tile_palette_window.tool = 1;
+            self.graphs.tile_palette_window.target = tilemap;
+            if self.graphs.tile_palette_window.tool == 0 {
+                self.graphs.tile_palette_window.tool = 1;
             }
         }
         ui::same_line();
@@ -912,7 +913,7 @@ impl TilePaletteExt for EditorApp {
             }
             let sel = frames.contains(&i);
             if sel {
-                self.tile_palette_window.sheet_cell_outline = gui::rgba(90, 200, 255, 255);
+                self.graphs.tile_palette_window.sheet_cell_outline = gui::rgba(90, 200, 255, 255);
             }
             if self.draw_sheet_cell(&t.sprite, t.columns, t.rows, i, Vec2::new(cell, cell), Color::WHITE) {
                 if !animated {
@@ -1053,23 +1054,23 @@ impl TilePaletteExt for EditorApp {
 
     /// Painting with the active tile tool in the Scene view: true when the tool used the mouse ray.
     fn tilemap_scene_tool(&mut self, ray: &Ray) -> bool {
-        if !self.show.tile_palette || self.tile_palette_window.tool == 0 || !self.editing() {
+        if !self.show.tile_palette || self.graphs.tile_palette_window.tool == 0 || !self.editing() {
             return false;
         }
         let Some(tm) = self.tile_target() else { return false };
         let Some(grid) = self.tilemap_grid(tm) else { return false };
         let io = gui::io();
         if self.scene_hovered && !io.want_text_input {
-            let st = &mut self.tile_palette_window;
+            let st = &mut self.graphs.tile_palette_window;
             for (i, k) in TOOL_KEYS.iter().enumerate() {
                 if gui::is_key_pressed(gui::letter(*k), false) && !io.key_ctrl {
                     st.tool = i as i32;
                 }
             }
-            if gui::is_key_pressed(gui::key::LEFT_BRACKET, false) {
+            if gui::is_key_pressed(gui::Key::LeftBracket, false) {
                 st.flags = rotate_flags(st.flags, 1);
             }
-            if gui::is_key_pressed(gui::key::RIGHT_BRACKET, false) {
+            if gui::is_key_pressed(gui::Key::RightBracket, false) {
                 st.flags = rotate_flags(st.flags, 3);
             }
             if st.tool == 0 {
@@ -1093,7 +1094,7 @@ impl TilePaletteExt for EditorApp {
         }
         let hit = o + d * t;
         let (cx, cy) = grid.local_to_cell(hit);
-        let st = &mut self.tile_palette_window;
+        let st = &mut self.graphs.tile_palette_window;
         st.hover_x = cx;
         st.hover_y = cy;
 
@@ -1144,7 +1145,7 @@ impl TilePaletteExt for EditorApp {
         }
         let mut changed = false;
         if gui::is_mouse_clicked(0) {
-            let st = &mut self.tile_palette_window;
+            let st = &mut self.graphs.tile_palette_window;
             st.stroking = true;
             st.last_x = i32::MIN;
             if st.tool == 2 {
@@ -1158,14 +1159,14 @@ impl TilePaletteExt for EditorApp {
                     changed = map.flood_fill(cx, cy, &tile, flags, 100000) > 0;
                 }
             }
-            if self.tile_palette_window.tool == 5 {
+            if self.graphs.tile_palette_window.tool == 5 {
                 let picked = {
                     let scene = self.scene();
                     scene
                         .get_as::<Tilemap>(tm)
                         .and_then(|m| m.cell(cx, cy).map(|c| (m.tile(cx, cy).to_string(), c.flags)))
                 };
-                let st = &mut self.tile_palette_window;
+                let st = &mut self.graphs.tile_palette_window;
                 st.brush.clear();
                 if let Some((tile, flags)) = picked {
                     st.brush.push(BrushCell { dx: 0, dy: 0, tile, flags });
@@ -1174,27 +1175,27 @@ impl TilePaletteExt for EditorApp {
                 st.tool = 1;
             }
         }
-        let st = &self.tile_palette_window;
+        let st = &self.graphs.tile_palette_window;
         if st.stroking && gui::is_mouse_down(0) && (cx != st.last_x || cy != st.last_y) {
             if st.tool == 1 && !st.brush.is_empty() {
                 self.paint_brush_at(tm, cx, cy);
                 changed = true;
             }
-            if self.tile_palette_window.tool == 4 {
+            if self.graphs.tile_palette_window.tool == 4 {
                 self.erase_brush_at(tm, cx, cy);
                 changed = true;
             }
-            self.tile_palette_window.last_x = cx;
-            self.tile_palette_window.last_y = cy;
+            self.graphs.tile_palette_window.last_x = cx;
+            self.graphs.tile_palette_window.last_y = cy;
         }
         if gui::is_mouse_released(0) {
-            if self.tile_palette_window.boxing {
-                let (bx, by) = (self.tile_palette_window.box_x, self.tile_palette_window.box_y);
+            if self.graphs.tile_palette_window.boxing {
+                let (bx, by) = (self.graphs.tile_palette_window.box_x, self.graphs.tile_palette_window.box_y);
                 self.box_fill_brush(tm, bx, by, cx, cy, io.key_shift);
                 changed = true;
             }
-            self.tile_palette_window.boxing = false;
-            self.tile_palette_window.stroking = false;
+            self.graphs.tile_palette_window.boxing = false;
+            self.graphs.tile_palette_window.stroking = false;
         }
         if changed {
             self.mark_changed("Paint Tiles");

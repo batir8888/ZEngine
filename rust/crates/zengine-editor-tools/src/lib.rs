@@ -17,11 +17,11 @@ pub mod ui_debugger_window;
 pub mod ui_toolkit_windows;
 pub mod web_server;
 
-use zengine_editor_core::hooks::ToolHooks;
+use zengine_editor_core::hooks::ToolExtensions;
 
-/// Builds the [`ToolHooks`] table for `zengine-editor-core`.
-pub fn hooks() -> ToolHooks {
-    ToolHooks {
+/// Builds the [`ToolExtensions`] table for `zengine-editor-core`.
+pub fn extensions() -> ToolExtensions {
+    ToolExtensions {
         run_build: build_pipeline::run_build,
         run_last_build: build_pipeline::run_last_build,
         build_player: build_pipeline::build_player,

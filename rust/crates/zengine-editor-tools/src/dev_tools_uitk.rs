@@ -168,7 +168,7 @@ impl DevToolsExt for EditorApp {
                                 let rel = dir.strip_prefix(&packages).map(|r| r.to_path_buf()).unwrap_or(dir.clone());
                                 let spec = format!("file:{}", rel.to_string_lossy().replace('\\', "/"));
                                 a.engine.packages().borrow_mut().add_dependency(&info.name, &spec);
-                                a.package_manager_window.selected = info.name;
+                                a.tools.package_manager_window.selected = info.name;
                                 a.packages_resolve_async();
                             }
                             None => a.set_status("That folder has no valid package.json", 1),
@@ -176,7 +176,7 @@ impl DevToolsExt for EditorApp {
                     }),
                     item("Add package from tarball...", |a| {
                         if let Some(file) = platform::pick_open_file("Package archive", "zip;*.tgz;*.tar.gz") {
-                            let st = &mut a.package_manager_window;
+                            let st = &mut a.tools.package_manager_window;
                             st.pending_archive = file.to_string_lossy().replace('\\', "/");
                             let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                             st.add_name = stem.split('-').next().unwrap_or("").to_string();
@@ -184,12 +184,12 @@ impl DevToolsExt for EditorApp {
                         }
                     }),
                     item("Add package from git URL...", |a| {
-                        a.package_manager_window.add_mode = 2;
-                        a.package_manager_window.add_spec.clear();
+                        a.tools.package_manager_window.add_mode = 2;
+                        a.tools.package_manager_window.add_spec.clear();
                     }),
                     item("Add package by name...", |a| {
-                        a.package_manager_window.add_mode = 3;
-                        a.package_manager_window.add_spec.clear();
+                        a.tools.package_manager_window.add_mode = 3;
+                        a.tools.package_manager_window.add_spec.clear();
                     }),
                 ],
                 0.0,
@@ -198,13 +198,13 @@ impl DevToolsExt for EditorApp {
         f.choice_at(
             "",
             vec!["In Project".into(), "ZEngine Registry".into(), "Updates".into(), "My Packages".into()],
-            |a| &mut a.package_manager_window.filter,
+            |a| &mut a.tools.package_manager_window.filter,
         )
         .set_style("width", "140px");
         let search = f.text_in(
             "",
-            |a| a.package_manager_window.search.clone(),
-            |a, v| a.package_manager_window.search = v,
+            |a| a.tools.package_manager_window.search.clone(),
+            |a, v| a.tools.package_manager_window.search = v,
             false,
         );
         search.input().set_placeholder("Search");
@@ -235,18 +235,20 @@ impl DevToolsExt for EditorApp {
 
         // Add-by-spec row (archive name, Git URL, or name@version).
         let add_row = f.begin_row("");
-        f.show_if(add_row, move |a| a.package_manager_window.add_mode != 0 && !busy(a));
-        let archive =
-            f.dyn_text(|a| format!("Archive: {}", a.package_manager_window.pending_archive), "ed-cell ed-cell--dim");
-        f.show_if(archive, |a| a.package_manager_window.add_mode == 1);
+        f.show_if(add_row, move |a| a.tools.package_manager_window.add_mode != 0 && !busy(a));
+        let archive = f.dyn_text(
+            |a| format!("Archive: {}", a.tools.package_manager_window.pending_archive),
+            "ed-cell ed-cell--dim",
+        );
+        f.show_if(archive, |a| a.tools.package_manager_window.add_mode == 1);
         let spec = f.text_in(
             "",
             |a| {
-                let st = &a.package_manager_window;
+                let st = &a.tools.package_manager_window;
                 if st.add_mode == 1 { st.add_name.clone() } else { st.add_spec.clone() }
             },
             |a, v| {
-                let st = &mut a.package_manager_window;
+                let st = &mut a.tools.package_manager_window;
                 if st.add_mode == 1 {
                     st.add_name = v;
                 } else {
@@ -257,7 +259,7 @@ impl DevToolsExt for EditorApp {
         );
         spec.set_style("width", "420px");
         f.on_sync(move |a| {
-            spec.input().set_placeholder(match a.package_manager_window.add_mode {
+            spec.input().set_placeholder(match a.tools.package_manager_window.add_mode {
                 1 => "package name (com.company.package)",
                 2 => "https://host/repo.git#tag (or ?path=folder)",
                 _ => "com.company.package or com.company.package@1.2.3",
@@ -266,7 +268,7 @@ impl DevToolsExt for EditorApp {
         f.btn(
             "Add",
             |a| {
-                let st = &a.package_manager_window;
+                let st = &a.tools.package_manager_window;
                 let (mode, name, spec, archive) =
                     (st.add_mode, st.add_name.clone(), st.add_spec.clone(), st.pending_archive.clone());
                 let mut added = false;
@@ -294,22 +296,22 @@ impl DevToolsExt for EditorApp {
                         a.set_status(&format!("No registry offers {name}"), 1);
                     } else {
                         added = a.engine.packages().borrow_mut().add_dependency(&name, &ver);
-                        a.package_manager_window.selected = name;
+                        a.tools.package_manager_window.selected = name;
                     }
                 }
                 if added {
                     a.packages_resolve_async();
-                    a.package_manager_window.add_mode = 0;
+                    a.tools.package_manager_window.add_mode = 0;
                 }
             },
             "",
         );
-        f.btn("Cancel", |a| a.package_manager_window.add_mode = 0, "");
+        f.btn("Cancel", |a| a.tools.package_manager_window.add_mode = 0, "");
         f.end();
         f.rebuilding(
-            |a| a.package_manager_window.errors.iter().map(|e| format!("{e}\n")).collect(),
+            |a| a.tools.package_manager_window.errors.iter().map(|e| format!("{e}\n")).collect(),
             |b, a| {
-                for e in &a.package_manager_window.errors {
+                for e in &a.tools.package_manager_window.errors {
                     b.text(e, "pkg-error");
                 }
             },
@@ -350,8 +352,8 @@ impl DevToolsExt for EditorApp {
                             source: PackageSource::Registry,
                         });
                     }
-                    let q = a.package_manager_window.search.to_lowercase();
-                    let filter = a.package_manager_window.filter;
+                    let q = a.tools.package_manager_window.search.to_lowercase();
+                    let filter = a.tools.package_manager_window.filter;
                     out.retain(|r| {
                         let reg = registry_kind(r.source);
                         let keep = match filter {
@@ -373,7 +375,10 @@ impl DevToolsExt for EditorApp {
         f.begin_box("pkg-split");
         f.begin_box("pkg-list");
         let none = f.dyn_text(
-            |a| if a.package_manager_window.filter == 2 { "Everything is up to date." } else { "No packages." }.into(),
+            |a| {
+                if a.tools.package_manager_window.filter == 2 { "Everything is up to date." } else { "No packages." }
+                    .into()
+            },
             "ed-note",
         );
         {
@@ -419,7 +424,7 @@ impl DevToolsExt for EditorApp {
                     if let Some(p) = row.parent() {
                         p.enable_class(
                             "unity-collection-view__item--selected",
-                            a.package_manager_window.selected == r.name,
+                            a.tools.package_manager_window.selected == r.name,
                         );
                     }
                 },
@@ -431,7 +436,7 @@ impl DevToolsExt for EditorApp {
             let (rows, q) = (rows.clone(), f.queue());
             list.set_on_selection_changed(move |sel: &[i32]| {
                 if let Some(r) = sel.first().and_then(|&i| rows.borrow().get(i as usize).cloned()) {
-                    q.push(move |a: &mut EditorApp| a.package_manager_window.selected = r.name);
+                    q.push(move |a: &mut EditorApp| a.tools.package_manager_window.selected = r.name);
                 }
             });
         }
@@ -444,7 +449,7 @@ impl DevToolsExt for EditorApp {
                 if a.packages_busy() {
                     return "busy".into();
                 }
-                let sel = a.package_manager_window.selected.clone();
+                let sel = a.tools.package_manager_window.selected.clone();
                 let mut pm = a.engine.packages().borrow_mut();
                 let rp = pm
                     .find(&sel)
@@ -465,7 +470,7 @@ impl DevToolsExt for EditorApp {
         if self.packages_busy() {
             return;
         }
-        let name_sel = self.package_manager_window.selected.clone();
+        let name_sel = self.tools.package_manager_window.selected.clone();
         let (rp, info, registry, versions, latest, in_manifest, changelog) = {
             let mut pm = self.engine.packages().borrow_mut();
             let rp = pm.find(&name_sel).cloned();
@@ -535,11 +540,11 @@ impl DevToolsExt for EditorApp {
         if rp.is_some() {
             let cl = b.btn(
                 "Changelog",
-                |a| a.package_manager_window.show_changelog = !a.package_manager_window.show_changelog,
+                |a| a.tools.package_manager_window.show_changelog = !a.tools.package_manager_window.show_changelog,
                 "ed-mini",
             );
             b.on_sync(move |a| {
-                let t = if a.package_manager_window.show_changelog { "Hide Changelog" } else { "Changelog" };
+                let t = if a.tools.package_manager_window.show_changelog { "Hide Changelog" } else { "Changelog" };
                 if cl.text() != t {
                     cl.set_text(t);
                 }
@@ -553,7 +558,7 @@ impl DevToolsExt for EditorApp {
             b.text(if changelog.is_empty() { "(no CHANGELOG.md)" } else { &changelog }, "")
                 .set_style("white-space", "normal");
             b.end();
-            b.show_if(log, |a| a.package_manager_window.show_changelog);
+            b.show_if(log, |a| a.tools.package_manager_window.show_changelog);
         }
 
         // Versions and actions.
@@ -562,9 +567,10 @@ impl DevToolsExt for EditorApp {
         b.begin_row("");
         if reg && !versions.is_empty() {
             let installed = rp.as_ref().map(|rp| rp.info.version.clone()).unwrap_or_default();
-            if self.package_manager_window.version_for != name {
-                self.package_manager_window.version_for = name.clone();
-                self.package_manager_window.version = if rp.is_some() { installed.clone() } else { latest.clone() };
+            if self.tools.package_manager_window.version_for != name {
+                self.tools.package_manager_window.version_for = name.clone();
+                self.tools.package_manager_window.version =
+                    if rp.is_some() { installed.clone() } else { latest.clone() };
             }
             let labels: Vec<String> = versions
                 .iter()
@@ -580,10 +586,10 @@ impl DevToolsExt for EditorApp {
             let d = b.choice(
                 "",
                 move |_| labels.clone(),
-                move |a| v1.iter().position(|v| *v == a.package_manager_window.version).map_or(-1, |i| i as i32),
+                move |a| v1.iter().position(|v| *v == a.tools.package_manager_window.version).map_or(-1, |i| i as i32),
                 move |a, i| {
                     if let Some(v) = v2.get(i.max(0) as usize).filter(|_| i >= 0) {
-                        a.package_manager_window.version = v.clone();
+                        a.tools.package_manager_window.version = v.clone();
                     }
                 },
             );
@@ -594,7 +600,7 @@ impl DevToolsExt for EditorApp {
                 b.btn(
                     "Install",
                     move |a| {
-                        let v = a.package_manager_window.version.clone();
+                        let v = a.tools.package_manager_window.version.clone();
                         a.engine.packages().borrow_mut().add_dependency(&n, &v);
                         a.packages_resolve_async();
                     },
@@ -604,16 +610,16 @@ impl DevToolsExt for EditorApp {
                 let change = b.btn(
                     "Update",
                     move |a| {
-                        let v = a.package_manager_window.version.clone();
+                        let v = a.tools.package_manager_window.version.clone();
                         a.engine.packages().borrow_mut().add_dependency(&n, &v);
                         a.packages_resolve_async();
                     },
                     "",
                 );
                 let inst = installed.clone();
-                b.show_if(change, move |a| a.package_manager_window.version != inst);
+                b.show_if(change, move |a| a.tools.package_manager_window.version != inst);
                 b.on_sync(move |a| {
-                    let v = &a.package_manager_window.version;
+                    let v = &a.tools.package_manager_window.version;
                     let t = format!(
                         "{}{v}",
                         if compare_sem_ver(v, &installed) > 0 { "Update to " } else { "Downgrade to " }
@@ -708,10 +714,10 @@ impl DevToolsExt for EditorApp {
         for tab in 0..2 {
             let t = f.tool_toggle(
                 if tab == 0 { "Edit Mode" } else { "Play Mode" },
-                move |a| a.test_runner_window.tab == tab,
+                move |a| a.tools.test_runner_window.tab == tab,
                 move |a, _| {
-                    a.test_runner_window.tab = tab;
-                    a.test_runner_window.selected.clear();
+                    a.tools.test_runner_window.tab = tab;
+                    a.tools.test_runner_window.selected.clear();
                 },
             );
             f.enable_if(t, move |a| !running(a));
@@ -724,8 +730,9 @@ impl DevToolsExt for EditorApp {
             |a| {
                 // A selected class or assembly runs every test below it.
                 let mode = a.test_mode();
-                let sel = a.test_runner_window.selected.clone();
+                let sel = a.tools.test_runner_window.selected.clone();
                 let ids: Vec<String> = a
+                    .tools
                     .test_runner_window
                     .list
                     .as_array()
@@ -743,9 +750,10 @@ impl DevToolsExt for EditorApp {
             },
             "",
         );
-        f.enable_if(run_sel, move |a| !running(a) && !a.test_runner_window.selected.is_empty());
+        f.enable_if(run_sel, move |a| !running(a) && !a.tools.test_runner_window.selected.is_empty());
         let failed = |a: &EditorApp| -> Vec<String> {
-            a.test_runner_window
+            a.tools
+                .test_runner_window
                 .results
                 .iter()
                 .filter(|(_, r)| r.status == "Failed")
@@ -767,23 +775,27 @@ impl DevToolsExt for EditorApp {
             "Cancel",
             |a| {
                 let e = a.engine.clone();
-                a.test_runner_window.session.cancel(&e);
+                a.tools.test_runner_window.session.cancel(&e);
             },
             "",
         );
         f.show_if(cancel, running);
-        let filter =
-            f.text_in("", |a| a.test_runner_window.filter.clone(), |a, v| a.test_runner_window.filter = v, true);
+        let filter = f.text_in(
+            "",
+            |a| a.tools.test_runner_window.filter.clone(),
+            |a, v| a.tools.test_runner_window.filter = v,
+            true,
+        );
         filter.input().set_placeholder("Filter tests...");
         filter.set_style("flex-grow", "1");
         f.end();
         let progress = f.progress(
             |a| {
-                let s = &a.test_runner_window.session;
+                let s = &a.tools.test_runner_window.session;
                 if s.total() > 0 { s.done() as f32 / s.total() as f32 } else { 0.0 }
             },
             Some(Box::new(|a: &mut EditorApp| {
-                let s = &a.test_runner_window.session;
+                let s = &a.tools.test_runner_window.session;
                 format!("{}/{}  {}", s.done(), s.total(), s.current())
             })),
         );
@@ -796,7 +808,7 @@ impl DevToolsExt for EditorApp {
         let results: Rc<RefCell<BTreeMap<String, (String, f64)>>> = Rc::new(RefCell::new(BTreeMap::new()));
         let empty = f.dyn_text(
             |a| {
-                let s = if a.test_runner_window.tab == 0 {
+                let s = if a.tools.test_runner_window.tab == 0 {
                     "No Edit Mode tests. Put tests in an editor-only assembly: an .asmdef with \"includePlatforms\": [\"Editor\"]."
                 } else {
                     "No Play Mode tests. Tests in other script assemblies run in Play Mode."
@@ -873,7 +885,7 @@ impl DevToolsExt for EditorApp {
             tree.set_on_selection_changed(move |ids: &[u64]| {
                 if let Some(n) = ids.first().and_then(|&id| nodes.borrow().get((id as usize).wrapping_sub(1)).cloned())
                 {
-                    q.push(move |a: &mut EditorApp| a.test_runner_window.selected = n.key);
+                    q.push(move |a: &mut EditorApp| a.tools.test_runner_window.selected = n.key);
                 }
             });
         }
@@ -895,16 +907,17 @@ impl DevToolsExt for EditorApp {
             let mut tree_key = "~".to_string();
             f.on_sync(move |a| {
                 *results.borrow_mut() = a
+                    .tools
                     .test_runner_window
                     .results
                     .iter()
                     .map(|(id, r)| (id.clone(), (r.status.clone(), r.duration)))
                     .collect();
                 let mode = a.test_mode();
-                let list = &a.test_runner_window.list;
+                let list = &a.tools.test_runner_window.list;
                 let k = format!(
                     "{mode}|{}|{}|{}",
-                    a.test_runner_window.filter,
+                    a.tools.test_runner_window.filter,
                     list.as_array().map_or(0, |l| l.len()),
                     if list.is_array() { list.to_string().len() } else { 0 }
                 );
@@ -913,7 +926,7 @@ impl DevToolsExt for EditorApp {
                     return;
                 }
                 tree_key = k;
-                let needle = a.test_runner_window.filter.to_lowercase();
+                let needle = a.tools.test_runner_window.filter.to_lowercase();
                 let s = |t: &Json, k: &str| t.get(k).and_then(Json::as_str).unwrap_or("").to_string();
                 let mut grouped: BTreeMap<String, BTreeMap<String, Vec<&Json>>> = BTreeMap::new();
                 for t in list.as_array().into_iter().flatten() {
@@ -967,10 +980,10 @@ impl DevToolsExt for EditorApp {
 
         // Details of the selected test.
         let detail = f.begin_scroll("test-detail");
-        f.show_if(detail, |a| !a.test_runner_window.selected.is_empty());
+        f.show_if(detail, |a| !a.tools.test_runner_window.selected.is_empty());
         f.rebuilding(
             |a| {
-                let st = &a.test_runner_window;
+                let st = &a.tools.test_runner_window;
                 let r = st.results.get(&st.selected);
                 format!(
                     "{}|{}",
@@ -979,7 +992,7 @@ impl DevToolsExt for EditorApp {
                 )
             },
             |b, a| {
-                let st = &a.test_runner_window;
+                let st = &a.tools.test_runner_window;
                 if st.selected.is_empty() {
                     return;
                 }
@@ -1037,12 +1050,12 @@ impl DevToolsExt for EditorApp {
 
     fn build_version_control_ui(&mut self, f: &mut Form<EditorApp>) {
         use_styles(f);
-        let busy = |a: &mut EditorApp| a.version_control.op.is_some();
+        let busy = |a: &mut EditorApp| a.tools.version_control.op.is_some();
         // 0 off, 1 tool missing, 2 not a repository, 3 ready
         let state = |a: &mut EditorApp| match a.vcs_active() {
             None => 0,
-            Some(_) if !a.version_control.available => 1,
-            Some(_) if !a.version_control.is_repo => 2,
+            Some(_) if !a.tools.version_control.available => 1,
+            Some(_) if !a.tools.version_control.is_repo => 2,
             Some(_) => 3,
         };
         let provider_name = |a: &mut EditorApp| a.vcs_active().map(|p| p.name().to_string()).unwrap_or_default();
@@ -1056,11 +1069,11 @@ impl DevToolsExt for EditorApp {
         let mode = f.choice(
             "Mode",
             move |_| modes(),
-            move |a| modes().iter().position(|m| *m == a.version_control.mode).unwrap_or(0) as i32,
+            move |a| modes().iter().position(|m| *m == a.tools.version_control.mode).unwrap_or(0) as i32,
             move |a, i| {
                 let m = modes();
                 let Some(name) = m.get(i.max(0) as usize).filter(|_| i >= 0) else { return };
-                a.version_control.mode = name.clone();
+                a.tools.version_control.mode = name.clone();
                 a.save_vcs_settings();
                 if i > 0 {
                     a.vcs_refresh();
@@ -1088,7 +1101,7 @@ impl DevToolsExt for EditorApp {
         main.set_style("flex-grow", "1");
         f.show_if(main, move |a| state(a) == 3);
         f.begin_toolbar();
-        f.dyn_text(|a| format!("Branch: {}", a.version_control.branch), "ed-cell");
+        f.dyn_text(|a| format!("Branch: {}", a.tools.version_control.branch), "ed-cell");
         let refresh = f.btn(
             "Refresh",
             |a| {
@@ -1102,29 +1115,32 @@ impl DevToolsExt for EditorApp {
         f.enable_if(pull, move |a| !busy(a));
         let push = f.btn("Push", |a| a.vcs_run("Push", |p, r| p.push(r), Vec::new()), "");
         f.enable_if(push, move |a| !busy(a));
-        let op = f.dyn_text(|a| format!("{}...", a.version_control.op_label), "ed-cell ed-cell--dim");
+        let op = f.dyn_text(|a| format!("{}...", a.tools.version_control.op_label), "ed-cell ed-cell--dim");
         f.show_if(op, busy);
         f.end();
 
         let tabs = f.add(TabView::new());
         tabs.set_style("flex-grow", "1");
         f.on_sync(move |a| {
-            if a.version_control.tab >= 0 {
-                tabs.select(a.version_control.tab);
-                a.version_control.tab = -1;
+            if a.tools.version_control.tab >= 0 {
+                tabs.select(a.tools.version_control.tab);
+                a.tools.version_control.tab = -1;
             }
         });
 
         // Changes.
         f.push(tabs.add_tab("Changes").el());
         f.begin_row("");
-        f.dyn_text(|a| format!("{} changed file(s)", a.version_control.files.len()), "ed-cell");
+        f.dyn_text(|a| format!("{} changed file(s)", a.tools.version_control.files.len()), "ed-cell");
         f.btn(
             "All",
-            |a| a.version_control.selected = a.version_control.files.iter().map(|f| f.path.clone()).collect(),
+            |a| {
+                a.tools.version_control.selected =
+                    a.tools.version_control.files.iter().map(|f| f.path.clone()).collect()
+            },
             "ed-mini",
         );
-        f.btn("None", |a| a.version_control.selected.clear(), "ed-mini");
+        f.btn("None", |a| a.tools.version_control.selected.clear(), "ed-mini");
         f.end();
         f.begin_row("ed-table-header");
         f.text("", "ed-cell").set_style("width", "28px");
@@ -1133,7 +1149,7 @@ impl DevToolsExt for EditorApp {
         f.end();
         let q = f.queue();
         let files = f.list(
-            |a| a.version_control.files.len() as i32,
+            |a| a.tools.version_control.files.len() as i32,
             move || {
                 let row = VisualElement::new();
                 row.add_class("ed-list-row");
@@ -1149,11 +1165,11 @@ impl DevToolsExt for EditorApp {
                     }
                     let (i, on) = (row_index(te), t.value());
                     q.push(move |a| {
-                        let Some(p) = a.version_control.files.get(i.max(0) as usize).filter(|_| i >= 0) else {
+                        let Some(p) = a.tools.version_control.files.get(i.max(0) as usize).filter(|_| i >= 0) else {
                             return;
                         };
                         let p = p.path.clone();
-                        let sel = &mut a.version_control.selected;
+                        let sel = &mut a.tools.version_control.selected;
                         if on {
                             if !sel.contains(&p) {
                                 sel.push(p);
@@ -1172,15 +1188,18 @@ impl DevToolsExt for EditorApp {
                 row.upcast()
             },
             |a, row: Element, i| {
-                let Some(file) = a.version_control.files.get(i as usize) else { return };
-                let on = a.version_control.selected.contains(&file.path);
+                let Some(file) = a.tools.version_control.files.get(i as usize) else { return };
+                let on = a.tools.version_control.selected.contains(&file.path);
                 if let Some(t) = row.child_at(0).downcast::<Toggle>() {
                     t.set_value(on, false);
                 }
                 row.child_at(1).set_text(file.state.name());
                 row.child_at(2).set_text(&file.path);
                 if let Some(p) = row.parent() {
-                    p.enable_class("unity-collection-view__item--selected", a.version_control.diff_path == file.path);
+                    p.enable_class(
+                        "unity-collection-view__item--selected",
+                        a.tools.version_control.diff_path == file.path,
+                    );
                 }
             },
             "vcs-files",
@@ -1190,9 +1209,9 @@ impl DevToolsExt for EditorApp {
             files.set_on_selection_changed(move |sel: &[i32]| {
                 let Some(&i) = sel.first() else { return };
                 q.push(move |a: &mut EditorApp| {
-                    let Some(file) = a.version_control.files.get(i as usize).cloned() else { return };
-                    a.version_control.diff_path = file.path.clone();
-                    a.version_control.diff = if file.state == VcsState::Untracked {
+                    let Some(file) = a.tools.version_control.files.get(i as usize).cloned() else { return };
+                    a.tools.version_control.diff_path = file.path.clone();
+                    a.tools.version_control.diff = if file.state == VcsState::Untracked {
                         "(new file)".into()
                     } else {
                         let root = a.db().project_root().to_path_buf();
@@ -1206,13 +1225,13 @@ impl DevToolsExt for EditorApp {
         }
         f.begin_scroll("vcs-diff");
         f.rebuilding(
-            |a| format!("{}|{}", a.version_control.diff_path, a.version_control.diff.len()),
+            |a| format!("{}|{}", a.tools.version_control.diff_path, a.tools.version_control.diff.len()),
             |b, a| {
-                if a.version_control.diff_path.is_empty() {
+                if a.tools.version_control.diff_path.is_empty() {
                     b.note("Click a file to see its changes.");
                     return;
                 }
-                for line in a.version_control.diff.split('\n').take(4000) {
+                for line in a.tools.version_control.diff.split('\n').take(4000) {
                     let mut cls = "mono".to_string();
                     if line.starts_with('+') && !line.starts_with("+++") {
                         cls += " diff-add";
@@ -1227,30 +1246,35 @@ impl DevToolsExt for EditorApp {
             "",
         );
         f.end();
-        let msg = f.text_in("", |a| a.version_control.message.clone(), |a, v| a.version_control.message = v, false);
+        let msg = f.text_in(
+            "",
+            |a| a.tools.version_control.message.clone(),
+            |a, v| a.tools.version_control.message = v,
+            false,
+        );
         msg.set_multiline(true);
         msg.input().set_placeholder("Commit message");
         msg.add_class("vcs-message");
         msg.add_class("unity-text-field--multiline");
         f.begin_row("");
-        let can_act = move |a: &mut EditorApp| !busy(a) && !a.version_control.selected.is_empty();
+        let can_act = move |a: &mut EditorApp| !busy(a) && !a.tools.version_control.selected.is_empty();
         let commit = f.btn(
             "Commit Selected",
             |a| {
                 let root = a.db().project_root().to_path_buf();
-                let list = vcs::with_meta_files(&root, &a.version_control.selected);
-                let m = a.version_control.message.clone();
+                let list = vcs::with_meta_files(&root, &a.tools.version_control.selected);
+                let m = a.tools.version_control.message.clone();
                 a.vcs_run("Commit", move |p, r| p.commit(r, &list, &m), Vec::new());
-                a.version_control.message.clear();
-                a.version_control.selected.clear();
+                a.tools.version_control.message.clear();
+                a.tools.version_control.selected.clear();
             },
             "",
         );
-        f.enable_if(commit, move |a| can_act(a) && !a.version_control.message.is_empty());
+        f.enable_if(commit, move |a| can_act(a) && !a.tools.version_control.message.is_empty());
         let revert = f.btn(
             "Revert Selected",
             |a| {
-                let sel = a.version_control.selected.clone();
+                let sel = a.tools.version_control.selected.clone();
                 a.vcs_request_revert(&sel);
             },
             "",
@@ -1261,23 +1285,23 @@ impl DevToolsExt for EditorApp {
                 label,
                 move |a| {
                     let root = a.db().project_root().to_path_buf();
-                    let list = vcs::with_meta_files(&root, &a.version_control.selected);
+                    let list = vcs::with_meta_files(&root, &a.tools.version_control.selected);
                     a.vcs_run(label, move |p, r| p.lock(r, &list, lock), Vec::new());
                 },
                 "",
             );
-            f.show_if(b, |a| a.version_control.locks_supported);
+            f.show_if(b, |a| a.tools.version_control.locks_supported);
             f.enable_if(b, can_act);
         }
         let need = f.note("Enter a commit message");
-        f.show_if(need, |a| a.version_control.message.is_empty() && !a.version_control.selected.is_empty());
+        f.show_if(need, |a| a.tools.version_control.message.is_empty() && !a.tools.version_control.selected.is_empty());
         f.end();
         f.end();
 
         // History.
         f.push(tabs.add_tab("History").el());
         f.on_sync(move |a| {
-            let st = &a.version_control;
+            let st = &a.tools.version_control;
             if tabs.selected_index() == 1
                 && st.history.is_empty()
                 && st.op.is_none()
@@ -1285,14 +1309,14 @@ impl DevToolsExt for EditorApp {
                 && let Some(p) = a.vcs_active()
             {
                 let root = a.db().project_root().to_path_buf();
-                let path = a.version_control.history_path.clone();
-                a.version_control.history = p.history(&root, &path, 200);
+                let path = a.tools.version_control.history_path.clone();
+                a.tools.version_control.history = p.history(&root, &path, 200);
             }
         });
         f.begin_row("");
         f.dyn_text(
             |a| {
-                let p = &a.version_control.history_path;
+                let p = &a.tools.version_control.history_path;
                 if p.is_empty() { "Whole project".into() } else { p.clone() }
             },
             "ed-cell",
@@ -1300,12 +1324,12 @@ impl DevToolsExt for EditorApp {
         let all = f.btn(
             "Show all",
             |a| {
-                a.version_control.history_path.clear();
-                a.version_control.history.clear();
+                a.tools.version_control.history_path.clear();
+                a.tools.version_control.history.clear();
             },
             "ed-mini",
         );
-        f.show_if(all, |a| !a.version_control.history_path.is_empty());
+        f.show_if(all, |a| !a.tools.version_control.history_path.is_empty());
         f.end();
         f.begin_row("ed-table-header");
         f.text("Commit", "ed-cell").set_style("width", "80px");
@@ -1314,7 +1338,7 @@ impl DevToolsExt for EditorApp {
         f.text("Message", "ed-cell ed-cell--grow");
         f.end();
         f.list(
-            |a| a.version_control.history.len() as i32,
+            |a| a.tools.version_control.history.len() as i32,
             || {
                 let row = VisualElement::new();
                 row.add_class("ed-list-row");
@@ -1329,7 +1353,7 @@ impl DevToolsExt for EditorApp {
                 row.upcast()
             },
             |a, row: Element, i| {
-                let Some(c) = a.version_control.history.get(i as usize) else { return };
+                let Some(c) = a.tools.version_control.history.get(i as usize) else { return };
                 row.child_at(0).set_text(&c.hash);
                 row.child_at(1).set_text(&c.date);
                 row.child_at(2).set_text(&c.author);
@@ -1344,7 +1368,7 @@ impl DevToolsExt for EditorApp {
         f.begin_scroll("");
         f.dyn_text(
             |a| {
-                let o = &a.version_control.output;
+                let o = &a.tools.version_control.output;
                 if o.is_empty() { "(no operations yet)".into() } else { o.clone() }
             },
             "mono",

@@ -22,8 +22,7 @@ fn open_app(dir: &std::path::Path) -> Option<EditorApp> {
     gui::use_local_clipboard(true);
     let root = dir.join("Proj");
     assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
-    zengine_editor::register_panels();
-    let mut app = EditorApp::new(Args::default());
+    let mut app = zengine_editor::new_app(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.join("Shortcuts"));
     app.register_commands();
@@ -64,13 +63,13 @@ fn frame_debugger_captures_the_game_view() {
     // Selecting an event keeps the whole list (the frame is drawn up to it).
     assert!(app.run_test_command("frame-event:1"));
     frames(&mut app, 2);
-    assert_eq!(app.frame_debugger.selected, 1);
+    assert_eq!(app.tools.frame_debugger.selected, 1);
     assert_eq!(events(&app), all);
 
     // Closing the window turns capture off: later frames are no longer recorded.
     app.show.frame_debugger = false;
     frames(&mut app, 2);
-    assert!(!app.frame_debugger.enabled);
+    assert!(!app.tools.frame_debugger.enabled);
     let before = app.renderer.as_ref().unwrap().frame_events().len();
     app.engine.scene().borrow_mut().create("Added later", None);
     frames(&mut app, 2);
