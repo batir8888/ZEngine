@@ -203,6 +203,25 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<byte*, int, int, void> FreeBuf;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct UitkEventData
+    {
+        public uint Handle;
+        public uint Target;
+        public int EventType;
+        public int Phase;
+        public int Button;
+        public int Clicks;
+        public int Mods;
+        public int Key;
+        public uint Character;
+        public int Trickle;
+        public float PosX, PosY;
+        public float LocalX, LocalY;
+        public float DeltaX, DeltaY;
+        public float RectX, RectY, RectW, RectH;
+    }
+
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ManagedApi
@@ -230,5 +249,7 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<int, byte*, int, int> EditorTick;
         public delegate* unmanaged[Cdecl]<nint*, int, int, int> InvokeBatch;
         public delegate* unmanaged[Cdecl]<float*, int*, void> SyncFrameState;
+        public delegate* unmanaged[Cdecl]<UitkEventData*, byte*, byte*, int> UitkEvent;
+        public delegate* unmanaged[Cdecl]<int, uint, uint, int, int*, int, uint> UitkListOp;
     }
 }

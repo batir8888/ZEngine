@@ -55,6 +55,8 @@ namespace ZEngine.Interop
                 m->EditorTick = &EditorTick;
                 m->InvokeBatch = &InvokeBatch;
                 m->SyncFrameState = &SyncFrameState;
+                m->UitkEvent = &UitkEvent;
+                m->UitkListOp = &UitkListOp;
                 Time.ResetFrameCache();
                 Screen.ResetFrameCache();
                 Camera.InvalidateMainCache();
@@ -102,6 +104,21 @@ namespace ZEngine.Interop
             Time.SyncFrame(floats, ints[0], active);
             Screen.SyncFrame(ints[1], ints[2], active);
             if (!active) Camera.InvalidateMainCache();
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int UitkEvent(UitkEventData* data, byte* prevJson, byte* newJson)
+        {
+            if (data == null) return 0;
+            try { return UIElements.UITK.DispatchEventFast(in *data, prevJson, newJson); }
+            catch (Exception e) { Report(e); return 0; }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static uint UitkListOp(int op, uint handle, uint item, int index, int* sel, int selLen)
+        {
+            try { return UIElements.UITK.ListOpFast(op, handle, item, index, sel, selLen); }
+            catch (Exception e) { Report(e); return 0; }
         }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]

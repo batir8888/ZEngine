@@ -278,8 +278,11 @@ pub fn precompile_with_translators(
             jobs.push((builtin.clone(), entry.to_owned(), stage, Vec::new(), false));
         }
     }
+    let rc2d_defines =
+        if !outputs.wgsl && !outputs.glsl { vec!["ZENGINE_RC2D_COMPACT=1".to_owned()] } else { Vec::new() };
     for (source, entry) in culling_kernels().into_iter().chain(cascade_kernels()) {
-        jobs.push((Arc::new(source), entry.to_owned(), Stage::Compute, Vec::new(), false));
+        let defines = if entry.starts_with("CSRc2d") { rc2d_defines.clone() } else { Vec::new() };
+        jobs.push((Arc::new(source), entry.to_owned(), Stage::Compute, defines, false));
     }
     let deferred = format!("{ZENGINE_LIBRARY}\n{}", crate::builtin_hlsl::DEFERRED_LIGHTING);
     jobs.push((

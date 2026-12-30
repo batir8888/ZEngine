@@ -184,7 +184,7 @@ pub(super) struct List<G: DrawGpu> {
     tail_rt_batches: Vec<RtCustomBatch>,
     moved: Vec<(usize, u32, std::ops::Range<usize>)>,
     moved_data: Vec<InstanceData>,
-    moved_world: Vec<(usize, u32, std::ops::Range<usize>)>,
+    moved_world: Vec<MovedWorldSpan>,
     moved_world_data: Vec<[f32; 16]>,
     dirty_world: Vec<MovedChunk>,
     dirty_full: Vec<MovedChunk>,
@@ -356,9 +356,22 @@ impl<G: DrawGpu> List<G> {
             .map(|(k, first, range)| (&self.instance_buffers[*k], *first, &self.moved_data[range.clone()]))
     }
     /// Raw world matrices of big GPU-culled chunks moved by the last [`List::update_tail`]: into buffer, at instance.
-    pub(super) fn moved_world_instances(&self) -> impl Iterator<Item = (&G::Instances, u32, &[[f32; 16]])> {
-        (self.moved_world.iter())
-            .map(|(k, first, range)| (&self.instance_buffers[*k], *first, &self.moved_world_data[range.clone()]))
+    /// Untinted batches borrow directly from `scene.instances()` with zero intermediate copy.
+    pub(super) fn moved_world_instances<'a>(
+        &'a self,
+        scene: &'a Scene,
+    ) -> impl Iterator<Item = (&'a G::Instances, u32, &'a [[f32; 16]])> {
+        let batches = scene.instances();
+        self.moved_world.iter().map(move |span| match span {
+            MovedWorldSpan::Direct { batch, source, first, count } => {
+                let first_u = *first as usize;
+                let ws = &batches[*source].matrices[first_u..first_u + *count as usize];
+                (&self.instance_buffers[*batch], *first, mat4_slice_as_worlds(ws))
+            }
+            MovedWorldSpan::Packed { batch, first, range } => {
+                (&self.instance_buffers[*batch], *first, &self.moved_world_data[range.clone()])
+            }
+        })
     }
     /// World bounds of every slot, by slot.
     pub(super) fn bounds(&self) -> &AabbSoa {
@@ -582,12 +595,83 @@ pub(super) fn is_gpu_batch(total: usize, mesh: &Aabb) -> bool {
     total >= super::instance_cull::MIN_INSTANCES as usize && mesh.is_valid() && !crate::program::no_compute()
 }
 
+/// Moved chunk upload descriptor for GPU-culled batches (`raw_world == true`).
+enum MovedWorldSpan {
+    /// Zero-copy slice directly from `scene.instances()[source].matrices[first..first + count]` when `tints` is empty.
+    Direct { batch: usize, source: usize, first: u32, count: u32 },
+    /// Packed tinted matrices in `List::moved_world_data[range]`.
+    Packed { batch: usize, first: u32, range: std::ops::Range<usize> },
+}
+
+#[inline]
+fn mat4_slice_as_worlds(ws: &[Mat4]) -> &[[f32; 16]] {
+    const {
+        assert!(size_of::<Mat4>() == size_of::<[f32; 16]>() && align_of::<Mat4>() == align_of::<[f32; 16]>());
+    }
+    // SAFETY: `Mat4` is `#[repr(C)]` around `[[f32; 4]; 4]`, layout-identical to `[f32; 16]`.
+    unsafe { std::slice::from_raw_parts(ws.as_ptr().cast::<[f32; 16]>(), ws.len()) }
+}
+
+/// Pushes `(batch, first, range)` into `out`, coalescing contiguous ranges within the same batch.
+#[inline]
+fn push_moved_range(
+    out: &mut Vec<(usize, u32, std::ops::Range<usize>)>,
+    batch: usize,
+    first: u32,
+    range: std::ops::Range<usize>,
+) {
+    if let Some(last) = out.last_mut()
+        && last.0 == batch
+        && last.1 + (last.2.len() as u32) == first
+        && last.2.end == range.start
+    {
+        last.2.end = range.end;
+        return;
+    }
+    out.push((batch, first, range));
+}
+
+#[inline]
+fn push_moved_world_direct(out: &mut Vec<MovedWorldSpan>, batch: usize, source: usize, first: u32, count: u32) {
+    if let Some(MovedWorldSpan::Direct { batch: lb, source: ls, first: lf, count: lc }) = out.last_mut()
+        && *lb == batch
+        && *ls == source
+        && *lf + *lc == first
+    {
+        *lc += count;
+        return;
+    }
+    out.push(MovedWorldSpan::Direct { batch, source, first, count });
+}
+
+#[inline]
+fn push_moved_world_packed(out: &mut Vec<MovedWorldSpan>, batch: usize, first: u32, range: std::ops::Range<usize>) {
+    if let Some(MovedWorldSpan::Packed { batch: lb, first: lf, range: lr }) = out.last_mut()
+        && *lb == batch
+        && *lf + (lr.len() as u32) == first
+        && lr.end == range.start
+    {
+        lr.end = range.end;
+        return;
+    }
+    out.push(MovedWorldSpan::Packed { batch, first, range });
+}
+
 /// Fast conservative world AABB for a chunk of matrices (used for big GPU-culled batches where the GPU computes
 /// exact per-instance bounds and normal matrices).
 fn chunk_bounds_fast(ws: &[Mat4], mesh: &Aabb) -> Aabb {
     if !mesh.is_valid() || ws.is_empty() {
         return Aabb::default();
     }
+    #[cfg(target_arch = "x86_64")]
+    if ws.len() >= 2 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: guarded by runtime AVX2 feature detection.
+        return unsafe { chunk_bounds_fast_avx2(ws, mesh) };
+    }
+    chunk_bounds_fast_scalar(ws, mesh)
+}
+
+fn chunk_bounds_fast_scalar(ws: &[Mat4], mesh: &Aabb) -> Aabb {
     let c = mesh.center();
     let r = mesh.extents().length();
     let centered = c.x == 0.0 && c.y == 0.0 && c.z == 0.0;
@@ -596,6 +680,119 @@ fn chunk_bounds_fast(ws: &[Mat4], mesh: &Aabb) -> Aabb {
     let mut max_s2 = 0.0f32;
     for w in ws {
         let m = &w.m;
+        let (cx, cy, cz) = if centered {
+            (m[3][0], m[3][1], m[3][2])
+        } else {
+            (
+                c.x * m[0][0] + c.y * m[1][0] + c.z * m[2][0] + m[3][0],
+                c.x * m[0][1] + c.y * m[1][1] + c.z * m[2][1] + m[3][1],
+                c.x * m[0][2] + c.y * m[1][2] + c.z * m[2][2] + m[3][2],
+            )
+        };
+        min_x = min_x.min(cx);
+        min_y = min_y.min(cy);
+        min_z = min_z.min(cz);
+        max_x = max_x.max(cx);
+        max_y = max_y.max(cy);
+        max_z = max_z.max(cz);
+        let s0 = m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2];
+        let s1 = m[1][0] * m[1][0] + m[1][1] * m[1][1] + m[1][2] * m[1][2];
+        let s2 = m[2][0] * m[2][0] + m[2][1] * m[2][1] + m[2][2] * m[2][2];
+        max_s2 = max_s2.max(s0).max(s1).max(s2);
+    }
+    let pad = r * max_s2.sqrt();
+    Aabb {
+        min: Vec3::new(min_x - pad, min_y - pad, min_z - pad),
+        max: Vec3::new(max_x + pad, max_y + pad, max_z + pad),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn chunk_bounds_fast_avx2(ws: &[Mat4], mesh: &Aabb) -> Aabb {
+    use std::arch::x86_64::*;
+    let c = mesh.center();
+    let r = mesh.extents().length();
+    let centered = c.x == 0.0 && c.y == 0.0 && c.z == 0.0;
+    let mask_xyz = _mm256_castsi256_ps(_mm256_setr_epi32(-1, -1, -1, 0, -1, -1, -1, 0));
+    let mut min_v = _mm256_set1_ps(f32::INFINITY);
+    let mut max_v = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut max_s2_v = _mm256_setzero_ps();
+
+    let pairs = ws.len() / 2;
+    let ptr = ws.as_ptr().cast::<f32>();
+    if centered {
+        for k in 0..pairs {
+            let base = k * 32;
+            let a01 = unsafe { _mm256_loadu_ps(ptr.add(base)) };
+            let a23 = unsafe { _mm256_loadu_ps(ptr.add(base + 8)) };
+            let b01 = unsafe { _mm256_loadu_ps(ptr.add(base + 16)) };
+            let b23 = unsafe { _mm256_loadu_ps(ptr.add(base + 24)) };
+            let r0 = _mm256_permute2f128_ps::<0x20>(a01, b01);
+            let r1 = _mm256_permute2f128_ps::<0x31>(a01, b01);
+            let r2 = _mm256_permute2f128_ps::<0x20>(a23, b23);
+            let r3 = _mm256_permute2f128_ps::<0x31>(a23, b23);
+            min_v = _mm256_min_ps(min_v, r3);
+            max_v = _mm256_max_ps(max_v, r3);
+            let sq0 = _mm256_and_ps(_mm256_mul_ps(r0, r0), mask_xyz);
+            let sq1 = _mm256_and_ps(_mm256_mul_ps(r1, r1), mask_xyz);
+            let sq2 = _mm256_and_ps(_mm256_mul_ps(r2, r2), mask_xyz);
+            let h01 = _mm256_hadd_ps(sq0, sq1);
+            let h22 = _mm256_hadd_ps(sq2, sq2);
+            max_s2_v = _mm256_max_ps(max_s2_v, _mm256_hadd_ps(h01, h22));
+        }
+    } else {
+        let cx_v = _mm256_set1_ps(c.x);
+        let cy_v = _mm256_set1_ps(c.y);
+        let cz_v = _mm256_set1_ps(c.z);
+        for k in 0..pairs {
+            let base = k * 32;
+            let a01 = unsafe { _mm256_loadu_ps(ptr.add(base)) };
+            let a23 = unsafe { _mm256_loadu_ps(ptr.add(base + 8)) };
+            let b01 = unsafe { _mm256_loadu_ps(ptr.add(base + 16)) };
+            let b23 = unsafe { _mm256_loadu_ps(ptr.add(base + 24)) };
+            let r0 = _mm256_permute2f128_ps::<0x20>(a01, b01);
+            let r1 = _mm256_permute2f128_ps::<0x31>(a01, b01);
+            let r2 = _mm256_permute2f128_ps::<0x20>(a23, b23);
+            let r3 = _mm256_permute2f128_ps::<0x31>(a23, b23);
+            let pos = _mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(cx_v, r0), _mm256_mul_ps(cy_v, r1)),
+                _mm256_add_ps(_mm256_mul_ps(cz_v, r2), r3),
+            );
+            min_v = _mm256_min_ps(min_v, pos);
+            max_v = _mm256_max_ps(max_v, pos);
+            let sq0 = _mm256_and_ps(_mm256_mul_ps(r0, r0), mask_xyz);
+            let sq1 = _mm256_and_ps(_mm256_mul_ps(r1, r1), mask_xyz);
+            let sq2 = _mm256_and_ps(_mm256_mul_ps(r2, r2), mask_xyz);
+            let h01 = _mm256_hadd_ps(sq0, sq1);
+            let h22 = _mm256_hadd_ps(sq2, sq2);
+            max_s2_v = _mm256_max_ps(max_s2_v, _mm256_hadd_ps(h01, h22));
+        }
+    }
+
+    let mut min_arr = [0.0f32; 4];
+    let mut max_arr = [0.0f32; 4];
+    let mut s2_arr = [0.0f32; 4];
+    unsafe {
+        _mm_storeu_ps(
+            min_arr.as_mut_ptr(),
+            _mm_min_ps(_mm256_castps256_ps128(min_v), _mm256_extractf128_ps::<1>(min_v)),
+        );
+        _mm_storeu_ps(
+            max_arr.as_mut_ptr(),
+            _mm_max_ps(_mm256_castps256_ps128(max_v), _mm256_extractf128_ps::<1>(max_v)),
+        );
+        _mm_storeu_ps(
+            s2_arr.as_mut_ptr(),
+            _mm_max_ps(_mm256_castps256_ps128(max_s2_v), _mm256_extractf128_ps::<1>(max_s2_v)),
+        );
+    }
+    let (mut min_x, mut min_y, mut min_z) = (min_arr[0], min_arr[1], min_arr[2]);
+    let (mut max_x, mut max_y, mut max_z) = (max_arr[0], max_arr[1], max_arr[2]);
+    let mut max_s2 = s2_arr[0].max(s2_arr[1]).max(s2_arr[2]);
+
+    if ws.len() & 1 != 0 {
+        let m = &ws[ws.len() - 1].m;
         let (cx, cy, cz) = if centered {
             (m[3][0], m[3][1], m[3][2])
         } else {
@@ -637,6 +834,7 @@ pub(super) fn chunk_worlds(
     bounds.clear();
     let n_chunks = matrices.len().div_ceil(CHUNK_INSTANCES);
     bounds.reserve(n_chunks);
+    let untinted = tints.is_empty();
     let jobs = zengine_platform::JobSystem::get();
     let runs = if n_chunks >= PARALLEL_CHUNKS { (jobs.worker_count() + 1).min(n_chunks / 4).max(1) } else { 1 };
     if runs > 1 {
@@ -665,25 +863,39 @@ pub(super) fn chunk_worlds(
             let last = (c1 * CHUNK_INSTANCES).min(matrices.len());
             let mut w_out = world_slices[r].lock().unwrap_or_else(|e| e.into_inner());
             let mut b_out = bound_slices[r].lock().unwrap_or_else(|e| e.into_inner());
-            for (ci, ws) in matrices[first..last].chunks(CHUNK_INSTANCES).enumerate() {
-                let dst = &mut w_out[ci * CHUNK_INSTANCES..ci * CHUNK_INSTANCES + ws.len()];
-                let base = first + ci * CHUNK_INSTANCES;
-                for (j, (slot, w)) in dst.iter_mut().zip(ws).enumerate() {
-                    let tint = tints.get(base + j).copied().unwrap_or(Color::WHITE);
-                    *slot = cb::mat_with_tint(w, tint);
+            if untinted {
+                w_out.copy_from_slice(mat4_slice_as_worlds(&matrices[first..last]));
+                for (ci, ws) in matrices[first..last].chunks(CHUNK_INSTANCES).enumerate() {
+                    b_out[ci] = chunk_bounds_fast(ws, mesh);
                 }
-                b_out[ci] = chunk_bounds_fast(ws, mesh);
+            } else {
+                for (ci, ws) in matrices[first..last].chunks(CHUNK_INSTANCES).enumerate() {
+                    let dst = &mut w_out[ci * CHUNK_INSTANCES..ci * CHUNK_INSTANCES + ws.len()];
+                    let base = first + ci * CHUNK_INSTANCES;
+                    for (j, (slot, w)) in dst.iter_mut().zip(ws).enumerate() {
+                        let tint = tints.get(base + j).copied().unwrap_or(Color::WHITE);
+                        *slot = cb::mat_with_tint(w, tint);
+                    }
+                    b_out[ci] = chunk_bounds_fast(ws, mesh);
+                }
             }
         });
         return;
     }
-    for (ci, ws) in matrices.chunks(CHUNK_INSTANCES).enumerate() {
-        let base = ci * CHUNK_INSTANCES;
-        for (j, w) in ws.iter().enumerate() {
-            let tint = tints.get(base + j).copied().unwrap_or(Color::WHITE);
-            worlds.push(cb::mat_with_tint(w, tint));
+    if untinted {
+        worlds.extend_from_slice(mat4_slice_as_worlds(matrices));
+        for ws in matrices.chunks(CHUNK_INSTANCES) {
+            bounds.push(chunk_bounds_fast(ws, mesh));
         }
-        bounds.push(chunk_bounds_fast(ws, mesh));
+    } else {
+        for (ci, ws) in matrices.chunks(CHUNK_INSTANCES).enumerate() {
+            let base = ci * CHUNK_INSTANCES;
+            for (j, w) in ws.iter().enumerate() {
+                let tint = tints.get(base + j).copied().unwrap_or(Color::WHITE);
+                worlds.push(cb::mat_with_tint(w, tint));
+            }
+            bounds.push(chunk_bounds_fast(ws, mesh));
+        }
     }
 }
 
@@ -2031,15 +2243,17 @@ impl<G: DrawGpu> List<G> {
         }
         let jobs = zengine_platform::JobSystem::get();
         // Big GPU-culled batches: upload raw 64 B world matrices + fast conservative chunk bounds.
+        // Untinted batches skip intermediate copying and stream directly from `scene.instances()`.
         if !dirty_world.is_empty() {
             let runs = if dirty_world.len() >= PARALLEL_CHUNKS {
                 (jobs.worker_count() + 1).min(dirty_world.len() / 4).max(1)
             } else {
                 1
             };
+            let packed_total: usize =
+                dirty_world.iter().filter(|d| !batches[d.1].tints.is_empty()).map(|d| d.4 as usize).sum();
             if runs > 1 {
-                let total: usize = dirty_world.iter().map(|d| d.4 as usize).sum();
-                self.moved_world_data.resize(total, [0.0; 16]);
+                self.moved_world_data.resize(packed_total, [0.0; 16]);
                 out_bounds.resize(dirty_world.len(), Aabb::default());
                 let mut world_slices: SmallVec<[_; 16]> = SmallVec::new();
                 let mut bound_slices: SmallVec<[_; 16]> = SmallVec::new();
@@ -2047,7 +2261,11 @@ impl<G: DrawGpu> List<G> {
                 for r in 0..runs {
                     let d0 = dirty_world.len() * r / runs;
                     let d1 = dirty_world.len() * (r + 1) / runs;
-                    let dn: usize = dirty_world[d0..d1].iter().map(|d| d.4 as usize).sum();
+                    let dn: usize = dirty_world[d0..d1]
+                        .iter()
+                        .filter(|d| !batches[d.1].tints.is_empty())
+                        .map(|d| d.4 as usize)
+                        .sum();
                     let (w_head, w_tail) = w_rest.split_at_mut(dn);
                     let (b_head, b_tail) = b_rest.split_at_mut(d1 - d0);
                     world_slices.push(std::sync::Mutex::new(w_head));
@@ -2066,37 +2284,53 @@ impl<G: DrawGpu> List<G> {
                         let count = count as usize;
                         let ws = &batches[source].matrices[first..first + count];
                         let tints = &batches[source].tints;
-                        for (j, (slot, w)) in w_out[pos..pos + count].iter_mut().zip(ws).enumerate() {
-                            let tint = tints.get(first + j).copied().unwrap_or(Color::WHITE);
-                            *slot = cb::mat_with_tint(w, tint);
+                        if !tints.is_empty() {
+                            for (j, (slot, w)) in w_out[pos..pos + count].iter_mut().zip(ws).enumerate() {
+                                let tint = tints.get(first + j).copied().unwrap_or(Color::WHITE);
+                                *slot = cb::mat_with_tint(w, tint);
+                            }
+                            pos += count;
                         }
                         b_out[ci] = chunk_bounds_fast(ws, &mesh_b);
-                        pos += count;
                     }
                 });
                 drop((world_slices, bound_slices));
                 let mut offset = 0usize;
-                for (&(i, _, batch, first, count, stamp, _), bounds) in
+                for (&(i, source, batch, first, count, stamp, _), bounds) in
                     dirty_world.iter().zip(out_bounds.iter().copied())
                 {
                     self.move_chunk(i, stamp, bounds);
-                    let end = offset + count as usize;
-                    self.moved_world.push((batch as usize, first, offset..end));
-                    offset = end;
+                    if batches[source].tints.is_empty() {
+                        push_moved_world_direct(&mut self.moved_world, batch as usize, source, first, count);
+                    } else {
+                        let end = offset + count as usize;
+                        push_moved_world_packed(&mut self.moved_world, batch as usize, first, offset..end);
+                        offset = end;
+                    }
                 }
             } else {
                 self.moved_world_data.clear();
                 for &(i, source, batch, first, count, stamp, mesh_b) in &dirty_world {
-                    let (first_u, at) = (first as usize, self.moved_world_data.len());
+                    let first_u = first as usize;
                     let ws = &batches[source].matrices[first_u..first_u + count as usize];
                     let tints = &batches[source].tints;
-                    for (j, w) in ws.iter().enumerate() {
-                        let tint = tints.get(first_u + j).copied().unwrap_or(Color::WHITE);
-                        self.moved_world_data.push(cb::mat_with_tint(w, tint));
-                    }
                     let bounds = chunk_bounds_fast(ws, &mesh_b);
                     self.move_chunk(i, stamp, bounds);
-                    self.moved_world.push((batch as usize, first, at..self.moved_world_data.len()));
+                    if tints.is_empty() {
+                        push_moved_world_direct(&mut self.moved_world, batch as usize, source, first, count);
+                    } else {
+                        let at = self.moved_world_data.len();
+                        for (j, w) in ws.iter().enumerate() {
+                            let tint = tints.get(first_u + j).copied().unwrap_or(Color::WHITE);
+                            self.moved_world_data.push(cb::mat_with_tint(w, tint));
+                        }
+                        push_moved_world_packed(
+                            &mut self.moved_world,
+                            batch as usize,
+                            first,
+                            at..self.moved_world_data.len(),
+                        );
+                    }
                 }
             }
         } else {
@@ -2155,7 +2389,7 @@ impl<G: DrawGpu> List<G> {
             for (&(i, _, batch, first, count, stamp, _), bounds) in dirty.iter().zip(out_bounds.iter().copied()) {
                 self.move_chunk(i, stamp, bounds);
                 let end = offset + count as usize;
-                self.moved.push((batch as usize, first, offset..end));
+                push_moved_range(&mut self.moved, batch as usize, first, offset..end);
                 offset = end;
             }
         } else {
@@ -2172,7 +2406,7 @@ impl<G: DrawGpu> List<G> {
                     }
                 }
                 self.move_chunk(i, stamp, bounds);
-                self.moved.push((batch as usize, first, at..self.moved_data.len()));
+                push_moved_range(&mut self.moved, batch as usize, first, at..self.moved_data.len());
             }
         }
         for index in 0..self.tail_plain.len() {
@@ -2376,5 +2610,36 @@ impl<G: DrawGpu> List<G> {
             self.record_dirty_bounds(v, b);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    use zengine_math::Quat;
+
+    #[test]
+    fn chunk_bounds_fast_avx2_matches_scalar_centered_and_offset() {
+        let matrices: Vec<Mat4> = (0..13)
+            .map(|i| {
+                let f = i as f32;
+                let t = Vec3::new(f * 3.5 - 12.0, (f * 0.7).sin() * 4.0, -f * 2.1);
+                let r = Quat::euler(Vec3::new(f * 17.0, f * 29.0, f * 11.0));
+                let s = Vec3::new(0.5 + (i % 3) as f32 * 0.75, 1.0 + (i % 4) as f32 * 0.5, 0.8 + (i % 2) as f32);
+                Mat4::trs(t, r, s)
+            })
+            .collect();
+        for mesh in [
+            Aabb { min: Vec3::new(-0.5, -0.5, -0.5), max: Vec3::new(0.5, 0.5, 0.5) },
+            Aabb { min: Vec3::new(-0.2, 0.4, -1.0), max: Vec3::new(1.3, 2.2, 0.6) },
+        ] {
+            for len in [1usize, 2, 3, 8, 13] {
+                let slice = &matrices[..len];
+                let expected = chunk_bounds_fast_scalar(slice, &mesh);
+                let actual = chunk_bounds_fast(slice, &mesh);
+                assert!((actual.min - expected.min).length() < 1e-4, "min {actual:?} vs {expected:?} (len={len})");
+                assert!((actual.max - expected.max).length() < 1e-4, "max {actual:?} vs {expected:?} (len={len})");
+            }
+        }
     }
 }

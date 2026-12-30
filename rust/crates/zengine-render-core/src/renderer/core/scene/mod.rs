@@ -731,7 +731,7 @@ impl<B: RenderBackend> State<B> {
             let at = first as u64 * std::mem::size_of::<InstanceData>() as u64;
             list.write_buffer(buffer, at, bytemuck::cast_slice(data))?;
         }
-        for (buffer, first, worlds) in draw_list.moved_world_instances() {
+        for (buffer, first, worlds) in draw_list.moved_world_instances(scene) {
             let at = first as u64 * std::mem::size_of::<[f32; 16]>() as u64;
             list.write_buffer(buffer, at, bytemuck::cast_slice(worlds))?;
             pass.cull.mark_buffer_dirty(buffer, first..first + worlds.len() as u32);

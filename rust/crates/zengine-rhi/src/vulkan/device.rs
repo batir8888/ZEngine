@@ -201,6 +201,7 @@ impl Device {
                 dgc: dgc.then(|| dgc::Generated::new(&instance, &device, adapter.physical)).flatten(),
                 push: ash::khr::push_descriptor::Device::new(&instance, &device),
                 accel: rays.map(|_| ash::khr::acceleration_structure::Device::new(&instance, &device)),
+                accel_pool: accel::Pool::default(),
                 scratch_align: rays.unwrap_or(1),
                 surfaces: ash::khr::surface::Instance::new(&entry, &instance),
                 swapchains: ash::khr::swapchain::Device::new(&instance, &device),
@@ -1344,6 +1345,10 @@ impl Device {
     /// Chunks of upload memory made so far: lists reuse those the GPU is done with.
     pub fn upload_chunks_made(&self) -> u64 {
         self.inner.upload_chunks.load(Ordering::Relaxed)
+    }
+
+    pub fn accel_buffers_made(&self) -> u64 {
+        self.inner.accel_pool.made.load(Ordering::Relaxed)
     }
 
     /// Waits for everything submitted.

@@ -534,6 +534,8 @@ struct Inner {
     push: ash::khr::push_descriptor::Device,
     /// Ray tracing structures (None: the adapter has no ray queries).
     accel: Option<ash::khr::acceleration_structure::Device>,
+    /// Suballocated storage and scratch pages for BLAS/TLAS builds.
+    accel_pool: accel::Pool,
     /// What addresses of scratch memory of builds must be multiples of.
     scratch_align: u64,
     surfaces: ash::khr::surface::Instance,
@@ -902,6 +904,7 @@ impl Drop for Inner {
             if let Some(fb) = self.fallbacks.take() {
                 fb.destroy(&self.device, &self.allocator);
             }
+            self.accel_pool.destroy(&self.device, &self.allocator);
             self.device.destroy_semaphore(self.timeline, None);
             self.allocator.destroy(&self.device);
             self.device.destroy_device(None);

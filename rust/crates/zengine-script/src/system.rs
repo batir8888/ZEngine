@@ -1774,6 +1774,37 @@ impl ScriptSystem {
         unsafe { f(floats.as_ptr(), ints.as_ptr()) };
     }
 
+    /// Dispatches a UI Toolkit event via the binary `ManagedApi::uitk_event` hook when available.
+    /// Returns `Some(flags)` (bit 0 = stop propagation, bit 1 = prevent default) or `None` if unavailable.
+    pub fn dispatch_uitk_event(
+        &self,
+        data: &crate::interop::UitkEventData,
+        prev_json: Option<&str>,
+        new_json: Option<&str>,
+    ) -> Option<i32> {
+        if !self.ready() {
+            return Some(0);
+        }
+        let f = self.managed_api()?.uitk_event?;
+        let prev_c = prev_json.map(cstring);
+        let new_c = new_json.map(cstring);
+        let prev_ptr = prev_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let new_ptr = new_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        // SAFETY: managed entry point; `data` and optional NUL-terminated JSON strings live for the call.
+        Some(unsafe { f(data, prev_ptr, new_ptr) })
+    }
+
+    /// Invokes a UI Toolkit `ListView` callback via `ManagedApi::uitk_list_op` without JSON when available.
+    pub fn uitk_list_op(&self, op: i32, handle: u32, item: u32, index: i32, sel: &[i32]) -> Option<u32> {
+        if !self.ready() {
+            return Some(0);
+        }
+        let f = self.managed_api()?.uitk_list_op?;
+        let sel_ptr = if sel.is_empty() { std::ptr::null() } else { sel.as_ptr() };
+        // SAFETY: managed entry point; `sel` holds `sel.len()` elements.
+        Some(unsafe { f(op, handle, item, index, sel_ptr, sel.len() as i32) })
+    }
+
     /// Current field values of a live instance (`ScriptComponent::managed_handle`), for the play-mode inspector.
     pub fn live_fields(&self, handle: isize) -> Json {
         let empty = || Json::Object(Default::default());

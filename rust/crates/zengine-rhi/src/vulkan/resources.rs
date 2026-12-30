@@ -18,7 +18,7 @@ macro_rules! kept {
     };
 }
 
-kept!(TextureResource, ViewInner, BufferInner, PipelineInner, TimestampInner, AccelInner);
+kept!(TextureResource, ViewInner, BufferInner, PipelineInner, TimestampInner, AccelInner, accel::Lease);
 
 /// A texture's image and the state the recorded lists leave each subresource in.
 pub(super) struct TextureResource {
@@ -352,8 +352,8 @@ pub(super) struct AccelInner {
     pub(super) kept: AtomicU64,
     pub(super) inner: Arc<Inner>,
     pub(super) handle: vk::AccelerationStructureKHR,
-    pub(super) buffer: vk::Buffer,
-    pub(super) allocation: Allocation,
+    /// Suballocated storage range in [`accel::Pool`]; dropped after `destroy_acceleration_structure`.
+    pub(super) _storage: Arc<accel::Lease>,
     /// What instances of a top level structure point at.
     pub(super) address: u64,
     pub(super) id: u64,
@@ -363,14 +363,12 @@ pub(super) struct AccelInner {
 
 impl Drop for AccelInner {
     fn drop(&mut self) {
-        // SAFETY: lists keep the structures they build or bind until the GPU is done.
+        // SAFETY: lists keep the structures they build or bind until the GPU is done; `storage` drops afterward.
         unsafe {
             if let Some(accel) = &self.inner.accel {
                 accel.destroy_acceleration_structure(self.handle, None);
             }
-            self.inner.device.destroy_buffer(self.buffer, None);
         }
-        self.inner.allocator.free(&self.inner.device, &self.allocation);
     }
 }
 

@@ -386,6 +386,7 @@ struct Dead {
     textures: Vec<(u64, glow::Texture)>,
     buffers: Vec<(u64, glow::Buffer)>,
     programs: Vec<glow::Program>,
+    shaders: Vec<glow::Shader>,
     pipelines: Vec<u64>,
 }
 
@@ -431,6 +432,7 @@ struct Inner {
     float_linear: bool,
     anisotropy: bool,
     bias_clamp: bool,
+    parallel_compile: bool,
     compressed: [bool; 5],
     uniform_align: usize,
     /// `?glcheck` in the page's address: `getError` after every command a list plays, logged.
@@ -707,6 +709,9 @@ impl Inner {
                 }
                 gl.delete_program(*p);
             }
+            for s in &dead.shaders {
+                gl.delete_shader(*s);
+            }
         }
     }
 }
@@ -777,6 +782,7 @@ impl Device {
             let float_linear = has(c"OES_texture_float_linear");
             let anisotropy = has(c"EXT_texture_filter_anisotropic");
             let bias_clamp = has(c"EXT_polygon_offset_clamp");
+            let parallel_compile = has(c"KHR_parallel_shader_compile");
             has(c"EXT_float_blend");
             let compressed = [
                 has(c"WEBGL_compressed_texture_s3tc") && has(c"WEBGL_compressed_texture_s3tc_srgb"),
@@ -852,6 +858,7 @@ impl Device {
                 float_linear,
                 anisotropy,
                 bias_clamp,
+                parallel_compile,
                 compressed,
                 uniform_align,
                 check,
@@ -864,6 +871,23 @@ impl Device {
     /// Whether depth bias can be clamped (`EXT_polygon_offset_clamp`).
     pub fn bias_clamp(&self) -> bool {
         self.inner.bias_clamp
+    }
+
+    /// Whether `KHR_parallel_shader_compile` is enabled on this WebGL 2 context.
+    pub fn parallel_shader_compile(&self) -> bool {
+        self.inner.parallel_compile
+    }
+
+    /// Non-blocking check whether a pipeline's WebGL 2 program has finished background compilation/linking.
+    pub fn is_pipeline_ready(&self, p: &Pipeline) -> bool {
+        if p.inner.program.bindings.get().is_some() {
+            return true;
+        }
+        if !self.inner.parallel_compile {
+            return true;
+        }
+        // SAFETY: `COMPLETION_STATUS_KHR` is supported when `parallel_compile` is true and does not stall.
+        unsafe { self.inner.gl.is_program_complete(p.inner.program.raw) }
     }
 
     pub fn create_texture(&self, desc: &TextureDesc) -> Result<Texture, String> {
@@ -1066,9 +1090,10 @@ impl Device {
         Ok(Pipeline { inner: Arc::new(inner) })
     }
 
-    /// Compiles and links a program of the stages' GLSL (a depth-only pipeline gets an empty fragment stage), and
-    /// binds its blocks and samplers to their registers' binding points and units.
-    fn link(&self, ctx: &mut Ctx, vs: &[u8], ps: Option<&[u8]>) -> Result<Linked, String> {
+    /// Starts compiling and linking a program of the stages' GLSL (a depth-only pipeline gets an empty fragment stage)
+    /// without stalling on `LINK_STATUS` or uniform queries so `KHR_parallel_shader_compile` can compile multiple
+    /// programs in parallel. Status validation and binding lookup happen lazily on first draw ([`Linked::bindings`]).
+    fn link(&self, _ctx: &mut Ctx, vs: &[u8], ps: Option<&[u8]>) -> Result<Linked, String> {
         let gl = &self.inner.gl;
         let vs = GlslStage::from_bytes(vs)?;
         let ps = match ps {
@@ -1080,63 +1105,50 @@ impl Device {
                 samplers: Vec::new(),
             },
         };
+        let outputs = fragment_outputs(&ps.glsl);
         // SAFETY: plain calls on the current context with objects made here.
         unsafe {
             let program = gl.create_program().map_err(|e| format!("WebGL 2: {e}"))?;
-            let mut shaders = Vec::new();
-            for (stage, kind) in [(&vs, glow::VERTEX_SHADER), (&ps, glow::FRAGMENT_SHADER)] {
-                let s = gl.create_shader(kind).map_err(|e| format!("WebGL 2: {e}"))?;
-                gl.shader_source(s, &stage.glsl);
-                gl.compile_shader(s);
-                gl.attach_shader(program, s);
-                shaders.push((s, &stage.entry));
-            }
-            gl.link_program(program);
-            let linked = gl.get_program_link_status(program);
-            let mut log = String::new();
-            for (s, entry) in shaders {
-                if !gl.get_shader_compile_status(s) {
-                    log += &format!("{entry}: {}\n", gl.get_shader_info_log(s).trim());
-                }
-                gl.detach_shader(program, s);
-                gl.delete_shader(s);
-            }
-            if !linked {
-                let link = gl.get_program_info_log(program);
-                gl.delete_program(program);
-                return Err(format!("WebGL 2: {} + {} do not link: {log}{}", vs.entry, ps.entry, link.trim()));
-            }
-            gl.use_program(Some(program));
-            ctx.bound.program = Some(program);
-            let mut blocks: Vec<(u32, i32)> = Vec::new();
-            for b in vs.blocks.iter().chain(&ps.blocks) {
-                let Some(index) = gl.get_uniform_block_index(program, &b.name) else { continue };
-                gl.uniform_block_binding(program, index, b.register);
-                let size = gl.get_active_uniform_block_parameter_i32(program, index, glow::UNIFORM_BLOCK_DATA_SIZE);
-                match blocks.iter_mut().find(|x| x.0 == b.register) {
-                    Some(x) => x.1 = x.1.max(size),
-                    None => blocks.push((b.register, size)),
-                }
-            }
-            let mut units = Vec::new();
-            for s in vs.samplers.iter().chain(&ps.samplers) {
-                let Some(location) = gl.get_uniform_location(program, &s.name) else { continue };
-                if units.len() == UNITS {
+            let vs_shader = match gl.create_shader(glow::VERTEX_SHADER) {
+                Ok(s) => s,
+                Err(e) => {
                     gl.delete_program(program);
-                    return Err(format!("WebGL 2: {} + {} sample more than {UNITS} textures", vs.entry, ps.entry));
+                    return Err(format!("WebGL 2: {e}"));
                 }
-                gl.uniform_1_i32(Some(&location), units.len() as i32);
-                units.push(Unit { texture: s.texture, sampler: s.sampler, dim: s.dim, kind: s.kind });
-            }
-            let first_instance = gl.get_uniform_location(program, crate::glsl::FIRST_INSTANCE);
+            };
+            let ps_shader = match gl.create_shader(glow::FRAGMENT_SHADER) {
+                Ok(s) => s,
+                Err(e) => {
+                    gl.delete_shader(vs_shader);
+                    gl.delete_program(program);
+                    return Err(format!("WebGL 2: {e}"));
+                }
+            };
+            gl.shader_source(vs_shader, &vs.glsl);
+            gl.compile_shader(vs_shader);
+            gl.attach_shader(program, vs_shader);
+            gl.shader_source(ps_shader, &ps.glsl);
+            gl.compile_shader(ps_shader);
+            gl.attach_shader(program, ps_shader);
+            gl.link_program(program);
+            let mut blocks = vs.blocks;
+            blocks.extend(ps.blocks);
+            let mut samplers = vs.samplers;
+            samplers.extend(ps.samplers);
             Ok(Linked {
                 inner: self.inner.clone(),
                 raw: program,
-                blocks,
-                units,
-                first_instance,
+                outputs,
                 instance_value: AtomicU32::new(0),
-                outputs: fragment_outputs(&ps.glsl),
+                pending: Mutex::new(Some(PendingLink {
+                    vs_shader,
+                    ps_shader,
+                    vs_entry: vs.entry,
+                    ps_entry: ps.entry,
+                    blocks,
+                    samplers,
+                })),
+                bindings: std::sync::OnceLock::new(),
             })
         }
     }
@@ -1496,17 +1508,100 @@ struct Unit {
     kind: SamplerKind,
 }
 
-/// A linked program, with its uniform blocks (constant buffer register and size) and texture units.
-struct Linked {
-    inner: Arc<Inner>,
-    raw: glow::Program,
+/// Uniform blocks, texture units and `first_instance` location resolved after a program finishes linking.
+struct LinkedBindings {
     blocks: Vec<(u32, i32)>,
     units: Vec<Unit>,
     /// `naga_vs_first_instance`, and the value it has.
     first_instance: Option<glow::UniformLocation>,
+}
+
+/// Shader handles and reflection metadata retained until the program's first draw finalizes linking.
+struct PendingLink {
+    vs_shader: glow::Shader,
+    ps_shader: glow::Shader,
+    vs_entry: String,
+    ps_entry: String,
+    blocks: Vec<crate::glsl::Block>,
+    samplers: Vec<crate::glsl::Sampler>,
+}
+
+/// A program whose compilation/linking starts asynchronously in [`Device::link`] and finalizes lazily on first draw.
+struct Linked {
+    inner: Arc<Inner>,
+    raw: glow::Program,
     /// The colour outputs of the pixel stage (a bit per location).
     outputs: u32,
     instance_value: AtomicU32,
+    pending: Mutex<Option<PendingLink>>,
+    bindings: std::sync::OnceLock<Result<LinkedBindings, String>>,
+}
+
+impl Linked {
+    fn bindings(&self, ctx: &mut Ctx) -> Result<&LinkedBindings, String> {
+        if let Some(res) = self.bindings.get() {
+            return res.as_ref().map_err(Clone::clone);
+        }
+        self.bindings.get_or_init(|| self.finalize(ctx)).as_ref().map_err(Clone::clone)
+    }
+
+    fn finalize(&self, ctx: &mut Ctx) -> Result<LinkedBindings, String> {
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| "WebGL 2: program already finalized".to_owned())?;
+        let gl = &self.inner.gl;
+        let program = self.raw;
+        // SAFETY: plain calls on the current context with live shader/program handles owned by `self`.
+        unsafe {
+            let linked = gl.get_program_link_status(program);
+            let mut log = String::new();
+            for (s, entry) in [(pending.vs_shader, &pending.vs_entry), (pending.ps_shader, &pending.ps_entry)] {
+                if !linked && !gl.get_shader_compile_status(s) {
+                    log += &format!("{entry}: {}\n", gl.get_shader_info_log(s).trim());
+                }
+                gl.detach_shader(program, s);
+                gl.delete_shader(s);
+            }
+            if !linked {
+                let link = gl.get_program_info_log(program);
+                return Err(format!(
+                    "WebGL 2: {} + {} do not link: {log}{}",
+                    pending.vs_entry,
+                    pending.ps_entry,
+                    link.trim()
+                ));
+            }
+            gl.use_program(Some(program));
+            ctx.bound.program = Some(program);
+            let mut blocks: Vec<(u32, i32)> = Vec::new();
+            for b in &pending.blocks {
+                let Some(index) = gl.get_uniform_block_index(program, &b.name) else { continue };
+                gl.uniform_block_binding(program, index, b.register);
+                let size = gl.get_active_uniform_block_parameter_i32(program, index, glow::UNIFORM_BLOCK_DATA_SIZE);
+                match blocks.iter_mut().find(|x| x.0 == b.register) {
+                    Some(x) => x.1 = x.1.max(size),
+                    None => blocks.push((b.register, size)),
+                }
+            }
+            let mut units = Vec::new();
+            for s in &pending.samplers {
+                let Some(location) = gl.get_uniform_location(program, &s.name) else { continue };
+                if units.len() == UNITS {
+                    return Err(format!(
+                        "WebGL 2: {} + {} sample more than {UNITS} textures",
+                        pending.vs_entry, pending.ps_entry
+                    ));
+                }
+                gl.uniform_1_i32(Some(&location), units.len() as i32);
+                units.push(Unit { texture: s.texture, sampler: s.sampler, dim: s.dim, kind: s.kind });
+            }
+            let first_instance = gl.get_uniform_location(program, crate::glsl::FIRST_INSTANCE);
+            Ok(LinkedBindings { blocks, units, first_instance })
+        }
+    }
 }
 
 /// The locations of a GLSL pixel stage's outputs (`layout(location = N) out`), a bit each.
@@ -1523,7 +1618,12 @@ fn fragment_outputs(glsl: &str) -> u32 {
 
 impl Drop for Linked {
     fn drop(&mut self) {
-        self.inner.dead.lock().unwrap_or_else(|e| e.into_inner()).programs.push(self.raw);
+        let mut dead = self.inner.dead.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pending) = self.pending.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            dead.shaders.push(pending.vs_shader);
+            dead.shaders.push(pending.ps_shader);
+        }
+        dead.programs.push(self.raw);
     }
 }
 
@@ -2402,6 +2502,7 @@ impl<'a> Player<'a> {
         let i = self.i;
         let gl = &i.gl;
         let linked = &p.program;
+        let bindings = linked.bindings(self.ctx)?;
         i.draw_buffers(self.ctx, fb, self.state.colors.len(), linked.outputs);
         // SAFETY: plain state calls on the current context with objects the list keeps alive.
         unsafe {
@@ -2409,7 +2510,7 @@ impl<'a> Player<'a> {
                 gl.use_program(Some(linked.raw));
                 self.ctx.bound.program = Some(linked.raw);
             }
-            if let Some(loc) = &linked.first_instance
+            if let Some(loc) = &bindings.first_instance
                 && linked.instance_value.swap(first_instance, Ordering::Relaxed) != first_instance
             {
                 gl.uniform_1_u32(Some(loc), first_instance);
@@ -2430,8 +2531,8 @@ impl<'a> Player<'a> {
                 gl.scissor(x, y, w, h);
                 b.scissor = Some(self.state.scissor);
             }
-            self.blocks(linked);
-            self.units(linked);
+            self.blocks(bindings);
+            self.units(bindings);
             // Use a cached VAO for static buffer draws with base_vertex == 0 && first_instance == 0 (backlog G-13.4).
             let cached_vao = base_vertex == 0
                 && first_instance == 0
@@ -2569,7 +2670,7 @@ impl<'a> Player<'a> {
     }
 
     /// Binds the uniform blocks of the program: each register's constants, or zeroes.
-    fn blocks(&mut self, linked: &Linked) {
+    fn blocks(&mut self, linked: &LinkedBindings) {
         let gl = &self.i.gl;
         for &(register, size) in &linked.blocks {
             let want = match &self.state.constants[register as usize] {
@@ -2588,7 +2689,7 @@ impl<'a> Player<'a> {
 
     /// Fills the program's texture units: the view of each sampler's texture register (a blank one where there is
     /// none of the sampler's kind, or where the view is also drawn into) and the sampler object for it.
-    fn units(&mut self, linked: &Linked) {
+    fn units(&mut self, linked: &LinkedBindings) {
         let i = self.i;
         let gl = &i.gl;
         let colors = self.state.colors;

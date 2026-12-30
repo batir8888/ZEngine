@@ -159,6 +159,8 @@ pub const COPY_WRITE_BUFFER: u32 = 0x8F37;
 pub const SYNC_STATUS: u32 = 0x9114;
 pub const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
 pub const SIGNALED: u32 = 0x9119;
+/// `KHR_parallel_shader_compile` non-blocking completion query for shaders and programs.
+pub const COMPLETION_STATUS_KHR: u32 = 0x91B1;
 const INVALID_INDEX: u32 = 0xFFFF_FFFF;
 
 // ------------------------------------------------------------------ strongly typed GL handles
@@ -643,6 +645,11 @@ impl Context {
     pub unsafe fn get_program_link_status(&self, program: Program) -> bool {
         let mut status = 0;
         unsafe { glGetProgramiv(program.0.get(), LINK_STATUS, &mut status) };
+        status != 0
+    }
+    pub unsafe fn is_program_complete(&self, program: Program) -> bool {
+        let mut status = 0;
+        unsafe { glGetProgramiv(program.0.get(), COMPLETION_STATUS_KHR, &mut status) };
         status != 0
     }
     pub unsafe fn get_shader_compile_status(&self, shader: Shader) -> bool {

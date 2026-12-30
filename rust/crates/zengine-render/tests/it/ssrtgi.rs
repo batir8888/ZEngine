@@ -446,3 +446,52 @@ fn what_moved_away_leaves_no_trail() {
     assert!(was < open - 20.0, "the cube was there: {was} against the open {open}");
     assert!((now - open).abs() < 10.0, "its place shows {now}, the open floor {open}");
 }
+
+#[test]
+#[ignore = "GPU timing probe, run without other GPU workloads"]
+fn restir_hd_times() {
+    let Some(mut r) = renderer() else { return };
+    if !r.ray_tracing() {
+        eprintln!("skipped: no hardware ray tracing");
+        return;
+    }
+    let mut db = database();
+    let mut scene = dark_scene(Color::rgba(0.08, 0.09, 0.11, 1.0));
+    object(&mut scene, "builtin:Plane", "test:white", Vec3::ZERO, Vec3::new(4.0, 1.0, 4.0));
+    object(&mut scene, "builtin:Cube", "test:glow", Vec3::new(0.0, 1.0, 2.5), Vec3::new(5.0, 2.0, 0.2));
+    for i in 0..8 {
+        let a = i as f32 * 0.785;
+        object(
+            &mut scene,
+            "builtin:Cube",
+            "test:white",
+            Vec3::new(a.cos() * 2.5, 0.5, a.sin() * 2.5),
+            Vec3::new(0.7, 0.7, 0.7),
+        );
+    }
+    for (w, h) in [(1280u32, 720u32), (1920, 1080)] {
+        let mut vp = view();
+        vp.proj = Mat4::perspective_fov_lh(50.0 * DEG2RAD, w as f32 / h as f32, 0.1, 100.0);
+        vp.config.renderer_kind = zengine_render::PipelineRendererKind::Deferred;
+        vp.config.near_gi = zengine_render::NearGi::RtxHigh;
+        vp.auto_lighting = true;
+        vp.gi_view = 1;
+        vp.history = 1;
+        let mut rt = r.create_render_target(w, h);
+        for _ in 0..16 {
+            r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+        }
+        let mut restir_ms = Vec::new();
+        for _ in 0..48 {
+            r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+            let timings = r.collect_gpu_timings(true);
+            if let Some((_, ms)) = timings.iter().find(|(name, _)| *name == "GPU.Post.ReSTIR") {
+                restir_ms.push(*ms);
+            }
+        }
+        restir_ms.sort_by(f64::total_cmp);
+        let med = restir_ms.get(restir_ms.len() / 2).copied().unwrap_or(0.0);
+        let avg = if restir_ms.is_empty() { 0.0 } else { restir_ms.iter().sum::<f64>() / restir_ms.len() as f64 };
+        println!("ReSTIR {w}x{h}: median={med:.3} ms, avg={avg:.3} ms (n={})", restir_ms.len());
+    }
+}

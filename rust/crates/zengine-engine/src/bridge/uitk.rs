@@ -102,6 +102,10 @@ fn event_name(ty: EventType) -> &'static str {
     EVENTS.iter().find(|(_, t)| *t == ty).map_or("", |(n, _)| n)
 }
 
+fn event_index(ty: EventType) -> i32 {
+    EVENTS.iter().position(|(_, t)| *t == ty).map_or(-1, |i| i as i32)
+}
+
 /// ZEngine.KeyCode values (Win32 virtual keys).
 fn key_code(k: Key) -> i32 {
     match k {
@@ -163,29 +167,82 @@ fn hook_event(el: Element, ty: EventType, trickle: bool) {
         return;
     }
     let handle = el.handle();
+    let ev_idx = event_index(ty);
     let id = el.register_callback_ex(ty, trickle, move |ev: &mut Event| {
         let Some(engine) = Engine::current() else { return };
         let scripts = engine.scripts();
         if !scripts.ready() {
             return;
         }
-        let mut j = json!({
-            "cmd": "uitkEvent", "h": handle, "type": event_name(ty), "target": ev.target.map_or(0, |t| t.handle()),
-            "phase": ev.phase, "pos": [ev.position.x, ev.position.y], "local": [ev.local_position.x, ev.local_position.y],
-            "delta": [ev.delta.x, ev.delta.y], "button": ev.button, "clicks": ev.click_count, "mods": ev.modifiers,
-            "key": key_code(ev.key), "char": ev.character, "trickle": trickle,
-        });
-        if ty == EventType::Change {
-            j["prev"] = ev.previous_value.clone();
-            j["new"] = ev.new_value.clone();
+        let _outer = zengine_platform::profile!("Scripts.UIToolkit");
+        let (data, prev_str, new_str) = {
+            let _marshal = zengine_platform::profile!("Scripts.UIToolkit.Marshal");
+            let rect = if ty == EventType::GeometryChanged
+                && let Some(t) = ev.target
+            {
+                let r = t.layout();
+                [r.x, r.y, r.w, r.h]
+            } else {
+                [0.0; 4]
+            };
+            let data = zengine_script::interop::UitkEventData {
+                handle,
+                target: ev.target.map_or(0, |t| t.handle()),
+                event_type: ev_idx,
+                phase: ev.phase,
+                button: ev.button,
+                clicks: ev.click_count,
+                mods: ev.modifiers as i32,
+                key: key_code(ev.key),
+                character: ev.character,
+                trickle: i32::from(trickle),
+                pos: [ev.position.x, ev.position.y],
+                local: [ev.local_position.x, ev.local_position.y],
+                delta: [ev.delta.x, ev.delta.y],
+                rect,
+            };
+            let (prev_str, new_str) = if ty == EventType::Change {
+                (Some(ev.previous_value.to_string()), Some(ev.new_value.to_string()))
+            } else {
+                (None, None)
+            };
+            (data, prev_str, new_str)
+        };
+        let fast = {
+            let _handler = zengine_platform::profile!("Scripts.UIToolkit.Handler");
+            scripts.dispatch_uitk_event(&data, prev_str.as_deref(), new_str.as_deref())
+        };
+        if let Some(flags) = fast {
+            if (flags & 1) != 0 {
+                ev.stop_propagation();
+            }
+            if (flags & 2) != 0 {
+                ev.prevent_default();
+            }
+            return;
         }
-        if ty == EventType::GeometryChanged
-            && let Some(t) = ev.target
-        {
-            j["rect"] = rect_json(t.layout());
-        }
+        // Fallback for older managed assemblies without `ManagedApi::uitk_event`.
+        let j = {
+            let _marshal = zengine_platform::profile!("Scripts.UIToolkit.Marshal");
+            let mut j = json!({
+                "cmd": "uitkEvent", "h": handle, "type": event_name(ty), "target": ev.target.map_or(0, |t| t.handle()),
+                "phase": ev.phase, "pos": [ev.position.x, ev.position.y], "local": [ev.local_position.x, ev.local_position.y],
+                "delta": [ev.delta.x, ev.delta.y], "button": ev.button, "clicks": ev.click_count, "mods": ev.modifiers,
+                "key": key_code(ev.key), "char": ev.character, "trickle": trickle,
+            });
+            if ty == EventType::Change {
+                j["prev"] = ev.previous_value.clone();
+                j["new"] = ev.new_value.clone();
+            }
+            if ty == EventType::GeometryChanged
+                && let Some(t) = ev.target
+            {
+                j["rect"] = rect_json(t.layout());
+            }
+            j
+        };
         let r = {
-            let _callback = zengine_platform::profile!("Scripts.UIToolkit");
+            let _handler = zengine_platform::profile!("Scripts.UIToolkit.Handler");
             scripts.call(&j)
         };
         if r.get("stop").and_then(Json::as_bool) == Some(true) {
@@ -237,18 +294,25 @@ fn script_list_view(lv: zengine_ui::uitk::Handle<ListView>) {
     let h = lv.handle();
     let call = |j: Json| Engine::current().map_or(Json::Null, |e| e.scripts().call(&j));
     lv.set_make_item(move || {
-        let r = call(json!({"cmd": "uitkMakeItem", "h": h}));
-        let item = r.get("e").and_then(Json::as_u64).unwrap_or(0) as u32;
+        let item = Engine::current().and_then(|e| e.scripts().uitk_list_op(0, h, 0, 0, &[])).unwrap_or_else(|| {
+            call(json!({"cmd": "uitkMakeItem", "h": h})).get("e").and_then(Json::as_u64).unwrap_or(0) as u32
+        });
         take(item).unwrap_or_else(|| Label::new("").upcast())
     });
     lv.set_bind_item(move |item: Element, index: i32| {
-        call(json!({"cmd": "uitkBindItem", "h": h, "e": item.handle(), "i": index}));
+        if Engine::current().and_then(|e| e.scripts().uitk_list_op(1, h, item.handle(), index, &[])).is_none() {
+            call(json!({"cmd": "uitkBindItem", "h": h, "e": item.handle(), "i": index}));
+        }
     });
     lv.set_on_selection_changed(move |sel: &[i32]| {
-        call(json!({"cmd": "uitkSelection", "h": h, "sel": sel, "chosen": false}));
+        if Engine::current().and_then(|e| e.scripts().uitk_list_op(2, h, 0, 0, sel)).is_none() {
+            call(json!({"cmd": "uitkSelection", "h": h, "sel": sel, "chosen": false}));
+        }
     });
     lv.set_on_items_chosen(move |sel: &[i32]| {
-        call(json!({"cmd": "uitkSelection", "h": h, "sel": sel, "chosen": true}));
+        if Engine::current().and_then(|e| e.scripts().uitk_list_op(3, h, 0, 0, sel)).is_none() {
+            call(json!({"cmd": "uitkSelection", "h": h, "sel": sel, "chosen": true}));
+        }
     });
     lv.rebuild();
 }

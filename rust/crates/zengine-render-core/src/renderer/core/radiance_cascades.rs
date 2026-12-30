@@ -78,6 +78,9 @@ struct Rc2dPipelines<B: RenderBackend> {
 
 impl<B: RenderBackend> Rc2dPipelines<B> {
     fn new(device: &B::Device) -> Result<Self, String> {
+        #[cfg(not(target_os = "emscripten"))]
+        let defines: Vec<String> =
+            if device.compact_storage() { vec!["ZENGINE_RC2D_COMPACT=1".to_owned()] } else { Vec::new() };
         let compile = |entry: &str| -> Result<B::Pipeline, String> {
             #[cfg(target_os = "emscripten")]
             let (code, _) = B::compile_stage_hashed(
@@ -87,7 +90,7 @@ impl<B: RenderBackend> Rc2dPipelines<B> {
                 &[],
             )?;
             #[cfg(not(target_os = "emscripten"))]
-            let (code, _) = B::compile_stage(rc2d_kernel_source(), entry, Stage::Compute, &[])?;
+            let (code, _) = B::compile_stage(rc2d_kernel_source(), entry, Stage::Compute, &defines)?;
             device.create_compute_pipeline(&code)
         };
         Ok(Self {
@@ -114,21 +117,25 @@ struct Rc2dTargets<B: RenderBackend> {
 
 impl<B: RenderBackend> Rc2dTargets<B> {
     fn new(device: &B::Device, gw: u32, gh: u32) -> Result<Self, String> {
-        let make = |w: u32, h: u32| -> Result<Arc<B::View>, String> {
-            let desc = TextureDesc::d2(w, h, Format::Rgba16Float, Usage::SAMPLED | Usage::STORAGE);
+        let compact = device.compact_storage();
+        let make = |w: u32, h: u32, fmt: Format| -> Result<Arc<B::View>, String> {
+            let desc = TextureDesc::d2(w, h, fmt, Usage::SAMPLED | Usage::STORAGE);
             let tex = device.create_texture(&desc)?;
             Ok(Arc::new(device.create_view(&tex, &whole(&desc))?))
         };
-        let gi_view = View::own(make(gw, gh)?);
+        let emit_fmt = if compact { Format::R11G11B10Float } else { Format::Rgba16Float };
+        let jfa_fmt = if compact { Format::Rg16Float } else { Format::Rgba16Float };
+        let sdf_fmt = if compact { Format::R16Float } else { Format::Rgba16Float };
+        let gi_view = View::own(make(gw, gh, Format::Rgba16Float)?);
         Ok(Self {
             gw,
             gh,
-            emit: make(gw, gh)?,
-            jfa_a: make(gw, gh)?,
-            jfa_b: make(gw, gh)?,
-            sdf: make(gw, gh)?,
-            rc_a: make(gw * 2, gh * 2)?,
-            rc_b: make(gw * 2, gh * 2)?,
+            emit: make(gw, gh, emit_fmt)?,
+            jfa_a: make(gw, gh, jfa_fmt)?,
+            jfa_b: make(gw, gh, jfa_fmt)?,
+            sdf: make(gw, gh, sdf_fmt)?,
+            rc_a: make(gw * 2, gh * 2, Format::Rgba16Float)?,
+            rc_b: make(gw * 2, gh * 2, Format::Rgba16Float)?,
             gi_out: gi_view,
         })
     }
@@ -301,8 +308,9 @@ impl<B: RenderBackend> RadianceCascades2d<B> {
 
         list.set_samplers(&[sampler])?;
 
-        // 1. Seed emission & occluders
+        // 1. Seed emission (and initial JFA buffer when occluders changed)
         list.set_pipeline(&pipes.seed);
+        p.misc[2] = u32::from(rebuild);
         list.set_constants(0, bytemuck::bytes_of(&p))?;
         let seed_srvs: [OwnBind<'_, B>; 7] = [
             Bind::None,
@@ -314,21 +322,15 @@ impl<B: RenderBackend> RadianceCascades2d<B> {
             Bind::None,
         ];
         list.set_resources(&seed_srvs)?;
-        list.set_storage(&[Bind::Texture(&tgt.emit)])?;
+        list.set_storage(&[Bind::None, Bind::Texture(&tgt.emit), Bind::Texture(&tgt.jfa_a)])?;
         list.dispatch(gx, gy, 1);
 
         if rebuild {
-            // 2. Jump Flooding (seed copy step=0, then halving steps down to 1)
+            // 2. Jump Flooding (halving steps down to 1, bounded by the coarsest cascade's ray reach)
             list.set_pipeline(&pipes.jfa);
-            p.misc[2] = 0;
-            list.set_constants(0, bytemuck::bytes_of(&p))?;
-            let jfa_seed_srvs: [OwnBind<'_, B>; 7] =
-                [Bind::Texture(&tgt.emit), Bind::None, Bind::None, Bind::None, Bind::None, Bind::None, Bind::None];
-            list.set_resources(&jfa_seed_srvs)?;
-            list.set_storage(&[Bind::Texture(&tgt.jfa_a)])?;
-            list.dispatch(gx, gy, 1);
-
-            let mut step = gw.max(gh).next_power_of_two() / 2;
+            let max_reach = (BASE_INTERVAL_PX as u32 * ((1u32 << (2 * cascades)) - 1) / 3 + 2).min(gw.max(gh));
+            let grid_step = gw.max(gh).next_power_of_two() / 2;
+            let mut step = max_reach.div_ceil(2).next_power_of_two().min(grid_step).max(1);
             let mut src_is_a = true;
             while step >= 1 {
                 p.misc[2] = step;
@@ -337,7 +339,7 @@ impl<B: RenderBackend> RadianceCascades2d<B> {
                 let srvs: [OwnBind<'_, B>; 7] =
                     [Bind::None, Bind::None, Bind::None, Bind::None, Bind::Texture(src), Bind::None, Bind::None];
                 list.set_resources(&srvs)?;
-                list.set_storage(&[Bind::Texture(dst)])?;
+                list.set_storage(&[Bind::None, Bind::None, Bind::Texture(dst)])?;
                 list.dispatch(gx, gy, 1);
                 src_is_a.toggle();
                 step /= 2;
@@ -350,7 +352,7 @@ impl<B: RenderBackend> RadianceCascades2d<B> {
             let sdf_srvs: [OwnBind<'_, B>; 7] =
                 [Bind::None, Bind::None, Bind::None, Bind::None, Bind::Texture(jfa_final), Bind::None, Bind::None];
             list.set_resources(&sdf_srvs)?;
-            list.set_storage(&[Bind::Texture(&tgt.sdf)])?;
+            list.set_storage(&[Bind::None, Bind::None, Bind::None, Bind::Texture(&tgt.sdf)])?;
             list.dispatch(gx, gy, 1);
 
             self.occluders.rect = ortho;
@@ -441,11 +443,13 @@ mod tests {
     fn rc2d_kernels_compile_d3d12_and_vulkan() {
         use crate::renderer::backend::{D3d12, Vulkan};
         let src = rc2d_kernel_source();
-        for entry in ["CSRc2dSeed", "CSRc2dJfa", "CSRc2dSdf", "CSRc2dCascade", "CSRc2dResolve"] {
-            <D3d12 as RenderBackend>::compile_stage(src, entry, Stage::Compute, &[])
-                .unwrap_or_else(|e| panic!("D3D12 {entry}: {e}"));
-            <Vulkan as RenderBackend>::compile_stage(src, entry, Stage::Compute, &[])
-                .unwrap_or_else(|e| panic!("Vulkan {entry}: {e}"));
+        for defines in [&[][..], &["ZENGINE_RC2D_COMPACT=1".to_owned()][..]] {
+            for entry in ["CSRc2dSeed", "CSRc2dJfa", "CSRc2dSdf", "CSRc2dCascade", "CSRc2dResolve"] {
+                <D3d12 as RenderBackend>::compile_stage(src, entry, Stage::Compute, defines)
+                    .unwrap_or_else(|e| panic!("D3D12 {entry} ({defines:?}): {e}"));
+                <Vulkan as RenderBackend>::compile_stage(src, entry, Stage::Compute, defines)
+                    .unwrap_or_else(|e| panic!("Vulkan {entry} ({defines:?}): {e}"));
+            }
         }
     }
 

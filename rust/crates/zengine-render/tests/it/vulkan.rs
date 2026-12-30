@@ -1243,6 +1243,7 @@ float4 ps(Varyings v) : SV_Target {
     list.set_target(&target);
     let second = list.build_tlas(&[(&blas, transform(-2.), 89, 255), (&blas, transform(2.), 151, 255)]).unwrap();
     assert_eq!(device.upload_chunks_made(), 1);
+    assert_eq!(device.accel_buffers_made(), 2, "BLAS and TLAS share pooled result and scratch pages");
     list.set_pipeline(&graphics);
     list.set_resources(&[Bind::Accel(&second)]).unwrap();
     list.draw(3, 1);
@@ -1251,5 +1252,55 @@ float4 ps(Varyings v) : SV_Target {
 
     assert_eq!(device.read_buffer(&readback).unwrap(), u32s(&[31, 0, 65]));
     assert_eq!(device.read_back(&target).unwrap(), [89, 0, 151, 255]);
+    quiet(&device);
+}
+
+#[test]
+fn acceleration_builds_suballocate_and_reuse_pages() {
+    let Some(device) = device() else { return };
+    if !device.ray_queries() {
+        crate::common::skip_or_fail("Vulkan adapter has no inline ray queries");
+        return;
+    }
+    const TRACE: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<uint> hits : register(u0);
+[numthreads(1, 1, 1)]
+void cs() {
+    RayDesc ray;
+    ray.Origin = float3(0, 0, 0);
+    ray.Direction = float3(0, 0, 1);
+    ray.TMin = 0.0;
+    ray.TMax = 32.0;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray);
+    while (q.Proceed()) {}
+    hits[0] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? q.CommittedInstanceID() : 0u;
+}
+"#;
+    let code = spirv_bytes(&dxc::compile_ray_query_stage(TRACE, "cs", Stage::Compute, &[]).unwrap());
+    let compute = device.create_compute_pipeline(&code).unwrap();
+    let hits = device.create_buffer(4, BufferUsage::STORAGE).unwrap();
+    let readback = device.create_buffer(4, BufferUsage::MAP_READ).unwrap();
+    let positions = [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]];
+    let transform = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 5.];
+
+    for round in 1u32..=24 {
+        let mut list = device.command_list().unwrap();
+        let blas = list.build_blas(&positions, &[0, 1, 2]).unwrap();
+        let tlas = list.build_tlas(&[(&blas, transform, round * 7, 255)]).unwrap();
+        list.set_pipeline(&compute);
+        list.set_resources(&[Bind::Accel(&tlas)]).unwrap();
+        list.set_storage(&[Bind::Buffer(&hits, BufferRange { offset: 0, size: 4, stride: 4 })]).unwrap();
+        list.dispatch(1, 1, 1);
+        list.copy_buffer(&hits, 0, &readback, 0, 4);
+        device.submit(list).unwrap();
+        assert_eq!(device.read_buffer(&readback).unwrap(), u32s(&[round * 7]));
+    }
+    assert_eq!(
+        device.accel_buffers_made(),
+        2,
+        "24 BLAS+TLAS rebuilds should reuse the initial result and scratch pages"
+    );
     quiet(&device);
 }

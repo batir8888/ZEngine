@@ -165,7 +165,102 @@ namespace ZEngine.UIElements
             return r is T ok ? ok : default!;
         }
 
-        // ---- events from native code (Lifecycle.Call "uitkEvent")
+        // Event names matching `EVENTS` in `zengine-engine/src/bridge/uitk.rs` (index = UitkEventData.EventType).
+        internal static readonly string[] EventNames =
+        {
+            "PointerDown", "PointerUp", "PointerMove", "PointerEnter", "PointerLeave",
+            "Click", "Wheel", "KeyDown", "KeyUp", "TextInput",
+            "FocusIn", "FocusOut", "Change", "AttachToPanel", "DetachFromPanel",
+            "GeometryChanged", "ContextClick", "Submit", "DragUpdated", "DragPerform",
+        };
+
+        internal static int EventTypeId(string name)
+        {
+            for (int i = 0; i < EventNames.Length; i++)
+                if (EventNames[i] == name) return i;
+            return -1;
+        }
+
+        // ---- events from native code (binary ManagedApi.UitkEvent; no JSON for non-Change events)
+        internal static unsafe int DispatchEventFast(in UitkEventData data, byte* prevJson, byte* newJson)
+        {
+            if (!s_wrappers.TryGetValue(data.Handle, out var el)) return 0;
+            bool trickleHook = data.Trickle != 0;
+            int eventType = data.EventType;
+            var callbacks = el.RawCallbacks;
+            int count = callbacks.Count;
+            if (count == 0) return 0;
+
+            bool stop = false, prevent = false;
+            VisualElement? target = null;
+            bool targetResolved = false;
+
+            // Fast path for the common single-callback element (zero snapshot allocation).
+            if (count == 1)
+            {
+                var reg = callbacks[0];
+                if (reg.nativeTypeId == eventType && reg.trickle == trickleHook)
+                {
+                    EventBase evt = reg.create();
+                    evt.ReadFast(in data, prevJson, newJson);
+                    evt.target = Wrap(data.Target);
+                    evt.currentTarget = el;
+                    evt.propagationPhase = (PropagationPhase)data.Phase;
+                    reg.invoke(evt);
+                    stop = evt.isPropagationStopped;
+                    prevent = evt.isDefaultPrevented;
+                }
+                return (stop ? 1 : 0) | (prevent ? 2 : 0);
+            }
+
+            // Snapshot matching registrations so handlers can safely add/remove callbacks.
+            var snapshot = el.MatchRegistrations(eventType, trickleHook);
+            if (snapshot == null) return 0;
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                var reg = snapshot[i];
+                EventBase evt = reg.create();
+                evt.ReadFast(in data, prevJson, newJson);
+                if (!targetResolved) { target = Wrap(data.Target); targetResolved = true; }
+                evt.target = target;
+                evt.currentTarget = el;
+                evt.propagationPhase = (PropagationPhase)data.Phase;
+                reg.invoke(evt);
+                stop |= evt.isPropagationStopped;
+                prevent |= evt.isDefaultPrevented;
+                if (evt.isImmediatePropagationStopped) break;
+            }
+            return (stop ? 1 : 0) | (prevent ? 2 : 0);
+        }
+
+        internal static unsafe uint ListOpFast(int op, uint handle, uint itemHandle, int index, int* sel, int selLen)
+        {
+            if (Wrap(handle) is not ListView lv) return 0;
+            switch (op)
+            {
+                case 0: // makeItem
+                    if (lv.makeItem == null) return 0;
+                    return lv.makeItem().handle;
+                case 1: // bindItem
+                    if (lv.bindItem != null && Wrap(itemHandle) is { } item)
+                        lv.bindItem(item, index);
+                    return 0;
+                case 2: // selectionChanged
+                case 3: // itemsChosen
+                {
+                    var list = new List<int>(selLen > 0 ? selLen : 0);
+                    if (sel != null)
+                        for (int i = 0; i < selLen; i++) list.Add(sel[i]);
+                    if (op == 3) lv.RaiseChosen(list);
+                    else lv.RaiseSelection(list);
+                    return 0;
+                }
+                default:
+                    return 0;
+            }
+        }
+
+        // ---- legacy JSON events from native code (Lifecycle.Call "uitkEvent")
         internal static string DispatchEvent(JsonElement root)
         {
             uint h = root.GetProperty("h").GetUInt32();
@@ -243,6 +338,7 @@ namespace ZEngine.UIElements
         public void StopImmediatePropagation() { isPropagationStopped = true; isImmediatePropagationStopped = true; }
         public void PreventDefault() => isDefaultPrevented = true;
         internal virtual void Read(JsonElement e) { }
+        internal virtual unsafe void ReadFast(in UitkEventData data, byte* prevJson, byte* newJson) { }
     }
 
     public abstract class PointerEventBase : EventBase
@@ -268,6 +364,15 @@ namespace ZEngine.UIElements
             clickCount = e.GetProperty("clicks").GetInt32();
             modifiers = (EventModifiers)e.GetProperty("mods").GetInt32();
         }
+        internal override unsafe void ReadFast(in UitkEventData data, byte* prevJson, byte* newJson)
+        {
+            position = new float3(data.PosX, data.PosY, 0);
+            localPosition = new float3(data.LocalX, data.LocalY, 0);
+            deltaPosition = new float3(data.DeltaX, data.DeltaY, 0);
+            button = data.Button;
+            clickCount = data.Clicks;
+            modifiers = (EventModifiers)data.Mods;
+        }
     }
     public sealed class PointerDownEvent : PointerEventBase { }
     public sealed class PointerUpEvent : PointerEventBase { }
@@ -292,6 +397,12 @@ namespace ZEngine.UIElements
             character = (char)e.GetProperty("char").GetInt32();
             modifiers = (EventModifiers)e.GetProperty("mods").GetInt32();
         }
+        internal override unsafe void ReadFast(in UitkEventData data, byte* prevJson, byte* newJson)
+        {
+            keyCode = (KeyCode)data.Key;
+            character = (char)data.Character;
+            modifiers = (EventModifiers)data.Mods;
+        }
     }
     public sealed class KeyDownEvent : KeyboardEventBase { }
     public sealed class KeyUpEvent : KeyboardEventBase { }
@@ -306,6 +417,10 @@ namespace ZEngine.UIElements
         {
             if (e.TryGetProperty("rect", out var r)) newRect = new Rect(r[0].GetSingle(), r[1].GetSingle(), r[2].GetSingle(), r[3].GetSingle());
         }
+        internal override unsafe void ReadFast(in UitkEventData data, byte* prevJson, byte* newJson)
+        {
+            newRect = new Rect(data.RectX, data.RectY, data.RectW, data.RectH);
+        }
     }
     public sealed class ChangeEvent<T> : EventBase
     {
@@ -315,6 +430,19 @@ namespace ZEngine.UIElements
         {
             previousValue = UITK.FromJson<T>(e.GetProperty("prev"));
             newValue = UITK.FromJson<T>(e.GetProperty("new"));
+        }
+        internal override unsafe void ReadFast(in UitkEventData data, byte* prevJson, byte* newJson)
+        {
+            if (prevJson != null)
+            {
+                using var doc = JsonDocument.Parse(Native.FromUtf8(prevJson));
+                previousValue = UITK.FromJson<T>(doc.RootElement);
+            }
+            if (newJson != null)
+            {
+                using var doc = JsonDocument.Parse(Native.FromUtf8(newJson));
+                newValue = UITK.FromJson<T>(doc.RootElement);
+            }
         }
     }
 
@@ -638,13 +766,34 @@ namespace ZEngine.UIElements
         internal sealed class Registration
         {
             public string nativeType = "";
+            public int nativeTypeId = -1;
             public Delegate callback = null!;
             public bool trickle;
+            public Func<EventBase> create = null!;
             public Func<JsonElement, EventBase> factory = null!;
             public Action<EventBase> invoke = null!;
         }
         readonly List<Registration> m_callbacks = new();
+        internal List<Registration> RawCallbacks => m_callbacks;
         internal IEnumerable<Registration> Registrations(string nativeType) => m_callbacks.Where(r => r.nativeType == nativeType).ToArray();
+        internal Registration[]? MatchRegistrations(int nativeTypeId, bool trickle)
+        {
+            int n = 0;
+            for (int i = 0; i < m_callbacks.Count; i++)
+            {
+                var r = m_callbacks[i];
+                if (r.nativeTypeId == nativeTypeId && r.trickle == trickle) n++;
+            }
+            if (n == 0) return null;
+            var arr = new Registration[n];
+            int j = 0;
+            for (int i = 0; i < m_callbacks.Count; i++)
+            {
+                var r = m_callbacks[i];
+                if (r.nativeTypeId == nativeTypeId && r.trickle == trickle) arr[j++] = r;
+            }
+            return arr;
+        }
 
         static string NativeEventName(Type t)
         {
@@ -661,8 +810,10 @@ namespace ZEngine.UIElements
             m_callbacks.Add(new Registration
             {
                 nativeType = native,
+                nativeTypeId = UITK.EventTypeId(native),
                 callback = callback,
                 trickle = trickle,
+                create = () => new TEvent(),
                 factory = e => { var evt = new TEvent(); evt.Read(e); return evt; },
                 invoke = evt => callback((TEvent)evt),
             });

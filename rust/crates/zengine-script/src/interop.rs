@@ -481,6 +481,25 @@ pub enum ScriptMessage {
     OnDestroy = 7,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UitkEventData {
+    pub handle: u32,
+    pub target: u32,
+    pub event_type: i32,
+    pub phase: i32,
+    pub button: i32,
+    pub clicks: i32,
+    pub mods: i32,
+    pub key: i32,
+    pub character: u32,
+    pub trickle: i32,
+    pub pos: [f32; 2],
+    pub local: [f32; 2],
+    pub delta: [f32; 2],
+    pub rect: [f32; 4],
+}
+
 /// Functions managed code exposes to the engine (filled in by ZEngine.dll at startup).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -547,6 +566,13 @@ pub struct ManagedApi {
     pub invoke_batch: Option<unsafe extern "C" fn(handles: *const isize, count: i32, message: i32) -> i32>,
     /// Pushes the per-frame Time and Screen snapshot to managed code so `Time.*` and `Screen.*` reads take zero FFI.
     pub sync_frame_state: Option<unsafe extern "C" fn(floats: *const f32, ints: *const i32)>,
+    /// Dispatches a UI Toolkit event without JSON serialization for non-Change events.
+    /// `prev_json` / `new_json` are optional NUL-terminated JSON strings only used for `Change` events.
+    /// Return bitmask: bit 0 = stop propagation, bit 1 = prevent default.
+    pub uitk_event: Option<unsafe extern "C" fn(data: *const UitkEventData, prev_json: Str, new_json: Str) -> i32>,
+    /// ListView callbacks without JSON: op 0 = makeItem (returns handle), 1 = bindItem, 2 = selectionChanged, 3 = itemsChosen.
+    pub uitk_list_op:
+        Option<unsafe extern "C" fn(op: i32, handle: u32, item: u32, index: i32, sel: *const i32, sel_len: i32) -> u32>,
 }
 
 impl ManagedApi {
@@ -571,7 +597,8 @@ const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
 // The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
 const _: () = assert!(size_of::<NativeApi>() == (8 + 133 * P).next_multiple_of(8));
-const _: () = assert!(size_of::<ManagedApi>() == (8 + 22 * P).next_multiple_of(8));
+const _: () = assert!(size_of::<ManagedApi>() == (8 + 24 * P).next_multiple_of(8));
+const _: () = assert!(size_of::<UitkEventData>() == 80);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
 const _: () = assert!(offset_of!(NativeApi, input_key_down) == 8 + 8 * P);
@@ -627,4 +654,6 @@ const _: () = assert!(offset_of!(ManagedApi, call) == 8 + 15 * P);
 const _: () = assert!(offset_of!(ManagedApi, editor_tick) == 8 + 19 * P);
 const _: () = assert!(offset_of!(ManagedApi, invoke_batch) == 8 + 20 * P);
 const _: () = assert!(offset_of!(ManagedApi, sync_frame_state) == 8 + 21 * P);
+const _: () = assert!(offset_of!(ManagedApi, uitk_event) == 8 + 22 * P);
+const _: () = assert!(offset_of!(ManagedApi, uitk_list_op) == 8 + 23 * P);
 const _: () = assert!(size_of::<PhysicsMessage>() == 4 && size_of::<ScriptMessage>() == 4);

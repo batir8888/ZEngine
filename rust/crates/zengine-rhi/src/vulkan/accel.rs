@@ -1,6 +1,195 @@
-//! Vulkan ray-query acceleration structure builds (BLAS / TLAS).
+//! Vulkan ray-query acceleration structure builds (BLAS / TLAS) and suballocated storage/scratch pools.
 
 use super::*;
+
+/// Vulkan requires `VkAccelerationStructureCreateInfoKHR::offset` to be a multiple of 256 bytes.
+const AS_ALIGN: u64 = 256;
+const PAGE: u64 = 2 << 20;
+const MAX_IDLE: u64 = 32 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Result,
+    Scratch,
+}
+
+struct Page {
+    buffer: vk::Buffer,
+    allocation: Allocation,
+    base: u64,
+    usable_start: u64,
+    capacity: u64,
+    kind: Kind,
+    free: Vec<(u64, u64)>,
+}
+
+impl Page {
+    fn idle(&self) -> bool {
+        self.free.first() == Some(&(self.usable_start, self.capacity - self.usable_start))
+    }
+}
+
+#[derive(Default)]
+struct Pages {
+    slots: Vec<Option<Page>>,
+    idle: u64,
+}
+
+// Keep large spans intact when smaller holes can hold the next replacement, even on later pages.
+fn best_fit<'a>(pages: impl Iterator<Item = (usize, &'a [(u64, u64)])>, need: u64) -> Option<(usize, usize)> {
+    let mut best = None;
+    let mut shortest = u64::MAX;
+    for (index, free) in pages {
+        for (at, &(_, len)) in free.iter().enumerate() {
+            if len == need {
+                return Some((index, at));
+            }
+            if len > need && len < shortest {
+                best = Some((index, at));
+                shortest = len;
+            }
+        }
+    }
+    best
+}
+
+#[derive(Default)]
+pub(super) struct Pool {
+    pages: Mutex<Pages>,
+    pub(super) made: AtomicU64,
+}
+
+/// A suballocated range inside a pooled acceleration-structure storage or scratch buffer.
+/// Dropping the lease returns its range to [`Pool`] once the GPU is done with all command lists that kept it.
+pub(super) struct Lease {
+    pub(super) kept: AtomicU64,
+    inner: Arc<Inner>,
+    pub(super) buffer: vk::Buffer,
+    pub(super) offset: u64,
+    pub(super) address: u64,
+    page: usize,
+    size: u64,
+}
+
+impl Pool {
+    pub(super) fn acquire(inner: &Arc<Inner>, bytes: u64, kind: Kind) -> Result<Arc<Lease>, String> {
+        let align = match kind {
+            Kind::Result => AS_ALIGN,
+            Kind::Scratch => inner.scratch_align.max(AS_ALIGN),
+        };
+        let need = bytes.max(1).next_multiple_of(align);
+        let dedicated = need > PAGE / 2;
+        {
+            let mut pages = inner.accel_pool.pages.lock().unwrap_or_else(|e| e.into_inner());
+            let Pages { slots, idle } = &mut *pages;
+            let eligible = slots.iter().enumerate().filter_map(|(index, slot)| {
+                let page = slot.as_ref()?;
+                let compatible = if dedicated {
+                    page.idle() && page.capacity <= need.saturating_mul(2) && page.capacity - page.usable_start >= need
+                } else {
+                    page.capacity == PAGE
+                };
+                (page.kind == kind && compatible).then_some((index, page.free.as_slice()))
+            });
+            if let Some((index, at)) = best_fit(eligible, need) {
+                let page = slots[index].as_mut().expect("selected a live Vulkan RT page");
+                let size = if dedicated { page.capacity - page.usable_start } else { need };
+                if page.idle() {
+                    *idle -= page.capacity;
+                }
+                let offset = crate::ranges::take_at(&mut page.free, at, size, align);
+                return Ok(Arc::new(Lease {
+                    kept: AtomicU64::new(0),
+                    inner: inner.clone(),
+                    buffer: page.buffer,
+                    offset,
+                    address: page.base + offset,
+                    page: index,
+                    size,
+                }));
+            }
+        }
+
+        // Allocate outside the pool lock so other threads can retire completed ranges concurrently.
+        let capacity = if dedicated { need.saturating_add(align).next_multiple_of(PAGE) } else { PAGE };
+        use vk::BufferUsageFlags as U;
+        let usage = match kind {
+            Kind::Result => U::ACCELERATION_STRUCTURE_STORAGE_KHR | U::SHADER_DEVICE_ADDRESS,
+            Kind::Scratch => U::STORAGE_BUFFER | U::SHADER_DEVICE_ADDRESS,
+        };
+        let (buffer, allocation) = {
+            let _create = zengine_platform::profile!("VulkanRT.Allocate");
+            inner.buffer(capacity, usage, false)?
+        };
+        inner.accel_pool.made.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: buffer was created with SHADER_DEVICE_ADDRESS and is alive until the page is destroyed.
+        let base =
+            unsafe { inner.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+        // Result pages only need `offset % AS_ALIGN == 0`; scratch pages need `(base + offset) % scratch_align == 0`.
+        let usable_start = match kind {
+            Kind::Result => 0,
+            Kind::Scratch => base.next_multiple_of(align) - base,
+        };
+        let size = if dedicated { capacity - usable_start } else { need };
+        let mut free = Vec::new();
+        let rest_start = usable_start + size;
+        if capacity > rest_start {
+            free.push((rest_start, capacity - rest_start));
+        }
+        let page = Some(Page { buffer, allocation, base, usable_start, capacity, kind, free });
+        let mut pages = inner.accel_pool.pages.lock().unwrap_or_else(|e| e.into_inner());
+        let index = if let Some(index) = pages.slots.iter().position(Option::is_none) {
+            pages.slots[index] = page;
+            index
+        } else {
+            pages.slots.push(page);
+            pages.slots.len() - 1
+        };
+        Ok(Arc::new(Lease {
+            kept: AtomicU64::new(0),
+            inner: inner.clone(),
+            buffer,
+            offset: usable_start,
+            address: base + usable_start,
+            page: index,
+            size,
+        }))
+    }
+
+    pub(super) unsafe fn destroy(&self, device: &ash::Device, allocator: &Allocator) {
+        let slots = std::mem::take(&mut self.pages.lock().unwrap_or_else(|e| e.into_inner()).slots);
+        for page in slots.into_iter().flatten() {
+            unsafe { device.destroy_buffer(page.buffer, None) };
+            allocator.free(device, &page.allocation);
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let evicted = {
+            let mut pages = self.inner.accel_pool.pages.lock().unwrap_or_else(|e| e.into_inner());
+            let page = pages.slots[self.page].as_mut().expect("a live Vulkan RT lease owns its page");
+            crate::ranges::give(&mut page.free, self.offset, self.size);
+            if page.idle() {
+                let capacity = page.capacity;
+                if pages.idle + capacity <= MAX_IDLE {
+                    pages.idle += capacity;
+                    None
+                } else {
+                    pages.slots[self.page].take()
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(page) = evicted {
+            // SAFETY: all leases on this page have been dropped after GPU completion.
+            unsafe { self.inner.device.destroy_buffer(page.buffer, None) };
+            self.inner.allocator.free(&self.inner.device, &page.allocation);
+        }
+    }
+}
 
 impl CommandList {
     /// A 16-byte aligned build input. The list returns the mapped chunk only after its fence.
@@ -99,27 +288,21 @@ impl CommandList {
             .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
             .geometries(&geometries);
-        use vk::BufferUsageFlags as U;
-        // SAFETY: the descriptions point at locals alive for the calls; the buffers and the structure are kept by
-        // the list, the inputs' buffers too (`build_input`).
+        // SAFETY: the descriptions point at locals alive for the calls; the suballocated result and scratch leases
+        // and the structure are kept by the list until the GPU finishes, and build inputs live in upload chunks.
         unsafe {
             let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
             let on = vk::AccelerationStructureBuildTypeKHR::DEVICE;
             accel.get_acceleration_structure_build_sizes(on, &build, &[primitives], &mut sizes);
-            let usage = U::ACCELERATION_STRUCTURE_STORAGE_KHR | U::SHADER_DEVICE_ADDRESS;
-            let (buffer, allocation) = i.buffer(sizes.acceleration_structure_size.max(4), usage, false)?;
+            let storage = Pool::acquire(&i, sizes.acceleration_structure_size, Kind::Result)?;
             let info = vk::AccelerationStructureCreateInfoKHR::default()
-                .buffer(buffer)
+                .buffer(storage.buffer)
+                .offset(storage.offset)
                 .size(sizes.acceleration_structure_size)
                 .ty(kind);
-            let handle = match accel.create_acceleration_structure(&info, None) {
-                Ok(h) => h,
-                Err(e) => {
-                    i.device.destroy_buffer(buffer, None);
-                    i.allocator.free(&i.device, &allocation);
-                    return Err(format!("Vulkan acceleration structure: {e}"));
-                }
-            };
+            let handle = accel
+                .create_acceleration_structure(&info, None)
+                .map_err(|e| format!("Vulkan acceleration structure: {e}"))?;
             let of = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle);
             let address = accel.get_acceleration_structure_device_address(&of);
             let (inner, id) = (i.clone(), i.id());
@@ -127,29 +310,17 @@ impl CommandList {
                 kept: AtomicU64::new(0),
                 inner,
                 handle,
-                buffer,
-                allocation,
+                _storage: storage,
                 address,
                 id,
                 _blas: blas,
             });
             self.keep(&made);
-            // Scratch memory from an address the device takes.
-            let usage = U::STORAGE_BUFFER | U::SHADER_DEVICE_ADDRESS;
-            let (scratch, allocation) = i.buffer(sizes.build_scratch_size + i.scratch_align, usage, false)?;
-            let start = i.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(scratch));
-            let state = AtomicU8::new(BufferState::Storage as u8);
-            self.keep(&Arc::new(BufferInner {
-                kept: AtomicU64::new(0),
-                inner: i.clone(),
-                buffer: scratch,
-                allocation,
-                id: i.id(),
-                state,
-            }));
+            let scratch = Pool::acquire(&i, sizes.build_scratch_size, Kind::Scratch)?;
+            self.keep(&scratch);
             build = build
                 .dst_acceleration_structure(handle)
-                .scratch_data(vk::DeviceOrHostAddressKHR { device_address: start.next_multiple_of(i.scratch_align) });
+                .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch.address });
             let range = vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(primitives);
             accel.cmd_build_acceleration_structures(self.buffer, &[build], &[&[range]]);
             let (src, dst, barrier) = accel_build_dependency();
@@ -157,4 +328,17 @@ impl CommandList {
             Ok(Arc::new(AccelStructure { inner: made }))
         }
     }
+}
+
+#[test]
+fn best_fit_preserves_large_spans_across_pages() {
+    let mut spans = [vec![(0, 8 * AS_ALIGN)], vec![(0, 2 * AS_ALIGN), (4 * AS_ALIGN, 4 * AS_ALIGN)]];
+    for (units, expected) in [(3, (1, 1)), (2, (1, 0)), (8, (0, 0))] {
+        let need = units * AS_ALIGN;
+        let fit = best_fit(spans.iter().map(Vec::as_slice).enumerate(), need);
+        assert_eq!(fit, Some(expected));
+        crate::ranges::take_at(&mut spans[expected.0], expected.1, need, AS_ALIGN);
+    }
+    assert_eq!(spans[1], [(7 * AS_ALIGN, AS_ALIGN)]);
+    assert_eq!(best_fit(spans.iter().map(Vec::as_slice).enumerate(), 2 * AS_ALIGN), None);
 }

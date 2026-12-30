@@ -1,4 +1,6 @@
 // ReSTIR near diffuse transport. Compiled after the DDGI scene, intersection and material helpers.
+// Temporal/spatial reservoir passes run at half resolution (`traceSize`) with a 2x2 rotating subpixel
+// tap, then `CSDenoiseGI` performs a full-resolution joint bilateral upsample and temporal accumulation.
 // A hit is stored relative to its receiver so the half-float cache also works far from the origin.
 cbuffer Reuse : register(b3) {
     row_major float4x4 invVP;
@@ -6,6 +8,7 @@ cbuffer Reuse : register(b3) {
     row_major float4x4 previousVP;
     row_major float4x4 previousInvVP;
     uint2 size;
+    uint2 traceSize;
     uint frameNumber;
     uint flags; // 1: history, 2: unjittered motion vectors, 4: orthographic
     float radius;
@@ -14,6 +17,7 @@ cbuffer Reuse : register(b3) {
     float aoStrength;
     float2 jitterDelta;
     float2 depthParams;
+    float2 _pad;
 };
 Texture2D<float> depthImage : register(t8);
 Texture2D<float4> normalImage : register(t9);
@@ -21,16 +25,25 @@ Texture2D<float4> diffuseImage : register(t10);
 Texture2D<float4> indirectImage : register(t11);
 Texture2D<float4> sceneImage : register(t12);
 Texture2D<float2> velocity : register(t13);
-Texture2D<float4> samplePos : register(t14);   // hit offset, effective candidate count M
-Texture2D<float4> sampleLight : register(t15); // incoming radiance, normalized reservoir weight W
-Texture2D<float4> surface : register(t16);     // receiver oct normal, linear depth, mean visibility
-Texture2D<float4> sampleNormal : register(t17); // hit oct normal, previous pixel offset for denoising
-Texture2D<float4> noisy : register(t18);
-Texture2D<float4> historyLight : register(t19);
+Texture2D<float4> samplePos : register(t14);   // hit offset, effective candidate count M (traceSize)
+Texture2D<float4> sampleLight : register(t15); // incoming radiance, normalized reservoir weight W (traceSize)
+Texture2D<float4> surface : register(t16);     // receiver oct normal, linear depth, mean visibility (traceSize)
+#ifdef ZENGINE_RESTIR_COMPACT
+Texture2D<float2> sampleNormal : register(t17); // hit oct normal (traceSize, RG16F)
+#else
+Texture2D<float4> sampleNormal : register(t17); // hit oct normal (traceSize, RGBA16F)
+#endif
+Texture2D<float4> noisy : register(t18);       // spatial estimate (traceSize)
+Texture2D<float4> historyLight : register(t19); // denoised history (full size)
+Texture2D<float4> prevSurface : register(t20);  // previous frame receiver surface (traceSize)
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> dst0 : register(u0);
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> dst1 : register(u1);
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> dst2 : register(u2);
+#ifdef ZENGINE_RESTIR_COMPACT
+[[vk::image_format("rg16f")]] RWTexture2D<float2> dst3 : register(u3);
+#else
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> dst3 : register(u3);
+#endif
 
 float Random(inout uint state) {
     state = state * 747796405u + 2891336453u;
@@ -50,7 +63,33 @@ float3 World(int2 at, float d, float4x4 inverseVP) {
 }
 float2 UV(float4 clip) { return clip.xy / clip.w * float2(0.5,-0.5) + 0.5; }
 bool Inside(int2 at) { return all(at >= 0) && all(at < int2(size)); }
+bool InsideTrace(int2 at) { return all(at >= 0) && all(at < int2(traceSize)); }
 float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+bool ValidSurface(int2 p, out float depth, out float z) {
+    depth = depthImage[p];
+    z = abs(diffuseImage[p].a);
+    float viewZ = (flags & 4u) != 0 ? (depth - depthParams.y) / depthParams.x : depthParams.y / (depth - depthParams.x);
+    return depth > 1e-5 && z > 0 && abs(viewZ - z) < 0.01 * viewZ + 0.01;
+}
+
+// Selects one shaded full-resolution pixel inside the 2x2 footprint of half-res cell `hp`.
+bool PickFullPixel(int2 hp, uint frame, out int2 p, out float depth, out float z) {
+    int2 base = hp * 2;
+    int2 sub = int2(frame & 1u, (frame >> 1u) & 1u);
+    p = min(base + sub, int2(size) - 1);
+    if (ValidSurface(p, depth, z)) return true;
+    [unroll] for (uint k = 1u; k < 4u; ++k) {
+        uint idx = (frame + k) & 3u;
+        int2 cand = min(base + int2(idx & 1u, (idx >> 1u) & 1u), int2(size) - 1);
+        if (ValidSurface(cand, depth, z)) {
+            p = cand;
+            return true;
+        }
+    }
+    return false;
+}
+
 struct Reservoir {
     float3 delta;
     float3 lightIn;
@@ -113,18 +152,25 @@ float3 Incident(Seen hit) {
 
 [numthreads(8,8,1)]
 void CSTemporalGI(uint3 tid : SV_DispatchThreadID) {
-    int2 p = tid.xy;
-    if (!Inside(p)) return;
-    float depth = depthImage[p], z = abs(diffuseImage[p].a);
-    float viewZ = (flags & 4u) != 0 ? (depth-depthParams.y)/depthParams.x : depthParams.y/(depth-depthParams.x);
-    if (depth <= 1e-5 || z <= 0 || abs(viewZ-z) >= 0.01 * viewZ + 0.01) {
-        dst0[p] = dst1[p] = dst2[p] = dst3[p] = 0;
+    int2 hp = tid.xy;
+    if (!InsideTrace(hp)) return;
+    int2 p;
+    float depth, z;
+    if (!PickFullPixel(hp, frameNumber, p, depth, z)) {
+        dst0[hp] = 0;
+        dst1[hp] = 0;
+        dst2[hp] = 0;
+#ifdef ZENGINE_RESTIR_COMPACT
+        dst3[hp] = 0;
+#else
+        dst3[hp] = 0;
+#endif
         return;
     }
     float3 x = World(p, depth, invVP);
     float2 enc = normalImage[p].xy;
     float3 n = Decode(enc);
-    uint seed = (tid.y * size.x + tid.x) ^ (frameNumber * 0x9e3779b9u);
+    uint seed = (tid.y * traceSize.x + tid.x) ^ (frameNumber * 0x9e3779b9u);
     float3 t = normalize(cross(n, abs(n.y) < 0.99 ? float3(0,1,0) : float3(1,0,0)));
     float a = Random(seed) * TAU, u = Random(seed);
     float3 dir = (cos(a) * t + sin(a) * cross(n,t)) * sqrt(u) + n * sqrt(1-u);
@@ -147,84 +193,124 @@ void CSTemporalGI(uint3 tid : SV_DispatchThreadID) {
     }
     float pdf = max(dot(n, dir), 1e-5);
     Update(r, delta, incoming, nh, Luma(incoming) * pdf, Luma(incoming), 1, 1-occlusion, seed);
-    int2 reprojection = -65504;
     if ((flags & 1u) != 0) {
         float4 prev = mul(float4(x,1), previousVP);
         float2 uv = UV(prev);
         if ((flags & 2u) != 0) uv = (float2(p)+0.5+jitterDelta)/size + velocity[p];
-        int2 q = int2(floor(uv * size));
-        if (prev.w > 0 && Inside(q)) {
-            float4 s = surface[q];
+        int2 hq = int2(floor(uv * traceSize));
+        if (prev.w > 0 && InsideTrace(hq)) {
+            float4 s = surface[hq];
             float expectedZ = (flags & 4u) != 0 ? z : prev.w;
-            if (s.z > 0 && abs(s.z-expectedZ) < 0.015*expectedZ+0.02 && dot(n,Decode(s.xy)) > 0.93) {
-                float3 old = World(q, prev.z/prev.w, previousInvVP);
-                ReuseAt(r, q, old-x, n, 8, seed);
-                reprojection = q-p;
+            if (s.z > 0 && abs(s.z-expectedZ) < 0.02*expectedZ+0.025 && dot(n,Decode(s.xy)) > 0.90) {
+                uint pf = frameNumber - 1u;
+                int2 qp = min(hq * 2 + int2(pf & 1u, (pf >> 1u) & 1u), int2(size) - 1);
+                float3 old = World(qp, prev.z/prev.w, previousInvVP);
+                ReuseAt(r, hq, old-x, n, 8, seed);
             }
         }
     }
-    dst0[p] = float4(r.delta, r.count);
-    dst1[p] = float4(r.lightIn, W(r));
-    dst2[p] = float4(enc, z, r.visibility/r.count);
-    dst3[p] = float4(r.nh, reprojection);
+    dst0[hp] = float4(r.delta, r.count);
+    dst1[hp] = float4(r.lightIn, W(r));
+    dst2[hp] = float4(enc, z, r.visibility/r.count);
+#ifdef ZENGINE_RESTIR_COMPACT
+    dst3[hp] = r.nh;
+#else
+    dst3[hp] = float4(r.nh, 0, 0);
+#endif
 }
 
 // Keep only temporal reservoirs in history. Feeding the spatial estimates back would amplify correlations.
 [numthreads(8,8,1)]
 void CSSpatialGI(uint3 tid : SV_DispatchThreadID) {
-    int2 p = tid.xy;
-    if (!Inside(p)) return;
-    float4 s = surface[p];
-    if (s.z == 0) { dst0[p] = float4(0,0,0,1); return; }
-    float3 n = Decode(s.xy), x = World(p, depthImage[p], invVP);
-    uint seed = (tid.y * size.x + tid.x) ^ (frameNumber * 0x85ebca6bu + 71u);
+    int2 hp = tid.xy;
+    if (!InsideTrace(hp)) return;
+    float4 s = surface[hp];
+    if (s.z == 0) { dst0[hp] = float4(0,0,0,1); return; }
+    int2 p;
+    float depth, z;
+    if (!PickFullPixel(hp, frameNumber, p, depth, z)) { dst0[hp] = float4(0,0,0,1); return; }
+    float3 n = Decode(s.xy), x = World(p, depth, invVP);
+    uint seed = (tid.y * traceSize.x + tid.x) ^ (frameNumber * 0x85ebca6bu + 71u);
     Reservoir r = (Reservoir)0;
     // The local path needs no reconnection or shift rejection, even for grazing hits.
-    float4 pos = samplePos[p], radiance = sampleLight[p];
+    float4 pos = samplePos[hp], radiance = sampleLight[hp];
     float target = Luma(radiance.rgb) * saturate(dot(n,pos.xyz)*rsqrt(max(dot(pos.xyz,pos.xyz),1e-8)));
-    Update(r,pos.xyz,radiance.rgb,sampleNormal[p].xy,target,target*radiance.w*pos.w,pos.w,s.w,seed);
+    Update(r,pos.xyz,radiance.rgb,sampleNormal[hp].xy,target,target*radiance.w*pos.w,pos.w,s.w,seed);
     float a = Random(seed)*TAU;
     for (uint i=0; i<5; ++i) {
         a += 2.399963;
-        int2 q = p + int2(round(float2(cos(a),sin(a))*(1.5+float(i))));
-        if (!Inside(q)) continue;
-        float4 v = surface[q];
+        int2 hq = hp + int2(round(float2(cos(a),sin(a))*(1.25+0.75*float(i))));
+        if (!InsideTrace(hq)) continue;
+        float4 v = surface[hq];
         if (v.z == 0 || abs(v.z-s.z) > 0.03*s.z+0.02 || dot(n,Decode(v.xy)) < 0.9) continue;
-        float3 shift = World(q, depthImage[q], invVP) - x;
-        if (abs(dot(shift,n)) < 0.01*s.z+0.01) ReuseAt(r,q,shift,n,4,seed);
+        int2 qp;
+        float qd, qz;
+        if (!PickFullPixel(hq, frameNumber, qp, qd, qz)) continue;
+        float3 shift = World(qp, qd, invVP) - x;
+        if (abs(dot(shift,n)) < 0.015*s.z+0.015) ReuseAt(r,hq,shift,n,4,seed);
     }
     float cosine = saturate(dot(n,r.delta) * rsqrt(max(dot(r.delta,r.delta),1e-8)));
-    dst0[p] = float4(r.lightIn * cosine * W(r), r.count > 0 ? r.visibility/r.count : s.w);
+    dst0[hp] = float4(r.lightIn * cosine * W(r), r.count > 0 ? r.visibility/r.count : s.w);
 }
 
 [numthreads(8,8,1)]
 void CSDenoiseGI(uint3 tid : SV_DispatchThreadID) {
     int2 p = tid.xy;
     if (!Inside(p)) return;
-    float4 s = surface[p], hdr = sceneImage[p];
-    if (s.z == 0) { dst0[p] = hdr; dst1[p] = 0; return; }
-    float3 n = Decode(s.xy);
-    float4 sum = 0, lo = noisy[p], hi = lo;
-    float total = 0;
-    for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
-        int2 q = p + int2(x,y);
-        if (!Inside(q)) continue;
-        float4 v = surface[q];
-        float w = saturate(1-abs(s.z-v.z)/(0.02*s.z+0.01))*saturate(10*dot(n,Decode(v.xy))-9);
-        if (v.z > 0 && w > 0.01) {
-            float4 value = noisy[q];
-            sum += w * value;
-            total += w;
-            lo = min(lo,value);
-            hi = max(hi,value);
+    float4 hdr = sceneImage[p];
+    float depth, z;
+    if (!ValidSurface(p, depth, z)) { dst0[p] = hdr; dst1[p] = 0; return; }
+    float3 n = Decode(normalImage[p].xy);
+    int2 hp = min(p >> 1, int2(traceSize) - 1);
+    float4 sum = 0, lo = 1e9, hi = -1e9, bestVal = float4(0, 0, 0, 1);
+    float total = 0, bestDz = 1e9;
+    [unroll] for (int oy = -1; oy <= 1; ++oy) {
+        [unroll] for (int ox = -1; ox <= 1; ++ox) {
+            int2 hq = hp + int2(ox, oy);
+            if (!InsideTrace(hq)) continue;
+            float4 v = surface[hq];
+            if (v.z <= 0) continue;
+            float4 value = noisy[hq];
+            float dz = abs(z - v.z);
+            if (dz < bestDz) { bestDz = dz; bestVal = value; }
+            float dw = saturate(1.0 - dz / (0.035 * z + 0.025));
+            float nw = saturate(10.0 * dot(n, Decode(v.xy)) - 9.0);
+            float sw = (ox == 0 && oy == 0) ? 1.0 : ((ox == 0 || oy == 0) ? 0.5 : 0.25);
+            float w = dw * nw * sw;
+            if (w > 0.01) {
+                sum += w * value;
+                total += w;
+                lo = min(lo, value);
+                hi = max(hi, value);
+            }
         }
     }
-    float4 filtered = sum / max(total,0.01);
-    int2 prev = p+int2(sampleNormal[p].zw);
-    if (Inside(prev)) filtered = lerp(filtered, clamp(historyLight[prev],lo,hi), 0.8);
+    float4 filtered;
+    if (total > 0.01) {
+        filtered = sum / total;
+    } else {
+        filtered = bestVal;
+        lo = bestVal;
+        hi = bestVal;
+    }
+    if ((flags & 1u) != 0) {
+        float3 x = World(p, depth, invVP);
+        float4 prevClip = mul(float4(x, 1), previousVP);
+        float2 uv = UV(prevClip);
+        if ((flags & 2u) != 0) uv = (float2(p) + 0.5 + jitterDelta) / size + velocity[p];
+        int2 prev = int2(floor(uv * size));
+        if (prevClip.w > 0 && Inside(prev)) {
+            int2 prevHp = min(prev >> 1, int2(traceSize) - 1);
+            float4 os = prevSurface[prevHp];
+            float expectedZ = (flags & 4u) != 0 ? z : prevClip.w;
+            if (os.z > 0 && abs(os.z - expectedZ) < 0.035 * expectedZ + 0.04 && dot(n, Decode(os.xy)) > 0.85) {
+                filtered = lerp(filtered, clamp(historyLight[prev], lo, hi), 0.8);
+            }
+        }
+    }
     dst1[p] = filtered;
     float4 indirect = indirectImage[p];
-    float ao = pow(max(saturate(filtered.a),1e-4), aoStrength);
-    float3 removed = indirect.rgb * (1.0-indirect.a) * (1-ao);
-    dst0[p] = float4(max(hdr.rgb-removed,0) + diffuseImage[p].rgb * filtered.rgb * giStrength, hdr.a);
+    float ao = pow(max(saturate(filtered.a), 1e-4), aoStrength);
+    float3 removed = indirect.rgb * (1.0 - indirect.a) * (1.0 - ao);
+    dst0[p] = float4(max(hdr.rgb - removed, 0) + diffuseImage[p].rgb * filtered.rgb * giStrength, hdr.a);
 }

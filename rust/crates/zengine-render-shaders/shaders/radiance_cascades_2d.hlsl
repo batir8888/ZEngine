@@ -4,7 +4,7 @@
 
 cbuffer Rc2dCB : register(b0) {
     uint4 rcGrid;     // x: gw, y: gh, z: cascades, w: lightCount
-    uint4 rcMisc;     // x: mask word offset, y: rayCount (4|8|16), z: jfaStep, w: cascadeIdx
+    uint4 rcMisc;     // x: mask word offset, y: rayCount (4|8|16), z: jfaStep (or writeJfa flag in Seed), w: cascadeIdx
     float4 rcOrtho;   // x: minX, y: minY, z: worldWidth, w: worldHeight (view-space XY bounds on z=0 plane)
     float4 rcParams;  // x: baseIntervalPx, y: intensity, z: atlasW, w: atlasH
 };
@@ -13,12 +13,26 @@ Texture2D<float4> srcEmit : register(t0);
 StructuredBuffer<uint> seedData : register(t1); // tile offsets and light indices followed by occluder bits
 Texture2D<float4> l2dData : register(t2);
 Texture2D<float2> l2dPolyTex : register(t3);
+#ifdef ZENGINE_RC2D_COMPACT
+Texture2D<float2> srcJfa : register(t4);
+Texture2D<float> srcSdf : register(t5);
+#else
 Texture2D<float4> srcJfa : register(t4);
 Texture2D<float4> srcSdf : register(t5);
+#endif
 Texture2D<float4> prevCascade : register(t6);
 
 SamplerState samLinear : register(s0);
-RWTexture2D<float4> outTex : register(u0);
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> outTex : register(u0);
+#ifdef ZENGINE_RC2D_COMPACT
+[[vk::image_format("r11f_g11f_b10f")]] RWTexture2D<float3> outEmit : register(u1);
+[[vk::image_format("rg16f")]] RWTexture2D<float2> outJfa : register(u2);
+[[vk::image_format("r16f")]] RWTexture2D<float> outSdf : register(u3);
+#else
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> outEmit : register(u1);
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> outJfa : register(u2);
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> outSdf : register(u3);
+#endif
 
 float2 Rc2dPixelToWorld(float2 px) {
     float2 uv = px / max(float2(rcGrid.x, rcGrid.y), 1.0);
@@ -54,8 +68,7 @@ float Rc2dFreeformDist(float4 shape, float2 p, out bool inside) {
     return dmin;
 }
 
-// Pass 1: seed screen-space emission from all 2D lights + occluder mask from ShadowCaster2D segments.
-// Output: rgb = emitter radiance, a = 1.0 when pixel sits on/inside an occluder.
+// Pass 1: seed screen-space emission from all 2D lights and, when rcMisc.z != 0, seed the initial JFA buffer.
 [numthreads(8, 8, 1)]
 void CSRc2dSeed(uint3 id : SV_DispatchThreadID) {
     if (id.x >= rcGrid.x || id.y >= rcGrid.y) return;
@@ -63,10 +76,10 @@ void CSRc2dSeed(uint3 id : SV_DispatchThreadID) {
     float2 wp = Rc2dPixelToWorld(px);
 
     uint bit = id.y * rcGrid.x + id.x;
-    float occ = float((seedData[rcMisc.x + bit / 32u] >> (bit % 32u)) & 1u);
+    uint occBit = (seedData[rcMisc.x + bit / 32u] >> (bit % 32u)) & 1u;
 
     float3 emit = float3(0.0, 0.0, 0.0);
-    if (occ < 0.5) {
+    if (occBit == 0u) {
         uint tile = 1u + (id.y / 16u) * ((rcGrid.x + 15u) / 16u) + id.x / 16u;
         uint first = seedData[0];
         uint common = seedData[1] - first;
@@ -106,11 +119,24 @@ void CSRc2dSeed(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-    outTex[id.xy] = float4(min(emit, 16.0), occ);
+    float3 clamped = min(emit, 16.0);
+#ifdef ZENGINE_RC2D_COMPACT
+    outEmit[id.xy] = clamped;
+#else
+    outEmit[id.xy] = float4(clamped, (float)occBit);
+#endif
+    if (rcMisc.z != 0u) {
+        float2 seedCoord = (occBit != 0u) ? px : float2(-1.0, -1.0);
+#ifdef ZENGINE_RC2D_COMPACT
+        outJfa[id.xy] = seedCoord;
+#else
+        outJfa[id.xy] = float4(seedCoord, (float)occBit, 0.0);
+#endif
+    }
 }
 
 // Pass 2: Jump Flooding Algorithm step propagating nearest occluder pixel coordinates.
-// Stores (bestX, bestY, valid, 0). Note grid dimensions are capped <= 1024 so fp16 is exact.
+// Negative X encodes empty pixels; grid dimensions are capped <= 1024 so fp16 half-integers are exact.
 [numthreads(8, 8, 1)]
 void CSRc2dJfa(uint3 id : SV_DispatchThreadID) {
     if (id.x >= rcGrid.x || id.y >= rcGrid.y) return;
@@ -118,66 +144,66 @@ void CSRc2dJfa(uint3 id : SV_DispatchThreadID) {
     float2 p = float2(id.xy) + 0.5;
     float2 bestCoord = float2(-1.0, -1.0);
     float bestDistSq = 1e20;
-    float valid = 0.0;
-
-    if (step == 0) {
-        // Initial seed copy from srcEmit alpha
-        float occ = srcEmit.Load(int3(id.xy, 0)).a;
-        outTex[id.xy] = (occ > 0.5) ? float4(p, 1.0, 0.0) : float4(-1.0, -1.0, 0.0, 0.0);
-        return;
-    }
+    int2 maxCoord = int2(rcGrid.x, rcGrid.y) - 1;
 
     [unroll] for (int oy = -1; oy <= 1; oy++) {
+        int qy = (int)id.y + oy * step;
+        if (qy < 0 || qy > maxCoord.y) continue;
         [unroll] for (int ox = -1; ox <= 1; ox++) {
-            int2 q = int2(id.xy) + int2(ox, oy) * step;
-            if (q.x < 0 || q.y < 0 || q.x >= (int)rcGrid.x || q.y >= (int)rcGrid.y) continue;
-            float4 s = srcJfa.Load(int3(q, 0));
-            if (s.z > 0.5) {
-                float2 diff = s.xy - p;
+            int qx = (int)id.x + ox * step;
+            if (qx < 0 || qx > maxCoord.x) continue;
+            float2 s = srcJfa.Load(int3(qx, qy, 0)).xy;
+            if (s.x >= 0.0) {
+                float2 diff = s - p;
                 float d2 = dot(diff, diff);
                 if (d2 < bestDistSq) {
                     bestDistSq = d2;
-                    bestCoord = s.xy;
-                    valid = 1.0;
+                    bestCoord = s;
                 }
             }
         }
     }
-    outTex[id.xy] = float4(bestCoord, valid, 0.0);
+#ifdef ZENGINE_RC2D_COMPACT
+    outJfa[id.xy] = bestCoord;
+#else
+    outJfa[id.xy] = float4(bestCoord, bestCoord.x >= 0.0 ? 1.0 : 0.0, 0.0);
+#endif
 }
 
 // Pass 3: Euclidean distance field in grid pixels.
 [numthreads(8, 8, 1)]
 void CSRc2dSdf(uint3 id : SV_DispatchThreadID) {
     if (id.x >= rcGrid.x || id.y >= rcGrid.y) return;
-    float4 s = srcJfa.Load(int3(id.xy, 0));
-    float d = (s.z > 0.5) ? length(s.xy - (float2(id.xy) + 0.5)) : 1024.0;
-    outTex[id.xy] = float4(d, 0.0, 0.0, 1.0);
+    float2 s = srcJfa.Load(int3(id.xy, 0)).xy;
+    float d = (s.x >= 0.0) ? length(s - (float2(id.xy) + 0.5)) : 1024.0;
+#ifdef ZENGINE_RC2D_COMPACT
+    outSdf[id.xy] = d;
+#else
+    outSdf[id.xy] = float4(d, 0.0, 0.0, 1.0);
+#endif
 }
 
 // Pass 4: Hierarchical 2D Radiance Cascades raymarch & top-down angular merge.
-float4 Rc2dTraceInterval(float2 origin, float2 dir, float t0, float t1) {
+float4 Rc2dTraceInterval(float2 uv0, float2 duv, float t0, float t1) {
     float3 rad = float3(0.0, 0.0, 0.0);
     float T = 1.0;
     float t = t0;
-    float2 invGrid = 1.0 / max(float2(rcGrid.x, rcGrid.y), 1.0);
     [loop] for (int step = 0; step < 24; step++) {
         if (t >= t1 || T <= 0.005) break;
-        float2 p = origin + dir * t;
-        float2 uv = p * invGrid;
+        float2 uv = uv0 + duv * t;
         if (any(uv < 0.0) || any(uv > 1.0)) break;
         float dist = srcSdf.SampleLevel(samLinear, uv, 0).x;
-        float4 em = srcEmit.SampleLevel(samLinear, uv, 0);
-        if (em.a > 0.5 || dist < 0.55) {
-            rad += T * em.rgb;
+        // Occluder cells have zero seeded emission and SDF == 0; exit before sampling emission.
+        if (dist < 0.55) {
             T = 0.0;
             break;
         }
         float stepLen = clamp(dist, 0.75, max(t1 - t, 0.01));
+        float3 em = srcEmit.SampleLevel(samLinear, uv, 0).rgb;
         float lum = max(em.r, max(em.g, em.b));
         if (lum > 1e-4) {
             float alpha = saturate(lum * 0.14 * min(stepLen, 2.0));
-            rad += T * em.rgb * alpha;
+            rad += T * em * alpha;
             T *= (1.0 - alpha);
         }
         t += stepLen;
@@ -200,19 +226,24 @@ void CSRc2dCascade(uint3 id : SV_DispatchThreadID) {
     uint rayTotal = dirDim * dirDim;
     float probeStep = (float)(1u << c);
     float2 origin = ((float2)probeIdx + 0.5) * probeStep;
+    float2 invGrid = 1.0 / float2(rcGrid.x, rcGrid.y);
+    float2 uv0 = origin * invGrid;
 
     float baseLen = rcParams.x;
     float t0 = (c == 0u) ? 0.0 : baseLen * (float)((1u << (2u * c)) - 1u) / 3.0;
     float t1 = baseLen * (float)((1u << (2u * (c + 1u))) - 1u) / 3.0 + 1.0;
 
     uint subRays = clamp(rcMisc.y / 4u, 1u, 4u);
+    float invRayTotal = 6.2831853 / (float)rayTotal;
+    float invSubRays = 1.0 / (float)subRays;
     float4 acc = float4(0.0, 0.0, 0.0, 0.0);
     [loop] for (uint s = 0u; s < subRays; s++) {
-        float ang = ((float)rayIdx + ((float)s + 0.5) / (float)subRays) / (float)rayTotal * 6.2831853;
-        float2 dir = float2(cos(ang), sin(ang));
-        acc += Rc2dTraceInterval(origin, dir, t0, t1);
+        float ang = ((float)rayIdx + ((float)s + 0.5) * invSubRays) * invRayTotal;
+        float2 dir;
+        sincos(ang, dir.y, dir.x);
+        acc += Rc2dTraceInterval(uv0, dir * invGrid, t0, t1);
     }
-    acc /= (float)subRays;
+    acc *= invSubRays;
 
     if (acc.a > 0.005 && c + 1u < cascades) {
         uint upDim = dirDim * 2u;
@@ -220,29 +251,22 @@ void CSRc2dCascade(uint3 id : SV_DispatchThreadID) {
         float2 upF = origin / (probeStep * 2.0) - 0.5;
         int2 p0 = int2(floor(upF));
         float2 f = frac(upF);
+        float2 invAtlas = 1.0 / rcParams.zw;
+        float2 childOffset = float2(dirXY * 2u) + 1.0;
 
         float3 merged = float3(0.0, 0.0, 0.0);
-        float wSum = 0.0;
         [unroll] for (int py = 0; py <= 1; py++) {
+            int qy = clamp(p0.y + py, 0, upProbes.y - 1);
+            float wy = (py == 0) ? (1.0 - f.y) : f.y;
             [unroll] for (int px = 0; px <= 1; px++) {
-                int2 q = clamp(p0 + int2(px, py), int2(0, 0), upProbes - 1);
-                float w = (px == 0 ? (1.0 - f.x) : f.x) * (py == 0 ? (1.0 - f.y) : f.y);
-                float3 childAvg = float3(0.0, 0.0, 0.0);
-                uint2 baseChild = uint2(q) * upDim + dirXY * 2u;
-                // Average the 4 angular sub-rays belonging to this wedge.
-                [unroll] for (uint dy = 0u; dy < 2u; dy++) {
-                    [unroll] for (uint dx = 0u; dx < 2u; dx++) {
-                        uint2 coord = min(baseChild + uint2(dx, dy), uint2(atlasW - 1u, atlasH - 1u));
-                        childAvg += prevCascade.Load(int3(coord, 0)).rgb;
-                    }
-                }
-                merged += (childAvg * 0.25) * w;
-                wSum += w;
+                int qx = clamp(p0.x + px, 0, upProbes.x - 1);
+                float w = ((px == 0) ? (1.0 - f.x) : f.x) * wy;
+                // Sample the center of the 2x2 angular sub-ray block via hardware bilinear filtering (1 tap vs 4 loads).
+                float2 uv = (float2(uint2(qx, qy) * upDim) + childOffset) * invAtlas;
+                merged += prevCascade.SampleLevel(samLinear, uv, 0).rgb * w;
             }
         }
-        if (wSum > 0.0) {
-            acc.rgb += acc.a * (merged / wSum);
-        }
+        acc.rgb += acc.a * merged;
     }
 
     outTex[id.xy] = float4(min(acc.rgb, 16.0), acc.a);
@@ -252,10 +276,7 @@ void CSRc2dCascade(uint3 id : SV_DispatchThreadID) {
 [numthreads(8, 8, 1)]
 void CSRc2dResolve(uint3 id : SV_DispatchThreadID) {
     if (id.x >= rcGrid.x || id.y >= rcGrid.y) return;
-    uint2 baseCoord = id.xy * 2u;
-    float3 sum = prevCascade.Load(int3(baseCoord + uint2(0u, 0u), 0)).rgb
-               + prevCascade.Load(int3(baseCoord + uint2(1u, 0u), 0)).rgb
-               + prevCascade.Load(int3(baseCoord + uint2(0u, 1u), 0)).rgb
-               + prevCascade.Load(int3(baseCoord + uint2(1u, 1u), 0)).rgb;
-    outTex[id.xy] = float4(sum * 0.25 * rcParams.y, 1.0);
+    float2 uv = (float2(id.xy * 2u) + 1.0) * (1.0 / rcParams.zw);
+    float3 avg = prevCascade.SampleLevel(samLinear, uv, 0).rgb;
+    outTex[id.xy] = float4(avg * rcParams.y, 1.0);
 }
