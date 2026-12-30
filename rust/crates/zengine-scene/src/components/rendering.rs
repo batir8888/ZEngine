@@ -5,7 +5,7 @@ use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, DEG2RAD, Mat4, Vec2, Vec3};
 
 use super::{VertexDeformer, ref_id};
-use crate::{Archive, Component, Scene, p, p_asset, p_range};
+use crate::{Component, Scene, describe_fields, p, p_asset, p_range};
 
 /// A camera rendering the scene.
 #[derive(Clone, Debug)]
@@ -207,40 +207,47 @@ impl Component for Camera {
     fn clone_serialized(&self) -> Option<Box<dyn Component>> {
         Some(Box::new(self.clone()))
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p_range("fieldOfView", 1.0, 179.0), &mut self.field_of_view);
-        ar.float(&p("nearClip"), &mut self.near_clip);
-        ar.float(&p("farClip"), &mut self.far_clip);
-        ar.bool(&p("orthographic"), &mut self.orthographic);
-        ar.float(&p("orthoSize"), &mut self.ortho_size);
-        ar.colour(&p("background"), &mut self.background);
+    describe_fields!(self, ar => {
+        float(p_range("fieldOfView", 1.0, 179.0), self.field_of_view);
+        float(p("nearClip"), self.near_clip);
+        float(p("farClip"), self.far_clip);
+        bool(p("orthographic"), self.orthographic);
+        float(p("orthoSize"), self.ortho_size);
+        colour(p("background"), self.background);
         // The C++ layout's "useSkybox" stays (Skybox or not) for older readers; "clearFlags", read after it, has the
         // last word.
-        let was_sky = self.clear_flags == CameraClear::Skybox as i32;
-        let mut sky = was_sky;
-        ar.bool(&p("useSkybox").hidden(), &mut sky);
-        if ar.reading() && sky != was_sky {
-            self.clear_flags = if sky { CameraClear::Skybox } else { CameraClear::SolidColor } as i32;
-        }
-        ar.int(&p("depth"), &mut self.depth);
-        ar.int(&p("cullingMask").layer_mask(), &mut self.culling_mask);
-        ar.choice(&p("clearFlags"), &mut self.clear_flags, &CAMERA_CLEAR_NAMES);
-        ar.vector2(&p("viewportPosition").speed(0.01), &mut self.viewport_position);
-        ar.vector2(&p("viewportSize").speed(0.01), &mut self.viewport_size);
-        ar.asset_ref(&p_asset("targetTexture", "RenderTexture"), &mut self.target_texture);
-        ar.int(&p_range("targetDisplay", 0.0, 7.0), &mut self.target_display);
-        ar.bool(&p("useOcclusionCulling"), &mut self.use_occlusion_culling);
-        ar.choice(&p("antialiasing"), &mut self.antialiasing, &CAMERA_ANTIALIASING_NAMES);
-        ar.bool(&p("physicalCamera"), &mut self.physical);
-        ar.float(&p_range("focalLength", 0.1, 5000.0), &mut self.focal_length);
-        ar.vector2(&p("sensorSize"), &mut self.sensor_size);
-        ar.vector2(&p("lensShift").speed(0.01), &mut self.lens_shift);
-        ar.choice(&p("gateFit"), &mut self.gate_fit, &GATE_FIT_NAMES);
-        ar.float(&p_range("aperture", 0.7, 32.0), &mut self.aperture);
-        ar.float(&p("focusDistance"), &mut self.focus_distance);
-        ar.int(&p("iso"), &mut self.iso);
-        ar.float(&p("shutterSpeed").speed(0.0001), &mut self.shutter_speed);
-    }
+        custom {
+            read => {
+                ar.bool(&p("useSkybox").hidden(), self.clear_flags == CameraClear::Skybox as i32);
+            },
+            write => {
+                let was_sky = self.clear_flags == CameraClear::Skybox as i32;
+                let mut sky = was_sky;
+                ar.bool(&p("useSkybox").hidden(), &mut sky);
+                if ar.reading() && sky != was_sky {
+                    self.clear_flags = if sky { CameraClear::Skybox } else { CameraClear::SolidColor } as i32;
+                }
+            }
+        };
+        int(p("depth"), self.depth);
+        int(p("cullingMask").layer_mask(), self.culling_mask);
+        choice(p("clearFlags"), self.clear_flags, &CAMERA_CLEAR_NAMES);
+        vector2(p("viewportPosition").speed(0.01), self.viewport_position);
+        vector2(p("viewportSize").speed(0.01), self.viewport_size);
+        asset_ref(p_asset("targetTexture", "RenderTexture"), self.target_texture);
+        int(p_range("targetDisplay", 0.0, 7.0), self.target_display);
+        bool(p("useOcclusionCulling"), self.use_occlusion_culling);
+        choice(p("antialiasing"), self.antialiasing, &CAMERA_ANTIALIASING_NAMES);
+        bool(p("physicalCamera"), self.physical);
+        float(p_range("focalLength", 0.1, 5000.0), self.focal_length);
+        vector2(p("sensorSize"), self.sensor_size);
+        vector2(p("lensShift").speed(0.01), self.lens_shift);
+        choice(p("gateFit"), self.gate_fit, &GATE_FIT_NAMES);
+        float(p_range("aperture", 0.7, 32.0), self.aperture);
+        float(p("focusDistance"), self.focus_distance);
+        int(p("iso"), self.iso);
+        float(p("shutterSpeed").speed(0.0001), self.shutter_speed);
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,22 +329,22 @@ impl Component for Light {
     fn clone_serialized(&self) -> Option<Box<dyn Component>> {
         Some(Box::new(self.clone()))
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         const TYPES: &[&str] = &["Directional", "Point", "Spot", "Rectangle", "Disc"];
-        ar.choice(&p("type"), &mut self.light_type, TYPES);
-        ar.colour(&p("color"), &mut self.color);
-        ar.float(&p_range("intensity", 0.0, 200.0), &mut self.intensity);
-        ar.float(&p("range"), &mut self.range);
-        ar.float(&p_range("spotAngle", 1.0, 179.0), &mut self.spot_angle);
-        ar.float(&p_range("innerSpotAngle", -1.0, 179.0), &mut self.inner_spot_angle);
-        ar.bool(&p("shadows"), &mut self.shadows);
-        ar.float(&p_range("shadowStrength", 0.0, 1.0), &mut self.shadow_strength);
-        ar.float(&p_range("shadowBias", 0.0, 4.0), &mut self.shadow_bias);
-        ar.choice(&p("lightmapping"), &mut self.lightmapping, &LIGHTMAPPING_NAMES);
-        ar.vector2(&p("areaSize"), &mut self.area_size);
-        ar.float(&p_range("shadowRadius", 0.0, 10.0), &mut self.shadow_radius);
-        ar.float(&p_range("shadowAngle", 0.0, 90.0), &mut self.shadow_angle);
-    }
+        choice(p("type"), self.light_type, TYPES);
+        colour(p("color"), self.color);
+        float(p_range("intensity", 0.0, 200.0), self.intensity);
+        float(p("range"), self.range);
+        float(p_range("spotAngle", 1.0, 179.0), self.spot_angle);
+        float(p_range("innerSpotAngle", -1.0, 179.0), self.inner_spot_angle);
+        bool(p("shadows"), self.shadows);
+        float(p_range("shadowStrength", 0.0, 1.0), self.shadow_strength);
+        float(p_range("shadowBias", 0.0, 4.0), self.shadow_bias);
+        choice(p("lightmapping"), self.lightmapping, &LIGHTMAPPING_NAMES);
+        vector2(p("areaSize"), self.area_size);
+        float(p_range("shadowRadius", 0.0, 10.0), self.shadow_radius);
+        float(p_range("shadowAngle", 0.0, 90.0), self.shadow_angle);
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -411,25 +418,36 @@ impl Component for MeshRenderer {
             ..Default::default()
         }))
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.asset_ref(&p_asset("mesh", "Mesh"), &mut self.mesh);
-        ar.asset_ref(&p_asset("material", "Material"), &mut self.material);
-        ar.colour(&p("tint"), &mut self.tint);
-        ar.bool(&p("castShadows"), &mut self.cast_shadows);
-        ar.bool(&p("receiveShadows"), &mut self.receive_shadows);
-        ar.float(&p_range("scaleInLightmap", 0.0, 10.0), &mut self.lightmap_scale);
+    describe_fields!(self, ar => {
+        asset_ref(p_asset("mesh", "Mesh"), self.mesh);
+        asset_ref(p_asset("material", "Material"), self.material);
+        colour(p("tint"), self.tint);
+        bool(p("castShadows"), self.cast_shadows);
+        bool(p("receiveShadows"), self.receive_shadows);
+        float(p_range("scaleInLightmap", 0.0, 10.0), self.lightmap_scale);
         // Written only when there are any, so meshes without blend shapes keep their scene text.
-        if ar.wants_raw() && (ar.reading() || !self.blend_shape_weights.is_empty()) {
-            let mut weights = if ar.reading() { Json::Null } else { Json::from(self.blend_shape_weights.clone()) };
-            ar.raw(&p("blendShapeWeights").hidden(), &mut weights);
-            if ar.reading() {
-                self.blend_shape_weights = weights
-                    .as_array()
-                    .map(|a| a.iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect())
-                    .unwrap_or_default();
+        custom {
+            read => {
+                if ar.wants_raw() && !self.blend_shape_weights.is_empty() {
+                    let weights = Json::from(self.blend_shape_weights.clone());
+                    ar.raw(&p("blendShapeWeights").hidden(), &weights);
+                }
+            },
+            write => {
+                if ar.wants_raw() && (ar.reading() || !self.blend_shape_weights.is_empty()) {
+                    let mut weights =
+                        if ar.reading() { Json::Null } else { Json::from(self.blend_shape_weights.clone()) };
+                    ar.raw(&p("blendShapeWeights").hidden(), &mut weights);
+                    if ar.reading() {
+                        self.blend_shape_weights = weights
+                            .as_array()
+                            .map(|a| a.iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect())
+                            .unwrap_or_default();
+                    }
+                }
             }
-        }
-    }
+        };
+    });
 }
 
 /// Per-primitive overrides. The first material lives on the renderer for compatibility with single meshes.
@@ -447,11 +465,11 @@ impl Default for SubMeshSlot {
 }
 
 impl SubMeshSlot {
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.asset_ref(&p_asset("material", "Material"), &mut self.material);
-        ar.colour(&p("tint"), &mut self.tint);
-        ar.bool(&p("visible"), &mut self.visible);
-    }
+    describe_fields!(self, ar => {
+        asset_ref(p_asset("material", "Material"), self.material);
+        colour(p("tint"), self.tint);
+        bool(p("visible"), self.visible);
+    });
 }
 
 /// Renders a mesh deformed by a set of bone objects (skeletal animation).
@@ -569,54 +587,86 @@ impl Component for SkinnedMeshRenderer {
     fn type_name(&self) -> &'static str {
         "SkinnedMeshRenderer"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.asset_ref(&p_asset("mesh", "Mesh"), &mut self.mesh);
-        ar.asset_ref(&p_asset("material", "Material"), &mut self.material);
-        ar.colour(&p("tint"), &mut self.tint);
-        ar.bool(&p("castShadows"), &mut self.cast_shadows);
-        ar.bool(&p("receiveShadows"), &mut self.receive_shadows);
-        let slots = p("subMeshes").hidden();
-        if ar.reading() {
-            let mut json = Json::Null;
-            ar.raw(&slots, &mut json);
-            if let Some(items) = json.as_array() {
-                self.sub_meshes = items
-                    .iter()
-                    .map(|item| {
-                        let mut slot = SubMeshSlot::default();
-                        slot.describe(&mut crate::JsonReader::new(item));
-                        slot
-                    })
-                    .collect();
+    describe_fields!(self, ar => {
+        asset_ref(p_asset("mesh", "Mesh"), self.mesh);
+        asset_ref(p_asset("material", "Material"), self.material);
+        colour(p("tint"), self.tint);
+        bool(p("castShadows"), self.cast_shadows);
+        bool(p("receiveShadows"), self.receive_shadows);
+        custom {
+            read => {
+                let slots = p("subMeshes").hidden();
+                if !self.sub_meshes.is_empty() {
+                    let items: Json = self
+                        .sub_meshes
+                        .iter()
+                        .map(|slot| {
+                            let mut item = Map::new();
+                            slot.describe_read(&mut crate::JsonWriter::new(&mut item));
+                            Json::Object(item)
+                        })
+                        .collect();
+                    ar.raw(&slots, &items);
+                }
+            },
+            write => {
+                let slots = p("subMeshes").hidden();
+                if ar.reading() {
+                    let mut json = Json::Null;
+                    ar.raw(&slots, &mut json);
+                    if let Some(items) = json.as_array() {
+                        self.sub_meshes = items
+                            .iter()
+                            .map(|item| {
+                                let mut slot = SubMeshSlot::default();
+                                slot.describe(&mut crate::JsonReader::new(item));
+                                slot
+                            })
+                            .collect();
+                    }
+                } else if !self.sub_meshes.is_empty() {
+                    let mut items = self
+                        .sub_meshes
+                        .iter()
+                        .map(|slot| {
+                            let mut item = Map::new();
+                            slot.describe_read(&mut crate::JsonWriter::new(&mut item));
+                            Json::Object(item)
+                        })
+                        .collect();
+                    ar.raw(&slots, &mut items);
+                }
             }
-        } else if !self.sub_meshes.is_empty() {
-            let mut items = self
-                .sub_meshes
-                .iter_mut()
-                .map(|slot| {
-                    let mut item = Map::new();
-                    slot.describe(&mut crate::JsonWriter::new(&mut item));
-                    Json::Object(item)
-                })
-                .collect();
-            ar.raw(&slots, &mut items);
-        }
-        ar.raw(&p("bones").hidden(), &mut self.bones);
-        if ar.reading() && !self.bones.is_array() {
-            self.bones = Json::Array(Vec::new());
-        }
+        };
+        raw(p("bones").hidden(), self.bones);
+        on_read {
+            if !self.bones.is_array() {
+                self.bones = Json::Array(Vec::new());
+            }
+        };
         // Written only when there are any, so meshes without blend shapes keep their scene text.
-        if ar.wants_raw() && (ar.reading() || !self.blend_shape_weights.is_empty()) {
-            let mut weights = if ar.reading() { Json::Null } else { Json::from(self.blend_shape_weights.clone()) };
-            ar.raw(&p("blendShapeWeights").hidden(), &mut weights);
-            if ar.reading() {
-                self.blend_shape_weights = weights
-                    .as_array()
-                    .map(|a| a.iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect())
-                    .unwrap_or_default();
+        custom {
+            read => {
+                if ar.wants_raw() && !self.blend_shape_weights.is_empty() {
+                    let weights = Json::from(self.blend_shape_weights.clone());
+                    ar.raw(&p("blendShapeWeights").hidden(), &weights);
+                }
+            },
+            write => {
+                if ar.wants_raw() && (ar.reading() || !self.blend_shape_weights.is_empty()) {
+                    let mut weights =
+                        if ar.reading() { Json::Null } else { Json::from(self.blend_shape_weights.clone()) };
+                    ar.raw(&p("blendShapeWeights").hidden(), &mut weights);
+                    if ar.reading() {
+                        self.blend_shape_weights = weights
+                            .as_array()
+                            .map(|a| a.iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect())
+                            .unwrap_or_default();
+                    }
+                }
             }
-        }
-    }
+        };
+    });
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         let Some(bones) = self.bones.as_array_mut() else { return };
         for b in bones {
@@ -644,10 +694,10 @@ impl Component for SortingGroup {
     fn type_name(&self) -> &'static str {
         "SortingGroup"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.text(&p("sortingLayer").sorting_layer(), &mut self.sorting_layer);
-        ar.int(&p("sortingOrder"), &mut self.sorting_order);
-    }
+    describe_fields!(self, ar => {
+        text(p("sortingLayer").sorting_layer(), self.sorting_layer);
+        int(p("sortingOrder"), self.sorting_order);
+    });
 }
 
 /// How a [`SpriteRenderer`] maps its texture onto the quad.
@@ -720,23 +770,23 @@ impl Component for SpriteRenderer {
     fn type_name(&self) -> &'static str {
         "SpriteRenderer"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.asset_ref(&p_asset("sprite", "Texture"), &mut self.sprite);
-        ar.colour(&p("color"), &mut self.color);
-        ar.bool(&p("flipX"), &mut self.flip_x);
-        ar.bool(&p("flipY"), &mut self.flip_y);
-        ar.text(&p("sortingLayer").sorting_layer(), &mut self.sorting_layer);
-        ar.int(&p("sortingOrder"), &mut self.sorting_order);
-        ar.float(&p("pixelsPerUnit"), &mut self.pixels_per_unit);
-        ar.int(&p("columns"), &mut self.columns);
-        ar.int(&p("rows"), &mut self.rows);
-        ar.int(&p("frame"), &mut self.frame);
-        ar.bool(&p("pointFilter"), &mut self.point_filter);
-        ar.choice(&p("drawMode"), &mut self.draw_mode, &["Simple", "Sliced", "Tiled"]);
-        ar.vector2(&p("size"), &mut self.size);
-        ar.bool(&p("unlit"), &mut self.unlit);
-        ar.asset_ref(&p_asset("material", "Material"), &mut self.material);
-    }
+    describe_fields!(self, ar => {
+        asset_ref(p_asset("sprite", "Texture"), self.sprite);
+        colour(p("color"), self.color);
+        bool(p("flipX"), self.flip_x);
+        bool(p("flipY"), self.flip_y);
+        text(p("sortingLayer").sorting_layer(), self.sorting_layer);
+        int(p("sortingOrder"), self.sorting_order);
+        float(p("pixelsPerUnit"), self.pixels_per_unit);
+        int(p("columns"), self.columns);
+        int(p("rows"), self.rows);
+        int(p("frame"), self.frame);
+        bool(p("pointFilter"), self.point_filter);
+        choice(p("drawMode"), self.draw_mode, &["Simple", "Sliced", "Tiled"]);
+        vector2(p("size"), self.size);
+        bool(p("unlit"), self.unlit);
+        asset_ref(p_asset("material", "Material"), self.material);
+    });
 }
 
 /// Level of detail (FR-GFX-10): levels with the renderers (objects and their children) shown while the group's
@@ -780,11 +830,11 @@ impl Component for LodGroup {
     fn type_name(&self) -> &'static str {
         "LODGroup"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         // Edited by the LOD Group inspector.
-        ar.raw(&p("lods").hidden(), &mut self.lods);
-        ar.bool(&p("crossFade"), &mut self.cross_fade);
-        ar.float(&p_range("fadeWidth", 0.0, 1.0), &mut self.fade_width);
-        ar.float(&p("size"), &mut self.size);
-    }
+        raw(p("lods").hidden(), self.lods);
+        bool(p("crossFade"), self.cross_fade);
+        float(p_range("fadeWidth", 0.0, 1.0), self.fade_width);
+        float(p("size"), self.size);
+    });
 }

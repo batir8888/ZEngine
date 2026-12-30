@@ -3,7 +3,7 @@
 use zengine_core::ObjectId;
 use zengine_math::{Color, Vec2, Vec3, clamp};
 
-use crate::{Archive, Component, Scene, p, p_range};
+use crate::{Archive, Component, ReadArchive, Scene, describe_fields, p, p_range};
 
 /// Image effects applied to a camera's output (HDR rendering, bloom, tone mapping, colour grading).
 #[derive(Clone, Debug, PartialEq)]
@@ -137,12 +137,112 @@ impl Default for PostSettings {
     }
 }
 
+/// One "override" flag of a volume's parameter group (read-only).
+fn group_read(ar: &mut dyn ReadArchive, overrides: Option<u32>, name: &'static str, g: u32) {
+    if let Some(o) = overrides {
+        ar.bool(&p(name), (o & g) != 0);
+    }
+}
+
 /// One "override" flag of a volume's parameter group (only written when `overrides` is given).
 fn group(ar: &mut dyn Archive, overrides: &mut Option<&mut u32>, name: &'static str, g: u32) {
     let Some(o) = overrides.as_deref_mut() else { return };
     let mut on = (*o & g) != 0;
     ar.bool(&p(name), &mut on);
     *o = if on { *o | g } else { *o & !g };
+}
+
+macro_rules! post_settings_fields {
+    (@$mode:ident, $self:ident, $ar:ident, $ov:ident) => {
+        $crate::describe_fields!(@$mode $ar;
+            const TONE: &[&str] = &["None", "ACES", "Reinhard", "AgX"];
+            custom {
+                read => { group_read($ar, $ov, "overrideExposure", Self::EXPOSURE); },
+                write => { group($ar, $ov, "overrideExposure", Self::EXPOSURE); }
+            };
+            float(p_range("exposure", 0.0, 8.0), $self.exposure);
+            bool(p("autoExposure"), $self.auto_exposure);
+            choice(p("tonemap"), $self.tonemap, TONE);
+            custom {
+                read => { group_read($ar, $ov, "overrideBloom", Self::BLOOM); },
+                write => { group($ar, $ov, "overrideBloom", Self::BLOOM); }
+            };
+            bool(p("bloom"), $self.bloom);
+            float(p_range("bloomThreshold", 0.0, 8.0), $self.bloom_threshold);
+            float(p_range("bloomIntensity", 0.0, 4.0), $self.bloom_intensity);
+            custom {
+                read => { group_read($ar, $ov, "overrideColorGrading", Self::GRADING); },
+                write => { group($ar, $ov, "overrideColorGrading", Self::GRADING); }
+            };
+            float(p_range("saturation", 0.0, 2.0), $self.saturation);
+            float(p_range("contrast", 0.5, 1.5), $self.contrast);
+            colour(p("colorFilter"), $self.color_filter);
+            float(p_range("hueShift", -180.0, 180.0), $self.hue_shift);
+            float(p_range("temperature", -1.0, 1.0), $self.temperature);
+            float(p_range("tint", -1.0, 1.0), $self.tint);
+            custom {
+                read => { group_read($ar, $ov, "overrideVignette", Self::VIGNETTE); },
+                write => { group($ar, $ov, "overrideVignette", Self::VIGNETTE); }
+            };
+            float(p_range("vignette", 0.0, 1.0), $self.vignette);
+            custom {
+                read => { group_read($ar, $ov, "overrideDepthOfField", Self::DOF); },
+                write => { group($ar, $ov, "overrideDepthOfField", Self::DOF); }
+            };
+            bool(p("depthOfField"), $self.dof);
+            float(p("focusDistance"), $self.focus_distance);
+            float(p("focusRange"), $self.focus_range);
+            float(p_range("dofMaxBlur", 0.0, 1.0), $self.dof_max_blur);
+            custom {
+                read => { group_read($ar, $ov, "overrideMotionBlur", Self::MOTION); },
+                write => { group($ar, $ov, "overrideMotionBlur", Self::MOTION); }
+            };
+            bool(p("motionBlur"), $self.motion_blur);
+            float(p_range("motionBlurIntensity", 0.0, 2.0), $self.motion_blur_intensity);
+            custom {
+                read => { group_read($ar, $ov, "overrideAmbientOcclusion", Self::AO); },
+                write => { group($ar, $ov, "overrideAmbientOcclusion", Self::AO); }
+            };
+            bool(p("ambientOcclusion"), $self.ssao);
+            float(p_range("aoRadius", 0.05, 4.0), $self.ssao_radius);
+            float(p_range("aoIntensity", 0.0, 2.0), $self.ssao_intensity);
+            bool(p("contactShadows"), $self.contact_shadows);
+            float(p_range("contactShadowLength", 0.05, 2.0), $self.contact_shadow_length);
+            float(p_range("contactShadowStrength", 0.0, 1.0), $self.contact_shadow_strength);
+            custom {
+                read => { group_read($ar, $ov, "overrideScreenSpaceReflections", Self::SSR); },
+                write => { group($ar, $ov, "overrideScreenSpaceReflections", Self::SSR); }
+            };
+            bool(p("screenSpaceReflections"), $self.ssr);
+            float(p_range("ssrIntensity", 0.0, 1.0), $self.ssr_intensity);
+            float(p_range("ssrMaxDistance", 1.0, 500.0), $self.ssr_max_distance);
+            float(p_range("ssrThickness", 0.01, 5.0), $self.ssr_thickness);
+            custom {
+                read => { group_read($ar, $ov, "overrideGlobalIllumination", Self::SSRTGI); },
+                write => { group($ar, $ov, "overrideGlobalIllumination", Self::SSRTGI); }
+            };
+            bool(p("globalIllumination"), $self.ssrtgi);
+            choice(p("giPreset"), $self.ssrtgi_preset, &["Low", "Medium", "High", "Ultra", "Extreme", "Custom"]);
+            choice(p("giResolution"), $self.ssrtgi_resolution, &["Quarter", "Half", "Full"]);
+            int(p("giRays"), $self.ssrtgi_rays);
+            int(p("giSteps"), $self.ssrtgi_steps);
+            float(p_range("giRadius", 0.1, 100.0), $self.ssrtgi_radius);
+            float(p_range("giThickness", 0.01, 5.0), $self.ssrtgi_thickness);
+            float(p_range("giOcclusionIntensity", 0.0, 4.0), $self.ssrtgi_ao_intensity);
+            float(p_range("giBounceIntensity", 0.0, 4.0), $self.ssrtgi_gi_intensity);
+            bool(p("giBentNormals"), $self.ssrtgi_bent_normals);
+            bool(p("giDenoise"), $self.ssrtgi_denoise);
+            custom {
+                read => { group_read($ar, $ov, "overrideLens", Self::LENS); },
+                write => { group($ar, $ov, "overrideLens", Self::LENS); }
+            };
+            float(p_range("chromaticAberration", 0.0, 1.0), $self.chromatic_aberration);
+            float(p_range("grain", 0.0, 1.0), $self.grain);
+            float(p_range("lensDistortion", -1.0, 1.0), $self.lens_distortion);
+            float(p_range("lensDistortionScale", 0.01, 5.0), $self.lens_distortion_scale);
+            vector2(p("lensDistortionCenter"), $self.lens_distortion_center);
+        );
+    };
 }
 
 impl PostSettings {
@@ -196,65 +296,15 @@ impl PostSettings {
         }
     }
 
+    /// Read-only Inspector/serialization of the effect parameters.
+    pub fn describe_read(&self, ar: &mut dyn ReadArchive, overrides: Option<u32>) {
+        post_settings_fields!(@read, self, ar, overrides);
+    }
+
     /// Inspector/serialization of the effect parameters; `overrides` (Volume) adds one "override" flag per group.
     pub fn describe(&mut self, ar: &mut dyn Archive, mut overrides: Option<&mut u32>) {
-        const TONE: &[&str] = &["None", "ACES", "Reinhard", "AgX"];
         let o = &mut overrides;
-        group(ar, o, "overrideExposure", Self::EXPOSURE);
-        ar.float(&p_range("exposure", 0.0, 8.0), &mut self.exposure);
-        ar.bool(&p("autoExposure"), &mut self.auto_exposure);
-        ar.choice(&p("tonemap"), &mut self.tonemap, TONE);
-        group(ar, o, "overrideBloom", Self::BLOOM);
-        ar.bool(&p("bloom"), &mut self.bloom);
-        ar.float(&p_range("bloomThreshold", 0.0, 8.0), &mut self.bloom_threshold);
-        ar.float(&p_range("bloomIntensity", 0.0, 4.0), &mut self.bloom_intensity);
-        group(ar, o, "overrideColorGrading", Self::GRADING);
-        ar.float(&p_range("saturation", 0.0, 2.0), &mut self.saturation);
-        ar.float(&p_range("contrast", 0.5, 1.5), &mut self.contrast);
-        ar.colour(&p("colorFilter"), &mut self.color_filter);
-        ar.float(&p_range("hueShift", -180.0, 180.0), &mut self.hue_shift);
-        ar.float(&p_range("temperature", -1.0, 1.0), &mut self.temperature);
-        ar.float(&p_range("tint", -1.0, 1.0), &mut self.tint);
-        group(ar, o, "overrideVignette", Self::VIGNETTE);
-        ar.float(&p_range("vignette", 0.0, 1.0), &mut self.vignette);
-        group(ar, o, "overrideDepthOfField", Self::DOF);
-        ar.bool(&p("depthOfField"), &mut self.dof);
-        ar.float(&p("focusDistance"), &mut self.focus_distance);
-        ar.float(&p("focusRange"), &mut self.focus_range);
-        ar.float(&p_range("dofMaxBlur", 0.0, 1.0), &mut self.dof_max_blur);
-        group(ar, o, "overrideMotionBlur", Self::MOTION);
-        ar.bool(&p("motionBlur"), &mut self.motion_blur);
-        ar.float(&p_range("motionBlurIntensity", 0.0, 2.0), &mut self.motion_blur_intensity);
-        group(ar, o, "overrideAmbientOcclusion", Self::AO);
-        ar.bool(&p("ambientOcclusion"), &mut self.ssao);
-        ar.float(&p_range("aoRadius", 0.05, 4.0), &mut self.ssao_radius);
-        ar.float(&p_range("aoIntensity", 0.0, 2.0), &mut self.ssao_intensity);
-        ar.bool(&p("contactShadows"), &mut self.contact_shadows);
-        ar.float(&p_range("contactShadowLength", 0.05, 2.0), &mut self.contact_shadow_length);
-        ar.float(&p_range("contactShadowStrength", 0.0, 1.0), &mut self.contact_shadow_strength);
-        group(ar, o, "overrideScreenSpaceReflections", Self::SSR);
-        ar.bool(&p("screenSpaceReflections"), &mut self.ssr);
-        ar.float(&p_range("ssrIntensity", 0.0, 1.0), &mut self.ssr_intensity);
-        ar.float(&p_range("ssrMaxDistance", 1.0, 500.0), &mut self.ssr_max_distance);
-        ar.float(&p_range("ssrThickness", 0.01, 5.0), &mut self.ssr_thickness);
-        group(ar, o, "overrideGlobalIllumination", Self::SSRTGI);
-        ar.bool(&p("globalIllumination"), &mut self.ssrtgi);
-        ar.choice(&p("giPreset"), &mut self.ssrtgi_preset, &["Low", "Medium", "High", "Ultra", "Extreme", "Custom"]);
-        ar.choice(&p("giResolution"), &mut self.ssrtgi_resolution, &["Quarter", "Half", "Full"]);
-        ar.int(&p("giRays"), &mut self.ssrtgi_rays);
-        ar.int(&p("giSteps"), &mut self.ssrtgi_steps);
-        ar.float(&p_range("giRadius", 0.1, 100.0), &mut self.ssrtgi_radius);
-        ar.float(&p_range("giThickness", 0.01, 5.0), &mut self.ssrtgi_thickness);
-        ar.float(&p_range("giOcclusionIntensity", 0.0, 4.0), &mut self.ssrtgi_ao_intensity);
-        ar.float(&p_range("giBounceIntensity", 0.0, 4.0), &mut self.ssrtgi_gi_intensity);
-        ar.bool(&p("giBentNormals"), &mut self.ssrtgi_bent_normals);
-        ar.bool(&p("giDenoise"), &mut self.ssrtgi_denoise);
-        group(ar, o, "overrideLens", Self::LENS);
-        ar.float(&p_range("chromaticAberration", 0.0, 1.0), &mut self.chromatic_aberration);
-        ar.float(&p_range("grain", 0.0, 1.0), &mut self.grain);
-        ar.float(&p_range("lensDistortion", -1.0, 1.0), &mut self.lens_distortion);
-        ar.float(&p_range("lensDistortionScale", 0.01, 5.0), &mut self.lens_distortion_scale);
-        ar.vector2(&p("lensDistortionCenter"), &mut self.lens_distortion_center);
+        post_settings_fields!(@write, self, ar, o);
     }
 }
 
@@ -276,6 +326,9 @@ impl PostProcess {
 impl Component for PostProcess {
     fn type_name(&self) -> &'static str {
         "PostProcess"
+    }
+    fn describe_read(&self, ar: &mut dyn ReadArchive) {
+        self.settings.describe_read(ar, None);
     }
     fn describe(&mut self, ar: &mut dyn Archive) {
         self.settings.describe(ar, None);
@@ -314,14 +367,17 @@ impl Component for Volume {
     fn type_name(&self) -> &'static str {
         "Volume"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.bool(&p("isGlobal"), &mut self.is_global);
-        ar.float(&p("priority"), &mut self.priority);
-        ar.float(&p_range("weight", 0.0, 1.0), &mut self.weight);
-        ar.float(&p("blendDistance"), &mut self.blend_distance);
-        ar.vector(&p("size"), &mut self.size);
-        self.profile.describe(ar, Some(&mut self.overrides));
-    }
+    describe_fields!(self, ar => {
+        bool(p("isGlobal"), self.is_global);
+        float(p("priority"), self.priority);
+        float(p_range("weight", 0.0, 1.0), self.weight);
+        float(p("blendDistance"), self.blend_distance);
+        vector(p("size"), self.size);
+        custom {
+            read => { self.profile.describe_read(ar, Some(self.overrides)); },
+            write => { self.profile.describe(ar, Some(&mut self.overrides)); }
+        };
+    });
 }
 
 fn mix(a: f32, b: f32, t: f32) -> f32 {

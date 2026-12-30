@@ -7,7 +7,7 @@ use zengine_scene::components::{
 };
 use zengine_scene::{Scene, SceneSerializer};
 
-fn snap(scene: &mut Scene) -> String {
+fn snap(scene: &Scene) -> String {
     SceneSerializer::save(scene).to_string()
 }
 
@@ -22,7 +22,7 @@ fn single_object_edit_produces_single_object_delta_and_noop_is_empty() {
         scene.add(go, MeshRenderer { mesh: "builtin:Cube".into(), ..Default::default() });
         ids.push(go);
     }
-    let before = snap(&mut scene);
+    let before = snap(&scene);
     scene.reset_recording();
 
     // Touching an object without actually changing it yields an empty delta.
@@ -40,13 +40,13 @@ fn single_object_edit_produces_single_object_delta_and_noop_is_empty() {
     assert!(delta.roots.is_none());
     assert!(delta.approx_bytes() < 2048, "single-object delta should be tiny: {} bytes", delta.approx_bytes());
 
-    let after = snap(&mut scene);
+    let after = snap(&scene);
     assert_ne!(before, after);
 
     scene.apply_delta(&delta, false);
-    assert_eq!(snap(&mut scene), before);
+    assert_eq!(snap(&scene), before);
     scene.apply_delta(&delta, true);
-    assert_eq!(snap(&mut scene), after);
+    assert_eq!(snap(&scene), after);
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn create_delete_subtree_preserves_ids_and_refs() {
         "weight": 1.0 / 3.0,
     });
 
-    let before = snap(&mut scene);
+    let before = snap(&scene);
     let root_tf = scene.transform(root).id;
     let child_tf = scene.transform(child).id;
     scene.reset_recording();
@@ -79,12 +79,12 @@ fn create_delete_subtree_preserves_ids_and_refs() {
     assert_eq!(scene.transform(child).id, child_tf);
     assert!(scene.component(mr).is_some());
     assert!(scene.component(sc).is_some());
-    assert_eq!(snap(&mut scene), before);
+    assert_eq!(snap(&scene), before);
 
     scene.apply_delta(&delta, true);
     assert!(scene.objects().is_empty());
     scene.apply_delta(&delta, false);
-    assert_eq!(snap(&mut scene), before);
+    assert_eq!(snap(&scene), before);
 }
 
 #[test]
@@ -95,26 +95,26 @@ fn reparent_into_newly_created_parent_undoes_without_destroying_child() {
     let a = scene.create("A", Some(p));
     let b = scene.create("B", Some(p));
     let c = scene.create("C", Some(p));
-    let before = snap(&mut scene);
+    let before = snap(&scene);
 
     scene.reset_recording();
     // Create a new group and move `b` into it in a single undo step.
     let group = scene.create("Group", None);
     scene.set_parent(b, Some(group), false, None);
     let delta = scene.take_delta();
-    let after = snap(&mut scene);
+    let after = snap(&scene);
 
     scene.apply_delta(&delta, false);
     assert!(!scene.is_alive(group));
     assert!(scene.is_alive(b));
     assert_eq!(scene.transform(b).parent(), Some(p));
     assert_eq!(scene.transform(p).children(), &[a, b, c]);
-    assert_eq!(snap(&mut scene), before);
+    assert_eq!(snap(&scene), before);
 
     scene.apply_delta(&delta, true);
     assert!(scene.is_alive(group));
     assert_eq!(scene.transform(b).parent(), Some(group));
-    assert_eq!(snap(&mut scene), after);
+    assert_eq!(snap(&scene), after);
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn component_add_remove_reorder_and_settings_roundtrip() {
     let l1 = scene.add(r1, Light { intensity: 1.0, ..Default::default() }).unwrap();
     let _mr = scene.add(r1, MeshRenderer { mesh: "builtin:Cube".into(), ..Default::default() }).unwrap();
 
-    let s0 = snap(&mut scene);
+    let s0 = snap(&scene);
     scene.reset_recording();
     scene.name = "Renamed".into();
     scene.settings.fog_mode = 2;
@@ -134,20 +134,20 @@ fn component_add_remove_reorder_and_settings_roundtrip() {
     scene.set_parent(r2, None, false, Some(0)); // reorder roots: [r2, r1]
     assert!(scene.move_component(l1, 1)); // swap Light and MeshRenderer
     let d1 = scene.take_delta();
-    let s1 = snap(&mut scene);
+    let s1 = snap(&scene);
 
     scene.remove_component(l1);
     let d2 = scene.take_delta();
-    let s2 = snap(&mut scene);
+    let s2 = snap(&scene);
 
     scene.apply_delta(&d2, false);
-    assert_eq!(snap(&mut scene), s1);
+    assert_eq!(snap(&scene), s1);
     scene.apply_delta(&d1, false);
-    assert_eq!(snap(&mut scene), s0);
+    assert_eq!(snap(&scene), s0);
     scene.apply_delta(&d1, true);
-    assert_eq!(snap(&mut scene), s1);
+    assert_eq!(snap(&scene), s1);
     scene.apply_delta(&d2, true);
-    assert_eq!(snap(&mut scene), s2);
+    assert_eq!(snap(&scene), s2);
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn nested_play_recording_restores_mutations_clear_and_runtime_component_state() 
 
     // Edit-mode recorder active underneath.
     scene.reset_recording();
-    let before_play = snap(&mut scene);
+    let before_play = snap(&scene);
 
     // Enter Play: push nested recorder.
     scene.begin_recording();
@@ -177,7 +177,7 @@ fn nested_play_recording_restores_mutations_clear_and_runtime_component_state() 
 
     // Exit Play: restores pre-play state and resets unserialized ParticleSystem runtime state.
     assert!(scene.end_recording_and_restore(true));
-    assert_eq!(snap(&mut scene), before_play);
+    assert_eq!(snap(&scene), before_play);
     assert!(!scene.is_alive(spawned));
     assert!(scene.is_alive(a));
     let p = scene.get_as::<ParticleSystem>(ps).unwrap();
@@ -195,7 +195,7 @@ fn nested_play_recording_restores_mutations_clear_and_runtime_component_state() 
     assert_eq!(reloaded, a);
     scene.create("ExtraLevel2", None);
     assert!(scene.end_recording_and_restore(true));
-    assert_eq!(snap(&mut scene), before_play);
+    assert_eq!(snap(&scene), before_play);
 }
 
 #[test]

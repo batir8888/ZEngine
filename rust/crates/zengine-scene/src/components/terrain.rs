@@ -3,7 +3,7 @@
 use zengine_core::base64;
 use zengine_math::{Vec2, Vec3, clamp, lerp};
 
-use crate::{Archive, Component, p, p_asset};
+use crate::{Component, describe_fields, p, p_asset};
 
 /// A grayscale heightmap image used to initialise empty terrain (RGBA8, the red channel is read).
 #[derive(Clone, Copy, Debug)]
@@ -148,48 +148,62 @@ impl Component for Terrain {
     fn type_name(&self) -> &'static str {
         "Terrain"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         let old_res = self.resolution;
-        ar.int(&p("resolution"), &mut self.resolution);
-        ar.vector(&p("size"), &mut self.size);
-        ar.asset_ref(&p_asset("material", "Material"), &mut self.material);
-        ar.asset_ref(&p_asset("heightmap", "Texture"), &mut self.heightmap);
-        ar.float(&p("uvRepeat"), &mut self.uv_repeat);
-        ar.asset_ref(&p_asset("splatmap", "Texture"), &mut self.splatmap);
+        int(p("resolution"), self.resolution);
+        vector(p("size"), self.size);
+        asset_ref(p_asset("material", "Material"), self.material);
+        asset_ref(p_asset("heightmap", "Texture"), self.heightmap);
+        float(p("uvRepeat"), self.uv_repeat);
+        asset_ref(p_asset("splatmap", "Texture"), self.splatmap);
         const ALBEDO_KEYS: [&str; 4] = ["layer0Albedo", "layer1Albedo", "layer2Albedo", "layer3Albedo"];
         const NORMAL_KEYS: [&str; 4] = ["layer0Normal", "layer1Normal", "layer2Normal", "layer3Normal"];
         const TILE_KEYS: [&str; 4] = ["layer0Tile", "layer1Tile", "layer2Tile", "layer3Tile"];
         const ROUGH_KEYS: [&str; 4] = ["layer0Roughness", "layer1Roughness", "layer2Roughness", "layer3Roughness"];
         const METAL_KEYS: [&str; 4] = ["layer0Metallic", "layer1Metallic", "layer2Metallic", "layer3Metallic"];
-        for i in 0..4 {
-            ar.asset_ref(&p_asset(ALBEDO_KEYS[i], "Texture"), &mut self.layer_albedo[i]);
-            ar.asset_ref(&p_asset(NORMAL_KEYS[i], "Texture"), &mut self.layer_normal[i]);
-            ar.float(&p(TILE_KEYS[i]), &mut self.layer_tile[i]);
-            ar.float(&p(ROUGH_KEYS[i]), &mut self.layer_roughness[i]);
-            ar.float(&p(METAL_KEYS[i]), &mut self.layer_metallic[i]);
-        }
-        ar.float(&p("antiTiling"), &mut self.anti_tiling);
-        ar.float(&p("macroScale"), &mut self.macro_scale);
-        ar.float(&p("macroStrength"), &mut self.macro_strength);
-        ar.float(&p("slopeBlend"), &mut self.slope_blend);
-        ar.float(&p("slopeStart"), &mut self.slope_start);
-        ar.float(&p("slopeEnd"), &mut self.slope_end);
-        ar.int(&p("slopeLayer"), &mut self.slope_layer);
-        ar.float(&p("heightBlend"), &mut self.height_blend);
-        ar.float(&p("heightStart"), &mut self.height_start);
-        ar.float(&p("heightEnd"), &mut self.height_end);
-        ar.int(&p("heightLayer"), &mut self.height_layer);
-        ar.int(&p("tileX"), &mut self.tile_x);
-        ar.int(&p("tileZ"), &mut self.tile_z);
-        ar.text(&p("tileGroup"), &mut self.tile_group);
-        ar.float(&p("lodDistance"), &mut self.lod_distance);
-        if !ar.reading() && self.encoded_revision != self.revision && !self.data.is_empty() {
-            let bytes: Vec<u8> = self.data.iter().flat_map(|v| v.to_le_bytes()).collect();
-            self.heights = base64::encode(&bytes);
-            self.encoded_revision = self.revision;
-        }
-        ar.text(&p("heights").hidden(), &mut self.heights);
-        if ar.reading() {
+        for i in (0..4) {
+            asset_ref(p_asset(ALBEDO_KEYS[i], "Texture"), self.layer_albedo[i]);
+            asset_ref(p_asset(NORMAL_KEYS[i], "Texture"), self.layer_normal[i]);
+            float(p(TILE_KEYS[i]), self.layer_tile[i]);
+            float(p(ROUGH_KEYS[i]), self.layer_roughness[i]);
+            float(p(METAL_KEYS[i]), self.layer_metallic[i]);
+        };
+        float(p("antiTiling"), self.anti_tiling);
+        float(p("macroScale"), self.macro_scale);
+        float(p("macroStrength"), self.macro_strength);
+        float(p("slopeBlend"), self.slope_blend);
+        float(p("slopeStart"), self.slope_start);
+        float(p("slopeEnd"), self.slope_end);
+        int(p("slopeLayer"), self.slope_layer);
+        float(p("heightBlend"), self.height_blend);
+        float(p("heightStart"), self.height_start);
+        float(p("heightEnd"), self.height_end);
+        int(p("heightLayer"), self.height_layer);
+        int(p("tileX"), self.tile_x);
+        int(p("tileZ"), self.tile_z);
+        text(p("tileGroup"), self.tile_group);
+        float(p("lodDistance"), self.lod_distance);
+        custom {
+            read => {
+                let _ = old_res;
+                if self.encoded_revision != self.revision && !self.data.is_empty() {
+                    let bytes: Vec<u8> = self.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let encoded = base64::encode(&bytes);
+                    ar.text(&p("heights").hidden(), &encoded);
+                } else {
+                    ar.text(&p("heights").hidden(), &self.heights);
+                }
+            },
+            write => {
+                if !ar.reading() && self.encoded_revision != self.revision && !self.data.is_empty() {
+                    let bytes: Vec<u8> = self.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    self.heights = base64::encode(&bytes);
+                    self.encoded_revision = self.revision;
+                }
+                ar.text(&p("heights").hidden(), &mut self.heights);
+            }
+        };
+        on_read {
             self.resolution = self.resolution.clamp(3, 513);
             self.anti_tiling = self.anti_tiling.clamp(0.0, 1.0);
             self.macro_scale = self.macro_scale.max(1e-3);
@@ -210,8 +224,8 @@ impl Component for Terrain {
             }
             self.mesh_dirty = true;
             self.revision = self.revision.wrapping_add(1);
-        }
-    }
+        };
+    });
 }
 
 impl Terrain {

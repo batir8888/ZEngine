@@ -6,7 +6,8 @@ use std::rc::Rc;
 
 use zengine_math::{Color, Quat, Vec3};
 use zengine_scene::{
-    Archive, Component, ComponentRegistry, Json, ObjectId, Scene, SceneListener, SceneSerializer, p, static_flags,
+    Component, ComponentRegistry, Json, ObjectId, Scene, SceneListener, SceneSerializer, describe_fields, p,
+    static_flags,
 };
 
 #[derive(Default)]
@@ -17,9 +18,9 @@ impl Component for TLight {
     fn type_name(&self) -> &'static str {
         "TLight"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("intensity"), &mut self.intensity);
-    }
+    describe_fields!(self, ar => {
+        float(p("intensity"), self.intensity);
+    });
 }
 
 #[derive(Default)]
@@ -32,11 +33,11 @@ impl Component for TMesh {
     fn type_name(&self) -> &'static str {
         "TMesh"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.asset_ref(&p("mesh"), &mut self.mesh);
-        ar.colour(&p("tint"), &mut self.tint);
-        ar.object_ref(&p("target"), &mut self.target);
-    }
+    describe_fields!(self, ar => {
+        asset_ref(p("mesh"), self.mesh);
+        colour(p("tint"), self.tint);
+        object_ref(p("target"), self.target);
+    });
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         self.target = map(self.target);
     }
@@ -114,7 +115,7 @@ fn hierarchy_components_and_round_trip() {
     scene.remove_component(scene.find_component_by_name(child, "TLight").unwrap());
     assert!(scene.add_component(child, "NoSuchComponent").is_none());
 
-    let doc = SceneSerializer::save(&mut scene);
+    let doc = SceneSerializer::save(&scene);
     let mut scene2 = Scene::new();
     assert!(SceneSerializer::load(&mut scene2, &doc));
     assert_eq!(scene2.objects().len(), 2);
@@ -126,7 +127,7 @@ fn hierarchy_components_and_round_trip() {
     assert_eq!(m2.target, p2, "object references follow the loaded ids");
     assert_eq!(scene2.get(c2).unwrap().static_flags, static_flags::BATCHING | static_flags::NAVIGATION);
     // Loading keeps ids: saving again gives the same document.
-    assert_eq!(SceneSerializer::save(&mut scene2), doc);
+    assert_eq!(SceneSerializer::save(&scene2), doc);
 
     scene.destroy(parent);
     scene.flush_destroyed();
@@ -336,7 +337,7 @@ fn ids_are_kept_and_instantiate_remaps() {
     let m2 = scene.add(root, TMesh::default()).unwrap();
     scene.get_as_mut::<TMesh>(m2).unwrap().target = outside;
 
-    let doc = SceneSerializer::save_subtree(&mut scene, root, true);
+    let doc = SceneSerializer::save_subtree(&scene, root, true);
     let mut map = std::collections::HashMap::new();
     let roots = SceneSerializer::instantiate_mapped(&mut scene, &doc, None, &mut map);
     assert_eq!(roots.len(), 1);
@@ -361,7 +362,7 @@ fn script_fields_refs_are_remapped() {
         sc.script_type = "Game.Mover".into();
         sc.fields = serde_json::json!({"target": {"$ref": a}, "list": [{"$ref": 9999}], "speed": 2.5});
     }
-    let doc = SceneSerializer::save_subtree(&mut scene, a, false);
+    let doc = SceneSerializer::save_subtree(&scene, a, false);
     let roots = SceneSerializer::instantiate(&mut scene, &doc, None);
     let new_b = scene.transform(roots[0]).children()[0];
     let f = &scene.get_component::<zengine_scene::components::ScriptComponent>(new_b).unwrap().fields;
@@ -492,7 +493,7 @@ fn additive_load_and_dont_destroy_on_load_preserve_handles() {
     let mut b = Scene::new();
     let b_root = b.create("FromB", None);
     let _b_child = b.create("ChildB", Some(b_root));
-    let doc_b = SceneSerializer::save(&mut b);
+    let doc_b = SceneSerializer::save(&b);
 
     let (name, roots_b) = SceneSerializer::load_additive(&mut a, &doc_b, 2).expect("additive load");
     assert_eq!(name, b.name);

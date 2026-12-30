@@ -6,7 +6,7 @@ use serde_json::{Map, json};
 use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, Quat, Vec2, Vec3};
 use zengine_scene::components::ScriptComponent;
-use zengine_scene::{Archive, Component, JsonReader, PropInfo, Scene, Transform};
+use zengine_scene::{Component, JsonReader, PropInfo, ReadArchive, Scene, Transform};
 
 use super::workspace::{Workspace, find_object};
 use crate::error::{CliError, CliResult, Kind, err};
@@ -69,37 +69,34 @@ impl Collector {
     }
 }
 
-impl Archive for Collector {
-    fn reading(&self) -> bool {
-        false
+impl ReadArchive for Collector {
+    fn bool(&mut self, p: &PropInfo, v: bool) {
+        self.push(p, PropKind::Bool, Json::Bool(v));
     }
-    fn bool(&mut self, p: &PropInfo, v: &mut bool) {
-        self.push(p, PropKind::Bool, Json::Bool(*v));
+    fn int(&mut self, p: &PropInfo, v: i32) {
+        self.push(p, PropKind::Int, Json::from(v));
     }
-    fn int(&mut self, p: &PropInfo, v: &mut i32) {
-        self.push(p, PropKind::Int, Json::from(*v));
+    fn float(&mut self, p: &PropInfo, v: f32) {
+        self.push(p, PropKind::Float, fl(v));
     }
-    fn float(&mut self, p: &PropInfo, v: &mut f32) {
-        self.push(p, PropKind::Float, fl(*v));
+    fn text(&mut self, p: &PropInfo, v: &str) {
+        self.push(p, PropKind::Text, Json::String(v.to_owned()));
     }
-    fn text(&mut self, p: &PropInfo, v: &mut String) {
-        self.push(p, PropKind::Text, Json::String(v.clone()));
-    }
-    fn vector(&mut self, p: &PropInfo, v: &mut Vec3) {
+    fn vector(&mut self, p: &PropInfo, v: Vec3) {
         self.push(p, PropKind::Vector3, json!([fl(v.x), fl(v.y), fl(v.z)]));
     }
-    fn vector2(&mut self, p: &PropInfo, v: &mut Vec2) {
+    fn vector2(&mut self, p: &PropInfo, v: Vec2) {
         // Stored like a vector3 with z = 0 (Archive::vector2's default).
         self.push(p, PropKind::Vector2, json!([fl(v.x), fl(v.y), fl(0.0)]));
     }
-    fn rotation(&mut self, p: &PropInfo, v: &mut Quat) {
+    fn rotation(&mut self, p: &PropInfo, v: Quat) {
         self.push(p, PropKind::Rotation, json!([fl(v.x), fl(v.y), fl(v.z), fl(v.w)]));
     }
-    fn colour(&mut self, p: &PropInfo, v: &mut Color) {
+    fn colour(&mut self, p: &PropInfo, v: Color) {
         self.push(p, PropKind::Color, json!([fl(v.r), fl(v.g), fl(v.b), fl(v.a)]));
     }
-    fn choice(&mut self, p: &PropInfo, v: &mut i32, names: &[&str]) {
-        let s = usize::try_from(*v).ok().and_then(|i| names.get(i)).map_or_else(|| v.to_string(), |n| (*n).to_owned());
+    fn choice(&mut self, p: &PropInfo, v: i32, names: &[&str]) {
+        let s = usize::try_from(v).ok().and_then(|i| names.get(i)).map_or_else(|| v.to_string(), |n| (*n).to_owned());
         self.0.push(Prop {
             info: *p,
             kind: PropKind::Choice,
@@ -107,26 +104,26 @@ impl Archive for Collector {
             value: Json::String(s),
         });
     }
-    fn asset_ref(&mut self, p: &PropInfo, v: &mut String) {
-        self.push(p, PropKind::Asset, Json::String(v.clone()));
+    fn asset_ref(&mut self, p: &PropInfo, v: &str) {
+        self.push(p, PropKind::Asset, Json::String(v.to_owned()));
     }
-    fn raw(&mut self, p: &PropInfo, v: &mut Json) {
+    fn raw(&mut self, p: &PropInfo, v: &Json) {
         self.push(p, PropKind::Raw, v.clone());
     }
-    fn object_ref(&mut self, p: &PropInfo, v: &mut ObjectId) {
-        self.push(p, PropKind::Object, json!({"$ref": *v}));
+    fn object_ref(&mut self, p: &PropInfo, v: ObjectId) {
+        self.push(p, PropKind::Object, json!({"$ref": v}));
     }
 }
 
-pub fn describe(c: &mut dyn Component) -> Vec<Prop> {
+pub fn describe(c: &dyn Component) -> Vec<Prop> {
     let mut col = Collector::default();
-    c.describe(&mut col);
+    c.describe_read(&mut col);
     col.0
 }
 
-pub fn describe_transform(mut t: Transform) -> Vec<Prop> {
+pub fn describe_transform(t: Transform) -> Vec<Prop> {
     let mut col = Collector::default();
-    t.describe(&mut col);
+    t.describe_read(&mut col);
     col.0
 }
 
@@ -426,10 +423,10 @@ pub fn find_target(scene: &Scene, go: ObjectId, ty: &str) -> CliResult<Target> {
     }
 }
 
-pub fn target_props(scene: &mut Scene, go: ObjectId, t: Target) -> Vec<Prop> {
+pub fn target_props(scene: &Scene, go: ObjectId, t: Target) -> Vec<Prop> {
     match t {
         Target::Transform => describe_transform(*scene.transform(go)),
-        Target::Component(c) => scene.component_mut(c).map(|e| describe(&mut e.data)).unwrap_or_default(),
+        Target::Component(c) => scene.component(c).map(|e| describe(&e.data)).unwrap_or_default(),
     }
 }
 

@@ -1,6 +1,6 @@
 use zengine_core::Json;
 
-use crate::{Archive, Component, p};
+use crate::{Component, describe_fields, p};
 
 /// Attaches a managed (C#) behaviour to a GameObject.
 #[derive(Debug)]
@@ -55,11 +55,13 @@ impl Component for ScriptComponent {
             ..Default::default()
         }))
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.text(&p("scriptType").hidden(), &mut self.script_type);
-        ar.raw(&p("fields").hidden(), &mut self.fields);
-        if ar.reading() && !self.fields.is_object() {
-            self.fields = Json::Object(Default::default());
-        }
-    }
+    describe_fields!(self, ar => {
+        text(p("scriptType").hidden(), self.script_type);
+        raw(p("fields").hidden(), self.fields);
+        on_read {
+            if !self.fields.is_object() {
+                self.fields = Json::Object(Default::default());
+            }
+        };
+    });
 }

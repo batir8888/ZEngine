@@ -5,7 +5,7 @@ use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, Vec2};
 
 use super::ref_id;
-use crate::{Archive, Component, ComponentRegistry, p, p_asset, p_range};
+use crate::{Component, ComponentRegistry, describe_fields, p, p_asset, p_range};
 
 /// C++ `CanvasScaleMode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,21 +73,21 @@ impl Component for Canvas {
     fn type_name(&self) -> &'static str {
         "Canvas"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         const RENDER_MODES: &[&str] = &["ScreenSpaceOverlay", "ScreenSpaceCamera", "WorldSpace"];
         const MODES: &[&str] = &["ConstantPixelSize", "ScaleWithScreenSize"];
         const MATCH_MODES: &[&str] = &["MatchWidthOrHeight", "Expand", "Shrink"];
-        ar.choice(&p("renderMode"), &mut self.render_mode, RENDER_MODES);
-        ar.object_ref(&p("worldCamera"), &mut self.world_camera);
-        ar.float(&p("planeDistance"), &mut self.plane_distance);
-        ar.text(&p("sortingLayer").sorting_layer(), &mut self.sorting_layer);
-        ar.int(&p("sortOrder"), &mut self.sort_order);
-        ar.choice(&p("scaleMode"), &mut self.scale_mode, MODES);
-        ar.float(&p_range("scaleFactor", 0.1, 8.0), &mut self.scale_factor);
-        ar.vector2(&p("referenceResolution"), &mut self.reference_resolution);
-        ar.choice(&p("screenMatchMode"), &mut self.screen_match_mode, MATCH_MODES);
-        ar.float(&p_range("match", 0.0, 1.0), &mut self.match_);
-    }
+        choice(p("renderMode"), self.render_mode, RENDER_MODES);
+        object_ref(p("worldCamera"), self.world_camera);
+        float(p("planeDistance"), self.plane_distance);
+        text(p("sortingLayer").sorting_layer(), self.sorting_layer);
+        int(p("sortOrder"), self.sort_order);
+        choice(p("scaleMode"), self.scale_mode, MODES);
+        float(p_range("scaleFactor", 0.1, 8.0), self.scale_factor);
+        vector2(p("referenceResolution"), self.reference_resolution);
+        choice(p("screenMatchMode"), self.screen_match_mode, MATCH_MODES);
+        float(p_range("match", 0.0, 1.0), self.match_);
+    });
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         self.world_camera = map(self.world_camera);
     }
@@ -123,15 +123,15 @@ impl Component for RectTransform {
     fn type_name(&self) -> &'static str {
         "RectTransform"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.vector2(&p("anchorMin"), &mut self.anchor_min);
-        ar.vector2(&p("anchorMax"), &mut self.anchor_max);
-        ar.vector2(&p("pivot"), &mut self.pivot);
-        ar.vector2(&p("anchoredPosition"), &mut self.anchored_position);
-        ar.vector2(&p("sizeDelta"), &mut self.size_delta);
-        ar.float(&p("rotation"), &mut self.rotation);
-        ar.vector2(&p("scale"), &mut self.scale);
-    }
+    describe_fields!(self, ar => {
+        vector2(p("anchorMin"), self.anchor_min);
+        vector2(p("anchorMax"), self.anchor_max);
+        vector2(p("pivot"), self.pivot);
+        vector2(p("anchoredPosition"), self.anchored_position);
+        vector2(p("sizeDelta"), self.size_delta);
+        float(p("rotation"), self.rotation);
+        vector2(p("scale"), self.scale);
+    });
     fn can_disable(&self) -> bool {
         false
     }
@@ -180,15 +180,15 @@ impl Component for UIImage {
     fn type_name(&self) -> &'static str {
         "UIImage"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.asset_ref(&p_asset("sprite", "Texture"), &mut self.sprite);
-        ar.colour(&p("color"), &mut self.color);
-        ar.bool(&p("raycastTarget"), &mut self.raycast_target);
-        ar.choice(&p("type"), &mut self.image_type, &["Simple", "Sliced", "Tiled", "Filled"]);
-        ar.bool(&p("fillCenter"), &mut self.fill_center);
-        ar.float(&p_range("pixelsPerUnitMultiplier", 0.01, 100.0), &mut self.pixels_per_unit_multiplier);
-        ar.float(&p_range("fillAmount", 0.0, 1.0), &mut self.fill_amount);
-    }
+    describe_fields!(self, ar => {
+        asset_ref(p_asset("sprite", "Texture"), self.sprite);
+        colour(p("color"), self.color);
+        bool(p("raycastTarget"), self.raycast_target);
+        choice(p("type"), self.image_type, &["Simple", "Sliced", "Tiled", "Filled"]);
+        bool(p("fillCenter"), self.fill_center);
+        float(p_range("pixelsPerUnitMultiplier", 0.01, 100.0), self.pixels_per_unit_multiplier);
+        float(p_range("fillAmount", 0.0, 1.0), self.fill_amount);
+    });
 }
 
 /// C++ `TextAlign`.
@@ -253,7 +253,7 @@ impl Component for UIText {
     fn type_name(&self) -> &'static str {
         "UIText"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         const ALIGN: &[&str] = &[
             "UpperLeft",
             "UpperCenter",
@@ -265,21 +265,21 @@ impl Component for UIText {
             "LowerCenter",
             "LowerRight",
         ];
-        ar.text(&p("text"), &mut self.text);
-        ar.asset_ref(&p_asset("font", "Font"), &mut self.font);
-        ar.float(&p("fontSize"), &mut self.font_size);
-        ar.colour(&p("color"), &mut self.color);
-        ar.choice(&p("alignment"), &mut self.alignment, ALIGN);
-        ar.bool(&p("wrap"), &mut self.wrap);
-        ar.bool(&p("raycastTarget"), &mut self.raycast_target);
-        ar.bool(&p("richText"), &mut self.rich_text);
-        ar.bool(&p("outlineEnabled"), &mut self.outline_enabled);
-        ar.colour(&p("outlineColor"), &mut self.outline_color);
-        ar.vector2(&p("outlineDistance"), &mut self.outline_distance);
-        ar.bool(&p("shadowEnabled"), &mut self.shadow_enabled);
-        ar.colour(&p("shadowColor"), &mut self.shadow_color);
-        ar.vector2(&p("shadowDistance"), &mut self.shadow_distance);
-    }
+        text(p("text"), self.text);
+        asset_ref(p_asset("font", "Font"), self.font);
+        float(p("fontSize"), self.font_size);
+        colour(p("color"), self.color);
+        choice(p("alignment"), self.alignment, ALIGN);
+        bool(p("wrap"), self.wrap);
+        bool(p("raycastTarget"), self.raycast_target);
+        bool(p("richText"), self.rich_text);
+        bool(p("outlineEnabled"), self.outline_enabled);
+        colour(p("outlineColor"), self.outline_color);
+        vector2(p("outlineDistance"), self.outline_distance);
+        bool(p("shadowEnabled"), self.shadow_enabled);
+        colour(p("shadowColor"), self.shadow_color);
+        vector2(p("shadowDistance"), self.shadow_distance);
+    });
 }
 
 /// UI focus navigation mode for selectable controls.
@@ -335,21 +335,21 @@ impl Component for UIButton {
     fn type_name(&self) -> &'static str {
         "UIButton"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         const NAV: &[&str] = &["Automatic", "Horizontal", "Vertical", "Explicit", "None"];
-        ar.bool(&p("interactable"), &mut self.interactable);
-        ar.colour(&p("normalColor"), &mut self.normal_color);
-        ar.colour(&p("hoverColor"), &mut self.hover_color);
-        ar.colour(&p("pressedColor"), &mut self.pressed_color);
-        ar.colour(&p("selectedColor"), &mut self.selected_color);
-        ar.colour(&p("disabledColor"), &mut self.disabled_color);
-        ar.choice(&p("navigationMode"), &mut self.navigation_mode, NAV);
-        ar.object_ref(&p("selectOnUp"), &mut self.select_on_up);
-        ar.object_ref(&p("selectOnDown"), &mut self.select_on_down);
-        ar.object_ref(&p("selectOnLeft"), &mut self.select_on_left);
-        ar.object_ref(&p("selectOnRight"), &mut self.select_on_right);
-        ar.raw(&p("onClick").hidden(), &mut self.on_click);
-    }
+        bool(p("interactable"), self.interactable);
+        colour(p("normalColor"), self.normal_color);
+        colour(p("hoverColor"), self.hover_color);
+        colour(p("pressedColor"), self.pressed_color);
+        colour(p("selectedColor"), self.selected_color);
+        colour(p("disabledColor"), self.disabled_color);
+        choice(p("navigationMode"), self.navigation_mode, NAV);
+        object_ref(p("selectOnUp"), self.select_on_up);
+        object_ref(p("selectOnDown"), self.select_on_down);
+        object_ref(p("selectOnLeft"), self.select_on_left);
+        object_ref(p("selectOnRight"), self.select_on_right);
+        raw(p("onClick").hidden(), self.on_click);
+    });
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         self.select_on_up = map(self.select_on_up);
         self.select_on_down = map(self.select_on_down);
@@ -392,12 +392,12 @@ impl Component for UIToggle {
     fn type_name(&self) -> &'static str {
         "UIToggle"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.bool(&p("isOn"), &mut self.is_on);
-        ar.bool(&p("interactable"), &mut self.interactable);
-        ar.colour(&p("backgroundColor"), &mut self.background_color);
-        ar.colour(&p("checkColor"), &mut self.check_color);
-    }
+    describe_fields!(self, ar => {
+        bool(p("isOn"), self.is_on);
+        bool(p("interactable"), self.interactable);
+        colour(p("backgroundColor"), self.background_color);
+        colour(p("checkColor"), self.check_color);
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -431,16 +431,16 @@ impl Component for UISlider {
     fn type_name(&self) -> &'static str {
         "UISlider"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("value"), &mut self.value);
-        ar.float(&p("minValue"), &mut self.min_value);
-        ar.float(&p("maxValue"), &mut self.max_value);
-        ar.bool(&p("wholeNumbers"), &mut self.whole_numbers);
-        ar.bool(&p("interactable"), &mut self.interactable);
-        ar.colour(&p("backgroundColor"), &mut self.background_color);
-        ar.colour(&p("fillColor"), &mut self.fill_color);
-        ar.colour(&p("handleColor"), &mut self.handle_color);
-    }
+    describe_fields!(self, ar => {
+        float(p("value"), self.value);
+        float(p("minValue"), self.min_value);
+        float(p("maxValue"), self.max_value);
+        bool(p("wholeNumbers"), self.whole_numbers);
+        bool(p("interactable"), self.interactable);
+        colour(p("backgroundColor"), self.background_color);
+        colour(p("fillColor"), self.fill_color);
+        colour(p("handleColor"), self.handle_color);
+    });
 }
 
 /// Controls alpha, interactability and raycast blocking for an entire UI subtree.
@@ -462,12 +462,12 @@ impl Component for CanvasGroup {
     fn type_name(&self) -> &'static str {
         "CanvasGroup"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p_range("alpha", 0.0, 1.0), &mut self.alpha);
-        ar.bool(&p("interactable"), &mut self.interactable);
-        ar.bool(&p("blocksRaycasts"), &mut self.blocks_raycasts);
-        ar.bool(&p("ignoreParentGroups"), &mut self.ignore_parent_groups);
-    }
+    describe_fields!(self, ar => {
+        float(p_range("alpha", 0.0, 1.0), self.alpha);
+        bool(p("interactable"), self.interactable);
+        bool(p("blocksRaycasts"), self.blocks_raycasts);
+        bool(p("ignoreParentGroups"), self.ignore_parent_groups);
+    });
 }
 
 /// Shared properties for [`VerticalLayoutGroup`] and [`HorizontalLayoutGroup`].
@@ -506,7 +506,7 @@ impl Default for LayoutGroupBase {
 }
 
 impl LayoutGroupBase {
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         const ALIGN: &[&str] = &[
             "UpperLeft",
             "UpperCenter",
@@ -518,18 +518,18 @@ impl LayoutGroupBase {
             "LowerCenter",
             "LowerRight",
         ];
-        ar.float(&p("paddingLeft"), &mut self.padding_left);
-        ar.float(&p("paddingRight"), &mut self.padding_right);
-        ar.float(&p("paddingTop"), &mut self.padding_top);
-        ar.float(&p("paddingBottom"), &mut self.padding_bottom);
-        ar.float(&p("spacing"), &mut self.spacing);
-        ar.choice(&p("childAlignment"), &mut self.child_alignment, ALIGN);
-        ar.bool(&p("childControlWidth"), &mut self.child_control_width);
-        ar.bool(&p("childControlHeight"), &mut self.child_control_height);
-        ar.bool(&p("childForceExpandWidth"), &mut self.child_force_expand_width);
-        ar.bool(&p("childForceExpandHeight"), &mut self.child_force_expand_height);
-        ar.bool(&p("reverseArrangement"), &mut self.reverse_arrangement);
-    }
+        float(p("paddingLeft"), self.padding_left);
+        float(p("paddingRight"), self.padding_right);
+        float(p("paddingTop"), self.padding_top);
+        float(p("paddingBottom"), self.padding_bottom);
+        float(p("spacing"), self.spacing);
+        choice(p("childAlignment"), self.child_alignment, ALIGN);
+        bool(p("childControlWidth"), self.child_control_width);
+        bool(p("childControlHeight"), self.child_control_height);
+        bool(p("childForceExpandWidth"), self.child_force_expand_width);
+        bool(p("childForceExpandHeight"), self.child_force_expand_height);
+        bool(p("reverseArrangement"), self.reverse_arrangement);
+    });
 }
 
 #[derive(Clone, Debug, Default)]
@@ -541,9 +541,9 @@ impl Component for VerticalLayoutGroup {
     fn type_name(&self) -> &'static str {
         "VerticalLayoutGroup"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+    });
 }
 
 #[derive(Clone, Debug, Default)]
@@ -555,9 +555,9 @@ impl Component for HorizontalLayoutGroup {
     fn type_name(&self) -> &'static str {
         "HorizontalLayoutGroup"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+    });
 }
 
 /// Fit mode for [`ContentSizeFitter`].
@@ -581,11 +581,11 @@ impl Component for ContentSizeFitter {
     fn type_name(&self) -> &'static str {
         "ContentSizeFitter"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         const FIT: &[&str] = &["Unconstrained", "MinSize", "PreferredSize"];
-        ar.choice(&p("horizontalFit"), &mut self.horizontal_fit, FIT);
-        ar.choice(&p("verticalFit"), &mut self.vertical_fit, FIT);
-    }
+        choice(p("horizontalFit"), self.horizontal_fit, FIT);
+        choice(p("verticalFit"), self.vertical_fit, FIT);
+    });
 }
 
 /// Explicit sizing hints for layout groups and [`ContentSizeFitter`]. Negative values mean "unset".
@@ -618,15 +618,15 @@ impl Component for LayoutElement {
     fn type_name(&self) -> &'static str {
         "LayoutElement"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.bool(&p("ignoreLayout"), &mut self.ignore_layout);
-        ar.float(&p("minWidth"), &mut self.min_width);
-        ar.float(&p("minHeight"), &mut self.min_height);
-        ar.float(&p("preferredWidth"), &mut self.preferred_width);
-        ar.float(&p("preferredHeight"), &mut self.preferred_height);
-        ar.float(&p("flexibleWidth"), &mut self.flexible_width);
-        ar.float(&p("flexibleHeight"), &mut self.flexible_height);
-    }
+    describe_fields!(self, ar => {
+        bool(p("ignoreLayout"), self.ignore_layout);
+        float(p("minWidth"), self.min_width);
+        float(p("minHeight"), self.min_height);
+        float(p("preferredWidth"), self.preferred_width);
+        float(p("preferredHeight"), self.preferred_height);
+        float(p("flexibleWidth"), self.flexible_width);
+        float(p("flexibleHeight"), self.flexible_height);
+    });
 }
 
 /// Clips all descendant UI elements to this element's rectangle (minus optional padding).
@@ -642,12 +642,12 @@ impl Component for RectMask2D {
     fn type_name(&self) -> &'static str {
         "RectMask2D"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("paddingLeft"), &mut self.padding_left);
-        ar.float(&p("paddingBottom"), &mut self.padding_bottom);
-        ar.float(&p("paddingRight"), &mut self.padding_right);
-        ar.float(&p("paddingTop"), &mut self.padding_top);
-    }
+    describe_fields!(self, ar => {
+        float(p("paddingLeft"), self.padding_left);
+        float(p("paddingBottom"), self.padding_bottom);
+        float(p("paddingRight"), self.padding_right);
+        float(p("paddingTop"), self.padding_top);
+    });
 }
 
 /// Clips descendant UI elements to this element's graphic shape/rect and optionally hides the mask graphic itself.
@@ -666,9 +666,9 @@ impl Component for Mask {
     fn type_name(&self) -> &'static str {
         "Mask"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.bool(&p("showMaskGraphic"), &mut self.show_mask_graphic);
-    }
+    describe_fields!(self, ar => {
+        bool(p("showMaskGraphic"), self.show_mask_graphic);
+    });
 }
 
 /// Movement mode for [`ScrollRect`].
@@ -715,17 +715,17 @@ impl Component for ScrollRect {
     fn type_name(&self) -> &'static str {
         "ScrollRect"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         const MOVE: &[&str] = &["Unrestricted", "Elastic", "Clamped"];
-        ar.object_ref(&p("content"), &mut self.content);
-        ar.object_ref(&p("viewport"), &mut self.viewport);
-        ar.bool(&p("horizontal"), &mut self.horizontal);
-        ar.bool(&p("vertical"), &mut self.vertical);
-        ar.choice(&p("movementType"), &mut self.movement_type, MOVE);
-        ar.float(&p_range("elasticity", 0.0, 1.0), &mut self.elasticity);
-        ar.float(&p("scrollSensitivity"), &mut self.scroll_sensitivity);
-        ar.vector2(&p("normalizedPosition"), &mut self.normalized_position);
-    }
+        object_ref(p("content"), self.content);
+        object_ref(p("viewport"), self.viewport);
+        bool(p("horizontal"), self.horizontal);
+        bool(p("vertical"), self.vertical);
+        choice(p("movementType"), self.movement_type, MOVE);
+        float(p_range("elasticity", 0.0, 1.0), self.elasticity);
+        float(p("scrollSensitivity"), self.scroll_sensitivity);
+        vector2(p("normalizedPosition"), self.normalized_position);
+    });
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         self.content = map(self.content);
         self.viewport = map(self.viewport);
@@ -749,10 +749,10 @@ impl Component for UIOutline {
     fn type_name(&self) -> &'static str {
         "UIOutline"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.colour(&p("effectColor"), &mut self.effect_color);
-        ar.vector2(&p("effectDistance"), &mut self.effect_distance);
-    }
+    describe_fields!(self, ar => {
+        colour(p("effectColor"), self.effect_color);
+        vector2(p("effectDistance"), self.effect_distance);
+    });
 }
 
 /// Drop shadow effect component for [`UIText`] (alternative to `UIText.shadow_enabled`).
@@ -772,10 +772,10 @@ impl Component for UIShadow {
     fn type_name(&self) -> &'static str {
         "UIShadow"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.colour(&p("effectColor"), &mut self.effect_color);
-        ar.vector2(&p("effectDistance"), &mut self.effect_distance);
-    }
+    describe_fields!(self, ar => {
+        colour(p("effectColor"), self.effect_color);
+        vector2(p("effectDistance"), self.effect_distance);
+    });
 }
 
 /// C++ `RegisterUIComponents()`.

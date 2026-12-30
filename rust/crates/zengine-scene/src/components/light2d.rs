@@ -4,7 +4,7 @@
 use zengine_core::Json;
 use zengine_math::Color;
 
-use crate::{Archive, Component, p, p_asset, p_range};
+use crate::{Component, describe_fields, p, p_asset, p_range};
 
 /// Unity's `Light2D.LightType` (Parametric = 0 is not used).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,30 +110,32 @@ impl Component for Light2D {
     fn type_name(&self) -> &'static str {
         "Light2D"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.choice(&p("lightType"), &mut self.light_type, &LIGHT2D_TYPE_NAMES);
-        ar.colour(&p("color"), &mut self.color);
-        ar.float(&p_range("intensity", 0.0, 10.0), &mut self.intensity);
-        ar.float(&p("pointLightInnerRadius"), &mut self.inner_radius);
-        ar.float(&p("pointLightOuterRadius"), &mut self.outer_radius);
-        ar.float(&p_range("pointLightInnerAngle", 0.0, 360.0), &mut self.inner_angle);
-        ar.float(&p_range("pointLightOuterAngle", 0.0, 360.0), &mut self.outer_angle);
-        ar.float(&p_range("falloffIntensity", 0.0, 1.0), &mut self.falloff_intensity);
-        ar.asset_ref(&p_asset("lightCookieSprite", "Texture"), &mut self.light_cookie_sprite);
-        ar.text(&p("targetSortingLayers"), &mut self.target_sorting_layers);
-        ar.bool(&p("shadowsEnabled"), &mut self.shadows_enabled);
-        ar.float(&p_range("shadowIntensity", 0.0, 1.0), &mut self.shadow_intensity);
-        ar.choice(&p("normalMapQuality"), &mut self.normal_map_quality, &NORMAL_MAP_QUALITY_NAMES);
-        ar.float(&p("normalMapDistance"), &mut self.normal_map_distance);
-        ar.float(&p("shapeLightFalloffSize"), &mut self.shape_light_falloff_size);
-        ar.bool(&p("volumetricEnabled"), &mut self.volumetric_enabled);
-        ar.float(&p_range("volumeIntensity", 0.0, 10.0), &mut self.volume_intensity);
-        ar.float(&p_range("shadowVolumeIntensity", 0.0, 1.0), &mut self.shadow_volume_intensity);
-        ar.raw(&p("shapePath").hidden(), &mut self.shape_path);
-        if ar.reading() && !self.shape_path.is_array() {
-            self.shape_path = Self::default_shape();
-        }
-    }
+    describe_fields!(self, ar => {
+        choice(p("lightType"), self.light_type, &LIGHT2D_TYPE_NAMES);
+        colour(p("color"), self.color);
+        float(p_range("intensity", 0.0, 10.0), self.intensity);
+        float(p("pointLightInnerRadius"), self.inner_radius);
+        float(p("pointLightOuterRadius"), self.outer_radius);
+        float(p_range("pointLightInnerAngle", 0.0, 360.0), self.inner_angle);
+        float(p_range("pointLightOuterAngle", 0.0, 360.0), self.outer_angle);
+        float(p_range("falloffIntensity", 0.0, 1.0), self.falloff_intensity);
+        asset_ref(p_asset("lightCookieSprite", "Texture"), self.light_cookie_sprite);
+        text(p("targetSortingLayers"), self.target_sorting_layers);
+        bool(p("shadowsEnabled"), self.shadows_enabled);
+        float(p_range("shadowIntensity", 0.0, 1.0), self.shadow_intensity);
+        choice(p("normalMapQuality"), self.normal_map_quality, &NORMAL_MAP_QUALITY_NAMES);
+        float(p("normalMapDistance"), self.normal_map_distance);
+        float(p("shapeLightFalloffSize"), self.shape_light_falloff_size);
+        bool(p("volumetricEnabled"), self.volumetric_enabled);
+        float(p_range("volumeIntensity", 0.0, 10.0), self.volume_intensity);
+        float(p_range("shadowVolumeIntensity", 0.0, 1.0), self.shadow_volume_intensity);
+        raw(p("shapePath").hidden(), self.shape_path);
+        on_read {
+            if !self.shape_path.is_array() {
+                self.shape_path = Self::default_shape();
+            }
+        };
+    });
 }
 
 /// Makes its object cast 2D shadows from point lights: the polygon `shape_path` (object space, x y pairs), or the
@@ -176,12 +178,14 @@ impl Component for ShadowCaster2D {
     fn type_name(&self) -> &'static str {
         "ShadowCaster2D"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.bool(&p("castsShadows"), &mut self.casts_shadows);
-        ar.bool(&p("selfShadows"), &mut self.self_shadows);
-        ar.raw(&p("shapePath").hidden(), &mut self.shape_path);
-        if ar.reading() && !self.shape_path.is_array() {
-            self.shape_path = Json::Array(Vec::new());
-        }
-    }
+    describe_fields!(self, ar => {
+        bool(p("castsShadows"), self.casts_shadows);
+        bool(p("selfShadows"), self.self_shadows);
+        raw(p("shapePath").hidden(), self.shape_path);
+        on_read {
+            if !self.shape_path.is_array() {
+                self.shape_path = Json::Array(Vec::new());
+            }
+        };
+    });
 }

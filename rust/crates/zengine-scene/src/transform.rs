@@ -4,7 +4,7 @@ use std::ops::Deref;
 use zengine_core::{NULL_ID, ObjectId};
 use zengine_math::{Mat4, Quat, Vec3};
 
-use crate::{Archive, p};
+use crate::{describe_fields, p};
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -38,23 +38,18 @@ impl Transform {
         self.local_rotation.to_euler()
     }
 
-    /// The serialized properties as JSON (writing does not need `&mut`).
+    /// The serialized properties as JSON.
     pub fn props_json(&self) -> serde_json::Map<String, zengine_core::Json> {
         let mut props = serde_json::Map::new();
-        let mut ar = crate::JsonWriter::new(&mut props);
-        let (mut pos, mut rot, mut scale) = (self.local_position, self.local_rotation, self.local_scale);
-        ar.vector(&p("position"), &mut pos);
-        ar.rotation(&p("rotation"), &mut rot);
-        ar.vector(&p("scale"), &mut scale);
+        self.describe_read(&mut crate::JsonWriter::new(&mut props));
         props
     }
 
-    /// Serialized properties (the caller marks the transform dirty after reading).
-    pub fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.vector(&p("position"), &mut self.local_position);
-        ar.rotation(&p("rotation"), &mut self.local_rotation);
-        ar.vector(&p("scale"), &mut self.local_scale);
-    }
+    describe_fields!(pub self, ar => {
+        vector(p("position"), self.local_position);
+        rotation(p("rotation"), self.local_rotation);
+        vector(p("scale"), self.local_scale);
+    });
 }
 
 /// A GameObject's Transform as read from the scene: the local values plus its place in the hierarchy.

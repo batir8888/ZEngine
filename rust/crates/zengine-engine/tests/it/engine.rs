@@ -97,7 +97,7 @@ fn play_mode_physics_and_restore() {
     let e = engine(&root);
     assert!(e.open_scene("Assets/Scenes/Physics.scene"));
     let start = y_of(&e, "Ball 1");
-    let saved = SceneSerializer::save(&mut e.scene().borrow_mut());
+    let saved = SceneSerializer::save(&e.scene().borrow_mut());
 
     assert!(e.enter_play());
     assert_eq!(e.state(), PlayState::Playing);
@@ -161,7 +161,7 @@ fn play_mode_physics_and_restore() {
     assert!(!e.physics().borrow().active() && !e.physics_2d().borrow().active());
     assert_eq!(e.time_scale.get(), 1.0);
     assert_eq!(y_of(&e, "Ball 1"), start, "the edited scene comes back");
-    assert_eq!(SceneSerializer::save(&mut e.scene().borrow_mut()), saved);
+    assert_eq!(SceneSerializer::save(&e.scene().borrow_mut()), saved);
     assert_eq!(e.scene().borrow().path, "Assets/Scenes/Physics.scene");
     // Ticks in edit mode do nothing.
     e.tick(1.0 / 60.0);
@@ -188,7 +188,7 @@ fn cloth_moves_bones_while_playing_and_stop_restores_them() {
         s.add(head, Cloth { root_bones: vec![bones[0]], restoration: 0.0, damping: 0.3, ..Cloth::default() });
     }
     assert!(e.save_scene("Assets/Scenes/Hair.scene"));
-    let saved = SceneSerializer::save(&mut e.scene().borrow_mut());
+    let saved = SceneSerializer::save(&e.scene().borrow_mut());
 
     assert!(e.enter_play());
     for _ in 0..180 {
@@ -211,7 +211,7 @@ fn cloth_moves_bones_while_playing_and_stop_restores_them() {
     e.exit_play();
     assert!(e.cloth().borrow().is_empty());
     assert_eq!(y_of(&e, "Hair 3"), 3.0);
-    assert_eq!(SceneSerializer::save(&mut e.scene().borrow_mut()), saved);
+    assert_eq!(SceneSerializer::save(&e.scene().borrow_mut()), saved);
 }
 
 #[test]
@@ -332,7 +332,7 @@ fn players_strip_editor_only_objects() {
         s.get_mut(a).unwrap().tag = "EditorOnly".into();
         s.create("Child", Some(a));
         s.create("Game", None);
-        let text = serde_json::to_string_pretty(&SceneSerializer::save(&mut s)).unwrap();
+        let text = serde_json::to_string_pretty(&SceneSerializer::save(&s)).unwrap();
         std::fs::write(root.join("Assets/Scenes/Tools.scene"), text).unwrap();
     }
     let editor = engine(&root);

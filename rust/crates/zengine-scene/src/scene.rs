@@ -879,16 +879,15 @@ impl Scene {
         true
     }
 
-    /// Reads a component's type name, enabled flag, and serialized properties without marking it dirty or
-    /// triggering change recorders.
-    pub(crate) fn describe_component_untracked(
-        &mut self,
+    /// Reads a component's type name, enabled flag, and serialized properties without mutating the scene.
+    pub(crate) fn describe_component(
+        &self,
         cid: ObjectId,
     ) -> Option<(&'static str, bool, serde_json::Map<String, zengine_core::Json>)> {
         let s = *self.components.get(&cid)?;
-        let e = self.columns[s.col as usize].entry_mut(s.row as usize);
+        let e = self.columns[s.col as usize].entry(s.row as usize);
         let mut props = serde_json::Map::new();
-        e.data.describe(&mut JsonWriter::new(&mut props));
+        e.data.describe_read(&mut JsonWriter::new(&mut props));
         Some((e.data.type_name(), e.enabled, props))
     }
 
@@ -905,9 +904,9 @@ impl Scene {
         true
     }
 
-    /// Reads a component's serialized properties as JSON without marking it dirty or triggering change recorders.
-    pub fn describe_component_json(&mut self, cid: ObjectId) -> Option<serde_json::Map<String, zengine_core::Json>> {
-        self.describe_component_untracked(cid).map(|(_, _, props)| props)
+    /// Reads a component's serialized properties as JSON.
+    pub fn describe_component_json(&self, cid: ObjectId) -> Option<serde_json::Map<String, zengine_core::Json>> {
+        self.describe_component(cid).map(|(_, _, props)| props)
     }
 
     #[inline]
@@ -1706,17 +1705,6 @@ impl Scene {
             self.note_change(ty, id);
         }
         Some(self.columns[s.col as usize].entry_mut(s.row as usize))
-    }
-
-    /// Read-only `describe` access to a component without triggering change logs or play-mode snapshots.
-    /// Caller must NOT mutate the component through the reference.
-    pub fn inspect_component_untracked<R>(
-        &mut self,
-        id: ObjectId,
-        f: impl FnOnce(&mut ComponentEntry) -> R,
-    ) -> Option<R> {
-        let s = *self.components.get(&id)?;
-        Some(f(self.columns[s.col as usize].entry_mut(s.row as usize)))
     }
     /// The owner of a component or Transform id.
     pub fn component_owner(&self, id: ObjectId) -> Option<ObjectId> {

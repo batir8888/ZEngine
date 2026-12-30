@@ -276,11 +276,11 @@ fn scene_round_trip() {
     let pos = scene.transform(go).local_position;
     assert_eq!((pos.x, pos.y, pos.z), (1.0, 2.0, -3.0));
     let cid = scene.find_component_by_name(go, "Light").unwrap();
-    let props = zengine_scene::serializer::describe_to_json(&mut scene.component_mut(cid).unwrap().data);
+    let props = zengine_scene::serializer::describe_to_json(&scene.component(cid).unwrap().data);
     assert_eq!(Json::Object(props), light["props"]);
     assert_eq!(tree["data"]["count"].as_u64().unwrap() as usize, scene.objects().len());
     // Saving the reloaded scene gives the same file (deterministic JSON).
-    let again = serde_json::to_string_pretty(&zengine_scene::SceneSerializer::save(&mut scene)).unwrap() + "\n";
+    let again = serde_json::to_string_pretty(&zengine_scene::SceneSerializer::save(&scene)).unwrap() + "\n";
     assert_eq!(again.replace("\r\n", "\n"), text.replace("\r\n", "\n"));
 
     // Children, paths with duplicates, reparent, delete.

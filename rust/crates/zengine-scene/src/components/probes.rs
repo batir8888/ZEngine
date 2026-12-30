@@ -2,7 +2,7 @@
 
 use zengine_math::{Color, Vec3};
 
-use crate::{Archive, Component, p, p_range};
+use crate::{Component, describe_fields, p, p_range};
 
 /// When a reflection probe draws its cubemap (Unity's `ReflectionProbeMode` and `ReflectionProbeRefreshMode`
 /// in one).
@@ -70,21 +70,21 @@ impl Component for ReflectionProbe {
     fn type_name(&self) -> &'static str {
         "ReflectionProbe"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.choice(&p("refreshMode"), &mut self.refresh, &PROBE_REFRESH_NAMES);
-        ar.float(&p_range("intensity", 0.0, 8.0), &mut self.intensity);
-        ar.int(&p("importance"), &mut self.importance);
-        ar.bool(&p("boxProjection"), &mut self.box_projection);
-        ar.float(&p("blendDistance"), &mut self.blend_distance);
-        ar.vector(&p("size"), &mut self.size);
-        ar.vector(&p("center"), &mut self.center);
-        ar.int(&p_range("resolution", 16.0, 1024.0), &mut self.resolution);
-        ar.float(&p("nearClip"), &mut self.near_clip);
-        ar.float(&p("farClip"), &mut self.far_clip);
-        ar.int(&p("cullingMask").layer_mask(), &mut self.culling_mask);
-        ar.bool(&p("solidBackground"), &mut self.solid_background);
-        ar.colour(&p("background"), &mut self.background);
-    }
+    describe_fields!(self, ar => {
+        choice(p("refreshMode"), self.refresh, &PROBE_REFRESH_NAMES);
+        float(p_range("intensity", 0.0, 8.0), self.intensity);
+        int(p("importance"), self.importance);
+        bool(p("boxProjection"), self.box_projection);
+        float(p("blendDistance"), self.blend_distance);
+        vector(p("size"), self.size);
+        vector(p("center"), self.center);
+        int(p_range("resolution", 16.0, 1024.0), self.resolution);
+        float(p("nearClip"), self.near_clip);
+        float(p("farClip"), self.far_clip);
+        int(p("cullingMask").layer_mask(), self.culling_mask);
+        bool(p("solidBackground"), self.solid_background);
+        colour(p("background"), self.background);
+    });
 }
 
 /// A box of light probes for baked lighting (Lighting > Generate Lighting): a grid with `spacing` between probes
@@ -110,10 +110,10 @@ impl Component for ProbeVolume {
     fn type_name(&self) -> &'static str {
         "ProbeVolume"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.vector(&p("size"), &mut self.size);
-        ar.vector(&p("center"), &mut self.center);
-        ar.float(&p_range("spacing", 0.1, 20.0), &mut self.spacing);
-        ar.float(&p_range("normalBias", 0.0, 1.0), &mut self.normal_bias);
-    }
+    describe_fields!(self, ar => {
+        vector(p("size"), self.size);
+        vector(p("center"), self.center);
+        float(p_range("spacing", 0.1, 20.0), self.spacing);
+        float(p_range("normalBias", 0.0, 1.0), self.normal_bias);
+    });
 }

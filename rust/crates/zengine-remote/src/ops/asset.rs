@@ -588,12 +588,12 @@ fn create(
             let sun = s.create("Directional Light", None);
             s.transform_mut(sun).local_rotation = zengine_math::Quat::euler(zengine_math::Vec3::new(50.0, -30.0, 0.0));
             s.add_component(sun, "Light");
-            Some(dump(&SceneSerializer::save(&mut s)))
+            Some(dump(&SceneSerializer::save(&s)))
         }
         AssetKind::Prefab => {
             let mut s = Scene::new();
             let root = s.create(&name, None);
-            Some(dump(&SceneSerializer::save_subtree(&mut s, root, false)))
+            Some(dump(&SceneSerializer::save_subtree(&s, root, false)))
         }
         AssetKind::Shader => Some(UNLIT_SHADER.replace("#NAME#", &name)),
         AssetKind::Compute => Some(COMPUTE_SHADER.to_owned()),

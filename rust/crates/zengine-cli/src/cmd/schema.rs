@@ -81,13 +81,8 @@ fn component(name: &str) -> CliResult<Report> {
             Some("Rotation also accepts Euler angles [x, y, z] in degrees"),
         )
     } else if name == "Script" {
-        let mut s = ScriptComponent::default();
-        (
-            describe(&mut s),
-            None,
-            true,
-            Some("Fields of C# scripts are only known when the scripts run; set them by name"),
-        )
+        let s = ScriptComponent::default();
+        (describe(&s), None, true, Some("Fields of C# scripts are only known when the scripts run; set them by name"))
     } else {
         let Some(mut c) = ComponentRegistry::create(name) else {
             let mut known = vec!["Transform".to_string()];

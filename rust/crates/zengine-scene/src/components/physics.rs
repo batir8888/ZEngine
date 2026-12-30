@@ -4,7 +4,7 @@
 use zengine_core::ObjectId;
 use zengine_math::Vec3;
 
-use crate::{Archive, Component, Scene, p, p_asset, p_range};
+use crate::{Component, Scene, describe_fields, p, p_asset, p_range};
 
 pub const COLLIDER_FAMILY: &str = "Collider";
 pub const JOINT_FAMILY: &str = "Joint";
@@ -47,21 +47,21 @@ impl Component for Rigidbody {
     fn clone_serialized(&self) -> Option<Box<dyn Component>> {
         Some(Box::new(self.clone()))
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("mass"), &mut self.mass);
-        ar.float(&p_range("drag", 0.0, 10.0), &mut self.drag);
-        ar.float(&p_range("angularDrag", 0.0, 10.0), &mut self.angular_drag);
-        ar.bool(&p("useGravity"), &mut self.use_gravity);
-        ar.bool(&p("isKinematic"), &mut self.is_kinematic);
-        ar.bool(&p("freezeRotation"), &mut self.freeze_rotation);
-        ar.bool(&p("continuous"), &mut self.continuous);
-        ar.bool(&p("freezePosX"), &mut self.freeze_position[0]);
-        ar.bool(&p("freezePosY"), &mut self.freeze_position[1]);
-        ar.bool(&p("freezePosZ"), &mut self.freeze_position[2]);
-        ar.bool(&p("freezeRotX"), &mut self.freeze_rotation_axis[0]);
-        ar.bool(&p("freezeRotY"), &mut self.freeze_rotation_axis[1]);
-        ar.bool(&p("freezeRotZ"), &mut self.freeze_rotation_axis[2]);
-    }
+    describe_fields!(self, ar => {
+        float(p("mass"), self.mass);
+        float(p_range("drag", 0.0, 10.0), self.drag);
+        float(p_range("angularDrag", 0.0, 10.0), self.angular_drag);
+        bool(p("useGravity"), self.use_gravity);
+        bool(p("isKinematic"), self.is_kinematic);
+        bool(p("freezeRotation"), self.freeze_rotation);
+        bool(p("continuous"), self.continuous);
+        bool(p("freezePosX"), self.freeze_position[0]);
+        bool(p("freezePosY"), self.freeze_position[1]);
+        bool(p("freezePosZ"), self.freeze_position[2]);
+        bool(p("freezeRotX"), self.freeze_rotation_axis[0]);
+        bool(p("freezeRotY"), self.freeze_rotation_axis[1]);
+        bool(p("freezeRotZ"), self.freeze_rotation_axis[2]);
+    });
 }
 
 // ---- colliders ---------------------------------------------------------------------------------
@@ -82,12 +82,12 @@ impl Default for ColliderBase {
 }
 
 impl ColliderBase {
-    pub fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.bool(&p("isTrigger"), &mut self.is_trigger);
-        ar.vector(&p("center"), &mut self.center);
-        ar.float(&p_range("friction", 0.0, 2.0), &mut self.friction);
-        ar.float(&p_range("bounciness", 0.0, 1.0), &mut self.bounciness);
-    }
+    describe_fields!(pub self, ar => {
+        bool(p("isTrigger"), self.is_trigger);
+        vector(p("center"), self.center);
+        float(p_range("friction", 0.0, 2.0), self.friction);
+        float(p_range("bounciness", 0.0, 1.0), self.bounciness);
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -112,10 +112,10 @@ impl Component for BoxCollider {
     fn family(&self) -> Option<&'static str> {
         Some(COLLIDER_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-        ar.vector(&p("size"), &mut self.size);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+        vector(p("size"), self.size);
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -140,10 +140,10 @@ impl Component for SphereCollider {
     fn family(&self) -> Option<&'static str> {
         Some(COLLIDER_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-        ar.float(&p("radius"), &mut self.radius);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+        float(p("radius"), self.radius);
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -167,11 +167,11 @@ impl Component for CapsuleCollider {
     fn family(&self) -> Option<&'static str> {
         Some(COLLIDER_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-        ar.float(&p("radius"), &mut self.radius);
-        ar.float(&p("height"), &mut self.height);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+        float(p("radius"), self.radius);
+        float(p("height"), self.height);
+    });
 }
 
 /// Collision geometry taken from a mesh (convex hull for moving bodies, exact triangles for static ones).
@@ -196,11 +196,11 @@ impl Component for MeshCollider {
     fn family(&self) -> Option<&'static str> {
         Some(COLLIDER_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-        ar.asset_ref(&p_asset("mesh", "Mesh"), &mut self.mesh);
-        ar.bool(&p("convex"), &mut self.convex);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+        asset_ref(p_asset("mesh", "Mesh"), self.mesh);
+        bool(p("convex"), self.convex);
+    });
 }
 
 /// Capsule character moved with collide-and-slide (no physics-driven motion).
@@ -224,14 +224,14 @@ impl Component for CharacterController {
     fn type_name(&self) -> &'static str {
         "CharacterController"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("height"), &mut self.height);
-        ar.float(&p("radius"), &mut self.radius);
-        ar.vector(&p("center"), &mut self.center);
-        ar.float(&p_range("slopeLimit", 0.0, 89.0), &mut self.slope_limit);
-        ar.float(&p("stepOffset"), &mut self.step_offset);
-        ar.float(&p("skinWidth"), &mut self.skin_width);
-    }
+    describe_fields!(self, ar => {
+        float(p("height"), self.height);
+        float(p("radius"), self.radius);
+        vector(p("center"), self.center);
+        float(p_range("slopeLimit", 0.0, 89.0), self.slope_limit);
+        float(p("stepOffset"), self.step_offset);
+        float(p("skinWidth"), self.skin_width);
+    });
 }
 
 // ---- joints ------------------------------------------------------------------------------------
@@ -248,11 +248,11 @@ pub struct JointBase {
 }
 
 impl JointBase {
-    pub fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.object_ref(&p("connectedBody"), &mut self.connected_body);
-        ar.vector(&p("anchor"), &mut self.anchor);
-        ar.bool(&p("enableCollision"), &mut self.enable_collision);
-    }
+    describe_fields!(pub self, ar => {
+        object_ref(p("connectedBody"), self.connected_body);
+        vector(p("anchor"), self.anchor);
+        bool(p("enableCollision"), self.enable_collision);
+    });
     pub fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         self.connected_body = map(self.connected_body);
     }
@@ -270,9 +270,9 @@ impl Component for FixedJoint {
     fn family(&self) -> Option<&'static str> {
         Some(JOINT_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+    });
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         self.base.remap_object_refs(map);
     }
@@ -307,13 +307,13 @@ impl Component for HingeJoint {
     fn family(&self) -> Option<&'static str> {
         Some(JOINT_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-        ar.vector(&p("axis"), &mut self.axis);
-        ar.bool(&p("useLimits"), &mut self.use_limits);
-        ar.float(&p_range("minAngle", -180.0, 180.0), &mut self.min_angle);
-        ar.float(&p_range("maxAngle", -180.0, 180.0), &mut self.max_angle);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+        vector(p("axis"), self.axis);
+        bool(p("useLimits"), self.use_limits);
+        float(p_range("minAngle", -180.0, 180.0), self.min_angle);
+        float(p_range("maxAngle", -180.0, 180.0), self.max_angle);
+    });
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         self.base.remap_object_refs(map);
     }
@@ -344,13 +344,13 @@ impl Component for SpringJoint {
     fn family(&self) -> Option<&'static str> {
         Some(JOINT_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-        ar.float(&p("frequency"), &mut self.frequency);
-        ar.float(&p_range("damping", 0.0, 1.0), &mut self.damping);
-        ar.float(&p("minDistance"), &mut self.min_distance);
-        ar.float(&p("maxDistance"), &mut self.max_distance);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+        float(p("frequency"), self.frequency);
+        float(p_range("damping", 0.0, 1.0), self.damping);
+        float(p("minDistance"), self.min_distance);
+        float(p("maxDistance"), self.max_distance);
+    });
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         self.base.remap_object_refs(map);
     }

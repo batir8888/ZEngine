@@ -12,7 +12,7 @@ use zengine_scene::components::{
     MeshCollider, MeshRenderer, NavMeshAgent, ParticleSystem, RectTransform, Rigidbody, ScriptComponent,
     SkinnedMeshRenderer, SphereCollider, SpriteRenderer, UIImage, UIText, add_primitive_collider,
 };
-use zengine_scene::{Archive, Component, InstanceBatch, PropInfo, Scene, SceneSerializer, Transform};
+use zengine_scene::{Archive, Component, InstanceBatch, PropInfo, ReadArchive, Scene, SceneSerializer, Transform};
 use zengine_script::NativeApi;
 
 use super::{arg, bridge, copy_str, read_color, read_quat, read3, text, write, write3};
@@ -128,6 +128,51 @@ fn prop_kind_from_code(kind: i32) -> Option<PropKind> {
     }
 }
 
+impl ReadArchive for PropAccess<'_> {
+    fn bool(&mut self, p: &PropInfo, x: bool) {
+        if self.matches(p, PropKind::Bool) {
+            self.i = x as i32;
+        }
+    }
+    fn int(&mut self, p: &PropInfo, x: i32) {
+        if self.matches(p, PropKind::Int) {
+            self.i = x;
+        }
+    }
+    fn float(&mut self, p: &PropInfo, x: f32) {
+        if self.matches(p, PropKind::Float) {
+            self.f = x;
+        }
+    }
+    fn text(&mut self, p: &PropInfo, x: &str) {
+        if self.matches(p, PropKind::Str) {
+            self.s.clear();
+            self.s.push_str(x);
+        }
+    }
+    fn vector(&mut self, p: &PropInfo, x: Vec3) {
+        if self.matches(p, PropKind::Vec3) {
+            self.v = x;
+        }
+    }
+    fn rotation(&mut self, _p: &PropInfo, _x: Quat) {}
+    fn colour(&mut self, p: &PropInfo, x: Color) {
+        if self.matches(p, PropKind::Color) {
+            self.c = x;
+        }
+    }
+    fn choice(&mut self, p: &PropInfo, x: i32, _names: &[&str]) {
+        ReadArchive::int(self, p, x);
+    }
+    fn asset_ref(&mut self, p: &PropInfo, x: &str) {
+        ReadArchive::text(self, p, x);
+    }
+    fn raw(&mut self, _p: &PropInfo, _x: &zengine_core::Json) {}
+    fn wants_raw(&self) -> bool {
+        false
+    }
+}
+
 impl Archive for PropAccess<'_> {
     fn reading(&self) -> bool {
         self.set
@@ -188,10 +233,10 @@ impl Archive for PropAccess<'_> {
         }
     }
     fn choice(&mut self, p: &PropInfo, x: &mut i32, _names: &[&str]) {
-        self.int(p, x);
+        Archive::int(self, p, x);
     }
     fn asset_ref(&mut self, p: &PropInfo, x: &mut String) {
-        self.text(p, x);
+        Archive::text(self, p, x);
     }
     fn raw(&mut self, _p: &PropInfo, _x: &mut zengine_core::Json) {}
     fn wants_raw(&self) -> bool {
@@ -722,20 +767,14 @@ fn access(e: &Engine, id: ObjectId, a: &mut PropAccess<'_>) -> bool {
     if !a.set {
         let scene = e.scene().borrow();
         if let Some(entry) = scene.component(id) {
-            if fast_prop_get(&entry.data, a) {
-                return true;
+            if !fast_prop_get(&entry.data, a) {
+                entry.data.describe_read(a);
             }
-        } else if let Some(owner) = scene.component_owner(id) {
-            let mut copy = *scene.transform(owner);
-            copy.describe(a);
             return true;
-        } else {
-            return false;
         }
-        drop(scene);
-        // Fallback for uncommon/custom component types that only implement `describe`.
-        let mut scene = e.scene().borrow_mut();
-        return scene.inspect_component_untracked(id, |entry| entry.data.describe(a)).is_some();
+        let Some(owner) = scene.component_owner(id) else { return false };
+        scene.transform(owner).describe_read(a);
+        return true;
     }
     let mut scene = e.scene().borrow_mut();
     if let Some(entry) = scene.component_mut(id) {

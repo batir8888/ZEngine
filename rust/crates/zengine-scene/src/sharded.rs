@@ -467,7 +467,7 @@ mod tests {
         let _tip = scene.create("Muzzle", Some(weapon));
         let _env = scene.create("Environment", None);
 
-        let orig = SceneSerializer::save(&mut scene);
+        let orig = SceneSerializer::save(&scene);
         let dir = temp_dir("roundtrip");
         let sdir = shard_dir(&dir.join("Level1.scene"));
 
@@ -500,7 +500,7 @@ mod tests {
         let mut scene = Scene::new();
         scene.name = "Arena".into();
         let a = scene.create("Hero", None);
-        let orig = SceneSerializer::save(&mut scene);
+        let orig = SceneSerializer::save(&scene);
 
         let dir = temp_dir("discover");
         let sdir = shard_dir(&dir.join("Arena.scene"));

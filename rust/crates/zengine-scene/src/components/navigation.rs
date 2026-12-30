@@ -8,7 +8,7 @@ use std::sync::Arc;
 use zengine_core::ObjectId;
 use zengine_math::{Quat, Vec3};
 
-use crate::{Archive, Component, p, p_asset, p_range};
+use crate::{Component, describe_fields, p, p_asset, p_range};
 
 pub const NAV_AREA_WALKABLE: i32 = 0;
 pub const NAV_AREA_NOT_WALKABLE: i32 = 1;
@@ -84,26 +84,25 @@ impl Component for NavMeshSurface {
     fn type_name(&self) -> &'static str {
         "NavMeshSurface"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        let b = &mut self.build;
-        ar.float(&p_range("agentRadius", 0.05, 5.0), &mut b.agent_radius);
-        ar.float(&p_range("agentHeight", 0.1, 10.0), &mut b.agent_height);
-        ar.float(&p_range("maxSlope", 0.0, 60.0), &mut b.max_slope);
-        ar.float(&p_range("stepHeight", 0.0, 2.0), &mut b.step_height);
-        ar.float(&p_range("cellSize", 0.0, 1.0), &mut b.cell_size);
-        ar.bool(&p("is2D"), &mut b.is_2d);
-        ar.choice(
-            &p("collectObjects"),
-            &mut self.collect_objects,
+    describe_fields!(self, ar => {
+        float(p_range("agentRadius", 0.05, 5.0), self.build.agent_radius);
+        float(p_range("agentHeight", 0.1, 10.0), self.build.agent_height);
+        float(p_range("maxSlope", 0.0, 60.0), self.build.max_slope);
+        float(p_range("stepHeight", 0.0, 2.0), self.build.step_height);
+        float(p_range("cellSize", 0.0, 1.0), self.build.cell_size);
+        bool(p("is2D"), self.build.is_2d);
+        choice(
+            p("collectObjects"),
+            self.collect_objects,
             &["All Objects", "Volume", "Current Object Hierarchy"],
         );
-        ar.vector(&p("center"), &mut self.center);
-        ar.vector(&p("size"), &mut self.size);
-        ar.choice(&p("useGeometry"), &mut self.use_geometry, &["Render Meshes", "Physics Colliders"]);
-        ar.int(&p("layerMask").layer_mask(), &mut self.layer_mask);
-        ar.int(&p_range("defaultArea", 0.0, (NAV_MAX_AREAS - 1) as f32), &mut self.default_area);
-        ar.asset_ref(&p_asset("navMeshData", "NavMesh").read_only(), &mut self.nav_mesh_data);
-    }
+        vector(p("center"), self.center);
+        vector(p("size"), self.size);
+        choice(p("useGeometry"), self.use_geometry, &["Render Meshes", "Physics Colliders"]);
+        int(p("layerMask").layer_mask(), self.layer_mask);
+        int(p_range("defaultArea", 0.0, (NAV_MAX_AREAS - 1) as f32), self.default_area);
+        asset_ref(p_asset("navMeshData", "NavMesh").read_only(), self.nav_mesh_data);
+    });
 }
 
 /// Overrides the area of (or excludes) an object, and optionally its children, when baking.
@@ -125,12 +124,12 @@ impl Component for NavMeshModifier {
     fn type_name(&self) -> &'static str {
         "NavMeshModifier"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.bool(&p("overrideArea"), &mut self.override_area);
-        ar.int(&p_range("area", 0.0, (NAV_MAX_AREAS - 1) as f32), &mut self.area);
-        ar.bool(&p("ignoreFromBuild"), &mut self.ignore_from_build);
-        ar.bool(&p("applyToChildren"), &mut self.apply_to_children);
-    }
+    describe_fields!(self, ar => {
+        bool(p("overrideArea"), self.override_area);
+        int(p_range("area", 0.0, (NAV_MAX_AREAS - 1) as f32), self.area);
+        bool(p("ignoreFromBuild"), self.ignore_from_build);
+        bool(p("applyToChildren"), self.apply_to_children);
+    });
 }
 
 /// Paints the area of the baked cells inside a box (Not Walkable removes them).
@@ -151,11 +150,11 @@ impl Component for NavMeshModifierVolume {
     fn type_name(&self) -> &'static str {
         "NavMeshModifierVolume"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.vector(&p("center"), &mut self.center);
-        ar.vector(&p("size"), &mut self.size);
-        ar.int(&p_range("area", 0.0, (NAV_MAX_AREAS - 1) as f32), &mut self.area);
-    }
+    describe_fields!(self, ar => {
+        vector(p("center"), self.center);
+        vector(p("size"), self.size);
+        int(p_range("area", 0.0, (NAV_MAX_AREAS - 1) as f32), self.area);
+    });
 }
 
 /// A jump/teleport connection between two points of the navmesh.
@@ -188,14 +187,14 @@ impl Component for OffMeshLink {
     fn type_name(&self) -> &'static str {
         "OffMeshLink"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.object_ref(&p("startTransform"), &mut self.start_transform);
-        ar.object_ref(&p("endTransform"), &mut self.end_transform);
-        ar.bool(&p("biDirectional"), &mut self.bi_directional);
-        ar.bool(&p("activated"), &mut self.activated);
-        ar.float(&p("costOverride"), &mut self.cost_override);
-        ar.int(&p_range("area", 0.0, (NAV_MAX_AREAS - 1) as f32), &mut self.area);
-    }
+    describe_fields!(self, ar => {
+        object_ref(p("startTransform"), self.start_transform);
+        object_ref(p("endTransform"), self.end_transform);
+        bool(p("biDirectional"), self.bi_directional);
+        bool(p("activated"), self.activated);
+        float(p("costOverride"), self.cost_override);
+        int(p_range("area", 0.0, (NAV_MAX_AREAS - 1) as f32), self.area);
+    });
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         self.start_transform = map(self.start_transform);
         self.end_transform = map(self.end_transform);
@@ -237,13 +236,13 @@ impl Component for NavMeshObstacle {
     fn type_name(&self) -> &'static str {
         "NavMeshObstacle"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.choice(&p("shape"), &mut self.shape, &["Capsule", "Box"]);
-        ar.vector(&p("center"), &mut self.center);
-        ar.vector(&p("size"), &mut self.size);
-        ar.bool(&p("carve"), &mut self.carve);
-        ar.float(&p_range("moveThreshold", 0.0, 2.0), &mut self.move_threshold);
-    }
+    describe_fields!(self, ar => {
+        choice(p("shape"), self.shape, &["Capsule", "Box"]);
+        vector(p("center"), self.center);
+        vector(p("size"), self.size);
+        bool(p("carve"), self.carve);
+        float(p_range("moveThreshold", 0.0, 2.0), self.move_threshold);
+    });
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -361,23 +360,23 @@ impl Component for NavMeshAgent {
     fn type_name(&self) -> &'static str {
         "NavMeshAgent"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p_range("speed", 0.0, 50.0), &mut self.speed);
-        ar.float(&p_range("angularSpeed", 0.0, 1000.0), &mut self.angular_speed);
-        ar.float(&p_range("acceleration", 0.0, 100.0), &mut self.acceleration);
-        ar.float(&p_range("stoppingDistance", 0.0, 10.0), &mut self.stopping_distance);
-        ar.bool(&p("autoBraking"), &mut self.auto_braking);
-        ar.float(&p_range("radius", 0.05, 5.0), &mut self.radius);
-        ar.float(&p_range("height", 0.1, 10.0), &mut self.height);
-        ar.float(&p("baseOffset"), &mut self.base_offset);
-        ar.int(&p_range("avoidancePriority", 0.0, 99.0), &mut self.avoidance_priority);
-        ar.int(&p("areaMask"), &mut self.area_mask);
-        ar.bool(&p("updatePosition"), &mut self.update_position);
-        ar.bool(&p("updateRotation"), &mut self.update_rotation);
-        ar.bool(&p("updateUpAxis"), &mut self.update_up_axis);
-        ar.bool(&p("autoTraverseOffMeshLink"), &mut self.auto_traverse_off_mesh_link);
-        ar.bool(&p("autoRepath"), &mut self.auto_repath);
-    }
+    describe_fields!(self, ar => {
+        float(p_range("speed", 0.0, 50.0), self.speed);
+        float(p_range("angularSpeed", 0.0, 1000.0), self.angular_speed);
+        float(p_range("acceleration", 0.0, 100.0), self.acceleration);
+        float(p_range("stoppingDistance", 0.0, 10.0), self.stopping_distance);
+        bool(p("autoBraking"), self.auto_braking);
+        float(p_range("radius", 0.05, 5.0), self.radius);
+        float(p_range("height", 0.1, 10.0), self.height);
+        float(p("baseOffset"), self.base_offset);
+        int(p_range("avoidancePriority", 0.0, 99.0), self.avoidance_priority);
+        int(p("areaMask"), self.area_mask);
+        bool(p("updatePosition"), self.update_position);
+        bool(p("updateRotation"), self.update_rotation);
+        bool(p("updateUpAxis"), self.update_up_axis);
+        bool(p("autoTraverseOffMeshLink"), self.auto_traverse_off_mesh_link);
+        bool(p("autoRepath"), self.auto_repath);
+    });
 }
 
 pub(crate) fn register_navigation_components() {

@@ -4,7 +4,7 @@
 
 use zengine_math::Vec2;
 
-use crate::{Archive, Component, ComponentRegistry, p, p_asset, p_range};
+use crate::{Component, ComponentRegistry, describe_fields, p, p_asset, p_range};
 
 #[derive(Clone, Debug)]
 pub struct UIDocument {
@@ -44,18 +44,18 @@ impl Component for UIDocument {
     fn type_name(&self) -> &'static str {
         "UIDocument"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.asset_ref(&p_asset("sourceAsset", "VisualTreeAsset"), &mut self.source_asset);
-        ar.asset_ref(&p_asset("styleSheet", "StyleSheet"), &mut self.style_sheet);
-        ar.int(&p("sortingOrder"), &mut self.sorting_order);
+    describe_fields!(self, ar => {
+        asset_ref(p_asset("sourceAsset", "VisualTreeAsset"), self.source_asset);
+        asset_ref(p_asset("styleSheet", "StyleSheet"), self.style_sheet);
+        int(p("sortingOrder"), self.sorting_order);
         const MODES: &[&str] = &["Constant Pixel Size", "Scale With Screen Size"];
-        ar.choice(&p("scaleMode"), &mut self.scale_mode, MODES);
-        ar.float(&p("scaleFactor"), &mut self.scale_factor);
-        ar.vector2(&p("referenceResolution"), &mut self.reference_resolution);
-        ar.float(&p_range("match", 0.0, 1.0), &mut self.match_);
+        choice(p("scaleMode"), self.scale_mode, MODES);
+        float(p("scaleFactor"), self.scale_factor);
+        vector2(p("referenceResolution"), self.reference_resolution);
+        float(p_range("match", 0.0, 1.0), self.match_);
         const THEMES: &[&str] = &["Runtime", "Dark"];
-        ar.choice(&p("theme"), &mut self.theme, THEMES);
-    }
+        choice(p("theme"), self.theme, THEMES);
+    });
 }
 
 /// C++ `RegisterUIDocumentComponents()`.

@@ -5,13 +5,14 @@
 //! a layer moves its tiles. A Tilemap stores cells (x, y) -> tile asset + per-cell flip / rotation / tint.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 
 use zengine_core::{FastMap, Json, ObjectId};
 use zengine_math::{Color, Vec2, Vec3};
 
 use super::physics2d::{COLLIDER2D_FAMILY, Collider2DBase};
-use crate::{Archive, Component, PropInfo, Scene, p};
+use crate::{Archive, Component, PropInfo, ReadArchive, Scene, describe_fields, p};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridLayout {
@@ -44,15 +45,15 @@ impl Component for Grid {
     fn type_name(&self) -> &'static str {
         "Grid"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.vector(&p("cellSize"), &mut self.cell_size);
-        ar.vector(&p("cellGap"), &mut self.cell_gap);
-        ar.choice(
-            &p("cellLayout"),
-            &mut self.cell_layout,
+    describe_fields!(self, ar => {
+        vector(p("cellSize"), self.cell_size);
+        vector(p("cellGap"), self.cell_gap);
+        choice(
+            p("cellLayout"),
+            self.cell_layout,
             &["Rectangle", "Hexagon", "Isometric", "Hexagon (flat top)"],
         );
-    }
+    });
 }
 
 impl Grid {
@@ -162,8 +163,8 @@ pub struct Tilemap {
     /// Per-chunk (`TILEMAP_CHUNK_SIZE` x `TILEMAP_CHUNK_SIZE`) latest revision of edits affecting that chunk
     /// (including immediate neighbor chunks on borders for rule-tile re-evaluation).
     chunk_revs: FastMap<i64, u64>,
-    /// Serialized cells (rebuilt when the revision changes).
-    cells_json: (u64, Json, Json, Json),
+    /// Serialized cells (rebuilt lazily when the revision changes).
+    cells_json: RefCell<(u64, Json, Json, Json)>,
     /// Rule / asset resolution state kept by zengine-tilemap between frames.
     pub resolve_cache: Option<Box<dyn Any + Send>>,
 }
@@ -179,7 +180,7 @@ impl Default for Tilemap {
             revision: 1,
             full_rebuild_rev: 1,
             chunk_revs: FastMap::default(),
-            cells_json: (0, Json::Null, Json::Null, Json::Null),
+            cells_json: RefCell::new((0, Json::Null, Json::Null, Json::Null)),
             resolve_cache: None,
         }
     }
@@ -199,33 +200,52 @@ fn is_white(c: &Color) -> bool {
     c.r == 1.0 && c.g == 1.0 && c.b == 1.0 && c.a == 1.0
 }
 
+impl Tilemap {
+    fn refresh_cells_cache(&self) -> std::cell::Ref<'_, (u64, Json, Json, Json)> {
+        if self.cells_json.borrow().0 != self.revision {
+            // Cells: flat [x, y, tile, flags, ...]; tints of non-white cells: [x, y, r, g, b, a, ...].
+            let mut keys: Vec<i64> = self.cells.keys().copied().collect();
+            keys.sort_unstable();
+            let (mut flat, mut tints) = (Vec::new(), Vec::new());
+            for k in keys {
+                let c = &self.cells[&k];
+                let (x, y) = (tile_key_x(k), tile_key_y(k));
+                flat.extend([Json::from(x), Json::from(y), Json::from(c.tile), Json::from(c.flags as i32)]);
+                if !is_white(&c.color) {
+                    tints.extend([x as f32, y as f32, c.color.r, c.color.g, c.color.b, c.color.a].map(Json::from));
+                }
+            }
+            let tiles = Json::Array(self.tiles.iter().map(|t| Json::from(t.as_str())).collect());
+            *self.cells_json.borrow_mut() = (self.revision, tiles, Json::Array(flat), Json::Array(tints));
+        }
+        self.cells_json.borrow()
+    }
+}
+
 impl Component for Tilemap {
     fn type_name(&self) -> &'static str {
         "Tilemap"
+    }
+    fn describe_read(&self, ar: &mut dyn ReadArchive) {
+        ar.colour(&p("color"), self.color);
+        ar.vector(&p("tileAnchor"), self.tile_anchor);
+        ar.float(&p("animationFrameRate"), self.animation_frame_rate);
+        if ar.wants_raw() {
+            let cache = self.refresh_cells_cache();
+            ar.raw(&hidden("tiles"), &cache.1);
+            ar.raw(&hidden("cells"), &cache.2);
+            ar.raw(&hidden("tints"), &cache.3);
+        }
     }
     fn describe(&mut self, ar: &mut dyn Archive) {
         ar.colour(&p("color"), &mut self.color);
         ar.vector(&p("tileAnchor"), &mut self.tile_anchor);
         ar.float(&p("animationFrameRate"), &mut self.animation_frame_rate);
         if !ar.reading() {
-            if self.cells_json.0 != self.revision {
-                // Cells: flat [x, y, tile, flags, ...]; tints of non-white cells: [x, y, r, g, b, a, ...].
-                let mut keys: Vec<i64> = self.cells.keys().copied().collect();
-                keys.sort_unstable();
-                let (mut flat, mut tints) = (Vec::new(), Vec::new());
-                for k in keys {
-                    let c = &self.cells[&k];
-                    let (x, y) = (tile_key_x(k), tile_key_y(k));
-                    flat.extend([Json::from(x), Json::from(y), Json::from(c.tile), Json::from(c.flags as i32)]);
-                    if !is_white(&c.color) {
-                        tints.extend([x as f32, y as f32, c.color.r, c.color.g, c.color.b, c.color.a].map(Json::from));
-                    }
-                }
-                let tiles = Json::Array(self.tiles.iter().map(|t| Json::from(t.as_str())).collect());
-                self.cells_json = (self.revision, tiles, Json::Array(flat), Json::Array(tints));
-            }
-            let (mut t, mut c, mut tn) =
-                (self.cells_json.1.clone(), self.cells_json.2.clone(), self.cells_json.3.clone());
+            let (mut t, mut c, mut tn) = {
+                let cache = self.refresh_cells_cache();
+                (cache.1.clone(), cache.2.clone(), cache.3.clone())
+            };
             ar.raw(&hidden("tiles"), &mut t);
             ar.raw(&hidden("cells"), &mut c);
             ar.raw(&hidden("tints"), &mut tn);
@@ -498,11 +518,11 @@ impl Component for TilemapRenderer {
     fn type_name(&self) -> &'static str {
         "TilemapRenderer"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.text(&p("sortingLayer").sorting_layer(), &mut self.sorting_layer);
-        ar.int(&p("sortingOrder"), &mut self.sorting_order);
-        ar.bool(&p("pointFilter"), &mut self.point_filter);
-    }
+    describe_fields!(self, ar => {
+        text(p("sortingLayer").sorting_layer(), self.sorting_layer);
+        int(p("sortingOrder"), self.sorting_order);
+        bool(p("pointFilter"), self.point_filter);
+    });
 }
 
 /// Collision shapes of the solid cells of the Tilemap on the same object.
@@ -545,7 +565,7 @@ impl Component for TilemapCollider2D {
     fn family(&self) -> Option<&'static str> {
         Some(COLLIDER2D_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+    });
 }

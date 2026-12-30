@@ -86,7 +86,7 @@ fn editing() {
     assert!(tm.cell(0, 0).unwrap().flags == TILE_FLIP_X | 1 && tm.cell(0, 0).unwrap().color.g == 0.0);
 
     // Scene serialization round trip.
-    let doc = SceneSerializer::save(&mut s);
+    let doc = SceneSerializer::save(&s);
     let mut s2 = Scene::new();
     assert!(SceneSerializer::load(&mut s2, &doc));
     let ground = s2.find_by_name("Ground").unwrap();

@@ -94,7 +94,7 @@ impl MemoryProfilerExt for EditorApp {
         };
         // Retainers: scene objects and assets that reference each asset.
         let mut refs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let scene = zengine_scene::SceneSerializer::save(&mut self.scene_mut());
+        let scene = zengine_scene::SceneSerializer::save(&self.scene());
         let mut components: BTreeMap<String, i64> = BTreeMap::new();
         let mut objects = 0usize;
         for o in scene.get("objects").and_then(Json::as_array).into_iter().flatten() {

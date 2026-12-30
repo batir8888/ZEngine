@@ -5,7 +5,7 @@ use serde_json::json;
 use zengine_core::Json;
 use zengine_math::{Color, Mat4, Quat, Vec3, lerp};
 
-use crate::{Archive, Component, InstanceBatch, p, p_asset, p_range};
+use crate::{Component, InstanceBatch, describe_fields, p, p_asset, p_range};
 
 /// One scattered instance inside a [`FoliageInstancer`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -203,73 +203,105 @@ impl Component for FoliageInstancer {
         "FoliageInstancer"
     }
 
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.asset_ref(&p_asset("mesh", "Mesh"), &mut self.mesh);
-        ar.asset_ref(&p_asset("material", "Material"), &mut self.material);
-        ar.bool(&p("castShadows"), &mut self.cast_shadows);
-        ar.bool(&p("receiveShadows"), &mut self.receive_shadows);
-        ar.float(&p_range("shadowDistance", 0.0, 10_000.0), &mut self.shadow_distance);
-        ar.int(&p_range("shadowLodBias", 0.0, 3.0), &mut self.shadow_lod_bias);
-        ar.asset_ref(&p_asset("shadowProxyMesh", "Mesh"), &mut self.shadow_proxy_mesh);
-        ar.int(&p("seed"), &mut self.seed);
-        ar.float(&p_range("radius", 0.0, 10_000.0), &mut self.radius);
-        ar.int(&p_range("count", 0.0, 100_000.0), &mut self.count);
-        ar.float(&p_range("scaleMin", 0.01, 100.0), &mut self.scale_min);
-        ar.float(&p_range("scaleMax", 0.01, 100.0), &mut self.scale_max);
-        ar.colour(&p("colorMin"), &mut self.color_min);
-        ar.colour(&p("colorMax"), &mut self.color_max);
-        ar.bool(&p("randomYaw"), &mut self.random_yaw);
-        if ar.wants_raw() && (ar.reading() || !self.instances.is_empty()) {
-            let mut raw = if ar.reading() {
-                Json::Null
-            } else {
-                Json::Array(
-                    self.instances
-                        .iter()
-                        .map(|i| {
-                            json!([
-                                i.position.x,
-                                i.position.y,
-                                i.position.z,
-                                i.rotation.x,
-                                i.rotation.y,
-                                i.rotation.z,
-                                i.rotation.w,
-                                i.scale.x,
-                                i.scale.y,
-                                i.scale.z,
-                                i.tint.r,
-                                i.tint.g,
-                                i.tint.b,
-                                i.tint.a
-                            ])
-                        })
-                        .collect(),
-                )
-            };
-            ar.raw(&p("instances").hidden(), &mut raw);
-            if ar.reading() {
-                self.instances = raw
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|item| {
-                                let a = item.as_array()?;
-                                if a.len() < 14 {
-                                    return None;
-                                }
-                                let f = |idx: usize| a[idx].as_f64().unwrap_or(0.0) as f32;
-                                Some(FoliageInstance {
-                                    position: Vec3::new(f(0), f(1), f(2)),
-                                    rotation: Quat::new(f(3), f(4), f(5), f(6)),
-                                    scale: Vec3::new(f(7), f(8), f(9)),
-                                    tint: Color::rgba(f(10), f(11), f(12), f(13)),
-                                })
+    describe_fields!(self, ar => {
+        asset_ref(p_asset("mesh", "Mesh"), self.mesh);
+        asset_ref(p_asset("material", "Material"), self.material);
+        bool(p("castShadows"), self.cast_shadows);
+        bool(p("receiveShadows"), self.receive_shadows);
+        float(p_range("shadowDistance", 0.0, 10_000.0), self.shadow_distance);
+        int(p_range("shadowLodBias", 0.0, 3.0), self.shadow_lod_bias);
+        asset_ref(p_asset("shadowProxyMesh", "Mesh"), self.shadow_proxy_mesh);
+        int(p("seed"), self.seed);
+        float(p_range("radius", 0.0, 10_000.0), self.radius);
+        int(p_range("count", 0.0, 100_000.0), self.count);
+        float(p_range("scaleMin", 0.01, 100.0), self.scale_min);
+        float(p_range("scaleMax", 0.01, 100.0), self.scale_max);
+        colour(p("colorMin"), self.color_min);
+        colour(p("colorMax"), self.color_max);
+        bool(p("randomYaw"), self.random_yaw);
+        custom {
+            read => {
+                if ar.wants_raw() && !self.instances.is_empty() {
+                    let raw = Json::Array(
+                        self.instances
+                            .iter()
+                            .map(|i| {
+                                json!([
+                                    i.position.x,
+                                    i.position.y,
+                                    i.position.z,
+                                    i.rotation.x,
+                                    i.rotation.y,
+                                    i.rotation.z,
+                                    i.rotation.w,
+                                    i.scale.x,
+                                    i.scale.y,
+                                    i.scale.z,
+                                    i.tint.r,
+                                    i.tint.g,
+                                    i.tint.b,
+                                    i.tint.a
+                                ])
                             })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                            .collect(),
+                    );
+                    ar.raw(&p("instances").hidden(), &raw);
+                }
+            },
+            write => {
+                if ar.wants_raw() && (ar.reading() || !self.instances.is_empty()) {
+                    let mut raw = if ar.reading() {
+                        Json::Null
+                    } else {
+                        Json::Array(
+                            self.instances
+                                .iter()
+                                .map(|i| {
+                                    json!([
+                                        i.position.x,
+                                        i.position.y,
+                                        i.position.z,
+                                        i.rotation.x,
+                                        i.rotation.y,
+                                        i.rotation.z,
+                                        i.rotation.w,
+                                        i.scale.x,
+                                        i.scale.y,
+                                        i.scale.z,
+                                        i.tint.r,
+                                        i.tint.g,
+                                        i.tint.b,
+                                        i.tint.a
+                                    ])
+                                })
+                                .collect(),
+                        )
+                    };
+                    ar.raw(&p("instances").hidden(), &mut raw);
+                    if ar.reading() {
+                        self.instances = raw
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| {
+                                        let a = item.as_array()?;
+                                        if a.len() < 14 {
+                                            return None;
+                                        }
+                                        let f = |idx: usize| a[idx].as_f64().unwrap_or(0.0) as f32;
+                                        Some(FoliageInstance {
+                                            position: Vec3::new(f(0), f(1), f(2)),
+                                            rotation: Quat::new(f(3), f(4), f(5), f(6)),
+                                            scale: Vec3::new(f(7), f(8), f(9)),
+                                            tint: Color::rgba(f(10), f(11), f(12), f(13)),
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
+                }
             }
-        }
-    }
+        };
+    });
 }

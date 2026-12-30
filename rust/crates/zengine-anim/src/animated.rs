@@ -7,7 +7,7 @@ use zengine_scene::components::{
     AudioSource, Camera, CanvasGroup, Light, MeshRenderer, RectTransform, SkinnedMeshRenderer, SpriteRenderer, UIImage,
     UIText,
 };
-use zengine_scene::{Archive, PropInfo, Scene, Transform};
+use zengine_scene::{Archive, PropInfo, ReadArchive, Scene, Transform};
 
 fn blend_shape_index(property: &str) -> Option<usize> {
     property.strip_prefix("blendShape.").and_then(|s| s.parse::<usize>().ok())
@@ -201,31 +201,28 @@ struct AssetPropertyLister<'a> {
     component: String,
 }
 
-impl Archive for AssetPropertyLister<'_> {
-    fn reading(&self) -> bool {
-        false
-    }
-    fn bool(&mut self, _: &PropInfo, _: &mut bool) {}
-    fn int(&mut self, _: &PropInfo, _: &mut i32) {}
-    fn float(&mut self, _: &PropInfo, _: &mut f32) {}
-    fn text(&mut self, _: &PropInfo, _: &mut String) {}
-    fn vector(&mut self, _: &PropInfo, _: &mut Vec3) {}
-    fn rotation(&mut self, _: &PropInfo, _: &mut Quat) {}
-    fn colour(&mut self, _: &PropInfo, _: &mut Color) {}
-    fn choice(&mut self, _: &PropInfo, _: &mut i32, _: &[&str]) {}
-    fn asset_ref(&mut self, p: &PropInfo, v: &mut String) {
+impl ReadArchive for AssetPropertyLister<'_> {
+    fn bool(&mut self, _: &PropInfo, _: bool) {}
+    fn int(&mut self, _: &PropInfo, _: i32) {}
+    fn float(&mut self, _: &PropInfo, _: f32) {}
+    fn text(&mut self, _: &PropInfo, _: &str) {}
+    fn vector(&mut self, _: &PropInfo, _: Vec3) {}
+    fn rotation(&mut self, _: &PropInfo, _: Quat) {}
+    fn colour(&mut self, _: &PropInfo, _: Color) {}
+    fn choice(&mut self, _: &PropInfo, _: i32, _: &[&str]) {}
+    fn asset_ref(&mut self, p: &PropInfo, v: &str) {
         if !skip(p) {
             self.out.push(AnimatableAssetProperty {
                 component: self.component.clone(),
                 property: p.name.into(),
-                value: v.clone(),
+                value: v.to_owned(),
             });
         }
     }
-    fn raw(&mut self, _: &PropInfo, _: &mut Json) {}
+    fn raw(&mut self, _: &PropInfo, _: &Json) {}
 }
 
-/// Lists numeric properties (`reading() == false`, so nothing is modified).
+/// Lists numeric properties without mutating components.
 struct PropertyLister<'a> {
     out: &'a mut Vec<AnimatableProperty>,
     component: String,
@@ -241,52 +238,49 @@ fn skip(p: &PropInfo) -> bool {
     p.hidden || p.read_only
 }
 
-impl Archive for PropertyLister<'_> {
-    fn reading(&self) -> bool {
-        false
-    }
-    fn bool(&mut self, p: &PropInfo, v: &mut bool) {
+impl ReadArchive for PropertyLister<'_> {
+    fn bool(&mut self, p: &PropInfo, v: bool) {
         if !skip(p) {
-            self.add(p.name.into(), if *v { 1.0 } else { 0.0 });
+            self.add(p.name.into(), if v { 1.0 } else { 0.0 });
         }
     }
-    fn int(&mut self, p: &PropInfo, v: &mut i32) {
+    fn int(&mut self, p: &PropInfo, v: i32) {
         if !skip(p) {
-            self.add(p.name.into(), *v as f32);
+            self.add(p.name.into(), v as f32);
         }
     }
-    fn float(&mut self, p: &PropInfo, v: &mut f32) {
+    fn float(&mut self, p: &PropInfo, v: f32) {
         if !skip(p) {
-            self.add(p.name.into(), *v);
+            self.add(p.name.into(), v);
         }
     }
-    fn text(&mut self, _: &PropInfo, _: &mut String) {}
-    fn vector(&mut self, p: &PropInfo, v: &mut Vec3) {
+    fn text(&mut self, _: &PropInfo, _: &str) {}
+    fn vector(&mut self, p: &PropInfo, v: Vec3) {
         if !skip(p) {
             for (i, a) in ["x", "y", "z"].iter().enumerate() {
                 self.add(format!("{}.{a}", p.name), v[i]);
             }
         }
     }
-    fn rotation(&mut self, _: &PropInfo, _: &mut Quat) {}
-    fn colour(&mut self, p: &PropInfo, c: &mut Color) {
+    fn rotation(&mut self, _: &PropInfo, _: Quat) {}
+    fn colour(&mut self, p: &PropInfo, c: Color) {
         if !skip(p) {
             for (n, v) in [("r", c.r), ("g", c.g), ("b", c.b), ("a", c.a)] {
                 self.add(format!("{}.{n}", p.name), v);
             }
         }
     }
-    fn choice(&mut self, p: &PropInfo, v: &mut i32, _: &[&str]) {
+    fn choice(&mut self, p: &PropInfo, v: i32, _: &[&str]) {
         if !skip(p) {
-            self.add(p.name.into(), *v as f32);
+            self.add(p.name.into(), v as f32);
         }
     }
-    fn asset_ref(&mut self, _: &PropInfo, _: &mut String) {}
-    fn raw(&mut self, _: &PropInfo, _: &mut Json) {}
+    fn asset_ref(&mut self, _: &PropInfo, _: &str) {}
+    fn raw(&mut self, _: &PropInfo, _: &Json) {}
 }
 
 /// Every numeric property of `go` that can be animated (current values).
-pub fn collect_animatable(scene: &mut Scene, go: ObjectId) -> Vec<AnimatableProperty> {
+pub fn collect_animatable(scene: &Scene, go: ObjectId) -> Vec<AnimatableProperty> {
     let mut out = Vec::new();
     let Some(obj) = scene.get(go) else { return out };
     let comps = obj.components().to_vec();
@@ -304,7 +298,7 @@ pub fn collect_animatable(scene: &mut Scene, go: ObjectId) -> Vec<AnimatableProp
         },
     ));
     for cid in comps {
-        let Some(entry) = scene.component_mut(cid) else { continue };
+        let Some(entry) = scene.component(cid) else { continue };
         let ty = entry.data.type_name();
         if ty == "Script" || ty == "Animator" {
             continue;
@@ -331,7 +325,7 @@ pub fn collect_animatable(scene: &mut Scene, go: ObjectId) -> Vec<AnimatableProp
             }
         }
         let mut lister = PropertyLister { out: &mut out, component: ty.to_owned() };
-        entry.data.describe(&mut lister);
+        entry.data.describe_read(&mut lister);
     }
     out.push(AnimatableProperty {
         component: "GameObject".into(),
@@ -834,18 +828,18 @@ pub fn write_animated(scene: &mut Scene, go: ObjectId, component: &str, property
 }
 
 /// Every asset-reference property of `go` that can be animated (e.g. `SpriteRenderer.sprite`).
-pub fn collect_animatable_assets(scene: &mut Scene, go: ObjectId) -> Vec<AnimatableAssetProperty> {
+pub fn collect_animatable_assets(scene: &Scene, go: ObjectId) -> Vec<AnimatableAssetProperty> {
     let mut out = Vec::new();
     let Some(obj) = scene.get(go) else { return out };
     let comps = obj.components().to_vec();
     for cid in comps {
-        let Some(entry) = scene.component_mut(cid) else { continue };
+        let Some(entry) = scene.component(cid) else { continue };
         let ty = entry.data.type_name();
         if ty == "Script" || ty == "Animator" {
             continue;
         }
         let mut lister = AssetPropertyLister { out: &mut out, component: ty.to_owned() };
-        entry.data.describe(&mut lister);
+        entry.data.describe_read(&mut lister);
     }
     out
 }

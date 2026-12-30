@@ -29,14 +29,14 @@ fn round_trip(name: &str) {
     let doc: Json = serde_json::from_str(&text).unwrap();
     let mut scene = Scene::new();
     assert!(SceneSerializer::load(&mut scene, &doc));
-    let saved = SceneSerializer::save(&mut scene);
+    let saved = SceneSerializer::save(&scene);
     if let Some(m) = missing(&doc, &saved, name) {
         panic!("{m}");
     }
     let mut again = Scene::new();
     assert!(SceneSerializer::load(&mut again, &saved));
     let first = serde_json::to_string_pretty(&saved).unwrap();
-    let second = serde_json::to_string_pretty(&SceneSerializer::save(&mut again)).unwrap();
+    let second = serde_json::to_string_pretty(&SceneSerializer::save(&again)).unwrap();
     assert_eq!(first, second, "{name}: saving the saved scene changes it");
 }
 

@@ -4,7 +4,7 @@ use serde_json::Map;
 use zengine_core::{Json, ObjectId};
 
 use super::ref_id;
-use crate::{Archive, Component, p, p_asset};
+use crate::{Component, describe_fields, p, p_asset};
 
 /// Plays a Timeline asset (FR-ANM-05); the timeline itself runs in the scripting layer (ZEngine.Timeline).
 #[derive(Clone, Debug)]
@@ -38,19 +38,21 @@ impl Component for PlayableDirector {
     fn type_name(&self) -> &'static str {
         "PlayableDirector"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         const WRAP: &[&str] = &["Hold", "Loop", "None"];
         const UPDATE: &[&str] = &["Game Time", "Unscaled Game Time", "Manual"];
-        ar.asset_ref(&p_asset("timeline", "Timeline"), &mut self.timeline);
-        ar.bool(&p("playOnAwake"), &mut self.play_on_awake);
-        ar.choice(&p("wrapMode"), &mut self.wrap_mode, WRAP);
-        ar.float(&p("initialTime"), &mut self.initial_time);
-        ar.choice(&p("updateMode"), &mut self.update_mode, UPDATE);
-        ar.raw(&p("bindings").hidden(), &mut self.bindings);
-        if ar.reading() && !self.bindings.is_object() {
-            self.bindings = Json::Object(Map::new());
-        }
-    }
+        asset_ref(p_asset("timeline", "Timeline"), self.timeline);
+        bool(p("playOnAwake"), self.play_on_awake);
+        choice(p("wrapMode"), self.wrap_mode, WRAP);
+        float(p("initialTime"), self.initial_time);
+        choice(p("updateMode"), self.update_mode, UPDATE);
+        raw(p("bindings").hidden(), self.bindings);
+        on_read {
+            if !self.bindings.is_object() {
+                self.bindings = Json::Object(Map::new());
+            }
+        };
+    });
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         // nlohmann's items() walks object values and array elements alike.
         let values: Box<dyn Iterator<Item = &mut Json>> = match &mut self.bindings {

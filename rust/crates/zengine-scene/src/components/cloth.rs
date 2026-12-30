@@ -7,7 +7,7 @@
 use zengine_core::{Json, ObjectId};
 use zengine_math::Vec3;
 
-use crate::{Archive, Component, PropInfo, p, p_asset, p_range};
+use crate::{Archive, Component, PropInfo, ReadArchive, describe_fields, p, p_asset, p_range};
 
 pub const CLOTH_TYPE_NAMES: &[&str] = &["Bone Cloth", "Bone Spring", "Mesh Cloth"];
 pub const CLOTH_CONNECTION_NAMES: &[&str] = &["Lines", "Sequence", "Loop"];
@@ -361,6 +361,16 @@ impl Default for Cloth {
     }
 }
 
+/// Serializes an optional [`DepthCurve`] as `[[t, v], ...]` (or null when empty).
+fn describe_curve_read(ar: &mut dyn ReadArchive, name: &'static str, curve: &DepthCurve) {
+    let j = if !curve.is_empty() {
+        Json::Array(curve.keys.iter().map(|&(t, v)| Json::Array(vec![Json::from(t), Json::from(v)])).collect())
+    } else {
+        Json::Null
+    };
+    ar.raw(&p(name).hidden(), &j);
+}
+
 /// Serializes/deserializes an optional [`DepthCurve`] as `[[t, v], ...]` (or null when empty).
 fn describe_curve(ar: &mut dyn Archive, name: &'static str, curve: &mut DepthCurve) {
     let mut j = if !ar.reading() && !curve.is_empty() {
@@ -438,89 +448,106 @@ impl Component for Cloth {
         "Cloth"
     }
 
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.choice(&p("clothType"), &mut self.cloth_type, CLOTH_TYPE_NAMES);
+    describe_fields!(self, ar => {
+        choice(p("clothType"), self.cloth_type, CLOTH_TYPE_NAMES);
         let bones = self.cloth_type != CLOTH_MESH;
         let mesh = self.cloth_type == CLOTH_MESH;
         let spring = self.cloth_type == CLOTH_SPRING;
-        ar.float(&p_range("blendWeight", 0.0, 1.0), &mut self.blend_weight);
-        ar.float(&p_range("frequency", 30.0, 240.0), &mut self.frequency);
-        ar.float(&p_range("cullDistance", 0.0, 500.0), &mut self.cull_distance);
-        ar.bool(&p("paused"), &mut self.paused);
+        float(p_range("blendWeight", 0.0, 1.0), self.blend_weight);
+        float(p_range("frequency", 30.0, 240.0), self.frequency);
+        float(p_range("cullDistance", 0.0, 500.0), self.cull_distance);
+        bool(p("paused"), self.paused);
 
-        ar.object_refs(&used(p("rootBones"), bones), &mut self.root_bones);
-        ar.choice(&used(p("connection"), self.cloth_type == CLOTH_BONE), &mut self.connection, CLOTH_CONNECTION_NAMES);
-        ar.float(&used(p("tipLength"), bones), &mut self.tip_length);
-        ar.vector(&used(p("tipAxis"), bones), &mut self.tip_axis);
+        object_refs(used(p("rootBones"), bones), self.root_bones);
+        choice(used(p("connection"), self.cloth_type == CLOTH_BONE), self.connection, CLOTH_CONNECTION_NAMES);
+        float(used(p("tipLength"), bones), self.tip_length);
+        vector(used(p("tipAxis"), bones), self.tip_axis);
 
-        ar.object_ref(&used(p("renderer"), mesh), &mut self.renderer);
-        ar.object_refs(&used(p("additionalRenderers"), mesh), &mut self.additional_renderers);
-        ar.asset_ref(&used(p_asset("paintMap", "Texture"), mesh), &mut self.paint_map);
-        ar.object_refs(&used(p("fixedBones"), mesh), &mut self.fixed_bones);
-        ar.float(&used(p_range("pinHeight", 0.0, 1.0), mesh), &mut self.pin_height);
-        ar.float(&used(p("reduction").speed(0.005), mesh), &mut self.reduction);
-        ar.float(&used(p_range("bendStiffness", 0.0, 1.0), mesh), &mut self.bend_stiffness);
-        ar.float(&used(p_range("volumeStiffness", 0.0, 1.0), mesh), &mut self.volume_stiffness);
-        ar.float(&used(p("backstopRadius").speed(0.005), mesh), &mut self.backstop_radius);
-        ar.float(&used(p("backstopDistance").speed(0.005), mesh), &mut self.backstop_distance);
+        object_ref(used(p("renderer"), mesh), self.renderer);
+        object_refs(used(p("additionalRenderers"), mesh), self.additional_renderers);
+        asset_ref(used(p_asset("paintMap", "Texture"), mesh), self.paint_map);
+        object_refs(used(p("fixedBones"), mesh), self.fixed_bones);
+        float(used(p_range("pinHeight", 0.0, 1.0), mesh), self.pin_height);
+        float(used(p("reduction").speed(0.005), mesh), self.reduction);
+        float(used(p_range("bendStiffness", 0.0, 1.0), mesh), self.bend_stiffness);
+        float(used(p_range("volumeStiffness", 0.0, 1.0), mesh), self.volume_stiffness);
+        float(used(p("backstopRadius").speed(0.005), mesh), self.backstop_radius);
+        float(used(p("backstopDistance").speed(0.005), mesh), self.backstop_distance);
 
-        ar.float(&used(p("gravity"), !spring), &mut self.gravity);
-        ar.float(&p_range("damping", 0.0, 1.0), &mut self.damping);
-        ar.float(&p_range("stiffness", 0.0, 1.0), &mut self.stiffness);
+        float(used(p("gravity"), !spring), self.gravity);
+        float(p_range("damping", 0.0, 1.0), self.damping);
+        float(p_range("stiffness", 0.0, 1.0), self.stiffness);
         let ties = self.cloth_type == CLOTH_BONE;
-        ar.float(&used(p_range("lateralStiffness", 0.0, 1.0), ties), &mut self.lateral_stiffness);
-        ar.float(&p_range("restoration", 0.0, 1.0), &mut self.restoration);
-        ar.float(&p_range("restorationTip", 0.0, 1.0), &mut self.restoration_tip);
-        ar.float(&p_range("restorationDamping", 0.0, 1.0), &mut self.restoration_damping);
-        ar.float(&p_range("angleLimit", 0.0, 180.0), &mut self.angle_limit);
-        ar.float(&p_range("tetherStretch", 0.0, 1.0), &mut self.tether_stretch);
-        ar.float(&p_range("tetherCompression", 0.0, 1.0), &mut self.tether_compression);
-        ar.float(&p("maxDistance").speed(0.01), &mut self.max_distance);
+        float(used(p_range("lateralStiffness", 0.0, 1.0), ties), self.lateral_stiffness);
+        float(p_range("restoration", 0.0, 1.0), self.restoration);
+        float(p_range("restorationTip", 0.0, 1.0), self.restoration_tip);
+        float(p_range("restorationDamping", 0.0, 1.0), self.restoration_damping);
+        float(p_range("angleLimit", 0.0, 180.0), self.angle_limit);
+        float(p_range("tetherStretch", 0.0, 1.0), self.tether_stretch);
+        float(p_range("tetherCompression", 0.0, 1.0), self.tether_compression);
+        float(p("maxDistance").speed(0.01), self.max_distance);
 
-        ar.float(&used(p_range("springStiffness", 0.0, 1.0), spring), &mut self.spring_stiffness);
-        ar.float(&used(p("springLimit").speed(0.005), spring), &mut self.spring_limit);
-        ar.float(&used(p_range("springNormalRatio", 0.0, 1.0), spring), &mut self.spring_normal_ratio);
-        ar.vector(&used(p("springAxis"), spring), &mut self.spring_axis);
+        float(used(p_range("springStiffness", 0.0, 1.0), spring), self.spring_stiffness);
+        float(used(p("springLimit").speed(0.005), spring), self.spring_limit);
+        float(used(p_range("springNormalRatio", 0.0, 1.0), spring), self.spring_normal_ratio);
+        vector(used(p("springAxis"), spring), self.spring_axis);
 
-        ar.choice(&p("collisionMode"), &mut self.collision_mode, CLOTH_COLLISION_NAMES);
-        ar.float(&p("radius").speed(0.002), &mut self.radius);
-        ar.float(&p("radiusTip").speed(0.01), &mut self.radius_tip);
-        ar.float(&p_range("friction", 0.0, 1.0), &mut self.friction);
-        ar.object_refs(&p("colliders"), &mut self.colliders);
-        ar.bool(&p("selfCollision"), &mut self.self_collision);
-        ar.float(&p("thickness").speed(0.001), &mut self.thickness);
+        choice(p("collisionMode"), self.collision_mode, CLOTH_COLLISION_NAMES);
+        float(p("radius").speed(0.002), self.radius);
+        float(p("radiusTip").speed(0.01), self.radius_tip);
+        float(p_range("friction", 0.0, 1.0), self.friction);
+        object_refs(p("colliders"), self.colliders);
+        bool(p("selfCollision"), self.self_collision);
+        float(p("thickness").speed(0.001), self.thickness);
 
-        ar.float(&p_range("inertia", 0.0, 1.0), &mut self.inertia);
-        ar.float(&p_range("depthInertia", 0.0, 1.0), &mut self.depth_inertia);
-        ar.float(&p("movementSpeedLimit"), &mut self.movement_speed_limit);
-        ar.float(&p("rotationSpeedLimit"), &mut self.rotation_speed_limit);
-        ar.float(&p("particleSpeedLimit"), &mut self.particle_speed_limit);
-        ar.float(&p("teleportDistance"), &mut self.teleport_distance);
-        ar.float(&p("teleportAngle"), &mut self.teleport_angle);
-        ar.choice(&p("teleportMode"), &mut self.teleport_mode, CLOTH_TELEPORT_NAMES);
-        ar.float(&p("wind"), &mut self.wind);
-        ar.bool(&p("resolveRestPenetration"), &mut self.resolve_rest_penetration);
-        ar.int(&p_range("contactIterations", 1.0, 12.0), &mut self.contact_iterations);
-        ar.float(&p_range("contactRelaxation", 0.1, 1.0), &mut self.contact_relaxation);
+        float(p_range("inertia", 0.0, 1.0), self.inertia);
+        float(p_range("depthInertia", 0.0, 1.0), self.depth_inertia);
+        float(p("movementSpeedLimit"), self.movement_speed_limit);
+        float(p("rotationSpeedLimit"), self.rotation_speed_limit);
+        float(p("particleSpeedLimit"), self.particle_speed_limit);
+        float(p("teleportDistance"), self.teleport_distance);
+        float(p("teleportAngle"), self.teleport_angle);
+        choice(p("teleportMode"), self.teleport_mode, CLOTH_TELEPORT_NAMES);
+        float(p("wind"), self.wind);
+        bool(p("resolveRestPenetration"), self.resolve_rest_penetration);
+        int(p_range("contactIterations", 1.0, 12.0), self.contact_iterations);
+        float(p_range("contactRelaxation", 0.1, 1.0), self.contact_relaxation);
 
-        let mut mask_json = if !ar.reading() && !self.paint_mask.is_empty() {
-            Json::Array(self.paint_mask.iter().map(|&v| Json::from(v)).collect())
-        } else {
-            Json::Null
-        };
-        ar.raw(&used(p("paintMask").hidden(), mesh), &mut mask_json);
-        if ar.reading() {
-            self.paint_mask.clear();
-            if let Some(arr) = mask_json.as_array() {
-                self.paint_mask.extend(arr.iter().map(|v| v.as_u64().unwrap_or(0).min(3) as u8));
+        custom {
+            read => {
+                let mask_json = if !self.paint_mask.is_empty() {
+                    Json::Array(self.paint_mask.iter().map(|&v| Json::from(v)).collect())
+                } else {
+                    Json::Null
+                };
+                ar.raw(&used(p("paintMask").hidden(), mesh), &mask_json);
+                describe_curve_read(ar, "restorationCurve", &self.restoration_curve);
+                describe_curve_read(ar, "radiusCurve", &self.radius_curve);
+                describe_curve_read(ar, "dampingCurve", &self.damping_curve);
+                describe_curve_read(ar, "inertiaCurve", &self.inertia_curve);
+                describe_curve_read(ar, "maxDistanceCurve", &self.max_distance_curve);
+            },
+            write => {
+                let mut mask_json = if !ar.reading() && !self.paint_mask.is_empty() {
+                    Json::Array(self.paint_mask.iter().map(|&v| Json::from(v)).collect())
+                } else {
+                    Json::Null
+                };
+                ar.raw(&used(p("paintMask").hidden(), mesh), &mut mask_json);
+                if ar.reading() {
+                    self.paint_mask.clear();
+                    if let Some(arr) = mask_json.as_array() {
+                        self.paint_mask.extend(arr.iter().map(|v| v.as_u64().unwrap_or(0).min(3) as u8));
+                    }
+                }
+                describe_curve(ar, "restorationCurve", &mut self.restoration_curve);
+                describe_curve(ar, "radiusCurve", &mut self.radius_curve);
+                describe_curve(ar, "dampingCurve", &mut self.damping_curve);
+                describe_curve(ar, "inertiaCurve", &mut self.inertia_curve);
+                describe_curve(ar, "maxDistanceCurve", &mut self.max_distance_curve);
             }
-        }
-        describe_curve(ar, "restorationCurve", &mut self.restoration_curve);
-        describe_curve(ar, "radiusCurve", &mut self.radius_curve);
-        describe_curve(ar, "dampingCurve", &mut self.damping_curve);
-        describe_curve(ar, "inertiaCurve", &mut self.inertia_curve);
-        describe_curve(ar, "maxDistanceCurve", &mut self.max_distance_curve);
-    }
+        };
+    });
 
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         let lists = self.root_bones.iter_mut().chain(&mut self.fixed_bones).chain(&mut self.colliders);
@@ -548,10 +575,10 @@ impl Component for ClothSphereCollider {
     fn type_name(&self) -> &'static str {
         "ClothSphereCollider"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.vector(&p("center"), &mut self.center);
-        ar.float(&p("radius").speed(0.005), &mut self.radius);
-    }
+    describe_fields!(self, ar => {
+        vector(p("center"), self.center);
+        float(p("radius").speed(0.005), self.radius);
+    });
 }
 
 /// A capsule along one local axis whose ends may differ in radius (limbs, torsos).
@@ -578,13 +605,13 @@ impl Component for ClothCapsuleCollider {
     fn type_name(&self) -> &'static str {
         "ClothCapsuleCollider"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.vector(&p("center"), &mut self.center);
-        ar.choice(&p("direction"), &mut self.direction, CLOTH_AXIS_NAMES);
-        ar.float(&p("radius").speed(0.005), &mut self.radius);
-        ar.float(&p("endRadius").speed(0.005), &mut self.end_radius);
-        ar.float(&p("height").speed(0.01), &mut self.height);
-    }
+    describe_fields!(self, ar => {
+        vector(p("center"), self.center);
+        choice(p("direction"), self.direction, CLOTH_AXIS_NAMES);
+        float(p("radius").speed(0.005), self.radius);
+        float(p("endRadius").speed(0.005), self.end_radius);
+        float(p("height").speed(0.01), self.height);
+    });
 }
 
 /// An endless plane through the object, facing its up axis: cloth stays on that side (floors).
@@ -597,7 +624,7 @@ impl Component for ClothPlaneCollider {
     fn type_name(&self) -> &'static str {
         "ClothPlaneCollider"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.vector(&p("center"), &mut self.center);
-    }
+    describe_fields!(self, ar => {
+        vector(p("center"), self.center);
+    });
 }

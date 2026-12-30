@@ -421,11 +421,11 @@ fn add_component(
     Ok(Target::Component(cid))
 }
 
-fn component_json(scene: &mut Scene, go: ObjectId, t: Target) -> Json {
+fn component_json(scene: &Scene, go: ObjectId, t: Target) -> Json {
     match t {
         Target::Transform => json!({"type": "Transform", "props": scene.transform(go).props_json()}),
         Target::Component(c) => {
-            let Some(e) = scene.component_mut(c) else { return Json::Null };
+            let Some(e) = scene.component(c) else { return Json::Null };
             let mut m = Map::new();
             m.insert("type".into(), json!(e.data.type_name()));
             if let Some(s) = e.data.downcast_ref::<ScriptComponent>() {
@@ -433,7 +433,7 @@ fn component_json(scene: &mut Scene, go: ObjectId, t: Target) -> Json {
             }
             m.insert("id".into(), json!(c));
             m.insert("enabled".into(), json!(e.enabled));
-            m.insert("props".into(), Json::Object(describe_to_json(&mut e.data)));
+            m.insert("props".into(), Json::Object(describe_to_json(&e.data)));
             Json::Object(m)
         }
     }
@@ -700,7 +700,7 @@ fn new(ws: &mut Workspace, path: &str, template: &str, dry_run: bool) -> CliResu
     let objects = scene.objects().len();
     let mut guid = Json::Null;
     if !dry_run {
-        ws.write_text(&path, &dump(&SceneSerializer::save(&mut scene)))?;
+        ws.write_text(&path, &dump(&SceneSerializer::save(&scene)))?;
         ws.db.refresh();
         guid = json!(ws.db.ref_from_path(&path));
     }

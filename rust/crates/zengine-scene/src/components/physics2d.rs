@@ -5,7 +5,7 @@ use serde_json::json;
 use zengine_core::{Json, ObjectId};
 use zengine_math::Vec2;
 
-use crate::{Archive, Component, p, p_range};
+use crate::{Archive, Component, ReadArchive, describe_fields, p, p_range};
 
 pub const COLLIDER2D_FAMILY: &str = "Collider2D";
 pub const JOINT2D_FAMILY: &str = "Joint2D";
@@ -48,31 +48,39 @@ impl Component for Rigidbody2D {
     fn type_name(&self) -> &'static str {
         "Rigidbody2D"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.choice(&p("bodyType"), &mut self.body_type, &["Dynamic", "Kinematic", "Static"]);
-        ar.float(&p_range("mass", 0.0001, 10000.0), &mut self.mass);
-        ar.float(&p_range("linearDrag", 0.0, 100.0), &mut self.linear_drag);
-        ar.float(&p_range("angularDrag", 0.0, 100.0), &mut self.angular_drag);
-        ar.float(&p("gravityScale"), &mut self.gravity_scale);
-        let prev_fr = self.freeze_rotation;
-        let prev_c = self.constraints;
-        ar.bool(&p("freezeRotation"), &mut self.freeze_rotation);
-        ar.int(&p("constraints"), &mut self.constraints);
-        if ar.reading() {
-            if self.freeze_rotation != prev_fr {
-                if self.freeze_rotation {
-                    self.constraints |= 4;
-                } else {
-                    self.constraints &= !4;
+    describe_fields!(self, ar => {
+        choice(p("bodyType"), self.body_type, &["Dynamic", "Kinematic", "Static"]);
+        float(p_range("mass", 0.0001, 10000.0), self.mass);
+        float(p_range("linearDrag", 0.0, 100.0), self.linear_drag);
+        float(p_range("angularDrag", 0.0, 100.0), self.angular_drag);
+        float(p("gravityScale"), self.gravity_scale);
+        custom {
+            read => {
+                ar.bool(&p("freezeRotation"), self.freeze_rotation);
+                ar.int(&p("constraints"), self.constraints);
+            },
+            write => {
+                let prev_fr = self.freeze_rotation;
+                let prev_c = self.constraints;
+                ar.bool(&p("freezeRotation"), &mut self.freeze_rotation);
+                ar.int(&p("constraints"), &mut self.constraints);
+                if ar.reading() {
+                    if self.freeze_rotation != prev_fr {
+                        if self.freeze_rotation {
+                            self.constraints |= 4;
+                        } else {
+                            self.constraints &= !4;
+                        }
+                    } else if self.constraints != prev_c {
+                        self.freeze_rotation = (self.constraints & 4) != 0;
+                    }
                 }
-            } else if self.constraints != prev_c {
-                self.freeze_rotation = (self.constraints & 4) != 0;
             }
-        }
-        ar.choice(&p("interpolation"), &mut self.interpolation, &["None", "Interpolate", "Extrapolate"]);
-        ar.bool(&p("continuous"), &mut self.continuous);
-        ar.bool(&p("simulated"), &mut self.simulated);
-    }
+        };
+        choice(p("interpolation"), self.interpolation, &["None", "Interpolate", "Extrapolate"]);
+        bool(p("continuous"), self.continuous);
+        bool(p("simulated"), self.simulated);
+    });
 }
 
 // ---- colliders ---------------------------------------------------------------------------------
@@ -108,16 +116,16 @@ impl Default for Collider2DBase {
 }
 
 impl Collider2DBase {
-    pub fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.vector2(&p("offset"), &mut self.offset);
-        ar.bool(&p("isTrigger"), &mut self.is_trigger);
-        ar.bool(&p("usedByEffector"), &mut self.used_by_effector);
-        ar.bool(&p("usedByComposite"), &mut self.used_by_composite);
-        ar.float(&p_range("friction", 0.0, 2.0), &mut self.friction);
-        ar.float(&p_range("bounciness", 0.0, 1.0), &mut self.bounciness);
-        ar.int(&p("includeLayers").layer_mask(), &mut self.include_layers);
-        ar.int(&p("excludeLayers").layer_mask(), &mut self.exclude_layers);
-    }
+    describe_fields!(pub self, ar => {
+        vector2(p("offset"), self.offset);
+        bool(p("isTrigger"), self.is_trigger);
+        bool(p("usedByEffector"), self.used_by_effector);
+        bool(p("usedByComposite"), self.used_by_composite);
+        float(p_range("friction", 0.0, 2.0), self.friction);
+        float(p_range("bounciness", 0.0, 1.0), self.bounciness);
+        int(p("includeLayers").layer_mask(), self.include_layers);
+        int(p("excludeLayers").layer_mask(), self.exclude_layers);
+    });
 }
 
 /// Reads a `points` array (`[[x, y], ...]`), skipping malformed entries.
@@ -129,13 +137,6 @@ pub fn points2d(points: &Json) -> Vec<Vec2> {
             Some(Vec2::new(p[0].as_f64().unwrap_or(0.0) as f32, p[1].as_f64().unwrap_or(0.0) as f32))
         })
         .collect()
-}
-
-fn describe_points(ar: &mut dyn Archive, points: &mut Json) {
-    ar.raw(&p("points").hidden(), points);
-    if ar.reading() && !points.is_array() {
-        *points = Json::Array(Vec::new());
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -158,11 +159,11 @@ impl Component for BoxCollider2D {
     fn family(&self) -> Option<&'static str> {
         Some(COLLIDER2D_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-        ar.vector2(&p("size"), &mut self.size);
-        ar.float(&p_range("edgeRadius", 0.0, 5.0), &mut self.edge_radius);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+        vector2(p("size"), self.size);
+        float(p_range("edgeRadius", 0.0, 5.0), self.edge_radius);
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -184,10 +185,10 @@ impl Component for CircleCollider2D {
     fn family(&self) -> Option<&'static str> {
         Some(COLLIDER2D_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-        ar.float(&p_range("radius", 0.001, 1000.0), &mut self.radius);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+        float(p_range("radius", 0.001, 1000.0), self.radius);
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -211,11 +212,11 @@ impl Component for CapsuleCollider2D {
     fn family(&self) -> Option<&'static str> {
         Some(COLLIDER2D_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-        ar.vector2(&p("size"), &mut self.size);
-        ar.choice(&p("direction"), &mut self.direction, &["Vertical", "Horizontal"]);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+        vector2(p("size"), self.size);
+        choice(p("direction"), self.direction, &["Vertical", "Horizontal"]);
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -238,10 +239,15 @@ impl Component for PolygonCollider2D {
     fn family(&self) -> Option<&'static str> {
         Some(COLLIDER2D_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-        describe_points(ar, &mut self.points);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+        raw(p("points").hidden(), self.points);
+        on_read {
+            if !self.points.is_array() {
+                self.points = Json::Array(Vec::new());
+            }
+        };
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -265,11 +271,16 @@ impl Component for EdgeCollider2D {
     fn family(&self) -> Option<&'static str> {
         Some(COLLIDER2D_FAMILY)
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        self.base.describe(ar);
-        describe_points(ar, &mut self.points);
-        ar.float(&p_range("edgeRadius", 0.0, 5.0), &mut self.edge_radius);
-    }
+    describe_fields!(self, ar => {
+        nested(self.base);
+        raw(p("points").hidden(), self.points);
+        on_read {
+            if !self.points.is_array() {
+                self.points = Json::Array(Vec::new());
+            }
+        };
+        float(p_range("edgeRadius", 0.0, 5.0), self.edge_radius);
+    });
 }
 
 /// Groups the colliders of the object and its children (marked "used by composite") into its Rigidbody2D.
@@ -348,13 +359,13 @@ impl Default for Joint2DBase {
 }
 
 impl Joint2DBase {
-    pub fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.object_ref(&p("connectedBody"), &mut self.connected_body);
-        ar.vector2(&p("anchor"), &mut self.anchor);
-        ar.vector2(&p("connectedAnchor"), &mut self.connected_anchor);
-        ar.bool(&p("autoConfigureConnectedAnchor"), &mut self.auto_configure_connected_anchor);
-        ar.bool(&p("enableCollision"), &mut self.enable_collision);
-    }
+    describe_fields!(pub self, ar => {
+        object_ref(p("connectedBody"), self.connected_body);
+        vector2(p("anchor"), self.anchor);
+        vector2(p("connectedAnchor"), self.connected_anchor);
+        bool(p("autoConfigureConnectedAnchor"), self.auto_configure_connected_anchor);
+        bool(p("enableCollision"), self.enable_collision);
+    });
     pub fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
         self.connected_body = map(self.connected_body);
     }
@@ -368,6 +379,10 @@ macro_rules! joint2d_component {
             }
             fn family(&self) -> Option<&'static str> {
                 Some(JOINT2D_FAMILY)
+            }
+            fn describe_read(&self, ar: &mut dyn ReadArchive) {
+                self.base.describe_read(ar);
+                self.describe_own_read(ar);
             }
             fn describe(&mut self, ar: &mut dyn Archive) {
                 self.base.describe(ar);
@@ -407,14 +422,14 @@ impl Default for HingeJoint2D {
 }
 
 impl HingeJoint2D {
-    fn describe_own(&mut self, ar: &mut dyn Archive) {
-        ar.bool(&p("useMotor"), &mut self.use_motor);
-        ar.float(&p("motorSpeed"), &mut self.motor_speed);
-        ar.float(&p("maxMotorTorque"), &mut self.max_motor_torque);
-        ar.bool(&p("useLimits"), &mut self.use_limits);
-        ar.float(&p("lowerAngle"), &mut self.lower_angle);
-        ar.float(&p("upperAngle"), &mut self.upper_angle);
-    }
+    describe_fields!(fn describe_own_read / describe_own (self, ar) => {
+        bool(p("useMotor"), self.use_motor);
+        float(p("motorSpeed"), self.motor_speed);
+        float(p("maxMotorTorque"), self.max_motor_torque);
+        bool(p("useLimits"), self.use_limits);
+        float(p("lowerAngle"), self.lower_angle);
+        float(p("upperAngle"), self.upper_angle);
+    });
 }
 joint2d_component!(HingeJoint2D, "HingeJoint2D");
 
@@ -433,10 +448,10 @@ impl Default for DistanceJoint2D {
 }
 
 impl DistanceJoint2D {
-    fn describe_own(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("distance"), &mut self.distance);
-        ar.bool(&p("maxDistanceOnly"), &mut self.max_distance_only);
-    }
+    describe_fields!(fn describe_own_read / describe_own (self, ar) => {
+        float(p("distance"), self.distance);
+        bool(p("maxDistanceOnly"), self.max_distance_only);
+    });
 }
 joint2d_component!(DistanceJoint2D, "DistanceJoint2D");
 
@@ -456,11 +471,11 @@ impl Default for SpringJoint2D {
 }
 
 impl SpringJoint2D {
-    fn describe_own(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("distance"), &mut self.distance);
-        ar.float(&p_range("frequency", 0.0, 100.0), &mut self.frequency);
-        ar.float(&p_range("dampingRatio", 0.0, 1.0), &mut self.damping_ratio);
-    }
+    describe_fields!(fn describe_own_read / describe_own (self, ar) => {
+        float(p("distance"), self.distance);
+        float(p_range("frequency", 0.0, 100.0), self.frequency);
+        float(p_range("dampingRatio", 0.0, 1.0), self.damping_ratio);
+    });
 }
 joint2d_component!(SpringJoint2D, "SpringJoint2D");
 
@@ -493,15 +508,15 @@ impl Default for SliderJoint2D {
 }
 
 impl SliderJoint2D {
-    fn describe_own(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("angle"), &mut self.angle);
-        ar.bool(&p("useLimits"), &mut self.use_limits);
-        ar.float(&p("lowerTranslation"), &mut self.lower_translation);
-        ar.float(&p("upperTranslation"), &mut self.upper_translation);
-        ar.bool(&p("useMotor"), &mut self.use_motor);
-        ar.float(&p("motorSpeed"), &mut self.motor_speed);
-        ar.float(&p("maxMotorForce"), &mut self.max_motor_force);
-    }
+    describe_fields!(fn describe_own_read / describe_own (self, ar) => {
+        float(p("angle"), self.angle);
+        bool(p("useLimits"), self.use_limits);
+        float(p("lowerTranslation"), self.lower_translation);
+        float(p("upperTranslation"), self.upper_translation);
+        bool(p("useMotor"), self.use_motor);
+        float(p("motorSpeed"), self.motor_speed);
+        float(p("maxMotorForce"), self.max_motor_force);
+    });
 }
 joint2d_component!(SliderJoint2D, "SliderJoint2D");
 
@@ -533,14 +548,14 @@ impl Default for WheelJoint2D {
 }
 
 impl WheelJoint2D {
-    fn describe_own(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p_range("suspensionFrequency", 0.0, 100.0), &mut self.suspension_frequency);
-        ar.float(&p_range("suspensionDamping", 0.0, 1.0), &mut self.suspension_damping);
-        ar.float(&p("suspensionAngle"), &mut self.suspension_angle);
-        ar.bool(&p("useMotor"), &mut self.use_motor);
-        ar.float(&p("motorSpeed"), &mut self.motor_speed);
-        ar.float(&p("maxMotorTorque"), &mut self.max_motor_torque);
-    }
+    describe_fields!(fn describe_own_read / describe_own (self, ar) => {
+        float(p_range("suspensionFrequency", 0.0, 100.0), self.suspension_frequency);
+        float(p_range("suspensionDamping", 0.0, 1.0), self.suspension_damping);
+        float(p("suspensionAngle"), self.suspension_angle);
+        bool(p("useMotor"), self.use_motor);
+        float(p("motorSpeed"), self.motor_speed);
+        float(p("maxMotorTorque"), self.max_motor_torque);
+    });
 }
 joint2d_component!(WheelJoint2D, "WheelJoint2D");
 
@@ -553,10 +568,10 @@ pub struct FixedJoint2D {
 }
 
 impl FixedJoint2D {
-    fn describe_own(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p_range("frequency", 0.0, 100.0), &mut self.frequency);
-        ar.float(&p_range("dampingRatio", 0.0, 1.0), &mut self.damping_ratio);
-    }
+    describe_fields!(fn describe_own_read / describe_own (self, ar) => {
+        float(p_range("frequency", 0.0, 100.0), self.frequency);
+        float(p_range("dampingRatio", 0.0, 1.0), self.damping_ratio);
+    });
 }
 joint2d_component!(FixedJoint2D, "FixedJoint2D");
 
@@ -622,12 +637,12 @@ impl Component for AreaEffector2D {
     fn type_name(&self) -> &'static str {
         "AreaEffector2D"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("forceAngle"), &mut self.force_angle);
-        ar.float(&p("forceMagnitude"), &mut self.force_magnitude);
-        ar.float(&p_range("linearDrag", 0.0, 100.0), &mut self.linear_drag);
-        ar.bool(&p("useGlobalAngle"), &mut self.use_global_angle);
-    }
+    describe_fields!(self, ar => {
+        float(p("forceAngle"), self.force_angle);
+        float(p("forceMagnitude"), self.force_magnitude);
+        float(p_range("linearDrag", 0.0, 100.0), self.linear_drag);
+        bool(p("useGlobalAngle"), self.use_global_angle);
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -649,11 +664,11 @@ impl Component for PointEffector2D {
     fn type_name(&self) -> &'static str {
         "PointEffector2D"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("forceMagnitude"), &mut self.force_magnitude);
-        ar.float(&p_range("distanceScale", 0.01, 100.0), &mut self.distance_scale);
-        ar.choice(&p("forceMode"), &mut self.force_mode, &["Constant", "Inverse Linear", "Inverse Squared"]);
-    }
+    describe_fields!(self, ar => {
+        float(p("forceMagnitude"), self.force_magnitude);
+        float(p_range("distanceScale", 0.01, 100.0), self.distance_scale);
+        choice(p("forceMode"), self.force_mode, &["Constant", "Inverse Linear", "Inverse Squared"]);
+    });
 }
 
 /// Conveyor: contacts with its colliders get a tangential speed.
@@ -672,9 +687,9 @@ impl Component for SurfaceEffector2D {
     fn type_name(&self) -> &'static str {
         "SurfaceEffector2D"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("speed"), &mut self.speed);
-    }
+    describe_fields!(self, ar => {
+        float(p("speed"), self.speed);
+    });
 }
 
 /// One-way platform: contacts only within `surface_arc` around the object's up direction.
@@ -694,10 +709,10 @@ impl Component for PlatformEffector2D {
     fn type_name(&self) -> &'static str {
         "PlatformEffector2D"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.bool(&p("useOneWay"), &mut self.use_one_way);
-        ar.float(&p_range("surfaceArc", 1.0, 360.0), &mut self.surface_arc);
-    }
+    describe_fields!(self, ar => {
+        bool(p("useOneWay"), self.use_one_way);
+        float(p_range("surfaceArc", 1.0, 360.0), self.surface_arc);
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -719,12 +734,12 @@ impl Component for BuoyancyEffector2D {
     fn type_name(&self) -> &'static str {
         "BuoyancyEffector2D"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("surfaceLevel"), &mut self.surface_level);
-        ar.float(&p_range("density", 0.0, 100.0), &mut self.density);
-        ar.float(&p_range("linearDrag", 0.0, 100.0), &mut self.linear_drag);
-        ar.float(&p_range("angularDrag", 0.0, 100.0), &mut self.angular_drag);
-    }
+    describe_fields!(self, ar => {
+        float(p("surfaceLevel"), self.surface_level);
+        float(p_range("density", 0.0, 100.0), self.density);
+        float(p_range("linearDrag", 0.0, 100.0), self.linear_drag);
+        float(p_range("angularDrag", 0.0, 100.0), self.angular_drag);
+    });
 }
 
 /// Registers the 2D physics components (C++ `RegisterPhysics2DComponents()`).

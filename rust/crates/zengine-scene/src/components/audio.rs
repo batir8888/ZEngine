@@ -2,7 +2,7 @@
 
 use zengine_core::Json;
 
-use crate::{Archive, Component, p, p_asset, p_range};
+use crate::{Component, describe_fields, p, p_asset, p_range};
 
 #[derive(Clone, Debug, Default)]
 pub struct AudioListener;
@@ -66,24 +66,24 @@ impl Component for AudioSource {
     fn type_name(&self) -> &'static str {
         "AudioSource"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         const ROLLOFF: &[&str] = &["Logarithmic", "Linear", "Custom"];
-        ar.asset_ref(&p_asset("clip", "Audio"), &mut self.clip);
-        ar.float(&p_range("volume", 0.0, 1.0), &mut self.volume);
-        ar.float(&p_range("pitch", 0.1, 3.0), &mut self.pitch);
-        ar.bool(&p("loop"), &mut self.looping);
-        ar.bool(&p("playOnAwake"), &mut self.play_on_awake);
-        ar.text(&p("group"), &mut self.group);
-        ar.float(&p_range("spatialBlend", 0.0, 1.0), &mut self.spatial_blend);
-        ar.float(&p("minDistance"), &mut self.min_distance);
-        ar.float(&p("maxDistance"), &mut self.max_distance);
-        ar.bool(&p("mute"), &mut self.mute);
-        ar.int(&p("priority"), &mut self.priority);
-        ar.float(&p_range("dopplerLevel", 0.0, 5.0), &mut self.doppler_level);
-        ar.choice(&p("rolloffMode"), &mut self.rolloff_mode, ROLLOFF);
-        ar.bool(&p("ignoreListenerPause"), &mut self.ignore_listener_pause);
-        ar.raw(&p("customRolloff").hidden(), &mut self.custom_rolloff);
-    }
+        asset_ref(p_asset("clip", "Audio"), self.clip);
+        float(p_range("volume", 0.0, 1.0), self.volume);
+        float(p_range("pitch", 0.1, 3.0), self.pitch);
+        bool(p("loop"), self.looping);
+        bool(p("playOnAwake"), self.play_on_awake);
+        text(p("group"), self.group);
+        float(p_range("spatialBlend", 0.0, 1.0), self.spatial_blend);
+        float(p("minDistance"), self.min_distance);
+        float(p("maxDistance"), self.max_distance);
+        bool(p("mute"), self.mute);
+        int(p("priority"), self.priority);
+        float(p_range("dopplerLevel", 0.0, 5.0), self.doppler_level);
+        choice(p("rolloffMode"), self.rolloff_mode, ROLLOFF);
+        bool(p("ignoreListenerPause"), self.ignore_listener_pause);
+        raw(p("customRolloff").hidden(), self.custom_rolloff);
+    });
 }
 
 /// While the listener is inside the zone, everything gets reverb (full within `min_distance`, none beyond
@@ -107,11 +107,11 @@ impl Component for AudioReverbZone {
     fn type_name(&self) -> &'static str {
         "AudioReverbZone"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.float(&p("minDistance"), &mut self.min_distance);
-        ar.float(&p("maxDistance"), &mut self.max_distance);
-        ar.float(&p_range("roomSize", 0.0, 1.0), &mut self.room_size);
-        ar.float(&p_range("damping", 0.0, 1.0), &mut self.damping);
-        ar.float(&p_range("wet", 0.0, 1.0), &mut self.wet);
-    }
+    describe_fields!(self, ar => {
+        float(p("minDistance"), self.min_distance);
+        float(p("maxDistance"), self.max_distance);
+        float(p_range("roomSize", 0.0, 1.0), self.room_size);
+        float(p_range("damping", 0.0, 1.0), self.damping);
+        float(p_range("wet", 0.0, 1.0), self.wet);
+    });
 }

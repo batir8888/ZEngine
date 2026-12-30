@@ -11,11 +11,11 @@ use crate::imtk::ui;
 use crate::menu;
 
 /// A component's properties as JSON.
-pub fn component_props(scene: &mut Scene, c: ObjectId) -> Json {
+pub fn component_props(scene: &Scene, c: ObjectId) -> Json {
     let mut m = serde_json::Map::new();
-    if let Some(e) = scene.component_mut(c) {
+    if let Some(e) = scene.component(c) {
         let mut w = JsonWriter::new(&mut m);
-        e.data.describe(&mut w);
+        e.data.describe_read(&mut w);
     }
     Json::Object(m)
 }
@@ -105,9 +105,9 @@ impl EditorApp {
             return;
         }
         let ty = e.data.type_name();
-        let Some(mut fresh) = ComponentRegistry::create(ty) else { return };
+        let Some(fresh) = ComponentRegistry::create(ty) else { return };
         let mut m = serde_json::Map::new();
-        fresh.describe(&mut JsonWriter::new(&mut m));
+        fresh.describe_read(&mut JsonWriter::new(&mut m));
         set_component_props(&mut scene, c, &Json::Object(m));
     }
 
@@ -122,8 +122,8 @@ impl EditorApp {
 
     pub fn copy_component(&mut self, c: ObjectId) {
         let (key, props) = {
-            let mut scene = self.scene_mut();
-            (component_key(&scene, c), component_props(&mut scene, c))
+            let scene = self.scene();
+            (component_key(&scene, c), component_props(&scene, c))
         };
         crate::gui::set_clipboard_text(&crate::json_dump(&props, 2));
         self.set_status(&format!("Copied {key}"), 0);

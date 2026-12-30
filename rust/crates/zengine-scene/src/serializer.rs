@@ -11,7 +11,7 @@ use zengine_core::{FastMap, Json, NULL_ID, ObjectId, log_warn};
 use zengine_math::{Color, Quat, Vec3};
 
 use crate::components::ScriptComponent;
-use crate::{Archive, JsonReader, JsonWriter, PropInfo, Scene, SceneSettings, Transform};
+use crate::{Archive, JsonReader, JsonWriter, PropInfo, ReadArchive, Scene, SceneSettings, Transform};
 
 pub struct SceneSerializer;
 
@@ -49,7 +49,7 @@ impl SceneSerializer {
     pub const VERSION: i64 = 1;
 
     fn write_object(
-        scene: &mut Scene,
+        scene: &Scene,
         go: ObjectId,
         parent_id: ObjectId,
         objects: &mut Vec<Json>,
@@ -99,7 +99,7 @@ impl SceneSerializer {
             comps.push(Json::Object(cj));
         }
         for cid in component_ids {
-            let Some((ty, enabled, props)) = scene.describe_component_untracked(cid) else { continue };
+            let Some((ty, enabled, props)) = scene.describe_component(cid) else { continue };
             let mut cj = Map::new();
             cj.insert("type".into(), ty.into());
             if !enabled {
@@ -116,7 +116,7 @@ impl SceneSerializer {
     }
 
     /// Whole scene (all root objects + settings).
-    pub fn save(scene: &mut Scene) -> Json {
+    pub fn save(scene: &Scene) -> Json {
         let s = scene.settings.clone();
         let mut st = Map::new();
         st.insert("ambient".into(), color_to_json(s.ambient));
@@ -265,11 +265,9 @@ impl SceneSerializer {
                     continue;
                 }
                 copy_buf.reset_write();
-                let Some((ty, enabled)) = scene.inspect_component_untracked(src_cid, |e| {
-                    let ty = e.data.type_name();
-                    let en = e.enabled;
-                    e.data.describe(&mut copy_buf);
-                    (ty, en)
+                let Some((ty, enabled)) = scene.component(src_cid).map(|e| {
+                    e.data.describe_read(&mut copy_buf);
+                    (e.data.type_name(), e.enabled)
                 }) else {
                     continue;
                 };
@@ -317,7 +315,7 @@ impl SceneSerializer {
     }
 
     /// A single object subtree (duplicate, copy/paste, script Instantiate). Prefab links are kept on request.
-    pub fn save_subtree(scene: &mut Scene, root: ObjectId, prefab_links: bool) -> Json {
+    pub fn save_subtree(scene: &Scene, root: ObjectId, prefab_links: bool) -> Json {
         let mut objects = Vec::new();
         Self::write_object(scene, root, NULL_ID, &mut objects, None, prefab_links);
         Self::prefab_doc(objects)
@@ -325,12 +323,7 @@ impl SceneSerializer {
 
     /// A prefab asset document for `root`. `id_map` translates scene object ids to document ids (missing =
     /// unchanged). With `prefab_links`, objects of nested prefabs keep their link to those assets.
-    pub fn save_asset(
-        scene: &mut Scene,
-        root: ObjectId,
-        id_map: &HashMap<ObjectId, ObjectId>,
-        prefab_links: bool,
-    ) -> Json {
+    pub fn save_asset(scene: &Scene, root: ObjectId, id_map: &HashMap<ObjectId, ObjectId>, prefab_links: bool) -> Json {
         let mut objects = Vec::new();
         Self::write_object(scene, root, NULL_ID, &mut objects, Some(id_map), prefab_links);
         Self::prefab_doc(objects)
@@ -590,9 +583,9 @@ impl SceneSerializer {
 }
 
 /// Serialized properties of a component.
-pub fn describe_to_json(c: &mut dyn crate::Component) -> Map<String, Json> {
+pub fn describe_to_json(c: &dyn crate::Component) -> Map<String, Json> {
     let mut props = Map::new();
-    c.describe(&mut JsonWriter::new(&mut props));
+    c.describe_read(&mut JsonWriter::new(&mut props));
     props
 }
 
@@ -607,114 +600,112 @@ enum CopyVal {
     Raw(Json),
 }
 
-/// Flat in-memory `Archive` for fast component cloning without `serde_json::Map` DOM overhead.
+/// Flat in-memory archive for fast component cloning without `serde_json::Map` DOM overhead.
 #[derive(Default)]
 struct CopyArchive {
     vals: Vec<CopyVal>,
     cursor: usize,
-    reading: bool,
 }
 
 impl CopyArchive {
     fn reset_write(&mut self) {
         self.vals.clear();
         self.cursor = 0;
-        self.reading = false;
     }
     fn reset_read(&mut self) {
         self.cursor = 0;
-        self.reading = true;
+    }
+}
+
+impl ReadArchive for CopyArchive {
+    fn bool(&mut self, _p: &PropInfo, x: bool) {
+        self.vals.push(CopyVal::Bool(x));
+    }
+    fn int(&mut self, _p: &PropInfo, x: i32) {
+        self.vals.push(CopyVal::Int(x));
+    }
+    fn float(&mut self, _p: &PropInfo, x: f32) {
+        self.vals.push(CopyVal::Float(x));
+    }
+    fn text(&mut self, _p: &PropInfo, x: &str) {
+        self.vals.push(CopyVal::Text(x.to_owned()));
+    }
+    fn vector(&mut self, _p: &PropInfo, x: Vec3) {
+        self.vals.push(CopyVal::Vec3(x));
+    }
+    fn rotation(&mut self, _p: &PropInfo, x: Quat) {
+        self.vals.push(CopyVal::Quat(x));
+    }
+    fn colour(&mut self, _p: &PropInfo, x: Color) {
+        self.vals.push(CopyVal::Color(x));
+    }
+    fn choice(&mut self, p: &PropInfo, x: i32, _names: &[&str]) {
+        ReadArchive::int(self, p, x);
+    }
+    fn asset_ref(&mut self, p: &PropInfo, x: &str) {
+        ReadArchive::text(self, p, x);
+    }
+    fn raw(&mut self, _p: &PropInfo, x: &Json) {
+        self.vals.push(CopyVal::Raw(x.clone()));
     }
 }
 
 impl Archive for CopyArchive {
     fn reading(&self) -> bool {
-        self.reading
+        true
     }
     fn bool(&mut self, _p: &PropInfo, x: &mut bool) {
-        if self.reading {
-            if let Some(CopyVal::Bool(v)) = self.vals.get(self.cursor) {
-                *x = *v;
-            }
-            self.cursor += 1;
-        } else {
-            self.vals.push(CopyVal::Bool(*x));
+        if let Some(CopyVal::Bool(v)) = self.vals.get(self.cursor) {
+            *x = *v;
         }
+        self.cursor += 1;
     }
     fn int(&mut self, _p: &PropInfo, x: &mut i32) {
-        if self.reading {
-            if let Some(CopyVal::Int(v)) = self.vals.get(self.cursor) {
-                *x = *v;
-            }
-            self.cursor += 1;
-        } else {
-            self.vals.push(CopyVal::Int(*x));
+        if let Some(CopyVal::Int(v)) = self.vals.get(self.cursor) {
+            *x = *v;
         }
+        self.cursor += 1;
     }
     fn float(&mut self, _p: &PropInfo, x: &mut f32) {
-        if self.reading {
-            if let Some(CopyVal::Float(v)) = self.vals.get(self.cursor) {
-                *x = *v;
-            }
-            self.cursor += 1;
-        } else {
-            self.vals.push(CopyVal::Float(*x));
+        if let Some(CopyVal::Float(v)) = self.vals.get(self.cursor) {
+            *x = *v;
         }
+        self.cursor += 1;
     }
     fn text(&mut self, _p: &PropInfo, x: &mut String) {
-        if self.reading {
-            if let Some(CopyVal::Text(v)) = self.vals.get_mut(self.cursor) {
-                *x = std::mem::take(v);
-            }
-            self.cursor += 1;
-        } else {
-            self.vals.push(CopyVal::Text(x.clone()));
+        if let Some(CopyVal::Text(v)) = self.vals.get_mut(self.cursor) {
+            *x = std::mem::take(v);
         }
+        self.cursor += 1;
     }
     fn vector(&mut self, _p: &PropInfo, x: &mut Vec3) {
-        if self.reading {
-            if let Some(CopyVal::Vec3(v)) = self.vals.get(self.cursor) {
-                *x = *v;
-            }
-            self.cursor += 1;
-        } else {
-            self.vals.push(CopyVal::Vec3(*x));
+        if let Some(CopyVal::Vec3(v)) = self.vals.get(self.cursor) {
+            *x = *v;
         }
+        self.cursor += 1;
     }
     fn rotation(&mut self, _p: &PropInfo, x: &mut Quat) {
-        if self.reading {
-            if let Some(CopyVal::Quat(v)) = self.vals.get(self.cursor) {
-                *x = *v;
-            }
-            self.cursor += 1;
-        } else {
-            self.vals.push(CopyVal::Quat(*x));
+        if let Some(CopyVal::Quat(v)) = self.vals.get(self.cursor) {
+            *x = *v;
         }
+        self.cursor += 1;
     }
     fn colour(&mut self, _p: &PropInfo, x: &mut Color) {
-        if self.reading {
-            if let Some(CopyVal::Color(v)) = self.vals.get(self.cursor) {
-                *x = *v;
-            }
-            self.cursor += 1;
-        } else {
-            self.vals.push(CopyVal::Color(*x));
+        if let Some(CopyVal::Color(v)) = self.vals.get(self.cursor) {
+            *x = *v;
         }
+        self.cursor += 1;
     }
     fn choice(&mut self, p: &PropInfo, x: &mut i32, _names: &[&str]) {
-        self.int(p, x);
+        Archive::int(self, p, x);
     }
     fn asset_ref(&mut self, p: &PropInfo, x: &mut String) {
-        self.text(p, x);
+        Archive::text(self, p, x);
     }
     fn raw(&mut self, _p: &PropInfo, x: &mut Json) {
-        if self.reading {
-            if let Some(CopyVal::Raw(v)) = self.vals.get_mut(self.cursor) {
-                *x = std::mem::take(v);
-            }
-            self.cursor += 1;
-        } else {
-            self.vals.push(CopyVal::Raw(x.clone()));
+        if let Some(CopyVal::Raw(v)) = self.vals.get_mut(self.cursor) {
+            *x = std::mem::take(v);
         }
+        self.cursor += 1;
     }
 }

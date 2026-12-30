@@ -394,7 +394,7 @@ impl EditorApp {
     pub fn duplicate_object(&mut self, go: ObjectId) -> Option<ObjectId> {
         let clone = {
             let mut scene = self.scene_mut();
-            let doc = zengine_scene::SceneSerializer::save_subtree(&mut scene, go, true);
+            let doc = zengine_scene::SceneSerializer::save_subtree(&scene, go, true);
             let parent = scene.transform(go).parent();
             let roots = zengine_scene::SceneSerializer::instantiate(&mut scene, &doc, parent);
             let clone = *roots.first()?;
@@ -566,10 +566,10 @@ impl EditorApp {
             return 0;
         }
         let items: Vec<Json> = {
-            let mut scene = self.scene_mut();
+            let scene = self.scene_mut();
             objs.iter()
                 .map(|&g| {
-                    let doc = zengine_scene::SceneSerializer::save_subtree(&mut scene, g, true);
+                    let doc = zengine_scene::SceneSerializer::save_subtree(&scene, g, true);
                     let t = scene.transform(g);
                     let (p, r, s) = (t.local_position, t.local_rotation, t.local_scale);
                     serde_json::json!({

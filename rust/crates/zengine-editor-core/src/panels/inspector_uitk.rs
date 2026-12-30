@@ -15,7 +15,7 @@ use zengine_core::{Json, ObjectId};
 use zengine_engine::{Engine, PlayState};
 use zengine_math::{Color, Quat, Vec2, Vec3};
 use zengine_scene::components::{Cloth, ScriptComponent};
-use zengine_scene::{Archive, JsonReader, JsonWriter, PropInfo};
+use zengine_scene::{JsonReader, JsonWriter, PropInfo, ReadArchive};
 use zengine_ui::uitk::{
     BindingSource, Button, ColorField, DropdownField, Element, EventType, Label, NumericField, Painter, Rect, Slider,
     TextField, Toggle, VectorField, VisualElement,
@@ -158,45 +158,42 @@ impl SchemaArchive {
     }
 }
 
-impl Archive for SchemaArchive {
-    fn reading(&self) -> bool {
-        false
-    }
-    fn bool(&mut self, p: &PropInfo, _: &mut bool) {
+impl ReadArchive for SchemaArchive {
+    fn bool(&mut self, p: &PropInfo, _: bool) {
         self.push(Kind::Bool, p, Vec::new());
     }
-    fn int(&mut self, p: &PropInfo, _: &mut i32) {
+    fn int(&mut self, p: &PropInfo, _: i32) {
         self.push(Kind::Int, p, Vec::new());
     }
-    fn float(&mut self, p: &PropInfo, _: &mut f32) {
+    fn float(&mut self, p: &PropInfo, _: f32) {
         self.push(Kind::Float, p, Vec::new());
     }
-    fn text(&mut self, p: &PropInfo, _: &mut String) {
+    fn text(&mut self, p: &PropInfo, _: &str) {
         self.push(Kind::Text, p, Vec::new());
     }
-    fn vector(&mut self, p: &PropInfo, _: &mut Vec3) {
+    fn vector(&mut self, p: &PropInfo, _: Vec3) {
         self.push(Kind::Vector, p, Vec::new());
     }
-    fn vector2(&mut self, p: &PropInfo, _: &mut Vec2) {
+    fn vector2(&mut self, p: &PropInfo, _: Vec2) {
         self.push(Kind::Vector2, p, Vec::new());
     }
-    fn rotation(&mut self, p: &PropInfo, _: &mut Quat) {
+    fn rotation(&mut self, p: &PropInfo, _: Quat) {
         self.push(Kind::Rotation, p, Vec::new());
     }
-    fn colour(&mut self, p: &PropInfo, _: &mut Color) {
+    fn colour(&mut self, p: &PropInfo, _: Color) {
         self.push(Kind::Colour, p, Vec::new());
     }
-    fn choice(&mut self, p: &PropInfo, _: &mut i32, names: &[&str]) {
+    fn choice(&mut self, p: &PropInfo, _: i32, names: &[&str]) {
         self.push(Kind::Choice, p, names.iter().map(|n| n.to_string()).collect());
     }
-    fn asset_ref(&mut self, p: &PropInfo, _: &mut String) {
+    fn asset_ref(&mut self, p: &PropInfo, _: &str) {
         self.push(Kind::Asset, p, Vec::new());
     }
-    fn raw(&mut self, _: &PropInfo, _: &mut Json) {}
-    fn object_ref(&mut self, p: &PropInfo, _: &mut ObjectId) {
+    fn raw(&mut self, _: &PropInfo, _: &Json) {}
+    fn object_ref(&mut self, p: &PropInfo, _: ObjectId) {
         self.push(Kind::Object, p, Vec::new());
     }
-    fn object_refs(&mut self, p: &PropInfo, _: &mut Vec<ObjectId>) {
+    fn object_refs(&mut self, p: &PropInfo, _: &[ObjectId]) {
         self.push(Kind::ObjectList, p, Vec::new());
     }
 }
@@ -217,15 +214,13 @@ fn target_version(e: &Engine, t: Target) -> Option<u64> {
     }
 }
 
-/// Serializes the target's properties without mutating component versions or change logs (None when gone).
+/// Serializes the target's properties without mutating the scene (None when gone).
 fn target_props(e: &Engine, t: Target) -> Option<Json> {
-    let mut scene = e.scene().try_borrow_mut().ok()?;
+    let scene = e.scene().try_borrow().ok()?;
     let mut m = serde_json::Map::new();
     match t {
         Target::Transform(go) => return scene.is_alive(go).then(|| Json::Object(scene.transform(go).props_json())),
-        Target::Component(c) => {
-            scene.inspect_component_untracked(c, |entry| entry.data.describe(&mut JsonWriter::new(&mut m)))?
-        }
+        Target::Component(c) => scene.component(c)?.data.describe_read(&mut JsonWriter::new(&mut m)),
     }
     Some(Json::Object(m))
 }
@@ -860,12 +855,12 @@ impl EditorApp {
         // Generic fields from the schema, bound to the component.
         let mut schema = SchemaArchive::default();
         {
-            let mut scene = self.scene_mut();
+            let scene = self.scene();
             match target {
-                Target::Transform(_) => zengine_scene::Transform::default().describe(&mut schema),
+                Target::Transform(_) => zengine_scene::Transform::default().describe_read(&mut schema),
                 Target::Component(c) => {
-                    if let Some(e) = scene.component_mut(c) {
-                        e.data.describe(&mut schema);
+                    if let Some(e) = scene.component(c) {
+                        e.data.describe_read(&mut schema);
                     }
                 }
             }

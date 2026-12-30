@@ -186,7 +186,7 @@ impl Engine {
             let mut db = self.db.borrow_mut();
             let mut s = self.scene.borrow_mut();
             zengine_assets::prefab::check_for_changes(&mut db, &mut s);
-            SceneSerializer::save(&mut s)
+            SceneSerializer::save(&s)
         };
         doc["name"] = Json::String(name.clone());
         let abs = self.db.borrow().absolute_path(&rel);

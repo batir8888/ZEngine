@@ -191,7 +191,7 @@ fn depth_curves_shape_simulation_and_round_trip_in_scene_json() {
     cfg.max_distance_curve = DepthCurve::ease_out(0.0, 1.0);
     scene.add(go, cfg.clone());
 
-    let saved = SceneSerializer::save(&mut scene);
+    let saved = SceneSerializer::save(&scene);
     let mut loaded = Scene::new();
     assert!(SceneSerializer::load(&mut loaded, &saved));
     let lid = loaded.view::<Cloth>()[0];

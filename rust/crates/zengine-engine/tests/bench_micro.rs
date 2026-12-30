@@ -73,7 +73,7 @@ fn bench_scene(r: &mut Results) {
     let mut scene = Scene::new();
     populate(&mut scene, 1000);
     let mut doc = Json::Null;
-    r.time("scene.save1k", 1, 3, || doc = SceneSerializer::save(&mut scene), "ms/iter");
+    r.time("scene.save1k", 1, 3, || doc = SceneSerializer::save(&scene), "ms/iter");
     let text = doc.to_string();
     r.time(
         "scene.load1k",
@@ -300,7 +300,7 @@ fn bench_spawn(r: &mut Results, dir: &Path) {
         scene.add(templ, MeshRenderer { mesh: "builtin:Cube".into(), ..Default::default() });
         scene.add(templ, BoxCollider::default());
         scene.add(templ, Rigidbody::default());
-        SceneSerializer::save_subtree(&mut scene, templ, false)
+        SceneSerializer::save_subtree(&scene, templ, false)
     };
     let clone = |e: &Engine| SceneSerializer::instantiate(&mut e.scene().borrow_mut(), &doc, None)[0];
     r.time(

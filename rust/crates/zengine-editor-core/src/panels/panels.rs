@@ -2875,7 +2875,7 @@ impl EditorApp {
                 let p = db.unique_path(&folder, "New Scene", ".scene");
                 let mut tmp = Scene::new();
                 tmp.name = "New Scene".into();
-                write_text(&db.absolute_path(&p), &(crate::json_dump(&SceneSerializer::save(&mut tmp), 2) + "\n"));
+                write_text(&db.absolute_path(&p), &(crate::json_dump(&SceneSerializer::save(&tmp), 2) + "\n"));
                 db.refresh();
                 p
             };

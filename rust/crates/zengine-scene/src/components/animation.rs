@@ -1,6 +1,6 @@
 //! The Animator component (C++ Animation.h). Clips, controllers and the runtime live in zengine-anim.
 
-use crate::{Archive, Component, p_asset, p_range};
+use crate::{Component, describe_fields, p_asset, p_range};
 
 /// Plays an animator controller (or a single clip) on the hierarchy below its object.
 #[derive(Clone, Debug)]
@@ -24,10 +24,10 @@ impl Component for Animator {
     fn type_name(&self) -> &'static str {
         "Animator"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.asset_ref(&p_asset("controller", "AnimatorController"), &mut self.controller);
-        ar.asset_ref(&p_asset("clip", "AnimationClip"), &mut self.clip);
-        ar.asset_ref(&p_asset("character", "Model"), &mut self.character);
-        ar.float(&p_range("speed", 0.0, 4.0), &mut self.speed);
-    }
+    describe_fields!(self, ar => {
+        asset_ref(p_asset("controller", "AnimatorController"), self.controller);
+        asset_ref(p_asset("clip", "AnimationClip"), self.clip);
+        asset_ref(p_asset("character", "Model"), self.character);
+        float(p_range("speed", 0.0, 4.0), self.speed);
+    });
 }

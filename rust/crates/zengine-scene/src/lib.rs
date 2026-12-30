@@ -19,7 +19,7 @@ pub mod sharded;
 mod storage;
 mod transform;
 
-pub use archive::{Archive, JsonReader, JsonWriter, PropInfo, p, p_asset, p_range};
+pub use archive::{Archive, JsonReader, JsonWriter, PropInfo, ReadArchive, p, p_asset, p_range};
 pub use component::{Component, ComponentRegistry};
 pub use delta::{ComponentRecord, DeltaConflict, ObjectRecord, SceneDelta};
 pub use scene::{

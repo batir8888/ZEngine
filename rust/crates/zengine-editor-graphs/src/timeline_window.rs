@@ -258,7 +258,7 @@ impl TimelineWindowExt for EditorApp {
         if !self.timeline_window.preview || rebuild {
             let mut roots = Vec::new();
             collect_json_refs(&self.timeline_window.doc, &mut roots);
-            let mut scene = e.scene().borrow_mut();
+            let scene = e.scene().borrow_mut();
             if let Some(owner) = scene.component_owner(d) {
                 roots.push(owner);
             }
@@ -278,7 +278,7 @@ impl TimelineWindowExt for EditorApp {
                 {
                     let active = g.active_self();
                     let comps = g.components().to_vec();
-                    let props = comps.into_iter().map(|c| (c, component_props(&mut scene, c))).collect();
+                    let props = comps.into_iter().map(|c| (c, component_props(&scene, c))).collect();
                     let t = scene.transform(go);
                     let transform = (t.local_position, t.local_rotation, t.local_scale);
                     self.timeline_window.snapshot.insert(go, Snap { active, props, transform });

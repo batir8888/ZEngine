@@ -7,7 +7,7 @@ use serde_json::json;
 use zengine_core::Json;
 use zengine_math::Vec3;
 
-use crate::{Archive, Component, p, p_range};
+use crate::{Component, describe_fields, p, p_range};
 
 /// Action produced by [`WorldStreamer::evaluate`] or [`WorldStreamer::step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,76 +189,100 @@ impl Component for WorldStreamer {
         "WorldStreamer"
     }
 
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.bool(&p("enabledStreaming"), &mut self.enabled_streaming);
-        ar.int(&p_range("maxLoadsPerTick", 1.0, 64.0), &mut self.max_loads_per_tick);
-        ar.int(&p_range("maxUnloadsPerTick", 1.0, 64.0), &mut self.max_unloads_per_tick);
-        ar.float(&p_range("defaultLoadDistance", 0.0, 100_000.0), &mut self.default_load_distance);
-        ar.float(&p_range("defaultUnloadDistance", 0.0, 100_000.0), &mut self.default_unload_distance);
-        if ar.wants_raw() && (ar.reading() || !self.chunks.is_empty()) {
-            let mut raw = if ar.reading() {
-                Json::Null
-            } else {
-                Json::Array(
-                    self.chunks
-                        .iter()
-                        .map(|c| {
-                            json!({
-                                "name": c.name,
-                                "scenePath": c.scene_path,
-                                "center": [c.center.x, c.center.y, c.center.z],
-                                "extents": [c.extents.x, c.extents.y, c.extents.z],
-                                "loadDistance": c.load_distance,
-                                "unloadDistance": c.unload_distance,
-                            })
-                        })
-                        .collect(),
-                )
-            };
-            ar.raw(&p("chunks").hidden(), &mut raw);
-            if ar.reading() {
-                self.chunks = raw
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|item| {
-                                let o = item.as_object()?;
-                                let v3 = |key: &str| -> Vec3 {
-                                    let Some(a) = o.get(key).and_then(Json::as_array) else { return Vec3::ZERO };
-                                    let f = |i: usize| a.get(i).and_then(Json::as_f64).unwrap_or(0.0) as f32;
-                                    Vec3::new(f(0), f(1), f(2))
-                                };
-                                let load = o
-                                    .get("loadDistance")
-                                    .and_then(Json::as_f64)
-                                    .unwrap_or(self.default_load_distance as f64)
-                                    as f32;
-                                let unload = o
-                                    .get("unloadDistance")
-                                    .and_then(Json::as_f64)
-                                    .unwrap_or(self.default_unload_distance as f64)
-                                    as f32;
-                                Some(StreamingChunk {
-                                    name: o.get("name").and_then(Json::as_str).unwrap_or("").to_owned(),
-                                    scene_path: o.get("scenePath").and_then(Json::as_str).unwrap_or("").to_owned(),
-                                    center: v3("center"),
-                                    extents: v3("extents"),
-                                    load_distance: load.max(0.0),
-                                    unload_distance: unload.max(load.max(0.0)),
+    describe_fields!(self, ar => {
+        bool(p("enabledStreaming"), self.enabled_streaming);
+        int(p_range("maxLoadsPerTick", 1.0, 64.0), self.max_loads_per_tick);
+        int(p_range("maxUnloadsPerTick", 1.0, 64.0), self.max_unloads_per_tick);
+        float(p_range("defaultLoadDistance", 0.0, 100_000.0), self.default_load_distance);
+        float(p_range("defaultUnloadDistance", 0.0, 100_000.0), self.default_unload_distance);
+        custom {
+            read => {
+                if ar.wants_raw() && !self.chunks.is_empty() {
+                    let raw = Json::Array(
+                        self.chunks
+                            .iter()
+                            .map(|c| {
+                                json!({
+                                    "name": c.name,
+                                    "scenePath": c.scene_path,
+                                    "center": [c.center.x, c.center.y, c.center.z],
+                                    "extents": [c.extents.x, c.extents.y, c.extents.z],
+                                    "loadDistance": c.load_distance,
+                                    "unloadDistance": c.unload_distance,
                                 })
                             })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.loaded.clear();
-                self.loaded.resize(self.chunks.len(), false);
+                            .collect(),
+                    );
+                    ar.raw(&p("chunks").hidden(), &raw);
+                }
+            },
+            write => {
+                if ar.wants_raw() && (ar.reading() || !self.chunks.is_empty()) {
+                    let mut raw = if ar.reading() {
+                        Json::Null
+                    } else {
+                        Json::Array(
+                            self.chunks
+                                .iter()
+                                .map(|c| {
+                                    json!({
+                                        "name": c.name,
+                                        "scenePath": c.scene_path,
+                                        "center": [c.center.x, c.center.y, c.center.z],
+                                        "extents": [c.extents.x, c.extents.y, c.extents.z],
+                                        "loadDistance": c.load_distance,
+                                        "unloadDistance": c.unload_distance,
+                                    })
+                                })
+                                .collect(),
+                        )
+                    };
+                    ar.raw(&p("chunks").hidden(), &mut raw);
+                    if ar.reading() {
+                        self.chunks = raw
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| {
+                                        let o = item.as_object()?;
+                                        let v3 = |key: &str| -> Vec3 {
+                                            let Some(a) = o.get(key).and_then(Json::as_array) else { return Vec3::ZERO };
+                                            let f = |i: usize| a.get(i).and_then(Json::as_f64).unwrap_or(0.0) as f32;
+                                            Vec3::new(f(0), f(1), f(2))
+                                        };
+                                        let load = o
+                                            .get("loadDistance")
+                                            .and_then(Json::as_f64)
+                                            .unwrap_or(self.default_load_distance as f64)
+                                            as f32;
+                                        let unload = o
+                                            .get("unloadDistance")
+                                            .and_then(Json::as_f64)
+                                            .unwrap_or(self.default_unload_distance as f64)
+                                            as f32;
+                                        Some(StreamingChunk {
+                                            name: o.get("name").and_then(Json::as_str).unwrap_or("").to_owned(),
+                                            scene_path: o.get("scenePath").and_then(Json::as_str).unwrap_or("").to_owned(),
+                                            center: v3("center"),
+                                            extents: v3("extents"),
+                                            load_distance: load.max(0.0),
+                                            unload_distance: unload.max(load.max(0.0)),
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.loaded.clear();
+                        self.loaded.resize(self.chunks.len(), false);
+                    }
+                }
             }
-        }
-        if ar.reading() {
+        };
+        on_read {
             self.max_loads_per_tick = self.max_loads_per_tick.max(1);
             self.max_unloads_per_tick = self.max_unloads_per_tick.max(1);
             self.default_load_distance = self.default_load_distance.max(0.0);
             self.default_unload_distance = self.default_unload_distance.max(self.default_load_distance);
-        }
-    }
+        };
+    });
 }

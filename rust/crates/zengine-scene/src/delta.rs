@@ -216,7 +216,7 @@ impl ChangeRecorder {
 }
 
 /// Captures the full state of one live object without triggering change logs or recorders.
-pub(crate) fn capture_object(scene: &mut Scene, id: ObjectId) -> Option<ObjectRecord> {
+pub(crate) fn capture_object(scene: &Scene, id: ObjectId) -> Option<ObjectRecord> {
     let (
         transform_id,
         name,
@@ -260,7 +260,7 @@ pub(crate) fn capture_object(scene: &mut Scene, id: ObjectId) -> Option<ObjectRe
     };
     let mut components = Vec::with_capacity(comp_ids.len());
     for cid in comp_ids {
-        if let Some((type_name, enabled, props_map)) = scene.describe_component_untracked(cid) {
+        if let Some((type_name, enabled, props_map)) = scene.describe_component(cid) {
             let props =
                 serde_json::to_string(&Json::Object(props_map)).unwrap_or_else(|_| "{}".into()).into_boxed_str();
             components.push(ComponentRecord { id: cid, type_name, enabled, props });

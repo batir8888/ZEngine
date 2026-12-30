@@ -5,8 +5,8 @@ use std::sync::{LazyLock, RwLock};
 
 use zengine_core::{FastMap, ObjectId};
 
-use crate::Archive;
 use crate::storage::ComponentStorage;
+use crate::{Archive, ReadArchive};
 
 /// A component attached to a GameObject (the Transform is not one: it lives inside the object).
 ///
@@ -15,7 +15,9 @@ use crate::storage::ComponentStorage;
 pub trait Component: Any + Send + ComponentStorage {
     /// The serialized type name ("MeshRenderer", "Script", ...).
     fn type_name(&self) -> &'static str;
-    /// Describe serialized properties (used for save/load, Inspector, cloning).
+    /// Describe serialized properties for read-only consumers (save, cloning, Inspector schema, property reads).
+    fn describe_read(&self, _ar: &mut dyn ReadArchive) {}
+    /// Describe serialized properties for mutable consumers (load, Inspector edits, animation, property writes).
     fn describe(&mut self, _ar: &mut dyn Archive) {}
     /// Optional direct in-memory clone of serialized state (leaving runtime-only fields at defaults), used by
     /// `SceneSerializer::clone_subtree` to bypass `CopyArchive` + `ComponentRegistry` (backlog C-2.1).

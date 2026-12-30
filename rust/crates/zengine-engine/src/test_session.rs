@@ -78,8 +78,8 @@ impl TestSession {
         self.current.clear();
         // The tests may change the scene freely; it comes back as it was.
         {
-            let mut scene = engine.scene().borrow_mut();
-            self.saved_scene = Some(SceneSerializer::save(&mut scene));
+            let scene = engine.scene().borrow();
+            self.saved_scene = Some(SceneSerializer::save(&scene));
             self.saved_scene_path = scene.path.clone();
         }
         self.saved_dirty = engine.scene_dirty();

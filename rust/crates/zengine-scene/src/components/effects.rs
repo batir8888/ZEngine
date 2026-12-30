@@ -5,7 +5,7 @@ use std::f32::consts::TAU;
 use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
 
-use crate::{Archive, Component, Scene, p, p_asset, p_range};
+use crate::{Component, Scene, describe_fields, p, p_asset, p_range};
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -48,15 +48,15 @@ impl Component for WindZone {
     fn type_name(&self) -> &'static str {
         "WindZone"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         const MODES: &[&str] = &["Directional", "Spherical"];
-        ar.choice(&p("mode"), &mut self.mode, MODES);
-        ar.float(&p("radius"), &mut self.radius); // spherical zones
-        ar.float(&p("main"), &mut self.main);
-        ar.float(&p("turbulence"), &mut self.turbulence);
-        ar.float(&p("pulseMagnitude"), &mut self.pulse_magnitude);
-        ar.float(&p("pulseFrequency"), &mut self.pulse_frequency);
-    }
+        choice(p("mode"), self.mode, MODES);
+        float(p("radius"), self.radius);
+        float(p("main"), self.main);
+        float(p("turbulence"), self.turbulence);
+        float(p("pulseMagnitude"), self.pulse_magnitude);
+        float(p("pulseFrequency"), self.pulse_frequency);
+    });
 }
 
 impl WindZone {
@@ -297,36 +297,36 @@ impl Component for ParticleSystem {
     fn type_name(&self) -> &'static str {
         "ParticleSystem"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
+    describe_fields!(self, ar => {
         const SHAPES: &[&str] = &["Cone", "Sphere", "Box"];
         const BLEND: &[&str] = &["Alpha", "Additive"];
-        ar.float(&p("duration"), &mut self.duration);
-        ar.bool(&p("looping"), &mut self.looping);
-        ar.bool(&p("playOnAwake"), &mut self.play_on_awake);
-        ar.float(&p("rate"), &mut self.rate);
-        ar.int(&p("burst"), &mut self.burst);
-        ar.int(&p("maxParticles"), &mut self.max_particles);
-        ar.choice(&p("shape"), &mut self.shape, SHAPES);
-        ar.float(&p_range("angle", 0.0, 90.0), &mut self.angle);
-        ar.float(&p("radius"), &mut self.radius);
-        ar.vector(&p("boxSize"), &mut self.box_size);
-        ar.float(&p("lifetimeMin"), &mut self.lifetime_min);
-        ar.float(&p("lifetimeMax"), &mut self.lifetime_max);
-        ar.float(&p("speedMin"), &mut self.speed_min);
-        ar.float(&p("speedMax"), &mut self.speed_max);
-        ar.float(&p("sizeMin"), &mut self.size_min);
-        ar.float(&p("sizeMax"), &mut self.size_max);
-        ar.float(&p("rotationSpeed"), &mut self.rotation_speed);
-        ar.bool(&p("randomRotation"), &mut self.random_rotation);
-        ar.colour(&p("startColor"), &mut self.start_color);
-        ar.colour(&p("endColor"), &mut self.end_color);
-        ar.float(&p("sizeEnd"), &mut self.size_end);
-        ar.float(&p("gravity"), &mut self.gravity);
-        ar.float(&p_range("externalForces", 0.0, 5.0), &mut self.external_forces);
-        ar.bool(&p("worldSpace"), &mut self.world_space);
-        ar.asset_ref(&p_asset("texture", "Texture"), &mut self.texture);
-        ar.choice(&p("blend"), &mut self.blend, BLEND);
-    }
+        float(p("duration"), self.duration);
+        bool(p("looping"), self.looping);
+        bool(p("playOnAwake"), self.play_on_awake);
+        float(p("rate"), self.rate);
+        int(p("burst"), self.burst);
+        int(p("maxParticles"), self.max_particles);
+        choice(p("shape"), self.shape, SHAPES);
+        float(p_range("angle", 0.0, 90.0), self.angle);
+        float(p("radius"), self.radius);
+        vector(p("boxSize"), self.box_size);
+        float(p("lifetimeMin"), self.lifetime_min);
+        float(p("lifetimeMax"), self.lifetime_max);
+        float(p("speedMin"), self.speed_min);
+        float(p("speedMax"), self.speed_max);
+        float(p("sizeMin"), self.size_min);
+        float(p("sizeMax"), self.size_max);
+        float(p("rotationSpeed"), self.rotation_speed);
+        bool(p("randomRotation"), self.random_rotation);
+        colour(p("startColor"), self.start_color);
+        colour(p("endColor"), self.end_color);
+        float(p("sizeEnd"), self.size_end);
+        float(p("gravity"), self.gravity);
+        float(p_range("externalForces", 0.0, 5.0), self.external_forces);
+        bool(p("worldSpace"), self.world_space);
+        asset_ref(p_asset("texture", "Texture"), self.texture);
+        choice(p("blend"), self.blend, BLEND);
+    });
 }
 
 impl ParticleSystem {
@@ -560,14 +560,16 @@ impl Component for VisualEffect {
     fn type_name(&self) -> &'static str {
         "VisualEffect"
     }
-    fn describe(&mut self, ar: &mut dyn Archive) {
-        ar.asset_ref(&p_asset("visualEffectAsset", "VisualEffect"), &mut self.visual_effect_asset);
-        ar.text(&p("initialEventName"), &mut self.initial_event_name);
-        ar.float(&p_range("playRate", 0.0, 10.0), &mut self.play_rate);
-        ar.bool(&p("pause"), &mut self.pause);
-        ar.raw(&p("propertyOverrides").hidden(), &mut self.property_overrides);
-        if ar.reading() && !self.property_overrides.is_object() {
-            self.property_overrides = Json::Object(Default::default());
-        }
-    }
+    describe_fields!(self, ar => {
+        asset_ref(p_asset("visualEffectAsset", "VisualEffect"), self.visual_effect_asset);
+        text(p("initialEventName"), self.initial_event_name);
+        float(p_range("playRate", 0.0, 10.0), self.play_rate);
+        bool(p("pause"), self.pause);
+        raw(p("propertyOverrides").hidden(), self.property_overrides);
+        on_read {
+            if !self.property_overrides.is_object() {
+                self.property_overrides = Json::Object(Default::default());
+            }
+        };
+    });
 }

@@ -118,7 +118,7 @@ fn clip_and_sampling() {
     assert!(near(back.bindings[x].curve.evaluate(1.0), 2.0, EPS));
 
     // Property enumeration and direct access.
-    let props = collect_animatable(&mut scene, arm);
+    let props = collect_animatable(&scene, arm);
     assert!(props.iter().any(|p| p.component == "Light" && p.property == "intensity"));
     assert!(write_animated(&mut scene, arm, "Light", "color.g", 0.25));
     assert!(near(scene.get_as::<Light>(light).unwrap().color.g, 0.25, EPS));

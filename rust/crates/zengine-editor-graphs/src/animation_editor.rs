@@ -638,7 +638,7 @@ impl AnimationEditorExt for EditorApp {
         if a.record && a.baseline_valid {
             let t = a.applied_time.max(0.0);
             for &go in &objects {
-                for p in collect_animatable(&mut scene, go) {
+                for p in collect_animatable(&scene, go) {
                     let Some(&base) = a.baseline.get(&key_for(go, &p.component, &p.property)) else { continue };
                     if (base - p.value).abs() < 1e-4 {
                         continue;
@@ -674,7 +674,7 @@ impl AnimationEditorExt for EditorApp {
                 let Some(g) = scene.get(go) else { continue };
                 let active = g.active_self();
                 let comps = g.components().to_vec();
-                let props = comps.into_iter().map(|c| (c, component_props(&mut scene, c))).collect();
+                let props = comps.into_iter().map(|c| (c, component_props(&scene, c))).collect();
                 let t = scene.transform(go);
                 let transform = (t.local_position, t.local_rotation, t.local_scale);
                 a.originals.insert(go, Snapshot { active, props, transform });
@@ -692,7 +692,7 @@ impl AnimationEditorExt for EditorApp {
         if a.record {
             a.baseline.clear();
             for &go in &objects {
-                for p in collect_animatable(&mut scene, go) {
+                for p in collect_animatable(&scene, go) {
                     a.baseline.insert(key_for(go, &p.component, &p.property), p.value);
                 }
             }
@@ -845,13 +845,13 @@ impl AnimationEditorExt for EditorApp {
     fn animation_add_property_menu(&mut self, root: ObjectId) {
         let (target, path, props) = {
             let e = self.engine.clone();
-            let mut scene = e.scene().borrow_mut();
+            let scene = e.scene().borrow();
             let mut target = self.selected_object().unwrap_or(root);
             if target != root && !scene.is_descendant_of(target, root) {
                 target = root;
             }
             let path = animation_path_of(&scene, root, target).unwrap_or_default();
-            let props = collect_animatable(&mut scene, target);
+            let props = collect_animatable(&scene, target);
             (target, path, props)
         };
         let name = self.scene().get(target).map(|g| g.name.clone()).unwrap_or_default();

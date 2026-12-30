@@ -78,6 +78,234 @@ impl PropInfo {
     }
 }
 
+/// Read-only property archive: visits serialized properties of `&dyn Component` (or `&Transform`) without `&mut`.
+pub trait ReadArchive {
+    fn bool(&mut self, p: &PropInfo, v: bool);
+    fn int(&mut self, p: &PropInfo, v: i32);
+    fn float(&mut self, p: &PropInfo, v: f32);
+    fn text(&mut self, p: &PropInfo, v: &str);
+    fn vector(&mut self, p: &PropInfo, v: Vec3);
+    fn rotation(&mut self, p: &PropInfo, v: Quat);
+    fn colour(&mut self, p: &PropInfo, v: Color);
+    fn choice(&mut self, p: &PropInfo, v: i32, names: &[&str]);
+    fn asset_ref(&mut self, p: &PropInfo, v: &str);
+    /// Free-form JSON (script fields).
+    fn raw(&mut self, p: &PropInfo, v: &Json);
+    /// Whether this archive inspects raw JSON properties (e.g. serializers). Scalar property bridges override this to
+    /// `false` so `describe_read()` skips building temporary `Json` trees.
+    fn wants_raw(&self) -> bool {
+        true
+    }
+
+    /// Reference to another scene object. Archives that do not care treat it as a plain integer id.
+    fn object_ref(&mut self, p: &PropInfo, v: ObjectId) {
+        self.int(p, v as i32);
+    }
+
+    /// A list of references to scene objects. Archives that do not care keep it as raw JSON `[{"$ref": id}, ...]`.
+    fn object_refs(&mut self, p: &PropInfo, v: &[ObjectId]) {
+        if !self.wants_raw() {
+            return;
+        }
+        let j = Json::Array(v.iter().map(|&id| serde_json::json!({"$ref": id})).collect());
+        self.raw(p, &j);
+    }
+
+    /// 2D vectors travel through `vector` with z = 0, so every archive supports them without extra code.
+    fn vector2(&mut self, p: &PropInfo, v: Vec2) {
+        self.vector(p, Vec3::new(v.x, v.y, 0.0));
+    }
+}
+
+/// Generates both `describe_read(&self, ar: &mut dyn ReadArchive)` and `describe(&mut self, ar: &mut dyn Archive)`
+/// from a single property list so component schemas are never duplicated.
+#[macro_export]
+macro_rules! describe_fields {
+    (@read $ar:ident;) => {};
+    (@read $ar:ident; bool($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.bool(&$p, $v);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; int($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.int(&$p, $v);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; float($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.float(&$p, $v);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; text($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.text(&$p, &$v);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; asset_ref($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.asset_ref(&$p, &$v);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; vector($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.vector(&$p, $v);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; vector2($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.vector2(&$p, $v);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; rotation($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.rotation(&$p, $v);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; colour($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.colour(&$p, $v);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; choice($p:expr, $v:expr, $names:expr $(,)?); $($rest:tt)*) => {
+        $ar.choice(&$p, $v, $names);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; raw($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.raw(&$p, &$v);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; object_ref($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.object_ref(&$p, $v);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; object_refs($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.object_refs(&$p, &$v);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; nested($sub:expr); $($rest:tt)*) => {
+        $sub.describe_read($ar);
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; const $name:ident : $ty:ty = $val:expr; $($rest:tt)*) => {
+        const $name: $ty = $val;
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; let $name:ident = $val:expr; $($rest:tt)*) => {
+        let $name = $val;
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; for $i:ident in ($iter:expr) { $($inner:tt)* }; $($rest:tt)*) => {
+        for $i in $iter {
+            $crate::describe_fields!(@read $ar; $($inner)*);
+        }
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; custom { read => $r:block, write => $w:block }; $($rest:tt)*) => {
+        $r
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+    (@read $ar:ident; on_read $w:block; $($rest:tt)*) => {
+        $crate::describe_fields!(@read $ar; $($rest)*);
+    };
+
+    (@write $ar:ident;) => {};
+    (@write $ar:ident; bool($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.bool(&$p, &mut $v);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; int($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.int(&$p, &mut $v);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; float($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.float(&$p, &mut $v);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; text($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.text(&$p, &mut $v);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; asset_ref($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.asset_ref(&$p, &mut $v);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; vector($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.vector(&$p, &mut $v);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; vector2($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.vector2(&$p, &mut $v);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; rotation($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.rotation(&$p, &mut $v);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; colour($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.colour(&$p, &mut $v);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; choice($p:expr, $v:expr, $names:expr $(,)?); $($rest:tt)*) => {
+        $ar.choice(&$p, &mut $v, $names);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; raw($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.raw(&$p, &mut $v);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; object_ref($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.object_ref(&$p, &mut $v);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; object_refs($p:expr, $v:expr); $($rest:tt)*) => {
+        $ar.object_refs(&$p, &mut $v);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; nested($sub:expr); $($rest:tt)*) => {
+        $sub.describe($ar);
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; const $name:ident : $ty:ty = $val:expr; $($rest:tt)*) => {
+        const $name: $ty = $val;
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; let $name:ident = $val:expr; $($rest:tt)*) => {
+        let $name = $val;
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; for $i:ident in ($iter:expr) { $($inner:tt)* }; $($rest:tt)*) => {
+        for $i in $iter {
+            $crate::describe_fields!(@write $ar; $($inner)*);
+        }
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; custom { read => $r:block, write => $w:block }; $($rest:tt)*) => {
+        $w
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+    (@write $ar:ident; on_read $w:block; $($rest:tt)*) => {
+        if $ar.reading() $w
+        $crate::describe_fields!(@write $ar; $($rest)*);
+    };
+
+    ($self:ident, $ar:ident => { $($body:tt)* }) => {
+        fn describe_read(&$self, $ar: &mut dyn $crate::ReadArchive) {
+            $crate::describe_fields!(@read $ar; $($body)*);
+        }
+        fn describe(&mut $self, $ar: &mut dyn $crate::Archive) {
+            $crate::describe_fields!(@write $ar; $($body)*);
+        }
+    };
+    (pub $self:ident, $ar:ident => { $($body:tt)* }) => {
+        pub fn describe_read(&$self, $ar: &mut dyn $crate::ReadArchive) {
+            $crate::describe_fields!(@read $ar; $($body)*);
+        }
+        pub fn describe(&mut $self, $ar: &mut dyn $crate::Archive) {
+            $crate::describe_fields!(@write $ar; $($body)*);
+        }
+    };
+    (fn $read_fn:ident / $write_fn:ident ($self:ident, $ar:ident) => { $($body:tt)* }) => {
+        fn $read_fn(&$self, $ar: &mut dyn $crate::ReadArchive) {
+            $crate::describe_fields!(@read $ar; $($body)*);
+        }
+        fn $write_fn(&mut $self, $ar: &mut dyn $crate::Archive) {
+            $crate::describe_fields!(@write $ar; $($body)*);
+        }
+    };
+}
+
 pub trait Archive {
     fn reading(&self) -> bool;
 
@@ -151,44 +379,41 @@ impl<'a> JsonWriter<'a> {
     }
 }
 
-impl Archive for JsonWriter<'_> {
-    fn reading(&self) -> bool {
-        false
+impl ReadArchive for JsonWriter<'_> {
+    fn bool(&mut self, p: &PropInfo, v: bool) {
+        self.set(p, Json::Bool(v));
     }
-    fn bool(&mut self, p: &PropInfo, v: &mut bool) {
-        self.set(p, Json::Bool(*v));
+    fn int(&mut self, p: &PropInfo, v: i32) {
+        self.set(p, Json::from(v));
     }
-    fn int(&mut self, p: &PropInfo, v: &mut i32) {
-        self.set(p, Json::from(*v));
+    fn float(&mut self, p: &PropInfo, v: f32) {
+        self.set(p, f(v));
     }
-    fn float(&mut self, p: &PropInfo, v: &mut f32) {
-        self.set(p, f(*v));
+    fn text(&mut self, p: &PropInfo, v: &str) {
+        self.set(p, Json::String(v.to_owned()));
     }
-    fn text(&mut self, p: &PropInfo, v: &mut String) {
-        self.set(p, Json::String(v.clone()));
-    }
-    fn vector(&mut self, p: &PropInfo, v: &mut Vec3) {
+    fn vector(&mut self, p: &PropInfo, v: Vec3) {
         self.set(p, Json::Array(vec![f(v.x), f(v.y), f(v.z)]));
     }
-    fn rotation(&mut self, p: &PropInfo, v: &mut Quat) {
+    fn rotation(&mut self, p: &PropInfo, v: Quat) {
         self.set(p, Json::Array(vec![f(v.x), f(v.y), f(v.z), f(v.w)]));
     }
-    fn colour(&mut self, p: &PropInfo, v: &mut Color) {
+    fn colour(&mut self, p: &PropInfo, v: Color) {
         self.set(p, Json::Array(vec![f(v.r), f(v.g), f(v.b), f(v.a)]));
     }
-    fn choice(&mut self, p: &PropInfo, v: &mut i32, names: &[&str]) {
-        let s = usize::try_from(*v).ok().and_then(|i| names.get(i)).map_or_else(|| v.to_string(), |n| (*n).to_owned());
+    fn choice(&mut self, p: &PropInfo, v: i32, names: &[&str]) {
+        let s = usize::try_from(v).ok().and_then(|i| names.get(i)).map_or_else(|| v.to_string(), |n| (*n).to_owned());
         self.set(p, Json::String(s));
     }
-    fn asset_ref(&mut self, p: &PropInfo, v: &mut String) {
-        self.set(p, Json::String(v.clone()));
+    fn asset_ref(&mut self, p: &PropInfo, v: &str) {
+        self.set(p, Json::String(v.to_owned()));
     }
-    fn raw(&mut self, p: &PropInfo, v: &mut Json) {
+    fn raw(&mut self, p: &PropInfo, v: &Json) {
         self.set(p, v.clone());
     }
-    fn object_ref(&mut self, p: &PropInfo, v: &mut ObjectId) {
+    fn object_ref(&mut self, p: &PropInfo, v: ObjectId) {
         let mut o = Map::new();
-        o.insert("$ref".into(), Json::from(*v));
+        o.insert("$ref".into(), Json::from(v));
         self.set(p, Json::Object(o));
     }
 }

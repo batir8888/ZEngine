@@ -90,9 +90,9 @@ const ALL: &[&str] = &[
     "ClothPlaneCollider",
 ];
 
-fn write(c: &mut dyn Component) -> Json {
+fn write(c: &dyn Component) -> Json {
     let mut m = Map::new();
-    c.describe(&mut JsonWriter::new(&mut m));
+    c.describe_read(&mut JsonWriter::new(&mut m));
     Json::Object(m)
 }
 
@@ -104,12 +104,12 @@ fn read(c: &mut dyn Component, j: &Json) {
 fn every_type_registered_and_round_trips() {
     register_builtin_components();
     for &name in ALL {
-        let mut a = ComponentRegistry::create(name).unwrap_or_else(|| panic!("{name} not registered"));
+        let a = ComponentRegistry::create(name).unwrap_or_else(|| panic!("{name} not registered"));
         assert_eq!(a.type_name(), name);
-        let first = write(a.as_mut());
+        let first = write(a.as_ref());
         let mut b = ComponentRegistry::create(name).expect("registered");
         read(b.as_mut(), &first);
-        let second = write(b.as_mut());
+        let second = write(b.as_ref());
         assert_eq!(first, second, "{name}");
         assert_eq!(first.to_string(), second.to_string(), "{name}");
     }
@@ -153,28 +153,28 @@ fn non_default_values_round_trip() {
 
 #[test]
 fn json_matches_cpp_layout() {
-    let j = write(&mut Rigidbody::default());
+    let j = write(&Rigidbody::default());
     assert_eq!(
         j.to_string(),
         r#"{"mass":1.0,"drag":0.05000000074505806,"angularDrag":0.05000000074505806,"useGravity":true,"isKinematic":false,"freezeRotation":false,"continuous":false,"freezePosX":false,"freezePosY":false,"freezePosZ":false,"freezeRotX":false,"freezeRotY":false,"freezeRotZ":false}"#
     );
-    let j = write(&mut SphereCollider::default());
+    let j = write(&SphereCollider::default());
     assert_eq!(
         j.to_string(),
         r#"{"isTrigger":false,"center":[0.0,0.0,0.0],"friction":0.5,"bounciness":0.0,"radius":0.5}"#
     );
-    let j = write(&mut FixedJoint::default());
+    let j = write(&FixedJoint::default());
     assert_eq!(j.to_string(), r#"{"connectedBody":{"$ref":0},"anchor":[0.0,0.0,0.0],"enableCollision":false}"#);
-    let j = write(&mut LodGroup::default());
+    let j = write(&LodGroup::default());
     assert_eq!(
         j.to_string(),
         r#"{"lods":[{"height":0.6000000238418579,"renderers":[]},{"height":0.30000001192092896,"renderers":[]},{"height":0.10000000149011612,"renderers":[]}],"crossFade":true,"fadeWidth":0.15000000596046448,"size":0.0}"#
     );
-    let j = write(&mut AudioSource::default());
+    let j = write(&AudioSource::default());
     assert_eq!(j["customRolloff"].to_string(), "[[0.0,1.0],[1.0,0.0]]");
     assert_eq!(j["rolloffMode"], "Logarithmic");
     // Volume: override flags precede their groups.
-    let j = write(&mut Volume::default());
+    let j = write(&Volume::default());
     let keys: Vec<&str> = j.as_object().expect("object").keys().map(String::as_str).collect();
     assert_eq!(
         &keys[..8],
@@ -184,7 +184,7 @@ fn json_matches_cpp_layout() {
     // 45 effect parameters (including 3 contact shadow fields).
     assert_eq!(keys.len(), 5 + 10 + 45);
     // PostProcess has no override flags.
-    assert_eq!(write(&mut PostProcess::default()).as_object().expect("object").len(), 45);
+    assert_eq!(write(&PostProcess::default()).as_object().expect("object").len(), 45);
 }
 
 #[test]
@@ -197,7 +197,7 @@ fn cloth_keeps_its_object_lists_and_remaps_them() {
         additional_renderers: vec![8, 9],
         ..Cloth::default()
     };
-    let j = write(&mut c);
+    let j = write(&c);
     assert_eq!(j["rootBones"].to_string(), r#"[{"$ref":3},{"$ref":4}]"#);
     let mut back = Cloth::default();
     read(&mut back, &j);
@@ -211,8 +211,8 @@ fn cloth_keeps_its_object_lists_and_remaps_them() {
     read(&mut c, &json!({"rootBones": [9, {"$ref": 8}, "x"]}));
     assert_eq!(c.root_bones, [9, 8, 0]);
     // Settings of other cloth types are stored, only not drawn in the Inspector.
-    let mut spring = Cloth { cloth_type: CLOTH_SPRING, pin_height: 0.5, ..Cloth::default() };
-    assert_eq!(write(&mut spring)["pinHeight"], json!(0.5));
+    let spring = Cloth { cloth_type: CLOTH_SPRING, pin_height: 0.5, ..Cloth::default() };
+    assert_eq!(write(&spring)["pinHeight"], json!(0.5));
 }
 
 #[test]
@@ -341,7 +341,7 @@ fn terrain_brush_and_sampling() {
     assert!((t.height_at_local(2.0, 2.0) - avg).abs() < 1e-3);
 
     // Serialized heights round-trip and decode into the same samples.
-    let j = write(&mut t);
+    let j = write(&t);
     assert!(!j["heights"].as_str().expect("heights").is_empty());
     let mut u = Terrain::default();
     read(&mut u, &j);
@@ -372,7 +372,7 @@ fn terrain_brush_and_sampling() {
     assert_eq!(legacy.height_layer, 3);
 
     // New anti-tiling, slope, and height blend fields round-trip and clamp out-of-range values on read.
-    let mut adv = Terrain {
+    let adv = Terrain {
         anti_tiling: 0.75,
         macro_scale: 0.2,
         macro_strength: 0.4,
@@ -386,7 +386,7 @@ fn terrain_brush_and_sampling() {
         height_layer: 0,
         ..Default::default()
     };
-    let aj = write(&mut adv);
+    let aj = write(&adv);
     let mut adv_back = Terrain::default();
     read(&mut adv_back, &aj);
     assert_eq!(adv_back.anti_tiling, 0.75);
@@ -522,7 +522,7 @@ fn ui_button_on_click_target_remaps_on_scene_load_and_clone() {
         },
     );
     assert!(btn_id.is_some());
-    let doc = crate::SceneSerializer::save(&mut src);
+    let doc = crate::SceneSerializer::save(&src);
 
     // Load additively into a scene whose ObjectId counter has already advanced (simulating Main Menu -> Hub with
     // persistent objects, or SceneManager.LoadScene with offset IDs).
@@ -612,23 +612,23 @@ fn global_illumination_presets_and_volume_override() {
 
 #[test]
 fn physics2d_json_matches_cpp_layout() {
-    let j = write(&mut Rigidbody2D::default());
+    let j = write(&Rigidbody2D::default());
     assert_eq!(
         j.to_string(),
         r#"{"bodyType":"Dynamic","mass":1.0,"linearDrag":0.0,"angularDrag":0.05000000074505806,"gravityScale":1.0,"freezeRotation":false,"constraints":0,"interpolation":"None","continuous":false,"simulated":true}"#
     );
-    let j = write(&mut BoxCollider2D::default());
+    let j = write(&BoxCollider2D::default());
     assert_eq!(
         j.to_string(),
         r#"{"offset":[0.0,0.0,0.0],"isTrigger":false,"usedByEffector":false,"usedByComposite":false,"friction":0.4000000059604645,"bounciness":0.0,"includeLayers":0,"excludeLayers":0,"size":[1.0,1.0,0.0],"edgeRadius":0.0}"#
     );
-    let j = write(&mut PolygonCollider2D::default());
+    let j = write(&PolygonCollider2D::default());
     assert_eq!(j["points"].to_string(), "[[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]]");
-    let j = write(&mut EdgeCollider2D::default());
+    let j = write(&EdgeCollider2D::default());
     let keys: Vec<&str> = j.as_object().expect("object").keys().map(String::as_str).collect();
     assert_eq!(&keys[6..], &["includeLayers", "excludeLayers", "points", "edgeRadius"]);
     assert_eq!(j["points"].to_string(), "[[-1.0,0.0],[1.0,0.0]]");
-    let j = write(&mut HingeJoint2D::default());
+    let j = write(&HingeJoint2D::default());
     let keys: Vec<&str> = j.as_object().expect("object").keys().map(String::as_str).collect();
     assert_eq!(
         keys,
@@ -646,8 +646,8 @@ fn physics2d_json_matches_cpp_layout() {
             "upperAngle"
         ]
     );
-    assert_eq!(write(&mut PointEffector2D::default())["forceMode"], "Inverse Linear");
-    assert_eq!(write(&mut CompositeCollider2D).as_object().expect("object").len(), 0);
+    assert_eq!(write(&PointEffector2D::default())["forceMode"], "Inverse Linear");
+    assert_eq!(write(&CompositeCollider2D).as_object().expect("object").len(), 0);
 
     // Reading: choices by name, malformed point lists become empty arrays, 2D vectors drop z.
     let mut c = CapsuleCollider2D::default();
@@ -766,7 +766,7 @@ fn foliage_instancer_scatter_edit_and_round_trip() {
     assert_eq!(f.instances, f2.instances, "scatter must be deterministic for a seed");
 
     // Round-trip via JSON archive.
-    let saved = write(&mut f);
+    let saved = write(&f);
     let mut loaded = FoliageInstancer::default();
     read(&mut loaded, &saved);
     assert_eq!(loaded.seed, 42);
@@ -929,7 +929,7 @@ fn world_streamer_hysteresis_budget_and_round_trip() {
     assert!(!ws.is_loaded(0) && ws.is_loaded(1));
 
     // Round-trip via JSON archive.
-    let saved = write(&mut ws);
+    let saved = write(&ws);
     let mut loaded = WorldStreamer::default();
     read(&mut loaded, &saved);
     assert_eq!(loaded.chunks.len(), 2);
@@ -991,7 +991,7 @@ fn instance_batch_and_foliage_shadow_fields_round_trip() {
     assert!(foliage.shadow_proxy_mesh.is_empty());
 
     // Old serialized JSON without the new shadow keys keeps defaults.
-    let legacy = write(&mut foliage);
+    let legacy = write(&foliage);
     let mut loaded_legacy = FoliageInstancer::default();
     read(&mut loaded_legacy, &legacy);
     assert_eq!(loaded_legacy.shadow_distance, 0.0);
@@ -1010,7 +1010,7 @@ fn instance_batch_and_foliage_shadow_fields_round_trip() {
     assert_eq!(batch.layer, 3);
     assert_eq!(batch.matrices.len(), 1);
 
-    let saved = write(&mut foliage);
+    let saved = write(&foliage);
     let mut loaded = FoliageInstancer::default();
     read(&mut loaded, &saved);
     assert_eq!(loaded.shadow_distance, 120.0);

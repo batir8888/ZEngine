@@ -595,7 +595,7 @@ fn gltf_morph_weight_animations_import_and_play() {
         }
     }
     assert_eq!(cubic.bindings.len(), 2, "one animation track per target");
-    let props = collect_animatable(&mut scene, body);
+    let props = collect_animatable(&scene, body);
     assert!(
         props.iter().any(|p| p.component == "SkinnedMeshRenderer" && p.property == "blendShape.0")
             && props.iter().any(|p| p.component == "SkinnedMeshRenderer" && p.property == "blendShape.1"),
@@ -616,7 +616,7 @@ fn gltf_morph_weight_animations_import_and_play() {
     smr.sub_mesh_mut(0).visible = false;
     smr.sub_mesh_mut(1).tint = zengine_math::Color::rgb(0.9, 0.3, 0.2);
     let slots = smr.sub_meshes.clone();
-    let doc = zengine_scene::SceneSerializer::save(&mut scene);
+    let doc = zengine_scene::SceneSerializer::save(&scene);
     let mut loaded = Scene::new();
     assert!(zengine_scene::SceneSerializer::load(&mut loaded, &doc));
     let restored = loaded.get_component::<SkinnedMeshRenderer>(find_named(&loaded, "Body").unwrap()).unwrap();
