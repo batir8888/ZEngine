@@ -15,7 +15,6 @@ pub mod keys;
 pub mod os;
 pub mod profiler;
 pub mod wake;
-pub mod watcher;
 #[cfg(not(target_os = "emscripten"))]
 pub mod window;
 /// Web builds: the page's canvas through Emscripten's HTML5 API.
@@ -29,7 +28,6 @@ pub use jobs::{JobSystem, lower_thread_priority};
 pub use keys::Key;
 pub use profiler::Profiler;
 pub use wake::WakeSignal;
-pub use watcher::DirectoryWatcher;
 pub use window::Window;
 
 /// Window presentation mode matching `ZEngine.FullScreenMode`.

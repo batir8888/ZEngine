@@ -4,8 +4,7 @@ use std::time::{Duration, Instant};
 use zengine_math::Vec2;
 use zengine_platform::input::{GamepadSnapshot, PointerKind};
 use zengine_platform::{
-    DirectoryWatcher, FrameLimiter, InputEvent, InputState, JobSystem, Key, PointerSample, Profiler, TouchPhase, crash,
-    http,
+    FrameLimiter, InputEvent, InputState, JobSystem, Key, PointerSample, Profiler, TouchPhase, crash, http,
 };
 
 #[test]
@@ -227,22 +226,6 @@ fn frame_limiter_caps_rate() {
         f.wait(200.0);
     }
     assert!(start.elapsed() >= Duration::from_millis(28));
-}
-
-#[test]
-fn watcher_reports_new_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut w = DirectoryWatcher::default();
-    assert!(w.watch(&[dir.path().to_path_buf()]));
-    std::fs::write(dir.path().join("new.txt"), "x").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut seen = Vec::new();
-    while Instant::now() < deadline && !seen.iter().any(|p: &std::path::PathBuf| p.ends_with("new.txt")) {
-        seen.extend(w.take_changes().unwrap_or_default());
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(seen.iter().any(|p| p.ends_with("new.txt")), "{seen:?}");
-    assert!(!w.watch(&[dir.path().join("missing")]));
 }
 
 #[test]

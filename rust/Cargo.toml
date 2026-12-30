@@ -25,6 +25,7 @@ zengine-project = { path = "crates/zengine-project" }
 zengine-assets = { path = "crates/zengine-assets" }
 zengine-physics = { path = "crates/zengine-physics" }
 zengine-anim = { path = "crates/zengine-anim" }
+zengine-fbx = { path = "crates/zengine-fbx" }
 zengine-audio = { path = "crates/zengine-audio" }
 zengine-nav = { path = "crates/zengine-nav" }
 zengine-tilemap = { path = "crates/zengine-tilemap" }
@@ -56,7 +57,6 @@ zengine-editor-core = { path = "crates/zengine-editor-core" }
 zengine-editor-graphs = { path = "crates/zengine-editor-graphs" }
 zengine-editor-tools = { path = "crates/zengine-editor-tools" }
 zengine-editor-scripting = { path = "crates/zengine-editor-scripting" }
-rand = "0.8"
 rayon = "1.12"
 rustc-hash = "1.1"
 mimalloc = { version = "0.1", default-features = false }
@@ -67,7 +67,7 @@ gilrs = "0.11"
 arboard = { version = "3", default-features = false }
 notify = "8"
 ureq = "3"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "gif", "hdr"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "hdr"] }
 libloading = "0.8"
 bytemuck = { version = "1", features = ["derive", "min_const_generics", "aarch64_simd", "extern_crate_alloc"] }
 log = { version = "0.4", features = ["std"] }
@@ -129,6 +129,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ProcessSnapshotting",
+    "Win32_System_IO",
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -141,17 +142,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
-tar = { version = "0.4", default-features = false }
 flate2 = { version = "1", features = ["zlib-rs"] }
 libc = "0.2"
 rapier3d = "0.36"
 rapier2d = "0.36"
 cpal = "0.18"
 ab_glyph = "0.2"
-# SVG rasterisation (editor icons): no text or embedded images.
-resvg = { version = "0.45", default-features = false }
 ufbx = "0.11"
 opus-decoder = "0.1"
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "mp3"] }
@@ -197,8 +193,6 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.zune-jpeg]
 opt-level = 3
-[profile.dev.package.texpresso]
-opt-level = 3
 [profile.dev.package.symphonia-core]
 opt-level = 3
 [profile.dev.package.symphonia-codec-vorbis]
@@ -228,24 +222,6 @@ opt-level = 0
 [profile.dev.package.ureq-proto]
 opt-level = 0
 [profile.dev.package.rustls]
-opt-level = 0
-[profile.dev.package.zip]
-opt-level = 0
-[profile.dev.package.kurbo]
-opt-level = 0
-[profile.dev.package.svgtypes]
-opt-level = 0
-[profile.dev.package.simplecss]
-opt-level = 0
-[profile.dev.package.usvg]
-opt-level = 0
-[profile.dev.package.resvg]
-opt-level = 0
-[profile.dev.package.tiny-skia]
-opt-level = 0
-[profile.dev.package.tiny-skia-path]
-opt-level = 0
-[profile.dev.package.zopfli]
 opt-level = 0
 [profile.dev.package.clap_builder]
 opt-level = 0

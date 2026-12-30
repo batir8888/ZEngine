@@ -174,7 +174,10 @@ impl DiagnosticsExt for EditorApp {
                         target: "Editor".into(),
                         scene: a.scene().name.clone(),
                         backend: a.renderer.as_ref().map_or_else(|| "none".into(), |r| r.description()),
-                        timestamp_utc: format!("{}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")),
+                        timestamp_utc: zengine_core::time::format(
+                            zengine_core::time::utc_now(),
+                            "%Y-%m-%d %H:%M:%S UTC",
+                        ),
                         ..Default::default()
                     };
                     let rec = p.stop_recording(meta);

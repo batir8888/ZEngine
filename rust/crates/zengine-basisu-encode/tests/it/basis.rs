@@ -74,9 +74,7 @@ fn web_textures_go_as_etc1s_and_transcode_to_every_family() {
 }
 
 fn bc_rgba(t: &Texture) -> Vec<u8> {
-    let mut out = vec![0u8; 64 * 64 * 4];
-    texpresso::Format::Bc1.decompress(&t.mips[0], 64, 64, &mut out);
-    out
+    zengine_basisu::decode_image(zengine_basisu::BlockFormat::Bc1, &t.mips[0], 64, 64).expect("decode BC1")
 }
 
 #[test]

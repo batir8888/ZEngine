@@ -133,7 +133,7 @@
   `Stats`, `Compare`, `Audit` (`project_audit.rs`) и `Shaders` (`shader_analysis.rs`). Доступны C# API `ZEngine.Profiling`
   (`Profiler`, `ProfilerMarker`, `ProfilerRecorder`, `CustomSampler`), теги нативной памяти, RenderDoc Capture API,
   снимки `.zprof.json`, экспорт Chrome Trace / Perfetto и удалённый съём через RPC (`profile.*`, `memory.live`, `render.rdoc_capture`).
-* **Модели** (`zengine-anim`, `zengine-model`, glTF, FBX, `.zmodel`). Загрузчики glTF и FBX (ufbx: оси и единицы приводятся к пространству glTF,
+* **Модели** (`zengine-anim`, `zengine-fbx`, `zengine-model`, glTF, FBX, `.zmodel`). Загрузчики glTF (`zengine-anim`) и FBX (`zengine-fbx` на ufbx, подключается в редакторе и CLI — собранные игры грузят `model.pmdl` без ufbx: оси и единицы приводятся к пространству glTF,
   стеки анимации запекаются в ключи) и нативный движок полигонального и процедурного моделирования `.zmodel` (`zengine-model`, документация — в скилле [zengine-modeling](../tools/skills/zengine-modeling/SKILL.md): BMesh, процедурные графы и поля, стек слоёв материалов, скульптинг, ретопология, `pack`/`optimize`, генераторы коллайдеров/сокетов/префабов/импосторов; при сборке игры `.zmodel` компилируется в `.glb` внутри `game.pak`, поэтому плеер не линкует `zengine-model`). В редакторе изменения `.zmodel` на диске и через `model.*` RPC автоматически синхронизируются с объектами сцены (`sync_model_instances`, сохраняя `Transform` и пользовательские дочерние объекты). Подресурсы адресуются как `"<guid>#m0.0"`, `"#mat1"`, `"#anim0"`.
   Скиннинг выполняется в вершинном шейдере (матрицы костей = обратные bind‑матрицы × мировые матрицы объектов‑костей).
 * **Рендерер**. Поддерживает два режима в `.rpipeline` (`PipelineRendererKind`):

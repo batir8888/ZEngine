@@ -18,7 +18,8 @@ use zengine_assets::AssetDatabase;
 use zengine_core::{FastSet, Json, ObjectId};
 use zengine_engine::{BenchRecorder, Engine, PlayState};
 
-use zengine_platform::{DirectoryWatcher, FrameLimiter, WakeSignal, Window};
+use crate::watcher::DirectoryWatcher;
+use zengine_platform::{FrameLimiter, WakeSignal, Window};
 use zengine_project::ProjectLock;
 use zengine_render::{GraphicsApi, Renderer};
 use zengine_scene::Scene;
@@ -308,6 +309,7 @@ impl EditorApp {
     /// Creates an editor wired with leaf-crate [`crate::hooks::EditorExtensions`].
     pub fn with_extensions(args: Args, extensions: crate::hooks::EditorExtensions) -> EditorApp {
         zengine_basisu_encode::register_encoders();
+        zengine_fbx::register();
         crate::imtk::set_scene_lookup(scene_object_name, scene_objects_matching);
         let exe_dir = zengine_platform::os::executable_path().parent().map(Path::to_path_buf).unwrap_or_default();
         let engine = Engine::new();

@@ -9,7 +9,9 @@
 //! (rebuilding a collider when its signature changes) and writes dynamic and kinematic bodies back.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+#[cfg(not(target_os = "emscripten"))]
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use rapier2d::dynamics::{
     GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, LockedAxes, MotorModel, RigidBody, RigidBodyActivation,
@@ -27,6 +29,7 @@ use rapier2d::pipeline::{
     ActiveHooks, ContactModificationContext, PairFilterContext, PhysicsHooks, PhysicsWorld as RapierWorld, QueryFilter,
 };
 use rapier2d::prelude::{Ray, SpringCoefficients};
+#[cfg(not(target_os = "emscripten"))]
 use rapier2d::rayon::{ThreadPool, ThreadPoolBuilder};
 use zengine_core::{FastMap, Json, ObjectId};
 use zengine_math::{DEG2RAD, Quat, RAD2DEG, Vec2, Vec3};
@@ -437,8 +440,10 @@ fn hash_json(mut h: u64, j: &Json) -> u64 {
 }
 
 /// Awake bodies threshold from which a 2D step uses the worker pool (matches 3D).
+#[cfg(not(target_os = "emscripten"))]
 const PARALLEL_BODIES_2D: usize = 256;
 
+#[cfg(not(target_os = "emscripten"))]
 fn worker_pool_2d() -> Option<Arc<ThreadPool>> {
     static POOL: OnceLock<Option<Arc<ThreadPool>>> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -449,6 +454,7 @@ fn worker_pool_2d() -> Option<Arc<ThreadPool>> {
     .clone()
 }
 
+#[cfg(not(target_os = "emscripten"))]
 thread_local! {
     static LOCAL_POOL_2D: Option<Arc<ThreadPool>> =
         ThreadPoolBuilder::new().num_threads(1).use_current_thread().build().ok().map(Arc::new);
@@ -1573,8 +1579,11 @@ impl Physics2DWorld {
         }
         let t1 = std::time::Instant::now();
         {
-            let pool = (imp.world.islands.num_active_bodies() >= PARALLEL_BODIES_2D).then(worker_pool_2d).flatten();
-            imp.world.physics_pipeline.set_thread_pool(pool.or_else(|| LOCAL_POOL_2D.with(Clone::clone)));
+            #[cfg(not(target_os = "emscripten"))]
+            {
+                let pool = (imp.world.islands.num_active_bodies() >= PARALLEL_BODIES_2D).then(worker_pool_2d).flatten();
+                imp.world.physics_pipeline.set_thread_pool(pool.or_else(|| LOCAL_POOL_2D.with(Clone::clone)));
+            }
             let Impl { world, hooks, .. } = &mut **imp;
             world.step_with_events(&*hooks, &());
         }

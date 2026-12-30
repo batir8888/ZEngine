@@ -521,37 +521,28 @@ impl<W: std::io::Write> std::io::Write for SmartGzWriter<W> {
 /// Packs the build folder `out_dir` (its files `rels`) into `<out_dir>.tar.gz`, below a folder named like it, with
 /// the executable bit on `executables`. Already-compressed `game.pak` is streamed via raw deflate stored blocks.
 pub(super) fn write_tar_gz(out_dir: &Path, rels: &BTreeSet<String>, executables: &[&str]) -> Result<PathBuf, String> {
-    use std::io::Write;
     let name = out_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Build".into());
     let archive = out_dir.with_file_name(format!("{name}.tar.gz"));
     let file = std::fs::File::create(&archive).map_err(|e| format!("{}: {e}", archive.display()))?;
-    let gz = SmartGzWriter::new(std::io::BufWriter::new(file)).map_err(|e| e.to_string())?;
-    let mut tar = tar::Builder::new(gz);
+    let mut gz = SmartGzWriter::new(std::io::BufWriter::new(file)).map_err(|e| e.to_string())?;
     for rel in rels {
         let src = out_dir.join(rel);
         let mut f = std::fs::File::open(&src).map_err(|e| format!("{}: {e}", src.display()))?;
         let meta = f.metadata().map_err(|e| e.to_string())?;
-        let mut h = tar::Header::new_gnu();
-        h.set_size(meta.len());
-        h.set_mode(if executables.contains(&rel.as_str()) { 0o755 } else { 0o644 });
-        let mtime = meta.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
-        h.set_mtime(mtime.map_or(0, |d| d.as_secs()));
+        let mode = if executables.contains(&rel.as_str()) { 0o755 } else { 0o644 };
+        let mtime =
+            meta.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         let tar_path = format!("{name}/{rel}");
-        if rel == "game.pak" && tar_path.len() <= 99 {
-            h.set_path(&tar_path).map_err(|e| e.to_string())?;
-            h.set_cksum();
-            let w = tar.get_mut();
-            w.write_all(h.as_bytes()).map_err(|e| e.to_string())?;
-            w.write_stored_reader(&mut f, meta.len()).map_err(|e| e.to_string())?;
-            let rem = (meta.len() % 512) as usize;
-            if rem != 0 {
-                w.write_all(&[0u8; 512][..512 - rem]).map_err(|e| e.to_string())?;
-            }
+        zengine_core::archive::write_tar_header(&mut gz, &tar_path, meta.len(), mode, mtime)
+            .map_err(|e| e.to_string())?;
+        if rel == "game.pak" {
+            gz.write_stored_reader(&mut f, meta.len()).map_err(|e| e.to_string())?;
         } else {
-            tar.append_data(&mut h, &tar_path, &mut f).map_err(|e| e.to_string())?;
+            std::io::copy(&mut f, &mut gz).map_err(|e| e.to_string())?;
         }
+        zengine_core::archive::write_tar_padding(&mut gz, meta.len()).map_err(|e| e.to_string())?;
     }
-    let gz = tar.into_inner().map_err(|e| e.to_string())?;
+    zengine_core::archive::write_tar_trailer(&mut gz).map_err(|e| e.to_string())?;
     gz.finish().map_err(|e| e.to_string())?;
     Ok(archive)
 }

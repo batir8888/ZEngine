@@ -10,11 +10,9 @@ license.workspace = true
 zengine-geometry.workspace = true
 zengine-core.workspace = true
 zengine-math.workspace = true
-zengine-assets = { workspace = true, features = ["recipe-schema"] }
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
 rayon.workspace = true
 smallvec.workspace = true
 image.workspace = true
-flate2.workspace = true

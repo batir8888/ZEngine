@@ -18,7 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
 image = { workspace = true, features = ["png"] }
-texpresso = "2"
 zengine-basisu.workspace = true
 
 [dev-dependencies]

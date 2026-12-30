@@ -6,7 +6,7 @@ mod display;
 
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use winit::application::ApplicationHandler;
@@ -665,26 +665,119 @@ impl State {
     }
 }
 
-/// The clipboard handle lives for the whole process: arboard's X11 backend stops serving the selection when
-/// its last handle is dropped, and a session without a clipboard manager (bare Wayland + XWayland) loses the
-/// copied data at once. One shared handle keeps the server alive; a failed init is retried on the next call.
-static CLIPBOARD: LazyLock<Mutex<Option<arboard::Clipboard>>> = LazyLock::new(|| Mutex::new(None));
+#[cfg(windows)]
+mod clipboard {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
-fn with_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> T) -> Option<T> {
-    let mut cb = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
-    if cb.is_none() {
-        *cb = arboard::Clipboard::new().ok();
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    fn open_clipboard_retry() -> bool {
+        for attempt in 0..4 {
+            // SAFETY: null HWND associates the clipboard with the current task.
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return true;
+            }
+            if attempt < 3 {
+                std::thread::yield_now();
+            }
+        }
+        false
     }
-    cb.as_mut().map(f)
+
+    pub fn get_text() -> String {
+        if !open_clipboard_retry() {
+            return String::new();
+        }
+        let mut out = String::new();
+        // SAFETY: clipboard is open; `GetClipboardData(CF_UNICODETEXT)` returns an HGLOBAL holding NUL-terminated UTF-16.
+        unsafe {
+            let h = GetClipboardData(CF_UNICODETEXT);
+            if !h.is_null() {
+                let ptr = GlobalLock(h).cast::<u16>();
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    out = OsString::from_wide(slice).to_string_lossy().into_owned();
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+        }
+        out
+    }
+
+    pub fn set_text(text: &str) {
+        let wide: Vec<u16> = std::ffi::OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * size_of::<u16>();
+        // SAFETY: allocate moveable global memory, copy NUL-terminated UTF-16, and hand ownership to the clipboard.
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if h.is_null() {
+                return;
+            }
+            let ptr = GlobalLock(h).cast::<u16>();
+            if ptr.is_null() {
+                GlobalFree(h);
+                return;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            GlobalUnlock(h);
+            if !open_clipboard_retry() {
+                GlobalFree(h);
+                return;
+            }
+            EmptyClipboard();
+            if SetClipboardData(CF_UNICODETEXT, h).is_null() {
+                GlobalFree(h);
+            }
+            CloseClipboard();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod clipboard {
+    use std::sync::{LazyLock, Mutex};
+
+    /// The clipboard handle lives for the whole process: arboard's X11 backend stops serving the selection when
+    /// its last handle is dropped, and a session without a clipboard manager (bare Wayland + XWayland) loses the
+    /// copied data at once. One shared handle keeps the server alive; a failed init is retried on the next call.
+    static CLIPBOARD: LazyLock<Mutex<Option<arboard::Clipboard>>> = LazyLock::new(|| Mutex::new(None));
+
+    fn with_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> T) -> Option<T> {
+        let mut cb = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+        if cb.is_none() {
+            *cb = arboard::Clipboard::new().ok();
+        }
+        cb.as_mut().map(f)
+    }
+
+    pub fn get_text() -> String {
+        with_clipboard(|c| c.get_text().unwrap_or_default()).unwrap_or_default()
+    }
+
+    pub fn set_text(text: &str) {
+        with_clipboard(|c| {
+            let _ = c.set_text(text);
+        });
+    }
 }
 
 /// Text on the system clipboard. Empty when there is none.
 pub fn clipboard_text() -> String {
-    with_clipboard(|c| c.get_text().unwrap_or_default()).unwrap_or_default()
+    clipboard::get_text()
 }
 
 pub fn set_clipboard_text(text: &str) {
-    with_clipboard(|c| {
-        let _ = c.set_text(text);
-    });
+    clipboard::set_text(text);
 }

@@ -9,9 +9,10 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-rand.workspace = true
 rustc-hash.workspace = true
 flate2.workspace = true
+
+[target.'cfg(not(target_os = "emscripten"))'.dependencies]
 # Feature unification across single-crate `-p` and `--workspace` builds (all already transitive workspace deps).
 zerocopy.workspace = true
 hashbrown.workspace = true

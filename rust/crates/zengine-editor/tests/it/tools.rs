@@ -521,15 +521,7 @@ fn player_build_copies_the_game_incrementally() {
         // Built on Windows: a tar.gz keeps the executable bit of the player and packs game.pak.
         let archive = dir.path().join("OtherOut.tar.gz");
         let gz = flate2::read::GzDecoder::new(std::fs::File::open(&archive).unwrap());
-        let mut tar = tar::Archive::new(gz);
-        let modes: Vec<(String, u32)> = tar
-            .entries()
-            .unwrap()
-            .map(|e| {
-                let e = e.unwrap();
-                (e.path().unwrap().to_string_lossy().replace('\\', "/"), e.header().mode().unwrap())
-            })
-            .collect();
+        let modes = zengine_core::archive::tar_entry_modes(gz).unwrap();
         assert!(modes.contains(&("OtherOut/Proj".into(), 0o755)), "{modes:?}");
         assert!(modes.contains(&("OtherOut/game.pak".into(), 0o644)), "{modes:?}");
     }

@@ -521,6 +521,82 @@ pub fn compress_level(rgba: &[u8], w: usize, h: usize, alpha: bool) -> Vec<u8> {
     compress_level_format(target, rgba, w, h, true, false)
 }
 
+/// Packs 8-bit RGB into RGB565.
+fn pack_rgb565(r: u8, g: u8, b: u8) -> u16 {
+    (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
+}
+
+/// Unpacks RGB565 back to 8-bit RGB matching GPU / DXT1 bit replication.
+fn unpack_rgb565(c: u16) -> [i32; 3] {
+    let r5 = ((c >> 11) & 0x1F) as i32;
+    let g6 = ((c >> 5) & 0x3F) as i32;
+    let b5 = (c & 0x1F) as i32;
+    [(r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2)]
+}
+
+/// Fallback 4x4 opaque BC1 block encoder (8 bytes) when no external encoder is registered.
+fn encode_bc1_block(block: &[[u8; 4]; 16]) -> [u8; 8] {
+    let (mut min_rgb, mut max_rgb) = ([255u8; 3], [0u8; 3]);
+    for px in block {
+        for c in 0..3 {
+            min_rgb[c] = min_rgb[c].min(px[c]);
+            max_rgb[c] = max_rgb[c].max(px[c]);
+        }
+    }
+    // Inset bounding box endpoints by 1/16 of the span (standard stb_dxt heuristic).
+    let mut lo = [0u8; 3];
+    let mut hi = [0u8; 3];
+    for c in 0..3 {
+        let inset = (max_rgb[c] - min_rgb[c]) >> 4;
+        lo[c] = min_rgb[c].saturating_add(inset);
+        hi[c] = max_rgb[c].saturating_sub(inset);
+    }
+    let mut c0 = pack_rgb565(hi[0], hi[1], hi[2]);
+    let mut c1 = pack_rgb565(lo[0], lo[1], lo[2]);
+    if c0 < c1 {
+        std::mem::swap(&mut c0, &mut c1);
+    }
+    let mut out = [0u8; 8];
+    out[0..2].copy_from_slice(&c0.to_le_bytes());
+    out[2..4].copy_from_slice(&c1.to_le_bytes());
+    if c0 == c1 {
+        return out;
+    }
+    let p0 = unpack_rgb565(c0);
+    let p1 = unpack_rgb565(c1);
+    let p2 = [(2 * p0[0] + p1[0] + 1) / 3, (2 * p0[1] + p1[1] + 1) / 3, (2 * p0[2] + p1[2] + 1) / 3];
+    let p3 = [(p0[0] + 2 * p1[0] + 1) / 3, (p0[1] + 2 * p1[1] + 1) / 3, (p0[2] + 2 * p1[2] + 1) / 3];
+    let pal = [p0, p1, p2, p3];
+    let mut bits = 0u32;
+    for (i, px) in block.iter().enumerate() {
+        let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
+        let (mut best_k, mut best_d) = (0u32, i32::MAX);
+        for (k, p) in pal.iter().enumerate() {
+            let (dr, dg, db) = (r - p[0], g - p[1], b - p[2]);
+            let d = dr * dr + dg * dg + db * db;
+            if d < best_d {
+                best_d = d;
+                best_k = k as u32;
+            }
+        }
+        bits |= best_k << (i * 2);
+    }
+    out[4..8].copy_from_slice(&bits.to_le_bytes());
+    out
+}
+
+/// Fallback 4x4 BC3 block encoder (16 bytes: BC4 alpha + BC1 RGB) when no external encoder is registered.
+fn encode_bc3_block(block: &[[u8; 4]; 16]) -> [u8; 16] {
+    let mut alpha = [0u8; 16];
+    for (dst, px) in alpha.iter_mut().zip(block.iter()) {
+        *dst = px[3];
+    }
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&encode_bc4_block(alpha));
+    out[8..16].copy_from_slice(&encode_bc1_block(block));
+    out
+}
+
 /// Compresses one RGBA8 mip level to a desktop BC format (`Bc1`, `Bc3`, `Bc4`, `Bc5`, `Bc7`); edges are clamped.
 pub fn compress_level_format(
     format: TextureFormat,
@@ -540,10 +616,8 @@ pub fn compress_level_format(
         TextureFormat::Bc5 => compress_rgtc_fallback(rgba, w, h, true),
         _ => {
             let (bx, by) = (w.div_ceil(4), h.div_ceil(4));
-            let fmt = if format == TextureFormat::Bc1 { texpresso::Format::Bc1 } else { texpresso::Format::Bc3 };
-            let bytes = fmt.block_size();
-            let params =
-                texpresso::Params { algorithm: texpresso::Algorithm::IterativeClusterFit, ..Default::default() };
+            let is_bc1 = format == TextureFormat::Bc1;
+            let bytes = if is_bc1 { 8 } else { 16 };
             let encode_rows = |y_start: usize, y_end: usize, dst: &mut [u8]| {
                 for y in y_start..y_end {
                     for x in 0..bx {
@@ -556,7 +630,11 @@ pub fn compress_level_format(
                             }
                         }
                         let o = ((y - y_start) * bx + x) * bytes;
-                        fmt.compress_block_masked(block, 0xFFFF, params, &mut dst[o..o + bytes]);
+                        if is_bc1 {
+                            dst[o..o + 8].copy_from_slice(&encode_bc1_block(&block));
+                        } else {
+                            dst[o..o + 16].copy_from_slice(&encode_bc3_block(&block));
+                        }
                     }
                 }
             };

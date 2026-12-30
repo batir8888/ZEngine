@@ -664,14 +664,17 @@ impl GltfReader {
 }
 
 // Right-handed (glTF) to left-handed (engine): mirror X.
-pub(crate) fn flip_pos(x: f32, y: f32, z: f32) -> Vec3 {
+#[doc(hidden)]
+pub fn flip_pos(x: f32, y: f32, z: f32) -> Vec3 {
     Vec3::new(-x, y, z)
 }
-pub(crate) fn flip_rot(x: f32, y: f32, z: f32, w: f32) -> Quat {
+#[doc(hidden)]
+pub fn flip_rot(x: f32, y: f32, z: f32, w: f32) -> Quat {
     Quat::new(x, -y, -z, w)
 }
 
-pub(crate) fn flip_matrix(col_major: &[f32]) -> Mat4 {
+#[doc(hidden)]
+pub fn flip_matrix(col_major: &[f32]) -> Mat4 {
     // Columns of M become rows: the row-vector form of M.
     let f = [-1.0, 1.0, 1.0, 1.0];
     let mut m = Mat4::ZERO;
@@ -749,7 +752,7 @@ pub fn gltf_external_buffers(file: &Path) -> Vec<PathBuf> {
 /// their own import cache is current.
 pub fn model_external_images(file: &Path) -> Vec<PathBuf> {
     if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("fbx")) {
-        return crate::fbx::fbx_external_images(file);
+        return crate::assets::fbx_external_images(file);
     }
     let Some(bytes) = files::read_binary_file(file).ok().filter(|b| b.len() >= 12) else { return Vec::new() };
     let doc = if bytes.starts_with(b"glTF") {
@@ -771,7 +774,7 @@ pub fn model_external_images(file: &Path) -> Vec<PathBuf> {
 /// reading and parsing the model file only once.
 pub fn model_externals(file: &Path) -> Vec<PathBuf> {
     if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("fbx")) {
-        return crate::fbx::fbx_external_images(file);
+        return crate::assets::fbx_external_images(file);
     }
     let Some(bytes) = files::read_binary_file(file).ok().filter(|b| b.len() >= 12) else { return Vec::new() };
     let is_glb = bytes.starts_with(b"glTF");

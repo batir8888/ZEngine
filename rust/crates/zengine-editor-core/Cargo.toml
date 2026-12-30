@@ -19,6 +19,7 @@ zengine-basisu-encode.workspace = true
 zengine-render.workspace = true
 zengine-physics.workspace = true
 zengine-anim.workspace = true
+zengine-fbx.workspace = true
 zengine-audio.workspace = true
 zengine-cloth.workspace = true
 zengine-model.workspace = true
@@ -32,8 +33,13 @@ zengine-remote.workspace = true
 zengine-gi.workspace = true
 zengine-gi-gpu.workspace = true
 serde_json.workspace = true
-image.workspace = true
-rfd = "0.17"
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+windows-sys.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "emscripten")))'.dependencies]
+notify.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

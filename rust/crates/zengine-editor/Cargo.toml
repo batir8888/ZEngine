@@ -32,16 +32,9 @@ zengine-scene.workspace = true
 zengine-script.workspace = true
 zengine-tilemap.workspace = true
 zengine-ui.workspace = true
-zengine-remote.workspace = true
 zengine-gi.workspace = true
-zengine-physics.workspace = true
 zengine-audio.workspace = true
-zengine-nav.workspace = true
-zengine-cloth.workspace = true
-zengine-model.workspace = true
-image.workspace = true
 flate2.workspace = true
-tar.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys.workspace = true

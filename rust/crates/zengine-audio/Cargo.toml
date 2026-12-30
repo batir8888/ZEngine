@@ -12,9 +12,11 @@ zengine-math.workspace = true
 zengine-scene.workspace = true
 zengine-assets.workspace = true
 serde_json.workspace = true
-cpal.workspace = true
 symphonia.workspace = true
 opus-decoder.workspace = true
+
+[target.'cfg(not(target_os = "emscripten"))'.dependencies]
+cpal.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

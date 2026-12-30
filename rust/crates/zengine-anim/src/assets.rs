@@ -15,7 +15,6 @@ use zengine_core::{Guid, Json, files, log_error};
 use crate::cache::{MODEL_CACHE_FILE, model_cache_current, model_settings_hash, model_source_stamp, write_model_cache};
 use crate::clip::AnimationClip;
 use crate::controller::AnimatorController;
-use crate::fbx::load_fbx;
 use crate::model::{ModelData, apply_model_import_settings, load_gltf, model_import_settings};
 
 /// Loader hook for source `.zmodel` files (registered by editor/CLI via `zengine-model`;
@@ -27,6 +26,35 @@ static ZMODEL_LOADER: OnceLock<ZModelLoader> = OnceLock::new();
 /// Registers the `.zmodel` source loader once for the process (idempotent).
 pub fn register_zmodel_loader(loader: ZModelLoader) {
     let _ = ZMODEL_LOADER.set(loader);
+}
+
+/// Loader hook for source `.fbx` files (registered by editor/CLI via `zengine-fbx`;
+/// shipped game builds pack `.fbx` models into `model.pmdl` so players do not link `ufbx`).
+pub type FbxLoader = fn(&Path, &str) -> Result<ModelData, String>;
+
+/// External-image scanner hook for source `.fbx` files (registered alongside [`FbxLoader`]).
+pub type FbxExternalImages = fn(&Path) -> Vec<PathBuf>;
+
+static FBX_LOADER: OnceLock<FbxLoader> = OnceLock::new();
+static FBX_EXTERNAL_IMAGES: OnceLock<FbxExternalImages> = OnceLock::new();
+
+/// Registers the `.fbx` loader and external-image scanner once for the process (idempotent).
+pub fn register_fbx_loader(loader: FbxLoader, external_images: FbxExternalImages) {
+    let _ = FBX_LOADER.set(loader);
+    let _ = FBX_EXTERNAL_IMAGES.set(external_images);
+}
+
+/// Loads an `.fbx` model using the registered [`FbxLoader`] (`zengine-fbx`).
+pub fn load_fbx(file: &Path, model_ref: &str) -> Result<ModelData, String> {
+    if let Some(loader) = FBX_LOADER.get() {
+        loader(file, model_ref)
+    } else {
+        Err("no .fbx loader registered in this binary".into())
+    }
+}
+
+pub(crate) fn fbx_external_images(file: &Path) -> Vec<PathBuf> {
+    FBX_EXTERNAL_IMAGES.get().map_or_else(Vec::new, |f| f(file))
 }
 
 /// Caches of models, clips and controllers; serves model meshes, textures and materials to the asset database.

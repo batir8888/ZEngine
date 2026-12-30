@@ -21,6 +21,7 @@ use rapier3d::prelude::{
     Real, RigidBody, RigidBodyActivation, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SharedShape,
     SoftBodySet, SoftBodyTearEvent, TriMeshFlags, Vector,
 };
+#[cfg(not(target_os = "emscripten"))]
 use rapier3d::rayon::{ThreadPool, ThreadPoolBuilder};
 use zengine_assets::{AssetDatabase, Mesh};
 use zengine_core::{FastMap, ObjectId, log_warn};
@@ -477,10 +478,12 @@ fn trimesh(mesh: &Mesh, scale: Vec3) -> Option<SharedShape> {
 
 /// Awake bodies from which a step runs its parallel parts on the worker pool. Below, handing work to other threads
 /// costs more than it saves (piles of boxes and spheres: 300 awake bodies break even, 500 step 20 % faster).
+#[cfg(not(target_os = "emscripten"))]
 const PARALLEL_BODIES: usize = 256;
 
 /// Worker threads for large steps, shared by every world: half the cores, at most 4 (like the C++ engine's Box3D
 /// workers). `None` when that is a single thread.
+#[cfg(not(target_os = "emscripten"))]
 fn worker_pool() -> Option<Arc<ThreadPool>> {
     static POOL: OnceLock<Option<Arc<ThreadPool>>> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -491,6 +494,7 @@ fn worker_pool() -> Option<Arc<ThreadPool>> {
     .clone()
 }
 
+#[cfg(not(target_os = "emscripten"))]
 thread_local! {
     /// A pool made of the stepping thread alone: small steps run their parallel parts right there (without a pool
     /// of its own a step would hand them to rayon's global pool). The thread stays this pool's worker, so rayon work
@@ -1463,8 +1467,11 @@ impl PhysicsWorld {
         }
         let t1 = std::time::Instant::now();
         let collector = Collector::default();
-        let pool = (sim.w.islands.num_active_bodies() >= PARALLEL_BODIES).then(worker_pool).flatten();
-        sim.w.physics_pipeline.set_thread_pool(pool.or_else(|| LOCAL_POOL.with(Clone::clone)));
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            let pool = (sim.w.islands.num_active_bodies() >= PARALLEL_BODIES).then(worker_pool).flatten();
+            sim.w.physics_pipeline.set_thread_pool(pool.or_else(|| LOCAL_POOL.with(Clone::clone)));
+        }
         sim.w.step_with_events(&(), &collector);
         let t2 = std::time::Instant::now();
         if sim.forces {

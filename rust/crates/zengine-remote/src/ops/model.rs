@@ -660,7 +660,7 @@ fn op_from_asset(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report>
     let (src_abs, _) = resolve_model_path(ws, src_raw, None);
     let ext = src_abs.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let model_data = if ext == "fbx" {
-        zengine_anim::load_fbx(&src_abs, "import")
+        zengine_fbx::load_fbx(&src_abs, "import")
     } else {
         zengine_anim::load_gltf(&src_abs, "import")
     }

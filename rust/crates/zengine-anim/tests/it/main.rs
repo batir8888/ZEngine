@@ -4,6 +4,5 @@
 mod animation;
 mod batches;
 mod common;
-mod fbx;
 mod model;
 mod model_render;

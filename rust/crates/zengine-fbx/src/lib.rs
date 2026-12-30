@@ -18,8 +18,10 @@ use zengine_assets::{Material, Mesh, SkinWeight, Texture, Vertex};
 use zengine_core::files;
 use zengine_math::{Color, Mat4, Quat, Vec2, Vec3};
 
-use crate::clip::{AnimationClip, KeyMode, Keyframe};
-use crate::model::{ModelData, ModelMesh, ModelNode, ModelPrimitive, ModelSkin, flip_matrix, flip_pos, flip_rot};
+use zengine_anim::{
+    AnimationClip, KeyMode, Keyframe, ModelData, ModelMesh, ModelNode, ModelPrimitive, ModelSkin, flip_matrix,
+    flip_pos, flip_rot,
+};
 
 fn vec3(v: ufbx::Vec3) -> Vec3 {
     flip_pos(v.x as f32, v.y as f32, v.z as f32)
@@ -237,7 +239,7 @@ fn texture_file_candidates(t: &ufbx::Texture, base_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The image files an .fbx loads from disk (the textures it does not embed), found as [`load_texture`] finds them.
-pub(crate) fn fbx_external_images(file: &Path) -> Vec<PathBuf> {
+pub fn fbx_external_images(file: &Path) -> Vec<PathBuf> {
     let Ok(bytes) = files::read_binary_file(file) else { return Vec::new() };
     let opts = LoadOpts { ignore_missing_external_files: true, ..Default::default() };
     let Ok(scene) = ufbx::load_memory(&bytes, opts) else { return Vec::new() };
@@ -436,4 +438,9 @@ pub fn load_fbx(file: &Path, model_ref: &str) -> Result<ModelData, String> {
         model.clips.push(Some(Arc::new(clip)));
     }
     Ok(model)
+}
+
+/// Registers the ufbx-backed FBX loader and external-image scanner with `zengine-anim` once for the process.
+pub fn register() {
+    zengine_anim::register_fbx_loader(load_fbx, fbx_external_images);
 }

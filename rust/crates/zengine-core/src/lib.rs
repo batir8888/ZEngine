@@ -4,6 +4,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod archive;
 pub mod base64;
 pub mod files;
 mod guid;
@@ -13,6 +14,7 @@ pub mod mem_track;
 pub mod pak;
 pub mod panics;
 pub mod progress;
+pub mod time;
 
 pub use guid::Guid;
 pub use jobs::JobSystem;

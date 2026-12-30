@@ -1,0 +1,19 @@
+[package]
+name = "zengine-fbx"
+description = "Autodesk FBX importer for ZEngine via ufbx (editor and CLI only; shipped players load pre-imported model.pmdl)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-assets.workspace = true
+zengine-anim.workspace = true
+ufbx.workspace = true
+
+[dev-dependencies]
+zengine-scene.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

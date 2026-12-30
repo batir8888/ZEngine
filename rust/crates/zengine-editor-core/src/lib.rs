@@ -110,6 +110,7 @@ pub mod shell;
 pub mod shortcuts;
 pub mod stages;
 pub mod tasks;
+pub mod watcher;
 pub mod windows;
 
 pub use app::{Args, EditorApp, EditorCommand, EditorServiceBridge, run_with_args};

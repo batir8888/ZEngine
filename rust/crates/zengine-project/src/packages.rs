@@ -368,12 +368,11 @@ fn extract_archive(file: &Path, dest: &Path) -> Result<(), String> {
     let f = std::io::BufReader::new(fs::File::open(file).map_err(|e| e.to_string())?);
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     if n >= 4 && magic == *b"PK\x03\x04" {
-        let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
-        z.extract(dest).map_err(|e| e.to_string())
+        zengine_core::archive::extract_zip(f, dest)
     } else if n >= 2 && magic[..2] == [0x1f, 0x8b] {
-        tar::Archive::new(flate2::read::GzDecoder::new(f)).unpack(dest).map_err(|e| e.to_string())
+        zengine_core::archive::extract_tar(flate2::read::GzDecoder::new(f), dest)
     } else {
-        tar::Archive::new(f).unpack(dest).map_err(|e| e.to_string())
+        zengine_core::archive::extract_tar(f, dest)
     }
 }
 

@@ -46,25 +46,17 @@ fn make_writable(dir: &Path) {
 }
 
 fn make_zip(file: &Path, entries: &[(&str, &str)]) {
-    let mut z = zip::ZipWriter::new(std::fs::File::create(file).unwrap());
-    for (name, text) in entries {
-        z.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-        z.write_all(text.as_bytes()).unwrap();
-    }
-    z.finish().unwrap();
+    let items: Vec<(&str, &[u8])> = entries.iter().map(|&(n, t)| (n, t.as_bytes())).collect();
+    zengine_core::archive::write_zip_entries(std::fs::File::create(file).unwrap(), &items).unwrap();
 }
 
 fn make_tgz(entries: &[(&str, &str)]) -> Vec<u8> {
-    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    let mut t = tar::Builder::new(gz);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     for (name, text) in entries {
-        let mut h = tar::Header::new_gnu();
-        h.set_size(text.len() as u64);
-        h.set_mode(0o644);
-        h.set_cksum();
-        t.append_data(&mut h, name, text.as_bytes()).unwrap();
+        zengine_core::archive::write_tar_entry(&mut gz, name, text.as_bytes(), 0o644, 0).unwrap();
     }
-    t.into_inner().unwrap().finish().unwrap()
+    zengine_core::archive::write_tar_trailer(&mut gz).unwrap();
+    gz.finish().unwrap()
 }
 
 #[test]

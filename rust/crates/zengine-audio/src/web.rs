@@ -8,8 +8,6 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int};
 
-use cpal::SampleFormat;
-
 use crate::graph::Renderer;
 
 /// Frames rendered per chunk pushed to the AudioWorklet ring (about 21 ms at 48 kHz).
@@ -172,6 +170,14 @@ thread_local! {
 /// The page's AudioContext (one per started audio engine).
 pub struct Device;
 
+/// Minimal stream config matching the native audio startup signature without pulling `cpal` into web builds.
+pub struct StreamConfig {
+    pub sample_rate: u32,
+}
+
+/// Web output is always stereo `f32`.
+pub struct SampleFormat;
+
 /// The running output: dropping it stops the sound and frees the renderer.
 pub struct Stream;
 
@@ -183,15 +189,14 @@ impl Drop for Stream {
 }
 
 /// The output "device": the page's AudioContext at its sample rate, stereo f32.
-pub fn open_device() -> Option<(Device, cpal::StreamConfig, SampleFormat)> {
+pub fn open_device() -> Option<(Device, StreamConfig, SampleFormat)> {
     // SAFETY: a NUL-terminated script.
     let rate = unsafe { emscripten_run_script_int(OPEN.as_ptr()) };
     let rate = u32::try_from(rate).ok().filter(|r| *r > 0)?;
-    let config = cpal::StreamConfig { channels: 2, sample_rate: rate, buffer_size: cpal::BufferSize::Fixed(FRAMES) };
-    Some((Device, config, SampleFormat::F32))
+    Some((Device, StreamConfig { sample_rate: rate }, SampleFormat))
 }
 
-pub fn start_stream(_: &Device, _: cpal::StreamConfig, _: SampleFormat, renderer: Renderer) -> Option<Stream> {
+pub fn start_stream(_: &Device, _: StreamConfig, _: SampleFormat, renderer: Renderer) -> Option<Stream> {
     PULL.with(|p| *p.borrow_mut() = Some(Pull { renderer, out: vec![0.0; FRAMES as usize * 2] }));
     run(START);
     Some(Stream)

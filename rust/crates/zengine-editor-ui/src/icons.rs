@@ -1,7 +1,7 @@
 //! The editor's icons (C++ `EditorIcons.h` / `.cpp`), shared by the Hierarchy, Inspector, Project, Console, status
 //! bar and toolbars.
 //!
-//! Icons are Phosphor SVGs (`icons/`, MIT) rasterised by resvg at the physical pixel size they are drawn at and
+//! Icons are Phosphor SVGs (`icons/`, MIT) rasterised by [`crate::svg`] at the physical pixel size they are drawn at and
 //! cached as alpha masks, tinted when drawn: one colour per icon (the tint, or a single accent colour for lights,
 //! prefabs and console levels). Small icons use the regular style, large ones (Project tiles) the duotone style;
 //! folders and console levels are filled. The vector glyphs below (16 x 16 grid, drawn with the Painter) are the
@@ -109,11 +109,8 @@ thread_local! {
 
 /// A white texture of `px` x `px` whose alpha is the icon's coverage.
 fn rasterise(svg: &[u8], px: u32) -> Option<Texture> {
-    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).ok()?;
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)?;
-    let k = px as f32 / tree.size().width().max(tree.size().height());
-    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(k, k), &mut pixmap.as_mut());
-    let rgba = pixmap.data().as_chunks::<4>().0.iter().flat_map(|c| [255, 255, 255, c[3]]).collect();
+    let alpha = crate::svg::rasterize_alpha(svg, px)?;
+    let rgba = alpha.into_iter().flat_map(|a| [255, 255, 255, a]).collect();
     Some(Texture {
         name: "EditorIcon".into(),
         width: px as i32,

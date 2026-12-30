@@ -25,7 +25,7 @@ static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 static IN_HANDLER: AtomicBool = AtomicBool::new(false);
 
 fn timestamp() -> String {
-    chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string()
+    zengine_core::time::format(zengine_core::time::local_now(), "%Y-%m-%d_%H-%M-%S")
 }
 
 /// Web builds: the browser reports traps in its console; panics still write a report.

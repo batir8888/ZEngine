@@ -19,4 +19,3 @@ zengine-engine.workspace = true
 zengine-script.workspace = true
 zengine-editor-core.workspace = true
 serde_json.workspace = true
-image.workspace = true

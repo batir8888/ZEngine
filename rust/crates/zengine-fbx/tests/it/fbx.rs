@@ -127,6 +127,7 @@ fn find_named(s: &Scene, name: &str) -> Option<ObjectId> {
 
 #[test]
 fn fbx_import() {
+    zengine_fbx::register();
     register_builtin_components();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -184,6 +185,7 @@ fn fbx_import() {
 /// reads itself (player builds ship those as they are).
 #[test]
 fn fbx_external_texture() {
+    zengine_fbx::register();
     let dir = tempfile::tempdir().unwrap();
     let texture = "\tTexture: 8000, \"Texture::Wall\", \"\" {\n\t\tType: \"TextureVideoClip\"\n\t\t\
                    FileName: \"D:/Elsewhere/Tex/Wall.png\"\n\t\tRelativeFilename: \"Tex/Wall.png\"\n\t}\n";
@@ -206,6 +208,7 @@ fn fbx_external_texture() {
 /// glTF images go by `uri` (URL-decoded, against the model's folder); data URIs and buffer views are the model's own.
 #[test]
 fn gltf_external_images() {
+    zengine_fbx::register();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("Hero.gltf");
     let doc = serde_json::json!({
@@ -219,6 +222,7 @@ fn gltf_external_images() {
 
 #[test]
 fn fbx_errors() {
+    zengine_fbx::register();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("bad.fbx");
     std::fs::write(&file, b"not an fbx file at all").unwrap();

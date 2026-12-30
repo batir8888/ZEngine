@@ -14,9 +14,11 @@
 //! The web player with scripts is the other way round: Mono (browser-wasm) starts first and hands the address of
 //! NativeEntry.Initialize to the engine ([`set_web_entry`]); the engine is linked into the same WebAssembly module.
 
+#[cfg(not(target_os = "emscripten"))]
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_os = "emscripten"))]
 use libloading::Library;
 use zengine_core::{log_error, log_info};
 
@@ -32,13 +34,17 @@ const HOSTFXR_LIB: &str = "libhostfxr.so";
 /// The host's `char_t`: UTF-16 on Windows, UTF-8 elsewhere.
 #[cfg(windows)]
 type CharT = u16;
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "emscripten")))]
 type CharT = std::ffi::c_char;
 
+#[cfg(not(target_os = "emscripten"))]
 type InitForConfigFn =
     unsafe extern "C" fn(config: *const CharT, params: *const c_void, handle: *mut *mut c_void) -> i32;
+#[cfg(not(target_os = "emscripten"))]
 type GetDelegateFn = unsafe extern "C" fn(handle: *mut c_void, kind: i32, delegate: *mut *mut c_void) -> i32;
+#[cfg(not(target_os = "emscripten"))]
 type CloseFn = unsafe extern "C" fn(handle: *mut c_void) -> i32;
+#[cfg(not(target_os = "emscripten"))]
 type LoadAssemblyFn = unsafe extern "C" fn(
     assembly: *const CharT,
     type_name: *const CharT,
@@ -81,10 +87,13 @@ pub fn has_web_entry() -> bool {
 }
 
 /// `hostfxr_delegate_type::hdt_load_assembly_and_get_function_pointer`.
+#[cfg(not(target_os = "emscripten"))]
 const HDT_LOAD_ASSEMBLY_AND_GET_FUNCTION_POINTER: i32 = 5;
 /// `UNMANAGEDCALLERSONLY_METHOD`: the method is `[UnmanagedCallersOnly]`, no delegate type.
+#[cfg(not(target_os = "emscripten"))]
 const UNMANAGED_CALLERS_ONLY_METHOD: *const CharT = usize::MAX as *const CharT;
 
+#[cfg(not(target_os = "emscripten"))]
 fn host_string(s: &std::ffi::OsStr) -> Vec<CharT> {
     #[cfg(windows)]
     {
@@ -98,6 +107,7 @@ fn host_string(s: &std::ffi::OsStr) -> Vec<CharT> {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn host_str(s: &str) -> Vec<CharT> {
     host_string(std::ffi::OsStr::new(s))
 }
@@ -281,6 +291,7 @@ fn newest_framework(root: &Path, name: &str, min: [i32; 3]) -> Option<PathBuf> {
 }
 
 /// hostfxr of the runtime bundled next to `managed_dir`, when it has the framework the runtime config needs.
+#[cfg(not(target_os = "emscripten"))]
 fn bundled_hostfxr(managed_dir: &Path) -> Option<PathBuf> {
     let root = bundled_dotnet_root(managed_dir);
     let (name, min) = required_framework(managed_dir)?;
@@ -381,97 +392,100 @@ impl ManagedRuntime {
             let init = web_entry().ok_or("This web player has no .NET runtime (the build has no scripts)")?;
             self.exchange_tables(init, native_api)?;
             log_info!("Mono (.NET browser-wasm) started; scripts load from '{}'", managed_dir.display());
-            return Ok(());
+            Ok(())
         }
-        #[allow(unreachable_code)]
-        let aot = aot_library(managed_dir);
-        if aot.is_file() {
-            return self.start_aot(&aot, native_api);
-        }
-        let assembly = managed_dir.join("ZEngine.dll");
-        let runtime_config = managed_dir.join("ZEngine.runtimeconfig.json");
-        if !assembly.exists() || !runtime_config.exists() {
-            return Err(format!("Managed runtime files not found in '{}'", managed_dir.display()));
-        }
-
-        // Locate hostfxr: the runtime shipped with the game first (DOTNET_ROOT may name an older .NET), then the
-        // installed one. hostfxr takes the .NET root from its own location.
-        let hostfxr_path = bundled_hostfxr(managed_dir).or_else(find_hostfxr).ok_or_else(|| {
-            format!(
-                "{HOSTFXR_LIB} not found: no '{}' folder and no .NET 11 runtime installed",
-                bundled_dotnet_root(managed_dir).display()
-            )
-        })?;
-        // SAFETY: loading hostfxr runs its initializers, which have no preconditions.
-        let lib = unsafe { Library::new(&hostfxr_path) }.map_err(|_| "Failed to load hostfxr".to_owned())?;
-        // The CLR cannot be unloaded from a process: hostfxr stays loaded until exit.
-        let lib: &'static Library = Box::leak(Box::new(lib));
-
-        // SAFETY: the symbols are the documented hostfxr exports with these signatures.
-        let (init_fn, get_delegate, close_fn) = unsafe {
-            let init = lib.get::<InitForConfigFn>(b"hostfxr_initialize_for_runtime_config\0");
-            let get = lib.get::<GetDelegateFn>(b"hostfxr_get_runtime_delegate\0");
-            let close = lib.get::<CloseFn>(b"hostfxr_close\0");
-            match (init, get, close) {
-                (Ok(i), Ok(g), Ok(c)) => (*i, *g, *c),
-                _ => return Err("hostfxr exports missing".to_owned()),
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            let aot = aot_library(managed_dir);
+            if aot.is_file() {
+                return self.start_aot(&aot, native_api);
             }
-        };
-
-        let config = host_string(runtime_config.as_os_str());
-        let mut ctx: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `config` is a NUL-terminated host string; `ctx` receives the handle.
-        let rc = unsafe { init_fn(config.as_ptr(), std::ptr::null(), &mut ctx) };
-        if rc < 0 || ctx.is_null() {
-            if !ctx.is_null() {
-                // SAFETY: closing the handle hostfxr returned.
-                unsafe { close_fn(ctx) };
+            let assembly = managed_dir.join("ZEngine.dll");
+            let runtime_config = managed_dir.join("ZEngine.runtimeconfig.json");
+            if !assembly.exists() || !runtime_config.exists() {
+                return Err(format!("Managed runtime files not found in '{}'", managed_dir.display()));
             }
-            return Err(format!("hostfxr_initialize_for_runtime_config failed (0x{:08X})", rc as u32));
-        }
 
-        let mut load: *mut c_void = std::ptr::null_mut();
-        // SAFETY: valid handle; `load` receives a function pointer.
-        let rc = unsafe { get_delegate(ctx, HDT_LOAD_ASSEMBLY_AND_GET_FUNCTION_POINTER, &mut load) };
-        // SAFETY: the handle is not used after this.
-        unsafe { close_fn(ctx) };
-        if rc != 0 || load.is_null() {
-            return Err(format!("Failed to obtain load_assembly_and_get_function_pointer (0x{:08X})", rc as u32));
-        }
-        // SAFETY: hdt_load_assembly_and_get_function_pointer yields a function of this signature.
-        let load: LoadAssemblyFn = unsafe { std::mem::transmute::<*mut c_void, LoadAssemblyFn>(load) };
+            // Locate hostfxr: the runtime shipped with the game first (DOTNET_ROOT may name an older .NET), then the
+            // installed one. hostfxr takes the .NET root from its own location.
+            let hostfxr_path = bundled_hostfxr(managed_dir).or_else(find_hostfxr).ok_or_else(|| {
+                format!(
+                    "{HOSTFXR_LIB} not found: no '{}' folder and no .NET 11 runtime installed",
+                    bundled_dotnet_root(managed_dir).display()
+                )
+            })?;
+            // SAFETY: loading hostfxr runs its initializers, which have no preconditions.
+            let lib = unsafe { Library::new(&hostfxr_path) }.map_err(|_| "Failed to load hostfxr".to_owned())?;
+            // The CLR cannot be unloaded from a process: hostfxr stays loaded until exit.
+            let lib: &'static Library = Box::leak(Box::new(lib));
 
-        let asm = host_string(assembly.as_os_str());
-        let type_name = host_str("ZEngine.Interop.NativeEntry, ZEngine");
-        let method = host_str("Initialize");
-        let mut init: *mut c_void = std::ptr::null_mut();
-        // SAFETY: NUL-terminated host strings; `init` receives the [UnmanagedCallersOnly] entry point.
-        let rc = unsafe {
-            load(
-                asm.as_ptr(),
-                type_name.as_ptr(),
-                method.as_ptr(),
-                UNMANAGED_CALLERS_ONLY_METHOD,
-                std::ptr::null_mut(),
-                &mut init,
-            )
-        };
-        if rc != 0 || init.is_null() {
-            return Err(format!("Failed to bind managed entry point (0x{:08X})", rc as u32));
+            // SAFETY: the symbols are the documented hostfxr exports with these signatures.
+            let (init_fn, get_delegate, close_fn) = unsafe {
+                let init = lib.get::<InitForConfigFn>(b"hostfxr_initialize_for_runtime_config\0");
+                let get = lib.get::<GetDelegateFn>(b"hostfxr_get_runtime_delegate\0");
+                let close = lib.get::<CloseFn>(b"hostfxr_close\0");
+                match (init, get, close) {
+                    (Ok(i), Ok(g), Ok(c)) => (*i, *g, *c),
+                    _ => return Err("hostfxr exports missing".to_owned()),
+                }
+            };
+
+            let config = host_string(runtime_config.as_os_str());
+            let mut ctx: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `config` is a NUL-terminated host string; `ctx` receives the handle.
+            let rc = unsafe { init_fn(config.as_ptr(), std::ptr::null(), &mut ctx) };
+            if rc < 0 || ctx.is_null() {
+                if !ctx.is_null() {
+                    // SAFETY: closing the handle hostfxr returned.
+                    unsafe { close_fn(ctx) };
+                }
+                return Err(format!("hostfxr_initialize_for_runtime_config failed (0x{:08X})", rc as u32));
+            }
+
+            let mut load: *mut c_void = std::ptr::null_mut();
+            // SAFETY: valid handle; `load` receives a function pointer.
+            let rc = unsafe { get_delegate(ctx, HDT_LOAD_ASSEMBLY_AND_GET_FUNCTION_POINTER, &mut load) };
+            // SAFETY: the handle is not used after this.
+            unsafe { close_fn(ctx) };
+            if rc != 0 || load.is_null() {
+                return Err(format!("Failed to obtain load_assembly_and_get_function_pointer (0x{:08X})", rc as u32));
+            }
+            // SAFETY: hdt_load_assembly_and_get_function_pointer yields a function of this signature.
+            let load: LoadAssemblyFn = unsafe { std::mem::transmute::<*mut c_void, LoadAssemblyFn>(load) };
+
+            let asm = host_string(assembly.as_os_str());
+            let type_name = host_str("ZEngine.Interop.NativeEntry, ZEngine");
+            let method = host_str("Initialize");
+            let mut init: *mut c_void = std::ptr::null_mut();
+            // SAFETY: NUL-terminated host strings; `init` receives the [UnmanagedCallersOnly] entry point.
+            let rc = unsafe {
+                load(
+                    asm.as_ptr(),
+                    type_name.as_ptr(),
+                    method.as_ptr(),
+                    UNMANAGED_CALLERS_ONLY_METHOD,
+                    std::ptr::null_mut(),
+                    &mut init,
+                )
+            };
+            if rc != 0 || init.is_null() {
+                return Err(format!("Failed to bind managed entry point (0x{:08X})", rc as u32));
+            }
+            // SAFETY: NativeEntry.Initialize is `int Initialize(void* nativeApi, void* managedApi)`.
+            let init: InitFn = unsafe { std::mem::transmute::<*mut c_void, InitFn>(init) };
+            self.exchange_tables(init, native_api)?;
+            log_info!(
+                "CoreCLR started (.NET managed layer loaded from '{}', host '{}')",
+                managed_dir.display(),
+                hostfxr_path.display()
+            );
+            Ok(())
         }
-        // SAFETY: NativeEntry.Initialize is `int Initialize(void* nativeApi, void* managedApi)`.
-        let init: InitFn = unsafe { std::mem::transmute::<*mut c_void, InitFn>(init) };
-        self.exchange_tables(init, native_api)?;
-        log_info!(
-            "CoreCLR started (.NET managed layer loaded from '{}', host '{}')",
-            managed_dir.display(),
-            hostfxr_path.display()
-        );
-        Ok(())
     }
 
     /// A NativeAOT player: the game library holds the managed layer and the scripts compiled ahead of time, and
     /// exports NativeEntry.Initialize as `zengine_initialize`.
+    #[cfg(not(target_os = "emscripten"))]
     fn start_aot(&mut self, lib_path: &Path, native_api: &NativeApi) -> Result<(), String> {
         // SAFETY: loading the game library runs the NativeAOT runtime's initializers, which have no preconditions.
         let lib = unsafe { Library::new(lib_path) }

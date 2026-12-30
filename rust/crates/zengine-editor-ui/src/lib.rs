@@ -14,6 +14,7 @@ pub mod icons;
 pub mod imtk;
 pub mod menu;
 pub mod platform;
+mod svg;
 pub mod theme;
 pub mod undo;
 

@@ -354,7 +354,7 @@ pub fn save_profiler_recording(app: &mut EditorApp, path: &Path) -> bool {
         },
         scene: app.scene().name.clone(),
         backend: app.renderer.as_ref().map_or_else(|| "none".into(), |r| r.description()),
-        timestamp_utc: format!("{}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")),
+        timestamp_utc: zengine_core::time::format(zengine_core::time::utc_now(), "%Y-%m-%d %H:%M:%S UTC"),
         ..Default::default()
     };
     let rec = {

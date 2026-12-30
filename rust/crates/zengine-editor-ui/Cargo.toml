@@ -15,9 +15,6 @@ zengine-scene.workspace = true
 zengine-render.workspace = true
 zengine-ui.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
-image.workspace = true
-resvg.workspace = true
 rfd = "0.17"
 
 [target.'cfg(windows)'.dependencies]

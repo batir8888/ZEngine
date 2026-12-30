@@ -8,7 +8,7 @@ license.workspace = true
 
 [features]
 default = ["modeling"]
-modeling = ["dep:zengine-model", "dep:zengine-model-gpu"]
+modeling = ["dep:zengine-model", "dep:zengine-model-gpu", "dep:zengine-fbx"]
 
 [dependencies]
 serde_json.workspace = true
@@ -19,6 +19,7 @@ zengine-engine.workspace = true
 zengine-math.workspace = true
 zengine-model = { workspace = true, optional = true }
 zengine-model-gpu = { workspace = true, optional = true }
+zengine-fbx = { workspace = true, optional = true }
 serde.workspace = true
 zengine-project.workspace = true
 zengine-render.workspace = true

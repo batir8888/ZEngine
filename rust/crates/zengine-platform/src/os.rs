@@ -3,13 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-#[cfg(not(target_os = "emscripten"))]
-pub use libloading::Library;
-
-/// Web builds load no shared libraries.
-#[cfg(target_os = "emscripten")]
-pub struct Library;
-
 /// Full path of the running executable.
 pub fn executable_path() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
@@ -159,20 +152,6 @@ fn shell_execute(verb: &str, file: &str, params: Option<&str>) -> bool {
         )
     };
     r as isize > 32
-}
-
-/// A loaded shared library (LoadLibrary / dlopen). Web builds have none.
-#[cfg(target_os = "emscripten")]
-pub fn load_shared_library(_: &Path) -> Option<Library> {
-    None
-}
-
-/// A loaded shared library (LoadLibrary / dlopen).
-#[cfg(not(target_os = "emscripten"))]
-pub fn load_shared_library(path: &Path) -> Option<Library> {
-    // SAFETY: loading runs the library's initialisers; callers only load the engine's own native plugins
-    // and the .NET host, as the C++ engine did.
-    unsafe { Library::new(path).ok() }
 }
 
 /// Waits for `child` to exit, up to `timeout` (`None` waits indefinitely).
