@@ -8,6 +8,7 @@ pub mod archive;
 pub mod base64;
 pub mod files;
 mod guid;
+pub mod hash;
 pub mod jobs;
 pub mod log;
 pub mod mem_track;

@@ -1273,6 +1273,22 @@ impl Device {
         result.map(|_| value)
     }
 
+    pub fn compute_command_list(&self) -> Result<CommandList, String> {
+        self.command_list()
+    }
+
+    pub fn submit_compute(&self, list: CommandList, _wait_direct: Option<u64>) -> Result<u64, String> {
+        self.submit(list)
+    }
+
+    pub fn wait_compute(&self, _value: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn supports_async_compute(&self) -> bool {
+        false
+    }
+
     /// Returns at once: a browser cannot wait for the GPU ([`Device::reached`] says when it is done).
     pub fn wait(&self, _value: u64) -> Result<(), String> {
         Ok(())
@@ -1828,6 +1844,10 @@ pub struct CommandList {
 }
 
 impl CommandList {
+    pub fn wait_compute(&mut self, _value: u64) {}
+
+    pub fn release_for_compute(&mut self, _v: &View) {}
+
     /// Fills render target view `v` (every layer) with `rgba`.
     pub fn clear(&mut self, v: &View, rgba: [f32; 4]) {
         self.cmds.push(Cmd::Clear(v.inner.clone(), rgba));

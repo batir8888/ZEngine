@@ -469,9 +469,11 @@ pub(super) fn pack_web_build(app: &mut EditorApp, input: WebPackInput<'_>, r: &m
         }
     }
     let template = if web_scripts { WEB_DOTNET_INDEX_HTML } else { WEB_INDEX_HTML };
+    let has_manifest = if web_out.join(zengine_assets::bundles::CONTENT_MANIFEST_FILE).is_file() { "1" } else { "0" };
     let page = template
         .replace("{{PRODUCT_NAME}}", &html_escape(&e.settings().product_name))
-        .replace("{{BUILD_VERSION}}", &web_build_version(web_out, &files));
+        .replace("{{BUILD_VERSION}}", &web_build_version(web_out, &files))
+        .replace("{{CONTENT_MANIFEST}}", has_manifest);
     if let Err(err) = zengine_core::files::write_text_file(web_out.join("index.html"), &page) {
         return Err(format!("Cannot write index.html: {err}"));
     }

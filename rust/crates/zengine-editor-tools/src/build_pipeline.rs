@@ -85,6 +85,7 @@ use self::assets::{
     category, collect_build_assets, inner_ext, now_text, packed_lighting, packed_zmodel, rel_path, remove_empty_dirs,
     sync_file, walk_files,
 };
+pub use self::pak::pack_content_bundles;
 use self::pak::{PlayerSupport, write_pak_incremental, write_tar_gz};
 use self::web_pack::{WebPackInput, pack_web_build};
 use self::web_trim::{WEB_PLAYER_FILES, dotnet_deps_without, parse_link_xml};

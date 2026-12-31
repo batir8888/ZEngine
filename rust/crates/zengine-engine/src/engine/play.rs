@@ -223,6 +223,7 @@ impl Engine {
         self.step_requested.set(false);
         self.end_of_frame_requested.set(false);
         self.pending_scene_ops.borrow_mut().clear();
+        self.async_chunk_loads.borrow_mut().clear();
         self.scene.borrow_mut().set_instances(Vec::new()); // entities drawn during play
         if self.play_recording.replace(false) {
             let mut s = self.scene.borrow_mut();

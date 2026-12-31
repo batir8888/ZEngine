@@ -22,7 +22,7 @@ pub mod window;
 #[path = "window_web.rs"]
 pub mod window;
 
-pub use frame_limiter::FrameLimiter;
+pub use frame_limiter::{FrameLimiter, FrameLimiterStats};
 pub use input::{InputEvent, InputState, PenState, PointerSample, TouchPhase, TouchPoint};
 pub use jobs::{JobSystem, lower_thread_priority};
 pub use keys::Key;

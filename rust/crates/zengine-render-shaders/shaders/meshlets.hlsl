@@ -1,4 +1,69 @@
 // Opaque depth prepass. Meshlets preserve the original index order so the same clusters can also drive MDI.
+#ifdef VIRTUAL_DAG
+// Hierarchical cluster LOD DAG culling: selects a watertight view-dependent cut where
+// projected_error(own) <= errorThresholdPx < projected_error(parent) and frustum-culls surviving clusters.
+cbuffer DagCull : register(b3) {
+    row_major float4x4 objectToWorld;
+    row_major float4x4 camera;
+    float4 cameraPosScale; // xyz = camera world position, w = 0.5 * viewportHeight * abs(proj[1][1])
+    uint clusterCount;
+    float errorThresholdPx;
+    float worldScale;
+    uint isOrtho;
+};
+struct DagCluster {
+    float3 lo;
+    uint first;
+    float3 hi;
+    uint triangles;
+    float4 ownSphere;
+    float4 parentSphere;
+    float ownError;
+    float parentError;
+    uint lod;
+    uint pad;
+};
+struct Draw {
+    uint indices;
+    uint instances;
+    uint first;
+    int base;
+    uint instance;
+};
+StructuredBuffer<DagCluster> dagClusters : register(t0);
+RWStructuredBuffer<Draw> commands : register(u0);
+
+float ProjectedErrorPx(float4 sphere, float err) {
+    if (err <= 0.0) return 0.0;
+    if (err >= 1e29) return 1e30;
+    if (isOrtho != 0u) return err * worldScale * cameraPosScale.w;
+    float3 worldCenter = mul(float4(sphere.xyz, 1.0), objectToWorld).xyz;
+    float worldRadius = sphere.w * worldScale;
+    float dist = max(length(worldCenter - cameraPosScale.xyz) - worldRadius, 1e-4);
+    return (err * worldScale * cameraPosScale.w) / dist;
+}
+
+bool DagVisible(float3 lo, float3 hi) {
+    float4x4 m = mul(objectToWorld, camera);
+    float4 center = mul(float4((lo + hi) * 0.5, 1.0), m);
+    float3 halfSize = (hi - lo) * 0.5;
+    float4 radius = mul(halfSize, abs((float3x4)m)) + 1e-5;
+    float w = center.w + radius.w;
+    return all(abs(center.xy) <= w + radius.xy) && center.z + radius.z >= 0.0 && center.z - radius.z <= w;
+}
+
+[numthreads(64, 1, 1)]
+void CSCullClusterDag(uint i : SV_DispatchThreadID) {
+    if (i >= clusterCount) return;
+    DagCluster c = dagClusters[i];
+    float ownPx = ProjectedErrorPx(c.ownSphere, c.ownError);
+    float parentPx = ProjectedErrorPx(c.parentSphere, c.parentError);
+    bool inCut = (ownPx <= errorThresholdPx) && (parentPx > errorThresholdPx);
+    bool vis = inCut && DagVisible(c.lo, c.hi);
+    Draw d = { c.triangles * 3u, vis ? 1u : 0u, c.first, 0, 0 };
+    commands[i] = d;
+}
+#else
 cbuffer Geometry : register(b3) {
     row_major float4x4 objectToWorld;
     row_major float4x4 camera;
@@ -141,5 +206,6 @@ void WriteDraw(uint id, bool visible) {
 void CSCullClusters(uint i : SV_DispatchThreadID) {
     if (i < clusterCount) WriteDraw(i, Visible(clusters[i], objectToWorld));
 }
+#endif
 #endif
 #endif

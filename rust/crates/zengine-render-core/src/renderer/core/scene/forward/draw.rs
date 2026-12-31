@@ -1002,6 +1002,20 @@ pub(super) fn draw_runs<B: RenderBackend>(
             }
             continue;
         }
+        if let Some(Some(dag)) = prep.selected_dag.get(k)
+            && !overlay
+            && !transparent_pass
+        {
+            list.set_index_buffer(&dag.ib, 0, true);
+            bound_mesh = None;
+            list.draw_indexed_indirect_multi(&dag.args, 0, dag.count, 20);
+            if plan.is_none() {
+                state.stats.draw_calls += 1;
+                state.stats.objects += 1;
+                state.stats.triangles += dag.lod0_triangles as i32;
+            }
+            continue;
+        }
         if let Some((visible, args, vb_off, args_off, _)) = batch {
             let args_off = args_off + if late { RECORD } else { 0 };
             list.set_vertex_buffer(1, visible, vb_off);

@@ -13,6 +13,7 @@ pub use zengine_render_core::renderer::{
 #[cfg(not(target_os = "emscripten"))]
 pub use zengine_render_core::renderer::{
     cascade_kernels, culling_kernels, ddgi_kernel_source, fsr3_kernels, restir_kernel_source,
+    rt_reflections_kernel_source,
 };
 
 mod backend;

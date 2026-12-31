@@ -1227,9 +1227,18 @@ public class UIProbe : MonoBehaviour
     let player = root_el.q_name("player").expect("player");
     let b = play.world_bound();
     let c = Vec2::new(b.x + b.w * 0.5, b.y + b.h * 0.5);
+    zengine_platform::Profiler::get().next_frame();
     panel.pointer_move(c, 0);
     panel.pointer_down(c, 0, 1, 0);
     panel.pointer_up(c, 0, 0);
+    zengine_platform::Profiler::get().next_frame();
+    let (cold_marshal_ms, cold_handler_ms, cold_calls) = {
+        let prof = zengine_platform::Profiler::get();
+        let m = prof.track("Scripts.UIToolkit.Marshal").expect("Marshal track recorded");
+        let h = prof.track("Scripts.UIToolkit.Handler").expect("Handler track recorded");
+        assert!(m.last_calls >= 1 && h.last_calls >= 1, "expected UITK marshal/handler calls on first click");
+        (m.last, h.last, h.last_calls)
+    };
     let input = player.downcast::<TextField>().expect("text field").input();
     let ib = input.world_bound();
     let ic = Vec2::new(ib.x + 4.0, ib.y + ib.h * 0.5);
@@ -1238,13 +1247,38 @@ public class UIProbe : MonoBehaviour
     for ch in "Ada".chars() {
         panel.text_input(ch as u32);
     }
-    drop(panel);
     tick(e, 20, DT);
     let ui = named(e, "UI:");
     println!("{ui}");
     // The button click stops at the button; the root sees only the click on the text field. 2 presses trickled
     // through the root, typed text, the C#-built box and list.
     assert_eq!(ui, "UI:1:1:2:Ada:120:item alpha:Native change:True:Ada");
+
+    // Measure warm steady-state binary FFI UITK dispatch (Marshal vs Handler).
+    zengine_platform::Profiler::get().next_frame();
+    const WARM_CLICKS: u32 = 100;
+    for _ in 0..WARM_CLICKS {
+        panel.pointer_down(c, 0, 1, 0);
+        panel.pointer_up(c, 0, 0);
+    }
+    drop(panel);
+    zengine_platform::Profiler::get().next_frame();
+    {
+        let prof = zengine_platform::Profiler::get();
+        let m = prof.track("Scripts.UIToolkit.Marshal").expect("Marshal track");
+        let h = prof.track("Scripts.UIToolkit.Handler").expect("Handler track");
+        assert!(m.last_calls >= WARM_CLICKS && h.last_calls >= WARM_CLICKS);
+        let calls = h.last_calls.max(1) as f64;
+        println!(
+            "UITK_PROFILE cold({cold_calls} ev): marshal={cold_marshal_ms:.4}ms handler={cold_handler_ms:.4}ms | \
+             warm({} ev): marshal={:.4}ms ({:.2}us/ev) handler={:.4}ms ({:.2}us/ev)",
+            h.last_calls,
+            m.last,
+            m.last as f64 * 1000.0 / calls,
+            h.last,
+            h.last as f64 * 1000.0 / calls,
+        );
+    }
     e.exit_play();
     let mut s = e.scene().borrow_mut();
     for n in ["UIProbeHost", "UI"] {

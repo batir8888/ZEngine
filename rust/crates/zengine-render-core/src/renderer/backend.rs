@@ -96,6 +96,8 @@ pub trait OwnDevice<B: RenderBackend + ?Sized>: 'static {
         Self: Sized;
     fn name(&self) -> &str;
     fn command_list(&self) -> Result<B::CommandList, String>;
+    fn compute_command_list(&self) -> Result<B::CommandList, String>;
+    fn supports_async_compute(&self) -> bool;
     fn create_buffer(&self, size: u64, usage: BufferUsage) -> Result<B::Buffer, String>;
     fn create_compute_pipeline(&self, cs: &[u8]) -> Result<B::Pipeline, String>;
     fn create_render_pipeline(&self, d: &crate::rhi::PipelineDesc<'_>) -> Result<B::Pipeline, String>;
@@ -125,10 +127,12 @@ pub trait OwnDevice<B: RenderBackend + ?Sized>: 'static {
     fn read_buffer_start(&self, b: &B::Buffer, len: u64) -> Result<Vec<u8>, String>;
     fn resize_swapchain(&self, s: &mut B::Swapchain, width: u32, height: u32) -> Result<(), String>;
     fn submit(&self, list: B::CommandList) -> Result<u64, String>;
+    fn submit_compute(&self, list: B::CommandList, wait_direct: Option<u64>) -> Result<u64, String>;
     fn submit_many(&self, lists: Vec<B::CommandList>) -> Result<u64, String>;
     fn take_gpu_time(&self) -> Option<(f32, u32)>;
     fn timestamp_frequency(&self) -> Result<u64, String>;
     fn wait(&self, value: u64) -> Result<(), String>;
+    fn wait_compute(&self, value: u64) -> Result<(), String>;
 }
 
 pub trait OwnCommandList<B: RenderBackend + ?Sized>: 'static {
@@ -185,6 +189,8 @@ pub trait OwnCommandList<B: RenderBackend + ?Sized>: 'static {
     #[allow(dead_code)]
     fn set_debug_marker(&mut self, name: &str);
     fn write_timestamp(&mut self, heap: &B::TimestampHeap, index: u32);
+    fn wait_compute(&mut self, value: u64);
+    fn release_for_compute(&mut self, v: &B::View);
 }
 
 macro_rules! impl_own_backend {
@@ -299,6 +305,14 @@ macro_rules! impl_own_backend {
             #[inline(always)]
             fn command_list(&self) -> Result<crate::$m::CommandList, String> {
                 Self::command_list(self)
+            }
+            #[inline(always)]
+            fn compute_command_list(&self) -> Result<crate::$m::CommandList, String> {
+                Self::compute_command_list(self)
+            }
+            #[inline(always)]
+            fn supports_async_compute(&self) -> bool {
+                Self::supports_async_compute(self)
             }
             #[inline(always)]
             fn create_buffer(&self, size: u64, usage: BufferUsage) -> Result<crate::$m::Buffer, String> {
@@ -416,6 +430,10 @@ macro_rules! impl_own_backend {
                 Self::submit(self, list)
             }
             #[inline(always)]
+            fn submit_compute(&self, list: crate::$m::CommandList, wait_direct: Option<u64>) -> Result<u64, String> {
+                Self::submit_compute(self, list, wait_direct)
+            }
+            #[inline(always)]
             fn submit_many(&self, lists: Vec<crate::$m::CommandList>) -> Result<u64, String> {
                 Self::submit_many(self, lists)
             }
@@ -430,6 +448,10 @@ macro_rules! impl_own_backend {
             #[inline(always)]
             fn wait(&self, value: u64) -> Result<(), String> {
                 Self::wait(self, value)
+            }
+            #[inline(always)]
+            fn wait_compute(&self, value: u64) -> Result<(), String> {
+                Self::wait_compute(self, value)
             }
         }
 
@@ -658,6 +680,14 @@ macro_rules! impl_own_backend {
             #[inline(always)]
             fn write_timestamp(&mut self, heap: &crate::$m::TimestampHeap, index: u32) {
                 Self::write_timestamp(self, heap, index);
+            }
+            #[inline(always)]
+            fn wait_compute(&mut self, value: u64) {
+                Self::wait_compute(self, value);
+            }
+            #[inline(always)]
+            fn release_for_compute(&mut self, v: &crate::$m::View) {
+                Self::release_for_compute(self, v);
             }
         }
     };

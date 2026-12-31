@@ -239,12 +239,17 @@ impl Fallbacks {
         allocator: &Allocator,
         queue: vk::Queue,
         family: u32,
+        compute_family: Option<u32>,
     ) -> Result<Fallbacks, String> {
         unsafe {
             let mut allocs = Vec::new();
-            let buf_info = vk::BufferCreateInfo::default()
+            let shared_fams = compute_family.map(|cf| [family, cf]);
+            let mut buf_info = vk::BufferCreateInfo::default()
                 .size(256)
                 .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER);
+            if let Some(fams) = &shared_fams {
+                buf_info = buf_info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(fams);
+            }
             let buffer = check("fallback buffer", device.create_buffer(&buf_info, None))?;
             let req = device.get_buffer_memory_requirements(buffer);
             let alloc = allocator.alloc(device, req, vk::MemoryPropertyFlags::DEVICE_LOCAL, true)?;
@@ -253,7 +258,7 @@ impl Fallbacks {
 
             let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
             let make_image = |ty, layers, flags| -> Result<(vk::Image, Allocation), String> {
-                let info = vk::ImageCreateInfo::default()
+                let mut info = vk::ImageCreateInfo::default()
                     .flags(flags)
                     .image_type(ty)
                     .format(vk::Format::R8G8B8A8_UNORM)
@@ -264,6 +269,9 @@ impl Fallbacks {
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(usage)
                     .initial_layout(vk::ImageLayout::UNDEFINED);
+                if let Some(fams) = &shared_fams {
+                    info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(fams);
+                }
                 let img = check("fallback image", device.create_image(&info, None))?;
                 let req = device.get_image_memory_requirements(img);
                 let a = allocator.alloc(device, req, vk::MemoryPropertyFlags::DEVICE_LOCAL, false)?;

@@ -298,6 +298,8 @@ pub struct Scene {
     pub settings: SceneSettings,
     /// Runtime handle stamped on newly created root objects (set by the engine scene manager).
     pub active_scene_handle: i32,
+    /// Double-precision floating-origin offset (`world_pos = world_origin + local_pos`) for large worlds (backlog #9).
+    world_origin: [f64; 3],
 
     objects: FastMap<ObjectId, GameObject>,
     /// Component id -> location in `columns`.
@@ -415,6 +417,7 @@ impl Scene {
             path: String::new(),
             settings: SceneSettings::default(),
             active_scene_handle: 0,
+            world_origin: [0.0; 3],
             objects: FastMap::default(),
             components: FastMap::default(),
             columns: Vec::new(),
@@ -452,6 +455,72 @@ impl Scene {
             instances_moved: 0,
             recorders: Vec::new(),
         }
+    }
+
+    /// Current double-precision world origin offset (`world = world_origin + local`).
+    #[inline]
+    pub fn world_origin(&self) -> [f64; 3] {
+        self.world_origin
+    }
+
+    /// Sets the double-precision world origin offset without moving existing local transforms.
+    pub fn set_world_origin(&mut self, origin: [f64; 3]) {
+        self.world_origin = origin;
+    }
+
+    /// Converts a local single-precision scene position to double-precision world coordinates.
+    #[inline]
+    pub fn local_to_world_f64(&self, local: Vec3) -> [f64; 3] {
+        [
+            self.world_origin[0] + local.x as f64,
+            self.world_origin[1] + local.y as f64,
+            self.world_origin[2] + local.z as f64,
+        ]
+    }
+
+    /// Converts a double-precision world position into local single-precision scene coordinates.
+    #[inline]
+    pub fn world_to_local_f64(&self, world: [f64; 3]) -> Vec3 {
+        Vec3::new(
+            (world[0] - self.world_origin[0]) as f32,
+            (world[1] - self.world_origin[1]) as f32,
+            (world[2] - self.world_origin[2]) as f32,
+        )
+    }
+
+    /// Rebases the floating origin by `shift`: adds `shift` to `world_origin` (in `f64`), subtracts `shift` from
+    /// every root object's local position, shifts all ECS `InstanceBatch` world translations, and updates every
+    /// [`crate::components::WorldStreamer`]'s chunk bounds. Returns the updated double-precision world origin.
+    pub fn rebase_origin(&mut self, shift: Vec3) -> [f64; 3] {
+        if shift.x == 0.0 && shift.y == 0.0 && shift.z == 0.0 {
+            return self.world_origin;
+        }
+        self.world_origin[0] += shift.x as f64;
+        self.world_origin[1] += shift.y as f64;
+        self.world_origin[2] += shift.z as f64;
+        let roots = self.roots.clone();
+        for r in roots {
+            if self.is_alive(r) {
+                self.transform_mut(r).local_position -= shift;
+            }
+        }
+        if !self.instances.is_empty() {
+            for batch in &mut self.instances {
+                for m in &mut batch.matrices {
+                    m.m[3][0] -= shift.x;
+                    m.m[3][1] -= shift.y;
+                    m.m[3][2] -= shift.z;
+                }
+            }
+            self.instances_version = NEXT_INSTANCES_VERSION.fetch_add(1, Ordering::Relaxed);
+        }
+        let streamers = self.view::<crate::components::WorldStreamer>().to_vec();
+        for cid in streamers {
+            if let Some(ws) = self.get_as_mut::<crate::components::WorldStreamer>(cid) {
+                ws.shift_origin(shift);
+            }
+        }
+        self.world_origin
     }
 
     /// The instance batches to draw (see [`InstanceBatch`]).
@@ -1420,6 +1489,7 @@ impl Scene {
         self.namespace_next.clear();
         self.settings = SceneSettings::default();
         self.active_scene_handle = 0;
+        self.world_origin = [0.0; 3];
         for v in &mut self.column_versions {
             *v = v.wrapping_add(1).max(1);
         }

@@ -150,6 +150,29 @@ const SHADER_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
         | vk::PipelineStageFlags::COMPUTE_SHADER.as_raw(),
 );
 
+/// Pipeline stages legal on a compute-only queue family.
+const COMPUTE_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    vk::PipelineStageFlags::TOP_OF_PIPE.as_raw()
+        | vk::PipelineStageFlags::BOTTOM_OF_PIPE.as_raw()
+        | vk::PipelineStageFlags::COMPUTE_SHADER.as_raw()
+        | vk::PipelineStageFlags::TRANSFER.as_raw()
+        | vk::PipelineStageFlags::DRAW_INDIRECT.as_raw()
+        | vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw()
+        | vk::PipelineStageFlags::ALL_COMMANDS.as_raw(),
+);
+
+/// Access flags legal on a compute-only queue family.
+const COMPUTE_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(
+    vk::AccessFlags::SHADER_READ.as_raw()
+        | vk::AccessFlags::SHADER_WRITE.as_raw()
+        | vk::AccessFlags::UNIFORM_READ.as_raw()
+        | vk::AccessFlags::INDIRECT_COMMAND_READ.as_raw()
+        | vk::AccessFlags::TRANSFER_READ.as_raw()
+        | vk::AccessFlags::TRANSFER_WRITE.as_raw()
+        | vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR.as_raw()
+        | vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw(),
+);
+
 /// A BLAS can immediately feed a TLAS build, and the same list can immediately query the TLAS.
 /// Keep this dependency explicit: sync validation does not reliably track reads via device addresses.
 fn accel_build_dependency() -> (vk::PipelineStageFlags, vk::PipelineStageFlags, vk::MemoryBarrier<'static>) {
@@ -520,6 +543,16 @@ impl BindlessState {
     }
 }
 
+/// Dedicated async compute queue family state (timeline semaphore + per-family command pool recycling).
+struct ComputeQueue {
+    family: u32,
+    queue: Mutex<vk::Queue>,
+    timeline: vk::Semaphore,
+    signalled: AtomicU64,
+    in_flight: Mutex<Vec<(u64, Submitted)>>,
+    recycled_lists: Mutex<Vec<(vk::CommandPool, vk::CommandBuffer)>>,
+}
+
 /// The device's state shared with its lists and resources.
 struct Inner {
     entry: ash::Entry,
@@ -548,6 +581,8 @@ struct Inner {
     /// The last value a list was submitted with.
     signalled: AtomicU64,
     in_flight: Mutex<Vec<(u64, Submitted)>>,
+    /// Dedicated compute-only queue family, when exposed by the physical device.
+    compute: Option<ComputeQueue>,
     recycled: Mutex<Recycled>,
     /// Upload chunks made so far (not reused ones).
     upload_chunks: AtomicU64,
@@ -650,6 +685,72 @@ impl Inner {
         Ok(())
     }
 
+    fn wait_compute(&self, value: u64) -> Result<(), String> {
+        let Some(cq) = &self.compute else {
+            return self.wait(value);
+        };
+        // SAFETY: reading the semaphore's counter.
+        let done = unsafe { self.device.get_semaphore_counter_value(cq.timeline) }.unwrap_or(0);
+        if done < value {
+            let (semaphores, values) = ([cq.timeline], [value]);
+            let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+            // SAFETY: the semaphore lives as long as the device.
+            unsafe { check("compute fence wait", self.device.wait_semaphores(&info, u64::MAX))? };
+        }
+        self.retire_compute();
+        Ok(())
+    }
+
+    fn retire_compute(&self) {
+        let Some(cq) = &self.compute else { return };
+        // SAFETY: reading the semaphore's counter.
+        let done = unsafe { self.device.get_semaphore_counter_value(cq.timeline) }.unwrap_or(0);
+        let finished: Vec<Submitted> = {
+            let mut in_flight = cq.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let n = in_flight.iter().take_while(|(v, _)| *v <= done).count();
+            in_flight.drain(..n).map(|(_, s)| s).collect()
+        };
+        for s in finished {
+            {
+                let mut rec_lists = cq.recycled_lists.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: the GPU is done with the list, so its command pool can be reset or destroyed.
+                unsafe {
+                    if rec_lists.len() < RECYCLED_LISTS
+                        && self.device.reset_command_pool(s.pool, vk::CommandPoolResetFlags::empty()).is_ok()
+                    {
+                        rec_lists.push((s.pool, s.buffer));
+                    } else {
+                        self.device.destroy_command_pool(s.pool, None);
+                    }
+                }
+            }
+            let mut r = self.recycled.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: descriptor pools and uploads are finished on the GPU.
+            unsafe {
+                for pool in s.descriptors {
+                    if r.descriptors.len() < RECYCLED_POOLS
+                        && self.device.reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty()).is_ok()
+                    {
+                        r.descriptors.push(pool);
+                    } else {
+                        self.device.destroy_descriptor_pool(pool, None);
+                    }
+                }
+            }
+            for mut chunk in s.uploads {
+                if r.upload_bytes + chunk.size <= RECYCLED_UPLOAD {
+                    chunk.used = 0;
+                    r.upload_bytes += chunk.size;
+                    r.uploads.push(chunk);
+                } else {
+                    self.destroy_chunk(chunk);
+                }
+            }
+            drop(r);
+            drop(s._keep);
+        }
+    }
+
     /// Drops what the lists the GPU has finished used, and keeps their pools and upload memory for the next lists.
     fn retire(&self) {
         let done = self.completed();
@@ -712,7 +813,13 @@ impl Inner {
         host: bool,
         types: u32,
     ) -> Result<(vk::Buffer, Allocation), String> {
-        let info = vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let families = self.compute.as_ref().map(|c| [self.family, c.family]);
+        let mut info = vk::BufferCreateInfo::default().size(size).usage(usage);
+        if let Some(fams) = &families {
+            info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(fams);
+        } else {
+            info = info.sharing_mode(vk::SharingMode::EXCLUSIVE);
+        }
         // SAFETY: plain creation calls; on failure the buffer is destroyed before anything uses it.
         unsafe {
             let buffer = check("buffer", self.device.create_buffer(&info, None))?;
@@ -862,6 +969,13 @@ impl Drop for Inner {
             let _ = self.device.device_wait_idle();
             self.teardown.begin();
             self.retire();
+            self.retire_compute();
+            if let Some(cq) = self.compute.take() {
+                for (pool, _) in cq.recycled_lists.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    self.device.destroy_command_pool(pool, None);
+                }
+                self.device.destroy_semaphore(cq.timeline, None);
+            }
             if let Some(dgc) = self.dgc.take() {
                 dgc.destroy();
             }
@@ -925,6 +1039,7 @@ struct Adapter {
     physical: vk::PhysicalDevice,
     name: String,
     family: u32,
+    compute_family: Option<u32>,
     score: u32,
 }
 
@@ -963,6 +1078,16 @@ fn adapter(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Result<Ada
             .iter()
             .position(|f| f.queue_flags.contains(both))
             .ok_or_else(|| format!("{name} has no queue for graphics and compute"))?;
+        // Prefer a dedicated compute-only queue family for hardware async compute overlap.
+        let compute_family = families
+            .iter()
+            .enumerate()
+            .find(|(idx, f)| {
+                *idx != family
+                    && f.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                    && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+            })
+            .map(|(idx, _)| idx as u32);
         // Dozen is Vulkan over D3D12: the last resort.
         let score = match p.device_type {
             _ if name.starts_with("Microsoft Direct3D12") => 0,
@@ -971,6 +1096,6 @@ fn adapter(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Result<Ada
             vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
             _ => 1,
         };
-        Ok(Adapter { physical, name, family: family as u32, score })
+        Ok(Adapter { physical, name, family: family as u32, compute_family, score })
     }
 }

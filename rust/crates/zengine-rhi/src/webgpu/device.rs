@@ -876,6 +876,26 @@ impl Device {
         Ok(value)
     }
 
+    /// WebGPU has a single queue: falls back to a normal command list.
+    pub fn compute_command_list(&self) -> Result<CommandList, String> {
+        self.command_list()
+    }
+
+    /// WebGPU has a single queue: submits on the main queue.
+    pub fn submit_compute(&self, list: CommandList, _wait_direct: Option<u64>) -> Result<u64, String> {
+        self.submit(list)
+    }
+
+    /// Returns at once: a browser cannot wait for the GPU.
+    pub fn wait_compute(&self, _value: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// WebGPU exposes a single device queue without a separate async compute queue.
+    pub fn supports_async_compute(&self) -> bool {
+        false
+    }
+
     /// Returns at once: a browser cannot wait for the GPU ([`Device::reached`] says when it is done).
     pub fn wait(&self, _value: u64) -> Result<(), String> {
         Ok(())

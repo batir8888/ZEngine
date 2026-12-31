@@ -95,6 +95,12 @@ pub struct CommandList {
 }
 
 impl CommandList {
+    /// No-op on WebGPU (single queue).
+    pub fn wait_compute(&mut self, _value: u64) {}
+
+    /// No-op on WebGPU (single queue).
+    pub fn release_for_compute(&mut self, _v: &View) {}
+
     /// Closes the open render or compute pass: what follows is not a draw (or not a dispatch).
     pub(super) fn end_passes(&mut self) {
         // SAFETY: the passes are the list's own, open.

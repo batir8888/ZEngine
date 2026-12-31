@@ -1134,6 +1134,48 @@ impl AssetDatabase {
         }
     }
 
+    /// Current CPU RAM bytes held in `(mesh_cache, texture_cache)`.
+    pub fn cache_ram_bytes(&self) -> (usize, usize) {
+        (self.mesh_cache_bytes, self.texture_cache_bytes)
+    }
+
+    /// Evicts cached CPU meshes, textures, materials, prefabs and sub-assets belonging to `paths` (project-relative
+    /// paths such as `"Assets/Levels/L1/Rock.obj"` or GUID strings). Returns the number of paths that had entries
+    /// invalidated.
+    pub fn evict_asset_paths(&mut self, paths: &[String]) -> usize {
+        if paths.is_empty() {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        for raw in paths {
+            let norm = raw.replace('\\', "/");
+            let norm = norm.trim_start_matches('/');
+            if norm.is_empty() {
+                continue;
+            }
+            let guid = self.find_by_path(norm).map(|r| r.guid.to_string());
+            let before =
+                (self.mesh_cache.len(), self.texture_cache.len(), self.material_cache.len(), self.prefab_cache.len());
+            if let Some(g) = guid.as_deref() {
+                self.invalidate_asset_entries(g, Some(norm));
+            } else {
+                self.invalidate_asset_entries(norm, Some(norm));
+            }
+            self.prefab_cache.remove(norm);
+            let after =
+                (self.mesh_cache.len(), self.texture_cache.len(), self.material_cache.len(), self.prefab_cache.len());
+            if after != before || guid.is_some() {
+                evicted += 1;
+            }
+        }
+        if evicted > 0 {
+            self.drop_shader_variants();
+            self.resolved_prefab_cache.clear();
+            self.cache_generation += 1;
+        }
+        evicted
+    }
+
     /// Drops every cached import of an asset and its sub-assets (`"<guid>#..."`).
     pub fn invalidate_asset(&mut self, guid: &str) {
         let path = self.path_from_ref(guid);

@@ -1493,6 +1493,27 @@ impl Physics2DWorld {
         self.imp.is_some()
     }
 
+    /// Shifts every 2D rigidbody and interpolation history by `-shift` after a floating-origin rebase.
+    pub fn rebase_origin(&mut self, scene: &Scene, shift: Vec2) {
+        let Some(imp) = &mut self.imp else { return };
+        if shift.x == 0.0 && shift.y == 0.0 {
+            return;
+        }
+        let d = v(shift);
+        for (&go, br) in imp.bodies.iter_mut() {
+            let body = &mut imp.world.bodies[br.handle];
+            let mut p = *body.position();
+            p.translation -= d;
+            body.set_position(p, false);
+            br.prev_pos = br.prev_pos - shift;
+            br.curr_pos = br.curr_pos - shift;
+            br.written_pos = br.written_pos - shift;
+            if scene.is_alive(go) {
+                br.seen_version = scene.transform(go).version();
+            }
+        }
+    }
+
     pub fn set_gravity(&mut self, g: Vec2) {
         self.gravity = g;
         if let Some(imp) = &mut self.imp {

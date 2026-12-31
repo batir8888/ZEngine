@@ -22,11 +22,17 @@ pub struct CommandList {
     pub(super) pipeline: Option<ID3D12PipelineState>,
     /// The pipeline set is a compute pipeline: bindings go to dispatches.
     pub(super) compute: bool,
+    /// True when recording onto a `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (forbids pixel-shader resource states).
+    pub(super) compute_queue: bool,
+    /// Optional async-compute fence value that the direct queue must wait on before executing this list.
+    pub(super) wait_compute_fence: Option<u64>,
     pub(super) topology: D3D_PRIMITIVE_TOPOLOGY,
     /// Vertex buffer strides of the graphics pipeline.
     pub(super) strides: SmallVec<[u32; 8]>,
     /// Only publish graph initialization once this list actually enters the direct queue.
     pub(super) graph_inits: Vec<Arc<AtomicBool>>,
+    /// See [`Submitted::ring_start`].
+    pub(super) ring_start: u64,
     /// See [`Submitted::ring_end`].
     pub(super) ring_end: u64,
     /// The last texture table of draws and of dispatches, to reuse it.
@@ -54,6 +60,26 @@ pub struct CommandList {
 }
 
 impl CommandList {
+    #[inline]
+    fn shader_read_state(&self) -> D3D12_RESOURCE_STATES {
+        if self.compute_queue { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } else { SHADER_READ }
+    }
+
+    /// Defers execution of this direct-queue command list on the GPU until async compute reaches `value`.
+    pub fn wait_compute(&mut self, value: u64) {
+        if value > 0 && self.inner.compute.is_some() {
+            self.wait_compute_fence = Some(self.wait_compute_fence.map_or(value, |prev| prev.max(value)));
+        }
+    }
+
+    /// Transitions `v` into `COMMON` on the direct queue before an async compute list writes or transitions it
+    /// (compute command lists cannot transition out of `PIXEL_SHADER_RESOURCE`).
+    pub fn release_for_compute(&mut self, v: &View) {
+        if !self.compute_queue {
+            self.transition(v, D3D12_RESOURCE_STATE_COMMON);
+        }
+    }
+
     /// Emits all batched resource barriers in one `ResourceBarrier` call.
     #[inline]
     pub(super) fn flush_barriers(&mut self) {
@@ -79,7 +105,9 @@ impl CommandList {
         layers: Range<u32>,
         to: D3D12_RESOURCE_STATES,
     ) {
-        if to == SHADER_READ && tex.all_shader_read.load(Ordering::Acquire) {
+        if (to == SHADER_READ || to == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            && tex.all_shader_read.load(Ordering::Acquire)
+        {
             self.retain_texture(tex);
             return;
         }
@@ -89,8 +117,10 @@ impl CommandList {
             && (tex.desc.dimension == Dimension::D3 || layers.len() as u32 == tex.desc.layers);
         let (m0, m1, l0, l1) = (mips.start, mips.end, layers.start, layers.end);
         let mut pushed = false;
+        let compute_read = self.compute_queue && to == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let already_readable = |from: D3D12_RESOURCE_STATES| compute_read && from == SHADER_READ;
         if whole && states.iter().all(|&s| s == states[0]) {
-            if states[0] != to {
+            if states[0] != to && !already_readable(states[0]) {
                 if self.pending_barrier_keys.contains(&tex_key) {
                     self.flush_barriers();
                 }
@@ -103,12 +133,17 @@ impl CommandList {
                 states.iter_mut().for_each(|s| *s = to);
                 pushed = true;
             }
-            tex.all_shader_read.store(to == SHADER_READ, Ordering::Release);
+            if !already_readable(states[0]) {
+                tex.all_shader_read.store(to == SHADER_READ, Ordering::Release);
+            }
         } else {
             let per_plane = states.len() as u32;
             for layer in layers {
                 for mip in mips.clone() {
                     let sub = tex.subresource(mip, layer);
+                    if already_readable(states[sub as usize]) {
+                        continue;
+                    }
                     let from = std::mem::replace(&mut states[sub as usize], to);
                     if from != to {
                         if !pushed && self.pending_barrier_keys.contains(&tex_key) {
@@ -126,7 +161,7 @@ impl CommandList {
                     }
                 }
             }
-            let all_read = to == SHADER_READ && states.iter().all(|&s| s == SHADER_READ);
+            let all_read = states.iter().all(|&s| s == SHADER_READ);
             tex.all_shader_read.store(all_read, Ordering::Release);
         }
         drop(states);
@@ -149,7 +184,8 @@ impl CommandList {
 
     /// Transitions `v` to shader-read state and keeps its texture and bindless slot alive until GPU completion.
     pub fn use_texture(&mut self, v: &View) {
-        self.transition(v, SHADER_READ);
+        let read_state = self.shader_read_state();
+        self.transition(v, read_state);
         if v.bindless_slot.load(Ordering::Acquire) != u32::MAX
             && let Some(slot) = v.bindless_guard.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned()
             && !self.resources.bindless_slots.last().is_some_and(|s| Arc::ptr_eq(s, &slot))
@@ -310,16 +346,17 @@ impl CommandList {
     /// Registers `t0..` of the next draws or dispatches: textures and buffers moved to the shader-read state.
     pub fn set_resources(&mut self, binds: &[Bind]) -> Result<(), String> {
         assert!(binds.len() as u32 <= SRV_SLOTS, "{} resources", binds.len());
+        let read_state = self.shader_read_state();
         let mut key: SmallVec<[[u64; 4]; 64]> = SmallVec::with_capacity(binds.len());
         for b in binds {
             key.push(match *b {
                 Bind::None => [0; 4],
                 Bind::Texture(v) => {
-                    self.transition(v, SHADER_READ);
+                    self.transition(v, read_state);
                     [v.srv.as_ref().expect("a sampled texture").handle.ptr as u64, 0, 0, 0]
                 }
                 Bind::Buffer(buf, r) => {
-                    self.transition_buffer(buf, SHADER_READ);
+                    self.transition_buffer(buf, read_state);
                     [buf.key() as u64, r.offset, r.size, r.stride as u64 + 1]
                 }
                 Bind::Accel(a) => {
@@ -403,7 +440,8 @@ impl CommandList {
         storage: bool,
     ) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, String> {
         let count = if self.inner.full_tables { slots } else { binds.len().max(1) as u32 };
-        let (start, ring_end) = self.inner.ring_alloc(count)?;
+        let (start, ring_start, ring_end) = self.inner.ring_alloc(count)?;
+        self.ring_start = self.ring_start.min(ring_start);
         self.ring_end = ring_end;
         let i = &self.inner;
         let null = if storage { i.null_uav.handle } else { i.null_srv.handle };

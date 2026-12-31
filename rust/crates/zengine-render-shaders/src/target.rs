@@ -60,6 +60,7 @@ pub struct RenderTarget {
     pub fast_taa: Option<Box<dyn std::any::Any + Send + Sync>>,
     pub gi_history: Option<GiHistory>,
     pub restir: Option<Box<dyn std::any::Any + Send + Sync>>,
+    pub rt_reflections: Option<Box<dyn std::any::Any + Send + Sync>>,
     pub exposure: Option<ExposureHistory>,
     /// The same on the engine's own backends: the views' state of the backend that draws into the target.
     pub occlusion_own: Option<Box<dyn std::any::Any + Send + Sync>>,
@@ -92,6 +93,7 @@ impl RenderTarget {
             fast_taa: None,
             gi_history: None,
             restir: None,
+            rt_reflections: None,
             exposure: None,
             occlusion_own: None,
         }

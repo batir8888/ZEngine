@@ -45,7 +45,8 @@ use zengine_gi_data::SkyImage;
 
 use items::{ListOrders, ViewItems, lap};
 use resources::{Morphs, OwnLightmapMesh, OwnLightmaps, OwnPose, sky_texture};
-use shadows::{DrawnCascade, ShadowContext, ShadowMap};
+pub(super) use shadows::ShadowMap;
+use shadows::{DrawnCascade, ShadowContext};
 
 /// Lazy `[earlydepthstencil]` (`ZENGINE_EARLY_Z=1`) built-in mesh programs for `Equal-Z` after `ZPrepass` (G-8.2).
 struct EarlyZSet {
@@ -161,6 +162,9 @@ pub(super) struct ScenePass<B: RenderBackend> {
     material_cache: resources::MaterialCache<B>,
     cascades: Option<ShadowMap<B>>,
     local: Option<ShadowMap<B>>,
+    vsm: Option<super::vsm::VsmGpu<B>>,
+    vsm_dummy: B::Buffer,
+    vsm_dummy_init: bool,
     /// The lights that had local shadow slices, per GI view, and the light each slice held.
     holders: FastMap<u64, FastSet<ObjectId>>,
     slices: [Option<ObjectId>; LOCAL_SHADOW_SLICES],
@@ -221,7 +225,8 @@ impl<B: RenderBackend> ScenePass<B> {
         let cascades =
             self.cascades.as_ref().map_or(0, |m| (m.size as u64) * (m.size as u64) * 4 * m.layers.len() as u64);
         let local = self.local.as_ref().map_or(0, |m| (m.size as u64) * (m.size as u64) * 4 * m.layers.len() as u64);
-        cascades.saturating_add(local)
+        let vsm = self.vsm.as_ref().map_or(0, |v| v.memory_bytes());
+        cascades.saturating_add(local).saturating_add(vsm)
     }
 
     pub(super) fn new(device: &B::Device) -> Result<ScenePass<B>, String> {
@@ -302,6 +307,9 @@ impl<B: RenderBackend> ScenePass<B> {
             material_cache: resources::MaterialCache::default(),
             cascades: None,
             local: None,
+            vsm: None,
+            vsm_dummy: device.create_buffer(4, BufferUsage::READ)?,
+            vsm_dummy_init: false,
             holders: FastMap::default(),
             slices: [None; LOCAL_SHADOW_SLICES],
             drawn_slices: [Default::default(); LOCAL_SHADOW_SLICES],
@@ -899,8 +907,26 @@ impl<B: RenderBackend> State<B> {
         let shadows = vp.shadows && vp.config.shadows_enabled && !crate::program::no_shadow_maps();
         let do_shadow =
             shadows && lights.first().is_some_and(|l| l.light_type == 0 && l.shadows) && scene_bounds.is_valid();
-        let cascades =
-            if do_shadow { frame::cascades(vp, lights[0].dir.normalize(), &scene_bounds, &mut f) } else { Vec::new() };
+        static SHADOW_MODE: std::sync::OnceLock<Option<crate::ShadowMode>> = std::sync::OnceLock::new();
+        let shadow_mode = SHADOW_MODE
+            .get_or_init(|| std::env::var("ZENGINE_SHADOW_MODE").ok().as_deref().map(crate::ShadowMode::from_name))
+            .unwrap_or(vp.config.shadow_mode);
+        let use_vsm = do_shadow && shadow_mode == crate::ShadowMode::Virtual && !no_compute;
+        let cascades = if do_shadow && !use_vsm {
+            frame::cascades(vp, lights[0].dir.normalize(), &scene_bounds, &mut f)
+        } else {
+            Vec::new()
+        };
+        if use_vsm {
+            let pages = vp.config.vsm_physical_pages.clamp(64, 1024);
+            if pass.vsm.as_ref().is_none_or(|v| v.cache.pool_size() != pages) {
+                pass.vsm = Some(super::vsm::VsmGpu::new(device, pages)?);
+            }
+        }
+        if !pass.vsm_dummy_init {
+            list.write_buffer(&pass.vsm_dummy, 0, &[0u8; 4])?;
+            pass.vsm_dummy_init = true;
+        }
         let local_vp = &mut pass.local_vp;
         local_vp.clear();
         let mut slice_count = 0;
@@ -1026,6 +1052,15 @@ impl<B: RenderBackend> State<B> {
         if let Some(e) = probe_gpu.failed {
             return Err(e);
         }
+        static ASYNC_COMPUTE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let async_compute_req = ASYNC_COMPUTE
+            .get_or_init(|| {
+                std::env::var("ZENGINE_ASYNC_COMPUTE")
+                    .ok()
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
+            })
+            .unwrap_or(vp.config.async_compute);
+        let mut async_probe_fence: Option<u64> = None;
         let probes = match baked {
             Some(baked) => Some(baked),
             // The cascades are compute kernels.
@@ -1033,7 +1068,28 @@ impl<B: RenderBackend> State<B> {
             None => {
                 let auto_sky = pass.auto_sky.as_ref();
                 let (cascades, all) = (&mut pass.probes, &all_lights);
-                cascades.update(device, &mut list, timers, draw_list, auto_sky, db, world, vp, all, &mut f)?
+                let run_async = async_compute_req
+                    && device.supports_async_compute()
+                    && !capture.capturing
+                    && vp.auto_lighting
+                    && vp.scene_lighting
+                    && vp.gi_view != 0;
+                if run_async {
+                    cascades.release_for_compute(&mut list, world.scene_uid, vp.gi_view);
+                    let f_pre = match textures.take_pending() {
+                        Some(tex_list) => device.submit_many(vec![tex_list, list])?,
+                        None => device.submit(list)?,
+                    };
+                    let mut c_list = device.compute_command_list()?;
+                    let p =
+                        cascades.update(device, &mut c_list, None, draw_list, auto_sky, db, world, vp, all, &mut f)?;
+                    let c_fence = device.submit_compute(c_list, Some(f_pre))?;
+                    async_probe_fence = Some(c_fence);
+                    list = device.command_list()?;
+                    p
+                } else {
+                    cascades.update(device, &mut list, Some(timers), draw_list, auto_sky, db, world, vp, all, &mut f)?
+                }
             }
         };
 
@@ -1194,6 +1250,11 @@ impl<B: RenderBackend> State<B> {
             slice_count,
             pass.cascades.as_ref(),
             pass.local.as_ref(),
+            if use_vsm {
+                pass.vsm.as_mut().map(|v| (v, vp, lights[0].dir.normalize(), &scene_bounds, &mut f))
+            } else {
+                None
+            },
             &mut drawn_slices,
             &mut drawn_cascades,
             &mut pass.shadow_frame,
@@ -1241,6 +1302,19 @@ impl<B: RenderBackend> State<B> {
         }
 
         // ---- main pass targets, occlusion culling, runs
+        if let Some(c_fence) = async_probe_fence {
+            // If shadow work was recorded on the direct queue, submit it now without waiting on async compute so
+            // shadow rasterization overlaps with DDGI probe raytracing on the GPU; the main pass list waits on
+            // `c_fence` before reading the updated 3D probe textures.
+            if !cascades.is_empty() || slice_count > 0 {
+                match textures.take_pending() {
+                    Some(tex_list) => device.submit_many(vec![tex_list, list])?,
+                    None => device.submit(list)?,
+                };
+                list = device.command_list()?;
+            }
+            list.wait_compute(c_fence);
+        }
         let cells = if grid {
             let words: &[u8] = bytemuck::cast_slice(&pass.grid.words);
             if pass.cells.as_ref().is_none_or(|c| c.size() < words.len() as u64) {
@@ -1282,14 +1356,24 @@ impl<B: RenderBackend> State<B> {
             .unwrap_or(vp.config.near_gi)
             == crate::NearGi::RtxHigh
             && !crate::renderer::passes_off::is_off("ssrtgi");
+        static REFLECTIONS: std::sync::OnceLock<Option<crate::ReflectionMode>> = std::sync::OnceLock::new();
+        let rtx_refl = REFLECTIONS
+            .get_or_init(|| std::env::var("ZENGINE_REFLECTIONS").ok().as_deref().map(crate::ReflectionMode::from_name))
+            .unwrap_or(vp.config.reflections)
+            == crate::ReflectionMode::RayTraced
+            && !crate::renderer::passes_off::is_off("ssr");
         let gi_on = vp.post.enabled && post_on && shaded && (vp.post.ssrtgi || rtx);
+        let refl_on = vp.post.enabled && post_on && shaded && (vp.post.ssr || rtx_refl);
         if !gi_on || !rtx {
             rt.restir = None;
         }
-        // Screen-space lighting (SSAO, SSR, contact shadows) only needs the 2-target HDR + G-buffer path (G-8.1);
+        if !refl_on || !rtx_refl {
+            rt.rt_reflections = None;
+        }
+        // Screen-space lighting (SSAO, SSR/RT reflections, contact shadows) only needs the 2-target HDR + G-buffer path (G-8.1);
         // the 4-target GI layout (adding gi_indirect + gi_diffuse) is only allocated for near GI.
         let gbuf_on =
-            vp.post.enabled && post_on && shaded && (gi_on || vp.post.ssao || vp.post.ssr || vp.post.contact_shadows);
+            vp.post.enabled && post_on && shaded && (gi_on || vp.post.ssao || refl_on || vp.post.contact_shadows);
         // Deferred lighting writes an HDR storage image even on a camera with no post effects or AA.
         if post_on && post.is_none() {
             *post = Some(super::post::PostPass::new(device)?);
@@ -1331,7 +1415,16 @@ impl<B: RenderBackend> State<B> {
         if !vp.keep_depth {
             list.clear_depth(&depth, 0.0, 0);
         }
-        let cascade_map = pass.cascades.as_ref().filter(|_| do_shadow).map(|m| &m.array);
+        let cascade_map = if use_vsm {
+            pass.vsm.as_ref().map(|v| &v.pool.array)
+        } else {
+            pass.cascades.as_ref().filter(|_| do_shadow).map(|m| &m.array)
+        };
+        let vsm_table = if use_vsm {
+            pass.vsm.as_ref().map(|v| v.table_bind())
+        } else {
+            Some((&pass.vsm_dummy, BufferRange { offset: 0, size: 4, stride: 4 }))
+        };
         let local_map = pass.local.as_ref().filter(|_| slice_count > 0).map(|m| &m.array);
         let sky = sky.as_ref().map(|v| v.as_own::<B>().ok_or("a texture of another renderer")).transpose()?;
         let (single, inst, lit, skinned) = if gi_on {
@@ -1402,6 +1495,7 @@ impl<B: RenderBackend> State<B> {
             probes: probes.as_deref(),
             cascades: cascade_map,
             local: local_map,
+            vsm_table,
             cells: cells.as_ref().map(|(buffer, range)| (*buffer, *range)),
             materials: pass.material_table.as_ref().zip(material_range),
             scene_depth: None,
@@ -1669,17 +1763,30 @@ impl<B: RenderBackend> State<B> {
         let mut after_post_target = cam_target_srgb;
         // ---- post-processing, temporal resolve, anti-aliasing and submit
         let mut keep_post = true;
-        let rays = if gi_on && rtx && vp.auto_lighting && vp.scene_lighting && world.settings.lighting_data.is_empty() {
+        let rays = if ((gi_on && rtx) || (refl_on && rtx_refl))
+            && vp.auto_lighting
+            && vp.scene_lighting
+            && world.settings.lighting_data.is_empty()
+        {
             pass.probes.ray_scene(world.scene_uid, vp.gi_view)
         } else {
             None
         };
+        let gi_rays = if gi_on && rtx { rays.as_ref() } else { None };
+        let refl_rays = if refl_on && rtx_refl { rays.as_ref() } else { None };
         if vp.post.enabled {
             // What the view asks for, not what this frame ran: a frame debugger stop before this event turns them off.
             let lit = draw_mode == DrawMode::Shaded;
             let names = || {
-                let names = frame::post_effect_names(&vp.post, lit, lit && (vp.post.ssrtgi || rtx), vp.post.ssr);
-                if rays.is_some() { names.replace("SSRTGI", "ReSTIR GI") } else { names }
+                let mut names =
+                    frame::post_effect_names(&vp.post, lit, lit && (vp.post.ssrtgi || rtx), vp.post.ssr || rtx_refl);
+                if gi_rays.is_some() {
+                    names = names.replace("SSRTGI", "ReSTIR GI");
+                }
+                if refl_rays.is_some() {
+                    names = names.replace("SSR", "RT Reflections");
+                }
+                names
             };
             let index = capture.next_index();
             keep_post = capture.record(|| crate::capture::post_event(&names()));
@@ -1698,7 +1805,7 @@ impl<B: RenderBackend> State<B> {
         if keep_post && let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
             let gi_indirect = gi_targets.as_ref().map(|[indirect, _]| indirect.as_ref());
             let gi = gi_targets.as_ref().map(|[indirect, diffuse]| super::post::GiInputs::<B> {
-                rays,
+                rays: gi_rays,
                 indirect: indirect.as_ref(),
                 diffuse: diffuse.as_ref(),
                 frame: &f,
@@ -1757,6 +1864,8 @@ impl<B: RenderBackend> State<B> {
                     gbuffer.as_deref(),
                     gi_indirect,
                     gi.as_ref(),
+                    rtx_refl,
+                    refl_rays,
                     primary_dir,
                     Some(history),
                     timers,
@@ -1834,6 +1943,8 @@ impl<B: RenderBackend> State<B> {
                     gbuffer.as_deref(),
                     gi_indirect,
                     gi.as_ref(),
+                    rtx_refl,
+                    refl_rays,
                     primary_dir,
                     None,
                     timers,

@@ -906,6 +906,7 @@ fn world_streamer_hysteresis_budget_and_round_trip() {
         extents: Vec3::new(5.0, 5.0, 5.0),
         load_distance: 50.0,
         unload_distance: 80.0,
+        ..Default::default()
     });
     ws.add_chunk(StreamingChunk {
         name: "Mid".into(),
@@ -914,6 +915,7 @@ fn world_streamer_hysteresis_budget_and_round_trip() {
         extents: Vec3::new(5.0, 5.0, 5.0),
         load_distance: 50.0,
         unload_distance: 80.0,
+        ..Default::default()
     });
 
     // Budget = 1: loads closest chunk first ("Near"), then "Mid" on the next tick.
@@ -936,6 +938,85 @@ fn world_streamer_hysteresis_budget_and_round_trip() {
     assert_eq!(loaded.chunks[0].scene_path, "Assets/Scenes/Near.scene");
     assert_eq!(loaded.chunks[1].unload_distance, 80.0);
     assert_eq!(loaded.loaded_count(), 0);
+}
+
+#[test]
+fn world_streamer_partition_bounds_hlod_swap_and_floating_origin() {
+    register_builtin_components();
+    let mut ws = WorldStreamer::default();
+    ws.origin_shift_threshold = 2000.0;
+    ws.async_loading = true;
+    let added = ws.partition_bounds(
+        zengine_math::Aabb { min: Vec3::new(0.0, -10.0, 0.0), max: Vec3::new(200.0, 30.0, 200.0) },
+        100.0,
+        60.0,
+        80.0,
+        250.0,
+        "Assets/World",
+    );
+    assert_eq!(added, 4, "200x200 partitioned by 100m cell should yield 2x2=4 chunks");
+    assert_eq!(ws.chunks[0].name, "chunk_0_0");
+    assert_eq!(ws.chunks[0].scene_path, "Assets/World/chunk_0_0.scene");
+    assert_eq!(ws.chunks[0].hlod_scene_path, "Assets/World/chunk_0_0_hlod.scene");
+    assert_eq!(ws.chunks[0].center, Vec3::new(50.0, 10.0, 50.0));
+    assert_eq!(ws.chunks[0].extents, Vec3::new(50.0, 20.0, 50.0));
+
+    // Round-trip serialization preserves HLOD, async_loading, and origin_shift_threshold.
+    let saved = write(&ws);
+    let mut restored = WorldStreamer::default();
+    read(&mut restored, &saved);
+    assert_eq!(restored.origin_shift_threshold, 2000.0);
+    assert!(restored.async_loading);
+    assert_eq!(restored.chunks.len(), 4);
+    assert_eq!(restored.chunks[0].hlod_scene_path, "Assets/World/chunk_0_0_hlod.scene");
+
+    // Verify synchronous HLOD state machine: far -> HLOD -> detail (HLOD unloads) -> HLOD -> far.
+    let mut sw = WorldStreamer::default();
+    sw.max_loads_per_tick = 4;
+    sw.max_unloads_per_tick = 4;
+    sw.add_chunk(StreamingChunk {
+        name: "Tile".into(),
+        scene_path: "Assets/World/tile.scene".into(),
+        center: Vec3::ZERO,
+        extents: Vec3::new(10.0, 10.0, 10.0),
+        load_distance: 50.0,
+        unload_distance: 80.0,
+        hlod_scene_path: "Assets/World/tile_hlod.scene".into(),
+        hlod_load_distance: 200.0,
+        hlod_unload_distance: 240.0,
+    });
+
+    // Beyond HLOD range (dist=300): nothing loads.
+    assert!(sw.step(Vec3::new(310.0, 0.0, 0.0)).is_empty());
+    // Inside HLOD range (dist=150): HLOD proxy loads, detail stays unloaded.
+    assert_eq!(sw.step(Vec3::new(160.0, 0.0, 0.0)), vec![ChunkOp::LoadHlod(0)]);
+    assert!(!sw.is_loaded(0) && sw.is_hlod_loaded(0));
+    // Approaching detail range (dist=30): detail loads and HLOD proxy unloads in the same step (zero duplicates).
+    let enter_ops = sw.step(Vec3::new(40.0, 0.0, 0.0));
+    assert!(enter_ops.contains(&ChunkOp::Load(0)) && enter_ops.contains(&ChunkOp::UnloadHlod(0)));
+    assert!(sw.is_loaded(0) && !sw.is_hlod_loaded(0));
+    // Leaving detail range into HLOD ring (dist=120): detail unloads and HLOD swaps back in.
+    let exit_ops = sw.step(Vec3::new(130.0, 0.0, 0.0));
+    assert!(exit_ops.contains(&ChunkOp::Unload(0)) && exit_ops.contains(&ChunkOp::LoadHlod(0)));
+    assert!(!sw.is_loaded(0) && sw.is_hlod_loaded(0));
+    // Leaving HLOD range (dist=260): HLOD unloads.
+    assert_eq!(sw.step(Vec3::new(270.0, 0.0, 0.0)), vec![ChunkOp::UnloadHlod(0)]);
+    assert!(!sw.is_loaded(0) && !sw.is_hlod_loaded(0));
+
+    // Scene floating origin: rebase 50 times across 100 km and verify double-precision round-trip.
+    let mut scene = crate::Scene::new();
+    let obj = scene.create("Landmark", None);
+    scene.transform_mut(obj).local_position = Vec3::new(100_000.25, 12.5, -50_000.75);
+    let st_go = scene.create("Streamer", None);
+    scene.add(st_go, sw);
+    for _ in 0..50 {
+        scene.rebase_origin(Vec3::new(2000.0, 0.0, -1000.0));
+    }
+    assert_eq!(scene.world_origin(), [100_000.0, 0.0, -50_000.0]);
+    let local = scene.transform(obj).local_position;
+    assert!((local.x - 0.25).abs() < 1e-4 && (local.y - 12.5).abs() < 1e-4 && (local.z + 0.75).abs() < 1e-4);
+    let world = scene.local_to_world_f64(local);
+    assert!((world[0] - 100_000.25).abs() < 1e-4 && (world[2] + 50_000.75).abs() < 1e-4);
 }
 
 #[test]

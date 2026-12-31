@@ -113,6 +113,24 @@ impl Device {
             )?;
             let fence: ID3D12Fence = check("fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
             let event = check("fence event", CreateEventW(None, false, false, PCWSTR::null()))?;
+            let compute = (|| -> Option<ComputeQueue> {
+                let cq: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let cf: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                let ce = CreateEventW(None, false, false, PCWSTR::null()).ok()?;
+                Some(ComputeQueue {
+                    queue: cq,
+                    fence: cf,
+                    signalled: AtomicU64::new(0),
+                    event: ce,
+                    in_flight: Mutex::new(Vec::new()),
+                    recycled: Mutex::new(Vec::new()),
+                })
+            })();
             let info = if debug { device.cast::<ID3D12InfoQueue>().ok() } else { None };
             if let Some(q) = &info {
                 // Targets are cleared to any colour (camera backgrounds), so a clear value fixed at creation would
@@ -251,6 +269,8 @@ impl Device {
                 signalled: AtomicU64::new(0),
                 event,
                 in_flight: Mutex::new(Vec::new()),
+                compute,
+                retired_ring_max: AtomicU64::new(0),
                 recycled: Mutex::new(Recycled::default()),
                 upload_chunks: AtomicU64::new(0),
                 accel_pool: Arc::default(),
@@ -1003,9 +1023,12 @@ impl Device {
                 resources,
                 pipeline: None,
                 compute: false,
+                compute_queue: false,
+                wait_compute_fence: None,
                 topology: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                 strides: SmallVec::new(),
                 graph_inits: Vec::new(),
+                ring_start: u64::MAX,
                 ring_end: 0,
                 last_srvs: [SmallVec::new(), SmallVec::new()],
                 last_uavs: [SmallVec::new(), SmallVec::new()],
@@ -1021,14 +1044,113 @@ impl Device {
         }
     }
 
+    /// A dedicated compute-queue command list for [`Device::submit_compute`]; falls back to a direct list if unavailable.
+    pub fn compute_command_list(&self) -> Result<CommandList, String> {
+        let i = &self.inner;
+        let Some(cq) = &i.compute else {
+            return self.command_list();
+        };
+        let reused = cq.recycled.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        // SAFETY: plain creation calls; the root signature and heaps outlive the list (the device waits for its lists).
+        // Compute command lists never invoke graphics root signature or input-assembler state calls.
+        unsafe {
+            let (allocator, list, resources) = match reused {
+                Some(Submitted { allocator, list, resources, .. }) => {
+                    check("resetting a compute command allocator", allocator.Reset())?;
+                    check("resetting a compute command list", list.Reset(&allocator, None))?;
+                    (allocator, list, resources)
+                }
+                None => {
+                    let allocator: ID3D12CommandAllocator = check(
+                        "compute command allocator",
+                        i.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE),
+                    )?;
+                    let list = check(
+                        "compute command list",
+                        i.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None),
+                    )?;
+                    (allocator, list, ListResources::default())
+                }
+            };
+            list.SetDescriptorHeaps(&[Some(i.ring.heap.clone()), Some(i.samplers.gpu.clone())]);
+            list.SetComputeRootSignature(&i.root);
+            Ok(CommandList {
+                inner: i.clone(),
+                allocator,
+                list,
+                resources,
+                pipeline: None,
+                compute: true,
+                compute_queue: true,
+                wait_compute_fence: None,
+                topology: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                strides: SmallVec::new(),
+                graph_inits: Vec::new(),
+                ring_start: u64::MAX,
+                ring_end: 0,
+                last_srvs: [SmallVec::new(), SmallVec::new()],
+                last_uavs: [SmallVec::new(), SmallVec::new()],
+                last_samplers: [(0, [0; SAMPLER_SLOTS as usize]); 2],
+                vertex_dirty: false,
+                last_index: None,
+                last_stencil: 0,
+                pending_barrier_keys: SmallVec::new(),
+                storage: [false; 2],
+                bound_uavs: [SmallVec::new(), SmallVec::new()],
+                uav_dirty: SmallVec::new(),
+            })
+        }
+    }
+
+    /// Closes `list` and queues it on the dedicated async compute queue, optionally waiting on direct-queue fence `wait_direct`.
+    pub fn submit_compute(&self, mut list: CommandList, wait_direct: Option<u64>) -> Result<u64, String> {
+        let i = &self.inner;
+        let Some(cq) = &i.compute else {
+            return self.submit(list);
+        };
+        if !list.compute_queue {
+            return self.submit(list);
+        }
+        i.retire();
+        list.flush_barriers();
+        // SAFETY: resources stay alive in `cq.in_flight` until `cq.fence` reaches `value`.
+        let value = unsafe {
+            check("closing a compute command list", list.list.Close())?;
+            if let Some(dval) = wait_direct.filter(|&v| v > 0) {
+                check("compute queue wait", cq.queue.Wait(&i.fence, dval))?;
+            }
+            let lists = [Some(check("compute command list", list.list.cast::<ID3D12CommandList>())?)];
+            cq.queue.ExecuteCommandLists(&lists);
+            let value = cq.signalled.fetch_add(1, Ordering::SeqCst) + 1;
+            check("compute signal", cq.queue.Signal(&cq.fence, value))?;
+            value
+        };
+        let submitted = Submitted::from(list);
+        let ahead = {
+            let mut in_flight = cq.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            in_flight.push((value, submitted));
+            in_flight.len().checked_sub(MAX_IN_FLIGHT + 1).map(|n| in_flight[n].0)
+        };
+        if let Some(oldest) = ahead {
+            i.wait_compute(oldest)?;
+        }
+        Ok(value)
+    }
+
     /// Closes `list` and queues it; the returned fence value is reached when the GPU is done with it.
     pub fn submit(&self, mut list: CommandList) -> Result<u64, String> {
+        debug_assert!(!list.compute_queue, "submit a compute_command_list via submit_compute");
         let i = &self.inner;
         i.retire();
         list.flush_barriers();
         // SAFETY: what the list uses stays alive in `in_flight` until the fence passes the value signalled after it.
         unsafe {
             check("closing a command list", list.list.Close())?;
+            if let Some(cval) = list.wait_compute_fence
+                && let Some(cq) = &i.compute
+            {
+                check("direct queue wait compute", i.queue.Wait(&cq.fence, cval))?;
+            }
             let lists = [Some(check("command list", list.list.cast::<ID3D12CommandList>())?)];
             i.queue.ExecuteCommandLists(&lists);
             for ready in &list.graph_inits {
@@ -1091,6 +1213,12 @@ impl Device {
                 check("closing a command list", list.list.Close())?;
                 raw.push(Some(check("command list", list.list.cast::<ID3D12CommandList>())?));
             }
+            let wait_c = lists.iter().filter_map(|l| l.wait_compute_fence).max();
+            if let Some(cval) = wait_c
+                && let Some(cq) = &i.compute
+            {
+                check("direct queue wait compute", i.queue.Wait(&cq.fence, cval))?;
+            }
             i.queue.ExecuteCommandLists(&raw);
             for ready in lists.iter().flat_map(|l| &l.graph_inits) {
                 ready.store(true, Ordering::Release);
@@ -1113,6 +1241,16 @@ impl Device {
     /// Waits until the GPU has reached fence `value`.
     pub fn wait(&self, value: u64) -> Result<(), String> {
         self.inner.wait(value)
+    }
+
+    /// Waits until the async compute queue has reached fence `value`.
+    pub fn wait_compute(&self, value: u64) -> Result<(), String> {
+        self.inner.wait_compute(value)
+    }
+
+    /// Whether the device has a dedicated async compute queue.
+    pub fn supports_async_compute(&self) -> bool {
+        self.inner.compute.is_some()
     }
 
     /// The GPU's time per frame is not measured on this backend (WebGPU measures it for dynamic resolution).
@@ -1141,9 +1279,13 @@ impl Device {
         self.inner.accel_pool.made.load(Ordering::Relaxed)
     }
 
-    /// Waits for everything submitted.
+    /// Waits for everything submitted across direct and async compute queues.
     pub fn wait_idle(&self) -> Result<(), String> {
-        self.inner.wait(self.inner.signalled.load(Ordering::SeqCst))
+        self.inner.wait(self.inner.signalled.load(Ordering::SeqCst))?;
+        if let Some(cq) = &self.inner.compute {
+            self.inner.wait_compute(cq.signalled.load(Ordering::SeqCst))?;
+        }
+        Ok(())
     }
 
     /// Whether compute kernels can trace rays (ray queries, DXR 1.1): what [`CommandList::build_blas`] and

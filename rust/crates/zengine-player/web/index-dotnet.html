@@ -113,13 +113,14 @@
     });
   }
 
-  // Reads game.pak as it downloads and hands each file to `put(path, bytes)`, so the package is never held whole.
-  async function loadPak(url, onProgress, put) {
-    const response = await cachedFetch(url, async () => {
-      const r = await fetch(versioned(url));
-      if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
-      return r;
-    });
+  // Separate hash-addressed cache for incremental multi-bundle delivery (`content-manifest.json`): unchanged bundles
+  // keep their SHA-256 key across builds and skip re-downloading.
+  const bundleStore = (globalThis.caches ? caches.open(`zengine-bundles ${new URL('.', location.href).pathname}`) : Promise.reject(new Error('no Cache API')))
+    .catch(() => null);
+  const USE_MANIFEST = '{{CONTENT_MANIFEST}}' === '1' || new URLSearchParams(location.search).has('bundles');
+
+  // Reads a ZENGPAK2 Response stream and hands each file to `put(path, bytes)`, so the package is never held whole.
+  async function readPakResponse(response, url, onProgress, put) {
     // A compressed transfer reports the compressed length: the progress is then approximate.
     const total = Number(response.headers.get('Content-Length')) || 0;
     const reader = response.body.getReader();
@@ -173,10 +174,82 @@
     await Promise.all(inflating);
   }
 
-  // Writes `data` to /game/`file` in the runtime's file system.
+  // Reads game.pak as it downloads and hands each file to `put(path, bytes)`, so the package is never held whole.
+  async function loadPak(url, onProgress, put) {
+    const response = await cachedFetch(url, async () => {
+      const r = await fetch(versioned(url));
+      if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+      return r;
+    });
+    await readPakResponse(response, url, onProgress, put);
+  }
+
+  // Fetches one content bundle by its content SHA-256, verifying size and digest before storing in Cache API.
+  async function fetchBundle(entry) {
+    const cache = await bundleStore;
+    const url = `${entry.file}?h=${entry.sha256}`;
+    const key = new URL(url, location.href).href;
+    const hit = cache && await cache.match(key).catch(() => undefined);
+    if (hit) return hit;
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`${entry.file}: HTTP ${r.status}`);
+    const bytes = await r.arrayBuffer();
+    if (entry.size && bytes.byteLength !== entry.size) {
+      throw new Error(`${entry.file}: truncated (${bytes.byteLength} != ${entry.size})`);
+    }
+    if (globalThis.crypto?.subtle && entry.sha256) {
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      const hex = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+      if (hex !== entry.sha256.toLowerCase()) {
+        throw new Error(`${entry.file}: SHA-256 mismatch`);
+      }
+    }
+    const verified = new Response(bytes, { headers: { 'Content-Length': String(bytes.byteLength) } });
+    if (cache) cache.put(key, verified.clone()).catch(() => {});
+    return verified;
+  }
+
+  // Loads either a multi-bundle `content-manifest.json` (hash-cached per bundle) or falls back to single `game.pak`.
+  async function loadGameContent(onProgress, put) {
+    let manifest = null;
+    if (USE_MANIFEST) {
+      try {
+        const res = await fetch(versioned('content-manifest.json'));
+        if (res.ok) {
+          const doc = await res.json();
+          if (doc?.format === 'zengine.contentManifest' && Array.isArray(doc.bundles) && doc.bundles.length > 0) {
+            manifest = doc;
+          }
+        }
+      } catch {}
+    }
+    if (!manifest) return loadPak('game.pak', onProgress, put);
+    const ordered = [...manifest.bundles].sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
+    const totalBytes = ordered.reduce((acc, b) => acc + (b.size || 1), 0) || 1;
+    let doneBytes = 0;
+    for (const entry of ordered) {
+      const weight = entry.size || 1;
+      const response = await fetchBundle(entry);
+      await readPakResponse(response, entry.file, (f) => {
+        onProgress(Math.min((doneBytes + f * weight) / totalBytes, 1));
+      }, put);
+      doneBytes += weight;
+      onProgress(Math.min(doneBytes / totalBytes, 1));
+    }
+    const cache = await bundleStore;
+    if (cache) {
+      const keep = new Set(ordered.map((b) => new URL(`${b.file}?h=${b.sha256}`, location.href).href));
+      for (const req of await cache.keys().catch(() => [])) {
+        if (!keep.has(req.url)) await cache.delete(req).catch(() => {});
+      }
+    }
+  }
+
+  // Writes `data` to /game/`file` in the runtime's file system (overwriting earlier lower-priority bundle layers).
   function writeGameFile(Module, file, data) {
     const slash = file.lastIndexOf('/');
     const parent = Module.FS_createPath('/', 'game/' + (slash < 0 ? '' : file.substring(0, slash)), true, true);
+    try { Module.FS_unlink('/game/' + file); } catch {}
     Module.FS_createDataFile(parent, file.substring(slash + 1), data, true, true, true);
   }
 
@@ -319,7 +392,7 @@
     let module = null;
     const early = [];
     const put = (file, data) => (module ? writeGameFile(module, file, data) : early.push([file, data]));
-    const pak = loadPak('game.pak', (f) => { fill.style.width = `${Math.round(f * 100)}%`; }, put);
+    const pak = loadGameContent((f) => { fill.style.width = `${Math.round(f * 100)}%`; }, put);
     pak.catch(() => {}); // awaited below, after the runtime is up
     const device = await openWebGpu();
     if (!device && !document.createElement('canvas').getContext('webgl2')) {

@@ -546,3 +546,91 @@ pub(super) fn write_tar_gz(out_dir: &Path, rels: &BTreeSet<String>, executables:
     gz.finish().map_err(|e| e.to_string())?;
     Ok(archive)
 }
+
+/// Packs named asset groups into individual `ZENGPAK2` bundles under `<out_dir>/bundles/<id>.pak` incrementally
+/// and writes `<out_dir>/content-manifest.json` with SHA-256 hashes, sizes, priorities, dependencies and asset lists.
+///
+/// Unchanged bundles reuse their already-compressed bytes verbatim (preserving identical SHA-256 digests across
+/// builds), enabling incremental delta patches via [`zengine_assets::bundles::ContentManifest::diff`].
+pub fn pack_content_bundles(
+    groups: &BTreeMap<String, BTreeMap<String, PathBuf>>,
+    dependencies: &BTreeMap<String, Vec<String>>,
+    priorities: &BTreeMap<String, i32>,
+    out_dir: &Path,
+    build_id: &str,
+    stamp_dir: Option<&Path>,
+) -> Result<zengine_assets::bundles::ContentManifest, String> {
+    use zengine_assets::bundles::{BundleEntry, CONTENT_MANIFEST_FILE, ContentManifest};
+
+    let bundles_dir = out_dir.join("bundles");
+    std::fs::create_dir_all(&bundles_dir).map_err(|e| format!("{}: {e}", bundles_dir.display()))?;
+
+    let mut manifest = ContentManifest::new(build_id);
+    for (id, entries) in groups {
+        let rel_file = format!("bundles/{id}.pak");
+        let pak_path = out_dir.join(&rel_file);
+        let stamp_path = stamp_dir.map(|d| d.join(format!("{id}.stamps.json")));
+        let res = write_pak_incremental(entries, &pak_path, stamp_path.as_deref())?;
+        let sha256 =
+            zengine_core::hash::sha256_file_hex(&pak_path).map_err(|e| format!("{}: {e}", pak_path.display()))?;
+        let mut assets: Vec<String> = entries.keys().filter(|k| !k.ends_with(".meta")).cloned().collect();
+        assets.sort();
+        manifest.bundles.push(BundleEntry {
+            id: id.clone(),
+            file: rel_file,
+            sha256,
+            size: res.pak_size,
+            priority: priorities.get(id).copied().unwrap_or(0),
+            dependencies: dependencies.get(id).cloned().unwrap_or_default(),
+            assets,
+        });
+    }
+
+    manifest.write_to_file(&out_dir.join(CONTENT_MANIFEST_FILE))?;
+    Ok(manifest)
+}
+
+#[cfg(test)]
+mod bundle_pack_tests {
+    use super::*;
+    use zengine_assets::bundles::{CONTENT_MANIFEST_FILE, ContentManifest};
+
+    #[test]
+    fn pack_content_bundles_keeps_unchanged_bundle_hashes_stable_for_delta_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let out_v1 = dir.path().join("out_v1");
+        let out_v2 = dir.path().join("out_v2");
+        let stamps = dir.path().join("stamps");
+        std::fs::create_dir_all(&src).unwrap();
+
+        let base_file = src.join("hero.obj");
+        let l1_file = src.join("l1.scene");
+        let l2_file = src.join("l2.scene");
+        std::fs::write(&base_file, b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        std::fs::write(&l1_file, b"{\"name\":\"Level1\",\"objects\":[]}").unwrap();
+        std::fs::write(&l2_file, b"{\"name\":\"Level2\",\"objects\":[]}").unwrap();
+
+        let mut groups: BTreeMap<String, BTreeMap<String, PathBuf>> = BTreeMap::new();
+        groups.insert("base".into(), BTreeMap::from([("Assets/Hero.obj".into(), base_file.clone())]));
+        groups.insert("level1".into(), BTreeMap::from([("Assets/Scenes/L1.scene".into(), l1_file.clone())]));
+        groups.insert("level2".into(), BTreeMap::from([("Assets/Scenes/L2.scene".into(), l2_file.clone())]));
+
+        let deps = BTreeMap::from([("level1".into(), vec!["base".into()]), ("level2".into(), vec!["base".into()])]);
+        let prio = BTreeMap::from([("base".into(), 0), ("level1".into(), 10), ("level2".into(), 10)]);
+
+        let m1 = pack_content_bundles(&groups, &deps, &prio, &out_v1, "v1", Some(&stamps)).unwrap();
+        assert!(out_v1.join(CONTENT_MANIFEST_FILE).is_file());
+        assert_eq!(m1.bundles.len(), 3);
+
+        // Modify ONLY level2 and repack into out_v2 (simulating a game update touching one level).
+        std::fs::write(&l2_file, b"{\"name\":\"Level2_Updated\",\"objects\":[{\"id\":1}]}").unwrap();
+        let m2 = pack_content_bundles(&groups, &deps, &prio, &out_v2, "v2", None).unwrap();
+
+        let plan = ContentManifest::diff(Some(&m1), &m2);
+        assert_eq!(plan.unchanged, vec!["base", "level1"]);
+        assert_eq!(plan.download.len(), 1);
+        assert_eq!(plan.download[0].id, "level2");
+        assert!(plan.remove.is_empty());
+    }
+}

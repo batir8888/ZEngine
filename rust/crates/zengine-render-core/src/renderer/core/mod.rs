@@ -15,6 +15,7 @@ use super::*;
 use crate::rhi::{self, Address, Bind, Filter, Format, Program, SamplerDesc, TextureDesc, Usage, ViewDesc};
 use zengine_gi_data::rt::{ProbeStats, RtObject};
 
+pub(super) mod cluster_dag;
 pub(super) mod command_buffer;
 mod compute;
 mod custom;
@@ -31,10 +32,12 @@ pub(super) mod radiance_cascades;
 mod raytracing;
 mod reflection_probes;
 pub(super) mod restir;
+pub(super) mod rt_reflections;
 mod scene;
 mod temporal;
 mod timers;
 mod virtual_textures;
+pub(super) mod vsm;
 
 /// The backend's view of a view of the renderer (None: one of another backend's renderer).
 trait OwnViews {

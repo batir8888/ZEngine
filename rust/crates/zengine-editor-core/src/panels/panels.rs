@@ -984,6 +984,12 @@ impl EditorApp {
                 }
             });
         }
+        ui::begin_field("Virtual Geometry (Cluster LOD)");
+        ui::checkbox("##rp_vgeom", &mut doc.config.virtual_geometry);
+        if doc.config.virtual_geometry {
+            ui::begin_field("Cluster Error (px)");
+            ui::slider_float("##rp_verr", &mut doc.config.cluster_lod_error_px, 0.25, 8.0);
+        }
         ui::begin_field("Auto Lighting");
         ui::checkbox("##rpauto", &mut doc.auto_lighting);
         ui::begin_field("Near GI");
@@ -995,6 +1001,17 @@ impl EditorApp {
             }
             ui::end_combo();
         }
+        ui::begin_field("Reflections");
+        if ui::begin_combo("##rprefl", doc.config.reflections.name()) {
+            for mode in [zengine_render::ReflectionMode::ScreenSpace, zengine_render::ReflectionMode::RayTraced] {
+                if ui::selectable(mode.name(), doc.config.reflections == mode) {
+                    doc.config.reflections = mode;
+                }
+            }
+            ui::end_combo();
+        }
+        ui::begin_field("Async Compute (GI Overlap)");
+        ui::checkbox("##rpasyncc", &mut doc.config.async_compute);
 
         ui::separator_text("Passes");
         ui::begin_field("Shadows");
@@ -1011,6 +1028,22 @@ impl EditorApp {
         ui::checkbox("##rp_pp", &mut doc.config.post_processing_enabled);
 
         ui::separator_text("Shadows");
+        ui::begin_field("Shadow Mode");
+        if ui::begin_combo("##rp_smode", doc.config.shadow_mode.name()) {
+            for mode in [zengine_render::ShadowMode::Cascaded, zengine_render::ShadowMode::Virtual] {
+                if ui::selectable(mode.name(), doc.config.shadow_mode == mode) {
+                    doc.config.shadow_mode = mode;
+                }
+            }
+            ui::end_combo();
+        }
+        if doc.config.shadow_mode == zengine_render::ShadowMode::Virtual {
+            ui::begin_field("VSM Physical Pages");
+            let mut pages = doc.config.vsm_physical_pages as i32;
+            if ui::slider_int("##rp_vsmp", &mut pages, 64, 1024) {
+                doc.config.vsm_physical_pages = pages as u32;
+            }
+        }
         ui::begin_field("Cascades");
         ui::slider_int("##rp_casc", &mut doc.shadow_cascades, 1, 4);
         ui::begin_field("Distance");

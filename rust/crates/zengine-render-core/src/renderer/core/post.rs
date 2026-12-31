@@ -101,7 +101,7 @@ impl<B: RenderBackend> Default for PostTextures<B> {
 /// What screen-space global illumination takes from the scene pass: its two targets, the frame's constants and the
 /// light probes of the frame (bent normals turn their light).
 pub(super) struct GiInputs<'a, B: RenderBackend> {
-    pub(super) rays: Option<restir::RayScene<'a, B>>,
+    pub(super) rays: Option<&'a restir::RayScene<'a, B>>,
     pub(super) indirect: &'a B::View,
     pub(super) diffuse: &'a B::View,
     pub(super) frame: &'a FrameCb,
@@ -144,6 +144,7 @@ pub(super) struct PostPass<B: RenderBackend> {
     gi_spatial: Program,
     gi_resolve: Program,
     restir: std::sync::OnceLock<Option<restir::Kernels<B>>>,
+    rt_reflections: std::sync::OnceLock<Option<rt_reflections::Kernels<B>>>,
     /// s2: linear, clamped.
     sampler: B::Sampler,
     pub(super) textures: PostTextures<B>,
@@ -289,6 +290,7 @@ impl<B: RenderBackend> PostPass<B> {
             gi_spatial: Program { outputs: 2, ..program("PSGiSpatial")? },
             gi_resolve: program("PSGiResolve")?,
             restir: Default::default(),
+            rt_reflections: Default::default(),
             sampler: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
             textures: PostTextures::default(),
             time: 0.0,
@@ -470,6 +472,8 @@ impl<B: RenderBackend> PostPass<B> {
         gbuffer: Option<&B::View>,
         indirect: Option<&B::View>,
         gi: Option<&GiInputs<'_, B>>,
+        rtx_refl: bool,
+        refl_rays: Option<&restir::RayScene<'_, B>>,
         primary_dir: [f32; 4],
         motion: Option<&temporal::History<B>>,
         timers: &mut timers::Timers<B>,
@@ -484,7 +488,7 @@ impl<B: RenderBackend> PostPass<B> {
         }
         let temporal = motion.is_some();
         let hardware = gi
-            .and_then(|g| g.rays.as_ref())
+            .and_then(|g| g.rays)
             .and_then(|r| self.restir.get_or_init(|| restir::Kernels::new(device)).as_ref().map(|k| (r, k)));
         if hardware.is_none() {
             rt.restir = None;
@@ -551,9 +555,25 @@ impl<B: RenderBackend> PostPass<B> {
             }
             None => None,
         };
-        // Screen-space reflections + roughness-aware bilateral blur (keeps chrome sharp and softens rough surfaces).
-        let ssr = match gbuffer.filter(|_| vp.post.ssr) {
-            Some(g) => {
+        // Hardware ray-traced reflections when requested and supported, with automatic fallback to SSR + bilateral blur.
+        let hw_refl = if rtx_refl {
+            refl_rays.and_then(|r| {
+                self.rt_reflections.get_or_init(|| rt_reflections::Kernels::new(device)).as_ref().map(|k| (r, k))
+            })
+        } else {
+            None
+        };
+        if hw_refl.is_none() {
+            rt.rt_reflections = None;
+        }
+        let (ssr, ssr_full_res) = match (gbuffer, hw_refl) {
+            (Some(g), Some((rays, kernels))) => {
+                let span = timers.begin(list, "GPU.Post.RtReflections");
+                let image = kernels.draw(list, device, rt, vp, hdr, g, rays, motion)?;
+                timers.end(list, span);
+                (Some(image), true)
+            }
+            (Some(g), None) if vp.post.ssr || rtx_refl => {
                 let div = if vp.post.ssr_half { 2 } else { 1 };
                 let (sw, sh) = ((rt.width / div).max(1), (rt.height / div).max(1));
                 let a = ensure::<B>(device, &mut t.ssr, sw, sh)?;
@@ -583,9 +603,9 @@ impl<B: RenderBackend> PostPass<B> {
                     &cv,
                     &[Some(&b), None, Some(&depth), None, None, Some(g)],
                 )?;
-                Some(a)
+                (Some(a), false)
             }
-            None => None,
+            _ => (None, false),
         };
         let use_contact = vp.post.contact_shadows && primary_dir[3] > 0.5;
         let Some(g) = gbuffer else {
@@ -598,6 +618,9 @@ impl<B: RenderBackend> PostPass<B> {
         let mut c =
             frame::post_constants(vp, rt, (false, ao.is_some(), false), (0.0, 0.0, 0.0, 0.0), time, ssr.is_some());
         set_proj(&mut c);
+        if ssr_full_res {
+            c.v[39] = 0.0;
+        }
         c.gi[3] = f32::from(u8::from(indirect.is_some()));
         c.p17 = primary_dir;
         let srcs = [Some(hdr), indirect, Some(&*depth), ao.as_deref(), Some(g), ssr.as_deref()];

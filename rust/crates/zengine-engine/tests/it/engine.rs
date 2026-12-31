@@ -605,6 +605,7 @@ fn world_streamer_loads_and_unloads_chunk_scenes_by_distance() {
             extents: Vec3::new(5.0, 5.0, 5.0),
             load_distance: 30.0,
             unload_distance: 50.0,
+            ..Default::default()
         });
         ws.add_chunk(StreamingChunk {
             name: "B".into(),
@@ -613,6 +614,7 @@ fn world_streamer_loads_and_unloads_chunk_scenes_by_distance() {
             extents: Vec3::new(5.0, 5.0, 5.0),
             load_distance: 30.0,
             unload_distance: 50.0,
+            ..Default::default()
         });
         s.add(st_go, ws);
         cam
@@ -652,6 +654,180 @@ fn world_streamer_loads_and_unloads_chunk_scenes_by_distance() {
         assert!(s.find_by_name("ChunkBObj").is_some(), "ChunkB should load when near");
     }
 
+    e.exit_play();
+}
+
+#[test]
+fn world_streamer_hlod_swap_and_async_chunk_streaming() {
+    use zengine_scene::components::{Camera, StreamingChunk, WorldStreamer};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = project(tmp.path(), "EngineHlodAsync");
+    let e = engine(&root);
+
+    e.new_scene("Detail");
+    e.scene().borrow_mut().create("DetailBuilding", None);
+    assert!(e.save_scene("Assets/Scenes/TileDetail.scene"));
+
+    e.new_scene("Hlod");
+    e.scene().borrow_mut().create("HlodProxy", None);
+    assert!(e.save_scene("Assets/Scenes/TileHlod.scene"));
+
+    e.new_scene("Main");
+    let cam_go = {
+        let mut s = e.scene().borrow_mut();
+        let cam = s.create("Main Camera", None);
+        s.add(cam, Camera::default());
+        s.set_position(cam, Vec3::new(150.0, 0.0, 0.0));
+        let st_go = s.create("Streamer", None);
+        let mut ws = WorldStreamer::default();
+        ws.max_loads_per_tick = 2;
+        ws.max_unloads_per_tick = 2;
+        ws.async_loading = true;
+        ws.add_chunk(StreamingChunk {
+            name: "Tile0".into(),
+            scene_path: "Assets/Scenes/TileDetail.scene".into(),
+            center: Vec3::ZERO,
+            extents: Vec3::new(10.0, 10.0, 10.0),
+            load_distance: 40.0,
+            unload_distance: 60.0,
+            hlod_scene_path: "Assets/Scenes/TileHlod.scene".into(),
+            hlod_load_distance: 200.0,
+            hlod_unload_distance: 240.0,
+        });
+        s.add(st_go, ws);
+        cam
+    };
+    assert!(e.save_scene("Assets/Scenes/Main.scene"));
+    assert!(e.enter_play());
+
+    let poll_until_idle = |eng: &Engine| {
+        for _ in 0..200 {
+            eng.tick(1.0 / 60.0);
+            if eng.pending_async_chunk_count() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(eng.pending_async_chunk_count(), 0, "async chunk load timed out");
+    };
+
+    // At x=150 (dist=140): HLOD proxy streams in asynchronously, detail stays unloaded.
+    poll_until_idle(&e);
+    {
+        let s = e.scene().borrow();
+        assert!(s.find_by_name("HlodProxy").is_some(), "HLOD proxy should load at mid distance");
+        assert!(s.find_by_name("DetailBuilding").is_none(), "detail chunk should stay unloaded at mid distance");
+    }
+
+    // Move close (x=20, dist=10): detail streams in asynchronously and swaps out HLOD on commit (never duplicates).
+    e.scene().borrow_mut().set_position(cam_go, Vec3::new(20.0, 0.0, 0.0));
+    e.scene().borrow_mut().update_world_matrices();
+    poll_until_idle(&e);
+    {
+        let s = e.scene().borrow();
+        assert!(s.find_by_name("DetailBuilding").is_some(), "detail chunk should load up close");
+        assert!(s.find_by_name("HlodProxy").is_none(), "HLOD proxy must unload once detail commits");
+    }
+
+    // Move back to mid distance (x=150): detail unloads and HLOD swaps back in.
+    e.scene().borrow_mut().set_position(cam_go, Vec3::new(150.0, 0.0, 0.0));
+    e.scene().borrow_mut().update_world_matrices();
+    poll_until_idle(&e);
+    {
+        let s = e.scene().borrow();
+        assert!(s.find_by_name("DetailBuilding").is_none(), "detail chunk should unload at mid distance");
+        assert!(s.find_by_name("HlodProxy").is_some(), "HLOD proxy should swap back in at mid distance");
+    }
+
+    // Move beyond HLOD range (x=300): both unloaded.
+    e.scene().borrow_mut().set_position(cam_go, Vec3::new(300.0, 0.0, 0.0));
+    e.scene().borrow_mut().update_world_matrices();
+    poll_until_idle(&e);
+    {
+        let s = e.scene().borrow();
+        assert!(s.find_by_name("DetailBuilding").is_none());
+        assert!(s.find_by_name("HlodProxy").is_none());
+    }
+    e.exit_play();
+}
+
+#[test]
+fn floating_origin_rebases_at_100km_preserving_precision_and_physics_velocity() {
+    use zengine_scene::components::{BoxCollider, Camera, Rigidbody, StreamingChunk, WorldStreamer};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = project(tmp.path(), "EngineFloatingOrigin");
+    let e = engine(&root);
+
+    // Save a distant chunk authored at world x = 100_000.0.
+    e.new_scene("FarChunk");
+    {
+        let mut s = e.scene().borrow_mut();
+        let beacon = s.create("FarBeacon", None);
+        s.transform_mut(beacon).local_position = Vec3::new(100_000.25, 2.0, 0.0);
+    }
+    assert!(e.save_scene("Assets/Scenes/FarChunk.scene"));
+
+    e.new_scene("World");
+    let (cam_go, body_go) = {
+        let mut s = e.scene().borrow_mut();
+        let cam = s.create("Main Camera", None);
+        s.add(cam, Camera::default());
+        let body = s.create("Ship", None);
+        s.transform_mut(body).local_position = Vec3::new(10.0, 5.0, 0.0);
+        s.add(body, Rigidbody { use_gravity: false, ..Default::default() });
+        s.add(body, BoxCollider::default());
+        let st_go = s.create("Streamer", None);
+        let mut ws = WorldStreamer::default();
+        ws.origin_shift_threshold = 2000.0;
+        ws.add_chunk(StreamingChunk {
+            name: "Far".into(),
+            scene_path: "Assets/Scenes/FarChunk.scene".into(),
+            center: Vec3::new(100_000.0, 0.0, 0.0),
+            extents: Vec3::new(50.0, 50.0, 50.0),
+            load_distance: 200.0,
+            unload_distance: 300.0,
+            ..Default::default()
+        });
+        s.add(st_go, ws);
+        (cam, body)
+    };
+    assert!(e.save_scene("Assets/Scenes/World.scene"));
+    assert!(e.enter_play());
+
+    // Give the dynamic rigidbody forward velocity before rebasing.
+    e.physics().borrow_mut().set_velocity(body_go, Vec3::new(25.0, 0.0, 0.0));
+    e.tick(1.0 / 60.0);
+
+    // Traverse 100 km in 40 hops of 2500 m (> 2000 m origin_shift_threshold).
+    for _ in 0..40 {
+        {
+            let mut s = e.scene().borrow_mut();
+            let cur = s.transform(cam_go).local_position;
+            s.transform_mut(cam_go).local_position = cur + Vec3::new(2500.0, 0.0, 0.0);
+            s.update_world_matrices();
+        }
+        e.tick(1.0 / 60.0);
+    }
+
+    let (origin, cam_local, beacon_local, vel) = {
+        let s = e.scene().borrow();
+        let origin = s.world_origin();
+        let cam_local = s.transform(cam_go).local_position;
+        let beacon_go = s.find_by_name("FarBeacon").expect("FarChunk should stream in at 100 km");
+        let beacon_local = s.transform(beacon_go).local_position;
+        let vel = e.physics().borrow().velocity(body_go).unwrap_or(Vec3::ZERO);
+        (origin, cam_local, beacon_local, vel)
+    };
+    assert!((origin[0] - 100_000.0).abs() < 1e-3, "world_origin.x should reach 100_000, got {origin:?}");
+    assert!(cam_local.length() < 1e-3, "rebased camera should stay near local zero, got {cam_local:?}");
+    assert!(
+        (beacon_local.x - 0.25).abs() < 1e-3 && (beacon_local.y - 2.0).abs() < 1e-3,
+        "streamed chunk at 100 km must be shifted into local space with sub-mm precision, got {beacon_local:?}"
+    );
+    assert!(
+        (vel.x - 25.0).abs() < 1.0,
+        "dynamic rigidbody velocity must be preserved across 40 floating-origin rebases, got {vel:?}"
+    );
     e.exit_play();
 }
 

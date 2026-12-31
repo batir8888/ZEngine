@@ -11,14 +11,14 @@ use crate::renderer::world::RenderWorld;
 use crate::rhi::{self, BufferRange};
 
 /// A depth array the shadow passes draw into a layer at a time and the main pass samples whole.
-pub(super) struct ShadowMap<B: RenderBackend> {
-    pub(super) layers: Vec<B::View>,
-    pub(super) array: B::View,
+pub(in super::super) struct ShadowMap<B: RenderBackend> {
+    pub(in super::super) layers: Vec<B::View>,
+    pub(in super::super) array: B::View,
     pub(super) size: u32,
 }
 
 impl<B: RenderBackend> ShadowMap<B> {
-    pub(super) fn new(device: &B::Device, size: u32, layers: usize) -> Result<ShadowMap<B>, String> {
+    pub(in super::super) fn new(device: &B::Device, size: u32, layers: usize) -> Result<ShadowMap<B>, String> {
         let mut desc = TextureDesc::d2(size, size, Format::Depth32Float, Usage::DEPTH | Usage::SAMPLED);
         desc.layers = layers as u32;
         let texture = device.create_texture(&desc)?;
@@ -857,6 +857,7 @@ pub(super) fn record_shadow_passes<B: RenderBackend>(
     slice_count: usize,
     cascade_map: Option<&ShadowMap<B>>,
     local_map: Option<&ShadowMap<B>>,
+    vsm_req: Option<(&mut super::super::vsm::VsmGpu<B>, &ViewParams<'_>, Vec3, &Aabb, &mut crate::cb::FrameCb)>,
     drawn_slices: &mut [crate::renderer::LocalSlice; LOCAL_SHADOW_SLICES],
     drawn_cascades: &mut [DrawnCascade; SHADOW_CASCADES],
     shadow_frame: &mut u64,
@@ -871,8 +872,9 @@ pub(super) fn record_shadow_passes<B: RenderBackend>(
     let mut stage = shadows_start;
     // Casters with their shaders' ShadowCaster passes, and those whose shaders cast nothing.
     let ShadowScratch { casters: spare, data: scratch, record } = scratch;
-    let mut casters = (!cascades_vp.is_empty() || slice_count > 0)
+    let mut casters = (!cascades_vp.is_empty() || vsm_req.is_some() || slice_count > 0)
         .then(|| spare.take().unwrap_or_else(|| Casters { plain: Vec::new(), cut: Vec::new(), own: Vec::new() }));
+    let mut class_changed = false;
     if let Some(set) = &mut casters {
         scratch.no_shadow.clear();
         let mut context = custom::Context {
@@ -935,6 +937,7 @@ pub(super) fn record_shadow_passes<B: RenderBackend>(
             drawn_cascades.fill(Default::default());
         }
         if capture.capturing || scratch.class != scratch.last_class {
+            class_changed = true;
             drawn_cascades.fill(Default::default());
         }
         std::mem::swap(&mut scratch.last_class, &mut scratch.class);
@@ -1023,7 +1026,31 @@ pub(super) fn record_shadow_passes<B: RenderBackend>(
             }
         }
     }
-    let views = cascades_vp.iter().enumerate().filter(|(c, _)| !cascade_kept[*c]).map(|(c, m)| {
+    let mut vsm_dirty = Vec::new();
+    let vsm_pool: Option<&ShadowMap<B>> = if let Some((vsm, vp, sun_dir, scene_bounds, frame_cb)) = vsm_req {
+        let has_custom_or_cutout = casters.as_ref().is_some_and(|c| !c.own.is_empty() || !c.cut.is_empty());
+        let bias = (shadows_cx.shadow_depth_bias, shadows_cx.shadow_slope_bias_milli);
+        let plan = vsm.cache.plan(
+            vp,
+            sun_dir,
+            scene_bounds,
+            world.scene_uid,
+            draw_list.version(),
+            draw_list.structure(),
+            bias,
+            dynamic_bounds,
+            has_custom_or_cutout,
+            capture.capturing || class_changed,
+            |ver, frustum| draw_list.changed_in_frustum(ver, frustum),
+            frame_cb,
+        );
+        vsm.upload_table(list)?;
+        vsm_dirty = plan.dirty;
+        Some(&vsm.pool)
+    } else {
+        None
+    };
+    let csm_views = cascades_vp.iter().enumerate().filter(|(c, _)| !cascade_kept[*c]).map(|(c, m)| {
         // Cull sub-2.5-texel casters in far cascades (c >= 1): invisible under PCF/PCSS while cutting shadow tris/draws.
         let min_size = if c == 0 {
             0.0
@@ -1031,13 +1058,23 @@ pub(super) fn record_shadow_passes<B: RenderBackend>(
             let sx = (m.m[0][0] * m.m[0][0] + m.m[1][0] * m.m[1][0] + m.m[2][0] * m.m[2][0]).sqrt();
             if sx > 1e-6 { (2.0 / (sx * shadows_cx.shadow_size.max(64) as f32)) * 2.5 } else { 0.0 }
         };
-        (m, &cascade_map.expect("made").layers[c], None, min_size, Some(c))
+        (m, &cascade_map.expect("made").layers[c], None, min_size, Some(c), false)
+    });
+    let vsm_views = vsm_dirty.iter().map(|d| {
+        (
+            &d.view_proj,
+            &vsm_pool.expect("vsm pool").layers[d.physical_slice as usize],
+            None,
+            d.min_caster_size,
+            Some(d.clipmap),
+            true,
+        )
     });
     let local_views = local_vp.iter().enumerate().filter(|(s, _)| !kept[*s]).filter_map(|(s, (m, light))| {
         let l = &lights[(*light)?];
-        Some((m, &local_map.expect("made").layers[s], Some((l.pos, l.range)), 0.0, None))
+        Some((m, &local_map.expect("made").layers[s], Some((l.pos, l.range)), 0.0, None, false))
     });
-    let views: SmallVec<[_; 4]> = views.chain(local_views).collect();
+    let views: SmallVec<[_; 8]> = csm_views.chain(vsm_views).chain(local_views).collect();
     lap("CPU.Shadows.Signatures", &mut stage);
     if let Some(casters) = casters.as_ref().filter(|_| !views.is_empty()) {
         let lists = casters.lists(&mut scratch.own_geometry);
@@ -1070,7 +1107,7 @@ pub(super) fn record_shadow_passes<B: RenderBackend>(
                     crate::capture::shadow_event(name, &r.mesh.name, triangles, vertices)
                 })
             };
-            for (&(m, _, reach, min_size, _), slot) in views.iter().zip(seen_slots) {
+            for (&(m, _, reach, min_size, _, _), slot) in views.iter().zip(seen_slots) {
                 let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
                 seen_casters_into(
                     &lists,
@@ -1089,7 +1126,7 @@ pub(super) fn record_shadow_passes<B: RenderBackend>(
         } else {
             // Which casters each map sees is most of the CPU's part of drawing it: on the workers, every map at
             // once (Meshes5k has 52 maps a frame: 4 cascades and 8 point lights' cubes).
-            let at = views.iter().map(|&(m, _, reach, min_size, _)| (*m, reach, min_size)).collect::<Vec<_>>();
+            let at = views.iter().map(|&(m, _, reach, min_size, _, _)| (*m, reach, min_size)).collect::<Vec<_>>();
             zengine_platform::JobSystem::get().parallel_for(at.len(), |i| {
                 SHADOW_VISIBLE.with_borrow_mut(|visible| {
                     let (m, reach, min_size) = &at[i];
@@ -1113,18 +1150,29 @@ pub(super) fn record_shadow_passes<B: RenderBackend>(
     }
     lap("CPU.Shadows.Seen", &mut stage);
     const CASCADE_TIMERS: [&str; 4] = ["GPU.Shadows.C0", "GPU.Shadows.C1", "GPU.Shadows.C2", "GPU.Shadows.C3"];
-    for (&(m, target, reach, _, cascade_idx), slot) in views.iter().zip(&scratch.seen_slots) {
+    let has_vsm_work = views.iter().any(|v| v.5);
+    let vsm_span = has_vsm_work.then(|| timers.begin(list, "GPU.Shadows.Vsm")).flatten();
+    for (&(m, target, reach, _, cascade_idx, is_vsm), slot) in views.iter().zip(&scratch.seen_slots) {
         let casters = casters.as_ref().expect("made");
         let seen_casters = slot.lock().unwrap_or_else(|e| e.into_inner());
         let seen = ShadowView { view_proj: m, target };
-        let span = timers.begin(list, if reach.is_none() { "GPU.Shadows" } else { "GPU.Local shadows" });
-        let c_span = cascade_idx.and_then(|ci| CASCADE_TIMERS.get(ci).copied()).and_then(|t| timers.begin(list, t));
+        let span = if is_vsm {
+            None
+        } else {
+            timers.begin(list, if reach.is_none() { "GPU.Shadows" } else { "GPU.Local shadows" })
+        };
+        let c_span = if is_vsm {
+            None
+        } else {
+            cascade_idx.and_then(|ci| CASCADE_TIMERS.get(ci).copied()).and_then(|t| timers.begin(list, t))
+        };
         let context = (shadows_cx, draws, casters, &*seen_casters);
         shadow_pass(list, device, pipelines, context, draw_list, cull, &seen, record)?;
         timers.end(list, c_span);
         timers.end(list, span);
         stats.shadow_passes += 1;
     }
+    timers.end(list, vsm_span);
     if let Some(mut set) = casters {
         // Release custom shader resources immediately. Only empty storage survives a frame.
         set.own.clear();

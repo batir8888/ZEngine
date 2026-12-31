@@ -108,6 +108,7 @@ fn build(mesh: &Mesh, local: bool) -> Option<(Vec<Cluster>, Vec<u32>)> {
 pub(super) struct Clusters<B: RenderBackend> {
     headers: B::Buffer,
     indices: OnceLock<B::Buffer>,
+    pub(super) dag: OnceLock<Option<Box<cluster_dag::ClusterDag<B>>>>,
     pub(super) args: B::Buffer,
     pub(super) count: u32,
 }
@@ -172,6 +173,7 @@ impl<B: RenderBackend> Clusters<B> {
             } else {
                 OnceLock::from(upload(bytemuck::cast_slice(indices))?)
             },
+            dag: OnceLock::new(),
             args: device.create_buffer(u64::from(count.max(64)) * 20, BufferUsage::INDIRECT | BufferUsage::STORAGE)?,
             count,
         })
@@ -262,6 +264,7 @@ pub(super) struct Passes<B: RenderBackend> {
     compute: OnceLock<Option<Pass<B>>>,
     batch_mesh: OnceLock<Option<Pass<B>>>,
     batch_compute: OnceLock<Option<Pass<B>>>,
+    dag: OnceLock<Option<cluster_dag::DagPass<B>>>,
 }
 
 impl<B: RenderBackend> Default for Passes<B> {
@@ -272,11 +275,15 @@ impl<B: RenderBackend> Default for Passes<B> {
             compute: OnceLock::new(),
             batch_mesh: OnceLock::new(),
             batch_compute: OnceLock::new(),
+            dag: OnceLock::new(),
         }
     }
 }
 
 impl<B: RenderBackend> Passes<B> {
+    pub(super) fn dag(&self, device: &B::Device) -> Option<&cluster_dag::DagPass<B>> {
+        self.dag.get_or_init(|| cluster_dag::DagPass::new(device)).as_ref()
+    }
     pub(super) fn select(&self, device: &B::Device, mode: GeometryMode, batch: bool) -> Option<&Pass<B>> {
         let graph = mode == GeometryMode::WorkGraph;
         if mode == GeometryMode::Standard {

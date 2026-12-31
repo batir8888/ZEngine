@@ -225,6 +225,12 @@ StructuredBuffer<uint> zengineLightGrid : register(t33);
 // with a point sampler.
 Texture2DArray<float> shadowMapRaw : register(t25);
 Texture2DArray<float> localShadowMapRaw : register(t26);
+#ifndef ZENGINE_NO_SHADOW_MAPS
+#ifndef ZENGINE_GLES
+// Virtual Shadow Map page table (4 clipmaps x 32x32 pages; bit 31 = resident, bits 0..15 = physical slice).
+StructuredBuffer<uint> zengineVsmPages : register(t32);
+#endif
+#endif
 #ifndef ZENGINE_GLES
 // Snapshot of opaque scene depth and color available to transparent custom shaders (water foam, refraction, soft particles).
 Texture2D<float> zengineSceneDepth : register(t35);
@@ -503,7 +509,70 @@ float SoftCascade(int c, float2 uv, float z, float bias, float tanHalfAngle, flo
     }
 }
 
+#ifndef ZENGINE_NO_SHADOW_MAPS
+#ifndef ZENGINE_GLES
+// Virtual Shadow Map lookup with cross-page PCF and automatic fallback to coarser clipmap levels.
+float SampleVsmClipmap(int startLevel, float3 wpos, float3 N, float ndl) {
+    float sinTheta = sqrt(saturate(1.0 - ndl * ndl));
+    int count = (int)cascadeParams.x;
+    uint pages = (uint)cascadeParams.z;
+    float tileTexel = cascadeParams.w;
+    float2 minUv = tileTexel * 0.5;
+    float2 maxUv = 1.0 - minUv;
+    float2 cs = ZEngineShadowRot(wpos);
+    float virtRadius = (tileTexel / (float)pages) * 1.15;
+
+    [loop] for (int level = startLevel; level < count; ++level) {
+        float3 p = wpos + N * (cascadeTexel[level] * (0.55 + 1.75 * sinTheta));
+        float4 ls = mul(float4(p, 1.0), cascadeVP[level]);
+        float2 uv = ls.xy * float2(0.5, -0.5) + 0.5;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ls.z > 1.0) continue;
+        float2 pageF = uv * (float)pages;
+        uint2 pxy = min((uint2)floor(pageF), pages - 1u);
+        uint baseOff = (uint)level * pages * pages;
+        uint entry = zengineVsmPages[baseOff + pxy.y * pages + pxy.x];
+        if ((entry & 0x80000000u) == 0u) continue;
+        uint slice = entry & 0xFFFFu;
+        float bias = clamp((cascadeTexel[level] * (0.85 + 2.0 * sinTheta)) / max(cascadeDepth[level], 1.0), 0.00012, 0.0025);
+        float z = ls.z - bias;
+#ifdef ZENGINE_SHADOW_1TAP
+        float2 luv = clamp(frac(pageF), minUv, maxUv);
+        return shadowMap.SampleCmpLevelZero(samShadow, float3(luv, slice), z);
+#else
+        float sum = 0.0;
+        [unroll] for (int k = 0; k < 5; ++k) {
+            float2 tuv = saturate(uv + ZEngineRot(kVogel5[k], cs) * virtRadius);
+            float2 tpf = tuv * (float)pages;
+            uint2 tpxy = min((uint2)floor(tpf), pages - 1u);
+            uint tSlice = slice;
+            float2 luv;
+            if (all(tpxy == pxy)) {
+                luv = clamp(frac(tpf), minUv, maxUv);
+            } else {
+                uint te = zengineVsmPages[baseOff + tpxy.y * pages + tpxy.x];
+                if ((te & 0x80000000u) != 0u) {
+                    tSlice = te & 0xFFFFu;
+                    luv = clamp(frac(tpf), minUv, maxUv);
+                } else {
+                    luv = clamp(frac(pageF), minUv, maxUv);
+                }
+            }
+            sum += shadowMap.SampleCmpLevelZero(samShadow, float3(luv, tSlice), z);
+        }
+        return sum * 0.2;
+#endif
+    }
+    return 1.0;
+}
+#endif
+#endif
+
 float SampleCascadeNdl(int c, float3 wpos, float3 N, float ndl) {
+#ifndef ZENGINE_NO_SHADOW_MAPS
+#ifndef ZENGINE_GLES
+    if (cascadeParams.z > 0.5) return SampleVsmClipmap(c, wpos, N, ndl);
+#endif
+#endif
     // Slope-scaled normal offset: tight on sun-facing ground (minimal Peter-Panning), strong on grazing walls.
     float sinTheta = sqrt(saturate(1.0 - ndl * ndl));
     float3 p = wpos + N * (cascadeTexel[c] * (0.45 + 1.55 * sinTheta));

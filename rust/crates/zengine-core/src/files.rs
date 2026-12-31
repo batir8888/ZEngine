@@ -6,7 +6,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 pub use crate::pak::{
-    FileReader, PAK_MAGIC, PakArchive, PakEntry, PakGuard, has_pak, mount_pak, read_pak_entry, unmount_pak,
+    BundleGuard, FileReader, PAK_MAGIC, PakArchive, PakEntry, PakGuard, has_pak, mount_bundle, mount_pak,
+    mounted_bundles, read_pak_entry, unmount_bundle, unmount_pak,
 };
 
 /// One entry returned by [`read_dir`] (from disk, a mounted `game.pak`, or both merged).
@@ -54,23 +55,23 @@ pub fn write_text_file(path: impl AsRef<Path>, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads a binary file from disk, falling back to a mounted `game.pak`.
+/// Reads a binary file from disk, falling back to mounted `game.pak` / content bundle overlays by priority.
 pub fn read_binary_file(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     let path = path.as_ref();
     match fs::read(path) {
         Ok(b) => Ok(b),
         Err(e) => {
-            if let Some((arc, rel)) = crate::pak::resolve_mounted(path)
-                && let Ok(b) = arc.read_file(&rel)
-            {
-                return Ok(b);
+            for (arc, rel) in crate::pak::resolve_mounted_all(path) {
+                if let Ok(b) = arc.read_file(&rel) {
+                    return Ok(b);
+                }
             }
             Err(e)
         }
     }
 }
 
-/// Reads up to `n` leading bytes from a file on disk or inside a mounted `game.pak`.
+/// Reads up to `n` leading bytes from a file on disk or inside mounted `game.pak` / content bundle overlays.
 pub fn read_head(path: impl AsRef<Path>, n: usize) -> io::Result<Vec<u8>> {
     let path = path.as_ref();
     match fs::File::open(path) {
@@ -80,75 +81,78 @@ pub fn read_head(path: impl AsRef<Path>, n: usize) -> io::Result<Vec<u8>> {
             Ok(head)
         }
         Err(e) => {
-            if let Some((arc, rel)) = crate::pak::resolve_mounted(path)
-                && let Ok(head) = arc.read_head(&rel, n)
-            {
-                return Ok(head);
+            for (arc, rel) in crate::pak::resolve_mounted_all(path) {
+                if let Ok(head) = arc.read_head(&rel, n) {
+                    return Ok(head);
+                }
             }
             Err(e)
         }
     }
 }
 
-/// Opens a random-access `Read + Seek` handle from disk or a mounted `game.pak`.
+/// Opens a random-access `Read + Seek` handle from disk or mounted `game.pak` / content bundle overlays.
 pub fn open_reader(path: impl AsRef<Path>) -> io::Result<FileReader> {
     let path = path.as_ref();
     match fs::File::open(path) {
         Ok(f) => Ok(FileReader::File(f)),
         Err(e) => {
-            if let Some((arc, rel)) = crate::pak::resolve_mounted(path)
-                && let Ok(r) = arc.open_reader(&rel)
-            {
-                return Ok(r);
+            for (arc, rel) in crate::pak::resolve_mounted_all(path) {
+                if let Ok(r) = arc.open_reader(&rel) {
+                    return Ok(r);
+                }
             }
             Err(e)
         }
     }
 }
 
-/// Whether `path` exists as a file or directory on disk or in a mounted `game.pak`.
+/// Whether `path` exists as a file or directory on disk or in mounted `game.pak` / content bundle overlays.
 pub fn exists(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     if path.exists() {
         return true;
     }
-    crate::pak::resolve_mounted(path).is_some_and(|(arc, rel)| arc.has_file(&rel) || arc.has_dir(&rel))
+    crate::pak::resolve_mounted_all(path).iter().any(|(arc, rel)| arc.has_file(rel) || arc.has_dir(rel))
 }
 
-/// Whether `path` is a regular file on disk or in a mounted `game.pak`.
+/// Whether `path` is a regular file on disk or in mounted `game.pak` / content bundle overlays.
 pub fn is_file(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     if path.is_file() {
         return true;
     }
-    crate::pak::resolve_mounted(path).is_some_and(|(arc, rel)| arc.has_file(&rel))
+    crate::pak::resolve_mounted_all(path).iter().any(|(arc, rel)| arc.has_file(rel))
 }
 
-/// Whether `path` is a directory on disk or in a mounted `game.pak`.
+/// Whether `path` is a directory on disk or in mounted `game.pak` / content bundle overlays.
 pub fn is_dir(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     if path.is_dir() {
         return true;
     }
-    crate::pak::resolve_mounted(path).is_some_and(|(arc, rel)| arc.has_dir(&rel))
+    crate::pak::resolve_mounted_all(path).iter().any(|(arc, rel)| arc.has_dir(rel))
 }
 
-/// Lists direct children of `dir`, merging entries from disk and any mounted `game.pak` (sorted by name; disk wins).
+/// Lists direct children of `dir`, merging entries from disk and all mounted bundles (sorted by name; disk wins,
+/// then higher-priority bundles win over lower-priority ones).
 pub fn read_dir(dir: impl AsRef<Path>) -> io::Result<Vec<DirEntry>> {
     let dir = dir.as_ref();
     let mut map: BTreeMap<String, DirEntry> = BTreeMap::new();
     let mut found_any = false;
 
-    if let Some((arc, rel)) = crate::pak::resolve_mounted(dir)
-        && let Some(children) = arc.dir_children(&rel)
-    {
-        found_any = true;
-        let mtime = arc.mtime_nanos();
-        for c in children {
-            map.insert(
-                c.name.clone(),
-                DirEntry { name: c.name.clone(), path: dir.join(&c.name), is_dir: c.is_dir, size: c.size, mtime },
-            );
+    // Iterate from lowest priority to highest so higher-priority bundles overwrite lower ones.
+    let overlays = crate::pak::resolve_mounted_all(dir);
+    for (arc, rel) in overlays.into_iter().rev() {
+        if let Some(children) = arc.dir_children(&rel) {
+            found_any = true;
+            let mtime = arc.mtime_nanos();
+            for c in children {
+                map.insert(
+                    c.name.clone(),
+                    DirEntry { name: c.name.clone(), path: dir.join(&c.name), is_dir: c.is_dir, size: c.size, mtime },
+                );
+            }
         }
     }
 
@@ -175,10 +179,10 @@ pub fn file_stamp(path: impl AsRef<Path>) -> u64 {
     if let Ok(m) = fs::metadata(path) {
         return metadata_time(&m);
     }
-    if let Some((arc, rel)) = crate::pak::resolve_mounted(path)
-        && (arc.has_file(&rel) || arc.has_dir(&rel))
-    {
-        return arc.mtime_nanos();
+    for (arc, rel) in crate::pak::resolve_mounted_all(path) {
+        if arc.has_file(&rel) || arc.has_dir(&rel) {
+            return arc.mtime_nanos();
+        }
     }
     0
 }
@@ -189,10 +193,10 @@ pub fn source_stamp(path: impl AsRef<Path>) -> u64 {
     if let Ok(meta) = fs::metadata(path) {
         return metadata_time(&meta) ^ meta.len().wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
-    if let Some((arc, rel)) = crate::pak::resolve_mounted(path)
-        && let Some(entry) = arc.entry(&rel)
-    {
-        return (arc.mtime_nanos() ^ entry.size.wrapping_mul(0x9E37_79B9_7F4A_7C15)).max(1);
+    for (arc, rel) in crate::pak::resolve_mounted_all(path) {
+        if let Some(entry) = arc.entry(&rel) {
+            return (arc.mtime_nanos() ^ entry.size.wrapping_mul(0x9E37_79B9_7F4A_7C15)).max(1);
+        }
     }
     0
 }

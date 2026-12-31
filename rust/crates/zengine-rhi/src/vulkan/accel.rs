@@ -323,7 +323,10 @@ impl CommandList {
                 .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch.address });
             let range = vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(primitives);
             accel.cmd_build_acceleration_structures(self.buffer, &[build], &[&[range]]);
-            let (src, dst, barrier) = accel_build_dependency();
+            let (src, mut dst, barrier) = accel_build_dependency();
+            if self.compute_queue {
+                dst &= COMPUTE_STAGES;
+            }
             i.device.cmd_pipeline_barrier(self.buffer, src, dst, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
             Ok(Arc::new(AccelStructure { inner: made }))
         }

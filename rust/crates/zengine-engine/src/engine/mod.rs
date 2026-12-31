@@ -9,7 +9,7 @@ mod scripts;
 pub use scene_io::LoadedScene;
 pub use scripts::{ScriptTarget, hash_script_sources};
 
-use scene_io::SceneOp;
+use scene_io::{AsyncChunkLoad, SceneOp};
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::path::{Path, PathBuf};
@@ -149,6 +149,7 @@ pub struct Engine {
     snapshot_scene_dirty: Cell<bool>,
     fixed_accumulator: Cell<f64>,
     pending_scene_ops: RefCell<Vec<SceneOp>>,
+    async_chunk_loads: RefCell<Vec<AsyncChunkLoad>>,
     loaded_scenes: RefCell<Vec<LoadedScene>>,
     next_scene_handle: Cell<i32>,
     active_scene_handle: Cell<i32>,
@@ -275,6 +276,7 @@ impl Engine {
             snapshot_scene_dirty: Cell::new(false),
             fixed_accumulator: Cell::new(0.0),
             pending_scene_ops: RefCell::new(Vec::new()),
+            async_chunk_loads: RefCell::new(Vec::new()),
             loaded_scenes: RefCell::new(Vec::new()),
             next_scene_handle: Cell::new(1),
             active_scene_handle: Cell::new(0),

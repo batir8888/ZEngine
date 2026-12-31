@@ -658,8 +658,8 @@ struct Ring {
 }
 
 impl Ring {
-    /// Index of `n` consecutive descriptors and the updated ring head, or None until the GPU frees some.
-    fn alloc(&self, n: u32) -> Option<(u32, u64)> {
+    /// Index of `n` consecutive descriptors, starting head, and the updated ring head, or None until the GPU frees some.
+    fn alloc(&self, n: u32) -> Option<(u32, u64, u64)> {
         let (n, size) = (n as u64, RING_DESCRIPTORS as u64);
         let mut pos = self.pos.lock().unwrap_or_else(|e| e.into_inner());
         let (head, tail) = *pos;
@@ -668,9 +668,10 @@ impl Ring {
         if head + skip + n - tail > size {
             return None;
         }
-        let new_head = head + skip + n;
+        let start_head = head + skip;
+        let new_head = start_head + n;
         pos.0 = new_head;
-        Some((((head + skip) % size) as u32, new_head))
+        Some(((start_head % size) as u32, start_head, new_head))
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -797,13 +798,21 @@ struct Submitted {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     resources: ListResources,
+    /// The ring's head before the list's first table (`u64::MAX` if it allocated no ring descriptors).
+    ring_start: u64,
     /// The ring's head after the list's last table.
     ring_end: u64,
 }
 
 impl From<CommandList> for Submitted {
     fn from(cmd: CommandList) -> Self {
-        Self { allocator: cmd.allocator, list: cmd.list, resources: cmd.resources, ring_end: cmd.ring_end }
+        Self {
+            allocator: cmd.allocator,
+            list: cmd.list,
+            resources: cmd.resources,
+            ring_start: cmd.ring_start,
+            ring_end: cmd.ring_end,
+        }
     }
 }
 
@@ -941,6 +950,16 @@ fn hash_compute_pso(cs: &[u8]) -> u64 {
     h.finish()
 }
 
+/// Dedicated hardware async compute queue state (paired with direct queue via cross-queue fence waits).
+struct ComputeQueue {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    signalled: AtomicU64,
+    event: HANDLE,
+    in_flight: Mutex<Vec<(u64, Submitted)>>,
+    recycled: Mutex<Vec<Submitted>>,
+}
+
 /// The device's state shared with its lists and views.
 struct Inner {
     queue: ID3D12CommandQueue,
@@ -949,6 +968,10 @@ struct Inner {
     signalled: AtomicU64,
     event: HANDLE,
     in_flight: Mutex<Vec<(u64, Submitted)>>,
+    /// Dedicated compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) for async compute overlap.
+    compute: Option<ComputeQueue>,
+    /// Highest `ring_end` observed across retired direct and compute command lists.
+    retired_ring_max: AtomicU64,
     /// Lists and upload memory the GPU is done with, for the next lists.
     recycled: Mutex<Recycled>,
     /// Upload chunks made so far (not reused ones).
@@ -1019,19 +1042,48 @@ impl Inner {
         Ok(())
     }
 
-    /// Drops what the lists the GPU has finished used, and frees their part of the ring.
+    fn wait_compute(&self, value: u64) -> Result<(), String> {
+        let Some(cq) = &self.compute else {
+            return self.wait(value);
+        };
+        // SAFETY: the event lives as long as the device.
+        unsafe {
+            if cq.fence.GetCompletedValue() < value {
+                check("compute fence wait", cq.fence.SetEventOnCompletion(value, cq.event))?;
+                WaitForSingleObject(cq.event, INFINITE);
+            }
+        }
+        self.retire();
+        Ok(())
+    }
+
+    /// Drops what the lists the GPU has finished used (across direct and compute queues), and advances the ring tail.
     fn retire(&self) {
-        // SAFETY: reading the fence's value.
+        // SAFETY: reading the fences' values.
         let done = unsafe { self.fence.GetCompletedValue() };
         let mut finished: SmallVec<[Submitted; 4]> = {
             let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             let n = in_flight.iter().take_while(|(v, _)| *v <= done).count();
             in_flight.drain(..n).map(|(_, s)| s).collect()
         };
-        let tail = finished.iter().map(|s| s.ring_end).max();
-        if !finished.is_empty() {
+        let mut compute_finished: SmallVec<[Submitted; 4]> = SmallVec::new();
+        if let Some(cq) = &self.compute {
+            // SAFETY: reading the compute fence's value.
+            let cdone = unsafe { cq.fence.GetCompletedValue() };
+            let mut in_flight = cq.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let n = in_flight.iter().take_while(|(v, _)| *v <= cdone).count();
+            compute_finished.extend(in_flight.drain(..n).map(|(_, s)| s));
+        }
+        let max_end = finished.iter().chain(&compute_finished).map(|s| s.ring_end).max().unwrap_or(0);
+        if max_end > 0 {
+            self.retired_ring_max.fetch_max(max_end, Ordering::AcqRel);
+        }
+        if !finished.is_empty() || !compute_finished.is_empty() {
             // Resource drops can take the descriptor and DXR pool locks. Run them outside the queue locks.
             for s in &mut finished {
+                s.resources.release();
+            }
+            for s in &mut compute_finished {
                 s.resources.release();
             }
             let mut r = self.recycled.lock().unwrap_or_else(|e| e.into_inner());
@@ -1050,23 +1102,84 @@ impl Inner {
                     r.lists.push(s);
                 }
             }
+            for s in &mut compute_finished {
+                for mut chunk in s.resources.uploads.drain(..) {
+                    if r.upload_bytes + chunk.size <= RECYCLED_UPLOAD {
+                        chunk.used = 0;
+                        r.upload_bytes += chunk.size;
+                        r.uploads.push(chunk);
+                    }
+                }
+            }
+            drop(r);
+            if let Some(cq) = &self.compute
+                && !compute_finished.is_empty()
+            {
+                let mut rec = cq.recycled.lock().unwrap_or_else(|e| e.into_inner());
+                for mut s in compute_finished {
+                    if rec.len() < RECYCLED_LISTS {
+                        if !s.resources.ordinary_size() {
+                            s.resources = ListResources::default();
+                        }
+                        rec.push(s);
+                    }
+                }
+            }
         }
-        if let Some(t) = tail {
+        // Compute safe ring tail across both queues so out-of-order completion never overwrites live descriptors.
+        let mut min_active = u64::MAX;
+        for (_, s) in self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if s.ring_start != u64::MAX {
+                min_active = min_active.min(s.ring_start);
+            }
+        }
+        if let Some(cq) = &self.compute {
+            for (_, s) in cq.in_flight.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                if s.ring_start != u64::MAX {
+                    min_active = min_active.min(s.ring_start);
+                }
+            }
+        }
+        let retired_max = self.retired_ring_max.load(Ordering::Acquire);
+        let safe_tail = if min_active != u64::MAX { min_active.min(retired_max) } else { retired_max };
+        if safe_tail > 0 {
             let mut pos = self.ring.pos.lock().unwrap_or_else(|e| e.into_inner());
-            pos.1 = pos.1.max(t);
+            pos.1 = pos.1.max(safe_tail);
         }
     }
 
     /// `n` consecutive descriptors of the ring, waiting for the GPU when it is full.
-    fn ring_alloc(&self, n: u32) -> Result<(u32, u64), String> {
+    fn ring_alloc(&self, n: u32) -> Result<(u32, u64, u64), String> {
         loop {
-            if let Some(pair) = self.ring.alloc(n) {
-                return Ok(pair);
+            if let Some(triple) = self.ring.alloc(n) {
+                return Ok(triple);
             }
-            let oldest = self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).first().map(|(v, _)| *v);
-            match oldest {
-                Some(v) => self.wait(v)?,
-                None => return Err(format!("D3D12: one list uses more than {RING_DESCRIPTORS} descriptors")),
+            let direct_oldest = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|(_, s)| s.ring_start != u64::MAX)
+                .map(|(v, s)| (*v, s.ring_start));
+            let compute_oldest = self.compute.as_ref().and_then(|cq| {
+                cq.in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|(_, s)| s.ring_start != u64::MAX)
+                    .map(|(v, s)| (*v, s.ring_start))
+            });
+            match (direct_oldest, compute_oldest) {
+                (Some((dv, ds)), Some((cv, cs))) => {
+                    if ds <= cs {
+                        self.wait(dv)?;
+                    } else {
+                        self.wait_compute(cv)?;
+                    }
+                }
+                (Some((dv, _)), None) => self.wait(dv)?,
+                (None, Some((cv, _))) => self.wait_compute(cv)?,
+                (None, None) => return Err(format!("D3D12: one list uses more than {RING_DESCRIPTORS} descriptors")),
             }
         }
     }
@@ -1110,6 +1223,9 @@ impl Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         let _ = self.wait(self.signalled.load(Ordering::SeqCst));
+        if let Some(cq) = &self.compute {
+            let _ = self.wait_compute(cq.signalled.load(Ordering::SeqCst));
+        }
         // Do not take the library out here. Its COM object and backing bytes must survive
         // until the driver lock is held and the queue and recycled lists have been released.
         if let Ok(guard) = self.pipeline_lib.get_mut()
@@ -1120,9 +1236,12 @@ impl Drop for Inner {
         }
         self.teardown.begin();
         LIVE_DEVICES.fetch_sub(1, Ordering::Relaxed);
-        // SAFETY: the event was created by `Device::new` and nothing waits on it any more.
+        // SAFETY: the events were created by `Device::new` and nothing waits on them any more.
         unsafe {
             let _ = CloseHandle(self.event);
+            if let Some(cq) = &self.compute {
+                let _ = CloseHandle(cq.event);
+            }
         }
     }
 }

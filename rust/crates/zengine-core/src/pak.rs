@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use crate::{FastMap, Json};
@@ -483,54 +483,84 @@ fn match_root_prefix(norm_root: &str, norm_path: &str) -> Option<String> {
     rest.strip_prefix('/').map(str::to_owned)
 }
 
+const BASE_BUNDLE_ID: &str = "__base__";
+
 struct MountedPak {
     root_norm: String,
+    bundle_id: String,
+    priority: i32,
+    mount_seq: u64,
     pak_path_norm: String,
     refs: usize,
     archive: Arc<PakArchive>,
 }
 
 static MOUNT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static MOUNT_SEQ: AtomicU64 = AtomicU64::new(1);
 static MOUNTS: LazyLock<RwLock<Vec<MountedPak>>> = LazyLock::new(|| RwLock::new(Vec::new()));
 
-/// Mounts `pak_path` as a read-only overlay under project folder `root` (reference-counted).
+/// Mounts `pak_path` as a read-only base overlay under project folder `root` (reference-counted, priority `0`).
 pub fn mount_pak(root: &Path, pak_path: &Path) -> io::Result<()> {
+    mount_bundle(root, BASE_BUNDLE_ID, 0, pak_path)
+}
+
+/// Decrements the reference count for the base package mounted at `root`, unmounting when it reaches zero.
+pub fn unmount_pak(root: &Path) {
+    unmount_bundle(root, BASE_BUNDLE_ID);
+}
+
+/// Mounts a named content bundle `pak_path` as a read-only VFS layer under `root` (reference-counted).
+/// Higher `priority` overlays win over lower priority ones; loose files on disk still take precedence over all
+/// mounted bundles. Mounting the same `(root, bundle_id)` increments its ref-count (or swaps its backing archive).
+pub fn mount_bundle(root: &Path, bundle_id: &str, priority: i32, pak_path: &Path) -> io::Result<()> {
     let root_norm = normalize_abs(root);
     let pak_path_norm = normalize_abs(pak_path);
     {
         let mut mounts = MOUNTS.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) =
-            mounts.iter_mut().find(|m| same_key(&m.root_norm, &root_norm) && same_key(&m.pak_path_norm, &pak_path_norm))
-        {
+        if let Some(m) = mounts.iter_mut().find(|m| {
+            same_key(&m.root_norm, &root_norm) && m.bundle_id == bundle_id && same_key(&m.pak_path_norm, &pak_path_norm)
+        }) {
+            m.priority = priority;
             m.refs += 1;
             return Ok(());
         }
     }
     let archive = Arc::new(PakArchive::open(pak_path)?);
     let mut mounts = MOUNTS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = mounts.iter_mut().find(|m| same_key(&m.root_norm, &root_norm)) {
+    if let Some(m) = mounts.iter_mut().find(|m| same_key(&m.root_norm, &root_norm) && m.bundle_id == bundle_id) {
         if same_key(&m.pak_path_norm, &pak_path_norm) {
+            m.priority = priority;
             m.refs += 1;
             return Ok(());
         }
         m.pak_path_norm = pak_path_norm;
+        m.priority = priority;
+        m.mount_seq = MOUNT_SEQ.fetch_add(1, Ordering::Relaxed);
         m.archive = archive;
         m.refs += 1;
         return Ok(());
     }
-    mounts.push(MountedPak { root_norm, pak_path_norm, refs: 1, archive });
+    mounts.push(MountedPak {
+        root_norm,
+        bundle_id: bundle_id.to_owned(),
+        priority,
+        mount_seq: MOUNT_SEQ.fetch_add(1, Ordering::Relaxed),
+        pak_path_norm,
+        refs: 1,
+        archive,
+    });
     MOUNT_COUNT.store(mounts.len(), Ordering::Release);
     Ok(())
 }
 
-/// Decrements the reference count for the mounted package at `root`, unmounting when it reaches zero.
-pub fn unmount_pak(root: &Path) {
+/// Decrements the reference count for named bundle `bundle_id` mounted at `root`, unmounting when it reaches zero.
+pub fn unmount_bundle(root: &Path, bundle_id: &str) {
     if MOUNT_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
     let root_norm = normalize_abs(root);
     let mut mounts = MOUNTS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = mounts.iter().position(|m| same_key(&m.root_norm, &root_norm)) {
+    if let Some(i) = mounts.iter().position(|m| same_key(&m.root_norm, &root_norm) && m.bundle_id == bundle_id) {
         if mounts[i].refs > 1 {
             mounts[i].refs -= 1;
         } else {
@@ -540,7 +570,23 @@ pub fn unmount_pak(root: &Path) {
     }
 }
 
-/// Whether a `game.pak` overlay is currently mounted at `root`.
+/// Lists the ids of all bundles currently mounted at `root`, ordered from highest priority to lowest.
+pub fn mounted_bundles(root: &Path) -> Vec<String> {
+    if MOUNT_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let root_norm = normalize_abs(root);
+    let mounts = MOUNTS.read().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<(i32, u64, String)> = mounts
+        .iter()
+        .filter(|m| same_key(&m.root_norm, &root_norm))
+        .map(|m| (m.priority, m.mount_seq, m.bundle_id.clone()))
+        .collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    out.into_iter().map(|(_, _, id)| id).collect()
+}
+
+/// Whether any `game.pak` or content bundle overlay is currently mounted at `root`.
 pub fn has_pak(root: &Path) -> bool {
     if MOUNT_COUNT.load(Ordering::Acquire) == 0 {
         return false;
@@ -561,26 +607,32 @@ fn same_key(a: &str, b: &str) -> bool {
     }
 }
 
-/// Resolves `path` against any mounted package, returning `(archive, relative_path)` if `path` falls under a mount.
-pub(crate) fn resolve_mounted(path: &Path) -> Option<(Arc<PakArchive>, String)> {
+/// Resolves `path` against all mounted bundles at the longest matching root, ordered highest-priority first.
+pub(crate) fn resolve_mounted_all(path: &Path) -> Vec<(Arc<PakArchive>, String)> {
     if MOUNT_COUNT.load(Ordering::Acquire) == 0 {
-        return None;
+        return Vec::new();
     }
     let norm = normalize_abs(path);
     let mounts = MOUNTS.read().unwrap_or_else(|e| e.into_inner());
-    // Prefer the longest matching mount root (handles nested test dirs cleanly).
-    let mut best: Option<(usize, Arc<PakArchive>, String)> = None;
+    let mut best_len = 0usize;
+    let mut hits: Vec<(usize, i32, u64, Arc<PakArchive>, String)> = Vec::new();
     for m in mounts.iter() {
-        if let Some(rel) = match_root_prefix(&m.root_norm, &norm)
-            && best.as_ref().is_none_or(|(len, _, _)| m.root_norm.len() > *len)
-        {
-            best = Some((m.root_norm.len(), Arc::clone(&m.archive), rel));
+        if let Some(rel) = match_root_prefix(&m.root_norm, &norm) {
+            let len = m.root_norm.len();
+            if len > best_len {
+                best_len = len;
+                hits.clear();
+            }
+            if len == best_len {
+                hits.push((len, m.priority, m.mount_seq, Arc::clone(&m.archive), rel));
+            }
         }
     }
-    best.map(|(_, a, r)| (a, r))
+    hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    hits.into_iter().map(|(_, _, _, arc, rel)| (arc, rel)).collect()
 }
 
-/// RAII guard that unmounts a package mounted at `root` when dropped.
+/// RAII guard that unmounts a base package mounted at `root` when dropped.
 pub struct PakGuard {
     root: PathBuf,
 }
@@ -596,6 +648,32 @@ impl PakGuard {
 impl Drop for PakGuard {
     fn drop(&mut self) {
         unmount_pak(&self.root);
+    }
+}
+
+/// RAII guard that unmounts a named content bundle mounted at `root` when dropped.
+pub struct BundleGuard {
+    root: PathBuf,
+    bundle_id: String,
+}
+
+impl BundleGuard {
+    pub fn mount(
+        root: impl AsRef<Path>,
+        bundle_id: impl Into<String>,
+        priority: i32,
+        pak_path: impl AsRef<Path>,
+    ) -> io::Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        let bundle_id = bundle_id.into();
+        mount_bundle(&root, &bundle_id, priority, pak_path.as_ref())?;
+        Ok(Self { root, bundle_id })
+    }
+}
+
+impl Drop for BundleGuard {
+    fn drop(&mut self) {
+        unmount_bundle(&self.root, &self.bundle_id);
     }
 }
 
@@ -709,5 +787,45 @@ mod tests {
 
         drop(_guard);
         assert!(!has_pak(&root));
+    }
+
+    #[test]
+    fn layered_bundles_resolve_by_priority_and_merge_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("LayeredGame");
+        std::fs::create_dir_all(root.join("Assets")).unwrap();
+
+        let base_pak = dir.path().join("base.pak");
+        let dlc_pak = dir.path().join("dlc.pak");
+        let patch_pak = dir.path().join("patch.pak");
+        make_pak(
+            &base_pak,
+            &[
+                ("Assets/Common.txt", b"base-common", false),
+                ("Assets/Shared.txt", b"from-base", false),
+                ("Assets/Levels/L1.scene", b"l1-v1", true),
+            ],
+        );
+        make_pak(&dlc_pak, &[("Assets/Levels/L2.scene", b"l2-dlc", true), ("Assets/Shared.txt", b"from-dlc", false)]);
+        make_pak(&patch_pak, &[("Assets/Shared.txt", b"from-patch", false)]);
+
+        let _g_base = BundleGuard::mount(&root, "base", 0, &base_pak).unwrap();
+        let _g_dlc = BundleGuard::mount(&root, "dlc", 10, &dlc_pak).unwrap();
+        let g_patch = BundleGuard::mount(&root, "patch", 100, &patch_pak).unwrap();
+
+        assert_eq!(mounted_bundles(&root), vec!["patch", "dlc", "base"]);
+        assert_eq!(crate::files::read_text_file(root.join("Assets/Common.txt")).unwrap(), "base-common");
+        assert_eq!(crate::files::read_text_file(root.join("Assets/Shared.txt")).unwrap(), "from-patch");
+        assert_eq!(crate::files::read_text_file(root.join("Assets/Levels/L1.scene")).unwrap(), "l1-v1");
+        assert_eq!(crate::files::read_text_file(root.join("Assets/Levels/L2.scene")).unwrap(), "l2-dlc");
+
+        let level_names: Vec<String> =
+            crate::files::read_dir(root.join("Assets/Levels")).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(level_names, vec!["L1.scene", "L2.scene"]);
+
+        // Unmounting patch falls back cleanly to dlc, preserving base and dlc.
+        drop(g_patch);
+        assert_eq!(mounted_bundles(&root), vec!["dlc", "base"]);
+        assert_eq!(crate::files::read_text_file(root.join("Assets/Shared.txt")).unwrap(), "from-dlc");
     }
 }

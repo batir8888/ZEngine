@@ -54,6 +54,9 @@ pub(super) fn run_depth_prepass<B: RenderBackend>(
         cluster_pass,
         instance_pass,
         ref selected,
+        dag_pass,
+        ref selected_dag,
+        dag_error_px,
         ref graph,
         ref plans,
         ref prepacked,
@@ -362,6 +365,44 @@ pub(super) fn run_depth_prepass<B: RenderBackend>(
                     }
                     _ => list.draw_indexed(r.index_count, 1, r.first_index, 0, 0),
                 }
+                prepassed[k] = true;
+                continue;
+            }
+
+            // Virtualized geometry (hierarchical cluster LOD DAG): GPU evaluates the screen-error cut once here and
+            // the main/G-Buffer pass replays the exact same `dag.ib` + `dag.args` under Equal-Z.
+            if let (Some(dp), Some(Some(dag))) = (dag_pass, selected_dag.get(k))
+                && !is_cutout
+                && matches!(plan, None | Some(Culling::Plain))
+            {
+                if let Some(w) = waiting_z.take() {
+                    w.draw(list)?;
+                }
+                let span = timers.begin(list, "GPU.Meshlets.ClusterLod");
+                let is_ortho = ctx.vp.proj.m[2][3] == 0.0;
+                let vh = targets.target.desc().height;
+                let count = dp.cull(
+                    list,
+                    dag,
+                    &r.world,
+                    view_proj,
+                    ctx.vp.camera_pos,
+                    ctx.vp.proj.m[1][1],
+                    vh,
+                    is_ortho,
+                    dag_error_px,
+                )?;
+                let program = programs.shadow;
+                let mut key = PipelineKey::with_id(program.id, VertexKind::MeshInstanced, None, Some(DEPTH_FORMAT));
+                key.depth_mode = DepthMode::TestWrite;
+                key.cull = rhi::Cull::Back;
+                list.set_pipeline(pipelines.main_pipeline(device, program, &key, 1)?);
+                list.set_constants(1, bytemuck::bytes_of(&ObjectCb::zeroed()))?;
+                list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+                list.set_vertex_data(1, bytemuck::bytes_of(&InstanceData::new(&r.world, None)))?;
+                list.set_index_buffer(&dag.ib, 0, true);
+                list.draw_indexed_indirect_multi(&dag.args, 0, count, 20);
+                timers.end(list, span);
                 prepassed[k] = true;
                 continue;
             }

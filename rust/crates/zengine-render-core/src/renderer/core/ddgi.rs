@@ -1059,12 +1059,27 @@ impl<B: RenderBackend> Ddgi<B> {
         }
     }
 
+    /// Transitions probe textures and the texel atlas to `COMMON` on the direct queue before an async compute list
+    /// updates them (required on D3D12 where compute command lists cannot transition out of `PIXEL_SHADER_RESOURCE`).
+    pub(super) fn release_for_compute(&self, list: &mut B::CommandList, uid: u64, gi_view: u64) {
+        if let Some(scene) = self.scenes.get(&uid)
+            && let Some(tex) = &scene.texels.view
+        {
+            list.release_for_compute(tex);
+        }
+        if let Some(view) = self.views.get(&gi_view) {
+            for t in view.textures.iter() {
+                list.release_for_compute(t);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn update<G: DrawGpu>(
         &mut self,
         device: &B::Device,
         list: &mut B::CommandList,
-        timers: &mut Timers<B>,
+        timers: Option<&mut Timers<B>>,
         draws: &List<G>,
         auto_sky: Option<&AutoSky>,
         db: &mut AssetDatabase,
@@ -1108,7 +1123,9 @@ impl<B: RenderBackend> Ddgi<B> {
                 }
             }
             let max_rays = self.kernels.as_ref().expect("made").backend.max_rays_per_frame();
-            if timers.available() {
+            if let Some(timers) = timers.as_deref()
+                && timers.available()
+            {
                 if let Some(ms) = timers.last_ms("GPU.Probes").filter(|&v| v > 0.0) {
                     let ema = match self.probe_ms_ema {
                         Some(prev) if ms > prev => prev * 0.25 + ms * 0.75,
@@ -1125,10 +1142,18 @@ impl<B: RenderBackend> Ddgi<B> {
                 self.ray_budget =
                     adapt_ray_budget_cfg(self.ray_budget, self.probe_ms_ema, budget_max, vp.config.gi_target_ms as f64);
             }
-            let span = timers.begin(list, "GPU.Probes");
-            let res = self.advance(device, list, draws, auto_sky, db, world, vp, lights, uid, key, frame, f);
-            timers.end(list, span);
-            list.bind_for_draws();
+            let res = if let Some(timers) = timers {
+                let span = timers.begin(list, "GPU.Probes");
+                let r = self.advance(device, list, draws, auto_sky, db, world, vp, lights, uid, key, frame, f);
+                timers.end(list, span);
+                list.bind_for_draws();
+                r
+            } else {
+                list.begin_debug_event("GPU.Probes.AsyncCompute");
+                let r = self.advance(device, list, draws, auto_sky, db, world, vp, lights, uid, key, frame, f);
+                list.end_debug_event();
+                r
+            };
             res?;
         }
         let shown =

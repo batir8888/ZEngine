@@ -22,6 +22,7 @@ pub const OCCLUSION_TEST: &str = include_str!("../shaders/occlusion_test.hlsl");
 pub const RADIANCE_CASCADES: &str = include_str!("../shaders/radiance_cascades.hlsl");
 pub const RADIANCE_CASCADES_2D: &str = include_str!("../shaders/radiance_cascades_2d.hlsl");
 pub const RESTIR_GI: &str = include_str!("../shaders/restir_gi.hlsl");
+pub const RT_REFLECTIONS: &str = include_str!("../shaders/rt_reflections.hlsl");
 
 #[cfg(not(target_os = "emscripten"))]
 macro_rules! fsr3_shader {

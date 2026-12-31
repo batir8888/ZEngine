@@ -167,6 +167,7 @@ impl Device {
                 vendor_device,
                 depth_stencil,
                 timeline,
+                compute_timeline,
                 layouts,
                 rays,
                 multi_draw,
@@ -194,8 +195,19 @@ impl Device {
             };
             let allocator = Allocator::new(&memory, rays.is_some());
             let queue = device.get_device_queue(adapter.family, 0);
-            let fallbacks =
-                if null_descriptors { None } else { Some(Fallbacks::new(&device, &allocator, queue, adapter.family)?) };
+            let compute = adapter.compute_family.zip(compute_timeline).map(|(cf, ct)| ComputeQueue {
+                family: cf,
+                queue: Mutex::new(device.get_device_queue(cf, 0)),
+                timeline: ct,
+                signalled: AtomicU64::new(0),
+                in_flight: Mutex::new(Vec::new()),
+                recycled_lists: Mutex::new(Vec::new()),
+            });
+            let fallbacks = if null_descriptors {
+                None
+            } else {
+                Some(Fallbacks::new(&device, &allocator, queue, adapter.family, adapter.compute_family)?)
+            };
             let debug_labels = has_debug_utils.then(|| ash::ext::debug_utils::Device::new(&instance, &device));
             let inner = Inner {
                 dgc: dgc.then(|| dgc::Generated::new(&instance, &device, adapter.physical)).flatten(),
@@ -217,6 +229,7 @@ impl Device {
                 timeline,
                 signalled: AtomicU64::new(0),
                 in_flight: Mutex::new(Vec::new()),
+                compute,
                 recycled: Mutex::new(Recycled::default()),
                 upload_chunks: AtomicU64::new(0),
                 allocator,
@@ -412,8 +425,13 @@ impl Device {
                 features = features.push_next(&mut on_structures).push_next(&mut on_queries);
             }
             let priorities = [1.0];
-            let queues =
-                [vk::DeviceQueueCreateInfo::default().queue_family_index(adapter.family).queue_priorities(&priorities)];
+            let mut queues: SmallVec<[vk::DeviceQueueCreateInfo; 2]> = SmallVec::new();
+            queues.push(
+                vk::DeviceQueueCreateInfo::default().queue_family_index(adapter.family).queue_priorities(&priorities),
+            );
+            if let Some(cf) = adapter.compute_family {
+                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(cf).queue_priorities(&priorities));
+            }
             let mut extensions = vec![ash::khr::swapchain::NAME.as_ptr(), ash::khr::push_descriptor::NAME.as_ptr()];
             let mut enable_generated =
                 vk::PhysicalDeviceDeviceGeneratedCommandsFeaturesNV::default().device_generated_commands(true);
@@ -439,6 +457,23 @@ impl Device {
                     device.destroy_device(None);
                     return Err(e);
                 }
+            };
+            let compute_timeline = if adapter.compute_family.is_some() {
+                let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+                let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+                match check("compute fence", device.create_semaphore(&info, None)) {
+                    Ok(sem) => Some(sem),
+                    Err(e) => {
+                        device.destroy_pipeline_layout(layouts.2, None);
+                        device.destroy_descriptor_set_layout(layouts.1, None);
+                        device.destroy_descriptor_set_layout(layouts.0, None);
+                        device.destroy_semaphore(timeline, None);
+                        device.destroy_device(None);
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
             };
             let d24 = instance.get_physical_device_format_properties(physical, vk::Format::D24_UNORM_S8_UINT);
             let depth_stencil =
@@ -472,6 +507,7 @@ impl Device {
                 vendor_device,
                 depth_stencil,
                 timeline,
+                compute_timeline,
                 layouts,
                 rays,
                 multi_draw,
@@ -576,7 +612,12 @@ impl Device {
         if d3 && desc.usage.contains(Usage::RENDER_TARGET) {
             flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
         }
-        let info = vk::ImageCreateInfo::default()
+        let families = i.compute.as_ref().and_then(|c| {
+            let share = desc.usage.contains(Usage::STORAGE)
+                || (!desc.usage.contains(Usage::RENDER_TARGET) && !desc.usage.contains(Usage::DEPTH));
+            share.then_some([i.family, c.family])
+        });
+        let mut info = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(match desc.dimension {
                 Dimension::D1 => vk::ImageType::TYPE_1D,
@@ -594,8 +635,12 @@ impl Device {
             })
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        if let Some(fams) = &families {
+            info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(fams);
+        } else {
+            info = info.sharing_mode(vk::SharingMode::EXCLUSIVE);
+        }
         // SAFETY: plain creation calls; on failure the image is destroyed before anything uses it.
         let (image, allocation) = unsafe {
             let image = check("texture", i.device.create_image(&info, None))?;
@@ -1151,6 +1196,8 @@ impl Device {
                 keep: Vec::new(),
                 pipelines: [None, None],
                 compute: false,
+                compute_queue: false,
+                wait_compute_value: 0,
                 targets: None,
                 rendering: false,
                 binds: [Binds::default(), Binds::default()],
@@ -1175,9 +1222,142 @@ impl Device {
         }
     }
 
+    /// A dedicated compute-queue command list for [`Device::submit_compute`]; falls back to a direct list if unavailable.
+    pub fn compute_command_list(&self) -> Result<CommandList, String> {
+        let i = &self.inner;
+        let Some(cq) = &i.compute else {
+            return self.command_list();
+        };
+        let reused = cq.recycled_lists.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        // SAFETY: plain creation calls on the dedicated compute queue family; compute buffers never set graphics state.
+        unsafe {
+            let (pool, buffer) = match reused {
+                Some(pair) => pair,
+                None => {
+                    let info = vk::CommandPoolCreateInfo::default().queue_family_index(cq.family);
+                    let pool = check("compute command pool", i.device.create_command_pool(&info, None))?;
+                    let info = vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1);
+                    match i.device.allocate_command_buffers(&info) {
+                        Ok(b) => (pool, b[0]),
+                        Err(e) => {
+                            i.device.destroy_command_pool(pool, None);
+                            return Err(format!("Vulkan compute command buffer: {e}"));
+                        }
+                    }
+                }
+            };
+            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            if let Err(e) = i.device.begin_command_buffer(buffer, &begin) {
+                i.device.destroy_command_pool(pool, None);
+                return Err(format!("Vulkan compute command buffer: {e}"));
+            }
+            Ok(CommandList {
+                use_dgc: false,
+                inner: i.clone(),
+                id: i.id(),
+                pool,
+                buffer,
+                uploads: Vec::new(),
+                descriptors: Vec::new(),
+                keep: Vec::new(),
+                pipelines: [None, None],
+                compute: true,
+                compute_queue: true,
+                wait_compute_value: 0,
+                targets: None,
+                rendering: false,
+                binds: [Binds::default(), Binds::default()],
+                last_samplers: [(0, [0; SAMPLER_SLOTS as usize]); 2],
+                last_vertex: [None; 8],
+                last_index: None,
+                last_stencil: 0,
+                constants: [([vk::DescriptorBufferInfo::default(); MAX_CB_SLOTS as usize], 0); 2],
+                pending_img_barriers: Vec::new(),
+                pending_buf_barriers: Vec::new(),
+                pending_mem_barriers: Vec::new(),
+                pending_src_stages: vk::PipelineStageFlags::empty(),
+                pending_dst_stages: vk::PipelineStageFlags::empty(),
+                pending_img_keys: SmallVec::new(),
+                pending_buf_keys: SmallVec::new(),
+                wait_semaphores: SmallVec::new(),
+                storage: [false; 2],
+                uav_dirty_bufs: SmallVec::new(),
+                uav_dirty_imgs: SmallVec::new(),
+                error: None,
+            })
+        }
+    }
+
+    /// Closes `list` and queues it on the dedicated async compute queue, optionally waiting on direct-queue timeline `wait_direct`.
+    pub fn submit_compute(&self, mut list: CommandList, wait_direct: Option<u64>) -> Result<u64, String> {
+        let i = &self.inner;
+        let Some(cq) = &i.compute else {
+            return self.submit(list);
+        };
+        if !list.compute_queue {
+            return self.submit(list);
+        }
+        i.retire_compute();
+        i.retire();
+        list.flush_barriers();
+        if let Some(e) = list.error.take() {
+            return Err(e);
+        }
+        // SAFETY: resources stay alive in `cq.in_flight` until `cq.timeline` reaches `value`.
+        unsafe {
+            check("closing a compute command list", i.device.end_command_buffer(list.buffer))?;
+            let queue = cq.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let value = cq.signalled.load(Ordering::SeqCst) + 1;
+            let buffers = [list.buffer];
+            let signals = [cq.timeline];
+            let signal_values = [value];
+            let mut wait_sems: SmallVec<[vk::Semaphore; 1]> = SmallVec::new();
+            let mut wait_stages: SmallVec<[vk::PipelineStageFlags; 1]> = SmallVec::new();
+            let mut wait_values: SmallVec<[u64; 1]> = SmallVec::new();
+            if let Some(dval) = wait_direct.filter(|&v| v > 0) {
+                wait_sems.push(i.timeline);
+                wait_stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
+                wait_values.push(dval);
+            }
+            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                .wait_semaphore_values(&wait_values)
+                .signal_semaphore_values(&signal_values);
+            let mut info = vk::SubmitInfo::default()
+                .command_buffers(&buffers)
+                .signal_semaphores(&signals)
+                .push_next(&mut timeline);
+            if !wait_sems.is_empty() {
+                info = info.wait_semaphores(&wait_sems).wait_dst_stage_mask(&wait_stages);
+            }
+            check("compute submit", i.device.queue_submit(*queue, &[info], vk::Fence::null()))?;
+            cq.signalled.store(value, Ordering::SeqCst);
+            let submitted = Submitted {
+                pool: std::mem::replace(&mut list.pool, vk::CommandPool::null()),
+                buffer: list.buffer,
+                uploads: std::mem::take(&mut list.uploads),
+                descriptors: std::mem::take(&mut list.descriptors),
+                _keep: std::mem::take(&mut list.keep),
+            };
+            let ahead = {
+                let mut in_flight = cq.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                in_flight.push((value, submitted));
+                in_flight.len().checked_sub(MAX_IN_FLIGHT + 1).map(|n| in_flight[n].0)
+            };
+            drop(queue);
+            if let Some(oldest) = ahead {
+                i.wait_compute(oldest)?;
+            }
+            Ok(value)
+        }
+    }
+
     /// Closes `list` and queues it; the returned fence value is reached when the GPU is done with it. An error of
     /// the list's draws (a register holding what its pipeline does not take) comes out here.
     pub fn submit(&self, list: CommandList) -> Result<u64, String> {
+        debug_assert!(!list.compute_queue, "submit a compute_command_list via submit_compute");
         self.submit_signalling(list, None)
     }
 
@@ -1195,18 +1375,27 @@ impl Device {
         let mut wait_sems: SmallVec<[vk::Semaphore; 4]> = SmallVec::new();
         let mut wait_stages: SmallVec<[vk::PipelineStageFlags; 4]> = SmallVec::new();
         let mut wait_values: SmallVec<[u64; 4]> = SmallVec::new();
+        let mut max_compute_wait = 0u64;
         for list in &mut lists {
             list.flush_barriers();
             list.end_rendering();
             if let Some(e) = list.error.take() {
                 return Err(e);
             }
+            max_compute_wait = max_compute_wait.max(list.wait_compute_value);
             for (sem, stage, _) in &list.wait_semaphores {
                 wait_sems.push(*sem);
                 wait_stages.push(*stage);
                 wait_values.push(0);
             }
             buffers.push(list.buffer);
+        }
+        if max_compute_wait > 0
+            && let Some(cq) = &i.compute
+        {
+            wait_sems.push(cq.timeline);
+            wait_stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
+            wait_values.push(max_compute_wait);
         }
         // SAFETY: each list's resources stay alive in `in_flight` until the timeline semaphore reaches `value`.
         unsafe {
@@ -1278,13 +1467,20 @@ impl Device {
             // A value per semaphore; a binary one ignores its.
             let signal_values = [value, 0];
             let wait_len = list.wait_semaphores.len();
-            let mut wait_sems: SmallVec<[vk::Semaphore; 4]> = SmallVec::with_capacity(wait_len);
-            let mut wait_stages: SmallVec<[vk::PipelineStageFlags; 4]> = SmallVec::with_capacity(wait_len);
-            let mut wait_values: SmallVec<[u64; 4]> = SmallVec::with_capacity(wait_len);
+            let mut wait_sems: SmallVec<[vk::Semaphore; 4]> = SmallVec::with_capacity(wait_len + 1);
+            let mut wait_stages: SmallVec<[vk::PipelineStageFlags; 4]> = SmallVec::with_capacity(wait_len + 1);
+            let mut wait_values: SmallVec<[u64; 4]> = SmallVec::with_capacity(wait_len + 1);
             for (sem, stage, _) in &list.wait_semaphores {
                 wait_sems.push(*sem);
                 wait_stages.push(*stage);
                 wait_values.push(0);
+            }
+            if list.wait_compute_value > 0
+                && let Some(cq) = &i.compute
+            {
+                wait_sems.push(cq.timeline);
+                wait_stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
+                wait_values.push(list.wait_compute_value);
             }
             let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
                 .wait_semaphore_values(&wait_values)
@@ -1293,7 +1489,7 @@ impl Device {
                 .command_buffers(&buffers)
                 .signal_semaphores(&signals_arr[..signal_len])
                 .push_next(&mut timeline);
-            if wait_len > 0 {
+            if !wait_sems.is_empty() {
                 info = info.wait_semaphores(&wait_sems).wait_dst_stage_mask(&wait_stages);
             }
             check("submit", i.device.queue_submit(*queue, &[info], vk::Fence::null()))?;
@@ -1327,6 +1523,16 @@ impl Device {
         self.inner.wait(value)
     }
 
+    /// Waits until the dedicated async compute queue has reached fence `value`.
+    pub fn wait_compute(&self, value: u64) -> Result<(), String> {
+        self.inner.wait_compute(value)
+    }
+
+    /// Whether the adapter exposed a dedicated async compute queue family.
+    pub fn supports_async_compute(&self) -> bool {
+        self.inner.compute.is_some()
+    }
+
     /// The GPU's time per frame is not measured on this backend (WebGPU measures it for dynamic resolution).
     pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
         None
@@ -1351,9 +1557,13 @@ impl Device {
         self.inner.accel_pool.made.load(Ordering::Relaxed)
     }
 
-    /// Waits for everything submitted.
+    /// Waits for everything submitted across graphics and async compute queues.
     pub fn wait_idle(&self) -> Result<(), String> {
-        self.inner.wait(self.inner.signalled.load(Ordering::SeqCst))
+        self.inner.wait(self.inner.signalled.load(Ordering::SeqCst))?;
+        if let Some(cq) = &self.inner.compute {
+            self.inner.wait_compute(cq.signalled.load(Ordering::SeqCst))?;
+        }
+        Ok(())
     }
 
     /// Whether compute kernels can trace rays (`VK_KHR_ray_query`): what [`CommandList::build_blas`] and
@@ -1471,6 +1681,7 @@ pub(super) struct DeviceParts {
     pub(super) vendor_device: (u32, u32),
     pub(super) depth_stencil: vk::Format,
     pub(super) timeline: vk::Semaphore,
+    pub(super) compute_timeline: Option<vk::Semaphore>,
     pub(super) layouts: (vk::DescriptorSetLayout, vk::DescriptorSetLayout, vk::PipelineLayout),
     /// With ray queries: the alignment of scratch memory of builds.
     pub(super) rays: Option<u64>,

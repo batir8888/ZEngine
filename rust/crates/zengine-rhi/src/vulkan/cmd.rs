@@ -93,6 +93,10 @@ pub struct CommandList {
     pub(super) pipelines: [Option<Arc<PipelineInner>>; 2],
     /// The pipeline set last is a compute pipeline: bindings go to dispatches.
     pub(super) compute: bool,
+    /// True when recording on the dedicated compute-only queue family.
+    pub(super) compute_queue: bool,
+    /// Optional async-compute timeline semaphore value to wait on before executing this graphics list.
+    pub(super) wait_compute_value: u64,
     pub(super) targets: Option<Targets>,
     /// A rendering scope is open.
     pub(super) rendering: bool,
@@ -130,6 +134,16 @@ pub struct CommandList {
 }
 
 impl CommandList {
+    /// Defers execution of this graphics command list on the GPU until async compute reaches `value`.
+    pub fn wait_compute(&mut self, value: u64) {
+        if value > 0 && self.inner.compute.is_some() {
+            self.wait_compute_value = self.wait_compute_value.max(value);
+        }
+    }
+
+    /// No-op on Vulkan (concurrent sharing + timeline semaphore waits synchronize cross-queue layout transitions).
+    pub fn release_for_compute(&mut self, _v: &View) {}
+
     /// Flushes all queued image/buffer/memory barriers in one `cmd_pipeline_barrier` outside dynamic rendering.
     #[inline]
     pub(super) fn flush_barriers(&mut self) {
@@ -140,16 +154,40 @@ impl CommandList {
             return;
         }
         self.end_rendering();
-        let src = if self.pending_src_stages.is_empty() {
+        let mut src = if self.pending_src_stages.is_empty() {
             vk::PipelineStageFlags::TOP_OF_PIPE
         } else {
             self.pending_src_stages
         };
-        let dst = if self.pending_dst_stages.is_empty() {
+        let mut dst = if self.pending_dst_stages.is_empty() {
             vk::PipelineStageFlags::BOTTOM_OF_PIPE
         } else {
             self.pending_dst_stages
         };
+        if self.compute_queue {
+            src &= COMPUTE_STAGES;
+            if src.is_empty() {
+                src = vk::PipelineStageFlags::TOP_OF_PIPE;
+            }
+            dst &= COMPUTE_STAGES;
+            if dst.is_empty() {
+                dst = vk::PipelineStageFlags::BOTTOM_OF_PIPE;
+            }
+            let src_top = src == vk::PipelineStageFlags::TOP_OF_PIPE;
+            let dst_bot = dst == vk::PipelineStageFlags::BOTTOM_OF_PIPE;
+            for b in &mut self.pending_img_barriers {
+                b.src_access_mask = if src_top { vk::AccessFlags::empty() } else { b.src_access_mask & COMPUTE_ACCESS };
+                b.dst_access_mask = if dst_bot { vk::AccessFlags::empty() } else { b.dst_access_mask & COMPUTE_ACCESS };
+            }
+            for b in &mut self.pending_buf_barriers {
+                b.src_access_mask = if src_top { vk::AccessFlags::empty() } else { b.src_access_mask & COMPUTE_ACCESS };
+                b.dst_access_mask = if dst_bot { vk::AccessFlags::empty() } else { b.dst_access_mask & COMPUTE_ACCESS };
+            }
+            for b in &mut self.pending_mem_barriers {
+                b.src_access_mask = if src_top { vk::AccessFlags::empty() } else { b.src_access_mask & COMPUTE_ACCESS };
+                b.dst_access_mask = if dst_bot { vk::AccessFlags::empty() } else { b.dst_access_mask & COMPUTE_ACCESS };
+            }
+        }
         // SAFETY: all queued barriers name images and buffers kept by this list.
         unsafe {
             self.inner.device.cmd_pipeline_barrier(

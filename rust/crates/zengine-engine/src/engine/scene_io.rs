@@ -22,7 +22,16 @@ pub(super) enum SceneOp {
     LoadSingle(String),
     LoadAdditive(String),
     StreamChunk(ObjectId, usize, String),
+    StreamHlod(ObjectId, usize, String),
     Unload(String),
+}
+
+pub(super) struct AsyncChunkLoad {
+    pub(super) streamer_id: ObjectId,
+    pub(super) chunk_index: usize,
+    pub(super) is_hlod: bool,
+    pub(super) path: String,
+    pub(super) rx: std::sync::mpsc::Receiver<Result<Json, String>>,
 }
 
 pub(super) fn scene_display_name(path: &str, fallback: &str) -> String {
@@ -254,16 +263,65 @@ impl Engine {
         self.pending_scene_ops.borrow_mut().push(SceneOp::Unload(target.to_owned()));
     }
 
+    /// Rebases the scene's floating origin by `shift`, shifting all scene roots, `InstanceBatch`es, `WorldStreamer`
+    /// chunk centers, 3D/2D physics bodies (preserving velocities), and debug lines so coordinates stay near zero.
+    pub fn rebase_world_origin(&self, shift: zengine_math::Vec3) -> [f64; 3] {
+        if shift.x == 0.0 && shift.y == 0.0 && shift.z == 0.0 {
+            return self.scene.borrow().world_origin();
+        }
+        let origin = {
+            let mut s = self.scene.borrow_mut();
+            let o = s.rebase_origin(shift);
+            s.update_world_matrices();
+            self.physics.borrow_mut().rebase_origin(&s, shift);
+            self.physics_2d.borrow_mut().rebase_origin(&s, zengine_math::Vec2::new(shift.x, shift.y));
+            o
+        };
+        for line in self.debug_lines.borrow_mut().iter_mut() {
+            line.a -= shift;
+            line.b -= shift;
+        }
+        origin
+    }
+
     /// Evaluates every enabled, active [`zengine_scene::components::WorldStreamer`] against `anchor` and queues
-    /// additive load/unload operations for chunks crossing their distance thresholds. Returns how many ops were queued.
-    pub fn update_world_streaming(&self, anchor: zengine_math::Vec3) -> usize {
+    /// additive load/unload (or background async) operations for chunks and HLOD proxies crossing distance thresholds.
+    /// Automatically rebases the floating origin when an active streamer's `origin_shift_threshold` is exceeded.
+    pub fn update_world_streaming(&self, mut anchor: zengine_math::Vec3) -> usize {
         use zengine_scene::components::{ChunkOp, WorldStreamer};
         if self.scene.borrow().view::<WorldStreamer>().is_empty() {
             return 0;
         }
+        // Check automatic floating-origin threshold before evaluating chunk distances.
+        let shift_needed = {
+            let scene = self.scene.borrow();
+            let mut threshold = 0.0f32;
+            for cid in scene.view::<WorldStreamer>().to_vec() {
+                let Some(go) = scene.component_owner(cid) else { continue };
+                if !scene.component(cid).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
+                    continue;
+                }
+                if let Some(ws) = scene.get_as::<WorldStreamer>(cid)
+                    && ws.origin_shift_threshold > 0.0
+                    && (threshold == 0.0 || ws.origin_shift_threshold < threshold)
+                {
+                    threshold = ws.origin_shift_threshold;
+                }
+            }
+            threshold > 0.0 && anchor.length() > threshold
+        };
+        if shift_needed {
+            self.rebase_world_origin(anchor);
+            anchor = zengine_math::Vec3::ZERO;
+        }
+
         let norm = |p: &str| p.replace('\\', "/").to_ascii_lowercase();
         let mut loaded_paths: Vec<String> = self.loaded_scenes.borrow().iter().map(|s| norm(&s.path)).collect();
+        for pending in self.async_chunk_loads.borrow().iter() {
+            loaded_paths.push(norm(&pending.path));
+        }
         let mut to_queue: Vec<SceneOp> = Vec::new();
+        let mut to_spawn: Vec<(ObjectId, usize, bool, String)> = Vec::new();
         {
             let mut scene = self.scene.borrow_mut();
             let cids = scene.view::<WorldStreamer>().to_vec();
@@ -273,6 +331,7 @@ impl Engine {
                     continue;
                 }
                 let Some(streamer) = scene.get_as_mut::<WorldStreamer>(cid) else { continue };
+                let use_async = streamer.async_loading && !cfg!(target_os = "emscripten");
                 let ops = streamer.step(anchor);
                 for op in ops {
                     match op {
@@ -280,22 +339,76 @@ impl Engine {
                             let path = streamer.chunks[idx].scene_path.clone();
                             if !loaded_paths.contains(&norm(&path)) {
                                 loaded_paths.push(norm(&path));
-                                to_queue.push(SceneOp::StreamChunk(cid, idx, path));
+                                if use_async {
+                                    to_spawn.push((cid, idx, false, path));
+                                } else {
+                                    to_queue.push(SceneOp::StreamChunk(cid, idx, path));
+                                }
+                            } else if use_async {
+                                streamer.mark_loaded(idx, true);
                             }
                         }
                         ChunkOp::Unload(idx) => {
                             let path = streamer.chunks[idx].scene_path.clone();
                             to_queue.push(SceneOp::Unload(path));
                         }
+                        ChunkOp::LoadHlod(idx) => {
+                            let path = streamer.chunks[idx].hlod_scene_path.clone();
+                            if !path.is_empty() && !loaded_paths.contains(&norm(&path)) {
+                                loaded_paths.push(norm(&path));
+                                if use_async {
+                                    to_spawn.push((cid, idx, true, path));
+                                } else {
+                                    to_queue.push(SceneOp::StreamHlod(cid, idx, path));
+                                }
+                            } else if use_async {
+                                streamer.mark_hlod_loaded(idx, true);
+                            }
+                        }
+                        ChunkOp::UnloadHlod(idx) => {
+                            let path = streamer.chunks[idx].hlod_scene_path.clone();
+                            if !path.is_empty() {
+                                to_queue.push(SceneOp::Unload(path));
+                            }
+                        }
                     }
                 }
             }
         }
-        let count = to_queue.len();
-        if count > 0 {
+        let spawned = to_spawn.len();
+        for (streamer_id, chunk_index, is_hlod, path) in to_spawn {
+            let norm_path = path.replace('\\', "/");
+            let abs = self.db.borrow().absolute_path(&norm_path);
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            zengine_platform::JobSystem::get().submit(move || {
+                let res = if abs.as_os_str().is_empty()
+                    || (!files::is_file(&abs)
+                        && !files::is_file(zengine_scene::sharded::shard_dir(&abs).join("manifest.json")))
+                {
+                    Err(format!("scene '{norm_path}' does not exist"))
+                } else {
+                    zengine_scene::sharded::read_scene_doc(&abs).and_then(|doc| {
+                        if doc.get("format").and_then(Json::as_str) == Some("zengine.scene") {
+                            Ok(doc)
+                        } else {
+                            Err(format!("scene '{norm_path}' has an unsupported format"))
+                        }
+                    })
+                };
+                let _ = tx.send(res);
+            });
+            self.async_chunk_loads.borrow_mut().push(AsyncChunkLoad { streamer_id, chunk_index, is_hlod, path, rx });
+        }
+        let count = to_queue.len() + spawned;
+        if !to_queue.is_empty() {
             self.pending_scene_ops.borrow_mut().extend(to_queue);
         }
         count
+    }
+
+    /// Number of background chunk scene reads currently in flight.
+    pub fn pending_async_chunk_count(&self) -> usize {
+        self.async_chunk_loads.borrow().len()
     }
 
     pub fn pending_scene_op_count(&self) -> usize {
@@ -405,16 +518,22 @@ impl Engine {
 
     pub(super) fn process_pending_scene_load(&self) {
         let ops = std::mem::take(&mut *self.pending_scene_ops.borrow_mut());
-        if ops.is_empty() {
+        let has_async = !self.async_chunk_loads.borrow().is_empty();
+        if ops.is_empty() && !has_async {
             return;
         }
         if self.state.get() == PlayState::Edit {
-            log_warn!("Scene load/unload ignored: scenes are only changed by scripts in Play mode");
+            if !ops.is_empty() {
+                log_warn!("Scene load/unload ignored: scenes are only changed by scripts in Play mode");
+            }
             return;
         }
         for op in ops {
             match op {
-                SceneOp::LoadSingle(raw) => self.exec_load_single(&raw),
+                SceneOp::LoadSingle(raw) => {
+                    self.async_chunk_loads.borrow_mut().clear();
+                    self.exec_load_single(&raw);
+                }
                 SceneOp::LoadAdditive(raw) => {
                     self.exec_load_additive(&raw);
                 }
@@ -427,7 +546,78 @@ impl Engine {
                         streamer.mark_loaded(index, false);
                     }
                 }
+                SceneOp::StreamHlod(cid, index, path) => {
+                    if !self.exec_load_additive(&path)
+                        && let Some(streamer) =
+                            self.scene.borrow_mut().get_as_mut::<zengine_scene::components::WorldStreamer>(cid)
+                        && streamer.chunks.get(index).is_some_and(|chunk| chunk.hlod_scene_path == path)
+                    {
+                        streamer.mark_hlod_loaded(index, false);
+                    }
+                }
                 SceneOp::Unload(target) => self.exec_unload(&target),
+            }
+        }
+        if has_async {
+            let mut ready = Vec::new();
+            let mut still_pending = Vec::new();
+            for item in std::mem::take(&mut *self.async_chunk_loads.borrow_mut()) {
+                match item.rx.try_recv() {
+                    Ok(res) => ready.push((item.streamer_id, item.chunk_index, item.is_hlod, item.path, res)),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => still_pending.push(item),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        ready.push((
+                            item.streamer_id,
+                            item.chunk_index,
+                            item.is_hlod,
+                            item.path,
+                            Err("chunk loader worker disconnected".into()),
+                        ));
+                    }
+                }
+            }
+            *self.async_chunk_loads.borrow_mut() = still_pending;
+            for (cid, index, is_hlod, path, res) in ready {
+                match res {
+                    Ok(doc) => {
+                        let norm_path = path.replace('\\', "/");
+                        let ok = self.exec_load_additive_doc(norm_path, &doc);
+                        let mut unload_hlod_path: Option<String> = None;
+                        if let Some(streamer) =
+                            self.scene.borrow_mut().get_as_mut::<zengine_scene::components::WorldStreamer>(cid)
+                        {
+                            if is_hlod {
+                                streamer.mark_hlod_loaded(index, ok);
+                            } else {
+                                streamer.mark_loaded(index, ok);
+                                // Seamlessly swap out the HLOD proxy on the exact same tick the detail chunk commits.
+                                if ok && streamer.is_hlod_loaded(index) {
+                                    streamer.mark_hlod_loaded(index, false);
+                                    if let Some(c) = streamer.chunks.get(index)
+                                        && !c.hlod_scene_path.is_empty()
+                                    {
+                                        unload_hlod_path = Some(c.hlod_scene_path.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(hp) = unload_hlod_path {
+                            self.exec_unload(&hp);
+                        }
+                    }
+                    Err(e) => {
+                        log_error!("WorldStreamer(Async): failed to load '{path}': {e}");
+                        if let Some(streamer) =
+                            self.scene.borrow_mut().get_as_mut::<zengine_scene::components::WorldStreamer>(cid)
+                        {
+                            if is_hlod {
+                                streamer.mark_hlod_loaded(index, false);
+                            } else {
+                                streamer.mark_loaded(index, false);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -519,14 +709,28 @@ impl Engine {
 
     fn exec_load_additive(&self, raw: &str) -> bool {
         let Some((path, doc)) = self.read_scene_doc(raw, "LoadScene(Additive)") else { return false };
+        self.exec_load_additive_doc(path, &doc)
+    }
+
+    fn exec_load_additive_doc(&self, path: String, doc: &Json) -> bool {
         let h = self.alloc_scene_handle();
         let strip_editor_only = !self.is_editor();
         let doc_name = {
             let mut s = self.scene.borrow_mut();
-            let Some((name, roots)) = SceneSerializer::load_additive(&mut s, &doc, h) else {
+            let Some((name, roots)) = SceneSerializer::load_additive(&mut s, doc, h) else {
                 log_error!("LoadScene(Additive): failed to parse scene '{path}'");
                 return false;
             };
+            let origin = s.world_origin();
+            if origin != [0.0; 3] {
+                for &r in &roots {
+                    if s.is_alive(r) {
+                        let p = s.transform(r).local_position;
+                        let shifted = s.world_to_local_f64([p.x as f64, p.y as f64, p.z as f64]);
+                        s.transform_mut(r).local_position = shifted;
+                    }
+                }
+            }
             strip_editor_only_roots(&mut s, &roots, strip_editor_only);
             name
         };

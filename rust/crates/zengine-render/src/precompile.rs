@@ -237,6 +237,7 @@ pub fn precompile_with_translators(
         for defines in [Vec::new(), vec!["INSTANCE_BATCH=1".into()]] {
             jobs.push((clusters.clone(), "CSCullClusters".into(), Stage::Compute, defines, false));
         }
+        jobs.push((clusters, "CSCullClusterDag".into(), Stage::Compute, vec!["VIRTUAL_DAG=1".into()], false));
         // RayQuery uses shader model 6.5 and a distinct cache format. The other two
         // DDGI kernels and the complete proxy-BVH path use normal compute stages below.
         let source = crate::renderer::ddgi_kernel_source();
@@ -267,6 +268,21 @@ pub fn precompile_with_translators(
             ) {
                 Ok(files) => report.files.extend(files),
                 Err(e) => report.errors.push(format!("ReSTIR GI {entry}: {e}")),
+            }
+        }
+        let (source, defines) = crate::renderer::rt_reflections_kernel_source();
+        for entry in ["CSRtReflectionsTrace", "CSRtReflectionsDenoise"] {
+            match crate::passthrough::precompile_with(
+                dir,
+                &source,
+                entry,
+                &defines,
+                outputs.spirv,
+                outputs.dxil,
+                outputs.reflect,
+            ) {
+                Ok(files) => report.files.extend(files),
+                Err(e) => report.errors.push(format!("RT Reflections {entry}: {e}")),
             }
         }
         let bindless = vec!["ZENGINE_BINDLESS=1".to_owned()];

@@ -40,6 +40,9 @@ pub(super) struct PreparedPass<'s, 'i, 'd, 'g, 'p, 'v, B: RenderBackend> {
     pub(super) cluster_pass: Option<&'p meshlets::Pass<B>>,
     pub(super) instance_pass: Option<&'p meshlets::Pass<B>>,
     pub(super) selected: Vec<Option<&'d meshlets::Clusters<B>>>,
+    pub(super) dag_pass: Option<&'p cluster_dag::DagPass<B>>,
+    pub(super) selected_dag: Vec<Option<&'d cluster_dag::ClusterDag<B>>>,
+    pub(super) dag_error_px: f32,
     pub(super) graph: geometry::Plan<'g, B>,
     pub(super) plans: Vec<Culling>,
     pub(super) split: bool,
@@ -368,10 +371,21 @@ where
     // Decide per view, before binding the main targets. The same cached mesh can be rendered by
     // different cameras and can switch between all six asset choices without a reimport.
     let mode = meshlets::requested(vp.config.geometry_mode).0;
+    static VIRTUAL_GEOM: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let virtual_geom = VIRTUAL_GEOM
+        .get_or_init(|| {
+            std::env::var("ZENGINE_VIRTUAL_GEOMETRY").ok().map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        })
+        .unwrap_or(vp.config.virtual_geometry)
+        && !cfg!(target_os = "emscripten")
+        && !crate::program::no_compute();
+    let dag_error_px = vp.config.cluster_lod_error_px.clamp(0.25, 16.0);
+    let mut dag_pass = None;
+    let mut selected_dag: Vec<Option<&'d cluster_dag::ClusterDag<B>>> = Vec::new();
     let mut cluster_pass = None;
     let mut instance_pass = None;
     let mut selected = Vec::new();
-    if prepass_allowed && mode != crate::GeometryMode::Standard {
+    if prepass_allowed && (mode != crate::GeometryMode::Standard || virtual_geom) {
         for (k, &(run, transparent)) in runs.iter().enumerate().take(unculled) {
             if transparent {
                 break;
@@ -379,6 +393,45 @@ where
             let it = &run[0];
             let r = draws[it.rec].r;
             let single = run.len() == 1 && r.instances.is_none();
+            let common_ok = !(r.instances.is_none() && r.index_count < 3 * 1024)
+                && !(is_deferred && !gbuf_eligible[k])
+                && !it.mat.double_sided
+                && it.mat.blend_mode == 0
+                && !uses_uv1(it)
+                && lightmapped[k].is_none()
+                && customs[k].is_none()
+                && r.mesh.bounds.is_valid()
+                && r.mesh.skin.is_empty()
+                && r.mesh.sub_meshes.len() <= 1
+                && run.iter().all(|i| {
+                    let obj = draws[i.rec].r;
+                    i.shader.is_none()
+                        && obj.deformed_vertices.is_none()
+                        && obj.skin.is_none()
+                        && obj.first_index == 0
+                        && obj.index_count == obj.gpu.indices
+                        && !lod_fade.contains_key(&obj.go)
+                });
+            if !common_ok {
+                continue;
+            }
+            if virtual_geom
+                && single
+                && let Some(dp) = programs.cluster_passes.dag(device)
+                && let Some(clusters) = meshlets::Clusters::<B>::prepare(&r.gpu.clusters, device, list, &r.mesh, false)?
+                && let Some(dag) = cluster_dag::ClusterDag::<B>::prepare(&clusters.dag, device, list, &r.mesh)?
+            {
+                if selected_dag.is_empty() {
+                    selected_dag.resize(runs.len(), None);
+                }
+                dag_pass = Some(dp);
+                selected_dag[k] = Some(dag);
+                pooled[k] = false;
+                continue;
+            }
+            if mode == crate::GeometryMode::Standard {
+                continue;
+            }
             // Manual depth modes use the same compacted LOD stream as the colour pass.
             // Keep Auto's single-object heuristic and the graph's whole-batch planner.
             let instanced = r.instances.as_ref().is_some_and(|c| {
@@ -390,28 +443,9 @@ where
                     )
             });
             if (!single && !instanced && mode != crate::GeometryMode::WorkGraph)
-                || (r.instances.is_none() && r.index_count < 3 * 1024)
-                || (is_deferred && !gbuf_eligible[k])
-                || it.mat.double_sided
-                || it.mat.blend_mode != 0
-                || uses_uv1(it)
-                || lightmapped[k].is_some()
-                || customs[k].is_some()
-                || !r.mesh.bounds.is_valid()
-                || !r.mesh.skin.is_empty()
-                || r.mesh.sub_meshes.len() > 1
                 || r.instances.as_ref().is_some_and(|c| c.octa_grid != 0 || !instance_cull::on_gpu(r))
                 || (mode == crate::GeometryMode::Auto
                     && !meshlets::auto_candidate(r.index_count, &r.bounds, programs.frustum))
-                || !run.iter().all(|i| {
-                    let obj = draws[i.rec].r;
-                    i.shader.is_none()
-                        && obj.deformed_vertices.is_none()
-                        && obj.skin.is_none()
-                        && obj.first_index == 0
-                        && obj.index_count == obj.gpu.indices
-                        && !lod_fade.contains_key(&obj.go)
-                })
             {
                 continue;
             }
@@ -488,8 +522,8 @@ where
             .enumerate()
             .map(|(k, ((&(run, transparent), lightmap), custom))| {
                 let r = draws[run[0].rec].r;
-                if graph.contains(k) || batch_of(run).is_some() {
-                    return Culling::Plain; // drawn from the batch's buffers
+                if graph.contains(k) || batch_of(run).is_some() || selected_dag.get(k).and_then(|d| *d).is_some() {
+                    return Culling::Plain; // drawn from the batch's buffers or cluster LOD DAG
                 }
                 // Not culled: what comes after a shader that ends the culling, and shaders whose order or depth
                 // states matter.
@@ -632,6 +666,9 @@ where
             cluster_pass,
             instance_pass,
             selected,
+            dag_pass,
+            selected_dag,
+            dag_error_px,
             graph,
             plans,
             split,

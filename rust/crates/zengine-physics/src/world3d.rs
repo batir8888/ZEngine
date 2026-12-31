@@ -1319,6 +1319,33 @@ impl PhysicsWorld {
         self.sim.is_some()
     }
 
+    /// Shifts every simulated rigidbody and character controller by `-shift` after a floating-origin rebase,
+    /// preserving velocities, sleep state, and `seen_version` so the next step does not mistake the shift for a teleport.
+    pub fn rebase_origin(&mut self, scene: &Scene, shift: Vec3) {
+        let Some(sim) = &mut self.sim else { return };
+        if shift.x == 0.0 && shift.y == 0.0 && shift.z == 0.0 {
+            return;
+        }
+        let d = tv(shift);
+        for (&go, info) in &mut sim.bodies {
+            let body = &mut sim.w.bodies[info.handle];
+            let mut p = *body.position();
+            p.translation -= d;
+            body.set_position(p, false);
+            info.last_pos -= shift;
+            if scene.is_alive(go) {
+                info.seen_version = scene.transform(go).version();
+            }
+        }
+        for ci in sim.characters.values_mut() {
+            ci.pos -= shift;
+            let body = &mut sim.w.bodies[ci.body];
+            let mut p = *body.position();
+            p.translation -= d;
+            body.set_position(p, false);
+        }
+    }
+
     fn flush_pending(&mut self) {
         let Some(sim) = &mut self.sim else { return };
         // Rebuilt bodies first: their previous motion is the baseline for requests made in the same frame.

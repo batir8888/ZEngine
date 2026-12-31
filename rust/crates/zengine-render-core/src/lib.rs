@@ -32,7 +32,7 @@ pub use zengine_render_shaders::{
 pub use capture::FrameEvent;
 pub use gpu::GraphicsApi;
 pub use pipeline::{
-    GeometryMode, LOCAL_SHADOW_RESOLUTIONS, NearGi, PipelineRendererKind, RenderConfig, RenderPipelineAsset,
-    RendererFeature, RendererFeatureKind, SHADOW_RESOLUTIONS, clamp_resolution,
+    GeometryMode, LOCAL_SHADOW_RESOLUTIONS, NearGi, PipelineRendererKind, ReflectionMode, RenderConfig,
+    RenderPipelineAsset, RendererFeature, RendererFeatureKind, SHADOW_RESOLUTIONS, ShadowMode, clamp_resolution,
 };
 pub use target::RenderTarget;

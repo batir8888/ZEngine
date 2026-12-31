@@ -106,6 +106,7 @@ pub(in super::super) struct SceneViews<'a, B: RenderBackend> {
     pub(in super::super) probes: Option<&'a [B::View; 3]>,
     pub(in super::super) cascades: Option<&'a B::View>,
     pub(in super::super) local: Option<&'a B::View>,
+    pub(in super::super) vsm_table: Option<(&'a B::Buffer, BufferRange)>,
     pub(in super::super) cells: Option<(&'a B::Buffer, BufferRange)>,
     pub(in super::super) materials: Option<(&'a B::Buffer, BufferRange)>,
     pub(in super::super) scene_depth: Option<&'a B::View>,
@@ -128,6 +129,7 @@ impl<B: RenderBackend> Default for SceneViews<'_, B> {
             probes: None,
             cascades: None,
             local: None,
+            vsm_table: None,
             cells: None,
             materials: None,
             scene_depth: None,
@@ -152,6 +154,9 @@ impl<'a, B: RenderBackend> SceneViews<'a, B> {
         }
         if let Some(m) = self.local {
             (binds[18], binds[26]) = (Bind::Texture(m), Bind::Texture(m));
+        }
+        if let Some((buffer, range)) = self.vsm_table {
+            binds[32] = Bind::Buffer(buffer, range);
         }
         if let Some((buffer, range)) = self.cells {
             binds[33] = Bind::Buffer(buffer, range);

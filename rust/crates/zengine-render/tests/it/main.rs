@@ -2,6 +2,7 @@
 //! are linked once rather than once per file (cargo makes every top-level file of `tests/` its own binary).
 
 mod antialiasing;
+mod async_compute;
 mod auto_lighting;
 mod bindless;
 mod builtin_shaders;
@@ -27,6 +28,7 @@ mod raytracing;
 mod render;
 mod render_graph;
 mod render_thread;
+mod rt_reflections;
 mod shader_passes;
 mod shadergraph;
 mod shaders;
@@ -38,6 +40,8 @@ mod streaming;
 mod tilemap;
 mod ui_batching;
 mod vfx;
+mod virtual_geometry;
 mod virtual_textures;
+mod vsm;
 #[cfg(not(target_os = "emscripten"))]
 mod vulkan;

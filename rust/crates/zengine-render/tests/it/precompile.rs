@@ -17,8 +17,8 @@ use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
 
-// Two DDGI and three ReSTIR kernels each ship rtspv, dxil and dxil.txt.
-pub(crate) const RAY_KERNELS: usize = 2 + 3;
+// Two DDGI, three ReSTIR and two RT reflection kernels each ship rtspv, dxil and dxil.txt.
+pub(crate) const RAY_KERNELS: usize = 2 + 3 + 2;
 
 pub(crate) fn native_stages() -> usize {
     BUILTIN_STAGES.len()
@@ -26,7 +26,7 @@ pub(crate) fn native_stages() -> usize {
         + BUILTIN_NATIVE_STAGES.len()
         + culling_kernels().len()
         + cascade_kernels().count()
-        + 5 // Deferred lighting, two meshlet culling variants and two native MSAA stages
+        + 6 // Deferred lighting, two meshlet culling variants, virtual cluster DAG culling and two native MSAA stages
         + zengine_render::renderer::fsr3_kernels().len()
 }
 

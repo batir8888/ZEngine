@@ -106,6 +106,58 @@ impl NearGi {
     }
 }
 
+/// Specular reflection backend. RayTraced requests inline hardware RayQuery reflections over the DDGI scene TLAS,
+/// automatically falling back to ScreenSpace (SSR) when hardware ray queries or the TLAS are unavailable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReflectionMode {
+    #[default]
+    ScreenSpace,
+    RayTraced,
+}
+
+impl ReflectionMode {
+    pub fn from_name(name: &str) -> Self {
+        if name.eq_ignore_ascii_case("RayTraced") || name.eq_ignore_ascii_case("Rtx") {
+            Self::RayTraced
+        } else {
+            Self::ScreenSpace
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ScreenSpace => "ScreenSpace",
+            Self::RayTraced => "RayTraced",
+        }
+    }
+}
+
+/// Directional shadow mapping strategy. Virtual uses paged clipmap virtual shadow maps (128x128 physical tiles)
+/// with world-space static page caching, falling back to Cascaded when shadow maps are disabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShadowMode {
+    #[default]
+    Cascaded,
+    Virtual,
+}
+
+impl ShadowMode {
+    pub fn from_name(name: &str) -> Self {
+        if name.eq_ignore_ascii_case("Virtual") || name.eq_ignore_ascii_case("Vsm") {
+            Self::Virtual
+        } else {
+            Self::Cascaded
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cascaded => "Cascaded",
+            Self::Virtual => "Virtual",
+        }
+    }
+}
+
 /// Allowed square shadow map resolutions for directional cascades and local shadow slices.
 pub const SHADOW_RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 pub const LOCAL_SHADOW_RESOLUTIONS: [u32; 4] = [256, 512, 1024, 2048];
@@ -354,6 +406,8 @@ pub struct RenderConfig {
     pub overlays_enabled: bool,
     pub post_processing_enabled: bool,
     // ---- Shadows ----
+    pub shadow_mode: ShadowMode,
+    pub vsm_physical_pages: u32,
     pub shadow_resolution: u32,
     pub local_shadow_resolution: u32,
     pub max_local_shadow_slices: u32,
@@ -373,7 +427,11 @@ pub struct RenderConfig {
     pub gi_max_rays_per_frame: u32,
     pub gi_target_ms: f32,
     pub geometry_mode: GeometryMode,
+    pub virtual_geometry: bool,
+    pub cluster_lod_error_px: f32,
     pub near_gi: NearGi,
+    pub reflections: ReflectionMode,
+    pub async_compute: bool,
     // ---- 2D Radiance Cascades (isolated from 3D DDGI, G-6.3) ----
     pub rc2d_enabled: bool,
     pub rc2d_cascades: u32,
@@ -393,6 +451,8 @@ impl Default for RenderConfig {
             transparent_enabled: true,
             overlays_enabled: true,
             post_processing_enabled: true,
+            shadow_mode: ShadowMode::Cascaded,
+            vsm_physical_pages: 512,
             shadow_resolution: 2048,
             local_shadow_resolution: 1024,
             max_local_shadow_slices: 64,
@@ -410,7 +470,11 @@ impl Default for RenderConfig {
             gi_max_rays_per_frame: 1 << 18,
             gi_target_ms: 1.5,
             geometry_mode: GeometryMode::Auto,
+            virtual_geometry: false,
+            cluster_lod_error_px: 1.5,
             near_gi: NearGi::ScreenSpace,
+            reflections: ReflectionMode::ScreenSpace,
+            async_compute: false,
             rc2d_enabled: false,
             rc2d_cascades: 4,
             rc2d_ray_count: 4,
@@ -423,6 +487,7 @@ impl Default for RenderConfig {
 impl RenderConfig {
     pub fn clamped(mut self) -> Self {
         self.shadow_resolution = clamp_resolution(self.shadow_resolution, &SHADOW_RESOLUTIONS);
+        self.vsm_physical_pages = self.vsm_physical_pages.clamp(64, 1024);
         self.local_shadow_resolution = clamp_resolution(self.local_shadow_resolution, &LOCAL_SHADOW_RESOLUTIONS);
         self.max_local_shadow_slices = self.max_local_shadow_slices.clamp(8, 64);
         self.shadow_depth_bias = self.shadow_depth_bias.clamp(0, 100_000);
@@ -438,6 +503,7 @@ impl RenderConfig {
         self.gi_brightest_clamp = self.gi_brightest_clamp.clamp(0.5, 64.0);
         self.gi_max_rays_per_frame = self.gi_max_rays_per_frame.clamp(1 << 15, 1 << 19);
         self.gi_target_ms = self.gi_target_ms.clamp(0.25, 16.0);
+        self.cluster_lod_error_px = self.cluster_lod_error_px.clamp(0.25, 16.0);
         self.rc2d_cascades = self.rc2d_cascades.clamp(2, 6);
         self.rc2d_ray_count = match self.rc2d_ray_count {
             0..=5 => 4,
@@ -517,6 +583,8 @@ impl RenderPipelineAsset {
                 "postProcessing": c.post_processing_enabled,
             },
             "shadows": {
+                "mode": c.shadow_mode.name(),
+                "vsmPhysicalPages": c.vsm_physical_pages,
                 "cascades": self.shadow_cascades.clamp(1, 4),
                 "distance": self.shadow_distance.clamp(1.0, 100_000.0),
                 "splitLambda": self.shadow_split_lambda.clamp(0.0, 1.0),
@@ -547,7 +615,11 @@ impl RenderPipelineAsset {
                 "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
                 "giTargetMs": c.gi_target_ms,
                 "geometryMode": c.geometry_mode.name(),
+                "virtualGeometry": c.virtual_geometry,
+                "clusterLodErrorPx": c.cluster_lod_error_px,
                 "nearGi": c.near_gi.name(),
+                "reflections": c.reflections.name(),
+                "asyncCompute": c.async_compute,
             },
             "radianceCascades2d": {
                 "enabled": c.rc2d_enabled,
@@ -599,6 +671,12 @@ impl RenderPipelineAsset {
             }
         }
         if let Some(s) = o.get("shadows").and_then(Json::as_object) {
+            if let Some(v) = s.get("mode").and_then(Json::as_str) {
+                a.config.shadow_mode = ShadowMode::from_name(v);
+            }
+            if let Some(v) = s.get("vsmPhysicalPages").and_then(Json::as_u64) {
+                a.config.vsm_physical_pages = v as u32;
+            }
             if let Some(v) = s.get("cascades").and_then(Json::as_i64) {
                 a.shadow_cascades = (v as i32).clamp(1, 4);
             }
@@ -681,8 +759,20 @@ impl RenderPipelineAsset {
             if let Some(v) = q.get("geometryMode").and_then(Json::as_str) {
                 a.config.geometry_mode = GeometryMode::from_name(v);
             }
+            if let Some(v) = q.get("virtualGeometry").and_then(Json::as_bool) {
+                a.config.virtual_geometry = v;
+            }
+            if let Some(v) = q.get("clusterLodErrorPx").and_then(Json::as_f64) {
+                a.config.cluster_lod_error_px = v as f32;
+            }
             if let Some(v) = q.get("nearGi").and_then(Json::as_str) {
                 a.config.near_gi = NearGi::from_name(v);
+            }
+            if let Some(v) = q.get("reflections").and_then(Json::as_str) {
+                a.config.reflections = ReflectionMode::from_name(v);
+            }
+            if let Some(v) = q.get("asyncCompute").and_then(Json::as_bool) {
+                a.config.async_compute = v;
             }
         }
         if let Some(rc) = o.get("radianceCascades2d").and_then(Json::as_object) {
@@ -841,10 +931,14 @@ mod tests {
         };
         asset.config.renderer_kind = PipelineRendererKind::Deferred;
         asset.config.near_gi = NearGi::RtxHigh;
+        asset.config.reflections = ReflectionMode::RayTraced;
         let parsed = RenderPipelineAsset::from_json(&asset.to_json()).expect("parse deferred pipeline");
         assert_eq!(parsed.renderer_kind, PipelineRendererKind::Deferred);
         assert_eq!(parsed.config.renderer_kind, PipelineRendererKind::Deferred);
         assert_eq!(parsed.config.near_gi, NearGi::RtxHigh);
+        assert_eq!(parsed.config.reflections, ReflectionMode::RayTraced);
+        assert_eq!(ReflectionMode::from_name("Unknown"), ReflectionMode::ScreenSpace);
+        assert_eq!(RenderConfig::default().reflections, ReflectionMode::ScreenSpace);
         assert_eq!(NearGi::from_name("Unknown"), NearGi::ScreenSpace);
         assert_eq!(RenderConfig::default().near_gi, NearGi::ScreenSpace);
         assert_eq!(parsed.renderer_kind.effective(true), PipelineRendererKind::Deferred);
