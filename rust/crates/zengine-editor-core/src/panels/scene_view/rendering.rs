@@ -308,16 +308,12 @@ impl EditorApp {
         db.version().hash(h);
         db.resolve_epoch().hash(h);
         db.cache_generation().hash(h);
+        drop(db);
+        drop(scene);
         zengine_ui::font::FontLibrary::generation().hash(h);
+        let p = self.engine.active_pipeline();
+        p.hash_render_state(h);
         let s = self.engine.settings();
-        s.shadow_cascades.hash(h);
-        s.shadow_distance.to_bits().hash(h);
-        s.auto_lighting.hash(h);
-        if let Some((a, b)) = s.temporal_upscale() {
-            [a.to_bits(), b.to_bits()].hash(h);
-        } else {
-            0u8.hash(h);
-        }
         s.transparency_sort_mode.hash(h);
         for a in [s.transparency_sort_axis.x, s.transparency_sort_axis.y, s.transparency_sort_axis.z] {
             a.to_bits().hash(h);
@@ -346,16 +342,9 @@ impl EditorApp {
             || !self.engine.gizmo_lines().is_empty()
     }
 
-    // Scene view keeps its own visualization settings, but shares geometry with game cameras.
-    pub(super) fn view_geometry_mode(&self) -> zengine_render::GeometryMode {
-        let asset = self.engine.active_pipeline_asset();
-        self.engine.settings().effective_render_config(asset.as_deref()).geometry_mode
-    }
-
     pub(super) fn game_view_signature(&self, rt: &RenderTarget) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.edit_view_common_hash(&mut h);
-        self.view_geometry_mode().hash(&mut h);
         rt.width.hash(&mut h);
         rt.height.hash(&mut h);
         rt.unorm_view.id.hash(&mut h);
@@ -369,7 +358,6 @@ impl EditorApp {
     pub(super) fn scene_view_signature(&self, rt: &RenderTarget, queued_lines: usize) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.edit_view_common_hash(&mut h);
-        self.view_geometry_mode().hash(&mut h);
         rt.width.hash(&mut h);
         rt.height.hash(&mut h);
         rt.unorm_view.id.hash(&mut h);
@@ -469,7 +457,7 @@ impl EditorApp {
                 }
                 let mut base = self.view_params_base();
                 base.draw_debug_lines = true;
-                base.temporal_upscale = e.settings().temporal_upscale();
+                base.temporal_upscale = e.active_pipeline().temporal_upscale();
                 // The scene's cameras: render texture cameras, then those of the shown display by depth.
                 let passes =
                     zengine_engine::camera_passes(&e, rt.width, rt.height, self.views.scene_view.game_display, &base);
@@ -582,16 +570,17 @@ impl EditorApp {
         self.renderer = Some(r);
     }
 
-    /// View parameters from the project settings (shadows, sorting layers, `_Time`).
+    /// View parameters from the active `.rpipeline` and project settings (sorting layers, `_Time`).
     pub(super) fn view_params_base(&self) -> ViewParams<'static> {
-        let geometry_mode = self.view_geometry_mode();
+        let pipeline = self.engine.active_pipeline();
         let settings = self.engine.settings();
         ViewParams {
-            config: zengine_render::RenderConfig { geometry_mode, ..Default::default() },
+            config: pipeline.config,
             time: if self.editing() { gui::get_time() as f32 } else { self.engine.time.get() as f32 },
-            shadow_cascades: settings.shadow_cascades,
-            shadow_distance: settings.shadow_distance,
-            auto_lighting: settings.auto_lighting,
+            shadow_cascades: pipeline.shadow_cascades,
+            shadow_distance: pipeline.shadow_distance,
+            shadow_split_lambda: pipeline.shadow_split_lambda,
+            auto_lighting: pipeline.auto_lighting,
             sorting_layers: self.engine.sorting_layers_arc(),
             transparency_sort_mode: settings.transparency_sort_mode,
             transparency_sort_axis: settings.transparency_sort_axis,

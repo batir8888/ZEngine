@@ -320,17 +320,30 @@ pub fn audit_project(project_root: &Path, db: &mut AssetDatabase, settings: &Pro
         }
     }
 
-    if total_texture_bytes > 128 * 1024 * 1024 && !settings.texture_streaming {
+    let pipeline_ref = settings.active_pipeline_ref();
+    let streaming_enabled = if pipeline_ref.is_empty() {
+        false
+    } else {
+        let resolved = db.path_from_ref(pipeline_ref);
+        let rel = if resolved.is_empty() { pipeline_ref } else { resolved.as_str() };
+        zengine_core::files::read_text_file(db.absolute_path(rel))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Json>(&t).ok())
+            .and_then(|j| j.pointer("/streaming/enabled").and_then(Json::as_bool))
+            .unwrap_or(false)
+    };
+    if total_texture_bytes > 128 * 1024 * 1024 && !streaming_enabled {
+        let asset_label = if pipeline_ref.is_empty() { "ProjectSettings.json" } else { pipeline_ref };
         report.push(
             AuditSeverity::Warning,
             "Settings",
-            "ProjectSettings.json",
+            asset_label,
             "streaming-disabled",
             format!(
                 "Project has {:.0} MB of textures on disk, but Texture Streaming is disabled.",
                 total_texture_bytes as f64 / (1024.0 * 1024.0)
             ),
-            "Enable streamingMipmapsActive in Project Settings.",
+            "Enable Texture Streaming in the active .rpipeline asset.",
         );
     }
 

@@ -122,24 +122,23 @@ fn a_disabled_post_process_turns_anti_aliasing_off() {
     assert!(smooth(&e), "its own post-processing keeps it");
     e.scene().borrow_mut().component_mut(post).unwrap().enabled = false;
     assert!(!smooth(&e), "switched off: no effects at all");
-    // Whatever the camera or the project ask for.
-    e.settings_mut().antialiasing = 3;
+    // Whatever the camera or the pipeline ask for.
+    e.mutate_active_pipeline(|p| p.antialiasing = 3);
     e.scene().borrow_mut().get_as_mut::<Camera>(id).unwrap().antialiasing = 4;
-    let base = ViewParams { auto_lighting: true, ..Default::default() };
-    assert_eq!(camera_passes(&e, 64, 32, 0, &base)[0].vp.antialiasing, Antialiasing::Off);
+    assert_eq!(camera_passes(&e, 64, 32, 0, &ViewParams::default())[0].vp.antialiasing, Antialiasing::Off);
 }
 
 #[test]
-fn anti_aliasing_comes_from_the_camera_or_the_project() {
+fn anti_aliasing_comes_from_the_camera_or_the_pipeline() {
     let tmp = tempfile::tempdir().unwrap();
     let e = engine(&tmp.path().join("Cameras"));
     let id = camera(&e, "Main", |_| {});
     let mode = |e: &Engine, auto_lighting: bool| {
-        let base = ViewParams { auto_lighting, ..Default::default() };
-        camera_passes(e, 64, 32, 0, &base)[0].vp.antialiasing
+        e.mutate_active_pipeline(|p| p.auto_lighting = auto_lighting);
+        camera_passes(e, 64, 32, 0, &ViewParams::default())[0].vp.antialiasing
     };
     let set = |e: &Engine, f: &dyn Fn(&mut Camera)| f(e.scene().borrow_mut().get_as_mut::<Camera>(id).unwrap());
-    let sharpness = e.settings().fsr_sharpness;
+    let sharpness = e.active_pipeline().fsr_sharpness;
     let taa = Antialiasing::Taa { sharpness };
 
     // Auto: SMAA with the automatic look only (not 2D, not with Automatic lighting off).
@@ -147,10 +146,12 @@ fn anti_aliasing_comes_from_the_camera_or_the_project() {
     assert_eq!(mode(&e, false), Antialiasing::Off);
     set(&e, &|c| c.orthographic = true);
     assert_eq!(mode(&e, true), Antialiasing::Off);
-    // The project's choice reaches 2D cameras too.
-    for (project, expected) in [(1, Antialiasing::Off), (2, Antialiasing::Fxaa), (3, Antialiasing::Smaa), (4, taa)] {
-        e.settings_mut().antialiasing = project;
-        assert_eq!(mode(&e, true), expected, "project {project}");
+    // The pipeline's choice reaches 2D cameras too (including MSAA4x).
+    for (pipeline_aa, expected) in
+        [(1, Antialiasing::Off), (2, Antialiasing::Fxaa), (3, Antialiasing::Smaa), (4, taa), (6, Antialiasing::Msaa4)]
+    {
+        e.mutate_active_pipeline(|p| p.antialiasing = pipeline_aa);
+        assert_eq!(mode(&e, true), expected, "pipeline AA {pipeline_aa}");
     }
     // The camera's own choice wins.
     set(&e, &|c| c.antialiasing = 3);
@@ -262,6 +263,73 @@ fn active_pipeline_controls_camera_geometry_across_asset_refreshes() {
     assert_eq!(mode(), GeometryMode::WorkGraph);
     asset.config.geometry_mode = GeometryMode::Standard;
     std::fs::write(root.join(rel), asset.to_json().to_string()).unwrap();
-    *e.pipeline_asset_cache.borrow_mut() = None;
+    e.invalidate_pipeline_cache();
     assert_eq!(mode(), GeometryMode::Standard);
+}
+
+#[test]
+fn quality_levels_switch_active_pipeline_and_all_pipeline_fields_apply() {
+    use zengine_engine::QualityLevel;
+    use zengine_render::RenderPipelineAsset;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("QualityPipelines");
+    let e = engine(&root);
+    camera(&e, "Main", |_| {});
+
+    let low_path = "Assets/Settings/Low.rpipeline";
+    let mut low = RenderPipelineAsset {
+        auto_lighting: false,
+        shadow_cascades: 2,
+        shadow_distance: 45.0,
+        shadow_split_lambda: 0.6,
+        antialiasing: 2, // FXAA
+        upscaling: 3,    // FSR 3.1
+        render_scale: 0.67,
+        fsr_sharpness: 0.75,
+        occlusion_culling: false,
+        ..Default::default()
+    };
+    low.config.shadow_resolution = 1024;
+    std::fs::write(root.join(low_path), low.to_json().to_string()).unwrap();
+
+    let high_path = "Assets/Settings/High.rpipeline";
+    let mut high = RenderPipelineAsset {
+        shadow_cascades: 4,
+        shadow_distance: 220.0,
+        antialiasing: 6, // MSAA4x
+        ..Default::default()
+    };
+    high.config.shadow_resolution = 4096;
+    std::fs::write(root.join(high_path), high.to_json().to_string()).unwrap();
+
+    e.db().borrow_mut().refresh();
+    {
+        let mut s = e.settings_mut();
+        s.quality_levels = vec![
+            QualityLevel { name: "Low".into(), render_pipeline: low_path.into() },
+            QualityLevel { name: "High".into(), render_pipeline: high_path.into() },
+        ];
+    }
+
+    e.set_runtime_quality_level(0);
+    let vp_low = &camera_passes(&e, 64, 32, 0, &ViewParams::default())[0].vp;
+    assert!(!vp_low.auto_lighting);
+    assert_eq!(vp_low.shadow_cascades, 2);
+    assert_eq!(vp_low.shadow_distance, 45.0);
+    assert!((vp_low.shadow_split_lambda - 0.6).abs() < 1e-5);
+    assert_eq!(vp_low.antialiasing, Antialiasing::Fxaa);
+    assert_eq!(vp_low.temporal_upscale, Some((0.67, 0.75)));
+    assert!(!vp_low.occlusion_culling);
+    assert_eq!(vp_low.config.shadow_resolution, 1024);
+
+    e.set_runtime_quality_level(1);
+    let vp_high = &camera_passes(&e, 64, 32, 0, &ViewParams::default())[0].vp;
+    assert!(vp_high.auto_lighting);
+    assert_eq!(vp_high.shadow_cascades, 4);
+    assert_eq!(vp_high.shadow_distance, 220.0);
+    assert_eq!(vp_high.antialiasing, Antialiasing::Msaa4);
+    assert_eq!(vp_high.temporal_upscale, None);
+    assert!(vp_high.occlusion_culling);
+    assert_eq!(vp_high.config.shadow_resolution, 4096);
 }

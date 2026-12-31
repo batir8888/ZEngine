@@ -345,24 +345,11 @@ pub fn setting_section(key: &str) -> &'static str {
         "gravity" | "gravity2D" | "fixedTimestep" | "collisionMatrix" | "physicsTuning" => "physics",
         "transparencySortMode"
         | "transparencySortAxis"
-        | "shadowCascades"
-        | "shadowDistance"
-        | "shadowSplitLambda"
-        | "autoLighting"
         | "rayTracing"
         | "graphicsApis"
-        | "antiAliasing"
-        | "upscaling"
-        | "renderScale"
-        | "fsrSharpness"
-        | "dynamicResolution"
-        | "streamingMipmaps"
-        | "streamingMipmapsMemoryBudget"
-        | "streamingMipmapsMaxLevelReduction"
         | "renderPipeline"
-        | "renderConfig"
         | "activeQualityLevel"
-        | "qualityProfiles" => "graphics",
+        | "qualityLevels" => "graphics",
         "diagnostics" => "diagnostics",
         _ => "general",
     }

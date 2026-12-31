@@ -50,7 +50,7 @@ pub use scaffold::{
     create_multiplayer_project, create_project_from_template, create_project_on_disk, is_project_directory,
 };
 pub use settings::{
-    ANTIALIASING_NAMES, BUILTIN_TAGS, BuildProfile, BuildScene, FULLSCREEN_MODE_NAMES, ProjectSettings, QualityProfile,
+    ANTIALIASING_NAMES, BUILTIN_TAGS, BuildProfile, BuildScene, FULLSCREEN_MODE_NAMES, ProjectSettings, QualityLevel,
     UPSCALING_NAMES,
 };
 pub use test_session::{TestResult, TestSession};

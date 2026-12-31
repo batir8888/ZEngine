@@ -9,7 +9,7 @@ use zengine_math::Mat4;
 use crate::renderer::command_buffer::{CameraEvent, CommandBuffer, RenderTargetId};
 
 /// Shading path selected by a [`RenderPipelineAsset`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PipelineRendererKind {
     #[default]
     Forward,
@@ -86,7 +86,7 @@ impl GeometryMode {
 }
 
 /// Near-field diffuse GI. RtxHigh requests one hardware ray per shaded pixel, with SSRTGI as fallback.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum NearGi {
     #[default]
     ScreenSpace,
@@ -108,7 +108,7 @@ impl NearGi {
 
 /// Specular reflection backend. RayTraced requests inline hardware RayQuery reflections over the DDGI scene TLAS,
 /// automatically falling back to ScreenSpace (SSR) when hardware ray queries or the TLAS are unavailable.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ReflectionMode {
     #[default]
     ScreenSpace,
@@ -134,7 +134,7 @@ impl ReflectionMode {
 
 /// Directional shadow mapping strategy. Virtual uses paged clipmap virtual shadow maps (128x128 physical tiles)
 /// with world-space static page caching, falling back to Cascaded when shadow maps are disabled.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ShadowMode {
     #[default]
     Cascaded,
@@ -564,7 +564,220 @@ impl Default for RenderPipelineAsset {
     }
 }
 
+const AA_NAMES: [&str; 7] = ["Auto", "Off", "FXAA", "SMAA", "TAA", "FastTAA", "MSAA4x"];
+const UPSCALE_NAMES: [&str; 4] = ["Off", "Bilinear", "FSR 1", "FSR 3.1"];
+
 impl RenderPipelineAsset {
+    /// Returns `(render_scale, fsr_sharpness)` when AMD FSR 3.1 temporal upscaling is active.
+    pub fn temporal_upscale(&self) -> Option<(f32, f32)> {
+        (self.upscaling == 3).then_some((self.render_scale.clamp(0.25, 1.0), self.fsr_sharpness.clamp(0.0, 1.0)))
+    }
+
+    /// Texture streaming configuration for the renderer, or `None` when streaming is disabled.
+    pub fn texture_streaming(&self) -> Option<crate::renderer::TextureStreaming> {
+        self.texture_streaming.then(|| crate::renderer::TextureStreaming {
+            budget_mb: self.streaming_budget_mb.max(0.0),
+            max_level_reduction: self.streaming_max_level_reduction.clamp(0, 7) as u32,
+            upload_mb_per_view: self.config.streaming_upload_mb_per_view.clamp(1.0, 256.0),
+        })
+    }
+
+    /// Clamps every numeric setting into its valid range and keeps `config.renderer_kind` in sync.
+    pub fn clamped(mut self) -> Self {
+        self.config.renderer_kind = self.renderer_kind;
+        self.config = self.config.clamped();
+        self.shadow_cascades = self.shadow_cascades.clamp(1, 4);
+        self.shadow_distance = self.shadow_distance.clamp(1.0, 100_000.0);
+        self.shadow_split_lambda = self.shadow_split_lambda.clamp(0.0, 1.0);
+        self.antialiasing = self.antialiasing.clamp(0, 6);
+        self.upscaling = self.upscaling.clamp(0, 3);
+        self.render_scale = self.render_scale.clamp(0.25, 1.0);
+        self.fsr_sharpness = self.fsr_sharpness.clamp(0.0, 1.0);
+        self.streaming_budget_mb = self.streaming_budget_mb.max(0.0);
+        self.streaming_max_level_reduction = self.streaming_max_level_reduction.clamp(0, 7);
+        self
+    }
+
+    /// Standard Low / Medium / High / Ultra pipeline presets (`High` matches [`Self::default`]).
+    pub fn default_presets() -> Vec<(&'static str, Self)> {
+        let high_cfg = RenderConfig::default();
+        let low = Self {
+            name: "Low Pipeline".into(),
+            auto_lighting: false,
+            shadow_cascades: 1,
+            shadow_distance: 50.0,
+            shadow_split_lambda: 0.0,
+            antialiasing: 2, // FXAA
+            upscaling: 2,    // FSR 1
+            render_scale: 0.75,
+            fsr_sharpness: 0.8,
+            dynamic_resolution: true,
+            occlusion_culling: true,
+            texture_streaming: true,
+            streaming_budget_mb: 256.0,
+            streaming_max_level_reduction: 3,
+            config: RenderConfig {
+                shadow_resolution: 512,
+                local_shadow_resolution: 256,
+                max_local_shadow_slices: 16,
+                occlusion_min_triangles: 250_000,
+                lod_bias: 0.5,
+                max_lod_level: 1,
+                anisotropic_filtering: 2,
+                bloom_levels: 3,
+                ssr_steps: 16,
+                gi_max_rays_per_frame: 1 << 16,
+                gi_target_ms: 0.75,
+                vt_tiles_per_view: 16,
+                streaming_upload_mb_per_view: 8.0,
+                ..high_cfg
+            },
+            ..Self::default()
+        };
+        let medium = Self {
+            name: "Medium Pipeline".into(),
+            auto_lighting: true,
+            shadow_cascades: 2,
+            shadow_distance: 100.0,
+            shadow_split_lambda: 0.0,
+            antialiasing: 3, // SMAA
+            upscaling: 0,
+            render_scale: 1.0,
+            fsr_sharpness: 0.85,
+            dynamic_resolution: true,
+            occlusion_culling: true,
+            texture_streaming: false,
+            streaming_budget_mb: 512.0,
+            streaming_max_level_reduction: 2,
+            config: RenderConfig {
+                shadow_resolution: 1024,
+                local_shadow_resolution: 512,
+                max_local_shadow_slices: 32,
+                occlusion_min_triangles: 500_000,
+                lod_bias: 0.8,
+                max_lod_level: 0,
+                anisotropic_filtering: 4,
+                bloom_levels: 5,
+                ssr_steps: 32,
+                gi_max_rays_per_frame: 1 << 17,
+                gi_target_ms: 1.0,
+                vt_tiles_per_view: 24,
+                streaming_upload_mb_per_view: 12.0,
+                ..high_cfg
+            },
+            ..Self::default()
+        };
+        let high = Self { name: "High Pipeline".into(), ..Self::default() };
+        let ultra = Self {
+            name: "Ultra Pipeline".into(),
+            auto_lighting: true,
+            shadow_cascades: 4,
+            shadow_distance: 300.0,
+            shadow_split_lambda: 0.85,
+            antialiasing: 4, // TAA
+            upscaling: 0,
+            render_scale: 1.0,
+            fsr_sharpness: 0.9,
+            dynamic_resolution: false,
+            occlusion_culling: true,
+            texture_streaming: false,
+            streaming_budget_mb: 1024.0,
+            streaming_max_level_reduction: 1,
+            config: RenderConfig {
+                shadow_resolution: 4096,
+                local_shadow_resolution: 2048,
+                max_local_shadow_slices: 64,
+                occlusion_min_triangles: 1_000_000,
+                lod_bias: 2.0,
+                max_lod_level: 0,
+                anisotropic_filtering: 16,
+                bloom_levels: 6,
+                ssr_steps: 64,
+                contact_shadow_thickness: 0.05,
+                gi_brightest_clamp: 6.0,
+                gi_max_rays_per_frame: 1 << 19,
+                gi_target_ms: 3.0,
+                vt_tiles_per_view: 64,
+                streaming_upload_mb_per_view: 32.0,
+                ..high_cfg
+            },
+            ..Self::default()
+        };
+        vec![("Low", low), ("Medium", medium), ("High", high), ("Ultra", ultra)]
+    }
+
+    /// Hashes all rendering-relevant fields so edit-mode view caches invalidate on any pipeline edit.
+    pub fn hash_render_state(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash as _;
+        let c = self.config;
+        (
+            self.renderer_kind,
+            self.auto_lighting,
+            self.shadow_cascades,
+            self.shadow_distance.to_bits(),
+            self.shadow_split_lambda.to_bits(),
+            self.antialiasing,
+            self.upscaling,
+            self.render_scale.to_bits(),
+        )
+            .hash(h);
+        (
+            self.fsr_sharpness.to_bits(),
+            self.dynamic_resolution,
+            self.occlusion_culling,
+            self.texture_streaming,
+            self.streaming_budget_mb.to_bits(),
+            self.streaming_max_level_reduction,
+            self.features.len(),
+        )
+            .hash(h);
+        (
+            c.renderer_kind,
+            c.shadows_enabled,
+            c.skybox_enabled,
+            c.opaque_enabled,
+            c.transparent_enabled,
+            c.overlays_enabled,
+            c.post_processing_enabled,
+            c.shadow_mode,
+        )
+            .hash(h);
+        (
+            c.vsm_physical_pages,
+            c.shadow_resolution,
+            c.local_shadow_resolution,
+            c.max_local_shadow_slices,
+            c.shadow_depth_bias,
+            c.shadow_slope_bias_milli,
+            c.cascade_blend_fraction.to_bits(),
+            c.occlusion_min_triangles,
+        )
+            .hash(h);
+        (
+            c.lod_bias.to_bits(),
+            c.max_lod_level,
+            c.anisotropic_filtering,
+            c.bloom_levels,
+            c.ssr_steps,
+            c.contact_shadow_thickness.to_bits(),
+            c.gi_brightest_clamp.to_bits(),
+            c.gi_max_rays_per_frame,
+        )
+            .hash(h);
+        (
+            c.gi_target_ms.to_bits(),
+            c.geometry_mode,
+            c.virtual_geometry,
+            c.cluster_lod_error_px.to_bits(),
+            c.near_gi,
+            c.reflections,
+            c.async_compute,
+            c.rc2d_enabled,
+        )
+            .hash(h);
+        (c.rc2d_cascades, c.rc2d_ray_count, c.vt_tiles_per_view, c.streaming_upload_mb_per_view.to_bits()).hash(h);
+    }
+
     pub fn to_json(&self) -> Json {
         let c = self.config.clamped();
         let features: Vec<Json> = self.features.iter().map(RendererFeature::to_json).collect();
@@ -602,7 +815,7 @@ impl RenderPipelineAsset {
                 "maxLodLevel": c.max_lod_level,
             },
             "quality": {
-                "antiAliasing": self.antialiasing.clamp(0, 5),
+                "antiAliasing": self.antialiasing.clamp(0, 6),
                 "upscaling": self.upscaling.clamp(0, 3),
                 "renderScale": self.render_scale.clamp(0.25, 1.0),
                 "fsrSharpness": self.fsr_sharpness.clamp(0.0, 1.0),
@@ -720,11 +933,23 @@ impl RenderPipelineAsset {
             }
         }
         if let Some(q) = o.get("quality").and_then(Json::as_object) {
-            if let Some(v) = q.get("antiAliasing").and_then(Json::as_i64) {
-                a.antialiasing = (v as i32).clamp(0, 5);
+            if let Some(v) = q.get("antiAliasing") {
+                if let Some(n) = v.as_i64() {
+                    a.antialiasing = (n as i32).clamp(0, 6);
+                } else if let Some(s) = v.as_str()
+                    && let Some(idx) = AA_NAMES.iter().position(|n| n.eq_ignore_ascii_case(s))
+                {
+                    a.antialiasing = idx as i32;
+                }
             }
-            if let Some(v) = q.get("upscaling").and_then(Json::as_i64) {
-                a.upscaling = (v as i32).clamp(0, 3);
+            if let Some(v) = q.get("upscaling") {
+                if let Some(n) = v.as_i64() {
+                    a.upscaling = (n as i32).clamp(0, 3);
+                } else if let Some(s) = v.as_str()
+                    && let Some(idx) = UPSCALE_NAMES.iter().position(|n| n.eq_ignore_ascii_case(s))
+                {
+                    a.upscaling = idx as i32;
+                }
             }
             if let Some(v) = q.get("renderScale").and_then(Json::as_f64) {
                 a.render_scale = (v as f32).clamp(0.25, 1.0);

@@ -1079,8 +1079,26 @@ impl EditorApp {
         ui::slider_float("##rp_cb", &mut doc.config.cascade_blend_fraction, 0.0, 0.5);
         ui::begin_field("Depth Bias");
         ui::drag_int("##rp_db", &mut doc.config.shadow_depth_bias, 0, 100_000);
+        let mut slope_bias = doc.config.shadow_slope_bias_milli as f32 / 1000.0;
+        ui::begin_field("Slope Bias");
+        if ui::drag_float("##rp_sb", &mut slope_bias, 0.0, 100.0) {
+            doc.config.shadow_slope_bias_milli = (slope_bias.clamp(0.0, 100.0) * 1000.0).round() as i32;
+        }
 
-        ui::separator_text("Quality & Post");
+        ui::separator_text("Culling & LOD");
+        ui::begin_field("Occlusion Culling");
+        ui::checkbox("##rp_oc", &mut doc.occlusion_culling);
+        let mut occ_min = doc.config.occlusion_min_triangles.min(i32::MAX as u64) as i32;
+        ui::begin_field("Occlusion Min Triangles");
+        if ui::drag_int("##rp_ocmin", &mut occ_min, 0, 100_000_000) {
+            doc.config.occlusion_min_triangles = occ_min.max(0) as u64;
+        }
+        ui::begin_field("LOD Bias");
+        ui::slider_float("##rp_lodb", &mut doc.config.lod_bias, 0.1, 8.0);
+        ui::begin_field("Max LOD Level");
+        ui::slider_int("##rp_maxlod", &mut doc.config.max_lod_level, 0, 7);
+
+        ui::separator_text("Quality, Post & GI");
         ui::begin_field("Anti-aliasing");
         ui::combo("##rp_aa", &mut doc.antialiasing, &zengine_engine::ANTIALIASING_NAMES);
         ui::begin_field("Upscaling");
@@ -1091,6 +1109,8 @@ impl EditorApp {
         ui::slider_float("##rp_fs", &mut doc.fsr_sharpness, 0.0, 1.0);
         ui::begin_field("Dynamic Resolution");
         ui::checkbox("##rp_dr", &mut doc.dynamic_resolution);
+        ui::begin_field("Anisotropy");
+        ui::slider_int("##rp_aniso", &mut doc.config.anisotropic_filtering, 1, 16);
         let mut bloom = doc.config.bloom_levels as i32;
         ui::begin_field("Bloom Levels");
         if ui::slider_int("##rp_bl", &mut bloom, 1, 6) {
@@ -1105,16 +1125,46 @@ impl EditorApp {
         ui::slider_float("##rp_cst", &mut doc.config.contact_shadow_thickness, 0.005, 1.0);
         ui::begin_field("GI Brightest Clamp");
         ui::drag_float("##rp_gib", &mut doc.config.gi_brightest_clamp, 0.5, 64.0);
-        ui::begin_field("LOD Bias");
-        ui::slider_float("##rp_lodb", &mut doc.config.lod_bias, 0.1, 8.0);
-        ui::begin_field("Anisotropy");
-        ui::slider_int("##rp_aniso", &mut doc.config.anisotropic_filtering, 1, 16);
+        let mut gi_rays = doc.config.gi_max_rays_per_frame as i32;
+        ui::begin_field("GI Max Rays / Frame");
+        if ui::drag_int("##rp_girays", &mut gi_rays, 32_768, 524_288) {
+            doc.config.gi_max_rays_per_frame = gi_rays.clamp(32_768, 524_288) as u32;
+        }
+        ui::begin_field("GI Target GPU ms");
+        ui::drag_float("##rp_gims", &mut doc.config.gi_target_ms, 0.25, 16.0);
+
+        ui::separator_text("2D Radiance Cascades");
+        ui::begin_field("Enabled");
+        ui::checkbox("##rp_rc2d", &mut doc.config.rc2d_enabled);
+        if doc.config.rc2d_enabled {
+            let mut cascades = doc.config.rc2d_cascades as i32;
+            ui::begin_field("Cascades");
+            if ui::slider_int("##rp_rc2dc", &mut cascades, 2, 6) {
+                doc.config.rc2d_cascades = cascades as u32;
+            }
+            let ray_opts = ["4", "8", "16"];
+            let mut ray_idx = match doc.config.rc2d_ray_count {
+                0..=5 => 0,
+                6..=11 => 1,
+                _ => 2,
+            };
+            ui::begin_field("Ray Count");
+            if ui::combo("##rp_rc2dr", &mut ray_idx, &ray_opts) {
+                doc.config.rc2d_ray_count = match ray_idx {
+                    0 => 4,
+                    1 => 8,
+                    _ => 16,
+                };
+            }
+        }
 
         ui::separator_text("Streaming & Virtual Textures");
         ui::begin_field("Texture Streaming");
         ui::checkbox("##rp_ts", &mut doc.texture_streaming);
         ui::begin_field("Budget (MB)");
         ui::drag_float("##rp_tsb", &mut doc.streaming_budget_mb, 0.0, 1_048_576.0);
+        ui::begin_field("Max Level Reduction");
+        ui::slider_int("##rp_tsm", &mut doc.streaming_max_level_reduction, 0, 7);
         ui::begin_field("Upload MB / View");
         ui::drag_float("##rp_tsu", &mut doc.config.streaming_upload_mb_per_view, 1.0, 256.0);
         let mut vt = doc.config.vt_tiles_per_view as i32;
@@ -1220,19 +1270,25 @@ impl EditorApp {
         }
         ui::same_line();
         if ui::button("Apply") {
-            let text = serde_json::to_string_pretty(&self.workspace.panels.pipeline_doc.to_json())
-                .unwrap_or_else(|_| "{}".into());
+            let clamped = self.workspace.panels.pipeline_doc.clone().clamped();
+            let text = serde_json::to_string_pretty(&clamped.to_json()).unwrap_or_else(|_| "{}".into());
             write_text(&self.db().absolute_path(path), &format!("{text}\n"));
-            self.workspace.panels.pipeline_applied = self.workspace.panels.pipeline_doc.clone();
-            *self.engine.pipeline_asset_cache.borrow_mut() = None;
+            self.workspace.panels.pipeline_doc = clamped.clone();
+            self.workspace.panels.pipeline_applied = clamped;
+            self.engine.invalidate_pipeline_cache();
             self.set_status(&format!("Saved render pipeline {path}"), 0);
         }
         ui::end_disabled();
-        if ui::button("Use As Active Pipeline") {
+        let active_ref = self.engine.active_pipeline_ref();
+        let active_resolved = self.db().path_from_ref(&active_ref);
+        let is_active = !active_ref.is_empty() && (active_ref == path || active_resolved == path);
+        if is_active {
+            ui::text_disabled("Currently active render pipeline");
+        } else if ui::button("Use As Default Pipeline") {
             self.engine.settings_mut().render_pipeline = path.to_owned();
-            *self.engine.pipeline_asset_cache.borrow_mut() = None;
+            self.engine.invalidate_pipeline_cache();
             self.engine.save_project_settings();
-            self.set_status(&format!("Active render pipeline set to {path}"), 0);
+            self.set_status(&format!("Default render pipeline set to {path}"), 0);
         }
     }
 

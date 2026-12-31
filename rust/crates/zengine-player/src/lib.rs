@@ -286,16 +286,18 @@ pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
 
 // ------------------------------------------------------------------------------------------------ player
 
-/// The view parameters every camera of a frame shares: project settings the C++ renderer read from the engine
-/// (shadow cascades, sorting layers, `_Time`).
+/// The view parameters every camera of a frame shares: active pipeline settings, sorting layers, and `_Time`.
 pub fn base_view_params(engine: &Engine) -> ViewParams<'static> {
     let settings = engine.settings();
+    let pipeline = engine.active_pipeline();
     ViewParams {
         draw_debug_lines: false,
+        config: pipeline.config,
         time: engine.time.get() as f32,
-        shadow_cascades: settings.shadow_cascades,
-        shadow_distance: settings.shadow_distance,
-        auto_lighting: settings.auto_lighting,
+        shadow_cascades: pipeline.shadow_cascades,
+        shadow_distance: pipeline.shadow_distance,
+        shadow_split_lambda: pipeline.shadow_split_lambda,
+        auto_lighting: pipeline.auto_lighting,
         sorting_layers: engine.sorting_layers_arc(),
         transparency_sort_mode: settings.transparency_sort_mode,
         transparency_sort_axis: settings.transparency_sort_axis,
@@ -332,13 +334,11 @@ fn draw_frame_at(
 ) {
     // Visual effects advance once per frame; the cameras only draw them.
     renderer.update_effects(&mut engine.db().borrow_mut(), &engine.scene().borrow(), engine.time.get() as f32);
-    renderer.set_texture_streaming(engine.settings().texture_streaming());
-    // Upscaling (Project Settings): the scene at the render scale, then up to the window (AMD FSR 1 or bilinear);
+    let pipeline = engine.active_pipeline();
+    renderer.set_texture_streaming(pipeline.texture_streaming());
+    // Upscaling (active .rpipeline): the scene at the render scale, then up to the window (AMD FSR 1 or bilinear);
     // the UI at full size.
-    let (mut upscaling, mut scale, sharpness) = {
-        let s = engine.settings();
-        (s.upscaling, s.render_scale, s.fsr_sharpness)
-    };
+    let (mut upscaling, mut scale, sharpness) = (pipeline.upscaling, pipeline.render_scale, pipeline.fsr_sharpness);
     if let Some(d) = dynamic_scale
         && upscaling != 3
         && d < (if upscaling == 0 { 1.0 } else { scale }) - 1e-3
@@ -352,7 +352,7 @@ fn draw_frame_at(
     let passes = camera_passes(engine, scene_rt.width, scene_rt.height, 0, &base_view_params(engine));
     if !draw_camera_passes(renderer, engine, &passes, scene_rt) {
         let mut vp = fallback_view_params(engine, scene_rt.width, scene_rt.height);
-        vp.temporal_upscale = engine.settings().temporal_upscale();
+        vp.temporal_upscale = pipeline.temporal_upscale();
         renderer.render_scene(&mut engine.db().borrow_mut(), &mut engine.scene().borrow_mut(), &vp, scene_rt);
     }
     if let Some(low) = low {
@@ -789,17 +789,12 @@ impl Game {
         }
 
         // Compute target scaling from the previous frame's GPU time before waiting on the render thread.
-        let (mut upscaling, mut scale, sharpness) = {
-            let s = self.engine.settings();
-            (s.upscaling, s.render_scale, s.fsr_sharpness)
-        };
-        let dynamic = {
-            let s = self.engine.settings();
-            (s.dynamic_resolution && !self.benchmark && s.upscaling != 3).then(|| {
-                let max = if matches!(s.upscaling, 1 | 2) { s.render_scale } else { 1.0 };
-                self.dynamic_resolution.update(self.last_gpu_time, max)
-            })
-        };
+        let pipeline = self.engine.active_pipeline();
+        let (mut upscaling, mut scale, sharpness) = (pipeline.upscaling, pipeline.render_scale, pipeline.fsr_sharpness);
+        let dynamic = (pipeline.dynamic_resolution && !self.benchmark && pipeline.upscaling != 3).then(|| {
+            let max = if matches!(pipeline.upscaling, 1 | 2) { pipeline.render_scale } else { 1.0 };
+            self.dynamic_resolution.update(self.last_gpu_time, max)
+        });
         if let Some(d) = dynamic
             && upscaling != 3
             && d < (if upscaling == 0 { 1.0 } else { scale }) - 1e-3
@@ -822,7 +817,7 @@ impl Game {
         let has_display_cam = passes.iter().any(|p| p.target.is_none());
         let fallback_vp = (!has_display_cam).then(|| {
             let mut vp = fallback_view_params(&self.engine, sw, sh);
-            vp.temporal_upscale = self.engine.settings().temporal_upscale();
+            vp.temporal_upscale = pipeline.temporal_upscale();
             vp
         });
         let temporal_active = fallback_vp.as_ref().is_some_and(|v| v.temporal_upscale.is_some())
@@ -858,7 +853,7 @@ impl Game {
         {
             let mut db = self.engine.db().borrow_mut();
             let mut scene = self.engine.scene().borrow_mut();
-            let streaming = self.engine.settings().texture_streaming();
+            let streaming = pipeline.texture_streaming();
             let time = self.engine.time.get() as f32;
             let (renderer, _target, render_db) = self.render.sync_state();
             if let Some((rw, rh)) = resized {

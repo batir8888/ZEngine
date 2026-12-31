@@ -205,277 +205,41 @@ fn sanitize_path_part(s: &str) -> String {
 pub const BUILTIN_TAGS: [&str; 7] =
     ["Untagged", "Respawn", "Finish", "EditorOnly", "MainCamera", "Player", "GameController"];
 
-/// Named quality tier controlling shadows, AA, upscaling, culling, post-processing, GI, and streaming.
-/// `High` matches ZEngine's historical default renderer constants.
-#[derive(Clone, Debug, PartialEq)]
-pub struct QualityProfile {
+/// One quality tier mapping a user-facing name (e.g. `"Low"`, `"High"`, `"Ultra"`) to a `.rpipeline` asset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QualityLevel {
     pub name: String,
-    pub auto_lighting: bool,
-    pub shadow_cascades: i32,
-    pub shadow_distance: f32,
-    pub shadow_split_lambda: f32,
-    pub antialiasing: i32,
-    pub upscaling: i32,
-    pub render_scale: f32,
-    pub fsr_sharpness: f32,
-    pub dynamic_resolution: bool,
-    pub occlusion_culling: bool,
-    pub texture_streaming: bool,
-    pub streaming_budget_mb: f32,
-    pub streaming_max_level_reduction: i32,
-    pub render_config: zengine_render::RenderConfig,
+    /// Optional `.rpipeline` asset GUID or project-relative path; empty falls back to `ProjectSettings::render_pipeline`.
+    pub render_pipeline: String,
 }
 
-impl QualityProfile {
-    pub fn default_presets() -> Vec<Self> {
-        let high_cfg = zengine_render::RenderConfig::default();
-        let low = Self {
-            name: "Low".into(),
-            auto_lighting: false,
-            shadow_cascades: 1,
-            shadow_distance: 50.0,
-            shadow_split_lambda: 0.0,
-            antialiasing: 2, // FXAA
-            upscaling: 2,    // FSR 1
-            render_scale: 0.75,
-            fsr_sharpness: 0.8,
-            dynamic_resolution: true,
-            occlusion_culling: true,
-            texture_streaming: true,
-            streaming_budget_mb: 256.0,
-            streaming_max_level_reduction: 3,
-            render_config: zengine_render::RenderConfig {
-                shadow_resolution: 512,
-                local_shadow_resolution: 256,
-                max_local_shadow_slices: 16,
-                occlusion_min_triangles: 250_000,
-                lod_bias: 0.5,
-                max_lod_level: 1,
-                anisotropic_filtering: 2,
-                bloom_levels: 3,
-                ssr_steps: 16,
-                gi_max_rays_per_frame: 1 << 16,
-                gi_target_ms: 0.75,
-                vt_tiles_per_view: 16,
-                streaming_upload_mb_per_view: 8.0,
-                ..high_cfg
-            },
-        };
-        let medium = Self {
-            name: "Medium".into(),
-            auto_lighting: true,
-            shadow_cascades: 2,
-            shadow_distance: 100.0,
-            shadow_split_lambda: 0.0,
-            antialiasing: 3, // SMAA
-            upscaling: 0,
-            render_scale: 1.0,
-            fsr_sharpness: 0.85,
-            dynamic_resolution: true,
-            occlusion_culling: true,
-            texture_streaming: false,
-            streaming_budget_mb: 512.0,
-            streaming_max_level_reduction: 2,
-            render_config: zengine_render::RenderConfig {
-                shadow_resolution: 1024,
-                local_shadow_resolution: 512,
-                max_local_shadow_slices: 32,
-                occlusion_min_triangles: 500_000,
-                lod_bias: 0.8,
-                max_lod_level: 0,
-                anisotropic_filtering: 4,
-                bloom_levels: 5,
-                ssr_steps: 32,
-                gi_max_rays_per_frame: 1 << 17,
-                gi_target_ms: 1.0,
-                vt_tiles_per_view: 24,
-                streaming_upload_mb_per_view: 12.0,
-                ..high_cfg
-            },
-        };
-        let high = Self {
-            name: "High".into(),
-            auto_lighting: true,
-            shadow_cascades: 4,
-            shadow_distance: 150.0,
-            shadow_split_lambda: 0.0,
-            antialiasing: 0,
-            upscaling: 0,
-            render_scale: 1.0,
-            fsr_sharpness: 0.9,
-            dynamic_resolution: true,
-            occlusion_culling: true,
-            texture_streaming: false,
-            streaming_budget_mb: 512.0,
-            streaming_max_level_reduction: 2,
-            render_config: high_cfg,
-        };
-        let ultra = Self {
-            name: "Ultra".into(),
-            auto_lighting: true,
-            shadow_cascades: 4,
-            shadow_distance: 300.0,
-            shadow_split_lambda: 0.85,
-            antialiasing: 4, // TAA
-            upscaling: 0,
-            render_scale: 1.0,
-            fsr_sharpness: 0.9,
-            dynamic_resolution: false,
-            occlusion_culling: true,
-            texture_streaming: false,
-            streaming_budget_mb: 1024.0,
-            streaming_max_level_reduction: 1,
-            render_config: zengine_render::RenderConfig {
-                shadow_resolution: 4096,
-                local_shadow_resolution: 2048,
-                max_local_shadow_slices: 64,
-                occlusion_min_triangles: 1_000_000,
-                lod_bias: 2.0,
-                max_lod_level: 0,
-                anisotropic_filtering: 16,
-                bloom_levels: 6,
-                ssr_steps: 64,
-                contact_shadow_thickness: 0.05,
-                gi_brightest_clamp: 6.0,
-                gi_max_rays_per_frame: 1 << 19,
-                gi_target_ms: 3.0,
-                vt_tiles_per_view: 64,
-                streaming_upload_mb_per_view: 32.0,
-                ..high_cfg
-            },
-        };
-        vec![low, medium, high, ultra]
+impl QualityLevel {
+    pub fn to_json(&self) -> Json {
+        let mut j = Map::new();
+        j.insert("name".into(), json!(self.name));
+        if !self.render_pipeline.is_empty() {
+            j.insert("renderPipeline".into(), json!(self.render_pipeline));
+        }
+        Json::Object(j)
     }
 
-    pub fn to_json(&self) -> Json {
-        let c = self.render_config.clamped();
+    pub fn to_json_full(&self) -> Json {
         json!({
             "name": self.name,
-            "autoLighting": self.auto_lighting,
-            "shadowCascades": self.shadow_cascades.clamp(1, 4),
-            "shadowDistance": f(self.shadow_distance.clamp(1.0, 100_000.0)),
-            "shadowSplitLambda": f(self.shadow_split_lambda.clamp(0.0, 1.0)),
-            "antiAliasing": ANTIALIASING_NAMES[self.antialiasing.clamp(0, 6) as usize],
-            "upscaling": UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize],
-            "renderScale": f(self.render_scale.clamp(0.25, 1.0)),
-            "fsrSharpness": f(self.fsr_sharpness.clamp(0.0, 1.0)),
-            "dynamicResolution": self.dynamic_resolution,
-            "occlusionCulling": self.occlusion_culling,
-            "streamingMipmaps": self.texture_streaming,
-            "streamingMipmapsMemoryBudget": f(self.streaming_budget_mb.max(0.0)),
-            "streamingMipmapsMaxLevelReduction": self.streaming_max_level_reduction.clamp(0, 7),
-            "shadowResolution": c.shadow_resolution,
-            "localShadowResolution": c.local_shadow_resolution,
-            "maxLocalShadowSlices": c.max_local_shadow_slices,
-            "shadowDepthBias": c.shadow_depth_bias,
-            "shadowSlopeBias": f(c.shadow_slope_bias_milli as f32 / 1000.0),
-            "cascadeBlendFraction": f(c.cascade_blend_fraction),
-            "occlusionMinTriangles": c.occlusion_min_triangles,
-            "lodBias": f(c.lod_bias),
-            "maxLodLevel": c.max_lod_level,
-            "anisotropicFiltering": c.anisotropic_filtering,
-            "bloomLevels": c.bloom_levels,
-            "ssrSteps": c.ssr_steps,
-            "contactShadowThickness": f(c.contact_shadow_thickness),
-            "giBrightestClamp": f(c.gi_brightest_clamp),
-            "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
-            "giTargetMs": f(c.gi_target_ms),
-            "rc2dEnabled": c.rc2d_enabled,
-            "rc2dCascades": c.rc2d_cascades,
-            "rc2dRayCount": c.rc2d_ray_count,
-            "vtTilesPerView": c.vt_tiles_per_view,
-            "streamingUploadMbPerView": f(c.streaming_upload_mb_per_view),
-            "shadowsEnabled": c.shadows_enabled,
-            "skyboxEnabled": c.skybox_enabled,
-            "opaqueEnabled": c.opaque_enabled,
-            "transparentEnabled": c.transparent_enabled,
-            "overlaysEnabled": c.overlays_enabled,
-            "postProcessingEnabled": c.post_processing_enabled,
+            "renderPipeline": self.render_pipeline,
         })
     }
 
     pub fn from_json(j: &Json) -> Option<Self> {
-        let o = j.as_object()?;
+        if !j.is_object() {
+            return None;
+        }
         let name = get_str(j, "name", "");
         if name.trim().is_empty() {
             return None;
         }
-        let mut p = Self::default_presets().into_iter().nth(2)?;
-        p.name = name;
-        p.auto_lighting = get_bool(j, "autoLighting", p.auto_lighting);
-        p.shadow_cascades = get_i32(j, "shadowCascades", p.shadow_cascades).clamp(1, 4);
-        p.shadow_distance = get_f32(j, "shadowDistance", p.shadow_distance).clamp(1.0, 100_000.0);
-        p.shadow_split_lambda = get_f32(j, "shadowSplitLambda", p.shadow_split_lambda).clamp(0.0, 1.0);
-        p.antialiasing = j
-            .get("antiAliasing")
-            .and_then(Json::as_str)
-            .and_then(|n| ANTIALIASING_NAMES.iter().position(|x| *x == n))
-            .unwrap_or(p.antialiasing as usize) as i32;
-        p.upscaling = j
-            .get("upscaling")
-            .and_then(Json::as_str)
-            .and_then(|n| UPSCALING_NAMES.iter().position(|x| *x == n))
-            .unwrap_or(p.upscaling as usize) as i32;
-        p.render_scale = get_f32(j, "renderScale", p.render_scale).clamp(0.25, 1.0);
-        p.fsr_sharpness = get_f32(j, "fsrSharpness", p.fsr_sharpness).clamp(0.0, 1.0);
-        p.dynamic_resolution = get_bool(j, "dynamicResolution", p.dynamic_resolution);
-        p.occlusion_culling = get_bool(j, "occlusionCulling", p.occlusion_culling);
-        p.texture_streaming = get_bool(j, "streamingMipmaps", p.texture_streaming);
-        p.streaming_budget_mb = get_f32(j, "streamingMipmapsMemoryBudget", p.streaming_budget_mb).max(0.0);
-        p.streaming_max_level_reduction =
-            get_i32(j, "streamingMipmapsMaxLevelReduction", p.streaming_max_level_reduction).clamp(0, 7);
-        let c = &mut p.render_config;
-        if let Some(v) = o.get("shadowResolution").and_then(Json::as_u64) {
-            c.shadow_resolution = v as u32;
-        }
-        if let Some(v) = o.get("localShadowResolution").and_then(Json::as_u64) {
-            c.local_shadow_resolution = v as u32;
-        }
-        if let Some(v) = o.get("maxLocalShadowSlices").and_then(Json::as_u64) {
-            c.max_local_shadow_slices = v as u32;
-        }
-        c.shadow_depth_bias = get_i32(j, "shadowDepthBias", c.shadow_depth_bias);
-        if let Some(v) = o.get("shadowSlopeBias").and_then(Json::as_f64) {
-            c.shadow_slope_bias_milli = (v * 1000.0).round() as i32;
-        }
-        c.cascade_blend_fraction = get_f32(j, "cascadeBlendFraction", c.cascade_blend_fraction);
-        if let Some(v) = o.get("occlusionMinTriangles").and_then(Json::as_u64) {
-            c.occlusion_min_triangles = v;
-        }
-        c.lod_bias = get_f32(j, "lodBias", c.lod_bias);
-        c.max_lod_level = get_i32(j, "maxLodLevel", c.max_lod_level);
-        c.anisotropic_filtering = get_i32(j, "anisotropicFiltering", c.anisotropic_filtering);
-        if let Some(v) = o.get("bloomLevels").and_then(Json::as_u64) {
-            c.bloom_levels = v as u32;
-        }
-        if let Some(v) = o.get("ssrSteps").and_then(Json::as_u64) {
-            c.ssr_steps = v as u32;
-        }
-        c.contact_shadow_thickness = get_f32(j, "contactShadowThickness", c.contact_shadow_thickness);
-        c.gi_brightest_clamp = get_f32(j, "giBrightestClamp", c.gi_brightest_clamp);
-        if let Some(v) = o.get("giMaxRaysPerFrame").and_then(Json::as_u64) {
-            c.gi_max_rays_per_frame = v as u32;
-        }
-        c.gi_target_ms = get_f32(j, "giTargetMs", c.gi_target_ms);
-        c.rc2d_enabled = get_bool(j, "rc2dEnabled", c.rc2d_enabled);
-        if let Some(v) = o.get("rc2dCascades").and_then(Json::as_u64) {
-            c.rc2d_cascades = v as u32;
-        }
-        if let Some(v) = o.get("rc2dRayCount").and_then(Json::as_u64) {
-            c.rc2d_ray_count = v as u32;
-        }
-        if let Some(v) = o.get("vtTilesPerView").and_then(Json::as_u64) {
-            c.vt_tiles_per_view = v as u32;
-        }
-        c.streaming_upload_mb_per_view = get_f32(j, "streamingUploadMbPerView", c.streaming_upload_mb_per_view);
-        c.shadows_enabled = get_bool(j, "shadowsEnabled", c.shadows_enabled);
-        c.skybox_enabled = get_bool(j, "skyboxEnabled", c.skybox_enabled);
-        c.opaque_enabled = get_bool(j, "opaqueEnabled", c.opaque_enabled);
-        c.transparent_enabled = get_bool(j, "transparentEnabled", c.transparent_enabled);
-        c.overlays_enabled = get_bool(j, "overlaysEnabled", c.overlays_enabled);
-        c.post_processing_enabled = get_bool(j, "postProcessingEnabled", c.post_processing_enabled);
-        p.render_config = p.render_config.clamped();
-        Some(p)
+        let render_pipeline = get_str(j, "renderPipeline", "");
+        Some(Self { name, render_pipeline })
     }
 }
 
@@ -539,33 +303,9 @@ pub struct ProjectSettings {
     pub gravity: Vec3,
     pub gravity_2d: Vec2,
     pub fixed_timestep: f32,
-    /// Directional light shadow cascades (1-4).
-    pub shadow_cascades: i32,
-    /// Distance from the camera the cascades cover.
-    pub shadow_distance: f32,
-    /// 3D cameras without a PostProcess component get the out-of-the-box lighting.
-    pub auto_lighting: bool,
     /// The graphics APIs the game tries, in order (keys: d3d12, vulkan, metal, opengl); empty: the platform's
     /// default order.
     pub graphics_apis: Vec<String>,
-    /// Anti-aliasing of cameras that leave it to the project: 0 auto (SMAA on automatically lit cameras), 1 off,
-    /// 2 FXAA, 3 SMAA, 4 TAA, 5 FastTAA, 6 MSAA4x ([`ANTIALIASING_NAMES`]).
-    pub antialiasing: i32,
-    /// Upscaling of the game's frames: 0 off, 1 bilinear, 2 AMD FSR 1, 3 AMD FSR 3.1; the scenes are drawn at
-    /// `render_scale` (0.25..1) of the window, the UI at full size. `fsr_sharpness` 0..1 (1 the sharpest), of TAA
-    /// too.
-    pub upscaling: i32,
-    pub render_scale: f32,
-    pub fsr_sharpness: f32,
-    /// Dynamic resolution: where the GPU's frame time is measured (WebGPU), the player lowers the scenes' scale below
-    /// `render_scale` (to half at most) while the GPU misses 60 FPS and raises it back when there is room; with
-    /// upscaling off it upscales with FSR 1. FSR 3.1 keeps its scale.
-    pub dynamic_resolution: bool,
-    /// Mipmap streaming of textures imported with Streaming Mipmaps: the GPU holds the levels their objects need,
-    /// within `streaming_budget_mb` of texture memory, dropping at most `streaming_max_level_reduction` levels.
-    pub texture_streaming: bool,
-    pub streaming_budget_mb: f32,
-    pub streaming_max_level_reduction: i32,
     /// Ray tracing: GPU devices are made with ray queries (DX12 or Vulkan) for compute kernels that trace rays
     /// through RayTracingAccelerationStructure. DX12 then compiles shaders with DXC, so builds ship its library.
     /// Read when the editor or the player starts.
@@ -581,16 +321,12 @@ pub struct ProjectSettings {
     pub default_cursor_visible: bool,
     pub layer_names: [String; 32],
     pub collision_matrix: [u32; 32],
-    /// Optional `.rpipeline` asset GUID or path overriding the built-in Forward render pipeline.
+    /// Default `.rpipeline` asset GUID or path used when the active quality level does not override it.
     pub render_pipeline: String,
-    /// Active index into `quality_profiles` (defaults to `2` = High when presets are populated).
+    /// Active index into `quality_levels`.
     pub active_quality_level: i32,
-    /// Named quality profiles (`Low`/`Medium`/`High`/`Ultra` + custom). Empty keeps legacy single-settings behavior.
-    pub quality_profiles: Vec<QualityProfile>,
-    /// Active render config (shadows, culling, post, GI, streaming, pass toggles).
-    pub render_config: zengine_render::RenderConfig,
-    /// Shadow cascade split lambda (`0.0` = automatic).
-    pub shadow_split_lambda: f32,
+    /// Quality levels mapping names (`Low`/`Medium`/`High`/`Ultra` + custom) to `.rpipeline` assets.
+    pub quality_levels: Vec<QualityLevel>,
     /// Solver and integration tuning for Rapier 3D/2D.
     pub physics_tuning: zengine_physics::PhysicsTuning,
     /// Audio engine DSP/spatial/streaming configuration.
@@ -627,30 +363,17 @@ impl Default for ProjectSettings {
             gravity: Vec3::new(0.0, -9.81, 0.0),
             gravity_2d: Vec2::new(0.0, -9.81),
             fixed_timestep: 0.02,
-            shadow_cascades: 4,
-            shadow_distance: 150.0,
-            auto_lighting: true,
             ray_tracing: false,
             diagnostics: zengine_platform::profiler::DiagSwitches::default(),
             graphics_apis: Vec::new(),
-            antialiasing: 0,
-            upscaling: 0,
-            render_scale: 1.0,
-            fsr_sharpness: 0.9,
-            dynamic_resolution: true,
-            texture_streaming: false,
-            streaming_budget_mb: 512.0,
-            streaming_max_level_reduction: 2,
             default_fullscreen_mode: DEFAULT_FULLSCREEN_MODE,
             default_cursor_locked: true,
             default_cursor_visible: false,
             layer_names: Self::default_layer_names(),
             collision_matrix: Self::default_collision_matrix(),
             render_pipeline: String::new(),
-            active_quality_level: 2,
-            quality_profiles: Vec::new(),
-            render_config: zengine_render::RenderConfig::default(),
-            shadow_split_lambda: 0.0,
+            active_quality_level: 0,
+            quality_levels: Vec::new(),
             physics_tuning: zengine_physics::PhysicsTuning::default(),
             audio_config: zengine_audio::AudioConfig::default(),
         }
@@ -681,12 +404,8 @@ fn floats(j: &Json, key: &str, len: usize) -> Option<Vec<f32>> {
 }
 
 impl ProjectSettings {
-    pub fn temporal_upscale(&self) -> Option<(f32, f32)> {
-        (self.upscaling == 3).then_some((self.render_scale, self.fsr_sharpness))
-    }
-
     /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
-    pub const KEYS: [&'static str; 52] = [
+    pub const KEYS: [&'static str; 39] = [
         "productName",
         "companyName",
         "version",
@@ -713,19 +432,8 @@ impl ProjectSettings {
         "gravity2D",
         "gravity",
         "fixedTimestep",
-        "shadowCascades",
-        "shadowDistance",
-        "autoLighting",
         "rayTracing",
         "graphicsApis",
-        "antiAliasing",
-        "upscaling",
-        "renderScale",
-        "fsrSharpness",
-        "dynamicResolution",
-        "streamingMipmaps",
-        "streamingMipmapsMemoryBudget",
-        "streamingMipmapsMaxLevelReduction",
         "defaultFullScreenMode",
         "defaultCursorLocked",
         "defaultCursorVisible",
@@ -734,80 +442,42 @@ impl ProjectSettings {
         "diagnostics",
         "renderPipeline",
         "activeQualityLevel",
-        "qualityProfiles",
-        "renderConfig",
-        "shadowSplitLambda",
+        "qualityLevels",
         "physicsTuning",
         "audioConfig",
     ];
 
-    /// The renderer's texture streaming (None when off).
-    pub fn texture_streaming(&self) -> Option<zengine_render::TextureStreaming> {
-        self.texture_streaming.then(|| zengine_render::TextureStreaming {
-            budget_mb: self.streaming_budget_mb,
-            max_level_reduction: self.streaming_max_level_reduction.clamp(0, 7) as u32,
-            upload_mb_per_view: self.render_config.streaming_upload_mb_per_view,
-        })
-    }
-
-    pub fn ensure_default_quality_profiles(&mut self) {
-        if self.quality_profiles.is_empty() {
-            self.quality_profiles = QualityProfile::default_presets();
-            self.active_quality_level = 2.min(self.quality_profiles.len().saturating_sub(1) as i32);
+    /// Names of configured quality levels (`["Default"]` when no explicit levels are defined).
+    pub fn quality_level_names(&self) -> Vec<String> {
+        if self.quality_levels.is_empty() {
+            vec!["Default".into()]
         } else {
-            self.active_quality_level =
-                self.active_quality_level.clamp(0, self.quality_profiles.len().saturating_sub(1) as i32);
+            self.quality_levels.iter().map(|l| l.name.clone()).collect()
         }
     }
 
-    pub fn quality_profile_names(&self) -> Vec<String> {
-        if self.quality_profiles.is_empty() {
-            QualityProfile::default_presets().into_iter().map(|p| p.name).collect()
+    /// Currently active quality level, if `quality_levels` is non-empty.
+    pub fn active_quality_entry(&self) -> Option<&QualityLevel> {
+        self.quality_levels.get(self.active_quality_level.max(0) as usize)
+    }
+
+    /// Selects a quality level by index (clamped to `quality_levels`).
+    pub fn set_quality_level(&mut self, index: i32) {
+        if self.quality_levels.is_empty() {
+            self.active_quality_level = 0;
         } else {
-            self.quality_profiles.iter().map(|p| p.name.clone()).collect()
+            self.active_quality_level = index.clamp(0, self.quality_levels.len().saturating_sub(1) as i32);
         }
     }
 
-    pub fn active_quality_profile(&self) -> Option<&QualityProfile> {
-        self.quality_profiles.get(self.active_quality_level.max(0) as usize)
-    }
-
-    pub fn apply_quality_level(&mut self, index: i32) {
-        self.ensure_default_quality_profiles();
-        let idx = index.clamp(0, self.quality_profiles.len().saturating_sub(1) as i32);
-        self.active_quality_level = idx;
-        if let Some(p) = self.quality_profiles.get(idx as usize).cloned() {
-            self.auto_lighting = p.auto_lighting;
-            self.shadow_cascades = p.shadow_cascades.clamp(1, 4);
-            self.shadow_distance = p.shadow_distance.clamp(1.0, 100_000.0);
-            self.shadow_split_lambda = p.shadow_split_lambda.clamp(0.0, 1.0);
-            self.antialiasing = p.antialiasing.clamp(0, 6);
-            self.upscaling = p.upscaling.clamp(0, 3);
-            self.render_scale = p.render_scale.clamp(0.25, 1.0);
-            self.fsr_sharpness = p.fsr_sharpness.clamp(0.0, 1.0);
-            self.dynamic_resolution = p.dynamic_resolution;
-            self.texture_streaming = p.texture_streaming;
-            self.streaming_budget_mb = p.streaming_budget_mb.max(0.0);
-            self.streaming_max_level_reduction = p.streaming_max_level_reduction.clamp(0, 7);
-            self.render_config = p.render_config.clamped();
-        }
-    }
-
-    /// Computes effective `RenderConfig`: starts from the project's `render_config` (or active quality profile),
-    /// with `.rpipeline` asset pass toggles and overrides layered when provided.
-    pub fn effective_render_config(
-        &self,
-        pipeline: Option<&zengine_render::RenderPipelineAsset>,
-    ) -> zengine_render::RenderConfig {
-        let mut cfg = if let Some(asset) = pipeline { asset.config } else { self.render_config };
-        if self.render_config != zengine_render::RenderConfig::default() && pipeline.is_none() {
-            cfg = self.render_config;
-        } else if let Some(qp) = self.active_quality_profile()
-            && pipeline.is_none()
+    /// Active `.rpipeline` asset reference: the active quality level's pipeline if set, else `render_pipeline`.
+    pub fn active_pipeline_ref(&self) -> &str {
+        if let Some(level) = self.active_quality_entry()
+            && !level.render_pipeline.is_empty()
         {
-            cfg = qp.render_config;
+            return &level.render_pipeline;
         }
-        cfg.clamped()
+        &self.render_pipeline
     }
 
     pub fn default_layer_names() -> [String; 32] {
@@ -1074,15 +744,6 @@ impl ProjectSettings {
         j.insert("gravity".into(), json!([f(g.x), f(g.y), f(g.z)]));
         j.insert("gravity2D".into(), json!([f(self.gravity_2d.x), f(self.gravity_2d.y)]));
         j.insert("fixedTimestep".into(), f(self.fixed_timestep));
-        if self.shadow_cascades != 4 {
-            j.insert("shadowCascades".into(), json!(self.shadow_cascades));
-        }
-        if self.shadow_distance != 150.0 {
-            j.insert("shadowDistance".into(), f(self.shadow_distance));
-        }
-        if !self.auto_lighting {
-            j.insert("autoLighting".into(), json!(false));
-        }
         if self.ray_tracing {
             j.insert("rayTracing".into(), json!(true));
         }
@@ -1093,25 +754,6 @@ impl ProjectSettings {
         }
         if !self.graphics_apis.is_empty() {
             j.insert("graphicsApis".into(), json!(self.graphics_apis));
-        }
-        if self.antialiasing != 0 {
-            j.insert("antiAliasing".into(), json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 6) as usize]));
-        }
-        if self.upscaling != 0 {
-            j.insert("upscaling".into(), json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize]));
-            j.insert("renderScale".into(), f(self.render_scale));
-        }
-        // TAA sharpens with it too, whatever asked for TAA.
-        if self.upscaling != 0 || self.fsr_sharpness != Self::default().fsr_sharpness {
-            j.insert("fsrSharpness".into(), f(self.fsr_sharpness));
-        }
-        if !self.dynamic_resolution {
-            j.insert("dynamicResolution".into(), json!(false));
-        }
-        if self.texture_streaming {
-            j.insert("streamingMipmaps".into(), json!(true));
-            j.insert("streamingMipmapsMemoryBudget".into(), f(self.streaming_budget_mb));
-            j.insert("streamingMipmapsMaxLevelReduction".into(), json!(self.streaming_max_level_reduction));
         }
         if self.default_fullscreen_mode != DEFAULT_FULLSCREEN_MODE {
             j.insert(
@@ -1137,51 +779,12 @@ impl ProjectSettings {
         if !self.render_pipeline.is_empty() {
             j.insert("renderPipeline".into(), json!(self.render_pipeline));
         }
-        if !self.quality_profiles.is_empty() {
+        if !self.quality_levels.is_empty() {
             j.insert("activeQualityLevel".into(), json!(self.active_quality_level));
             j.insert(
-                "qualityProfiles".into(),
-                Json::Array(self.quality_profiles.iter().map(QualityProfile::to_json).collect()),
+                "qualityLevels".into(),
+                Json::Array(self.quality_levels.iter().map(QualityLevel::to_json).collect()),
             );
-        }
-        let rc_json = |rc: &zengine_render::RenderConfig| {
-            let c = rc.clamped();
-            json!({
-                "shadowsEnabled": c.shadows_enabled,
-                "skyboxEnabled": c.skybox_enabled,
-                "opaqueEnabled": c.opaque_enabled,
-                "transparentEnabled": c.transparent_enabled,
-                "overlaysEnabled": c.overlays_enabled,
-                "postProcessingEnabled": c.post_processing_enabled,
-                "shadowResolution": c.shadow_resolution,
-                "localShadowResolution": c.local_shadow_resolution,
-                "maxLocalShadowSlices": c.max_local_shadow_slices,
-                "shadowDepthBias": c.shadow_depth_bias,
-                "shadowSlopeBias": f(c.shadow_slope_bias_milli as f32 / 1000.0),
-                "cascadeBlendFraction": f(c.cascade_blend_fraction),
-                "occlusionMinTriangles": c.occlusion_min_triangles,
-                "lodBias": f(c.lod_bias),
-                "maxLodLevel": c.max_lod_level,
-                "anisotropicFiltering": c.anisotropic_filtering,
-                "bloomLevels": c.bloom_levels,
-                "ssrSteps": c.ssr_steps,
-                "contactShadowThickness": f(c.contact_shadow_thickness),
-                "giBrightestClamp": f(c.gi_brightest_clamp),
-                "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
-                "giTargetMs": f(c.gi_target_ms),
-                "rc2dEnabled": c.rc2d_enabled,
-                "rc2dCascades": c.rc2d_cascades,
-                "rc2dRayCount": c.rc2d_ray_count,
-                "vtTilesPerView": c.vt_tiles_per_view,
-                "streamingUploadMbPerView": f(c.streaming_upload_mb_per_view),
-            })
-        };
-        let rc_def = zengine_render::RenderConfig::default();
-        if self.render_config != rc_def {
-            j.insert("renderConfig".into(), rc_json(&self.render_config));
-        }
-        if self.shadow_split_lambda > 0.0 {
-            j.insert("shadowSplitLambda".into(), f(self.shadow_split_lambda.clamp(0.0, 1.0)));
         }
         if self.physics_tuning != zengine_physics::PhysicsTuning::default() {
             j.insert("physicsTuning".into(), self.physics_tuning.to_json());
@@ -1227,20 +830,9 @@ impl ProjectSettings {
                 ("buildTarget", json!(self.build_target)),
                 ("scriptingBackend", json!(self.scripting_backend)),
                 ("buildOutput", json!(self.build_output)),
-                ("shadowCascades", json!(self.shadow_cascades)),
-                ("shadowDistance", f(self.shadow_distance)),
-                ("autoLighting", json!(self.auto_lighting)),
                 ("rayTracing", json!(self.ray_tracing)),
                 ("diagnostics", serde_json::to_value(self.diagnostics).unwrap_or_else(|_| json!({}))),
                 ("graphicsApis", json!(self.graphics_apis)),
-                ("antiAliasing", json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 6) as usize])),
-                ("upscaling", json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize])),
-                ("renderScale", f(self.render_scale)),
-                ("fsrSharpness", f(self.fsr_sharpness)),
-                ("dynamicResolution", json!(self.dynamic_resolution)),
-                ("streamingMipmaps", json!(self.texture_streaming)),
-                ("streamingMipmapsMemoryBudget", f(self.streaming_budget_mb)),
-                ("streamingMipmapsMaxLevelReduction", json!(self.streaming_max_level_reduction)),
                 (
                     "defaultFullScreenMode",
                     json!(FULLSCREEN_MODE_NAMES[self.default_fullscreen_mode.clamp(0, 3) as usize]),
@@ -1248,41 +840,8 @@ impl ProjectSettings {
                 ("defaultCursorLocked", json!(self.default_cursor_locked)),
                 ("defaultCursorVisible", json!(self.default_cursor_visible)),
                 ("renderPipeline", json!(self.render_pipeline)),
-                ("renderConfig", {
-                    let c = self.render_config.clamped();
-                    json!({
-                        "shadowsEnabled": c.shadows_enabled,
-                        "skyboxEnabled": c.skybox_enabled,
-                        "opaqueEnabled": c.opaque_enabled,
-                        "transparentEnabled": c.transparent_enabled,
-                        "overlaysEnabled": c.overlays_enabled,
-                        "postProcessingEnabled": c.post_processing_enabled,
-                        "shadowResolution": c.shadow_resolution,
-                        "localShadowResolution": c.local_shadow_resolution,
-                        "maxLocalShadowSlices": c.max_local_shadow_slices,
-                        "shadowDepthBias": c.shadow_depth_bias,
-                        "shadowSlopeBias": f(c.shadow_slope_bias_milli as f32 / 1000.0),
-                        "cascadeBlendFraction": f(c.cascade_blend_fraction),
-                        "occlusionMinTriangles": c.occlusion_min_triangles,
-                        "lodBias": f(c.lod_bias),
-                        "maxLodLevel": c.max_lod_level,
-                        "anisotropicFiltering": c.anisotropic_filtering,
-                        "bloomLevels": c.bloom_levels,
-                        "ssrSteps": c.ssr_steps,
-                        "contactShadowThickness": f(c.contact_shadow_thickness),
-                        "giBrightestClamp": f(c.gi_brightest_clamp),
-                        "giMaxRaysPerFrame": c.gi_max_rays_per_frame,
-                        "giTargetMs": f(c.gi_target_ms),
-                        "rc2dEnabled": c.rc2d_enabled,
-                        "rc2dCascades": c.rc2d_cascades,
-                        "rc2dRayCount": c.rc2d_ray_count,
-                        "vtTilesPerView": c.vt_tiles_per_view,
-                        "streamingUploadMbPerView": f(c.streaming_upload_mb_per_view),
-                    })
-                }),
                 ("activeQualityLevel", json!(self.active_quality_level)),
-                ("qualityProfiles", Json::Array(self.quality_profiles.iter().map(QualityProfile::to_json).collect())),
-                ("shadowSplitLambda", f(self.shadow_split_lambda)),
+                ("qualityLevels", Json::Array(self.quality_levels.iter().map(QualityLevel::to_json_full).collect())),
                 ("physicsTuning", self.physics_tuning.to_json()),
                 (
                     "audioConfig",
@@ -1404,31 +963,12 @@ impl ProjectSettings {
             s.gravity = Vec3::new(v[0], v[1], v[2]);
         }
         s.fixed_timestep = get_f32(j, "fixedTimestep", s.fixed_timestep).clamp(0.001, 0.1);
-        s.shadow_cascades = get_i32(j, "shadowCascades", s.shadow_cascades).clamp(1, 4);
-        s.shadow_distance = get_f32(j, "shadowDistance", s.shadow_distance).clamp(1.0, 100000.0);
-        s.auto_lighting = get_bool(j, "autoLighting", true);
         s.ray_tracing = get_bool(j, "rayTracing", false);
         if let Some(dj) = j.get("diagnostics")
             && let Ok(sw) = serde_json::from_value::<zengine_platform::profiler::DiagSwitches>(dj.clone())
         {
             s.diagnostics = sw;
         }
-        s.antialiasing = j
-            .get("antiAliasing")
-            .and_then(Json::as_str)
-            .and_then(|n| ANTIALIASING_NAMES.iter().position(|x| *x == n))
-            .unwrap_or(0) as i32;
-        s.upscaling = j
-            .get("upscaling")
-            .and_then(Json::as_str)
-            .and_then(|n| UPSCALING_NAMES.iter().position(|x| *x == n))
-            .unwrap_or(0) as i32;
-        s.render_scale = get_f32(j, "renderScale", 1.0).clamp(0.25, 1.0);
-        s.fsr_sharpness = get_f32(j, "fsrSharpness", 0.9).clamp(0.0, 1.0);
-        s.dynamic_resolution = get_bool(j, "dynamicResolution", true);
-        s.texture_streaming = get_bool(j, "streamingMipmaps", false);
-        s.streaming_budget_mb = get_f32(j, "streamingMipmapsMemoryBudget", 512.0).max(0.0);
-        s.streaming_max_level_reduction = get_i32(j, "streamingMipmapsMaxLevelReduction", 2).clamp(0, 7);
         s.default_fullscreen_mode = j
             .get("defaultFullScreenMode")
             .and_then(|v| {
@@ -1468,94 +1008,19 @@ impl ProjectSettings {
             }
         }
         s.render_pipeline = get_str(j, "renderPipeline", "");
-        s.active_quality_level = get_i32(j, "activeQualityLevel", 2).max(0);
-        if let Some(a) = j.get("qualityProfiles").and_then(Json::as_array) {
+        s.active_quality_level = get_i32(j, "activeQualityLevel", 0).max(0);
+        if let Some(a) = j.get("qualityLevels").and_then(Json::as_array) {
             for entry in a {
-                if let Some(qp) = QualityProfile::from_json(entry) {
-                    s.quality_profiles.push(qp);
+                if let Some(ql) = QualityLevel::from_json(entry) {
+                    s.quality_levels.push(ql);
                 }
             }
-            if !s.quality_profiles.is_empty() {
-                s.active_quality_level =
-                    s.active_quality_level.clamp(0, s.quality_profiles.len().saturating_sub(1) as i32);
-            }
         }
-        if let Some(rc) = j.get("renderConfig").and_then(Json::as_object) {
-            let c = &mut s.render_config;
-            c.shadows_enabled = rc.get("shadowsEnabled").and_then(Json::as_bool).unwrap_or(c.shadows_enabled);
-            c.skybox_enabled = rc.get("skyboxEnabled").and_then(Json::as_bool).unwrap_or(c.skybox_enabled);
-            c.opaque_enabled = rc.get("opaqueEnabled").and_then(Json::as_bool).unwrap_or(c.opaque_enabled);
-            c.transparent_enabled =
-                rc.get("transparentEnabled").and_then(Json::as_bool).unwrap_or(c.transparent_enabled);
-            c.overlays_enabled = rc.get("overlaysEnabled").and_then(Json::as_bool).unwrap_or(c.overlays_enabled);
-            c.post_processing_enabled =
-                rc.get("postProcessingEnabled").and_then(Json::as_bool).unwrap_or(c.post_processing_enabled);
-            if let Some(v) = rc.get("shadowResolution").and_then(Json::as_u64) {
-                c.shadow_resolution = v as u32;
-            }
-            if let Some(v) = rc.get("localShadowResolution").and_then(Json::as_u64) {
-                c.local_shadow_resolution = v as u32;
-            }
-            if let Some(v) = rc.get("maxLocalShadowSlices").and_then(Json::as_u64) {
-                c.max_local_shadow_slices = v as u32;
-            }
-            if let Some(v) = rc.get("shadowDepthBias").and_then(Json::as_i64) {
-                c.shadow_depth_bias = v as i32;
-            }
-            if let Some(v) = rc.get("shadowSlopeBias").and_then(Json::as_f64) {
-                c.shadow_slope_bias_milli = (v * 1000.0).round() as i32;
-            }
-            if let Some(v) = rc.get("cascadeBlendFraction").and_then(Json::as_f64) {
-                c.cascade_blend_fraction = v as f32;
-            }
-            if let Some(v) = rc.get("occlusionMinTriangles").and_then(Json::as_u64) {
-                c.occlusion_min_triangles = v;
-            }
-            if let Some(v) = rc.get("lodBias").and_then(Json::as_f64) {
-                c.lod_bias = v as f32;
-            }
-            if let Some(v) = rc.get("maxLodLevel").and_then(Json::as_i64) {
-                c.max_lod_level = v as i32;
-            }
-            if let Some(v) = rc.get("anisotropicFiltering").and_then(Json::as_i64) {
-                c.anisotropic_filtering = v as i32;
-            }
-            if let Some(v) = rc.get("bloomLevels").and_then(Json::as_u64) {
-                c.bloom_levels = v as u32;
-            }
-            if let Some(v) = rc.get("ssrSteps").and_then(Json::as_u64) {
-                c.ssr_steps = v as u32;
-            }
-            if let Some(v) = rc.get("contactShadowThickness").and_then(Json::as_f64) {
-                c.contact_shadow_thickness = v as f32;
-            }
-            if let Some(v) = rc.get("giBrightestClamp").and_then(Json::as_f64) {
-                c.gi_brightest_clamp = v as f32;
-            }
-            if let Some(v) = rc.get("giMaxRaysPerFrame").and_then(Json::as_u64) {
-                c.gi_max_rays_per_frame = v as u32;
-            }
-            if let Some(v) = rc.get("giTargetMs").and_then(Json::as_f64) {
-                c.gi_target_ms = v as f32;
-            }
-            if let Some(v) = rc.get("rc2dEnabled").and_then(Json::as_bool) {
-                c.rc2d_enabled = v;
-            }
-            if let Some(v) = rc.get("rc2dCascades").and_then(Json::as_u64) {
-                c.rc2d_cascades = v as u32;
-            }
-            if let Some(v) = rc.get("rc2dRayCount").and_then(Json::as_u64) {
-                c.rc2d_ray_count = v as u32;
-            }
-            if let Some(v) = rc.get("vtTilesPerView").and_then(Json::as_u64) {
-                c.vt_tiles_per_view = v as u32;
-            }
-            if let Some(v) = rc.get("streamingUploadMbPerView").and_then(Json::as_f64) {
-                c.streaming_upload_mb_per_view = v as f32;
-            }
-            *c = c.clamped();
+        if s.quality_levels.is_empty() {
+            s.active_quality_level = 0;
+        } else {
+            s.active_quality_level = s.active_quality_level.clamp(0, s.quality_levels.len().saturating_sub(1) as i32);
         }
-        s.shadow_split_lambda = get_f32(j, "shadowSplitLambda", 0.0).clamp(0.0, 1.0);
         if let Some(pt) = j.get("physicsTuning") {
             s.physics_tuning = zengine_physics::PhysicsTuning::from_json(pt);
         }
@@ -1582,34 +1047,29 @@ mod tests {
         let s = ProjectSettings::default();
         let j = s.to_json();
         let obj = j.as_object().expect("object");
-        for key in [
-            "renderPipeline",
-            "activeQualityLevel",
-            "qualityProfiles",
-            "renderConfig",
-            "shadowSplitLambda",
-            "physicsTuning",
-            "audioConfig",
-        ] {
+        for key in ["renderPipeline", "activeQualityLevel", "qualityLevels", "physicsTuning", "audioConfig"] {
             assert!(!obj.contains_key(key), "default JSON should omit {key}");
         }
     }
 
     #[test]
-    fn quality_profiles_presets_and_roundtrip() {
-        let mut s = ProjectSettings::default();
-        s.ensure_default_quality_profiles();
-        assert_eq!(s.quality_profiles.len(), 4);
-        assert_eq!(s.active_quality_level, 2);
-        assert_eq!(s.quality_profiles[2].render_config, zengine_render::RenderConfig::default());
-
-        s.apply_quality_level(0);
+    fn quality_levels_and_pipeline_selection_roundtrip() {
+        let mut s = ProjectSettings {
+            render_pipeline: "Assets/Settings/DefaultPipeline.rpipeline".into(),
+            quality_levels: vec![
+                QualityLevel { name: "Low".into(), render_pipeline: "Assets/Settings/RP_Low.rpipeline".into() },
+                QualityLevel { name: "High".into(), render_pipeline: String::new() },
+            ],
+            ..Default::default()
+        };
+        s.set_quality_level(0);
         assert_eq!(s.active_quality_level, 0);
-        assert_eq!(s.shadow_cascades, 1);
-        assert_eq!(s.render_config.shadow_resolution, 512);
+        assert_eq!(s.active_pipeline_ref(), "Assets/Settings/RP_Low.rpipeline");
 
-        s.render_pipeline = "Assets/Rendering/Custom.rpipeline".into();
-        s.shadow_split_lambda = 0.8;
+        s.set_quality_level(1);
+        assert_eq!(s.active_quality_level, 1);
+        assert_eq!(s.active_pipeline_ref(), "Assets/Settings/DefaultPipeline.rpipeline");
+
         s.physics_tuning.solver_iterations = 8;
         s.physics_tuning.max_ccd_substeps = 4;
         s.audio_config.speed_of_sound = 340.0;
@@ -1617,11 +1077,10 @@ mod tests {
 
         let j = s.to_json();
         let back = ProjectSettings::from_json(&j);
-        assert_eq!(back.render_pipeline, "Assets/Rendering/Custom.rpipeline");
-        assert_eq!(back.active_quality_level, 0);
-        assert_eq!(back.quality_profiles.len(), 4);
-        assert_eq!(back.render_config.shadow_resolution, 512);
-        assert!((back.shadow_split_lambda - 0.8).abs() < 1e-6);
+        assert_eq!(back.render_pipeline, "Assets/Settings/DefaultPipeline.rpipeline");
+        assert_eq!(back.active_quality_level, 1);
+        assert_eq!(back.quality_levels.len(), 2);
+        assert_eq!(back.quality_levels[0].render_pipeline, "Assets/Settings/RP_Low.rpipeline");
         assert_eq!(back.physics_tuning.solver_iterations, 8);
         assert_eq!(back.physics_tuning.max_ccd_substeps, 4);
         assert_eq!(back.audio_config.sample_rate, 48_000);

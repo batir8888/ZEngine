@@ -233,6 +233,7 @@ fn create_project(root: &Path, name: &str, demo: bool, multiplayer: bool) -> boo
         root.join("Assets").join("Scenes"),
         root.join("Assets").join("Scripts"),
         root.join("Assets").join("Materials"),
+        root.join("Assets").join("Settings"),
         root.join("ProjectSettings"),
         root.join("Packages"),
     ] {
@@ -240,7 +241,15 @@ fn create_project(root: &Path, name: &str, demo: bool, multiplayer: bool) -> boo
             return false;
         }
     }
-    let ps = ProjectSettings { product_name: name.into(), ..Default::default() };
+    let default_pipeline = "Assets/Settings/DefaultPipeline.rpipeline";
+    let pipeline_json = serde_json::to_string_pretty(&zengine_render::RenderPipelineAsset::default().to_json())
+        .unwrap_or_default()
+        + "\n";
+    if !write(&root.join(default_pipeline), &pipeline_json) {
+        return false;
+    }
+    let ps =
+        ProjectSettings { product_name: name.into(), render_pipeline: default_pipeline.into(), ..Default::default() };
     let settings = serde_json::to_string_pretty(&ps.to_json()).unwrap_or_default() + "\n";
     if !write(&root.join("ProjectSettings").join("ProjectSettings.json"), &settings) {
         return false;

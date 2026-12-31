@@ -913,78 +913,74 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
         "app.getVSync" => r.num(e.v_sync_count.get() as f32),
         // QualitySettings.streamingMipmaps*: active, budget (MB), max level reduction.
         "quality.getStreaming" => {
-            let s = e.settings();
+            let p = e.active_pipeline();
             r.num(match k {
-                "budget" => s.streaming_budget_mb,
-                "maxReduction" => s.streaming_max_level_reduction as f32,
-                _ => s.texture_streaming as i32 as f32,
+                "budget" => p.streaming_budget_mb,
+                "maxReduction" => p.streaming_max_level_reduction as f32,
+                _ => p.texture_streaming as i32 as f32,
             })
         }
         "quality.setStreaming" => {
-            let mut s = e.settings_mut();
-            match k {
-                "budget" => s.streaming_budget_mb = f.max(0.0),
-                "maxReduction" => s.streaming_max_level_reduction = (f as i32).clamp(0, 7),
-                _ => s.texture_streaming = f != 0.0,
-            }
+            e.mutate_active_pipeline(|p| match k {
+                "budget" => p.streaming_budget_mb = f.max(0.0),
+                "maxReduction" => p.streaming_max_level_reduction = (f as i32).clamp(0, 7),
+                _ => p.texture_streaming = f != 0.0,
+            });
             1
         }
-        // QualitySettings.antiAliasing: the values of ProjectSettings::antialiasing.
-        "quality.getAntiAliasing" => r.num(e.settings().antialiasing as f32),
+        // QualitySettings.antiAliasing: active pipeline's AA mode (0..=6).
+        "quality.getAntiAliasing" => r.num(e.active_pipeline().antialiasing as f32),
         "quality.setAntiAliasing" => {
-            e.settings_mut().antialiasing = (f as i32).clamp(0, 6);
+            e.mutate_active_pipeline(|p| p.antialiasing = (f as i32).clamp(0, 6));
             1
         }
-        "quality.getLevel" => r.num(e.settings().active_quality_level as f32),
+        "quality.getLevel" => r.num(e.active_quality_level() as f32),
         "quality.setLevel" => {
-            e.settings_mut().apply_quality_level(f as i32);
+            e.set_runtime_quality_level(f as i32);
             1
         }
-        "quality.count" => {
-            let s = e.settings();
-            r.num(s.quality_profile_names().len() as f32)
-        }
+        "quality.count" => r.num(e.settings().quality_level_names().len() as f32),
         "quality.getName" => {
-            let names = e.settings().quality_profile_names();
+            let names = e.settings().quality_level_names();
             let raw_idx = k.parse::<i32>().unwrap_or(f as i32);
             let idx = raw_idx.clamp(0, names.len().saturating_sub(1) as i32) as usize;
             r.str(names.get(idx).map_or("", String::as_str))
         }
-        "quality.getShadowDistance" => r.num(e.settings().shadow_distance),
+        "quality.getShadowDistance" => r.num(e.active_pipeline().shadow_distance),
         "quality.setShadowDistance" => {
-            e.settings_mut().shadow_distance = f.clamp(1.0, 100_000.0);
+            e.mutate_active_pipeline(|p| p.shadow_distance = f.clamp(1.0, 100_000.0));
             1
         }
-        "quality.getShadowCascades" => r.num(e.settings().shadow_cascades as f32),
+        "quality.getShadowCascades" => r.num(e.active_pipeline().shadow_cascades as f32),
         "quality.setShadowCascades" => {
-            e.settings_mut().shadow_cascades = (f as i32).clamp(1, 4);
+            e.mutate_active_pipeline(|p| p.shadow_cascades = (f as i32).clamp(1, 4));
             1
         }
-        "quality.getShadowResolution" => r.num(e.settings().render_config.shadow_resolution as f32),
+        "quality.getShadowResolution" => r.num(e.active_pipeline().config.shadow_resolution as f32),
         "quality.setShadowResolution" => {
-            let mut s = e.settings_mut();
-            s.render_config.shadow_resolution =
-                zengine_render::clamp_resolution(f.max(0.0) as u32, &zengine_render::SHADOW_RESOLUTIONS);
+            e.mutate_active_pipeline(|p| {
+                p.config.shadow_resolution =
+                    zengine_render::clamp_resolution(f.max(0.0) as u32, &zengine_render::SHADOW_RESOLUTIONS);
+            });
             1
         }
-        "quality.getLodBias" => r.num(e.settings().render_config.lod_bias),
+        "quality.getLodBias" => r.num(e.active_pipeline().config.lod_bias),
         "quality.setLodBias" => {
-            e.settings_mut().render_config.lod_bias = f.clamp(0.1, 8.0);
+            e.mutate_active_pipeline(|p| p.config.lod_bias = f.clamp(0.1, 8.0));
             1
         }
-        "quality.getAnisotropicFiltering" => r.num(e.settings().render_config.anisotropic_filtering as f32),
+        "quality.getAnisotropicFiltering" => r.num(e.active_pipeline().config.anisotropic_filtering as f32),
         "quality.setAnisotropicFiltering" => {
-            e.settings_mut().render_config.anisotropic_filtering = (f as i32).clamp(1, 16);
+            e.mutate_active_pipeline(|p| p.config.anisotropic_filtering = (f as i32).clamp(1, 16));
             1
         }
-        "pipeline.getAsset" => r.str(&e.settings().render_pipeline),
+        "pipeline.getAsset" => r.str(&e.active_pipeline_ref()),
         "pipeline.setAsset" => {
-            e.settings_mut().render_pipeline = k.to_owned();
-            *e.pipeline_asset_cache.borrow_mut() = None;
+            e.set_active_pipeline_ref(k.to_owned());
             1
         }
         "pipeline.getPassEnabled" => {
-            let c = e.settings().render_config;
+            let c = e.active_pipeline().config;
             let on = match k {
                 "shadows" => c.shadows_enabled,
                 "skybox" => c.skybox_enabled,
@@ -998,16 +994,15 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
         }
         "pipeline.setPassEnabled" => {
             let on = f != 0.0;
-            let c = &mut e.settings_mut().render_config;
-            match k {
-                "shadows" => c.shadows_enabled = on,
-                "skybox" => c.skybox_enabled = on,
-                "opaque" => c.opaque_enabled = on,
-                "transparent" => c.transparent_enabled = on,
-                "overlays" => c.overlays_enabled = on,
-                "postProcessing" => c.post_processing_enabled = on,
+            e.mutate_active_pipeline(|p| match k {
+                "shadows" => p.config.shadows_enabled = on,
+                "skybox" => p.config.skybox_enabled = on,
+                "opaque" => p.config.opaque_enabled = on,
+                "transparent" => p.config.transparent_enabled = on,
+                "overlays" => p.config.overlays_enabled = on,
+                "postProcessing" => p.config.post_processing_enabled = on,
                 _ => {}
-            }
+            });
             1
         }
         "pipeline.registerFeature" => {

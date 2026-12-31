@@ -19,7 +19,7 @@ description: "Настраивай изображение игры в ZEngine. �
 
 Проверь `data.logErrors` и открой кадр. Подставь реальное имя камеры. У движущегося объекта оцени также смену кадров, особенно при TAA, FastTAA и апскейле.
 
-У нового проекта включены `autoLighting` и `dynamicResolution`. Проверь их через `project settings get <ключ>`. В плеере после прогрева внутреннее разрешение сцены может снизиться при неизменном размере PNG. В режиме бенчмарка и при FSR 3.1 автоматическая подстройка масштаба отключена. Для сравнения резкости учитывай фактический масштаб рендера.
+У нового проекта создаётся `Assets/Settings/DefaultPipeline.rpipeline`, где по умолчанию включены `autoLighting` и `quality.dynamicResolution`. Проверь активный пайплайн через `project settings get renderPipeline --json` (или `qualityLevels`), а его параметры — через `asset info <путь.rpipeline> --json`. В плеере после прогрева внутреннее разрешение сцены может снизиться при неизменном размере PNG. В режиме бенчмарка и при FSR 3.1 автоматическая подстройка масштаба отключена. Для сравнения резкости учитывай фактический масштаб рендера.
 
 При настройке обзора мышью проверь `Cursor.lockState` и `Cursor.visible`. При старте по умолчанию это `Locked` и `false`. В интерактивном меню выставь `None` и `true`, отключи вращение камеры. Проверяй наведение через `player input` по реакции меню. Системный указатель может отсутствовать на снимке.
 
@@ -34,7 +34,7 @@ description: "Настраивай изображение игры в ZEngine. �
 
 ## Геометрия и активный Render Pipeline
 
-Для нового проекта и старых `.rpipeline` без поля `quality.geometryMode` действует **Auto**. Специальный запуск не нужен. Проверь привязку через `project settings get renderPipeline --json`. В игре активную ссылку показывает `ZEngine.Rendering.RenderPipelineManager.activePipelineAsset`. Пустая ссылка соответствует встроенным настройкам. Для ручной настройки подскажи пользователю выбрать ассет `.rpipeline`, поле **Geometry**, нажать **Apply** и при необходимости **Use As Active Pipeline**.
+Для нового проекта и старых `.rpipeline` без поля `quality.geometryMode` действует **Auto**. Специальный запуск не нужен. Проверь привязку через `project settings get renderPipeline --json` и `project settings get qualityLevels --json`. Создать новый `.rpipeline` можно через `asset create pipeline Assets/Settings/Custom.rpipeline --props '{...}'`. В игре активную ссылку показывает `ZEngine.Rendering.RenderPipelineManager.activePipelineAsset`. Пустая ссылка соответствует встроенным настройкам. Для ручной настройки подскажи пользователю выбрать ассет `.rpipeline`, поле **Geometry**, нажать **Apply** и при необходимости **Use As Default Pipeline** (или назначить его уровню качества в **Project Settings → Quality**).
 
 | Geometry | Когда использовать |
 |---|---|

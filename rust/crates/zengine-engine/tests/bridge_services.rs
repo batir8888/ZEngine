@@ -687,16 +687,17 @@ public class ServiceProbe : MonoBehaviour
     assert_eq!(e.refresh_rate_request.get(), 144);
     assert!(e.cursor_visible.get() == 0 && e.cursor_lock.get() == 1);
     {
-        let mut s = e.settings_mut();
-        let ts = s.texture_streaming().expect("streaming on");
+        let p = e.active_pipeline();
+        let ts = p.texture_streaming().expect("streaming on");
         assert_eq!((ts.budget_mb, ts.max_level_reduction), (128.0, 3));
-        s.texture_streaming = false;
-        assert_eq!(s.antialiasing, 4);
-        s.antialiasing = 0;
+        assert_eq!(p.antialiasing, 4);
     }
     let prefs_file = e.persistent_data_path().join("prefs.json");
     assert!(prefs_file.exists());
     e.exit_play();
+    // Runtime pipeline mutations reset when leaving Play mode.
+    assert!(!e.active_pipeline().texture_streaming);
+    assert_eq!(e.active_pipeline().antialiasing, 0);
     assert!(e.cursor_visible.get() == 1 && e.cursor_lock.get() == 0); // reset when play stops
     assert!(e.debug_lines().is_empty());
     let _ = std::fs::remove_dir_all(e.persistent_data_path());

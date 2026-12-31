@@ -26,6 +26,7 @@ pub enum AssetKind {
     Compute,
     Controller,
     Animation,
+    Pipeline,
     Text,
     ScriptableObject,
 }
@@ -43,6 +44,7 @@ impl AssetKind {
             "compute" => AssetKind::Compute,
             "controller" => AssetKind::Controller,
             "animation" => AssetKind::Animation,
+            "pipeline" | "render-pipeline" | "rpipeline" => AssetKind::Pipeline,
             "text" => AssetKind::Text,
             "scriptable-object" | "config" => AssetKind::ScriptableObject,
             _ => {
@@ -50,7 +52,7 @@ impl AssetKind {
                     Kind::Usage,
                     format!(
                         "Unknown asset kind '{s}' (folder, material, scene, prefab, script, shader, shadergraph, \
-                         compute, controller, animation, text, scriptable-object)"
+                         compute, controller, animation, pipeline, text, scriptable-object)"
                     ),
                 );
             }
@@ -396,6 +398,9 @@ fn info(ws: &mut Workspace, input: &str) -> CliResult<Report> {
         AssetType::Material => {
             m.insert("material".into(), read_json(&abs).unwrap_or(Json::Null));
         }
+        AssetType::RenderPipeline => {
+            m.insert("pipeline".into(), read_json(&abs).unwrap_or(Json::Null));
+        }
         _ => {}
     }
     if !a.is_folder {
@@ -526,6 +531,19 @@ fn new_script(
         .warnings(ws.warnings()))
 }
 
+fn merge_json_object(dst: &mut Json, patch: &Map<String, Json>) {
+    let Some(dst_obj) = dst.as_object_mut() else { return };
+    for (k, v) in patch {
+        if let (Some(dst_sub), Some(patch_sub)) = (dst_obj.get_mut(k), v.as_object())
+            && dst_sub.is_object()
+        {
+            merge_json_object(dst_sub, patch_sub);
+        } else {
+            dst_obj.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 fn kind_ext(kind: AssetKind) -> &'static str {
     match kind {
         AssetKind::Folder => "",
@@ -538,6 +556,7 @@ fn kind_ext(kind: AssetKind) -> &'static str {
         AssetKind::Compute => ".compute",
         AssetKind::Controller => ".controller",
         AssetKind::Animation => ".anim",
+        AssetKind::Pipeline => ".rpipeline",
         AssetKind::Text => ".txt",
         AssetKind::ScriptableObject => ".asset",
     }
@@ -557,8 +576,8 @@ fn create(
         path += ext;
     }
     let path = new_path(ws, &path)?;
-    if props.is_some() && !matches!(kind, AssetKind::Material | AssetKind::ScriptableObject) {
-        return err(Kind::Usage, "--props is for materials and scriptable-object assets");
+    if props.is_some() && !matches!(kind, AssetKind::Material | AssetKind::Pipeline | AssetKind::ScriptableObject) {
+        return err(Kind::Usage, "--props is for materials, pipelines, and scriptable-object assets");
     }
     if class.is_some() != (kind == AssetKind::ScriptableObject) {
         return err(Kind::Usage, "--class is required for scriptable-object assets (and only for them)");
@@ -604,6 +623,14 @@ fn create(
         }
         AssetKind::Animation => {
             Some(dump(&zengine_anim::AnimationClip { name: name.clone(), ..Default::default() }.to_json()))
+        }
+        AssetKind::Pipeline => {
+            let mut doc = zengine_render::RenderPipelineAsset { name: name.clone(), ..Default::default() }.to_json();
+            if let Some(values) = props {
+                merge_json_object(&mut doc, values);
+            }
+            let normalized = zengine_render::RenderPipelineAsset::from_json(&doc).unwrap_or_default().to_json();
+            Some(dump(&normalized))
         }
         AssetKind::Text => Some(String::new()),
         AssetKind::ScriptableObject => {

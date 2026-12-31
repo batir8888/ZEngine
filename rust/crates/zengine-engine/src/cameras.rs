@@ -38,7 +38,7 @@ pub fn camera_passes(
 ) -> Vec<CameraPass> {
     let requested = std::mem::take(&mut *engine.camera_render_requests.borrow_mut());
     let scene = engine.scene().borrow();
-    let (pipeline_cfg, pipeline_features, pipeline_asset) = engine.effective_pipeline_with_asset();
+    let (pipeline, pipeline_features) = engine.effective_pipeline();
     let mut db = engine.db().borrow_mut();
     let mut passes: Vec<(bool, i32, CameraPass)> = Vec::new();
     for &cid in scene.view::<Camera>().iter() {
@@ -60,15 +60,11 @@ pub fn camera_passes(
         let rect = cam.pixel_rect(tw, th);
         let aspect = rect[2] as f32 / rect[3].max(1) as f32;
         let mut vp = base.clone();
-        vp.config = pipeline_cfg;
-        if let Some(a) = pipeline_asset.as_deref()
-            && vp.shadow_split_lambda == 0.0
-        {
-            vp.shadow_split_lambda = a.shadow_split_lambda;
-        } else {
-            vp.shadow_split_lambda = engine.settings().shadow_split_lambda;
-        }
-        vp.temporal_upscale = target.is_none().then(|| engine.settings().temporal_upscale()).flatten();
+        vp.config = pipeline.config;
+        vp.shadow_cascades = pipeline.shadow_cascades;
+        vp.shadow_distance = pipeline.shadow_distance;
+        vp.shadow_split_lambda = pipeline.shadow_split_lambda;
+        vp.temporal_upscale = target.is_none().then(|| pipeline.temporal_upscale()).flatten();
         vp.view = camera_view(&scene, go);
         vp.proj = cam.projection(aspect);
         vp.camera_pos = scene.position(go);
@@ -78,25 +74,25 @@ pub fn camera_passes(
         vp.keep_color = matches!(clear, CameraClear::Depth | CameraClear::Nothing);
         vp.keep_depth = clear == CameraClear::Nothing;
         vp.culling_mask = cam.culling_mask;
-        vp.occlusion_culling = cam.use_occlusion_culling;
+        vp.occlusion_culling = pipeline.occlusion_culling && cam.use_occlusion_culling;
         // 2D stays as it was authored, and an image over another camera's has been tone mapped once already.
-        vp.auto_lighting = base.auto_lighting && !cam.orthographic && !vp.keep_color;
+        vp.auto_lighting = pipeline.auto_lighting && !cam.orthographic && !vp.keep_color;
         vp.gi_view = go as u64;
         vp.post = resolve_camera_post(&scene, Some(go), vp.camera_pos, vp.auto_lighting);
         if cam.physical {
             physical_focus(cam, &mut vp.post);
         }
         vp.viewport = (rect != [0, 0, tw, th]).then_some(rect);
-        let mode = antialiasing_mode(&scene, go, cam, engine.settings().antialiasing, &vp);
+        let mode = antialiasing_mode(&scene, go, cam, pipeline.antialiasing, &vp);
         vp.antialiasing = match mode {
             2 => Antialiasing::Fxaa,
             3 => Antialiasing::Smaa,
             // TAA blends the frames of a camera that owns its colour output (including split-screen viewports).
-            4 if !vp.keep_color => Antialiasing::Taa { sharpness: engine.settings().fsr_sharpness },
+            4 if !vp.keep_color => Antialiasing::Taa { sharpness: pipeline.fsr_sharpness },
             // The overlay does not own the other camera's motion vectors.
-            4 => Antialiasing::FastTaa { sharpness: engine.settings().fsr_sharpness },
+            4 => Antialiasing::FastTaa { sharpness: pipeline.fsr_sharpness },
             6 => Antialiasing::Msaa4,
-            5 => Antialiasing::FastTaa { sharpness: engine.settings().fsr_sharpness },
+            5 => Antialiasing::FastTaa { sharpness: pipeline.fsr_sharpness },
             _ => Antialiasing::Off,
         };
         vp.history = cid as u64 | 1 << 32;

@@ -473,11 +473,92 @@ fn settings_page_of(section: &str) -> &str {
     match section {
         "Tags" | "Sorting Layers" | "Layers" => "Tags & Layers",
         "Physics & Time" | "Layers & Collision Matrix" => "Physics",
-        "Shadows" | "Texture Streaming" | "LOD & Filtering" => "Quality",
+        "Quality Levels" | "Shadows" | "Texture Streaming" | "LOD & Filtering" => "Quality",
         "Upscaling" | "Ray Tracing" | "Graphics APIs" | "Render Pipeline" => "Graphics",
         "Solver Tuning" => "Physics",
         "DSP & Spatial" => "Audio",
         s => s,
+    }
+}
+
+fn add_asset_field(
+    f: &mut Form<EditorApp>,
+    label: &str,
+    get: impl Fn(&mut EditorApp) -> String + 'static,
+    set: impl Fn(&mut EditorApp, String) + 'static,
+    asset_type: &str,
+) -> Handle<ObjectField> {
+    let want = asset_type_for_picker(asset_type);
+    let builtins: Vec<&'static str> = match asset_type {
+        "Mesh" => zengine_assets::BUILTIN_MESHES.to_vec(),
+        "Material" => zengine_assets::BUILTIN_MATERIALS.to_vec(),
+        "Texture" => zengine_assets::BUILTIN_TEXTURES.to_vec(),
+        _ => Vec::new(),
+    };
+    let of = f.object(
+        label,
+        move |a| {
+            let s = get(a);
+            if s.is_empty() { Json::Null } else { Json::from(s) }
+        },
+        move |a, v| set(a, v.as_str().unwrap_or("").to_string()),
+    );
+    of.set_describe(|v| v.as_str().map(asset_display_name).unwrap_or_default());
+    of.set_choices(move || {
+        let mut out: Vec<(String, Json)> =
+            builtins.iter().map(|b| (format!("{b} (builtin)"), Json::from(format!("builtin:{b}")))).collect();
+        if let Some(e) = zengine_engine::Engine::current()
+            && let Ok(db) = e.db().try_borrow()
+        {
+            for r in db.all() {
+                if picker_accepts(want, r.asset_type) && !r.is_folder {
+                    let stem = std::path::Path::new(&r.path)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    out.push((stem, Json::from(r.guid.to_string())));
+                }
+            }
+        }
+        out
+    });
+    of.set_accept_drop(move |p| {
+        if p.get("type").and_then(|t| t.as_str()) != Some("asset") {
+            return Json::Null;
+        }
+        let path = p.get("path").and_then(|t| t.as_str()).unwrap_or("");
+        let Some(e) = zengine_engine::Engine::current() else { return Json::Null };
+        let Ok(db) = e.db().try_borrow() else { return Json::Null };
+        match db.find_by_path(path) {
+            Some(r) if picker_accepts(want, r.asset_type) => Json::from(r.guid.to_string()),
+            _ => Json::Null,
+        }
+    });
+    of.set_ping(|v| {
+        if let Some(r) = v.as_str() {
+            let r = r.to_string();
+            crate::app::defer(move |a| {
+                let p = a.db().path_from_ref(&r);
+                if !p.is_empty() {
+                    a.ping_asset(&p);
+                }
+            });
+        }
+    });
+    of
+}
+
+fn select_pipeline_in_inspector(a: &mut EditorApp, asset_ref: &str) {
+    if asset_ref.is_empty() {
+        return;
+    }
+    let resolved = a.db().path_from_ref(asset_ref);
+    let path = if resolved.is_empty() { asset_ref.to_owned() } else { resolved };
+    if a.db().find_by_path(&path).is_some() {
+        a.selected = 0;
+        a.extra_selection.clear();
+        a.selected_asset = path.clone();
+        a.ping_asset(&path);
     }
 }
 
@@ -492,64 +573,7 @@ impl EditorApp {
         set: impl Fn(&mut EditorApp, String) + 'static,
         asset_type: &str,
     ) -> Handle<ObjectField> {
-        let want = asset_type_for_picker(asset_type);
-        let builtins: Vec<&'static str> = match asset_type {
-            "Mesh" => zengine_assets::BUILTIN_MESHES.to_vec(),
-            "Material" => zengine_assets::BUILTIN_MATERIALS.to_vec(),
-            "Texture" => zengine_assets::BUILTIN_TEXTURES.to_vec(),
-            _ => Vec::new(),
-        };
-        let of = f.object(
-            label,
-            move |a| {
-                let s = get(a);
-                if s.is_empty() { Json::Null } else { Json::from(s) }
-            },
-            move |a, v| set(a, v.as_str().unwrap_or("").to_string()),
-        );
-        of.set_describe(|v| v.as_str().map(asset_display_name).unwrap_or_default());
-        of.set_choices(move || {
-            let mut out: Vec<(String, Json)> =
-                builtins.iter().map(|b| (format!("{b} (builtin)"), Json::from(format!("builtin:{b}")))).collect();
-            if let Some(e) = zengine_engine::Engine::current()
-                && let Ok(db) = e.db().try_borrow()
-            {
-                for r in db.all() {
-                    if picker_accepts(want, r.asset_type) && !r.is_folder {
-                        let stem = std::path::Path::new(&r.path)
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        out.push((stem, Json::from(r.guid.to_string())));
-                    }
-                }
-            }
-            out
-        });
-        of.set_accept_drop(move |p| {
-            if p.get("type").and_then(|t| t.as_str()) != Some("asset") {
-                return Json::Null;
-            }
-            let path = p.get("path").and_then(|t| t.as_str()).unwrap_or("");
-            let Some(e) = zengine_engine::Engine::current() else { return Json::Null };
-            let Ok(db) = e.db().try_borrow() else { return Json::Null };
-            match db.find_by_path(path) {
-                Some(r) if picker_accepts(want, r.asset_type) => Json::from(r.guid.to_string()),
-                _ => Json::Null,
-            }
-        });
-        of.set_ping(|v| {
-            if let Some(r) = v.as_str() {
-                let r = r.to_string();
-                crate::app::defer(move |a| {
-                    let p = a.db().path_from_ref(&r);
-                    if !p.is_empty() {
-                        a.ping_asset(&p);
-                    }
-                });
-            }
-        });
-        of
+        add_asset_field(f, label, get, set, asset_type)
     }
 
     /// A scene object reference field (picker of the open scene's objects, hierarchy drops, ping).
@@ -1240,7 +1264,7 @@ impl EditorApp {
         f.end();
 
         // Graphics
-        begin_page(f, &pages, "Graphics", "", "Graphics APIs, upscaling and ray tracing of the game.");
+        begin_page(f, &pages, "Graphics", "", "Graphics APIs, ray tracing, and the default Render Pipeline asset.");
         // The graphics APIs the game tries, in order (the editor's own are in Preferences).
         begin_group(f, "Graphics APIs");
         f.text_in(
@@ -1257,90 +1281,48 @@ impl EditorApp {
         begin_group(f, "Render Pipeline");
         self.asset_field(
             f,
-            "Pipeline asset",
+            "Default pipeline asset",
             |a| a.engine.settings().render_pipeline.clone(),
             |a, v| {
                 a.engine.settings_mut().render_pipeline = v;
-                *a.engine.pipeline_asset_cache.borrow_mut() = None;
+                a.engine.invalidate_pipeline_cache();
             },
             "RenderPipeline",
         );
-        f.note("Optional .rpipeline asset overriding pass toggles, defaults, and declarative Renderer Features.");
-        f.bool(
-            "Shadows pass",
-            |a| a.engine.settings().render_config.shadows_enabled,
-            |a, v| a.engine.settings_mut().render_config.shadows_enabled = v,
+        f.begin_row("bs-actions");
+        f.btn(
+            "Inspect Active Pipeline",
+            |a| {
+                let r = a.engine.active_pipeline_ref();
+                select_pipeline_in_inspector(a, &r);
+            },
+            "",
         );
-        f.bool(
-            "Skybox pass",
-            |a| a.engine.settings().render_config.skybox_enabled,
-            |a, v| a.engine.settings_mut().render_config.skybox_enabled = v,
-        );
-        f.bool(
-            "Opaque pass",
-            |a| a.engine.settings().render_config.opaque_enabled,
-            |a, v| a.engine.settings_mut().render_config.opaque_enabled = v,
-        );
-        f.bool(
-            "Transparent pass",
-            |a| a.engine.settings().render_config.transparent_enabled,
-            |a, v| a.engine.settings_mut().render_config.transparent_enabled = v,
-        );
-        f.bool(
-            "Sprites/particles/VFX pass",
-            |a| a.engine.settings().render_config.overlays_enabled,
-            |a, v| a.engine.settings_mut().render_config.overlays_enabled = v,
-        );
-        f.bool(
-            "Post-processing pass",
-            |a| a.engine.settings().render_config.post_processing_enabled,
-            |a, v| a.engine.settings_mut().render_config.post_processing_enabled = v,
+        f.btn(
+            "Create Default Asset",
+            |a| {
+                let rel = {
+                    let db = a.db();
+                    db.unique_path("Assets/Settings", "DefaultPipeline", ".rpipeline")
+                };
+                let asset = zengine_render::RenderPipelineAsset::default();
+                let text = serde_json::to_string_pretty(&asset.to_json()).unwrap_or_else(|_| "{}".into()) + "\n";
+                let abs = a.db().absolute_path(&rel);
+                if zengine_core::files::write_text_file(&abs, &text).is_ok() {
+                    a.engine.db().borrow_mut().refresh();
+                    a.engine.settings_mut().render_pipeline = rel.clone();
+                    a.engine.invalidate_pipeline_cache();
+                    select_pipeline_in_inspector(a, &rel);
+                    a.set_status(&format!("Created {rel}"), 0);
+                }
+            },
+            "",
         );
         f.end();
-        begin_group(f, "Anti-aliasing");
-        f.choice(
-            "Anti-aliasing",
-            |_| zengine_engine::ANTIALIASING_NAMES.map(String::from).to_vec(),
-            |a| a.engine.settings().antialiasing,
-            |a, v| a.engine.settings_mut().antialiasing = v.clamp(0, 5),
-        );
         f.note(
-            "For cameras that leave it to the project (a camera's Anti-aliasing). Auto: SMAA on automatically lit 3D \
-             cameras. TAA is FSR 3.1 at full resolution, sharpened by FSR sharpness; WebGL 2 uses SMAA instead. With \
-             FSR 3.1 upscaling the frames are already smoothed.",
+            "All rendering, shadows, anti-aliasing, upscaling, GI, reflections, and texture streaming settings live in \
+             the .rpipeline asset. Empty uses built-in defaults.",
         );
-        f.end();
-        // Upscaling of the game's frames (the scene at a lower resolution, then up to the window).
-        begin_group(f, "Upscaling");
-        f.choice(
-            "Upscaling",
-            |_| zengine_engine::UPSCALING_NAMES.map(String::from).to_vec(),
-            |a| a.engine.settings().upscaling,
-            |a, v| a.engine.settings_mut().upscaling = v.clamp(0, 3),
-        );
-        f.range(
-            "Render scale",
-            0.25,
-            1.0,
-            |a| a.engine.settings().render_scale,
-            |a, v| a.engine.settings_mut().render_scale = v.clamp(0.25, 1.0),
-            false,
-        );
-        f.range(
-            "FSR sharpness",
-            0.0,
-            1.0,
-            |a| a.engine.settings().fsr_sharpness,
-            |a, v| a.engine.settings_mut().fsr_sharpness = v.clamp(0.0, 1.0),
-            false,
-        );
-        f.note("FSR 3.1 uses motion and previous frames to reconstruct detail. WebGL 2 uses FSR 1. UI renders at display resolution.");
-        f.bool(
-            "Dynamic resolution",
-            |a| a.engine.settings().dynamic_resolution,
-            |a, v| a.engine.settings_mut().dynamic_resolution = v,
-        );
-        f.note("WebGPU builds lower the render scale (to half at most) while the GPU misses 60 FPS. Not with FSR 3.1.");
         f.end();
         // Ray tracing: devices with ray queries for compute kernels (RayTracingAccelerationStructure).
         begin_group(f, "Ray Tracing");
@@ -1363,279 +1345,157 @@ impl EditorApp {
         );
         f.note("Applies after restarting the editor.");
         f.end();
-        begin_group(f, "Advanced Pipeline Tuning");
-        f.number(
-            "Occlusion min triangles",
-            true,
-            |a| a.engine.settings().render_config.occlusion_min_triangles as f64,
-            |a, v| a.engine.settings_mut().render_config.occlusion_min_triangles = v.clamp(0.0, 100_000_000.0) as u64,
-        );
-        f.range(
-            "Bloom levels",
-            1.0,
-            6.0,
-            |a| a.engine.settings().render_config.bloom_levels as f32,
-            |a, v| a.engine.settings_mut().render_config.bloom_levels = v.round().clamp(1.0, 6.0) as u32,
-            true,
-        );
-        f.range(
-            "SSR max steps",
-            8.0,
-            128.0,
-            |a| a.engine.settings().render_config.ssr_steps as f32,
-            |a, v| a.engine.settings_mut().render_config.ssr_steps = v.round().clamp(8.0, 128.0) as u32,
-            true,
-        );
-        f.number(
-            "Contact shadow thickness",
-            false,
-            |a| a.engine.settings().render_config.contact_shadow_thickness as f64,
-            |a, v| a.engine.settings_mut().render_config.contact_shadow_thickness = v.clamp(0.005, 1.0) as f32,
-        );
-        f.number(
-            "GI brightest clamp",
-            false,
-            |a| a.engine.settings().render_config.gi_brightest_clamp as f64,
-            |a, v| a.engine.settings_mut().render_config.gi_brightest_clamp = v.clamp(0.5, 64.0) as f32,
-        );
-        f.number(
-            "GI max rays per frame",
-            true,
-            |a| a.engine.settings().render_config.gi_max_rays_per_frame as f64,
-            |a, v| a.engine.settings_mut().render_config.gi_max_rays_per_frame = v.clamp(32768.0, 524288.0) as u32,
-        );
-        f.number(
-            "GI target GPU ms",
-            false,
-            |a| a.engine.settings().render_config.gi_target_ms as f64,
-            |a, v| a.engine.settings_mut().render_config.gi_target_ms = v.clamp(0.25, 16.0) as f32,
-        );
-        f.range(
-            "VT tiles per view",
-            1.0,
-            128.0,
-            |a| a.engine.settings().render_config.vt_tiles_per_view as f32,
-            |a, v| a.engine.settings_mut().render_config.vt_tiles_per_view = v.round().clamp(1.0, 128.0) as u32,
-            true,
-        );
-        f.number(
-            "Streaming upload MB / view",
-            false,
-            |a| a.engine.settings().render_config.streaming_upload_mb_per_view as f64,
-            |a, v| a.engine.settings_mut().render_config.streaming_upload_mb_per_view = v.clamp(1.0, 256.0) as f32,
-        );
-        f.end();
         f.end();
 
         // Quality
-        begin_page(f, &pages, "Quality", "", "Quality profiles, lighting, shadows, LOD and texture memory.");
-        begin_group(f, "Quality Profiles");
+        begin_page(
+            f,
+            &pages,
+            "Quality",
+            "",
+            "Quality levels mapping each tier to a Render Pipeline asset (.rpipeline).",
+        );
+        begin_group(f, "Quality Levels");
         f.choice(
-            "Active profile",
-            |a| a.engine.settings().quality_profile_names(),
-            |a| a.engine.settings().active_quality_level,
-            |a, i| a.engine.settings_mut().apply_quality_level(i),
+            "Active level",
+            |a| a.engine.settings().quality_level_names(),
+            |a| a.engine.active_quality_level(),
+            |a, i| a.engine.set_runtime_quality_level(i),
+        );
+        f.note(
+            "Each quality level can point to its own .rpipeline asset. Leaving an asset empty falls back to Graphics -> \
+             Default pipeline asset.",
+        );
+        f.rebuilding(
+            |a| {
+                let s = a.engine.settings();
+                let mut sig = format!("{};", s.quality_levels.len());
+                for q in &s.quality_levels {
+                    sig.push_str(&q.name);
+                    sig.push(':');
+                    sig.push_str(&q.render_pipeline);
+                    sig.push('|');
+                }
+                sig
+            },
+            |b, a| {
+                let count = a.engine.settings().quality_levels.len();
+                if count == 0 {
+                    b.text("No quality levels defined (using Default pipeline asset from Graphics).", "ed-cell--dim");
+                    return;
+                }
+                for idx in 0..count {
+                    b.begin_row("st-list-row");
+                    let name_in = b.text_in(
+                        "",
+                        move |a| {
+                            a.engine.settings().quality_levels.get(idx).map(|q| q.name.clone()).unwrap_or_default()
+                        },
+                        move |a, v| {
+                            if let Some(q) = a.engine.settings_mut().quality_levels.get_mut(idx) {
+                                let trimmed = v.trim();
+                                if !trimmed.is_empty() {
+                                    q.name = trimmed.to_owned();
+                                }
+                            }
+                        },
+                        true,
+                    );
+                    name_in.set_inline_style("width: 110px; flex-grow: 0");
+                    add_asset_field(
+                        b,
+                        "",
+                        move |a| {
+                            a.engine
+                                .settings()
+                                .quality_levels
+                                .get(idx)
+                                .map(|q| q.render_pipeline.clone())
+                                .unwrap_or_default()
+                        },
+                        move |a, v| {
+                            if let Some(q) = a.engine.settings_mut().quality_levels.get_mut(idx) {
+                                q.render_pipeline = v;
+                            }
+                            a.engine.invalidate_pipeline_cache();
+                        },
+                        "RenderPipeline",
+                    );
+                    b.btn(
+                        "Edit",
+                        move |a| {
+                            let r = a
+                                .engine
+                                .settings()
+                                .quality_levels
+                                .get(idx)
+                                .map(|q| q.render_pipeline.clone())
+                                .unwrap_or_default();
+                            select_pipeline_in_inspector(a, &r);
+                        },
+                        "",
+                    );
+                    b.btn(
+                        "×",
+                        move |a| {
+                            let mut s = a.engine.settings_mut();
+                            if idx < s.quality_levels.len() {
+                                s.quality_levels.remove(idx);
+                                let next = s.active_quality_level;
+                                s.set_quality_level(next);
+                            }
+                            drop(s);
+                            a.engine.invalidate_pipeline_cache();
+                        },
+                        "",
+                    );
+                    b.end();
+                }
+            },
+            "",
         );
         f.begin_row("bs-actions");
         f.btn(
-            "Save To Profile",
+            "Add Level",
             |a| {
                 let mut s = a.engine.settings_mut();
-                s.ensure_default_quality_profiles();
-                let idx = s.active_quality_level.max(0) as usize;
-                let auto_lighting = s.auto_lighting;
-                let shadow_cascades = s.shadow_cascades;
-                let shadow_distance = s.shadow_distance;
-                let shadow_split_lambda = s.shadow_split_lambda;
-                let antialiasing = s.antialiasing;
-                let upscaling = s.upscaling;
-                let render_scale = s.render_scale;
-                let fsr_sharpness = s.fsr_sharpness;
-                let dynamic_resolution = s.dynamic_resolution;
-                let texture_streaming = s.texture_streaming;
-                let streaming_budget_mb = s.streaming_budget_mb;
-                let streaming_max_level_reduction = s.streaming_max_level_reduction;
-                let render_config = s.render_config.clamped();
-                if let Some(p) = s.quality_profiles.get_mut(idx) {
-                    p.auto_lighting = auto_lighting;
-                    p.shadow_cascades = shadow_cascades;
-                    p.shadow_distance = shadow_distance;
-                    p.shadow_split_lambda = shadow_split_lambda;
-                    p.antialiasing = antialiasing;
-                    p.upscaling = upscaling;
-                    p.render_scale = render_scale;
-                    p.fsr_sharpness = fsr_sharpness;
-                    p.dynamic_resolution = dynamic_resolution;
-                    p.texture_streaming = texture_streaming;
-                    p.streaming_budget_mb = streaming_budget_mb;
-                    p.streaming_max_level_reduction = streaming_max_level_reduction;
-                    p.render_config = render_config;
-                }
+                let n = s.quality_levels.len() + 1;
+                s.quality_levels
+                    .push(zengine_engine::QualityLevel { name: format!("Level {n}"), render_pipeline: String::new() });
+                let idx = (s.quality_levels.len() - 1) as i32;
+                s.set_quality_level(idx);
+                drop(s);
+                a.engine.invalidate_pipeline_cache();
             },
             "",
         );
         f.btn(
-            "Duplicate Profile",
+            "Create Standard Presets (Low / Medium / High / Ultra)",
             |a| {
-                let mut s = a.engine.settings_mut();
-                s.ensure_default_quality_profiles();
-                let idx = s.active_quality_level.max(0) as usize;
-                if let Some(mut copy) = s.quality_profiles.get(idx).cloned() {
-                    copy.name = format!("{} Copy", copy.name);
-                    s.quality_profiles.push(copy);
-                    s.active_quality_level = (s.quality_profiles.len() - 1) as i32;
+                let presets = zengine_render::RenderPipelineAsset::default_presets();
+                let mut levels = Vec::with_capacity(presets.len());
+                for (tier, asset) in presets {
+                    let rel = format!("Assets/Settings/RP_{tier}.rpipeline");
+                    let abs = a.db().absolute_path(&rel);
+                    if !abs.exists() {
+                        let text =
+                            serde_json::to_string_pretty(&asset.to_json()).unwrap_or_else(|_| "{}".into()) + "\n";
+                        let _ = zengine_core::files::write_text_file(&abs, &text);
+                    }
+                    levels.push(zengine_engine::QualityLevel { name: tier.to_owned(), render_pipeline: rel });
                 }
+                a.engine.db().borrow_mut().refresh();
+                {
+                    let mut s = a.engine.settings_mut();
+                    s.quality_levels = levels;
+                    s.set_quality_level(2); // High
+                }
+                a.engine.invalidate_pipeline_cache();
+                a.set_status("Created Low / Medium / High / Ultra .rpipeline presets", 0);
             },
             "",
         );
-        f.btn(
-            "Reset Defaults",
-            |a| {
-                let mut s = a.engine.settings_mut();
-                s.quality_profiles = zengine_engine::QualityProfile::default_presets();
-                s.apply_quality_level(2);
-            },
-            "",
-        );
         f.end();
-        f.end();
-        begin_group(f, "Lighting");
-        f.bool(
-            "Automatic lighting",
-            |a| a.engine.settings().auto_lighting,
-            |a, v| a.engine.settings_mut().auto_lighting = v,
-        );
-        f.note("3D cameras without a Post Process component get HDR, exposure and global illumination by themselves.");
-        f.end();
-        // Shadows of the directional light: cascades split the view so near shadows stay sharp in large scenes.
-        begin_group(f, "Shadows");
-        f.range(
-            "Shadow cascades",
-            1.0,
-            4.0,
-            |a| a.engine.settings().shadow_cascades as f32,
-            |a, v| a.engine.settings_mut().shadow_cascades = v.round() as i32,
-            true,
-        );
-        f.number(
-            "Shadow distance",
-            false,
-            |a| a.engine.settings().shadow_distance as f64,
-            |a, v| a.engine.settings_mut().shadow_distance = v.clamp(1.0, 100000.0) as f32,
-        );
-        f.note("Cascades split the view of the directional light, so that near shadows stay sharp in large scenes.");
-        f.choice(
-            "Directional shadow resolution",
-            |_| zengine_render::SHADOW_RESOLUTIONS.iter().map(|r| format!("{r}x{r}")).collect(),
-            |a| {
-                let cur = a.engine.settings().render_config.shadow_resolution;
-                zengine_render::SHADOW_RESOLUTIONS.iter().position(|&r| r == cur).unwrap_or(2) as i32
-            },
-            |a, i| {
-                a.engine.settings_mut().render_config.shadow_resolution =
-                    zengine_render::SHADOW_RESOLUTIONS[i.clamp(0, 3) as usize];
-            },
-        );
-        f.choice(
-            "Local shadow resolution",
-            |_| zengine_render::LOCAL_SHADOW_RESOLUTIONS.iter().map(|r| format!("{r}x{r}")).collect(),
-            |a| {
-                let cur = a.engine.settings().render_config.local_shadow_resolution;
-                zengine_render::LOCAL_SHADOW_RESOLUTIONS.iter().position(|&r| r == cur).unwrap_or(2) as i32
-            },
-            |a, i| {
-                a.engine.settings_mut().render_config.local_shadow_resolution =
-                    zengine_render::LOCAL_SHADOW_RESOLUTIONS[i.clamp(0, 3) as usize];
-            },
-        );
-        f.range(
-            "Max local shadow slices",
-            8.0,
-            64.0,
-            |a| a.engine.settings().render_config.max_local_shadow_slices as f32,
-            |a, v| a.engine.settings_mut().render_config.max_local_shadow_slices = v.round().clamp(8.0, 64.0) as u32,
-            true,
-        );
-        f.range(
-            "Cascade split lambda (0 = auto)",
-            0.0,
-            1.0,
-            |a| a.engine.settings().shadow_split_lambda,
-            |a, v| a.engine.settings_mut().shadow_split_lambda = v.clamp(0.0, 1.0),
-            false,
-        );
-        f.range(
-            "Cascade blend fraction",
-            0.0,
-            0.5,
-            |a| a.engine.settings().render_config.cascade_blend_fraction,
-            |a, v| a.engine.settings_mut().render_config.cascade_blend_fraction = v.clamp(0.0, 0.5),
-            false,
-        );
-        f.number(
-            "Shadow depth bias",
-            true,
-            |a| a.engine.settings().render_config.shadow_depth_bias as f64,
-            |a, v| a.engine.settings_mut().render_config.shadow_depth_bias = v.clamp(0.0, 100_000.0) as i32,
-        );
-        f.number(
-            "Shadow slope bias",
-            false,
-            |a| a.engine.settings().render_config.shadow_slope_bias_milli as f64 / 1000.0,
-            |a, v| {
-                a.engine.settings_mut().render_config.shadow_slope_bias_milli =
-                    (v.clamp(0.0, 100.0) * 1000.0).round() as i32;
-            },
-        );
-        f.end();
-        begin_group(f, "LOD & Filtering");
-        f.range(
-            "LOD bias",
-            0.1,
-            8.0,
-            |a| a.engine.settings().render_config.lod_bias,
-            |a, v| a.engine.settings_mut().render_config.lod_bias = v.clamp(0.1, 8.0),
-            false,
-        );
-        f.range(
-            "Max LOD level",
-            0.0,
-            7.0,
-            |a| a.engine.settings().render_config.max_lod_level as f32,
-            |a, v| a.engine.settings_mut().render_config.max_lod_level = v.round().clamp(0.0, 7.0) as i32,
-            true,
-        );
-        f.range(
-            "Anisotropic filtering",
-            1.0,
-            16.0,
-            |a| a.engine.settings().render_config.anisotropic_filtering as f32,
-            |a, v| a.engine.settings_mut().render_config.anisotropic_filtering = v.round().clamp(1.0, 16.0) as i32,
-            true,
-        );
-        f.end();
-        // Mipmap streaming: textures imported with Streaming Mipmaps keep the levels their objects need on the GPU.
-        begin_group(f, "Texture Streaming");
-        f.bool(
-            "Streaming mipmaps",
-            |a| a.engine.settings().texture_streaming,
-            |a, v| a.engine.settings_mut().texture_streaming = v,
-        );
-        f.number(
-            "Memory budget (MB)",
-            false,
-            |a| a.engine.settings().streaming_budget_mb as f64,
-            |a, v| a.engine.settings_mut().streaming_budget_mb = v.clamp(0.0, 1048576.0) as f32,
-        );
-        f.range(
-            "Max level reduction",
-            0.0,
-            7.0,
-            |a| a.engine.settings().streaming_max_level_reduction as f32,
-            |a, v| a.engine.settings_mut().streaming_max_level_reduction = v.round() as i32,
-            true,
-        );
-        f.note("For textures with Streaming Mipmaps in their import settings; the budget counts all textures.");
         f.end();
         f.end();
 

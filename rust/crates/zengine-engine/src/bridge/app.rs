@@ -92,9 +92,9 @@ unsafe extern "C" fn runtime_state_op(op: i32, value: i32) -> i32 {
             e.v_sync_count.set(value);
             1
         }
-        4 => e.settings().antialiasing,
+        4 => e.active_pipeline().antialiasing,
         5 => {
-            e.settings_mut().antialiasing = value.clamp(0, 6);
+            e.mutate_active_pipeline(|p| p.antialiasing = value.clamp(0, 6));
             1
         }
         6 => {

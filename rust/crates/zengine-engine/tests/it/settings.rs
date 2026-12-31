@@ -37,7 +37,7 @@ fn defaults_match_a_new_cpp_project() {
     );
     assert!(text.contains("  \"fixedTimestep\": 0.019999999552965164,\n  \"layers\": {\n    \"0\": \"Default\",\n"));
     assert!(text.contains("    \"5\": \"UI\"\n  },\n  \"collisionMatrix\": [\n    4294967295,"));
-    assert!(!text.contains("shadowCascades") && !text.contains("tags") && !text.contains("buildTarget"));
+    assert!(!text.contains("renderPipeline") && !text.contains("tags") && !text.contains("buildTarget"));
     assert_eq!(ProjectSettings::from_json(&s.to_json()), s);
 }
 
@@ -80,9 +80,6 @@ fn optional_keys_round_trip() {
     s.build_target = 1;
     s.scripting_backend = 1;
     s.build_output = "Build".into();
-    s.shadow_cascades = 2;
-    s.shadow_distance = 80.0;
-    s.auto_lighting = false;
     s.gravity_2d = Vec2::new(1.0, -3.0);
     s.layer_names[12] = "Enemies".into();
     s.collision_matrix[3] = 0x0F;
@@ -117,9 +114,6 @@ fn optional_keys_round_trip() {
             "gravity",
             "gravity2D",
             "fixedTimestep",
-            "shadowCascades",
-            "shadowDistance",
-            "autoLighting",
             "layers",
             "collisionMatrix"
         ]
@@ -146,8 +140,6 @@ fn reading_clamps_and_ignores_bad_values() {
         "scriptSolution": "vs2003",
         "maxRealVoices": 1000,
         "fixedTimestep": 5.0,
-        "shadowCascades": 9,
-        "shadowDistance": 0.0,
         "transparencySortMode": 7,
         "sortingLayers": ["Default", "", "Top", 3],
         "tags": ["", "A"],
@@ -161,8 +153,6 @@ fn reading_clamps_and_ignores_bad_values() {
     assert_eq!(s.script_solution, "auto");
     assert_eq!(s.max_real_voices, 255);
     assert_eq!(s.fixed_timestep, 0.1);
-    assert_eq!(s.shadow_cascades, 4);
-    assert_eq!(s.shadow_distance, 1.0);
     assert_eq!(s.transparency_sort_mode, 3);
     assert_eq!(s.sorting_layers, ["Top"]);
     assert_eq!(s.sorting_layer_index("Top"), 1);

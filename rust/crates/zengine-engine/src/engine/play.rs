@@ -198,6 +198,9 @@ impl Engine {
         self.camera_render_requests.borrow_mut().clear();
         self.camera_command_buffers.borrow_mut().clear();
         self.pipeline_features.borrow_mut().clear();
+        *self.runtime_pipeline_override.borrow_mut() = None;
+        self.runtime_quality_level.set(None);
+        self.invalidate_pipeline_cache();
         self.db.borrow_mut().clear_transient_textures(); // render textures scripts made
         self.db.borrow_mut().clear_transient_meshes(); // runtime procedural meshes scripts made
         zengine_tilemap::library::set_play_mode(false);

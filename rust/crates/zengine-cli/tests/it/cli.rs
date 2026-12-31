@@ -109,9 +109,12 @@ fn project_lifecycle() {
     let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "buildScenes"]);
     assert_eq!(code, 0, "{env}");
     assert_eq!(env["data"]["value"], serde_json::json!([]));
-    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "shadowCascades"]);
+    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "activeQualityLevel"]);
     assert_eq!(code, 0, "{env}");
-    assert_eq!(env["data"]["value"], 4);
+    assert_eq!(env["data"]["value"], 0);
+    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "renderPipeline"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["value"], "Assets/Settings/DefaultPipeline.rpipeline");
     let (code, env) =
         zengine(&["-p", &p(&root), "project", "settings", "set", "buildScenes.0", "Assets/Scenes/Main.scene"]);
     assert_eq!(code, 10, "a bare path is not a build scene the engine reads: {env}");

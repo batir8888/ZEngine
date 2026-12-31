@@ -98,12 +98,18 @@ thread_local! {
 }
 
 pub type CameraCommandBuffers = FastMap<ObjectId, Vec<(CameraEvent, Arc<CommandBuffer>)>>;
-pub type PipelineAssetCacheEntry = (String, String, u64, u64, Option<Arc<zengine_render::RenderPipelineAsset>>);
-pub type EffectivePipeline = (
-    zengine_render::RenderConfig,
-    Vec<(CameraEvent, Arc<CommandBuffer>)>,
-    Option<Arc<zengine_render::RenderPipelineAsset>>,
-);
+
+/// Cached active `.rpipeline` asset (or built-in default) plus optional runtime mutations from C# scripts.
+pub struct ActivePipelineCache {
+    pub raw_ref: String,
+    pub rel_path: String,
+    pub db_version: u64,
+    pub file_stamp: u64,
+    pub asset: Arc<zengine_render::RenderPipelineAsset>,
+    pub runtime_dirty: bool,
+}
+
+pub type EffectivePipeline = (Arc<zengine_render::RenderPipelineAsset>, Vec<(CameraEvent, Arc<CommandBuffer>)>);
 
 /// Custom RGBA cursor requested via `Cursor.SetCursor`.
 #[derive(Clone, Debug)]
@@ -190,8 +196,12 @@ pub struct Engine {
     pub camera_command_buffers: RefCell<CameraCommandBuffers>,
     /// Global renderer feature buffers registered from C# (`RenderPipelineManager.AddFeature`).
     pub pipeline_features: RefCell<Vec<(CameraEvent, Arc<CommandBuffer>)>>,
-    /// Cached active `.rpipeline` asset: `(raw_ref, rel_path, db_version, file_stamp, parsed)`.
-    pub pipeline_asset_cache: RefCell<Option<PipelineAssetCacheEntry>>,
+    /// Cached active `.rpipeline` asset (with optional runtime mutations from C# scripts).
+    pub pipeline_asset_cache: RefCell<Option<ActivePipelineCache>>,
+    /// Optional runtime pipeline asset override set by C# (`RenderPipelineManager.activePipelineAsset`); cleared on play exit.
+    pub runtime_pipeline_override: RefCell<Option<String>>,
+    /// Optional runtime quality level set by C# (`QualitySettings.SetQualityLevel`); cleared on play exit.
+    pub runtime_quality_level: Cell<Option<i32>>,
     /// Cached `Arc<[String]>` view of `settings.sorting_layers` to avoid per-frame `Vec<String>` clones in `ViewParams`.
     sorting_layers_cache: RefCell<Arc<[String]>>,
     /// Throttled process working set memory sample `(last_sample_frame, mb)`.
@@ -306,6 +316,8 @@ impl Engine {
             camera_command_buffers: RefCell::new(FastMap::default()),
             pipeline_features: RefCell::new(Vec::new()),
             pipeline_asset_cache: RefCell::new(None),
+            runtime_pipeline_override: RefCell::new(None),
+            runtime_quality_level: Cell::new(None),
             sorting_layers_cache: RefCell::new(Arc::from([])),
             last_mem_sample: Cell::new((-1000, 0.0)),
             input_enabled: Cell::new(true),
@@ -678,19 +690,90 @@ impl Engine {
         cache.clone()
     }
 
-    /// Loads and caches the active `.rpipeline` asset configured in `ProjectSettings::render_pipeline`.
-    /// Avoids per-frame disk `stat` syscalls while `AssetDatabase::version()` and the configured ref are unchanged.
-    pub fn active_pipeline_asset(&self) -> Option<Arc<zengine_render::RenderPipelineAsset>> {
-        let r = self.settings.borrow().render_pipeline.clone();
-        if r.is_empty() {
-            return None;
+    /// Clears the cached `.rpipeline` asset so the next access reloads from disk (or falls back to default).
+    pub fn invalidate_pipeline_cache(&self) {
+        *self.pipeline_asset_cache.borrow_mut() = None;
+    }
+
+    /// Active quality level index (respects runtime `QualitySettings.SetQualityLevel` overrides during Play mode).
+    pub fn active_quality_level(&self) -> i32 {
+        let s = self.settings.borrow();
+        if s.quality_levels.is_empty() {
+            return 0;
         }
-        let db_ver = self.db.borrow().version();
-        if let Some((cached_raw, _, cached_db_ver, _, asset)) = self.pipeline_asset_cache.borrow().as_ref()
-            && *cached_raw == r
-            && *cached_db_ver == db_ver
+        let raw = self.runtime_quality_level.get().unwrap_or(s.active_quality_level);
+        raw.clamp(0, s.quality_levels.len().saturating_sub(1) as i32)
+    }
+
+    /// Selects a quality level at runtime (Play mode keeps project settings untouched; Edit mode updates them).
+    pub fn set_runtime_quality_level(&self, index: i32) {
+        let clamped = {
+            let s = self.settings.borrow();
+            if s.quality_levels.is_empty() {
+                0
+            } else {
+                index.clamp(0, s.quality_levels.len().saturating_sub(1) as i32)
+            }
+        };
+        if self.state.get() == PlayState::Edit {
+            self.settings.borrow_mut().active_quality_level = clamped;
+            self.runtime_quality_level.set(None);
+        } else {
+            self.runtime_quality_level.set(Some(clamped));
+        }
+        *self.runtime_pipeline_override.borrow_mut() = None;
+        self.invalidate_pipeline_cache();
+    }
+
+    /// Active `.rpipeline` asset reference (GUID or project-relative path), or empty string for the built-in default.
+    pub fn active_pipeline_ref(&self) -> String {
+        if let Some(ov) = self.runtime_pipeline_override.borrow().as_ref() {
+            return ov.clone();
+        }
+        let s = self.settings.borrow();
+        if let Some(idx) = self.runtime_quality_level.get()
+            && let Some(level) = s.quality_levels.get(idx.max(0) as usize)
+            && !level.render_pipeline.is_empty()
         {
-            return asset.clone();
+            return level.render_pipeline.clone();
+        }
+        s.active_pipeline_ref().to_owned()
+    }
+
+    /// Overrides the active `.rpipeline` asset reference (runtime-only in Play mode; updates settings in Edit mode).
+    pub fn set_active_pipeline_ref(&self, asset_ref: String) {
+        if self.state.get() == PlayState::Edit {
+            self.settings.borrow_mut().render_pipeline = asset_ref;
+            *self.runtime_pipeline_override.borrow_mut() = None;
+        } else {
+            *self.runtime_pipeline_override.borrow_mut() = Some(asset_ref);
+        }
+        self.invalidate_pipeline_cache();
+    }
+
+    /// Loads and caches the active [`RenderPipelineAsset`](zengine_render::RenderPipelineAsset), falling back to
+    /// [`RenderPipelineAsset::default`](zengine_render::RenderPipelineAsset::default) when no asset is assigned or readable.
+    /// Avoids per-frame disk `stat` syscalls while `AssetDatabase::version()` and the configured ref are unchanged.
+    pub fn active_pipeline(&self) -> Arc<zengine_render::RenderPipelineAsset> {
+        let r = self.active_pipeline_ref();
+        let db_ver = self.db.borrow().version();
+        if let Some(cache) = self.pipeline_asset_cache.borrow().as_ref()
+            && cache.raw_ref == r
+            && (r.is_empty() || cache.db_version == db_ver)
+        {
+            return cache.asset.clone();
+        }
+        if r.is_empty() {
+            let asset = Arc::new(zengine_render::RenderPipelineAsset::default());
+            *self.pipeline_asset_cache.borrow_mut() = Some(ActivePipelineCache {
+                raw_ref: String::new(),
+                rel_path: String::new(),
+                db_version: db_ver,
+                file_stamp: 0,
+                asset: asset.clone(),
+                runtime_dirty: false,
+            });
+            return asset;
         }
         let (rel, abs) = {
             let db = self.db.borrow();
@@ -700,37 +783,50 @@ impl Engine {
             (rel, abs)
         };
         let stamp = zengine_core::files::file_stamp(&abs);
-        if let Some((cached_raw, cached_rel, cached_version, cached_stamp, asset)) =
-            self.pipeline_asset_cache.borrow_mut().as_mut()
-            && *cached_rel == rel
-            && *cached_stamp == stamp
+        if let Some(cache) = self.pipeline_asset_cache.borrow_mut().as_mut()
+            && cache.rel_path == rel
+            && cache.file_stamp == stamp
         {
-            *cached_raw = r;
-            *cached_version = db_ver;
-            return asset.clone();
+            cache.raw_ref = r;
+            cache.db_version = db_ver;
+            return cache.asset.clone();
         }
         let parsed = zengine_core::files::read_text_file(&abs)
             .ok()
             .and_then(|text| serde_json::from_str::<zengine_core::Json>(&text).ok())
             .and_then(|json| zengine_render::RenderPipelineAsset::from_json(&json))
-            .map(Arc::new);
-        *self.pipeline_asset_cache.borrow_mut() = Some((r, rel, db_ver, stamp, parsed.clone()));
-        parsed
+            .map(zengine_render::RenderPipelineAsset::clamped)
+            .unwrap_or_default();
+        let asset = Arc::new(parsed);
+        *self.pipeline_asset_cache.borrow_mut() = Some(ActivePipelineCache {
+            raw_ref: r,
+            rel_path: rel,
+            db_version: db_ver,
+            file_stamp: stamp,
+            asset: asset.clone(),
+            runtime_dirty: false,
+        });
+        asset
     }
 
-    /// Effective `RenderConfig`, global renderer feature command buffers, and active `.rpipeline` asset in one lookup.
-    pub fn effective_pipeline_with_asset(&self) -> EffectivePipeline {
-        let asset = self.active_pipeline_asset();
-        let cfg = self.settings.borrow().effective_render_config(asset.as_deref());
-        let mut features = asset.as_ref().map_or_else(Vec::new, |a| a.feature_command_buffers());
+    /// Mutates the in-memory runtime copy of the active `.rpipeline` asset (used by C# `QualitySettings` and
+    /// `RenderPipelineManager`). Does not modify the `.rpipeline` file on disk.
+    pub fn mutate_active_pipeline(&self, f: impl FnOnce(&mut zengine_render::RenderPipelineAsset)) {
+        let _ = self.active_pipeline();
+        if let Some(cache) = self.pipeline_asset_cache.borrow_mut().as_mut() {
+            let p = Arc::make_mut(&mut cache.asset);
+            f(p);
+            *p = p.clone().clamped();
+            cache.runtime_dirty = true;
+        }
+    }
+
+    /// Effective active `.rpipeline` asset and global renderer feature command buffers for views this frame.
+    pub fn effective_pipeline(&self) -> EffectivePipeline {
+        let asset = self.active_pipeline();
+        let mut features = asset.feature_command_buffers();
         features.extend(self.pipeline_features.borrow().iter().cloned());
-        (cfg, features, asset)
-    }
-
-    /// Effective `RenderConfig` and global renderer feature command buffers for views this frame.
-    pub fn effective_pipeline(&self) -> (zengine_render::RenderConfig, Vec<(CameraEvent, Arc<CommandBuffer>)>) {
-        let (cfg, features, _) = self.effective_pipeline_with_asset();
-        (cfg, features)
+        (asset, features)
     }
 }
 
