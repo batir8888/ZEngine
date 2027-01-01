@@ -1,0 +1,297 @@
+namespace zengine_voice
+
+pub struct ServerConfig {
+    pub bind_ip: str,
+    pub udp_port: u16,
+    pub ws_port: u16,
+    pub router: RouterConfig,
+}
+
+priv linear struct WsPeer {
+    pub conn_id: u64,
+    pub fd: std.os.Fd,
+    pub upgraded: bool,
+    pub rx: std.bytes.Bytes,
+    pub closed: bool,
+}
+
+/// Non-blocking dual-transport (UDP + WebSocket + HTTP /health & /stats) voice server.
+/// Native clients (UDP or WS) and Web builds (WebSocket) share the same channels seamlessly.
+pub linear struct VoiceServer {
+    priv udp_fd: std.os.Fd,
+    priv tcp_fd: std.os.Fd,
+    pub udp_port: u16,
+    pub ws_port: u16,
+    priv next_conn_id: u64,
+    priv ws_peers: Vec<WsPeer>,
+    pub router: VoiceRouter,
+    priv udp_buf: std.bytes.Bytes,
+    priv last_sweep_ms: u64,
+}
+
+pub fn VoiceServer.start(move cfg: ServerConfig) -> VoiceServer needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let udp_addr = std.sys.SocketAddr.parse_ip(cfg.bind_ip, cfg.udp_port)?
+    let tcp_addr = std.sys.SocketAddr.parse_ip(cfg.bind_ip, cfg.ws_port)?
+    let udp_fd = std.sys.bind_udp(udp_addr)?
+    errdefer std.sys.Net.close_quiet(move udp_fd)
+    std.sys.Net.set_nonblocking(udp_fd, true)?
+    let actual_udp_port = std.sys.Net.local_port(udp_fd)?
+
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None }
+    let tcp_fd = std.sys.Net.listen(tcp_addr, opts)?
+    errdefer std.sys.Net.close_quiet(move tcp_fd)
+    std.sys.Net.set_nonblocking(tcp_fd, true)?
+    let actual_ws_port = std.sys.Net.local_port(tcp_fd)?
+
+    VoiceServer {
+        udp_fd: udp_fd,
+        tcp_fd: tcp_fd,
+        udp_port: actual_udp_port,
+        ws_port: actual_ws_port,
+        next_conn_id: 1,
+        ws_peers: Vec.new_linear(),
+        router: VoiceRouter.new(move cfg.router),
+        udp_buf: std.bytes.Bytes.with_capacity(2048),
+        last_sweep_ms: 0,
+    }
+}
+
+/// Processes all ready UDP datagrams, TCP accepts, WebSocket frames and periodic timeout sweeps.
+/// Returns the number of I/O events processed (0 means idle).
+pub fn VoiceServer.poll_once(mut s: VoiceServer, now_ms: u64, now_unix_s: u64) -> u64 needs { std.sys.Net } {
+    let activity: u64 = 0
+    activity += s.poll_udp(now_ms, now_unix_s)
+    activity += s.poll_accept()
+    activity += s.poll_ws_peers(now_ms, now_unix_s)
+    if now_ms >= s.last_sweep_ms + 1000 {
+        s.last_sweep_ms = now_ms
+        let swept = s.router.sweep_timeouts(now_ms)
+        s.flush_outgoing(swept)
+    }
+    activity
+}
+
+pub fn VoiceServer.close(move s: VoiceServer) needs { std.sys.Net } {
+    let VoiceServer { udp_fd, tcp_fd, ws_peers, .. } = move s
+    std.sys.Net.close_quiet(move udp_fd)
+    std.sys.Net.close_quiet(move tcp_fd)
+    ws_peers.drain_with { move peer =>
+        let WsPeer { fd, .. } = move peer
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn VoiceServer.poll_udp(mut s: VoiceServer, now_ms: u64, now_unix_s: u64) -> u64 needs { std.sys.Net } {
+    let handled: u64 = 0
+    for _ in 0..256 {
+        s.udp_buf.clear()
+        let info = std.sys.Net.recv_from(s.udp_fd, mut s.udp_buf, 2048) catch {
+            std.sys.IoError { .. } => break
+        }
+        handled += 1
+        if info.len > 0 {
+            let data = s.udp_buf.view_of()[0..info.len]
+            let replies = s.router.handle_packet(ClientEndpoint.Udp { addr: info.addr }, data, now_ms, now_unix_s)
+            s.flush_outgoing(replies)
+        }
+    }
+    handled
+}
+
+priv fn VoiceServer.poll_accept(mut s: VoiceServer) -> u64 needs { std.sys.Net } {
+    let accepted: u64 = 0
+    for _ in 0..32 {
+        let client_fd = std.sys.Net.accept_nonblocking(s.tcp_fd) catch {
+            std.sys.IoError { .. } => break
+        }
+        let nb_ok = try std.sys.Net.set_nonblocking(client_fd, true)
+        if nb_ok.is_err() {
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+        let cid = s.next_conn_id
+        s.next_conn_id += 1
+        let peer = WsPeer {
+            conn_id: cid,
+            fd: client_fd,
+            upgraded: false,
+            rx: std.bytes.Bytes.with_capacity(2048),
+            closed: false,
+        }
+        s.ws_peers.push_linear(move peer)
+        accepted += 1
+    }
+    accepted
+}
+
+priv fn VoiceServer.poll_ws_peers(mut s: VoiceServer, now_ms: u64, now_unix_s: u64) -> u64 needs { std.sys.Net } {
+    let activity: u64 = 0
+    let count = s.ws_peers.len_linear()
+    let next_peers: Vec<WsPeer> = Vec.new_linear()
+    let all_outgoing: Vec<Outgoing> = []
+    let dropped_ids: Vec<u64> = []
+
+    for _ in 0..count {
+        let peer = s.ws_peers.pop_linear() catch { NotFound {} => break }
+        let keep = true
+        let n = std.sys.Net.recv_upto(peer.fd, mut peer.rx, 4096) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != std.sys.IoKind.WouldBlock {
+                    keep = false
+                }
+                0
+            }
+        }
+        if n > 0 {
+            activity += 1
+        }
+
+        if keep && !peer.upgraded && peer.rx.len() > 0 {
+            let parsed = parse_http_request(peer.rx.view_of())
+            match parsed {
+                HttpParseResult.Incomplete => {}
+                HttpParseResult.HealthRequest => {
+                    let resp = http_json_response("200 OK", "{\"status\":\"ok\"}")
+                    std.sys.Net.send(peer.fd, resp) catch { std.sys.IoError { .. } => peer.closed = true }
+                    keep = false
+                }
+                HttpParseResult.StatsRequest => {
+                    let resp = http_json_response("200 OK", s.router.stats_json())
+                    std.sys.Net.send(peer.fd, resp) catch { std.sys.IoError { .. } => peer.closed = true }
+                    keep = false
+                }
+                HttpParseResult.WebSocketUpgrade { accept_key, consumed } => {
+                    let resp = http_upgrade_response(accept_key)
+                    let sent = true
+                    std.sys.Net.send(peer.fd, resp) catch { std.sys.IoError { .. } => sent = false }
+                    if sent {
+                        peer.upgraded = true
+                        let cut = if consumed <= peer.rx.len() { consumed } else { peer.rx.len() }
+                        let rest = peer.rx.view_of()[cut..peer.rx.len()].to_vec()
+                        peer.rx.clear()
+                        peer.rx.push_bytes(rest)
+                    } else {
+                        keep = false
+                    }
+                }
+                HttpParseResult.BadRequest => {
+                    let resp = http_json_response("400 Bad Request", "{\"error\":\"bad request\"}")
+                    std.sys.Net.send(peer.fd, resp) catch { std.sys.IoError { .. } => peer.closed = true }
+                    keep = false
+                }
+            }
+        }
+
+        if keep && peer.upgraded && peer.rx.len() > 0 {
+            let offset: u64 = 0
+            let snap = peer.rx.view_of().to_vec()
+            loop () {
+                let .Some((ev, next_off)) = try_decode_ws_frame(snap, offset) else { break }
+                offset = next_off
+                activity += 1
+                match ev {
+                    WsFrameEvent.Binary { payload } => {
+                        let ep = ClientEndpoint.Ws { conn_id: peer.conn_id }
+                        let replies = s.router.handle_packet(ep, payload, now_ms, now_unix_s)
+                        for r in 0..replies.len() {
+                            all_outgoing.push(Outgoing {
+                                endpoint: replies[r].endpoint,
+                                payload: replies[r].payload.clone(),
+                            })
+                        }
+                    }
+                    WsFrameEvent.Ping { payload } => {
+                        let pong = encode_ws_frame(WS_OP_PONG, payload)
+                        std.sys.Net.send(peer.fd, pong) catch { std.sys.IoError { .. } => keep = false }
+                    }
+                    WsFrameEvent.Pong => {}
+                    WsFrameEvent.Close => {
+                        let close_f = encode_ws_frame(WS_OP_CLOSE, [])
+                        std.sys.Net.send(peer.fd, close_f) catch { std.sys.IoError { .. } => peer.closed = true }
+                        keep = false
+                        break
+                    }
+                }
+            }
+            if offset > 0 {
+                peer.rx.clear()
+                if offset < snap.len() {
+                    peer.rx.push_bytes(snap[offset..snap.len()])
+                }
+            }
+        }
+
+        if keep && !peer.closed {
+            next_peers.push_linear(move peer)
+        } else {
+            let WsPeer { conn_id, fd, .. } = move peer
+            dropped_ids.push(conn_id)
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+
+    let old_peers = std.mem.replace(mut s.ws_peers, move next_peers)
+    old_peers.drain_with { move p =>
+        let WsPeer { fd, .. } = move p
+        std.sys.Net.close_quiet(move fd)
+    }
+    for i in 0..dropped_ids.len() {
+        let left = s.router.disconnect_endpoint(ClientEndpoint.Ws { conn_id: dropped_ids[i] })
+        for r in 0..left.len() {
+            all_outgoing.push(Outgoing {
+                endpoint: left[r].endpoint,
+                payload: left[r].payload.clone(),
+            })
+        }
+    }
+    s.flush_outgoing(all_outgoing)
+    activity
+}
+
+priv fn VoiceServer.flush_outgoing(mut s: VoiceServer, packets: [Outgoing]) needs { std.sys.Net } {
+    if packets.len() == 0 {
+        return
+    }
+    let ws_packets: Vec<(u64, Vec<u8>)> = []
+    for i in 0..packets.len() {
+        match packets[i].endpoint {
+            ClientEndpoint.Udp { addr } => {
+                let _ = std.sys.Net.send_to(s.udp_fd, addr, packets[i].payload) catch { std.sys.IoError { .. } => 0 }
+            }
+            ClientEndpoint.Ws { conn_id } => {
+                ws_packets.push((conn_id, encode_ws_frame(WS_OP_BINARY, packets[i].payload)))
+            }
+        }
+    }
+    if ws_packets.is_empty() {
+        return
+    }
+    let count = s.ws_peers.len_linear()
+    let kept: Vec<WsPeer> = Vec.new_linear()
+    for _ in 0..count {
+        let peer = s.ws_peers.pop_linear() catch { NotFound {} => break }
+        let ok = for j in 0..ws_packets.len() {
+            let (cid, frame) = ws_packets[j]
+            if cid == peer.conn_id && peer.upgraded {
+                let sent = true
+                std.sys.Net.send(peer.fd, frame) catch { std.sys.IoError { .. } => sent = false }
+                if !sent {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if ok {
+            kept.push_linear(move peer)
+        } else {
+            peer.closed = true
+            kept.push_linear(move peer)
+        }
+    }
+    let old_peers = std.mem.replace(mut s.ws_peers, move kept)
+    old_peers.drain_with { move p =>
+        let WsPeer { fd, .. } = move p
+        std.sys.Net.close_quiet(move fd)
+    }
+}

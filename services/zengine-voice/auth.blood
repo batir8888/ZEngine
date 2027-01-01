@@ -1,0 +1,119 @@
+namespace zengine_voice
+
+pub const PERM_JOIN: u32 = 1
+pub const PERM_SPEAK: u32 = 2
+pub const PERM_MODERATE: u32 = 4
+pub const PERM_ALL: u32 = 7
+
+@derive(std.Eq, Copy)
+pub enum AuthError {
+    MalformedToken,
+    BadSignature,
+    Expired,
+    UserMismatch,
+}
+
+pub struct AuthClaims {
+    pub user_id: str,
+    pub channel_pattern: str,
+    pub expires_unix_s: u64,
+    pub perms: u32,
+}
+
+/// Mints a Vivox-style signed access token: `v1.<base64url(payload)>.<base64url(hmac_sha256)>`.
+/// Payload format: `<user_id>|<channel_pattern>|<expires_unix_s>|<perms>`.
+pub fn mint_token(
+    secret: str,
+    user_id: str,
+    channel_pattern: str,
+    expires_unix_s: u64,
+    perms: u32,
+) -> str {
+    let payload = "$user_id|$channel_pattern|$expires_unix_s|$perms"
+    let payload_bytes = std.bytes.of_str(payload)
+    let payload_b64 = std.enc.base64_str(payload_bytes, std.enc.Base64.UrlNoPad)
+    let signing_input = "ZV01-TOKEN:$payload_b64"
+    let key_bytes = std.bytes.of_str(secret)
+    let sig_bytes = std.crypto.hmac_sha256(key_bytes, std.bytes.of_str(signing_input))
+    let sig_b64 = std.enc.base64_str(sig_bytes, std.enc.Base64.UrlNoPad)
+    "v1.$payload_b64.$sig_b64"
+}
+
+/// Verifies a signed token or (when `allow_raw_secret` is true) a shared development secret.
+pub fn verify_token(
+    secret: str,
+    token: str,
+    expected_user_id: str,
+    now_unix_s: u64,
+    allow_raw_secret: bool,
+) -> AuthClaims fails { AuthError } {
+    if allow_raw_secret && !secret.is_empty() && token == secret {
+        return AuthClaims {
+            user_id: expected_user_id.clone(),
+            channel_pattern: "*",
+            expires_unix_s: 0,
+            perms: PERM_ALL,
+        }
+    }
+    if !token.starts_with("v1.") {
+        fail .MalformedToken
+    }
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        fail .MalformedToken
+    }
+    let payload_b64 = parts[1].clone()
+    let sig_b64 = parts[2].clone()
+    let sig_raw = std.enc.base64_decode_vec(std.bytes.of_str(sig_b64), std.enc.Base64.UrlNoPad) catch {
+        std.Malformed { .. } => fail .MalformedToken
+    }
+    let signing_input = "ZV01-TOKEN:$payload_b64"
+    let key_bytes = std.bytes.of_str(secret)
+    if !std.crypto.hmac_sha256_verify(key_bytes, std.bytes.of_str(signing_input), sig_raw) {
+        fail .BadSignature
+    }
+    let payload_raw = std.enc.base64_decode_vec(std.bytes.of_str(payload_b64), std.enc.Base64.UrlNoPad) catch {
+        std.Malformed { .. } => fail .MalformedToken
+    }
+    let payload = std.text.from_utf8(payload_raw) catch {
+        std.Malformed { .. } => fail .MalformedToken
+    }
+    let fields = payload.split("|")
+    if fields.len() != 4 {
+        fail .MalformedToken
+    }
+    let uid = fields[0].clone()
+    let pattern = fields[1].clone()
+    let exp = std.num.parse_u64(fields[2]) catch {
+        std.Malformed { .. } => fail .MalformedToken
+        std.Overflow { .. } => fail .MalformedToken
+    }
+    let perms_u64 = std.num.parse_u64(fields[3]) catch {
+        std.Malformed { .. } => fail .MalformedToken
+        std.Overflow { .. } => fail .MalformedToken
+    }
+    if uid != "*" && uid != expected_user_id {
+        fail .UserMismatch
+    }
+    if exp != 0 && now_unix_s > exp {
+        fail .Expired
+    }
+    AuthClaims {
+        user_id: expected_user_id.clone(),
+        channel_pattern: pattern,
+        expires_unix_s: exp,
+        perms: perms_u64.to_u32(),
+    }
+}
+
+/// Checks whether `channel_name` matches a token's channel pattern (`*`, exact match, or `prefix*`).
+pub fn channel_allowed(pattern: str, channel_name: str) -> bool {
+    if pattern == "*" {
+        return true
+    }
+    if pattern.ends_with("*") && pattern.len() > 1 {
+        let prefix = pattern[0..pattern.len() - 1]
+        return channel_name.starts_with(prefix)
+    }
+    pattern == channel_name
+}

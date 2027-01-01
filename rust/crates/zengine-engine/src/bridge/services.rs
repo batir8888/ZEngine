@@ -1860,6 +1860,127 @@ unsafe extern "C" fn binary_op(
                 &Reply { result: std::ptr::null_mut(), sbuf: out_ptr.cast(), scap: out_cap },
             )
         }
+        // 21: `Microphone.devices` -> newline-separated UTF-8 device names in `out_ptr`.
+        21 => {
+            let names = e.audio().borrow().mic_devices().join("\n");
+            // SAFETY: `out_ptr` holds `out_cap` bytes (or null).
+            unsafe { copy_str(&names, out_ptr.cast::<c_char>(), out_cap) }
+        }
+        // 22: `Microphone.Start(device, sampleRate)` (`s1` = device name or null/empty, `in_len` = sample_rate) -> actual rate or 0.
+        22 => {
+            // SAFETY: NUL-terminated UTF-8 or null.
+            let dev = unsafe { cstr_cow(s1) };
+            let dev_opt = (!dev.is_empty()).then_some(dev.as_ref());
+            let sr = if in_len > 0 { in_len as u32 } else { 24_000 };
+            match e.audio().borrow_mut().mic_start(dev_opt, sr) {
+                Ok(actual) => actual as i32,
+                Err(err) => {
+                    zengine_core::log_warn!("Microphone.Start failed: {err}");
+                    0
+                }
+            }
+        }
+        // 23: `Microphone.Stop()`
+        23 => {
+            e.audio().borrow_mut().mic_stop();
+            1
+        }
+        // 24: `Microphone` status -> `[recording: u32, sample_rate: u32]` (8 bytes) in `out_ptr`.
+        24 => {
+            if out_ptr.is_null() || out_cap < 8 {
+                return 0;
+            }
+            let audio = e.audio().borrow();
+            let rec = u32::from(audio.mic_is_recording());
+            let sr = audio.mic_sample_rate();
+            let mut buf = [0u8; 8];
+            buf[0..4].copy_from_slice(&rec.to_le_bytes());
+            buf[4..8].copy_from_slice(&sr.to_le_bytes());
+            // SAFETY: `out_ptr` holds at least 8 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), out_ptr, 8) };
+            1
+        }
+        // 25: `Microphone.ReadSamples(out)` -> reads mono f32 samples directly into `out_ptr`; returns sample count.
+        25 => {
+            if out_ptr.is_null() || out_cap < 4 {
+                return 0;
+            }
+            let count = ((out_cap as usize) / size_of::<f32>()).min(16384);
+            if (out_ptr as usize).is_multiple_of(align_of::<f32>()) {
+                // SAFETY: `out_ptr` is 4-byte aligned and holds `count` floats.
+                let out = unsafe { std::slice::from_raw_parts_mut(out_ptr.cast::<f32>(), count) };
+                e.audio().borrow_mut().mic_read(out) as i32
+            } else {
+                let mut stack = [0.0f32; 1024];
+                let want = count.min(stack.len());
+                let got = e.audio().borrow_mut().mic_read(&mut stack[..want]);
+                if got > 0 {
+                    // SAFETY: `out_ptr` holds at least `got * 4` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(stack.as_ptr().cast::<u8>(), out_ptr, got * size_of::<f32>())
+                    };
+                }
+                got as i32
+            }
+        }
+        // 26: `Microphone.InjectSamples(samples)` -> writes mono f32 samples from `in_ptr` (headless/test); returns count.
+        26 => {
+            if in_ptr.is_null() || in_len < 4 {
+                return 0;
+            }
+            let count = (in_len as usize) / size_of::<f32>();
+            if (in_ptr as usize).is_multiple_of(align_of::<f32>()) {
+                // SAFETY: `in_ptr` is 4-byte aligned and holds `count` floats.
+                let samples = unsafe { std::slice::from_raw_parts(in_ptr.cast::<f32>(), count) };
+                e.audio().borrow_mut().mic_inject(samples) as i32
+            } else {
+                // SAFETY: `in_ptr` holds `count * 4` bytes.
+                let bytes = unsafe { std::slice::from_raw_parts(in_ptr, count * size_of::<f32>()) };
+                let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                e.audio().borrow_mut().mic_inject(&samples) as i32
+            }
+        }
+        // 27: `AudioSource.StartStream` (`in_ptr` = [comp: u32, sample_rate: u32, channels: u32]) -> 1/0.
+        27 => {
+            if in_ptr.is_null() || in_len < 12 {
+                return 0;
+            }
+            // SAFETY: `in_ptr` holds 12 bytes.
+            let b = unsafe { std::slice::from_raw_parts(in_ptr, 12) };
+            let comp = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let sr = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            let ch = u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as u16;
+            let scene = e.scene().borrow();
+            i32::from(e.audio().borrow_mut().start_stream(&scene, comp, sr, ch))
+        }
+        // 28: `AudioSource.PushStreamSamples` (`out_cap` = comp id, `in_ptr` = f32 samples, `in_len` = byte length).
+        28 => {
+            if in_ptr.is_null() || in_len < 4 || out_cap == 0 {
+                return 0;
+            }
+            let comp = out_cap as u32;
+            let count = (in_len as usize) / size_of::<f32>();
+            if (in_ptr as usize).is_multiple_of(align_of::<f32>()) {
+                // SAFETY: `in_ptr` is 4-byte aligned and holds `count` floats.
+                let samples = unsafe { std::slice::from_raw_parts(in_ptr.cast::<f32>(), count) };
+                e.audio().borrow_mut().push_stream_samples(comp, samples) as i32
+            } else {
+                // SAFETY: `in_ptr` holds `count * 4` bytes.
+                let bytes = unsafe { std::slice::from_raw_parts(in_ptr, count * size_of::<f32>()) };
+                let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                e.audio().borrow_mut().push_stream_samples(comp, &samples) as i32
+            }
+        }
+        // 29: `AudioSource.StopStream` (`in_len` = comp id).
+        29 => {
+            e.audio().borrow_mut().stop_stream(in_len as u32);
+            1
+        }
+        // 30: `AudioSource.StreamBufferedFrames` (`in_len` = comp id) -> buffered frames or -1 if inactive.
+        30 => match e.audio().borrow_mut().stream_buffered_frames(in_len as u32) {
+            Some(n) => n as i32,
+            None => -1,
+        },
         _ => fallback,
     })
 }

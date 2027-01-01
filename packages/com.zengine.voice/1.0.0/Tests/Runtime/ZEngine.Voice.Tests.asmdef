@@ -1,0 +1,6 @@
+{
+  "name": "ZEngine.Voice.Tests",
+  "references": ["ZEngine.Voice"],
+  "defineConstraints": ["ZENGINE_INCLUDE_TESTS"],
+  "autoReferenced": false
+}

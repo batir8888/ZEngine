@@ -42,6 +42,12 @@
     <NativeFileReference Include="$(ZEngineNativeLib)" />
     <!-- Web Audio pulls the mixer's output through it (zengine-audio's web.rs). -->
     <EmccExportedFunction Include="_zengine_audio_render" />
+    <!-- Web Audio microphone capture callbacks (zengine-audio's web.rs). -->
+    <EmccExportedFunction Include="_zengine_mic_set_rate" />
+    <EmccExportedFunction Include="_zengine_mic_buffer" />
+    <EmccExportedFunction Include="_zengine_mic_commit" />
+    <EmccExportedFunction Include="_zengine_mic_str_buffer" />
+    <EmccExportedFunction Include="_zengine_mic_set_devices" />
     <!-- Starts the engine on the browser's main thread after Main registers NativeEntry.Initialize. -->
     <EmccExportedFunction Include="_zengine_web_start" />
   </ItemGroup>

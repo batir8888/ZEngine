@@ -27,8 +27,10 @@ use zengine_scene::Scene;
 use zengine_scene::components::{AudioListener, AudioReverbZone, AudioSource, Camera};
 
 use crate::assets::audio_import_settings;
+use crate::capture::AudioCapture;
 use crate::decode::{Origin, Pcm16, StreamDecoder, decode_file};
 use crate::graph::{Command, EffectParams, Garbage, Graph, Renderer, Source, Voice, VoiceParams, voice_slots};
+use crate::live::{self, LiveWriter};
 use crate::mixer::{AudioConfig, AudioImportSettings, AudioMixerAsset, LoadType, atoi, db_to_linear};
 use crate::ring::{Consumer, Producer, ring};
 use crate::stream::{self, PREFILL_SECONDS, StreamFeed, StreamHost, Streamer};
@@ -267,6 +269,8 @@ pub struct AudioSystem {
     pending_bg: Vec<PendingBgPlay>,
 
     voices: BTreeMap<ObjectId, VoiceState>,
+    live_streams: BTreeMap<ObjectId, LiveWriter>,
+    capture: AudioCapture,
     one_shots: Vec<OneShotState>,
     listener: Listener,
     last_listener: Option<Vec3>,
@@ -604,6 +608,8 @@ impl AudioSystem {
             bg_next_token: 1,
             pending_bg: Vec::new(),
             voices: BTreeMap::new(),
+            live_streams: BTreeMap::new(),
+            capture: AudioCapture::new(),
             one_shots: Vec::new(),
             listener: Listener { pos: Vec3::ZERO, forward: Vec3::FORWARD, up: Vec3::UP, velocity: Vec3::ZERO },
             last_listener: None,
@@ -885,6 +891,8 @@ impl AudioSystem {
 
     pub fn shutdown(&mut self) {
         // The device stops first (its callback owns the graph and the voices), then the streaming worker.
+        self.capture.stop();
+        self.live_streams.clear();
         drop(self.output.take());
         self.voices.clear();
         self.one_shots.clear();
@@ -1001,6 +1009,7 @@ impl AudioSystem {
 
     /// New groups and effects from the mixer (voices stop: they were attached to the old groups).
     fn rebuild_graph(&mut self) {
+        self.live_streams.clear();
         self.voices.clear();
         self.transition = None;
         let Some((rate, slots)) = self.output.as_ref().map(|o| (o.sample_rate, o.slots)) else { return };
@@ -1729,6 +1738,9 @@ impl AudioSystem {
     }
 
     pub fn stop(&mut self, component: ObjectId) {
+        if let Some(writer) = self.live_streams.remove(&component) {
+            writer.stop();
+        }
         if let Some(state) = self.voices.remove(&component) {
             self.pending_bg.retain(|p| p.component != Some(component));
             if let Some(out) = &mut self.output {
@@ -1736,6 +1748,148 @@ impl AudioSystem {
                 out.free_slots.push(state.slot);
             }
         }
+    }
+
+    // ------------------------------------------------------------------ live PCM streams (voice chat)
+
+    /// Starts a live PCM stream on an `AudioSource` component (inherits 3D spatialization, rolloff, Doppler,
+    /// reverb zones, mixer group and effects). Replaces any currently playing clip or stream on `component`.
+    pub fn start_stream(&mut self, scene: &Scene, component: ObjectId, sample_rate: u32, channels: u16) -> bool {
+        let Some(src) = scene.get_as::<AudioSource>(component) else { return false };
+        let Some(owner) = scene.component_owner(component) else { return false };
+        if !self.ensure_started() {
+            return false;
+        }
+        self.stop(component);
+
+        let sr = sample_rate.clamp(8000, 192_000);
+        let ch = channels.clamp(1, 2);
+        let (writer, reader) = live::open(sr, ch);
+
+        let spatial = src.spatial_blend > 0.01;
+        let pos = scene.position(owner);
+        let gain = if src.mute { 0.0 } else { src.volume };
+        let effective_paused = self.listener_paused && !src.ignore_listener_pause;
+        let mut params = VoiceParams { volume: gain, pitch: src.pitch, paused: effective_paused, ..Default::default() };
+        let mut rolloff_keys = Vec::new();
+        let rolloff_stamp = (scene.uid(), scene.component_type_version::<AudioSource>());
+        if src.rolloff_mode == 2 {
+            parse_custom_rolloff(&src.custom_rolloff, &mut rolloff_keys);
+        }
+        if spatial {
+            let basis = ListenerBasis::from_listener(&self.listener);
+            let rel_v = pos - basis.pos;
+            let dist = rel_v.length();
+            (params.pan, params.doppler) = spatialize_basis(
+                &basis,
+                rel_v,
+                dist,
+                Vec3::ZERO,
+                src,
+                self.config.min_channel_gain,
+                self.config.speed_of_sound,
+            );
+            if src.rolloff_mode == 2 {
+                params.volume *=
+                    eval_custom_rolloff(&rolloff_keys, (dist / src.max_distance.max(1e-3)).clamp(0.0, 1.0));
+            }
+        }
+
+        let Some(out) = &mut self.output else { return false };
+        let group = out.find_group(if src.group.is_empty() { "Master" } else { &src.group }).unwrap_or(0);
+        let slot = out.alloc_slot();
+        let playing = Arc::new(AtomicBool::new(true));
+        let position_frames = Arc::new(AtomicU64::new(0));
+        let mut v = Voice::with_position(
+            Source::Live(Box::new(reader)),
+            group,
+            out.sample_rate,
+            playing.clone(),
+            position_frames.clone(),
+        );
+        v.params = params;
+        out.send(Command::Play(slot, Box::new(v)));
+
+        self.live_streams.insert(component, writer);
+        self.voices.insert(
+            component,
+            VoiceState {
+                slot,
+                playing,
+                position_frames,
+                source_sample_rate: sr,
+                paused: false,
+                params,
+                sent: Some(params),
+                gain: params.volume,
+                last_pos: spatial.then_some(pos),
+                virtualized: false,
+                audibility: params.volume,
+                rolloff_stamp,
+                rolloff_keys,
+            },
+        );
+        true
+    }
+
+    /// Pushes interleaved `f32` PCM samples into an active live stream on `component`.
+    pub fn push_stream_samples(&mut self, component: ObjectId, samples: &[f32]) -> usize {
+        let Some(writer) = self.live_streams.get_mut(&component) else { return 0 };
+        writer.push(samples)
+    }
+
+    /// Stops an active live stream on `component`.
+    pub fn stop_stream(&mut self, component: ObjectId) {
+        self.stop(component);
+    }
+
+    /// Buffered frames waiting to play on `component`'s live stream (`None` if no live stream is active).
+    pub fn stream_buffered_frames(&mut self, component: ObjectId) -> Option<usize> {
+        let writer = self.live_streams.get_mut(&component)?;
+        if writer.is_abandoned() {
+            return None;
+        }
+        Some(writer.buffered_frames())
+    }
+
+    /// True if `component` currently has an active live PCM stream.
+    pub fn is_stream_active(&self, component: ObjectId) -> bool {
+        self.live_streams.get(&component).is_some_and(|w| !w.is_abandoned())
+    }
+
+    // ------------------------------------------------------------------ microphone capture
+
+    /// Lists available audio input device names.
+    pub fn mic_devices(&self) -> Vec<String> {
+        self.capture.devices(self.headless)
+    }
+
+    /// Starts microphone capture at `target_sample_rate` (Hz, mono `f32`). Returns the actual sample rate.
+    pub fn mic_start(&mut self, device: Option<&str>, target_sample_rate: u32) -> Result<u32, String> {
+        self.capture.start(device, target_sample_rate, self.headless)
+    }
+
+    /// Stops active microphone capture.
+    pub fn mic_stop(&mut self) {
+        self.capture.stop();
+    }
+
+    pub fn mic_is_recording(&self) -> bool {
+        self.capture.is_recording()
+    }
+
+    pub fn mic_sample_rate(&self) -> u32 {
+        self.capture.sample_rate()
+    }
+
+    /// Reads newly captured mono `f32` samples into `out`; returns sample count read.
+    pub fn mic_read(&mut self, out: &mut [f32]) -> usize {
+        self.capture.read(out)
+    }
+
+    /// Injects mono `f32` samples into a headless microphone capture (for deterministic tests / loopback).
+    pub fn mic_inject(&mut self, samples: &[f32]) -> usize {
+        self.capture.inject(samples)
     }
 
     pub fn is_playing(&self, component: ObjectId) -> bool {
@@ -2226,5 +2380,98 @@ mod tests {
         audio.read_frames(&mut buf);
         let energy_oneshot: f32 = buf.iter().map(|x| x * x).sum();
         assert!(energy_oneshot > 0.1, "one-shot clips must produce sound");
+    }
+
+    #[test]
+    fn live_stream_spatializes_and_callback_does_not_allocate() {
+        zengine_scene::components::register_builtin_components();
+        let mut scene = Scene::new();
+        let listener_go = scene.create("Listener", None);
+        scene.add_component(listener_go, "AudioListener").unwrap();
+        let speaker_go = scene.create("Speaker", None);
+        // Place speaker to the right (+X) so the right ear receives higher energy than the left ear.
+        scene.set_position(speaker_go, Vec3::new(4.0, 0.0, 0.0));
+        let src_id = scene.add_component(speaker_go, "AudioSource").unwrap();
+        {
+            let s = scene.get_as_mut::<AudioSource>(src_id).unwrap();
+            s.spatial_blend = 1.0;
+            s.min_distance = 1.0;
+            s.max_distance = 30.0;
+        }
+
+        let mut audio = AudioSystem::new();
+        audio.set_headless(true);
+        assert!(audio.start_stream(&scene, src_id, 24_000, 1));
+        assert!(audio.is_stream_active(src_id));
+
+        let tone: Vec<f32> =
+            (0..2400).map(|i| (std::f32::consts::TAU * 440.0 * i as f32 / 24_000.0).sin() * 0.5).collect();
+        assert_eq!(audio.push_stream_samples(src_id, &tone), tone.len());
+        assert!(audio.stream_buffered_frames(src_id).unwrap_or(0) >= 2400);
+
+        audio.update(&scene);
+        let mut buf = vec![0.0f32; 4096 * 2];
+        let before = crate::rt_check::violations();
+        {
+            let _guard = crate::rt_check::forbid();
+            if let Some(o) = &mut audio.output
+                && let Some(r) = &mut o.renderer
+            {
+                r.process(&mut buf);
+            }
+        }
+        assert_eq!(crate::rt_check::violations(), before, "LiveReader callback must not allocate");
+
+        let left_e: f32 = buf.as_chunks::<2>().0.iter().map(|f| f[0] * f[0]).sum();
+        let right_e: f32 = buf.as_chunks::<2>().0.iter().map(|f| f[1] * f[1]).sum();
+        assert!(right_e > 1.0, "right channel should carry voice audio, energy={right_e}");
+        assert!(right_e > left_e * 2.0, "3D panning expected right > 2*left: L={left_e}, R={right_e}");
+
+        // Draining without stopping keeps stream alive and decays to silence (no stop on underrun).
+        let mut silence = vec![0.0f32; 4096 * 2];
+        audio.read_frames(&mut silence);
+        audio.read_frames(&mut silence);
+        assert!(audio.is_stream_active(src_id));
+        assert!(audio.is_playing(src_id));
+        let tail_e: f32 = silence.iter().map(|x| x * x).sum();
+        assert!(tail_e < 1e-4, "underrun should decay to silence, tail_e={tail_e}");
+
+        audio.stop_stream(src_id);
+        assert!(!audio.is_stream_active(src_id));
+        assert!(!audio.is_playing(src_id));
+    }
+
+    #[test]
+    fn headless_microphone_capture_and_resampler() {
+        let mut audio = AudioSystem::new();
+        audio.set_headless(true);
+        assert!(!audio.mic_devices().is_empty());
+        assert_eq!(audio.mic_start(None, 24_000).unwrap(), 24_000);
+        assert!(audio.mic_is_recording());
+        assert_eq!(audio.mic_sample_rate(), 24_000);
+
+        let input = [0.25f32, -0.5, 0.75, 0.125];
+        assert_eq!(audio.mic_inject(&input), input.len());
+        let mut out = [0.0f32; 8];
+        let got = audio.mic_read(&mut out);
+        assert_eq!(got, input.len());
+        assert_eq!(&out[..got], &input);
+
+        audio.mic_stop();
+        assert!(!audio.mic_is_recording());
+
+        // Verify linear downsampler (48 kHz stereo -> 24 kHz mono).
+        let (mut tx, mut rx) = crate::ring::ring::<f32>(1024);
+        let mut rs = crate::capture::MonoResampler::new(48_000, 24_000);
+        let stereo_48k: Vec<f32> = (0..480)
+            .flat_map(|i| {
+                let v = (i as f32) / 480.0;
+                [v, v]
+            })
+            .collect();
+        rs.push_interleaved(&stereo_48k, 2, &mut tx);
+        let mut mono_24k = [0.0f32; 512];
+        let n = rx.pop_slice(&mut mono_24k);
+        assert!((238..=242).contains(&n), "expected ~240 frames after 2:1 downsample, got {n}");
     }
 }

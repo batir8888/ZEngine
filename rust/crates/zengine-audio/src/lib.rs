@@ -9,9 +9,11 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod assets;
+mod capture;
 mod decode;
 mod dsp;
 mod graph;
+mod live;
 mod mixer;
 mod ring;
 mod stream;

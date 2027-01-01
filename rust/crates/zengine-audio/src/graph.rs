@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::decode::{INV_I16_SCALE, Pcm16};
 use crate::dsp::{CHANNELS, Delay, Distortion, PassFilter, PeakEq, Reverb};
+use crate::live::LiveReader;
 use crate::mixer::{AudioEffect, AudioMixerAsset, AudioMixerGroup};
 use crate::ring::{Consumer, Producer};
 use crate::stream::StreamReader;
@@ -175,6 +176,8 @@ pub enum Source {
     Pcm { pcm: Arc<Pcm16>, pos: usize },
     /// Compressed in memory or streamed: decoded ahead by a [`crate::stream::StreamFeed`].
     Stream(Box<StreamReader>),
+    /// Real-time pushed PCM stream (voice chat / procedural audio).
+    Live(Box<LiveReader>),
 }
 
 impl Source {
@@ -182,13 +185,14 @@ impl Source {
         match self {
             Source::Pcm { pcm, .. } => pcm.sample_rate,
             Source::Stream(r) => r.sample_rate,
+            Source::Live(r) => r.sample_rate,
         }
     }
 
     /// `frames` frames can be read without waiting for the decoder (or the end comes first).
     fn ready(&mut self, frames: usize) -> bool {
         match self {
-            Source::Pcm { .. } => true,
+            Source::Pcm { .. } | Source::Live(_) => true,
             Source::Stream(r) => r.ready(frames),
         }
     }
@@ -205,6 +209,7 @@ impl Source {
                 Some(if c == 1 { [s0, s0] } else { [s0, f[1] as f32 * INV_I16_SCALE] })
             }
             Source::Stream(r) => r.read(),
+            Source::Live(r) => r.read(),
         }
     }
 
@@ -215,14 +220,14 @@ impl Source {
                 *pos = 0;
                 true
             }
-            Source::Stream(_) => false,
+            Source::Stream(_) | Source::Live(_) => false,
         }
     }
     /// Current position in source frames (0 for streams before reads).
     fn frame_pos(&self) -> u64 {
         match self {
             Source::Pcm { pcm, pos } => (*pos / pcm.channels.max(1)) as u64,
-            Source::Stream(_) => 0,
+            Source::Stream(_) | Source::Live(_) => 0,
         }
     }
 
@@ -233,7 +238,7 @@ impl Source {
                 *pos = frame.saturating_mul(pcm.channels).min(pcm.samples.len());
                 true
             }
-            Source::Stream(_) => false,
+            Source::Stream(_) | Source::Live(_) => false,
         }
     }
 }
@@ -453,6 +458,14 @@ impl Voice {
                     }
                 }
             }
+            Source::Live(r) => {
+                self.primed = false;
+                self.b_end = false;
+                self.stream_frames = self.stream_frames.wrapping_add(whole as u64);
+                if r.skip(whole) {
+                    self.finish();
+                }
+            }
         }
     }
 
@@ -631,6 +644,31 @@ impl Voice {
                 }
                 got > 0
             }
+            Source::Live(r) => {
+                self.primed = false;
+                self.b_end = false;
+                let mut tmp = [[0.0f32; 2]; BLOCK];
+                let (got, ended) = r.read_block(&mut tmp[..frames]);
+                self.stream_frames = self.stream_frames.wrapping_add(got as u64);
+                let out_frames = out.as_chunks_mut::<CHANNELS>().0;
+                if constant_gain {
+                    for (o, s) in out_frames[..got].iter_mut().zip(&tmp[..got]) {
+                        o[0] += s[0] * start[0];
+                        o[1] += s[1] * start[1];
+                    }
+                } else {
+                    for (o, s) in out_frames[..got].iter_mut().zip(&tmp[..got]) {
+                        g[0] += dg[0];
+                        g[1] += dg[1];
+                        o[0] += s[0] * g[0];
+                        o[1] += s[1] * g[1];
+                    }
+                }
+                if ended {
+                    self.finish();
+                }
+                got > 0
+            }
         }
     }
 
@@ -648,7 +686,7 @@ impl Voice {
             self.advance_silent(frames, step);
             let pos = match &self.source {
                 Source::Pcm { .. } => self.source.frame_pos(),
-                Source::Stream(_) => self.stream_frames,
+                Source::Stream(_) | Source::Live(_) => self.stream_frames,
             };
             self.position_frames.store(pos, Ordering::Relaxed);
             return false;
@@ -682,7 +720,7 @@ impl Voice {
         };
         let pos = match &self.source {
             Source::Pcm { .. } => self.source.frame_pos(),
-            Source::Stream(_) => self.stream_frames,
+            Source::Stream(_) | Source::Live(_) => self.stream_frames,
         };
         self.position_frames.store(pos, Ordering::Relaxed);
         mixed

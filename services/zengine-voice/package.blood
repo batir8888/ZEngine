@@ -1,0 +1,5 @@
+Package {
+    name: "zengine_voice"
+    version: "0.1.0"
+    entry: "zengine_voice.main"
+}

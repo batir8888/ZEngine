@@ -1,0 +1,5 @@
+{
+  "name": "ZEngine.Voice",
+  "rootNamespace": "ZEnginePackages.Voice",
+  "role": "shared"
+}

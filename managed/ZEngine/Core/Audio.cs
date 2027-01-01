@@ -146,5 +146,103 @@ namespace ZEngine
             fixed (byte* c = Native.Utf8(clipRef))
                 Native.Api.AudioSourceOp(7, 0, c, volume, pos, null);
         }
+
+        // Real-time live PCM streaming (voice chat, procedural audio). Uses this AudioSource's 3D spatialization,
+        // rolloff, Doppler, mixer group, effects and reverb zones.
+        public bool StartStream(int sampleRate = 24000, int channels = 1)
+        {
+            uint* args = stackalloc uint[3] { id, (uint)sampleRate, (uint)channels };
+            return Native.Api.BinaryOp(27, null, null, (byte*)args, 12, null, 0) != 0;
+        }
+
+        public int PushStreamSamples(System.ReadOnlySpan<float> samples)
+        {
+            if (samples.IsEmpty) return 0;
+            fixed (float* p = samples)
+                return Native.Api.BinaryOp(28, null, null, (byte*)p, samples.Length * sizeof(float), null, (int)id);
+        }
+
+        public void StopStream()
+        {
+            Native.Api.BinaryOp(29, null, null, null, (int)id, null, 0);
+        }
+
+        public int StreamBufferedFrames
+        {
+            get
+            {
+                int n = Native.Api.BinaryOp(30, null, null, null, (int)id, null, 0);
+                return n >= 0 ? n : 0;
+            }
+        }
+
+        public bool IsStreamActive => Native.Api.BinaryOp(30, null, null, null, (int)id, null, 0) >= 0;
+    }
+
+    // Real-time microphone capture (cpal on Windows/Linux, Web Audio getUserMedia on Web, injectable in headless).
+    public static unsafe class Microphone
+    {
+        public static string[] devices
+        {
+            get
+            {
+                byte* buf = stackalloc byte[4096];
+                int len = Native.Api.BinaryOp(21, null, null, null, 0, buf, 4096);
+                if (len <= 0) return System.Array.Empty<string>();
+                int actual = len < 4096 ? len : 4095;
+                string raw = System.Text.Encoding.UTF8.GetString(buf, actual);
+                return string.IsNullOrEmpty(raw)
+                    ? System.Array.Empty<string>()
+                    : raw.Split('\n', System.StringSplitOptions.RemoveEmptyEntries);
+            }
+        }
+
+        public static bool IsRecording
+        {
+            get
+            {
+                uint* status = stackalloc uint[2];
+                return Native.Api.BinaryOp(24, null, null, null, 0, (byte*)status, 8) != 0 && status[0] != 0;
+            }
+        }
+
+        public static int SampleRate
+        {
+            get
+            {
+                uint* status = stackalloc uint[2];
+                return Native.Api.BinaryOp(24, null, null, null, 0, (byte*)status, 8) != 0 ? (int)status[1] : 0;
+            }
+        }
+
+        // Starts mono f32 capture at `sampleRate` Hz (8000..48000). Returns actual sample rate or 0 on failure.
+        public static int Start(string? deviceName = null, int sampleRate = 24000)
+        {
+            if (string.IsNullOrEmpty(deviceName))
+                return Native.Api.BinaryOp(22, null, null, null, sampleRate, null, 0);
+            fixed (byte* d = Native.Utf8(deviceName))
+                return Native.Api.BinaryOp(22, d, null, null, sampleRate, null, 0);
+        }
+
+        public static void Stop()
+        {
+            Native.Api.BinaryOp(23, null, null, null, 0, null, 0);
+        }
+
+        // Reads newly captured mono f32 samples into `destination`; returns the number of samples written.
+        public static int ReadSamples(System.Span<float> destination)
+        {
+            if (destination.IsEmpty) return 0;
+            fixed (float* p = destination)
+                return Native.Api.BinaryOp(25, null, null, null, 0, (byte*)p, destination.Length * sizeof(float));
+        }
+
+        // Injects mono f32 samples into an active headless microphone (for automated tests / loopback).
+        public static int InjectSamples(System.ReadOnlySpan<float> samples)
+        {
+            if (samples.IsEmpty) return 0;
+            fixed (float* p = samples)
+                return Native.Api.BinaryOp(26, null, null, (byte*)p, samples.Length * sizeof(float), null, 0);
+        }
     }
 }

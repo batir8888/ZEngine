@@ -1,0 +1,559 @@
+namespace zengine_voice
+
+@derive(std.Eq, Copy)
+pub enum ClientEndpoint {
+    Udp { addr: std.sys.SocketAddr },
+    Ws { conn_id: u64 },
+}
+
+pub struct Outgoing {
+    pub endpoint: ClientEndpoint,
+    pub payload: Vec<u8>,
+}
+
+pub struct RouterConfig {
+    pub secret: str,
+    pub allow_raw_secret: bool,
+    pub timeout_ms: u64,
+    pub heartbeat_ms: u16,
+    pub default_max_distance: f32,
+    pub max_packets_per_sec: u32,
+}
+
+pub fn default_router_config(secret: str) -> RouterConfig {
+    RouterConfig {
+        secret: secret.clone(),
+        allow_raw_secret: true,
+        timeout_ms: 15000,
+        heartbeat_ms: 3000,
+        default_max_distance: 35.0,
+        max_packets_per_sec: 120,
+    }
+}
+
+@derive(Copy)
+pub struct RouterStats {
+    pub active_sessions: u64,
+    pub active_channels: u64,
+    pub audio_packets_in: u64,
+    pub audio_packets_forwarded: u64,
+    pub audio_packets_culled_distance: u64,
+    pub bytes_forwarded: u64,
+}
+
+priv struct Session {
+    pub id: u32,
+    pub user_id: str,
+    pub display_name: str,
+    pub endpoint: ClientEndpoint,
+    pub claims: AuthClaims,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub pos_z: f32,
+    pub has_pos: bool,
+    pub last_seen_ms: u64,
+    pub channels: Vec<u32>,
+    pub muted_channels: Set<u32>,
+    pub rate_window_ms: u64,
+    pub rate_count: u32,
+}
+
+priv struct Channel {
+    pub id: u32,
+    pub name: str,
+    pub kind: ChannelKind,
+    pub max_distance: f32,
+    pub members: Vec<u32>,
+}
+
+/// Core Vivox-style SFU router: manages sessions, multi-channel membership,
+/// 3D proximity distance culling, permissions and presence notifications.
+pub struct VoiceRouter {
+    priv config: RouterConfig,
+    priv next_session_id: u32,
+    priv next_channel_id: u32,
+    priv sessions: Map<u32, Session>,
+    priv channels: Map<u32, Channel>,
+    priv channel_by_name: Map<str, u32>,
+    priv audio_packets_in: u64,
+    priv audio_packets_forwarded: u64,
+    priv audio_packets_culled_distance: u64,
+    priv bytes_forwarded: u64,
+}
+
+pub fn VoiceRouter.new(move config: RouterConfig) -> VoiceRouter {
+    VoiceRouter {
+        config: config,
+        next_session_id: 1,
+        next_channel_id: 1,
+        sessions: Map.new(),
+        channels: Map.new(),
+        channel_by_name: Map.new(),
+        audio_packets_in: 0,
+        audio_packets_forwarded: 0,
+        audio_packets_culled_distance: 0,
+        bytes_forwarded: 0,
+    }
+}
+
+pub fn VoiceRouter.stats(r: VoiceRouter) -> RouterStats {
+    RouterStats {
+        active_sessions: r.sessions.len(),
+        active_channels: r.channels.len(),
+        audio_packets_in: r.audio_packets_in,
+        audio_packets_forwarded: r.audio_packets_forwarded,
+        audio_packets_culled_distance: r.audio_packets_culled_distance,
+        bytes_forwarded: r.bytes_forwarded,
+    }
+}
+
+pub fn VoiceRouter.stats_json(r: VoiceRouter) -> str {
+    let s = r.stats()
+    "{\"status\":\"ok\",\"sessions\":${s.active_sessions},\"channels\":${s.active_channels},\"audioIn\":${s.audio_packets_in},\"audioForwarded\":${s.audio_packets_forwarded},\"audioCulledDistance\":${s.audio_packets_culled_distance},\"bytesForwarded\":${s.bytes_forwarded}}"
+}
+
+pub fn VoiceRouter.handle_packet(
+    mut r: VoiceRouter,
+    endpoint: ClientEndpoint,
+    data: [u8],
+    now_ms: u64,
+    now_unix_s: u64,
+) -> Vec<Outgoing> {
+    let out: Vec<Outgoing> = []
+    let msg = decode_client_msg(data) catch {
+        ProtoError.TooShort => {
+            out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_BAD_PACKET, "packet too short") })
+            return out
+        }
+        ProtoError.BadMagic => {
+            out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_BAD_PACKET, "bad protocol magic") })
+            return out
+        }
+        ProtoError.UnknownType => {
+            out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_BAD_PACKET, "unknown message type") })
+            return out
+        }
+        ProtoError.InvalidUtf8 => {
+            out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_BAD_PACKET, "invalid utf8") })
+            return out
+        }
+        ProtoError.InvalidValue => {
+            out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_BAD_PACKET, "invalid field value") })
+            return out
+        }
+    }
+    match msg {
+        ClientMsg.Hello { msg: h } => r.on_hello(endpoint, h, now_ms, now_unix_s, mut out)
+        ClientMsg.Heartbeat { msg: hb } => r.on_heartbeat(endpoint, hb, now_ms, mut out)
+        ClientMsg.JoinChannel { msg: j } => r.on_join_channel(endpoint, j, now_ms, mut out)
+        ClientMsg.LeaveChannel { msg: l } => r.on_leave_channel(endpoint, l, now_ms, mut out)
+        ClientMsg.PosUpdate { msg: p } => r.on_pos_update(endpoint, p, now_ms, mut out)
+        ClientMsg.AudioUp { msg: a } => r.on_audio_up(endpoint, a, now_ms, mut out)
+        ClientMsg.Goodbye { session_id: sid } => r.disconnect_session(sid, mut out)
+        ClientMsg.SetMute { msg: m } => r.on_set_mute(endpoint, m, now_ms, mut out)
+    }
+    out
+}
+
+pub fn VoiceRouter.disconnect_endpoint(mut r: VoiceRouter, endpoint: ClientEndpoint) -> Vec<Outgoing> {
+    let out: Vec<Outgoing> = []
+    let target: Option<u32> = .None
+    let keys = r.sessions.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let sid = keys[i]
+        if r.sessions.get_view(sid) is .Some(sess) {
+            if sess.endpoint == endpoint {
+                target = .Some(sid)
+                break
+            }
+        }
+    }
+    if target is .Some(sid) {
+        r.disconnect_session(sid, mut out)
+    }
+    out
+}
+
+pub fn VoiceRouter.sweep_timeouts(mut r: VoiceRouter, now_ms: u64) -> Vec<Outgoing> {
+    let out: Vec<Outgoing> = []
+    let expired: Vec<u32> = []
+    let keys = r.sessions.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let sid = keys[i]
+        if r.sessions.get_view(sid) is .Some(sess) {
+            if now_ms >= sess.last_seen_ms && now_ms - sess.last_seen_ms > r.config.timeout_ms {
+                expired.push(sid)
+            }
+        }
+    }
+    for i in 0..expired.len() {
+        r.disconnect_session(expired[i], mut out)
+    }
+    out
+}
+
+priv fn VoiceRouter.on_hello(
+    mut r: VoiceRouter,
+    endpoint: ClientEndpoint,
+    h: HelloMsg,
+    now_ms: u64,
+    now_unix_s: u64,
+    mut out: Vec<Outgoing>,
+) {
+    let claims = verify_token(
+        r.config.secret,
+        h.token,
+        h.user_id,
+        now_unix_s,
+        r.config.allow_raw_secret,
+    ) catch {
+        AuthError.MalformedToken => {
+            out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_UNAUTHORIZED, "malformed token") })
+            return
+        }
+        AuthError.BadSignature => {
+            out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_UNAUTHORIZED, "bad signature") })
+            return
+        }
+        AuthError.Expired => {
+            out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_UNAUTHORIZED, "token expired") })
+            return
+        }
+        AuthError.UserMismatch => {
+            out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_UNAUTHORIZED, "user mismatch") })
+            return
+        }
+    }
+
+    // Replace any stale session on the same endpoint or same user_id.
+    let stale: Vec<u32> = []
+    let keys = r.sessions.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let sid = keys[i]
+        if r.sessions.get_view(sid) is .Some(s) {
+            if s.endpoint == endpoint || s.user_id == h.user_id {
+                stale.push(sid)
+            }
+        }
+    }
+    for i in 0..stale.len() {
+        r.disconnect_session(stale[i], mut out)
+    }
+
+    let sid = r.next_session_id
+    r.next_session_id += 1
+    let name = if h.display_name.is_empty() { h.user_id.clone() } else { h.display_name.clone() }
+    let sess = Session {
+        id: sid,
+        user_id: h.user_id.clone(),
+        display_name: name,
+        endpoint: endpoint,
+        claims: claims,
+        pos_x: 0.0,
+        pos_y: 0.0,
+        pos_z: 0.0,
+        has_pos: false,
+        last_seen_ms: now_ms,
+        channels: [],
+        muted_channels: Set.new(),
+        rate_window_ms: now_ms,
+        rate_count: 0,
+    }
+    r.sessions.insert(sid, move sess)
+    let welcome = encode_welcome(sid, r.config.heartbeat_ms, (now_ms & 4294967295u64).to_u32())
+    out.push(Outgoing { endpoint: endpoint, payload: welcome })
+}
+
+priv fn VoiceRouter.require_session(
+    mut r: VoiceRouter,
+    session_id: u32,
+    endpoint: ClientEndpoint,
+    now_ms: u64,
+    mut out: Vec<Outgoing>,
+) -> Option<Session> {
+    let .Some(sess) = r.sessions.remove(session_id) else {
+        out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_UNKNOWN_SESSION, "unknown session") })
+        return .None
+    }
+    if sess.endpoint != endpoint {
+        r.sessions.insert(session_id, move sess)
+        out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_UNAUTHORIZED, "endpoint mismatch") })
+        return .None
+    }
+    sess.last_seen_ms = now_ms
+    .Some(sess)
+}
+
+priv fn VoiceRouter.on_heartbeat(
+    mut r: VoiceRouter,
+    endpoint: ClientEndpoint,
+    hb: HeartbeatMsg,
+    now_ms: u64,
+    mut out: Vec<Outgoing>,
+) {
+    let .Some(sess) = r.require_session(hb.session_id, endpoint, now_ms, mut out) else { return }
+    r.sessions.insert(sess.id, move sess)
+    let pong = encode_pong(hb.client_time_ms, (now_ms & 4294967295u64).to_u32())
+    out.push(Outgoing { endpoint: endpoint, payload: pong })
+}
+
+priv fn VoiceRouter.on_pos_update(
+    mut r: VoiceRouter,
+    endpoint: ClientEndpoint,
+    p: PosUpdateMsg,
+    now_ms: u64,
+    mut out: Vec<Outgoing>,
+) {
+    let .Some(sess) = r.require_session(p.session_id, endpoint, now_ms, mut out) else { return }
+    sess.pos_x = p.x
+    sess.pos_y = p.y
+    sess.pos_z = p.z
+    sess.has_pos = true
+    r.sessions.insert(sess.id, move sess)
+}
+
+priv fn VoiceRouter.on_join_channel(
+    mut r: VoiceRouter,
+    endpoint: ClientEndpoint,
+    j: JoinChannelMsg,
+    now_ms: u64,
+    mut out: Vec<Outgoing>,
+) {
+    let .Some(sess) = r.require_session(j.session_id, endpoint, now_ms, mut out) else { return }
+    if (sess.claims.perms & PERM_JOIN) == 0 || !channel_allowed(sess.claims.channel_pattern, j.channel_name) {
+        r.sessions.insert(sess.id, move sess)
+        out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_CHANNEL_FORBIDDEN, "channel forbidden") })
+        return
+    }
+
+    let cid: u32 = 0
+    if r.channel_by_name.lookup(j.channel_name) is .Some(existing_id) {
+        cid = existing_id
+    } else {
+        cid = r.next_channel_id
+        r.next_channel_id += 1
+        let dist = if j.max_distance > 0.0 { j.max_distance } else { r.config.default_max_distance }
+        let ch = Channel {
+            id: cid,
+            name: j.channel_name.clone(),
+            kind: j.kind,
+            max_distance: dist,
+            members: [],
+        }
+        r.channel_by_name.insert(j.channel_name.clone(), cid)
+        r.channels.insert(cid, move ch)
+    }
+
+    let .Some(ch) = r.channels.remove(cid) else {
+        r.sessions.insert(sess.id, move sess)
+        return
+    }
+
+    let already_in = ch.members.contains(sess.id)
+    if !already_in {
+        ch.members.push(sess.id)
+    }
+    if !sess.channels.contains(cid) {
+        sess.channels.push(cid)
+    }
+
+    let my_sid = sess.id
+    let my_uid = sess.user_id.clone()
+    let my_name = sess.display_name.clone()
+    r.sessions.insert(my_sid, move sess)
+
+    let roster: Vec<ParticipantInfo> = []
+    for i in 0..ch.members.len() {
+        let pid = ch.members[i]
+        if r.sessions.get_view(pid) is .Some(ps) {
+            roster.push(ParticipantInfo {
+                session_id: ps.id,
+                user_id: ps.user_id.clone(),
+                display_name: ps.display_name.clone(),
+            })
+            if !already_in && pid != my_sid {
+                let ev = encode_participant_event(cid, EVENT_JOINED, my_sid, my_uid, my_name)
+                out.push(Outgoing { endpoint: ps.endpoint, payload: ev })
+            }
+        }
+    }
+    let joined_pkt = encode_channel_joined(ch.id, ch.kind, ch.max_distance, ch.name, roster)
+    out.push(Outgoing { endpoint: endpoint, payload: joined_pkt })
+    r.channels.insert(cid, move ch)
+}
+
+priv fn VoiceRouter.on_leave_channel(
+    mut r: VoiceRouter,
+    endpoint: ClientEndpoint,
+    l: LeaveChannelMsg,
+    now_ms: u64,
+    mut out: Vec<Outgoing>,
+) {
+    let .Some(sess) = r.require_session(l.session_id, endpoint, now_ms, mut out) else { return }
+    let sid = sess.id
+    let uid = sess.user_id.clone()
+    let name = sess.display_name.clone()
+    let next_channels: Vec<u32> = []
+    for i in 0..sess.channels.len() {
+        if sess.channels[i] != l.channel_id {
+            next_channels.push(sess.channels[i])
+        }
+    }
+    sess.channels = next_channels
+    sess.muted_channels.remove(l.channel_id)
+    r.sessions.insert(sid, move sess)
+    r.remove_member_from_channel(l.channel_id, sid, uid, name, mut out)
+    out.push(Outgoing { endpoint: endpoint, payload: encode_channel_left(l.channel_id) })
+}
+
+priv fn VoiceRouter.on_set_mute(
+    mut r: VoiceRouter,
+    endpoint: ClientEndpoint,
+    m: SetMuteMsg,
+    now_ms: u64,
+    mut out: Vec<Outgoing>,
+) {
+    let .Some(sess) = r.require_session(m.session_id, endpoint, now_ms, mut out) else { return }
+    let sid = sess.id
+    let uid = sess.user_id.clone()
+    let name = sess.display_name.clone()
+    if m.muted {
+        sess.muted_channels.insert(m.channel_id)
+    } else {
+        sess.muted_channels.remove(m.channel_id)
+    }
+    r.sessions.insert(sid, move sess)
+    let ev_kind = if m.muted { EVENT_MUTED } else { EVENT_UNMUTED }
+    if r.channels.get_view(m.channel_id) is .Some(ch) {
+        for i in 0..ch.members.len() {
+            let pid = ch.members[i]
+            if pid != sid {
+                if r.sessions.get_view(pid) is .Some(ps) {
+                    out.push(Outgoing {
+                        endpoint: ps.endpoint,
+                        payload: encode_participant_event(m.channel_id, ev_kind, sid, uid, name),
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn VoiceRouter.on_audio_up(
+    mut r: VoiceRouter,
+    endpoint: ClientEndpoint,
+    a: AudioUpMsg,
+    now_ms: u64,
+    mut out: Vec<Outgoing>,
+) {
+    let .Some(sess) = r.require_session(a.session_id, endpoint, now_ms, mut out) else { return }
+    if (sess.claims.perms & PERM_SPEAK) == 0 {
+        r.sessions.insert(sess.id, move sess)
+        return
+    }
+    if !sess.channels.contains(a.channel_id) || sess.muted_channels.contains(a.channel_id) {
+        r.sessions.insert(sess.id, move sess)
+        return
+    }
+    if !validate_audio_frame(a.codec_id, a.sample_rate, a.frame_samples, a.payload.len()) {
+        r.sessions.insert(sess.id, move sess)
+        out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_BAD_PACKET, "invalid audio frame") })
+        return
+    }
+    if now_ms >= sess.rate_window_ms + 1000 {
+        sess.rate_window_ms = now_ms
+        sess.rate_count = 0
+    }
+    sess.rate_count += 1
+    if sess.rate_count > r.config.max_packets_per_sec {
+        r.sessions.insert(sess.id, move sess)
+        return
+    }
+
+    let sid = sess.id
+    let sx = sess.pos_x
+    let sy = sess.pos_y
+    let sz = sess.pos_z
+    let s_has_pos = sess.has_pos
+    r.sessions.insert(sid, move sess)
+    r.audio_packets_in += 1
+
+    let .Some(ch) = r.channels.get_view(a.channel_id) else { return }
+    let is_pos = ch.kind == ChannelKind.Positional
+    let max_d2 = ch.max_distance * ch.max_distance
+    let fwd_packet = encode_audio_down(
+        a.channel_id,
+        sid,
+        a.seq,
+        a.codec_id,
+        a.sample_rate,
+        a.frame_samples,
+        s_has_pos,
+        sx,
+        sy,
+        sz,
+        a.payload,
+    )
+    let pkt_bytes = fwd_packet.len()
+    for i in 0..ch.members.len() {
+        let pid = ch.members[i]
+        if pid == sid {
+            continue
+        }
+        if r.sessions.get_view(pid) is .Some(peer) {
+            if is_pos && s_has_pos && peer.has_pos {
+                let dx = sx - peer.pos_x
+                let dy = sy - peer.pos_y
+                let dz = sz - peer.pos_z
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 > max_d2 {
+                    r.audio_packets_culled_distance += 1
+                    continue
+                }
+            }
+            r.audio_packets_forwarded += 1
+            r.bytes_forwarded += pkt_bytes
+            out.push(Outgoing { endpoint: peer.endpoint, payload: fwd_packet.clone() })
+        }
+    }
+}
+
+priv fn VoiceRouter.disconnect_session(mut r: VoiceRouter, session_id: u32, mut out: Vec<Outgoing>) {
+    let .Some(sess) = r.sessions.remove(session_id) else { return }
+    for i in 0..sess.channels.len() {
+        let cid = sess.channels[i]
+        r.remove_member_from_channel(cid, sess.id, sess.user_id, sess.display_name, mut out)
+    }
+}
+
+priv fn VoiceRouter.remove_member_from_channel(
+    mut r: VoiceRouter,
+    channel_id: u32,
+    sid: u32,
+    uid: str,
+    name: str,
+    mut out: Vec<Outgoing>,
+) {
+    let .Some(ch) = r.channels.remove(channel_id) else { return }
+    let kept: Vec<u32> = []
+    for i in 0..ch.members.len() {
+        if ch.members[i] != sid {
+            kept.push(ch.members[i])
+        }
+    }
+    ch.members = kept
+    for i in 0..ch.members.len() {
+        let pid = ch.members[i]
+        if r.sessions.get_view(pid) is .Some(ps) {
+            out.push(Outgoing {
+                endpoint: ps.endpoint,
+                payload: encode_participant_event(channel_id, EVENT_LEFT, sid, uid, name),
+            })
+        }
+    }
+    if ch.members.is_empty() {
+        let _ = r.channel_by_name.remove(ch.name)
+    } else {
+        r.channels.insert(channel_id, move ch)
+    }
+}

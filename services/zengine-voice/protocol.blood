@@ -1,0 +1,422 @@
+namespace zengine_voice
+
+pub const PROTO_MAGIC_0: u8 = 90 // 'Z'
+pub const PROTO_MAGIC_1: u8 = 86 // 'V'
+pub const PROTO_MAGIC_2: u8 = 48 // '0'
+pub const PROTO_MAGIC_3: u8 = 49 // '1'
+pub const PROTO_HEADER_LEN: u64 = 6
+pub const MAX_PACKET_LEN: u64 = 1400
+
+// Client -> Server message types
+pub const MSG_HELLO: u8 = 1
+pub const MSG_HEARTBEAT: u8 = 2
+pub const MSG_JOIN_CHANNEL: u8 = 3
+pub const MSG_LEAVE_CHANNEL: u8 = 4
+pub const MSG_POS_UPDATE: u8 = 5
+pub const MSG_AUDIO_UP: u8 = 6
+pub const MSG_GOODBYE: u8 = 7
+pub const MSG_SET_MUTE: u8 = 8
+
+// Server -> Client message types
+pub const MSG_WELCOME: u8 = 129
+pub const MSG_PONG: u8 = 130
+pub const MSG_CHANNEL_JOINED: u8 = 131
+pub const MSG_CHANNEL_LEFT: u8 = 132
+pub const MSG_PARTICIPANT_EVENT: u8 = 133
+pub const MSG_AUDIO_DOWN: u8 = 134
+pub const MSG_ERROR: u8 = 135
+
+// Participant event kinds
+pub const EVENT_JOINED: u8 = 1
+pub const EVENT_LEFT: u8 = 2
+pub const EVENT_MUTED: u8 = 3
+pub const EVENT_UNMUTED: u8 = 4
+
+// Audio codec identifiers
+pub const CODEC_IMA_ADPCM: u8 = 1
+pub const CODEC_PCM16: u8 = 2
+
+// Error codes
+pub const ERR_BAD_PACKET: u16 = 1
+pub const ERR_UNAUTHORIZED: u16 = 2
+pub const ERR_UNKNOWN_SESSION: u16 = 3
+pub const ERR_CHANNEL_FORBIDDEN: u16 = 4
+pub const ERR_RATE_LIMITED: u16 = 5
+pub const ERR_NOT_IN_CHANNEL: u16 = 6
+
+@derive(std.Eq, Copy)
+pub enum ChannelKind {
+    Global,
+    Positional,
+    Team,
+    Radio,
+}
+
+pub fn channel_kind_to_u8(k: ChannelKind) -> u8 {
+    match k {
+        ChannelKind.Global => 0
+        ChannelKind.Positional => 1
+        ChannelKind.Team => 2
+        ChannelKind.Radio => 3
+    }
+}
+
+pub fn channel_kind_from_u8(v: u8) -> Option<ChannelKind> {
+    match v {
+        0 => .Some(ChannelKind.Global)
+        1 => .Some(ChannelKind.Positional)
+        2 => .Some(ChannelKind.Team)
+        3 => .Some(ChannelKind.Radio)
+        _ => .None
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum ProtoError {
+    TooShort,
+    BadMagic,
+    UnknownType,
+    InvalidUtf8,
+    InvalidValue,
+}
+
+pub struct HelloMsg {
+    pub token: str,
+    pub user_id: str,
+    pub display_name: str,
+}
+
+@derive(Copy)
+pub struct HeartbeatMsg {
+    pub session_id: u32,
+    pub client_time_ms: u32,
+}
+
+pub struct JoinChannelMsg {
+    pub session_id: u32,
+    pub kind: ChannelKind,
+    pub max_distance: f32,
+    pub channel_name: str,
+}
+
+@derive(Copy)
+pub struct LeaveChannelMsg {
+    pub session_id: u32,
+    pub channel_id: u32,
+}
+
+@derive(Copy)
+pub struct PosUpdateMsg {
+    pub session_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+pub struct AudioUpMsg {
+    pub session_id: u32,
+    pub channel_id: u32,
+    pub seq: u32,
+    pub codec_id: u8,
+    pub sample_rate: u16,
+    pub frame_samples: u16,
+    pub payload: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct SetMuteMsg {
+    pub session_id: u32,
+    pub channel_id: u32,
+    pub muted: bool,
+}
+
+pub enum ClientMsg {
+    Hello { msg: HelloMsg },
+    Heartbeat { msg: HeartbeatMsg },
+    JoinChannel { msg: JoinChannelMsg },
+    LeaveChannel { msg: LeaveChannelMsg },
+    PosUpdate { msg: PosUpdateMsg },
+    AudioUp { msg: AudioUpMsg },
+    Goodbye { session_id: u32 },
+    SetMute { msg: SetMuteMsg },
+}
+
+pub struct ParticipantInfo {
+    pub session_id: u32,
+    pub user_id: str,
+    pub display_name: str,
+}
+
+/// Validates codec id, sample rate, frame sample count and encoded byte length.
+pub fn validate_audio_frame(codec_id: u8, sample_rate: u16, frame_samples: u16, payload_len: u64) -> bool {
+    if sample_rate < 8000 || sample_rate > 48000 {
+        return false
+    }
+    if frame_samples < 80 || frame_samples > 2880 {
+        return false
+    }
+    if codec_id == CODEC_IMA_ADPCM {
+        // 4-byte IMA-ADPCM block header (i16 predictor, u8 step_index, u8 reserved) + 4 bits per remaining sample.
+        let expected: u64 = 4 + (frame_samples.to_u64() / 2)
+        payload_len == expected
+    } else if codec_id == CODEC_PCM16 {
+        payload_len == frame_samples.to_u64() * 2
+    } else {
+        false
+    }
+}
+
+priv fn read_u16(data: [u8], pos: u64) -> u16 fails { ProtoError } {
+    if pos + 2 > data.len() {
+        fail .TooShort
+    }
+    std.bytes.load_u16_le(data, pos)
+}
+
+priv fn read_u32(data: [u8], pos: u64) -> u32 fails { ProtoError } {
+    if pos + 4 > data.len() {
+        fail .TooShort
+    }
+    std.bytes.load_u32_le(data, pos)
+}
+
+priv fn read_f32(data: [u8], pos: u64) -> f32 fails { ProtoError } {
+    let bits = read_u32(data, pos)?
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) {
+        fail .InvalidValue
+    }
+    v
+}
+
+priv fn read_str(data: [u8], mut pos: u64, max_len: u64) -> str fails { ProtoError } {
+    let n = read_u16(data, pos)?.to_u64()
+    pos += 2
+    if n > max_len || pos + n > data.len() {
+        fail .TooShort
+    }
+    let slice = data[pos..pos + n]
+    pos += n
+    std.text.from_utf8_slice(slice) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+pub fn decode_client_msg(data: [u8]) -> ClientMsg fails { ProtoError } {
+    if data.len() < PROTO_HEADER_LEN || data.len() > MAX_PACKET_LEN {
+        fail .TooShort
+    }
+    if data[0] != PROTO_MAGIC_0 || data[1] != PROTO_MAGIC_1 || data[2] != PROTO_MAGIC_2 || data[3] != PROTO_MAGIC_3 {
+        fail .BadMagic
+    }
+    let msg_type = data[4]
+    let pos: u64 = PROTO_HEADER_LEN
+    if msg_type == MSG_HELLO {
+        let token = read_str(data, mut pos, 512)?
+        let user_id = read_str(data, mut pos, 128)?
+        let display_name = read_str(data, mut pos, 128)?
+        if user_id.is_empty() {
+            fail .InvalidValue
+        }
+        return ClientMsg.Hello { msg: HelloMsg { token: token, user_id: user_id, display_name: display_name } }
+    }
+    if msg_type == MSG_HEARTBEAT {
+        let sid = read_u32(data, pos)?
+        let ts = read_u32(data, pos + 4)?
+        return ClientMsg.Heartbeat { msg: HeartbeatMsg { session_id: sid, client_time_ms: ts } }
+    }
+    if msg_type == MSG_JOIN_CHANNEL {
+        let sid = read_u32(data, pos)?
+        if pos + 9 > data.len() {
+            fail .TooShort
+        }
+        let kind_byte = data[pos + 4]
+        let .Some(kind) = channel_kind_from_u8(kind_byte) else { fail .InvalidValue }
+        let max_dist = read_f32(data, pos + 5)?
+        let p2: u64 = pos + 9
+        let name = read_str(data, mut p2, 128)?
+        if name.is_empty() {
+            fail .InvalidValue
+        }
+        return ClientMsg.JoinChannel {
+            msg: JoinChannelMsg { session_id: sid, kind: kind, max_distance: max_dist, channel_name: name }
+        }
+    }
+    if msg_type == MSG_LEAVE_CHANNEL {
+        let sid = read_u32(data, pos)?
+        let cid = read_u32(data, pos + 4)?
+        return ClientMsg.LeaveChannel { msg: LeaveChannelMsg { session_id: sid, channel_id: cid } }
+    }
+    if msg_type == MSG_POS_UPDATE {
+        let sid = read_u32(data, pos)?
+        let x = read_f32(data, pos + 4)?
+        let y = read_f32(data, pos + 8)?
+        let z = read_f32(data, pos + 12)?
+        return ClientMsg.PosUpdate { msg: PosUpdateMsg { session_id: sid, x: x, y: y, z: z } }
+    }
+    if msg_type == MSG_AUDIO_UP {
+        if pos + 19 > data.len() {
+            fail .TooShort
+        }
+        let sid = read_u32(data, pos)?
+        let cid = read_u32(data, pos + 4)?
+        let seq = read_u32(data, pos + 8)?
+        let codec_id = data[pos + 12]
+        let sr = read_u16(data, pos + 13)?
+        let samples = read_u16(data, pos + 15)?
+        let plen = read_u16(data, pos + 17)?.to_u64()
+        let start = pos + 19
+        if start + plen > data.len() {
+            fail .TooShort
+        }
+        let payload = data[start..start + plen].to_vec()
+        return ClientMsg.AudioUp {
+            msg: AudioUpMsg {
+                session_id: sid,
+                channel_id: cid,
+                seq: seq,
+                codec_id: codec_id,
+                sample_rate: sr,
+                frame_samples: samples,
+                payload: payload,
+            }
+        }
+    }
+    if msg_type == MSG_GOODBYE {
+        let sid = read_u32(data, pos)?
+        return ClientMsg.Goodbye { session_id: sid }
+    }
+    if msg_type == MSG_SET_MUTE {
+        if pos + 9 > data.len() {
+            fail .TooShort
+        }
+        let sid = read_u32(data, pos)?
+        let cid = read_u32(data, pos + 4)?
+        let muted = data[pos + 8] != 0
+        return ClientMsg.SetMute { msg: SetMuteMsg { session_id: sid, channel_id: cid, muted: muted } }
+    }
+    fail .UnknownType
+}
+
+priv fn push_header(mut b: std.bytes.Bytes, msg_type: u8, flags: u8) {
+    b.push_byte(PROTO_MAGIC_0)
+    b.push_byte(PROTO_MAGIC_1)
+    b.push_byte(PROTO_MAGIC_2)
+    b.push_byte(PROTO_MAGIC_3)
+    b.push_byte(msg_type)
+    b.push_byte(flags)
+}
+
+priv fn push_str(mut b: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let capped = if n > 65535 { 65535 } else { n }
+    b.push_u16_le(capped.to_u16())
+    if capped > 0 {
+        let raw = std.bytes.of_str(s)
+        b.push_bytes(raw[0..capped])
+    }
+}
+
+priv fn push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn encode_welcome(session_id: u32, heartbeat_ms: u16, server_time_ms: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    push_header(mut b, MSG_WELCOME, 0)
+    b.push_u32_le(session_id)
+    b.push_u16_le(heartbeat_ms)
+    b.push_u32_le(server_time_ms)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_pong(client_time_ms: u32, server_time_ms: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    push_header(mut b, MSG_PONG, 0)
+    b.push_u32_le(client_time_ms)
+    b.push_u32_le(server_time_ms)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_channel_joined(
+    channel_id: u32,
+    kind: ChannelKind,
+    max_distance: f32,
+    channel_name: str,
+    participants: [ParticipantInfo],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64 + participants.len() * 32)
+    push_header(mut b, MSG_CHANNEL_JOINED, 0)
+    b.push_u32_le(channel_id)
+    b.push_byte(channel_kind_to_u8(kind))
+    push_f32(mut b, max_distance)
+    push_str(mut b, channel_name)
+    b.push_u16_le(participants.len().to_u16())
+    for i in 0..participants.len() {
+        let p = participants[i]
+        b.push_u32_le(p.session_id)
+        push_str(mut b, p.user_id)
+        push_str(mut b, p.display_name)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_channel_left(channel_id: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12)
+    push_header(mut b, MSG_CHANNEL_LEFT, 0)
+    b.push_u32_le(channel_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_participant_event(
+    channel_id: u32,
+    event_kind: u8,
+    peer_session_id: u32,
+    user_id: str,
+    display_name: str,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32 + user_id.len() + display_name.len())
+    push_header(mut b, MSG_PARTICIPANT_EVENT, 0)
+    b.push_u32_le(channel_id)
+    b.push_byte(event_kind)
+    b.push_u32_le(peer_session_id)
+    push_str(mut b, user_id)
+    push_str(mut b, display_name)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_audio_down(
+    channel_id: u32,
+    sender_session_id: u32,
+    seq: u32,
+    codec_id: u8,
+    sample_rate: u16,
+    frame_samples: u16,
+    pos_valid: bool,
+    x: f32,
+    y: f32,
+    z: f32,
+    payload: [u8],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(42 + payload.len())
+    push_header(mut b, MSG_AUDIO_DOWN, 0)
+    b.push_u32_le(channel_id)
+    b.push_u32_le(sender_session_id)
+    b.push_u32_le(seq)
+    b.push_byte(codec_id)
+    b.push_u16_le(sample_rate)
+    b.push_u16_le(frame_samples)
+    b.push_byte(if pos_valid { 1 } else { 0 })
+    push_f32(mut b, x)
+    push_f32(mut b, y)
+    push_f32(mut b, z)
+    b.push_u16_le(payload.len().to_u16())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_error(code: u16, message: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12 + message.len())
+    push_header(mut b, MSG_ERROR, 0)
+    b.push_u16_le(code)
+    push_str(mut b, message)
+    std.bytes.Bytes.into_vec(move b)
+}

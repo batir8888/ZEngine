@@ -1,0 +1,315 @@
+namespace zengine_voice
+
+priv fn make_hello_pkt(token: str, user_id: str, name: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_byte(PROTO_MAGIC_0)
+    b.push_byte(PROTO_MAGIC_1)
+    b.push_byte(PROTO_MAGIC_2)
+    b.push_byte(PROTO_MAGIC_3)
+    b.push_byte(MSG_HELLO)
+    b.push_byte(0)
+    b.push_u16_le(token.len().to_u16())
+    b.push_str(token)
+    b.push_u16_le(user_id.len().to_u16())
+    b.push_str(user_id)
+    b.push_u16_le(name.len().to_u16())
+    b.push_str(name)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_join_pkt(sid: u32, kind: ChannelKind, max_dist: f32, channel: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_byte(PROTO_MAGIC_0)
+    b.push_byte(PROTO_MAGIC_1)
+    b.push_byte(PROTO_MAGIC_2)
+    b.push_byte(PROTO_MAGIC_3)
+    b.push_byte(MSG_JOIN_CHANNEL)
+    b.push_byte(0)
+    b.push_u32_le(sid)
+    b.push_byte(channel_kind_to_u8(kind))
+    b.push_u32_le(std.f32.to_bits(max_dist))
+    b.push_u16_le(channel.len().to_u16())
+    b.push_str(channel)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_pos_pkt(sid: u32, x: f32, y: f32, z: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24)
+    b.push_byte(PROTO_MAGIC_0)
+    b.push_byte(PROTO_MAGIC_1)
+    b.push_byte(PROTO_MAGIC_2)
+    b.push_byte(PROTO_MAGIC_3)
+    b.push_byte(MSG_POS_UPDATE)
+    b.push_byte(0)
+    b.push_u32_le(sid)
+    b.push_u32_le(std.f32.to_bits(x))
+    b.push_u32_le(std.f32.to_bits(y))
+    b.push_u32_le(std.f32.to_bits(z))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_audio_pkt(sid: u32, cid: u32, seq: u32, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32 + payload.len())
+    b.push_byte(PROTO_MAGIC_0)
+    b.push_byte(PROTO_MAGIC_1)
+    b.push_byte(PROTO_MAGIC_2)
+    b.push_byte(PROTO_MAGIC_3)
+    b.push_byte(MSG_AUDIO_UP)
+    b.push_byte(0)
+    b.push_u32_le(sid)
+    b.push_u32_le(cid)
+    b.push_u32_le(seq)
+    b.push_byte(CODEC_IMA_ADPCM)
+    b.push_u16_le(24000)
+    b.push_u16_le(480)
+    b.push_u16_le(payload.len().to_u16())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_masked_ws_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let n = payload.len()
+    let b = std.bytes.Bytes.with_capacity(n + 14)
+    b.push_byte(128u8 | (opcode & 15u8))
+    if n < 126 {
+        b.push_byte(128u8 | n.to_u8())
+    } else {
+        b.push_byte(128u8 | 126u8)
+        b.push_u16_be(n.to_u16())
+    }
+    let m0: u8 = 55
+    let m1: u8 = 19
+    let m2: u8 = 162
+    let m3: u8 = 91
+    b.push_byte(m0)
+    b.push_byte(m1)
+    b.push_byte(m2)
+    b.push_byte(m3)
+    for i in 0..n {
+        let m = match i & 3 {
+            0 => m0
+            1 => m1
+            2 => m2
+            _ => m3
+        }
+        b.push_byte(payload[i] ^ m)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "token mint and verify" {
+    let secret = "super-secret-key"
+    let tok = mint_token(secret, "player-1", "arena:*", 2000, PERM_ALL)
+    let claims = verify_token(secret, tok, "player-1", 1500, false) catch { _ => { assert false; return } }
+    assert claims.user_id == "player-1"
+    assert claims.channel_pattern == "arena:*"
+    assert channel_allowed(claims.channel_pattern, "arena:proximity")
+    assert !channel_allowed(claims.channel_pattern, "lobby:main")
+
+    // Expired token fails
+    let exp_res = try verify_token(secret, tok, "player-1", 2500, false)
+    assert exp_res.is_err()
+
+    // Wrong user fails
+    let user_res = try verify_token(secret, tok, "player-2", 1500, false)
+    assert user_res.is_err()
+
+    // Wrong secret fails
+    let sig_res = try verify_token("wrong-secret", tok, "player-1", 1500, false)
+    assert sig_res.is_err()
+}
+
+test "rfc6455 websocket accept key and masked framing" {
+    // Official RFC 6455 Section 1.3 test vector.
+    let accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let sample = std.bytes.of_str("ZV01-hello-voice")
+    let frame = make_masked_ws_frame(WS_OP_BINARY, sample)
+    let .Some((ev, next)) = try_decode_ws_frame(frame, 0) else {
+        assert false
+        return
+    }
+    assert next == frame.len()
+    match ev {
+        WsFrameEvent.Binary { payload } => assert payload == sample
+        _ => assert false
+    }
+}
+
+test "router positional culling and multi-channel routing" {
+    let secret = "dev-key"
+    let router = VoiceRouter.new(default_router_config(secret))
+    let ep_a = ClientEndpoint.Ws { conn_id: 1 }
+    let ep_b = ClientEndpoint.Ws { conn_id: 2 }
+    let ep_c = ClientEndpoint.Ws { conn_id: 3 }
+
+    let r_a = router.handle_packet(ep_a, make_hello_pkt(secret, "alice", "Alice"), 100, 1000)
+    let r_b = router.handle_packet(ep_b, make_hello_pkt(secret, "bob", "Bob"), 100, 1000)
+    let r_c = router.handle_packet(ep_c, make_hello_pkt(secret, "carol", "Carol"), 100, 1000)
+    assert r_a.len() == 1 && r_b.len() == 1 && r_c.len() == 1
+    let sid_a = std.bytes.load_u32_le(r_a[0].payload, 6)
+    let sid_b = std.bytes.load_u32_le(r_b[0].payload, 6)
+    let sid_c = std.bytes.load_u32_le(r_c[0].payload, 6)
+
+    // All three join a 3D proximity channel with max_distance = 10 m.
+    let j_a = router.handle_packet(ep_a, make_join_pkt(sid_a, ChannelKind.Positional, 10.0, "world"), 110, 1000)
+    let cid_world = std.bytes.load_u32_le(j_a[0].payload, 6)
+    let _ = router.handle_packet(ep_b, make_join_pkt(sid_b, ChannelKind.Positional, 10.0, "world"), 110, 1000)
+    let _ = router.handle_packet(ep_c, make_join_pkt(sid_c, ChannelKind.Positional, 10.0, "world"), 110, 1000)
+
+    // Alice at (0,0,0), Bob at (5,0,0) (in range), Carol at (25,0,0) (out of range).
+    let _ = router.handle_packet(ep_a, make_pos_pkt(sid_a, 0.0, 0.0, 0.0), 120, 1000)
+    let _ = router.handle_packet(ep_b, make_pos_pkt(sid_b, 5.0, 0.0, 0.0), 120, 1000)
+    let _ = router.handle_packet(ep_c, make_pos_pkt(sid_c, 25.0, 0.0, 0.0), 120, 1000)
+
+    // Valid IMA-ADPCM 480-sample frame: 4 + 240 = 244 bytes.
+    let adpcm = Vec.filled<u8>(244, 0)
+    let fwd = router.handle_packet(ep_a, make_audio_pkt(sid_a, cid_world, 1, adpcm), 130, 1000)
+    // Only Bob receives it; Carol is culled by distance.
+    assert fwd.len() == 1
+    assert fwd[0].endpoint == ep_b
+    assert fwd[0].payload[4] == MSG_AUDIO_DOWN
+    let stats = router.stats()
+    assert stats.audio_packets_forwarded == 1
+    assert stats.audio_packets_culled_distance == 1
+
+    // Alice and Carol also join a 2D Radio channel: Carol hears Alice on Radio regardless of distance.
+    let j_rad = router.handle_packet(ep_a, make_join_pkt(sid_a, ChannelKind.Radio, 0.0, "squad-radio"), 140, 1000)
+    let cid_rad = std.bytes.load_u32_le(j_rad[0].payload, 6)
+    let _ = router.handle_packet(ep_c, make_join_pkt(sid_c, ChannelKind.Radio, 0.0, "squad-radio"), 140, 1000)
+    let fwd_rad = router.handle_packet(ep_a, make_audio_pkt(sid_a, cid_rad, 2, adpcm), 150, 1000)
+    assert fwd_rad.len() == 1
+    assert fwd_rad[0].endpoint == ep_c
+}
+
+test "live udp and websocket clients bridge audio through VoiceServer" {
+    provide { std.sys.Host } {
+        let secret = "loopback-secret"
+        let scfg = ServerConfig {
+            bind_ip: "127.0.0.1",
+            udp_port: 0,
+            ws_port: 0,
+            router: default_router_config(secret),
+        }
+        let srv = VoiceServer.start(move scfg) catch { _ => { assert false; return } }
+        defer srv.close()
+
+        let udp_srv_addr = std.sys.SocketAddr.localhost(srv.udp_port)
+        let ws_srv_addr = std.sys.SocketAddr.localhost(srv.ws_port)
+
+        // Client 1: real UDP socket.
+        let c1_fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0)) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move c1_fd)
+        let _ = try std.sys.Net.set_nonblocking(c1_fd, true)
+
+        // Client 2: real TCP WebSocket client.
+        let c2_fd = std.sys.Net.connect(ws_srv_addr, .None) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move c2_fd)
+        let _ = try std.sys.Net.set_nonblocking(c2_fd, true)
+
+        let req = "GET /voice HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let _ = try std.sys.Net.send(c2_fd, std.bytes.of_str(req))
+
+        // Pump server until WS upgrade response arrives.
+        let ws_rx = std.bytes.Bytes.with_capacity(2048)
+        for step in 0..5000 {
+            let _ = srv.poll_once(step, 1000)
+            let _ = try std.sys.Net.recv_upto(c2_fd, mut ws_rx, 2048)
+            if ws_rx.len() > 20 {
+                break
+            }
+        }
+        let resp_str = std.text.from_utf8_slice(ws_rx.view_of()) catch { std.Malformed { .. } => { assert false; return } }
+        assert resp_str.contains("101 Switching Protocols")
+        ws_rx.clear()
+
+        // Client 1 (UDP) says HELLO and Client 2 (WS) says HELLO.
+        let _ = try std.sys.Net.send_to(c1_fd, udp_srv_addr, make_hello_pkt(secret, "udp-user", "UDP"))
+        let _ = try std.sys.Net.send(c2_fd, make_masked_ws_frame(WS_OP_BINARY, make_hello_pkt(secret, "ws-user", "Web")))
+
+        let udp_rx = std.bytes.Bytes.with_capacity(2048)
+        let sid1: u32 = 0
+        let sid2: u32 = 0
+        for step in 0..5000 {
+            let _ = srv.poll_once(300 + step, 1000)
+            udp_rx.clear()
+            let got1 = try std.sys.Net.recv_from(c1_fd, mut udp_rx, 2048)
+            if got1.is_ok() && udp_rx.len() >= 10 && udp_rx.view_of()[4] == MSG_WELCOME {
+                sid1 = std.bytes.load_u32_le(udp_rx.view_of(), 6)
+            }
+            let _ = try std.sys.Net.recv_upto(c2_fd, mut ws_rx, 2048)
+            if ws_rx.len() > 0 {
+                if try_decode_ws_frame(ws_rx.view_of(), 0) is .Some((WsFrameEvent.Binary { payload }, next)) {
+                    if payload.len() >= 10 && payload[4] == MSG_WELCOME {
+                        sid2 = std.bytes.load_u32_le(payload, 6)
+                    }
+                    let tail = ws_rx.view_of()[next..ws_rx.len()].to_vec()
+                    ws_rx.clear()
+                    ws_rx.push_bytes(tail)
+                }
+            }
+            if sid1 != 0 && sid2 != 0 {
+                break
+            }
+        }
+        assert sid1 != 0 && sid2 != 0
+
+        // Both join "cross-channel".
+        let _ = try std.sys.Net.send_to(c1_fd, udp_srv_addr, make_join_pkt(sid1, ChannelKind.Global, 0.0, "cross-channel"))
+        let _ = try std.sys.Net.send(c2_fd, make_masked_ws_frame(WS_OP_BINARY, make_join_pkt(sid2, ChannelKind.Global, 0.0, "cross-channel")))
+
+        let cid: u32 = 0
+        for step in 0..5000 {
+            let _ = srv.poll_once(800 + step, 1000)
+            udp_rx.clear()
+            let got = try std.sys.Net.recv_from(c1_fd, mut udp_rx, 2048)
+            if got.is_ok() && udp_rx.len() >= 10 && udp_rx.view_of()[4] == MSG_CHANNEL_JOINED {
+                cid = std.bytes.load_u32_le(udp_rx.view_of(), 6)
+            }
+            let _ = try std.sys.Net.recv_upto(c2_fd, mut ws_rx, 2048)
+            if cid != 0 && srv.router.stats().active_channels == 1 && srv.router.stats().active_sessions == 2 {
+                let _ = srv.poll_once(900 + step, 1000)
+                break
+            }
+        }
+        assert cid != 0
+        ws_rx.clear()
+
+        // Client 1 (UDP) sends voice frame -> Client 2 (WebSocket) must receive MSG_AUDIO_DOWN!
+        let adpcm = Vec.filled<u8>(244, 42)
+        let _ = try std.sys.Net.send_to(c1_fd, udp_srv_addr, make_audio_pkt(sid1, cid, 77, adpcm))
+        let received_audio = false
+        for step in 0..5000 {
+            let _ = srv.poll_once(1400 + step, 1000)
+            let _ = try std.sys.Net.recv_upto(c2_fd, mut ws_rx, 4096)
+            if ws_rx.len() > 0 {
+                let off: u64 = 0
+                let snap = ws_rx.view_of().to_vec()
+                loop () {
+                    let .Some((ev, nxt)) = try_decode_ws_frame(snap, off) else { break }
+                    off = nxt
+                    if ev is WsFrameEvent.Binary { payload } {
+                        if payload.len() >= 18 && payload[4] == MSG_AUDIO_DOWN {
+                            let sender = std.bytes.load_u32_le(payload, 10)
+                            let seq = std.bytes.load_u32_le(payload, 14)
+                            if sender == sid1 && seq == 77 {
+                                received_audio = true
+                            }
+                        }
+                    }
+                }
+                if off > 0 {
+                    ws_rx.clear()
+                    if off < snap.len() {
+                        ws_rx.push_bytes(snap[off..snap.len()])
+                    }
+                }
+            }
+            if received_audio {
+                break
+            }
+        }
+        assert received_audio
+    }
+}
