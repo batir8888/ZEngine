@@ -1,0 +1,47 @@
+services:
+  voice:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    environment:
+      ZENGINE_VOICE_SECRET: ${ZENGINE_VOICE_SECRET:?Set ZENGINE_VOICE_SECRET in .env}
+    command:
+      - --bind
+      - 0.0.0.0
+      - --udp-port
+      - "7878"
+      - --ws-port
+      - "7879"
+      - --require-tokens
+      - --require-udp-encryption
+      - --timeout-ms
+      - "15000"
+      - --max-distance
+      - "35"
+    ports:
+      # Native Windows/Linux players connect directly over encrypted UDP (X25519 + AES-256-GCM).
+      - "7878:7878/udp"
+    expose:
+      # WebSocket + /health stay behind Caddy TLS reverse proxy (not exposed directly on public TCP).
+      - "7879"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      voice:
+        condition: service_healthy
+    environment:
+      VOICE_DOMAIN: ${VOICE_DOMAIN:?Set VOICE_DOMAIN in .env (e.g. voice.example.com)}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -14,6 +14,7 @@ pub struct Outgoing {
 pub struct RouterConfig {
     pub secret: str,
     pub allow_raw_secret: bool,
+    pub require_udp_encryption: bool,
     pub timeout_ms: u64,
     pub heartbeat_ms: u16,
     pub default_max_distance: f32,
@@ -24,6 +25,7 @@ pub fn default_router_config(secret: str) -> RouterConfig {
     RouterConfig {
         secret: secret.clone(),
         allow_raw_secret: true,
+        require_udp_encryption: false,
         timeout_ms: 15000,
         heartbeat_ms: 3000,
         default_max_distance: 35.0,
@@ -34,10 +36,12 @@ pub fn default_router_config(secret: str) -> RouterConfig {
 @derive(Copy)
 pub struct RouterStats {
     pub active_sessions: u64,
+    pub encrypted_sessions: u64,
     pub active_channels: u64,
     pub audio_packets_in: u64,
     pub audio_packets_forwarded: u64,
     pub audio_packets_culled_distance: u64,
+    pub crypto_packets_rejected: u64,
     pub bytes_forwarded: u64,
 }
 
@@ -47,6 +51,7 @@ priv struct Session {
     pub display_name: str,
     pub endpoint: ClientEndpoint,
     pub claims: AuthClaims,
+    pub crypto: Option<CryptoSession>,
     pub pos_x: f32,
     pub pos_y: f32,
     pub pos_z: f32,
@@ -66,8 +71,8 @@ priv struct Channel {
     pub members: Vec<u32>,
 }
 
-/// Core Vivox-style SFU router: manages sessions, multi-channel membership,
-/// 3D proximity distance culling, permissions and presence notifications.
+/// Core Vivox-style SFU router: manages sessions, optional X25519+AES-256-GCM UDP encryption,
+/// multi-channel membership, 3D proximity distance culling, permissions and presence notifications.
 pub struct VoiceRouter {
     priv config: RouterConfig,
     priv next_session_id: u32,
@@ -78,6 +83,7 @@ pub struct VoiceRouter {
     priv audio_packets_in: u64,
     priv audio_packets_forwarded: u64,
     priv audio_packets_culled_distance: u64,
+    priv crypto_packets_rejected: u64,
     priv bytes_forwarded: u64,
 }
 
@@ -92,24 +98,36 @@ pub fn VoiceRouter.new(move config: RouterConfig) -> VoiceRouter {
         audio_packets_in: 0,
         audio_packets_forwarded: 0,
         audio_packets_culled_distance: 0,
+        crypto_packets_rejected: 0,
         bytes_forwarded: 0,
     }
 }
 
 pub fn VoiceRouter.stats(r: VoiceRouter) -> RouterStats {
+    let enc_count: u64 = 0
+    let keys = r.sessions.keys_view()
+    for i in 0..keys.len() {
+        if r.sessions.get_view(keys[i]) is .Some(s) {
+            if s.crypto.is_some() {
+                enc_count += 1
+            }
+        }
+    }
     RouterStats {
         active_sessions: r.sessions.len(),
+        encrypted_sessions: enc_count,
         active_channels: r.channels.len(),
         audio_packets_in: r.audio_packets_in,
         audio_packets_forwarded: r.audio_packets_forwarded,
         audio_packets_culled_distance: r.audio_packets_culled_distance,
+        crypto_packets_rejected: r.crypto_packets_rejected,
         bytes_forwarded: r.bytes_forwarded,
     }
 }
 
 pub fn VoiceRouter.stats_json(r: VoiceRouter) -> str {
     let s = r.stats()
-    "{\"status\":\"ok\",\"sessions\":${s.active_sessions},\"channels\":${s.active_channels},\"audioIn\":${s.audio_packets_in},\"audioForwarded\":${s.audio_packets_forwarded},\"audioCulledDistance\":${s.audio_packets_culled_distance},\"bytesForwarded\":${s.bytes_forwarded}}"
+    "{\"status\":\"ok\",\"sessions\":${s.active_sessions},\"encryptedSessions\":${s.encrypted_sessions},\"channels\":${s.active_channels},\"audioIn\":${s.audio_packets_in},\"audioForwarded\":${s.audio_packets_forwarded},\"audioCulledDistance\":${s.audio_packets_culled_distance},\"cryptoRejected\":${s.crypto_packets_rejected},\"bytesForwarded\":${s.bytes_forwarded}}"
 }
 
 pub fn VoiceRouter.handle_packet(
@@ -118,41 +136,136 @@ pub fn VoiceRouter.handle_packet(
     data: [u8],
     now_ms: u64,
     now_unix_s: u64,
-) -> Vec<Outgoing> {
+) -> Vec<Outgoing> needs { std.sys.Random } {
     let out: Vec<Outgoing> = []
+    if peek_encrypted_header(data) is .Some((dir, sid, _)) {
+        if dir != DIR_C2S {
+            r.crypto_packets_rejected += 1
+            return out
+        }
+        let .Some(sess) = r.sessions.remove(sid) else {
+            r.crypto_packets_rejected += 1
+            return out
+        }
+        if sess.endpoint != endpoint {
+            r.sessions.insert(sid, move sess)
+            r.crypto_packets_rejected += 1
+            return out
+        }
+        let .Some(cs) = sess.crypto else {
+            r.sessions.insert(sid, move sess)
+            r.crypto_packets_rejected += 1
+            return out
+        }
+        let plain = open_packet(cs.c2s_key, DIR_C2S, sid, data, mut cs.rx_max, mut cs.rx_window) catch {
+            CryptoError.BadFormat => {
+                sess.crypto = .Some(cs)
+                r.sessions.insert(sid, move sess)
+                r.crypto_packets_rejected += 1
+                return out
+            }
+            CryptoError.Replay => {
+                sess.crypto = .Some(cs)
+                r.sessions.insert(sid, move sess)
+                r.crypto_packets_rejected += 1
+                return out
+            }
+            CryptoError.BadAuth => {
+                sess.crypto = .Some(cs)
+                r.sessions.insert(sid, move sess)
+                r.crypto_packets_rejected += 1
+                return out
+            }
+            CryptoError.KeyExchangeFailed => {
+                sess.crypto = .Some(cs)
+                r.sessions.insert(sid, move sess)
+                r.crypto_packets_rejected += 1
+                return out
+            }
+        }
+        sess.crypto = .Some(cs)
+        r.sessions.insert(sid, move sess)
+        r.dispatch_plaintext(endpoint, plain, true, now_ms, now_unix_s, mut out)
+        return out
+    }
+    r.dispatch_plaintext(endpoint, data, false, now_ms, now_unix_s, mut out)
+    out
+}
+
+priv fn VoiceRouter.dispatch_plaintext(
+    mut r: VoiceRouter,
+    endpoint: ClientEndpoint,
+    data: [u8],
+    came_encrypted: bool,
+    now_ms: u64,
+    now_unix_s: u64,
+    mut out: Vec<Outgoing>,
+) needs { std.sys.Random } {
     let msg = decode_client_msg(data) catch {
         ProtoError.TooShort => {
             out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_BAD_PACKET, "packet too short") })
-            return out
+            return
         }
         ProtoError.BadMagic => {
             out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_BAD_PACKET, "bad protocol magic") })
-            return out
+            return
         }
         ProtoError.UnknownType => {
             out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_BAD_PACKET, "unknown message type") })
-            return out
+            return
         }
         ProtoError.InvalidUtf8 => {
             out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_BAD_PACKET, "invalid utf8") })
-            return out
+            return
         }
         ProtoError.InvalidValue => {
             out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_BAD_PACKET, "invalid field value") })
-            return out
+            return
         }
     }
     match msg {
         ClientMsg.Hello { msg: h } => r.on_hello(endpoint, h, now_ms, now_unix_s, mut out)
-        ClientMsg.Heartbeat { msg: hb } => r.on_heartbeat(endpoint, hb, now_ms, mut out)
-        ClientMsg.JoinChannel { msg: j } => r.on_join_channel(endpoint, j, now_ms, mut out)
-        ClientMsg.LeaveChannel { msg: l } => r.on_leave_channel(endpoint, l, now_ms, mut out)
-        ClientMsg.PosUpdate { msg: p } => r.on_pos_update(endpoint, p, now_ms, mut out)
-        ClientMsg.AudioUp { msg: a } => r.on_audio_up(endpoint, a, now_ms, mut out)
-        ClientMsg.Goodbye { session_id: sid } => r.disconnect_session(sid, mut out)
-        ClientMsg.SetMute { msg: m } => r.on_set_mute(endpoint, m, now_ms, mut out)
+        ClientMsg.Heartbeat { msg: hb } => r.on_heartbeat(endpoint, hb, came_encrypted, now_ms, mut out)
+        ClientMsg.JoinChannel { msg: j } => r.on_join_channel(endpoint, j, came_encrypted, now_ms, mut out)
+        ClientMsg.LeaveChannel { msg: l } => r.on_leave_channel(endpoint, l, came_encrypted, now_ms, mut out)
+        ClientMsg.PosUpdate { msg: p } => r.on_pos_update(endpoint, p, came_encrypted, now_ms, mut out)
+        ClientMsg.AudioUp { msg: a } => r.on_audio_up(endpoint, a, came_encrypted, now_ms, mut out)
+        ClientMsg.Goodbye { session_id: sid } => {
+            let .Some(sess) = r.require_session(sid, endpoint, came_encrypted, now_ms, mut out) else { return }
+            r.sessions.insert(sess.id, move sess)
+            r.disconnect_session(sid, mut out)
+        }
+        ClientMsg.SetMute { msg: m } => r.on_set_mute(endpoint, m, came_encrypted, now_ms, mut out)
     }
-    out
+}
+
+/// Seals `payload` with AES-256-GCM if session `sid` has an active crypto state, then appends to `out`.
+priv fn VoiceRouter.emit_to_session(
+    mut r: VoiceRouter,
+    sid: u32,
+    payload: Vec<u8>,
+    mut out: Vec<Outgoing>,
+) {
+    let .Some(sess) = r.sessions.remove(sid) else { return }
+    let ep = sess.endpoint
+    if sess.crypto is .Some(cs) {
+        let next_cs = cs
+        let ctr = next_cs.tx_counter
+        next_cs.tx_counter += 1
+        let key = next_cs.s2c_key
+        sess.crypto = .Some(next_cs)
+        r.sessions.insert(sid, move sess)
+        let sealed = seal_packet(key, DIR_S2C, sid, ctr, payload) catch {
+            CryptoError.BadFormat => return
+            CryptoError.Replay => return
+            CryptoError.BadAuth => return
+            CryptoError.KeyExchangeFailed => return
+        }
+        out.push(Outgoing { endpoint: ep, payload: sealed })
+    } else {
+        r.sessions.insert(sid, move sess)
+        out.push(Outgoing { endpoint: ep, payload: payload.clone() })
+    }
 }
 
 pub fn VoiceRouter.disconnect_endpoint(mut r: VoiceRouter, endpoint: ClientEndpoint) -> Vec<Outgoing> {
@@ -199,7 +312,14 @@ priv fn VoiceRouter.on_hello(
     now_ms: u64,
     now_unix_s: u64,
     mut out: Vec<Outgoing>,
-) {
+) needs { std.sys.Random } {
+    if r.config.require_udp_encryption && h.client_pub.is_none() {
+        if endpoint is ClientEndpoint.Udp { .. } {
+            out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_UNAUTHORIZED, "udp encryption required") })
+            return
+        }
+    }
+
     let claims = verify_token(
         r.config.secret,
         h.token,
@@ -243,12 +363,42 @@ priv fn VoiceRouter.on_hello(
     let sid = r.next_session_id
     r.next_session_id += 1
     let name = if h.display_name.is_empty() { h.user_id.clone() } else { h.display_name.clone() }
+    let srv_time = (now_ms & 4294967295u64).to_u32()
+
+    let crypto_state: Option<CryptoSession> = .None
+    let welcome: Vec<u8> = []
+    if h.client_pub is .Some(cpub) {
+        let (cs, spub, mac) = accept_key_exchange(h.token, sid, cpub) catch {
+            CryptoError.BadFormat => {
+                out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_UNAUTHORIZED, "key exchange failed") })
+                return
+            }
+            CryptoError.Replay => {
+                out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_UNAUTHORIZED, "key exchange failed") })
+                return
+            }
+            CryptoError.BadAuth => {
+                out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_UNAUTHORIZED, "key exchange failed") })
+                return
+            }
+            CryptoError.KeyExchangeFailed => {
+                out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_UNAUTHORIZED, "key exchange failed") })
+                return
+            }
+        }
+        crypto_state = .Some(cs)
+        welcome = encode_welcome_encrypted(sid, r.config.heartbeat_ms, srv_time, spub, mac)
+    } else {
+        welcome = encode_welcome(sid, r.config.heartbeat_ms, srv_time)
+    }
+
     let sess = Session {
         id: sid,
         user_id: h.user_id.clone(),
         display_name: name,
         endpoint: endpoint,
         claims: claims,
+        crypto: crypto_state,
         pos_x: 0.0,
         pos_y: 0.0,
         pos_z: 0.0,
@@ -260,7 +410,6 @@ priv fn VoiceRouter.on_hello(
         rate_count: 0,
     }
     r.sessions.insert(sid, move sess)
-    let welcome = encode_welcome(sid, r.config.heartbeat_ms, (now_ms & 4294967295u64).to_u32())
     out.push(Outgoing { endpoint: endpoint, payload: welcome })
 }
 
@@ -268,6 +417,7 @@ priv fn VoiceRouter.require_session(
     mut r: VoiceRouter,
     session_id: u32,
     endpoint: ClientEndpoint,
+    came_encrypted: bool,
     now_ms: u64,
     mut out: Vec<Outgoing>,
 ) -> Option<Session> {
@@ -280,6 +430,12 @@ priv fn VoiceRouter.require_session(
         out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_UNAUTHORIZED, "endpoint mismatch") })
         return .None
     }
+    if sess.crypto.is_some() && !came_encrypted {
+        // Anti-downgrade: once a session negotiated AES-256-GCM, reject unencrypted datagrams.
+        r.sessions.insert(session_id, move sess)
+        r.crypto_packets_rejected += 1
+        return .None
+    }
     sess.last_seen_ms = now_ms
     .Some(sess)
 }
@@ -288,23 +444,26 @@ priv fn VoiceRouter.on_heartbeat(
     mut r: VoiceRouter,
     endpoint: ClientEndpoint,
     hb: HeartbeatMsg,
+    came_encrypted: bool,
     now_ms: u64,
     mut out: Vec<Outgoing>,
 ) {
-    let .Some(sess) = r.require_session(hb.session_id, endpoint, now_ms, mut out) else { return }
-    r.sessions.insert(sess.id, move sess)
+    let .Some(sess) = r.require_session(hb.session_id, endpoint, came_encrypted, now_ms, mut out) else { return }
+    let sid = sess.id
+    r.sessions.insert(sid, move sess)
     let pong = encode_pong(hb.client_time_ms, (now_ms & 4294967295u64).to_u32())
-    out.push(Outgoing { endpoint: endpoint, payload: pong })
+    r.emit_to_session(sid, pong, mut out)
 }
 
 priv fn VoiceRouter.on_pos_update(
     mut r: VoiceRouter,
     endpoint: ClientEndpoint,
     p: PosUpdateMsg,
+    came_encrypted: bool,
     now_ms: u64,
     mut out: Vec<Outgoing>,
 ) {
-    let .Some(sess) = r.require_session(p.session_id, endpoint, now_ms, mut out) else { return }
+    let .Some(sess) = r.require_session(p.session_id, endpoint, came_encrypted, now_ms, mut out) else { return }
     sess.pos_x = p.x
     sess.pos_y = p.y
     sess.pos_z = p.z
@@ -316,13 +475,15 @@ priv fn VoiceRouter.on_join_channel(
     mut r: VoiceRouter,
     endpoint: ClientEndpoint,
     j: JoinChannelMsg,
+    came_encrypted: bool,
     now_ms: u64,
     mut out: Vec<Outgoing>,
 ) {
-    let .Some(sess) = r.require_session(j.session_id, endpoint, now_ms, mut out) else { return }
+    let .Some(sess) = r.require_session(j.session_id, endpoint, came_encrypted, now_ms, mut out) else { return }
+    let sid = sess.id
     if (sess.claims.perms & PERM_JOIN) == 0 || !channel_allowed(sess.claims.channel_pattern, j.channel_name) {
-        r.sessions.insert(sess.id, move sess)
-        out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_CHANNEL_FORBIDDEN, "channel forbidden") })
+        r.sessions.insert(sid, move sess)
+        r.emit_to_session(sid, encode_error(ERR_CHANNEL_FORBIDDEN, "channel forbidden"), mut out)
         return
     }
 
@@ -345,24 +506,24 @@ priv fn VoiceRouter.on_join_channel(
     }
 
     let .Some(ch) = r.channels.remove(cid) else {
-        r.sessions.insert(sess.id, move sess)
+        r.sessions.insert(sid, move sess)
         return
     }
 
-    let already_in = ch.members.contains(sess.id)
+    let already_in = ch.members.contains(sid)
     if !already_in {
-        ch.members.push(sess.id)
+        ch.members.push(sid)
     }
     if !sess.channels.contains(cid) {
         sess.channels.push(cid)
     }
 
-    let my_sid = sess.id
     let my_uid = sess.user_id.clone()
     let my_name = sess.display_name.clone()
-    r.sessions.insert(my_sid, move sess)
+    r.sessions.insert(sid, move sess)
 
     let roster: Vec<ParticipantInfo> = []
+    let notify_peers: Vec<u32> = []
     for i in 0..ch.members.len() {
         let pid = ch.members[i]
         if r.sessions.get_view(pid) is .Some(ps) {
@@ -371,25 +532,30 @@ priv fn VoiceRouter.on_join_channel(
                 user_id: ps.user_id.clone(),
                 display_name: ps.display_name.clone(),
             })
-            if !already_in && pid != my_sid {
-                let ev = encode_participant_event(cid, EVENT_JOINED, my_sid, my_uid, my_name)
-                out.push(Outgoing { endpoint: ps.endpoint, payload: ev })
+            if !already_in && pid != sid {
+                notify_peers.push(pid)
             }
         }
     }
     let joined_pkt = encode_channel_joined(ch.id, ch.kind, ch.max_distance, ch.name, roster)
-    out.push(Outgoing { endpoint: endpoint, payload: joined_pkt })
     r.channels.insert(cid, move ch)
+
+    for i in 0..notify_peers.len() {
+        let ev = encode_participant_event(cid, EVENT_JOINED, sid, my_uid, my_name)
+        r.emit_to_session(notify_peers[i], ev, mut out)
+    }
+    r.emit_to_session(sid, joined_pkt, mut out)
 }
 
 priv fn VoiceRouter.on_leave_channel(
     mut r: VoiceRouter,
     endpoint: ClientEndpoint,
     l: LeaveChannelMsg,
+    came_encrypted: bool,
     now_ms: u64,
     mut out: Vec<Outgoing>,
 ) {
-    let .Some(sess) = r.require_session(l.session_id, endpoint, now_ms, mut out) else { return }
+    let .Some(sess) = r.require_session(l.session_id, endpoint, came_encrypted, now_ms, mut out) else { return }
     let sid = sess.id
     let uid = sess.user_id.clone()
     let name = sess.display_name.clone()
@@ -403,17 +569,18 @@ priv fn VoiceRouter.on_leave_channel(
     sess.muted_channels.remove(l.channel_id)
     r.sessions.insert(sid, move sess)
     r.remove_member_from_channel(l.channel_id, sid, uid, name, mut out)
-    out.push(Outgoing { endpoint: endpoint, payload: encode_channel_left(l.channel_id) })
+    r.emit_to_session(sid, encode_channel_left(l.channel_id), mut out)
 }
 
 priv fn VoiceRouter.on_set_mute(
     mut r: VoiceRouter,
     endpoint: ClientEndpoint,
     m: SetMuteMsg,
+    came_encrypted: bool,
     now_ms: u64,
     mut out: Vec<Outgoing>,
 ) {
-    let .Some(sess) = r.require_session(m.session_id, endpoint, now_ms, mut out) else { return }
+    let .Some(sess) = r.require_session(m.session_id, endpoint, came_encrypted, now_ms, mut out) else { return }
     let sid = sess.id
     let uid = sess.user_id.clone()
     let name = sess.display_name.clone()
@@ -424,18 +591,17 @@ priv fn VoiceRouter.on_set_mute(
     }
     r.sessions.insert(sid, move sess)
     let ev_kind = if m.muted { EVENT_MUTED } else { EVENT_UNMUTED }
+    let notify_peers: Vec<u32> = []
     if r.channels.get_view(m.channel_id) is .Some(ch) {
         for i in 0..ch.members.len() {
-            let pid = ch.members[i]
-            if pid != sid {
-                if r.sessions.get_view(pid) is .Some(ps) {
-                    out.push(Outgoing {
-                        endpoint: ps.endpoint,
-                        payload: encode_participant_event(m.channel_id, ev_kind, sid, uid, name),
-                    })
-                }
+            if ch.members[i] != sid {
+                notify_peers.push(ch.members[i])
             }
         }
+    }
+    for i in 0..notify_peers.len() {
+        let ev = encode_participant_event(m.channel_id, ev_kind, sid, uid, name)
+        r.emit_to_session(notify_peers[i], ev, mut out)
     }
 }
 
@@ -443,21 +609,23 @@ priv fn VoiceRouter.on_audio_up(
     mut r: VoiceRouter,
     endpoint: ClientEndpoint,
     a: AudioUpMsg,
+    came_encrypted: bool,
     now_ms: u64,
     mut out: Vec<Outgoing>,
 ) {
-    let .Some(sess) = r.require_session(a.session_id, endpoint, now_ms, mut out) else { return }
+    let .Some(sess) = r.require_session(a.session_id, endpoint, came_encrypted, now_ms, mut out) else { return }
+    let sid = sess.id
     if (sess.claims.perms & PERM_SPEAK) == 0 {
-        r.sessions.insert(sess.id, move sess)
+        r.sessions.insert(sid, move sess)
         return
     }
     if !sess.channels.contains(a.channel_id) || sess.muted_channels.contains(a.channel_id) {
-        r.sessions.insert(sess.id, move sess)
+        r.sessions.insert(sid, move sess)
         return
     }
     if !validate_audio_frame(a.codec_id, a.sample_rate, a.frame_samples, a.payload.len()) {
-        r.sessions.insert(sess.id, move sess)
-        out.push(Outgoing { endpoint: endpoint, payload: encode_error(ERR_BAD_PACKET, "invalid audio frame") })
+        r.sessions.insert(sid, move sess)
+        r.emit_to_session(sid, encode_error(ERR_BAD_PACKET, "invalid audio frame"), mut out)
         return
     }
     if now_ms >= sess.rate_window_ms + 1000 {
@@ -466,11 +634,10 @@ priv fn VoiceRouter.on_audio_up(
     }
     sess.rate_count += 1
     if sess.rate_count > r.config.max_packets_per_sec {
-        r.sessions.insert(sess.id, move sess)
+        r.sessions.insert(sid, move sess)
         return
     }
 
-    let sid = sess.id
     let sx = sess.pos_x
     let sy = sess.pos_y
     let sz = sess.pos_z
@@ -478,9 +645,34 @@ priv fn VoiceRouter.on_audio_up(
     r.sessions.insert(sid, move sess)
     r.audio_packets_in += 1
 
-    let .Some(ch) = r.channels.get_view(a.channel_id) else { return }
-    let is_pos = ch.kind == ChannelKind.Positional
-    let max_d2 = ch.max_distance * ch.max_distance
+    let recipients: Vec<u32> = []
+    if r.channels.get_view(a.channel_id) is .Some(ch) {
+        let is_pos = ch.kind == ChannelKind.Positional
+        let max_d2 = ch.max_distance * ch.max_distance
+        for i in 0..ch.members.len() {
+            let pid = ch.members[i]
+            if pid == sid {
+                continue
+            }
+            if r.sessions.get_view(pid) is .Some(peer) {
+                if is_pos && s_has_pos && peer.has_pos {
+                    let dx = sx - peer.pos_x
+                    let dy = sy - peer.pos_y
+                    let dz = sz - peer.pos_z
+                    let d2 = dx * dx + dy * dy + dz * dz
+                    if d2 > max_d2 {
+                        r.audio_packets_culled_distance += 1
+                        continue
+                    }
+                }
+                recipients.push(pid)
+            }
+        }
+    }
+    if recipients.is_empty() {
+        return
+    }
+
     let fwd_packet = encode_audio_down(
         a.channel_id,
         sid,
@@ -495,26 +687,10 @@ priv fn VoiceRouter.on_audio_up(
         a.payload,
     )
     let pkt_bytes = fwd_packet.len()
-    for i in 0..ch.members.len() {
-        let pid = ch.members[i]
-        if pid == sid {
-            continue
-        }
-        if r.sessions.get_view(pid) is .Some(peer) {
-            if is_pos && s_has_pos && peer.has_pos {
-                let dx = sx - peer.pos_x
-                let dy = sy - peer.pos_y
-                let dz = sz - peer.pos_z
-                let d2 = dx * dx + dy * dy + dz * dz
-                if d2 > max_d2 {
-                    r.audio_packets_culled_distance += 1
-                    continue
-                }
-            }
-            r.audio_packets_forwarded += 1
-            r.bytes_forwarded += pkt_bytes
-            out.push(Outgoing { endpoint: peer.endpoint, payload: fwd_packet.clone() })
-        }
+    for i in 0..recipients.len() {
+        r.audio_packets_forwarded += 1
+        r.bytes_forwarded += pkt_bytes
+        r.emit_to_session(recipients[i], fwd_packet, mut out)
     }
 }
 
@@ -542,18 +718,14 @@ priv fn VoiceRouter.remove_member_from_channel(
         }
     }
     ch.members = kept
-    for i in 0..ch.members.len() {
-        let pid = ch.members[i]
-        if r.sessions.get_view(pid) is .Some(ps) {
-            out.push(Outgoing {
-                endpoint: ps.endpoint,
-                payload: encode_participant_event(channel_id, EVENT_LEFT, sid, uid, name),
-            })
-        }
-    }
+    let notify = ch.members.clone()
     if ch.members.is_empty() {
         let _ = r.channel_by_name.remove(ch.name)
     } else {
         r.channels.insert(channel_id, move ch)
+    }
+    for i in 0..notify.len() {
+        let ev = encode_participant_event(channel_id, EVENT_LEFT, sid, uid, name)
+        r.emit_to_session(notify[i], ev, mut out)
     }
 }

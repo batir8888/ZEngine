@@ -84,6 +84,7 @@ pub struct HelloMsg {
     pub token: str,
     pub user_id: str,
     pub display_name: str,
+    pub client_pub: Option<[u8; 32]>,
 }
 
 @derive(Copy)
@@ -208,6 +209,7 @@ pub fn decode_client_msg(data: [u8]) -> ClientMsg fails { ProtoError } {
         fail .BadMagic
     }
     let msg_type = data[4]
+    let flags = data[5]
     let pos: u64 = PROTO_HEADER_LEN
     if msg_type == MSG_HELLO {
         let token = read_str(data, mut pos, 512)?
@@ -216,7 +218,21 @@ pub fn decode_client_msg(data: [u8]) -> ClientMsg fails { ProtoError } {
         if user_id.is_empty() {
             fail .InvalidValue
         }
-        return ClientMsg.Hello { msg: HelloMsg { token: token, user_id: user_id, display_name: display_name } }
+        let client_pub: Option<[u8; 32]> = if (flags & FLAG_ENCRYPTED) != 0 {
+            if pos + 32 > data.len() {
+                fail .TooShort
+            }
+            let pk: [u8; 32] = [0; 32]
+            for i in 0..32 {
+                pk[i] = data[pos + i]
+            }
+            .Some(pk)
+        } else {
+            .None
+        }
+        return ClientMsg.Hello {
+            msg: HelloMsg { token: token, user_id: user_id, display_name: display_name, client_pub: client_pub }
+        }
     }
     if msg_type == MSG_HEARTBEAT {
         let sid = read_u32(data, pos)?
@@ -325,6 +341,23 @@ pub fn encode_welcome(session_id: u32, heartbeat_ms: u16, server_time_ms: u32) -
     b.push_u32_le(session_id)
     b.push_u16_le(heartbeat_ms)
     b.push_u32_le(server_time_ms)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn encode_welcome_encrypted(
+    session_id: u32,
+    heartbeat_ms: u16,
+    server_time_ms: u32,
+    server_pub: [u8; 32],
+    handshake_mac: [u8; 32],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(80)
+    push_header(mut b, MSG_WELCOME, FLAG_ENCRYPTED)
+    b.push_u32_le(session_id)
+    b.push_u16_le(heartbeat_ms)
+    b.push_u32_le(server_time_ms)
+    b.push_bytes(server_pub)
+    b.push_bytes(handshake_mac)
     std.bytes.Bytes.into_vec(move b)
 }
 

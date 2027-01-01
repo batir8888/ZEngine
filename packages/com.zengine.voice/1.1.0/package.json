@@ -1,0 +1,18 @@
+{
+  "name": "com.zengine.voice",
+  "version": "1.1.0",
+  "displayName": "ZEngine Voice",
+  "description": "Vivox-style voice chat client and token generator for ZEngine: 3D proximity voice via AudioSource, multi-channel routing (Global, Positional, Team, Radio), Push-to-Talk, VAD, IMA-ADPCM codec, and native UDP + WebSocket (Web player) transport backed by the Blood voice service.",
+  "author": "ZEngine",
+  "license": "MIT",
+  "zengine": "0.6.0",
+  "category": "Networking",
+  "keywords": ["voice", "chat", "vivox", "proximity", "audio", "multiplayer", "webrtc", "websocket", "udp"],
+  "samples": [
+    {
+      "displayName": "Voice Demo",
+      "description": "3D proximity voice, squad radio channel, Push-to-Talk / VAD and per-player volume controls.",
+      "path": "Samples~/Voice Demo"
+    }
+  ]
+}

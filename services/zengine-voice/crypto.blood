@@ -1,0 +1,221 @@
+namespace zengine_voice
+
+pub const FLAG_ENCRYPTED: u8 = 1
+pub const MSG_ENCRYPTED: u8 = 255
+pub const ENCRYPTED_HEADER_LEN: u64 = 18
+pub const AEAD_TAG_LEN: u64 = 16
+pub const DIR_C2S: u8 = 0
+pub const DIR_S2C: u8 = 1
+
+@derive(std.Eq, Copy)
+pub enum CryptoError {
+    BadFormat,
+    Replay,
+    BadAuth,
+    KeyExchangeFailed,
+}
+
+pub struct CryptoSession {
+    pub c2s_key: [u8; 32],
+    pub s2c_key: [u8; 32],
+    pub tx_counter: u64,
+    pub rx_max: u64,
+    pub rx_window: u64,
+}
+
+pub fn vec_to_arr32(v: [u8]) -> [u8; 32] fails { CryptoError } {
+    if v.len() != 32 {
+        fail .BadFormat
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// Computes `HMAC-SHA256(token_utf8, "ZV01-HS|" || session_id_le4 || client_pub32 || server_pub32)`.
+/// Authenticates the ephemeral X25519 key exchange without requiring the client to know the server secret.
+pub fn compute_handshake_mac(
+    token: str,
+    session_id: u32,
+    client_pub: [u8; 32],
+    server_pub: [u8; 32],
+) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(76)
+    b.push_str("ZV01-HS|")
+    b.push_u32_le(session_id)
+    b.push_bytes(client_pub)
+    b.push_bytes(server_pub)
+    std.crypto.hmac_sha256(std.bytes.of_str(token), b.view_of())
+}
+
+/// Derives directional AES-256-GCM session keys via HKDF-SHA256 from an X25519 shared secret.
+pub fn derive_session_keys(
+    session_id: u32,
+    client_pub: [u8; 32],
+    server_pub: [u8; 32],
+    shared: [u8; 32],
+) -> ([u8; 32], [u8; 32]) fails { CryptoError } {
+    let salt = std.bytes.Bytes.with_capacity(68)
+    salt.push_u32_le(session_id)
+    salt.push_bytes(client_pub)
+    salt.push_bytes(server_pub)
+    let prk = std.crypto.hkdf_sha256_extract(salt.view_of(), shared)
+    let c2s_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("ZV01-C2S-AES256GCM"), 32) catch {
+        _ => fail .KeyExchangeFailed
+    }
+    let s2c_vec = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("ZV01-S2C-AES256GCM"), 32) catch {
+        _ => fail .KeyExchangeFailed
+    }
+    let c2s = vec_to_arr32(c2s_vec)?
+    let s2c = vec_to_arr32(s2c_vec)?
+    (c2s, s2c)
+}
+
+/// Performs server-side ephemeral X25519 key agreement and returns `(session, server_pub, handshake_mac)`.
+pub fn accept_key_exchange(
+    token: str,
+    session_id: u32,
+    client_pub: [u8; 32],
+) -> (CryptoSession, [u8; 32], [u8; 32]) needs { std.sys.Random } fails { CryptoError } {
+    let rand_vec = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => fail .KeyExchangeFailed
+    }
+    let priv_key = vec_to_arr32(rand_vec)?
+    let server_pub = std.crypto.x25519_public(priv_key)
+    let shared = std.crypto.x25519_shared(priv_key, client_pub) catch {
+        _ => fail .KeyExchangeFailed
+    }
+    let (c2s_key, s2c_key) = derive_session_keys(session_id, client_pub, server_pub, shared)?
+    let mac = compute_handshake_mac(token, session_id, client_pub, server_pub)
+    let sess = CryptoSession {
+        c2s_key: c2s_key,
+        s2c_key: s2c_key,
+        tx_counter: 1,
+        rx_max: 0,
+        rx_window: 0,
+    }
+    (sess, server_pub, mac)
+}
+
+/// Checks whether `counter` is acceptable under a 64-packet sliding anti-replay window.
+pub fn replay_check(rx_max: u64, rx_window: u64, counter: u64) -> bool {
+    if counter == 0 {
+        return false
+    }
+    if counter > rx_max {
+        return true
+    }
+    let diff = rx_max - counter
+    if diff >= 64 {
+        return false
+    }
+    ((rx_window >> diff) & 1u64) == 0
+}
+
+/// Marks an authenticated `counter` as seen in the 64-packet anti-replay window.
+pub fn replay_accept(mut rx_max: u64, mut rx_window: u64, counter: u64) -> (u64, u64) {
+    if counter > rx_max {
+        let shift = counter - rx_max
+        if shift >= 64 {
+            rx_window = 1u64
+        } else {
+            rx_window = (rx_window << shift) | 1u64
+        }
+        rx_max = counter
+    } else {
+        let diff = rx_max - counter
+        if diff < 64 {
+            rx_window = rx_window | (1u64 << diff)
+        }
+    }
+    (rx_max, rx_window)
+}
+
+priv fn make_nonce(dir: u8, counter: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    n[0] = dir
+    n[4] = (counter & 255u64).to_u8()
+    n[5] = ((counter >> 8) & 255u64).to_u8()
+    n[6] = ((counter >> 16) & 255u64).to_u8()
+    n[7] = ((counter >> 24) & 255u64).to_u8()
+    n[8] = ((counter >> 32) & 255u64).to_u8()
+    n[9] = ((counter >> 40) & 255u64).to_u8()
+    n[10] = ((counter >> 48) & 255u64).to_u8()
+    n[11] = ((counter >> 56) & 255u64).to_u8()
+    n
+}
+
+/// Encrypts a plaintext `ZV01` packet into a `MSG_ENCRYPTED` (0xFF) datagram using AES-256-GCM.
+pub fn seal_packet(
+    key: [u8; 32],
+    dir: u8,
+    session_id: u32,
+    counter: u64,
+    plain: [u8],
+) -> Vec<u8> fails { CryptoError } {
+    let out = std.bytes.Bytes.with_capacity(ENCRYPTED_HEADER_LEN + plain.len() + AEAD_TAG_LEN)
+    out.push_byte(PROTO_MAGIC_0)
+    out.push_byte(PROTO_MAGIC_1)
+    out.push_byte(PROTO_MAGIC_2)
+    out.push_byte(PROTO_MAGIC_3)
+    out.push_byte(MSG_ENCRYPTED)
+    out.push_byte(dir)
+    out.push_u32_le(session_id)
+    out.push_u64_le(counter)
+    let aad = out.view_of().to_vec()
+    let nonce = make_nonce(dir, counter)
+    std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut out) catch {
+        _ => fail .BadAuth
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Peeks `(dir, session_id, counter)` if `data` is a `MSG_ENCRYPTED` packet.
+pub fn peek_encrypted_header(data: [u8]) -> Option<(u8, u32, u64)> {
+    if data.len() < ENCRYPTED_HEADER_LEN + AEAD_TAG_LEN {
+        return .None
+    }
+    if data[0] != PROTO_MAGIC_0 || data[1] != PROTO_MAGIC_1 || data[2] != PROTO_MAGIC_2 || data[3] != PROTO_MAGIC_3 {
+        return .None
+    }
+    if data[4] != MSG_ENCRYPTED {
+        return .None
+    }
+    let dir = data[5]
+    let sid = std.bytes.load_u32_le(data, 6)
+    let lo = std.bytes.load_u32_le(data, 10).to_u64()
+    let hi = std.bytes.load_u32_le(data, 14).to_u64()
+    let counter = lo | (hi << 32)
+    .Some((dir, sid, counter))
+}
+
+/// Authenticates, anti-replay checks and decrypts a `MSG_ENCRYPTED` packet.
+pub fn open_packet(
+    key: [u8; 32],
+    expected_dir: u8,
+    expected_session_id: u32,
+    packet: [u8],
+    mut rx_max: u64,
+    mut rx_window: u64,
+) -> Vec<u8> fails { CryptoError } {
+    let .Some((dir, sid, counter)) = peek_encrypted_header(packet) else { fail .BadFormat }
+    if dir != expected_dir || sid != expected_session_id {
+        fail .BadAuth
+    }
+    if !replay_check(rx_max, rx_window, counter) {
+        fail .Replay
+    }
+    let aad = packet[0..ENCRYPTED_HEADER_LEN]
+    let sealed = packet[ENCRYPTED_HEADER_LEN..packet.len()]
+    let nonce = make_nonce(dir, counter)
+    let plain = std.bytes.Bytes.with_capacity(sealed.len() - AEAD_TAG_LEN)
+    std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut plain) catch {
+        _ => fail .BadAuth
+    }
+    let (new_max, new_win) = replay_accept(mut rx_max, mut rx_window, counter)
+    rx_max = new_max
+    rx_window = new_win
+    std.bytes.Bytes.into_vec(move plain)
+}

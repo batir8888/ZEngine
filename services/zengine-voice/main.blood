@@ -5,7 +5,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
         "ZEngine Voice Service (Vivox-style SFU in Blood)\n"
     )?
     std.sys.Stdio.write_out(
-        "Usage:\n  zengine_voice [--bind IP] [--udp-port PORT] [--ws-port PORT] [--secret KEY] [--require-tokens] [--timeout-ms MS] [--max-distance METERS]\n"
+        "Usage:\n  zengine_voice [--bind IP] [--udp-port PORT] [--ws-port PORT] [--secret KEY] [--require-tokens] [--require-udp-encryption] [--timeout-ms MS] [--max-distance METERS]\n"
     )?
     std.sys.Stdio.write_out(
         "  zengine_voice --mint-token --user ID [--channel PATTERN] [--ttl SEC] [--secret KEY]\n"
@@ -20,6 +20,7 @@ pub fn main() -> u8 {
         let ws_port: u16 = 7879
         let secret: str = std.sys.Env.var("ZENGINE_VOICE_SECRET") ?? "zengine-dev-voice-secret"
         let allow_raw_secret = true
+        let require_udp_encryption = false
         let timeout_ms: u64 = 15000
         let max_distance: f32 = 35.0
         let mint_mode = false
@@ -47,6 +48,9 @@ pub fn main() -> u8 {
                 i += 2
             } else if arg == "--require-tokens" {
                 allow_raw_secret = false
+                i += 1
+            } else if arg == "--require-udp-encryption" {
+                require_udp_encryption = true
                 i += 1
             } else if arg == "--timeout-ms" && i + 1 < args.len() {
                 timeout_ms = std.num.parse_u64(args[i + 1]) ?? 15000
@@ -85,6 +89,7 @@ pub fn main() -> u8 {
 
         let rcfg = default_router_config(secret)
         rcfg.allow_raw_secret = allow_raw_secret
+        rcfg.require_udp_encryption = require_udp_encryption
         rcfg.timeout_ms = timeout_ms
         rcfg.default_max_distance = max_distance
         let scfg = ServerConfig {

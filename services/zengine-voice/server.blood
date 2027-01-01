@@ -58,7 +58,7 @@ pub fn VoiceServer.start(move cfg: ServerConfig) -> VoiceServer needs { std.sys.
 
 /// Processes all ready UDP datagrams, TCP accepts, WebSocket frames and periodic timeout sweeps.
 /// Returns the number of I/O events processed (0 means idle).
-pub fn VoiceServer.poll_once(mut s: VoiceServer, now_ms: u64, now_unix_s: u64) -> u64 needs { std.sys.Net } {
+pub fn VoiceServer.poll_once(mut s: VoiceServer, now_ms: u64, now_unix_s: u64) -> u64 needs { std.sys.Net, std.sys.Random } {
     let activity: u64 = 0
     activity += s.poll_udp(now_ms, now_unix_s)
     activity += s.poll_accept()
@@ -81,7 +81,7 @@ pub fn VoiceServer.close(move s: VoiceServer) needs { std.sys.Net } {
     }
 }
 
-priv fn VoiceServer.poll_udp(mut s: VoiceServer, now_ms: u64, now_unix_s: u64) -> u64 needs { std.sys.Net } {
+priv fn VoiceServer.poll_udp(mut s: VoiceServer, now_ms: u64, now_unix_s: u64) -> u64 needs { std.sys.Net, std.sys.Random } {
     let handled: u64 = 0
     for _ in 0..256 {
         s.udp_buf.clear()
@@ -124,7 +124,7 @@ priv fn VoiceServer.poll_accept(mut s: VoiceServer) -> u64 needs { std.sys.Net }
     accepted
 }
 
-priv fn VoiceServer.poll_ws_peers(mut s: VoiceServer, now_ms: u64, now_unix_s: u64) -> u64 needs { std.sys.Net } {
+priv fn VoiceServer.poll_ws_peers(mut s: VoiceServer, now_ms: u64, now_unix_s: u64) -> u64 needs { std.sys.Net, std.sys.Random } {
     let activity: u64 = 0
     let count = s.ws_peers.len_linear()
     let next_peers: Vec<WsPeer> = Vec.new_linear()

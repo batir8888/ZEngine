@@ -138,7 +138,8 @@ test "rfc6455 websocket accept key and masked framing" {
 }
 
 test "router positional culling and multi-channel routing" {
-    let secret = "dev-key"
+    provide { std.sys.Host } {
+        let secret = "dev-key"
     let router = VoiceRouter.new(default_router_config(secret))
     let ep_a = ClientEndpoint.Ws { conn_id: 1 }
     let ep_b = ClientEndpoint.Ws { conn_id: 2 }
@@ -181,6 +182,7 @@ test "router positional culling and multi-channel routing" {
     let fwd_rad = router.handle_packet(ep_a, make_audio_pkt(sid_a, cid_rad, 2, adpcm), 150, 1000)
     assert fwd_rad.len() == 1
     assert fwd_rad[0].endpoint == ep_c
+    }
 }
 
 test "live udp and websocket clients bridge audio through VoiceServer" {
@@ -311,5 +313,84 @@ test "live udp and websocket clients bridge audio through VoiceServer" {
             }
         }
         assert received_audio
+    }
+}
+
+priv fn make_encrypted_hello_pkt(token: str, user_id: str, name: str, client_pub: [u8; 32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96)
+    b.push_byte(PROTO_MAGIC_0)
+    b.push_byte(PROTO_MAGIC_1)
+    b.push_byte(PROTO_MAGIC_2)
+    b.push_byte(PROTO_MAGIC_3)
+    b.push_byte(MSG_HELLO)
+    b.push_byte(FLAG_ENCRYPTED)
+    b.push_u16_le(token.len().to_u16())
+    b.push_str(token)
+    b.push_u16_le(user_id.len().to_u16())
+    b.push_str(user_id)
+    b.push_u16_le(name.len().to_u16())
+    b.push_str(name)
+    b.push_bytes(client_pub)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "x25519 aes256gcm encryption anti-replay and anti-downgrade" {
+    provide { std.sys.Host } {
+        let secret = "enc-secret"
+        let cfg = default_router_config(secret)
+        cfg.require_udp_encryption = true
+        let router = VoiceRouter.new(move cfg)
+        let udp_ep = ClientEndpoint.Udp { addr: std.sys.SocketAddr.localhost(12345) }
+
+        // Plaintext UDP HELLO is rejected when require_udp_encryption is true.
+        let rej = router.handle_packet(udp_ep, make_hello_pkt(secret, "alice", "Alice"), 10, 1000)
+        assert rej.len() == 1 && rej[0].payload[4] == MSG_ERROR
+
+        // Encrypted HELLO with client X25519 public key succeeds and returns WELCOME + server_pub + handshake_mac.
+        let c_priv: [u8; 32] = [7; 32]
+        let c_pub = std.crypto.x25519_public(c_priv)
+        let tok = mint_token(secret, "alice", "*", 0, PERM_ALL)
+        let ok_w = router.handle_packet(udp_ep, make_encrypted_hello_pkt(tok, "alice", "Alice", c_pub), 20, 1000)
+        assert ok_w.len() == 1
+        let w = ok_w[0].payload
+        assert w[4] == MSG_WELCOME && (w[5] & FLAG_ENCRYPTED) != 0 && w.len() == 80
+        let sid = std.bytes.load_u32_le(w, 6)
+        let spub = vec_to_arr32(w[16..48]) catch { _ => { assert false; return } }
+        let mac = w[48..80]
+        let expected_mac = compute_handshake_mac(tok, sid, c_pub, spub)
+        for i in 0..32 {
+            assert mac[i] == expected_mac[i]
+        }
+
+        let shared = std.crypto.x25519_shared(c_priv, spub) catch { _ => { assert false; return } }
+        let (c2s_key, s2c_key) = derive_session_keys(sid, c_pub, spub, shared) catch { _ => { assert false; return } }
+
+        // Anti-downgrade: plaintext JOIN after encrypted handshake is silently rejected.
+        let plain_join = make_join_pkt(sid, ChannelKind.Global, 0.0, "sec-room")
+        let downgraded = router.handle_packet(udp_ep, plain_join, 30, 1000)
+        assert downgraded.is_empty()
+        assert router.stats().crypto_packets_rejected == 1
+
+        // Encrypted JOIN succeeds and returns an encrypted CHANNEL_JOINED response!
+        let enc_join = seal_packet(c2s_key, DIR_C2S, sid, 1, plain_join) catch { _ => { assert false; return } }
+        let joined_out = router.handle_packet(udp_ep, enc_join, 40, 1000)
+        assert joined_out.len() == 1
+        assert joined_out[0].payload[4] == MSG_ENCRYPTED
+        let rx_max: u64 = 0
+        let rx_win: u64 = 0
+        let opened = open_packet(s2c_key, DIR_S2C, sid, joined_out[0].payload, mut rx_max, mut rx_win) catch { _ => { assert false; return } }
+        assert opened[4] == MSG_CHANNEL_JOINED
+
+        // Anti-replay: re-sending exact same encrypted packet (counter = 1) is rejected!
+        let replayed = router.handle_packet(udp_ep, enc_join, 50, 1000)
+        assert replayed.is_empty()
+        assert router.stats().crypto_packets_rejected == 2
+
+        // Anti-tamper: flipping 1 byte of ciphertext fails GCM authentication!
+        let tampered = seal_packet(c2s_key, DIR_C2S, sid, 2, plain_join) catch { _ => { assert false; return } }
+        tampered[20] = tampered[20] ^ 1u8
+        let tam_out = router.handle_packet(udp_ep, tampered, 60, 1000)
+        assert tam_out.is_empty()
+        assert router.stats().crypto_packets_rejected == 3
     }
 }

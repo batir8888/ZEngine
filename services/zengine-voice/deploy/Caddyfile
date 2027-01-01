@@ -1,0 +1,21 @@
+{$VOICE_DOMAIN} {
+    # Block /stats from the public internet (query it from localhost/private network only).
+    @stats path /stats
+    respond @stats 403
+
+    # Public health check
+    handle /health {
+        reverse_proxy voice:7879
+    }
+
+    # Public WebSocket endpoint (wss://voice.example.com/voice) for Web and desktop players
+    handle /voice* {
+        reverse_proxy voice:7879 {
+            flush_interval -1
+        }
+    }
+
+    handle {
+        respond 404
+    }
+}

@@ -10,13 +10,16 @@
    - Одновременно принимает **UDP** (нативные игроки Windows/Linux) и **WebSocket RFC 6455** (веб-плеер и нативные клиенты за строгим NAT/прокси) в едином неблокирующем цикле: игроки в браузере и на десктопе общаются в одних и тех же комнатах.
    - Проверяет подписанные `HMAC-SHA256` токены доступа (`v1.<payload>.<sig>`), ограничивает права (`join`/`speak`/`moderate`) и шаблоны каналов (`*`, `arena:*`).
    - Выполняет серверное пространственное отсечение для `Positional` (3D) каналов по `maxDistance`, поддерживает одновременное участие в нескольких каналах (`Global`, `Positional`, `Team`, `Radio`) и отдаёт HTTP-эндпоинты `GET /health` и `GET /stats`.
-3. **Подключаемый пакет `com.zengine.voice`** (`packages/com.zengine.voice/1.0.0/`):
-   - Бинарный протокол `ZV01` и генератор токенов `VoiceToken` (`HMAC-SHA256`, доступен и на сервере игры через `role: "shared"`).
+3. **Подключаемый пакет `com.zengine.voice`** (`packages/com.zengine.voice/1.1.0/`):
+   - Бинарный протокол `ZV01`, генератор токенов `VoiceToken` (`HMAC-SHA256`, доступен и на сервере игры через `role: "shared"`) и эфемерное **X25519 + HKDF-SHA256 + AES-256-GCM** шифрование UDP с 64-пакетным anti-replay окном и проверкой подлинности обмена ключами (Perfect Forward Secrecy).
+   - **Автопереподключение** с экспоненциальной задержкой, контролем таймаута heartbeat и автоматическим восстановлением всех каналов, mute-флагов и 3D-позиции.
    - Встроенные кодеки без C-зависимостей: `ImaAdpcmCodec` (16/24 кГц, 20 мс фреймы, ~65–98 кбит/с) и `Pcm16Codec` за общим интерфейсом `IVoiceCodec`.
-   - `VoiceActivityDetector` (VAD в dBFS с шумовым гейтом и hangover), `VoiceJitterBuffer` (переупорядочивание по `seq` и PLC при потере пакетов), Push-to-Talk, выбор микрофона, mute, deafen, индивидуальная громкость и локальный mute участников.
+   - `VoiceInputPreprocessor` (80 Гц high-pass + мягкий лимитер), `VoiceActivityDetector` (VAD в dBFS с шумовым гейтом и hangover), `VoiceJitterBuffer` (переупорядочивание по `seq` и PLC при потере пакетов), Push-to-Talk, выбор микрофона, mute, deafen, индивидуальная громкость и локальный mute участников.
    - Готовые компоненты сцены `VoiceChatManager` и `VoiceSpeaker` + пример `Samples~/Voice Demo`.
 
-## Запуск голосового сервиса (Blood)
+## Запуск и хостинг голосового сервиса (Blood)
+
+### Локальный запуск
 
 Требуется компилятор [Blood](https://github.com/anomalyco/blood) (`blood 0.0.29+`):
 
@@ -27,13 +30,24 @@ blood build -o ..\..\Temp\zengine-voice.exe
 ..\..\Temp\zengine-voice.exe --bind 127.0.0.1 --udp-port 7878 --ws-port 7879 --secret dev-secret
 ```
 
-Для production-режима включите `--require-tokens` (отключает вход по голому секрету) и выпускайте токены на игровом сервере через `VoiceToken.Create(secret, userId, "match:*", ttlSeconds: 3600)` или через CLI сервиса:
+Для production-режима включайте `--require-tokens --require-udp-encryption` (отключает вход по голому секрету и отклоняет незашифрованные UDP-сессии) и выпускайте токены на игровом сервере через `VoiceToken.Create(secret, userId, "match:*", ttlSeconds: 3600)` или через CLI сервиса:
 
 ```powershell
 .\Temp\zengine-voice.exe --mint-token --user alice --channel "match:*" --ttl 3600 --secret my-secret
 ```
 
-Для браузерных игроков (Web) опубликуйте WebSocket-порт сервиса за TLS-прокси (`wss://voice.example/voice` → `http://127.0.0.1:7879/voice`).
+### Продакшен-хостинг (Docker + Caddy / Nginx / systemd)
+
+В каталоге [services/zengine-voice/deploy](../services/zengine-voice/deploy) лежат готовые конфиги деплоя:
+
+- **Docker Compose + автоматический HTTPS/WSS через Caddy**:
+  ```bash
+  cd services/zengine-voice/deploy
+  cp .env.example .env   # задайте VOICE_DOMAIN и стойкий ZENGINE_VOICE_SECRET
+  docker compose up -d --build
+  ```
+  Наружу открываются только `7878/udp` (шифрованный X25519 + AES-256-GCM UDP для Windows/Linux) и `443/tcp` (`wss://voice.example.com/voice` для Web и клиентов за NAT). Эндпоинт `/stats` закрыт на уровне Caddy/Nginx.
+- **Linux VPS без Docker**: `deploy/zengine-voice.service` (`systemd`) + `deploy/nginx.voice.conf` (или `deploy/Caddyfile`).
 
 ## Подключение в игре (пакет `com.zengine.voice`)
 
@@ -42,7 +56,7 @@ blood build -o ..\..\Temp\zengine-voice.exe
 ```json
 {
   "dependencies": {
-    "com.zengine.voice": "1.0.0"
+    "com.zengine.voice": "1.1.0"
   }
 }
 ```
@@ -108,3 +122,4 @@ voice.Update();
 | S → C | `0x85` | `PARTICIPANT_EVENT` | Вход, выход, mute/unmute участника |
 | S → C | `0x86` | `AUDIO_DOWN` | Пересланный фрейм речи с `sender_session_id` и 3D-позицией |
 | S → C | `0x87` | `ERROR` | Код и текст ошибки |
+| C ↔ S | `0xFF` | `ENCRYPTED` | Зашифрованный конверт `AES-256-GCM` (`dir`, `session_id`, `counter`, ciphertext + 16 B tag) |

@@ -1,0 +1,21 @@
+[Unit]
+Description=ZEngine Voice Service (Blood SFU)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=voice
+Group=voice
+EnvironmentFile=/etc/zengine-voice.env
+ExecStart=/usr/local/bin/zengine-voice --bind 0.0.0.0 --udp-port 7878 --ws-port 7879 --require-tokens --require-udp-encryption --timeout-ms 15000
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
