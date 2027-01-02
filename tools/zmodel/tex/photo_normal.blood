@@ -1,0 +1,108 @@
+namespace zmodel.tex
+
+pub struct PhotoNormalOpts {
+    pub strength: f32 = 2.5,
+    pub detail: f32 = 0.5,
+    pub blur_radius: u32 = 1,
+    pub equalize_lighting: bool = true,
+    pub invert_y: bool = false,
+    pub tileable: bool = true,
+}
+
+@derive(std.Json)
+pub struct PhotoNormalReport {
+    pub width: u32,
+    pub height: u32,
+    pub mean_slope: f32,
+}
+
+priv fn blur_idx(c: i64, lim: u64, tileable: bool) -> u64 {
+    let l = lim.to_i64()
+    if tileable {
+        let m = c % l
+        if m < 0 { (m + l).to_u64() } else { m.to_u64() }
+    } else {
+        if c < 0 { 0 } else if c >= l { lim - 1 } else { c.to_u64() }
+    }
+}
+
+priv fn box_blur_sep(src: Vec<f32>, w: u64, h: u64, radius: u64, tileable: bool) -> Vec<f32> {
+    if radius == 0 || w == 0 || h == 0 {
+        return src.clone()
+    }
+    let diam = (2 * radius + 1).to_f32()
+    let r = radius.to_i64()
+    let tmp = Vec.filled(w * h, 0.0f32)
+
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let acc: f32 = 0.0
+            let k = -r
+            while k <= r {
+                acc += src[row + blur_idx(x.to_i64() + k, w, tileable)]
+                k += 1
+            }
+            tmp[row + x] = acc / diam
+        }
+    }
+
+    let out = Vec.filled(w * h, 0.0f32)
+    for y in 0..h {
+        for x in 0..w {
+            let acc: f32 = 0.0
+            let k = -r
+            while k <= r {
+                acc += tmp[blur_idx(y.to_i64() + k, h, tileable) * w + x]
+                k += 1
+            }
+            out[y * w + x] = acc / diam
+        }
+    }
+    out
+}
+
+/// Reconstructs a 1:1 tangent-space normal map from a single photo or texture using
+/// optional low-frequency lighting equalization, detail enhancement, and 3x3 Scharr gradients.
+pub fn reconstruct_normal_1to1(src: RgbaTex, opts: PhotoNormalOpts) -> (RgbaTex, PhotoNormalReport) {
+    let w = src.width.to_u64()
+    let h = src.height.to_u64()
+    let n = w * h
+    if n == 0 {
+        return (tex_new(src.width, src.height), PhotoNormalReport { width: src.width, height: src.height, mean_slope: 0.0 })
+    }
+
+    let luma = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let p = i * 4
+        let r = src.data[p].to_f32()
+        let g = src.data[p + 1].to_f32()
+        let b = src.data[p + 2].to_f32()
+        luma[i] = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+    }
+
+    let base_h = if opts.equalize_lighting && w >= 16 && h >= 16 {
+        let min_dim = if w < h { w } else { h }
+        let low_r_raw = min_dim / 16
+        let low_r = if low_r_raw < 2 { 2 } else if low_r_raw > 16 { 16 } else { low_r_raw }
+        let low = box_blur_sep(luma.clone(), w, h, low_r, opts.tileable)
+        let eq = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            eq[i] = zmodel.geom.clamp_f32(luma[i] - low[i] + 0.5, 0.0, 1.0)
+        }
+        eq
+    } else {
+        luma.clone()
+    }
+
+    let br = if opts.blur_radius > 8 { 8 } else { opts.blur_radius }
+    let smooth = box_blur_sep(base_h.clone(), w, h, br.to_u64(), opts.tileable)
+    let dw = zmodel.geom.clamp_f32(opts.detail, 0.0, 2.0)
+    let height = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        height[i] = smooth[i] + (base_h[i] - smooth[i]) * dw
+    }
+
+    let (nmap, mean_slope) = height_to_normal(height, src.width, src.height, opts.strength, opts.invert_y, opts.tileable)
+    (nmap, PhotoNormalReport { width: src.width, height: src.height, mean_slope: mean_slope })
+}

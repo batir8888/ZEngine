@@ -1,0 +1,212 @@
+namespace zmodel.geom
+
+pub struct FaceQuery {
+    pub all: bool = false,
+    pub tag: Option<str> = .None,
+    pub material: Option<u16> = .None,
+    pub facing: Option<str> = .None,
+    pub facing_max_deg: f32 = 45.0,
+    pub box_min: Option<math.Vec3> = .None,
+    pub box_max: Option<math.Vec3> = .None,
+    pub indices: Vec<u32> = [],
+}
+
+pub struct EdgeQuery {
+    pub all: bool = false,
+    pub tag: Option<str> = .None,
+    pub boundary: bool = false,
+    pub seam: bool = false,
+    pub sharp: bool = false,
+    pub min_dihedral_deg: Option<f32> = .None,
+    pub indices: Vec<u32> = [],
+}
+
+pub fn select_faces(m: BMesh, q: FaceQuery) -> Vec<u32> fails { ModelError } {
+    if !q.indices.is_empty() {
+        let out: Vec<u32> = []
+        for i in 0..q.indices.len() {
+            let id = q.indices[i]
+            if id.to_u64() < m.faces.len() && !out.contains(id) {
+                out.push(id)
+            }
+        }
+        return out
+    }
+    if q.all {
+        let out: Vec<u32> = []
+        for i in 0..m.faces.len() {
+            out.push(i.to_u32())
+        }
+        return out
+    }
+
+    let candidates: Vec<u32> = []
+    if q.tag is .Some(t) {
+        if m.face_tags.lookup(t) is .Some(tagged) {
+            for i in 0..tagged.len() {
+                if tagged[i].to_u64() < m.faces.len() {
+                    candidates.push(tagged[i])
+                }
+            }
+        } else {
+            return []
+        }
+    } else {
+        for i in 0..m.faces.len() {
+            candidates.push(i.to_u32())
+        }
+    }
+
+    let facing_dir: Option<math.Vec3> = if q.facing is .Some(dstr) {
+        .Some(parse_direction(dstr)?)
+    } else {
+        .None
+    }
+    let cos_thresh = std.f32.cos(q.facing_max_deg * DEG2RAD)
+
+    let out: Vec<u32> = []
+    for i in 0..candidates.len() {
+        let fid = candidates[i]
+        let f = m.faces[fid.to_u64()]
+        if q.material is .Some(mat) && f.material != mat {
+            continue
+        }
+        if facing_dir is .Some(dir) {
+            let n = bmesh_face_normal(m, fid)
+            if n.dot(dir) < cos_thresh {
+                continue
+            }
+        }
+        if q.box_min is .Some(bmin) && q.box_max is .Some(bmax) {
+            let c = bmesh_face_center(m, fid)
+            let bb = Aabb { min: bmin, max: bmax }
+            if !aabb_contains(bb, c) {
+                continue
+            }
+        }
+        out.push(fid)
+    }
+    out
+}
+
+pub fn select_edges(m: BMesh, q: EdgeQuery) -> Vec<u32> {
+    if !q.indices.is_empty() {
+        let out: Vec<u32> = []
+        for i in 0..q.indices.len() {
+            let id = q.indices[i]
+            if id.to_u64() < m.edges.len() && !out.contains(id) {
+                out.push(id)
+            }
+        }
+        return out
+    }
+    if q.all {
+        let out: Vec<u32> = []
+        for i in 0..m.edges.len() {
+            out.push(i.to_u32())
+        }
+        return out
+    }
+    let ef = bmesh_edge_faces(m)
+    let candidates: Vec<u32> = []
+    if q.tag is .Some(t) {
+        if m.edge_tags.lookup(t) is .Some(tagged) {
+            for i in 0..tagged.len() {
+                if tagged[i].to_u64() < m.edges.len() {
+                    candidates.push(tagged[i])
+                }
+            }
+        } else {
+            return []
+        }
+    } else {
+        for i in 0..m.edges.len() {
+            candidates.push(i.to_u32())
+        }
+    }
+
+    let out: Vec<u32> = []
+    for i in 0..candidates.len() {
+        let eid = candidates[i]
+        let e = m.edges[eid.to_u64()]
+        if q.boundary && ef[eid.to_u64()].len() != 1 {
+            continue
+        }
+        if q.seam && !e.seam {
+            continue
+        }
+        if q.sharp && !e.sharp {
+            continue
+        }
+        if q.min_dihedral_deg is .Some(ang_min) {
+            if bmesh_edge_dihedral_deg(m, ef, eid) is .Some(ang) {
+                if ang < ang_min {
+                    continue
+                }
+            } else {
+                continue
+            }
+        }
+        out.push(eid)
+    }
+    out
+}
+
+/// Returns connected components (islands) of face IDs sharing at least one edge.
+/// When `respect_seams` is true, seam edges separate islands.
+pub fn connected_face_islands(m: BMesh, respect_seams: bool) -> Vec<Vec<u32>> {
+    let nfaces = m.faces.len()
+    if nfaces == 0 {
+        return []
+    }
+    let ef = bmesh_edge_faces(m)
+    let adj: Vec<Vec<u32>> = []
+    for _ in 0..nfaces {
+        adj.push([])
+    }
+    for ei in 0..m.edges.len() {
+        if respect_seams && m.edges[ei].seam {
+            continue
+        }
+        let inc = ef[ei]
+        if inc.len() >= 2 {
+            for a in 0..inc.len() {
+                for b in (a + 1)..inc.len() {
+                    let fa = inc[a]
+                    let fb = inc[b]
+                    if !adj[fa.to_u64()].contains(fb) {
+                        adj[fa.to_u64()].push(fb)
+                    }
+                    if !adj[fb.to_u64()].contains(fa) {
+                        adj[fb.to_u64()].push(fa)
+                    }
+                }
+            }
+        }
+    }
+
+    let visited = Vec.filled(nfaces, false)
+    let islands: Vec<Vec<u32>> = []
+    for seed in 0..nfaces {
+        if visited[seed] {
+            continue
+        }
+        let island: Vec<u32> = []
+        let stack: Vec<u32> = [seed.to_u32()]
+        visited[seed] = true
+        while !stack.is_empty() {
+            let cur = stack.pop() ?? 0
+            island.push(cur)
+            let nbrs = adj[cur.to_u64()]
+            for ni in 0..nbrs.len() {
+                let nb = nbrs[ni]
+                if !visited[nb.to_u64()] {
+                    visited[nb.to_u64()] = true
+                    stack.push(nb)
+                }
+            }
+        }
+        islands.push(move island)
+    }
+    islands
+}

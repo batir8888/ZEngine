@@ -1,0 +1,296 @@
+namespace zmodel.tex
+
+@derive(Eq, Show, Copy)
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Add,
+    Subtract,
+    Darken,
+    Lighten,
+    SoftLight,
+}
+
+pub fn parse_blend_mode(s: str) -> BlendMode {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "multiply" => BlendMode.Multiply,
+        "screen" => BlendMode.Screen,
+        "overlay" => BlendMode.Overlay,
+        "add" | "linear_dodge" => BlendMode.Add,
+        "subtract" => BlendMode.Subtract,
+        "darken" => BlendMode.Darken,
+        "lighten" => BlendMode.Lighten,
+        "soft_light" | "softlight" => BlendMode.SoftLight,
+        _ => BlendMode.Normal,
+    }
+}
+
+pub fn blend_mode_str(m: BlendMode) -> str {
+    match m {
+        BlendMode.Normal => "normal",
+        BlendMode.Multiply => "multiply",
+        BlendMode.Screen => "screen",
+        BlendMode.Overlay => "overlay",
+        BlendMode.Add => "add",
+        BlendMode.Subtract => "subtract",
+        BlendMode.Darken => "darken",
+        BlendMode.Lighten => "lighten",
+        BlendMode.SoftLight => "soft_light",
+    }
+}
+
+pub fn blend_scalar(dst: f32, src: f32, mode: BlendMode) -> f32 {
+    let b = match mode {
+        BlendMode.Normal => src,
+        BlendMode.Multiply => dst * src,
+        BlendMode.Screen => 1.0 - (1.0 - dst) * (1.0 - src),
+        BlendMode.Overlay => {
+            if dst < 0.5 { 2.0 * dst * src } else { 1.0 - 2.0 * (1.0 - dst) * (1.0 - src) }
+        }
+        BlendMode.Add => dst + src,
+        BlendMode.Subtract => dst - src,
+        BlendMode.Darken => zmodel.geom.min_f32(dst, src),
+        BlendMode.Lighten => zmodel.geom.max_f32(dst, src),
+        BlendMode.SoftLight => {
+            (1.0 - 2.0 * src) * dst * dst + 2.0 * src * dst
+        }
+    }
+    zmodel.geom.clamp_f32(b, 0.0, 1.0)
+}
+
+pub fn composite_channel(dst: f32, src: f32, alpha: f32, mode: BlendMode) -> f32 {
+    let a = zmodel.geom.clamp_f32(alpha, 0.0, 1.0)
+    let blended = blend_scalar(dst, src, mode)
+    dst * (1.0 - a) + blended * a
+}
+
+pub struct PaintStroke {
+    /// UV points `[0, 1]^2` for 2D strokes.
+    pub uv_points: Vec<math.Vec2> = [],
+    /// 3D world-space points for 3D surface strokes.
+    pub world_points: Vec<math.Vec3> = [],
+    /// Brush radius in UV units (for 2D) or world meters (for 3D).
+    pub radius: f32 = 0.05,
+    /// Edge hardness in `[0, 1]` (0 = soft gaussian-like falloff, 1 = crisp disc).
+    pub hardness: f32 = 0.5,
+    pub opacity: f32 = 1.0,
+    /// Stamp spacing as a fraction of radius.
+    pub spacing: f32 = 0.25,
+    pub blend: BlendMode = BlendMode.Normal,
+    pub color: [f32; 4] = [1.0, 1.0, 1.0, 1.0],
+    pub erase: bool = false,
+}
+
+priv fn brush_falloff(dist: f32, radius: f32, hardness: f32) -> f32 {
+    if radius <= 1.0e-6 || dist >= radius {
+        return 0.0
+    }
+    let t = dist / radius
+    let h = zmodel.geom.clamp_f32(hardness, 0.0, 0.999)
+    if t <= h {
+        return 1.0
+    }
+    let u = (t - h) / (1.0 - h)
+    // Smoothstep falloff
+    let s = 1.0 - u * u * (3.0 - 2.0 * u)
+    zmodel.geom.clamp_f32(s, 0.0, 1.0)
+}
+
+/// Paints a 2D brush stroke directly onto an RGBA texture in UV space `[0, 1]^2`.
+pub fn paint_uv_stroke(mut tex: RgbaTex, stroke: PaintStroke) -> u64 {
+    if stroke.uv_points.is_empty() || tex.width == 0 || tex.height == 0 {
+        return 0
+    }
+    let step = zmodel.geom.max_f32(stroke.radius * zmodel.geom.clamp_f32(stroke.spacing, 0.05, 2.0), 1.0e-4)
+    let stamps: Vec<math.Vec2> = []
+    stamps.push(stroke.uv_points[0])
+
+    for i in 1..stroke.uv_points.len() {
+        let a = stroke.uv_points[i - 1]
+        let b = stroke.uv_points[i]
+        let dist = a.distance(b)
+        let n = std.f32.ceil(dist / step).to_u64()
+        let count = if n < 1 { 1 } else { n }
+        for k in 1..=count {
+            let t = k.to_f32() / count.to_f32()
+            stamps.push(a.lerp(b, t))
+        }
+    }
+
+    let touched: u64 = 0
+    let w = tex.width
+    let h = tex.height
+    for si in 0..stamps.len() {
+        let c = stamps[si]
+        let rx = stroke.radius * w.to_f32()
+        let ry = stroke.radius * h.to_f32()
+        let cx = c.x * w.to_f32()
+        let cy = c.y * h.to_f32()
+        let x0 = std.f32.floor(zmodel.geom.max_f32(cx - rx, 0.0)).to_u32()
+        let x1 = std.f32.ceil(zmodel.geom.min_f32(cx + rx, w.to_f32())).to_u32()
+        let y0 = std.f32.floor(zmodel.geom.max_f32(cy - ry, 0.0)).to_u32()
+        let y1 = std.f32.ceil(zmodel.geom.min_f32(cy + ry, h.to_f32())).to_u32()
+        let xe = if x1 > w { w } else { x1 }
+        let ye = if y1 > h { h } else { y1 }
+
+        for py in y0..ye {
+            let tv = (py.to_f32() + 0.5) / h.to_f32()
+            for px in x0..xe {
+                let tu = (px.to_f32() + 0.5) / w.to_f32()
+                let d = zmodel.geom.v2(tu, tv).distance(c)
+                let fall = brush_falloff(d, stroke.radius, stroke.hardness)
+                if fall <= 1.0e-5 {
+                    continue
+                }
+                let alpha = fall * stroke.opacity * stroke.color[3]
+                let cur = tex_get_px(tex, px, py)
+                if stroke.erase {
+                    let da = cur[3].to_f32() / 255.0
+                    let na = zmodel.geom.clamp_f32(da * (1.0 - alpha), 0.0, 1.0)
+                    tex_set_px(mut tex, px, py, cur[0], cur[1], cur[2], f32_to_u8(na))
+                } else {
+                    let dr = cur[0].to_f32() / 255.0
+                    let dg = cur[1].to_f32() / 255.0
+                    let db = cur[2].to_f32() / 255.0
+                    let da = cur[3].to_f32() / 255.0
+                    let nr = composite_channel(dr, stroke.color[0], alpha, stroke.blend)
+                    let ng = composite_channel(dg, stroke.color[1], alpha, stroke.blend)
+                    let nb = composite_channel(db, stroke.color[2], alpha, stroke.blend)
+                    let na = zmodel.geom.clamp_f32(da + alpha * (1.0 - da), 0.0, 1.0)
+                    tex_set_px(mut tex, px, py, f32_to_u8(nr), f32_to_u8(ng), f32_to_u8(nb), f32_to_u8(na))
+                }
+                touched += 1
+            }
+        }
+    }
+    touched
+}
+
+priv fn paint_bary_2d(p: math.Vec2, a: math.Vec2, b: math.Vec2, c: math.Vec2) -> Option<(f32, f32, f32)> {
+    let v0 = b.sub(a)
+    let v1 = c.sub(a)
+    let v2 = p.sub(a)
+    let denom = v0.x * v1.y - v1.x * v0.y
+    if std.f32.abs(denom) < 1.0e-10 {
+        return .None
+    }
+    let inv = 1.0 / denom
+    let w1 = (v2.x * v1.y - v1.x * v2.y) * inv
+    let w2 = (v0.x * v2.y - v2.x * v0.y) * inv
+    let w0 = 1.0 - w1 - w2
+    if w0 >= -1.0e-4 && w1 >= -1.0e-4 && w2 >= -1.0e-4 {
+        .Some((w0, w1, w2))
+    } else {
+        .None
+    }
+}
+
+/// Paints a 3D world-space brush stroke across UV seams seamlessly by evaluating 3D distance per mesh texel.
+pub fn paint_3d_stroke(mut tex: RgbaTex, mesh: zmodel.geom.BMesh, stroke: PaintStroke) -> u64 {
+    if stroke.world_points.is_empty() || mesh.faces.is_empty() || tex.width == 0 || tex.height == 0 {
+        return 0
+    }
+    let step = zmodel.geom.max_f32(stroke.radius * zmodel.geom.clamp_f32(stroke.spacing, 0.05, 2.0), 1.0e-4)
+    let stamps: Vec<math.Vec3> = []
+    stamps.push(stroke.world_points[0])
+    for i in 1..stroke.world_points.len() {
+        let a = stroke.world_points[i - 1]
+        let b = stroke.world_points[i]
+        let dist = a.distance(b)
+        let n = std.f32.ceil(dist / step).to_u64()
+        let count = if n < 1 { 1 } else { n }
+        for k in 1..=count {
+            let t = k.to_f32() / count.to_f32()
+            stamps.push(a.lerp(b, t))
+        }
+    }
+
+    // Bounding box of entire stroke inflated by brush radius for fast face culling
+    let sbb = zmodel.geom.aabb_empty()
+    for i in 0..stamps.len() {
+        sbb = zmodel.geom.aabb_include(sbb, stamps[i])
+    }
+    let rad_v = zmodel.geom.v3(stroke.radius, stroke.radius, stroke.radius)
+    sbb = zmodel.geom.Aabb { min: sbb.min.sub(rad_v), max: sbb.max.add(rad_v) }
+
+    let w = tex.width
+    let h = tex.height
+    let touched: u64 = 0
+
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        let fbb = zmodel.geom.aabb_empty()
+        for k in 0..f.verts.len() {
+            fbb = zmodel.geom.aabb_include(fbb, mesh.verts[f.verts[k].to_u64()].pos)
+        }
+        if fbb.max.x < sbb.min.x || fbb.min.x > sbb.max.x || fbb.max.y < sbb.min.y || fbb.min.y > sbb.max.y || fbb.max.z < sbb.min.z || fbb.min.z > sbb.max.z {
+            continue
+        }
+
+        let tris = zmodel.geom.triangulate_face_corners(mesh, fi.to_u32())
+        for ti in 0..tris.len() {
+            let (i0, i1, i2) = tris[ti]
+            let uv0 = f.loops[i0].uv
+            let uv1 = f.loops[i1].uv
+            let uv2 = f.loops[i2].uv
+            let p0 = mesh.verts[f.verts[i0].to_u64()].pos
+            let p1 = mesh.verts[f.verts[i1].to_u64()].pos
+            let p2 = mesh.verts[f.verts[i2].to_u64()].pos
+
+            let min_u = zmodel.geom.min_f32(uv0.x, zmodel.geom.min_f32(uv1.x, uv2.x))
+            let max_u = zmodel.geom.max_f32(uv0.x, zmodel.geom.max_f32(uv1.x, uv2.x))
+            let min_v = zmodel.geom.min_f32(uv0.y, zmodel.geom.min_f32(uv1.y, uv2.y))
+            let max_v = zmodel.geom.max_f32(uv0.y, zmodel.geom.max_f32(uv1.y, uv2.y))
+
+            let x0 = std.f32.floor(zmodel.geom.clamp_f32(min_u, 0.0, 1.0) * w.to_f32()).to_u32()
+            let x1 = std.f32.ceil(zmodel.geom.clamp_f32(max_u, 0.0, 1.0) * w.to_f32()).to_u32()
+            let y0 = std.f32.floor(zmodel.geom.clamp_f32(min_v, 0.0, 1.0) * h.to_f32()).to_u32()
+            let y1 = std.f32.ceil(zmodel.geom.clamp_f32(max_v, 0.0, 1.0) * h.to_f32()).to_u32()
+            let xe = if x1 > w { w } else { x1 }
+            let ye = if y1 > h { h } else { y1 }
+
+            for py in y0..ye {
+                let tv = (py.to_f32() + 0.5) / h.to_f32()
+                for px in x0..xe {
+                    let tu = (px.to_f32() + 0.5) / w.to_f32()
+                    if paint_bary_2d(zmodel.geom.v2(tu, tv), uv0, uv1, uv2) is .Some((b0, b1, b2)) {
+                        let wp = p0.scale(b0).add(p1.scale(b1)).add(p2.scale(b2))
+                        let max_fall: f32 = 0.0
+                        for si in 0..stamps.len() {
+                            let d = wp.distance(stamps[si])
+                            let fall = brush_falloff(d, stroke.radius, stroke.hardness)
+                            if fall > max_fall {
+                                max_fall = fall
+                            }
+                        }
+                        if max_fall <= 1.0e-5 {
+                            continue
+                        }
+                        let alpha = max_fall * stroke.opacity * stroke.color[3]
+                        let cur = tex_get_px(tex, px, py)
+                        if stroke.erase {
+                            let da = cur[3].to_f32() / 255.0
+                            let na = zmodel.geom.clamp_f32(da * (1.0 - alpha), 0.0, 1.0)
+                            tex_set_px(mut tex, px, py, cur[0], cur[1], cur[2], f32_to_u8(na))
+                        } else {
+                            let dr = cur[0].to_f32() / 255.0
+                            let dg = cur[1].to_f32() / 255.0
+                            let db = cur[2].to_f32() / 255.0
+                            let da = cur[3].to_f32() / 255.0
+                            let nr = composite_channel(dr, stroke.color[0], alpha, stroke.blend)
+                            let ng = composite_channel(dg, stroke.color[1], alpha, stroke.blend)
+                            let nb = composite_channel(db, stroke.color[2], alpha, stroke.blend)
+                            let na = zmodel.geom.clamp_f32(da + alpha * (1.0 - da), 0.0, 1.0)
+                            tex_set_px(mut tex, px, py, f32_to_u8(nr), f32_to_u8(ng), f32_to_u8(nb), f32_to_u8(na))
+                        }
+                        touched += 1
+                    }
+                }
+            }
+        }
+    }
+    touched
+}

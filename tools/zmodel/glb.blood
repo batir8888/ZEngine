@@ -1,0 +1,712 @@
+namespace zmodel
+
+// Standard glTF 2.0 binary (`.glb`) exporter & importer matching ZEngine's exact coordinate conversion:
+// ZEngine/ZModel LH Y-up CW <-> glTF RH Y-up CCW by mirroring X (`[-x, y, z]`) and swapping triangle winding.
+
+priv fn flip_pos(p: math.Vec3) -> [f32; 3] {
+    [-p.x, p.y, p.z]
+}
+
+priv fn push_f32_le(mut buf: std.bytes.Bytes, v: f32) {
+    buf.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+}
+
+priv fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1].to_u16() << 8)
+}
+
+priv fn read_f32_le(bytes: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(bytes, off))
+}
+
+priv fn align4_zeros(mut buf: std.bytes.Bytes) {
+    while (buf.len() % 4) != 0 {
+        buf.push_byte(0)
+    }
+}
+
+priv fn align4_spaces(mut buf: std.bytes.Bytes) {
+    while (buf.len() % 4) != 0 {
+        buf.push_byte(32)
+    }
+}
+
+@derive(std.Json)
+priv struct GltfAsset {
+    version: str,
+    generator: str,
+}
+
+@derive(std.Json)
+priv struct GltfScene {
+    nodes: Vec<u32>,
+}
+
+@derive(std.Json)
+priv struct GltfNode {
+    name: str,
+    mesh: Option<u32>,
+}
+
+@derive(std.Json)
+priv struct GltfPrim {
+    attributes: Map<str, u32>,
+    indices: u32,
+    material: u32,
+}
+
+@derive(std.Json)
+priv struct GltfMesh {
+    name: str,
+    primitives: Vec<GltfPrim>,
+}
+
+@derive(std.Json)
+priv struct GltfTexInfo {
+    index: u32,
+}
+
+@derive(std.Json)
+priv struct GltfNormalTexInfo {
+    index: u32,
+    scale: f32,
+}
+
+@derive(std.Json)
+priv struct GltfOccTexInfo {
+    index: u32,
+    strength: f32,
+}
+
+@derive(std.Json)
+priv struct GltfPbr {
+    baseColorFactor: Vec<f32>,
+    metallicFactor: f32,
+    roughnessFactor: f32,
+    baseColorTexture: Option<GltfTexInfo>,
+    metallicRoughnessTexture: Option<GltfTexInfo>,
+}
+
+@derive(std.Json)
+priv struct GltfMaterial {
+    name: str,
+    pbrMetallicRoughness: GltfPbr,
+    normalTexture: Option<GltfNormalTexInfo>,
+    occlusionTexture: Option<GltfOccTexInfo>,
+    emissiveTexture: Option<GltfTexInfo>,
+    emissiveFactor: Vec<f32>,
+    doubleSided: bool,
+    alphaMode: str,
+    alphaCutoff: f32,
+}
+
+@derive(std.Json)
+priv struct GltfTexture {
+    source: u32,
+}
+
+@derive(std.Json)
+priv struct GltfImage {
+    name: str,
+    mimeType: str,
+    bufferView: u32,
+}
+
+@derive(std.Json)
+priv struct GltfBufferView {
+    buffer: u32,
+    byteOffset: u64,
+    byteLength: u64,
+    target: Option<u32>,
+}
+
+@derive(std.Json)
+priv struct GltfAccessor {
+    bufferView: u32,
+    componentType: u32,
+    count: u64,
+    r#type: str,
+    min: Option<Vec<f32>>,
+    max: Option<Vec<f32>>,
+}
+
+@derive(std.Json)
+priv struct GltfBuffer {
+    byteLength: u64,
+}
+
+@derive(std.Json)
+priv struct GltfRoot {
+    asset: GltfAsset,
+    scene: u32,
+    scenes: Vec<GltfScene>,
+    nodes: Vec<GltfNode>,
+    meshes: Vec<GltfMesh>,
+    materials: Vec<GltfMaterial>,
+    textures: Vec<GltfTexture>,
+    images: Vec<GltfImage>,
+    bufferViews: Vec<GltfBufferView>,
+    accessors: Vec<GltfAccessor>,
+    buffers: Vec<GltfBuffer>,
+}
+
+/// Exports a `ModelDocument` into standard glTF 2.0 Binary (`.glb`) bytes.
+pub fn export_glb_bytes(doc: ModelDocument) -> Vec<u8> fails { zmodel.geom.ModelError } {
+    let bin = std.bytes.Bytes.new()
+    let bvs: Vec<GltfBufferView> = []
+    let accs: Vec<GltfAccessor> = []
+    let nodes: Vec<GltfNode> = []
+    let meshes: Vec<GltfMesh> = []
+    let root_nodes: Vec<u32> = []
+
+    // 1. Export embedded PNG textures into BIN bufferViews
+    let g_images: Vec<GltfImage> = []
+    let g_textures: Vec<GltfTexture> = []
+    for ti in 0..doc.textures.len() {
+        let t = doc.textures[ti]
+        align4_zeros(mut bin)
+        let off = bin.len()
+        bin.push_bytes(t.png_bytes.view_of())
+        let bv_idx = bvs.len().to_u32()
+        bvs.push(GltfBufferView { buffer: 0, byteOffset: off, byteLength: t.png_bytes.len(), target: .None })
+        let img_idx = g_images.len().to_u32()
+        g_images.push(GltfImage { name: t.name.clone(), mimeType: t.mime.clone(), bufferView: bv_idx })
+        g_textures.push(GltfTexture { source: img_idx })
+    }
+
+    // 2. Materials
+    let g_mats: Vec<GltfMaterial> = []
+    for mi in 0..doc.materials.len() {
+        let m = doc.materials[mi]
+        let am = match m.alpha_mode {
+            zmodel.tex.AlphaMode.Opaque => "OPAQUE",
+            zmodel.tex.AlphaMode.Mask => "MASK",
+            zmodel.tex.AlphaMode.Blend => "BLEND",
+        }
+        let alb_tex: Option<GltfTexInfo> = if m.albedo_texture is .Some(i) && i.to_u64() < g_textures.len() {
+            .Some(GltfTexInfo { index: i })
+        } else { .None }
+        let mr_tex: Option<GltfTexInfo> = if m.metallic_roughness_texture is .Some(i) && i.to_u64() < g_textures.len() {
+            .Some(GltfTexInfo { index: i })
+        } else { .None }
+        let nrm_tex: Option<GltfNormalTexInfo> = if m.normal_texture is .Some(i) && i.to_u64() < g_textures.len() {
+            .Some(GltfNormalTexInfo { index: i, scale: m.normal_scale })
+        } else { .None }
+        let occ_tex: Option<GltfOccTexInfo> = if m.occlusion_texture is .Some(i) && i.to_u64() < g_textures.len() {
+            .Some(GltfOccTexInfo { index: i, strength: m.occlusion_strength })
+        } else { .None }
+        let em_tex: Option<GltfTexInfo> = if m.emissive_texture is .Some(i) && i.to_u64() < g_textures.len() {
+            .Some(GltfTexInfo { index: i })
+        } else { .None }
+
+        g_mats.push(GltfMaterial {
+            name: m.name.clone(),
+            pbrMetallicRoughness: GltfPbr {
+                baseColorFactor: [m.base_color[0], m.base_color[1], m.base_color[2], m.base_color[3]],
+                metallicFactor: m.metallic,
+                roughnessFactor: m.roughness,
+                baseColorTexture: move alb_tex,
+                metallicRoughnessTexture: move mr_tex,
+            },
+            normalTexture: move nrm_tex,
+            occlusionTexture: move occ_tex,
+            emissiveTexture: move em_tex,
+            emissiveFactor: [m.emissive[0], m.emissive[1], m.emissive[2]],
+            doubleSided: m.double_sided,
+            alphaMode: am,
+            alphaCutoff: m.alpha_cutoff,
+        })
+    }
+    if g_mats.is_empty() {
+        g_mats.push(GltfMaterial {
+            name: "Default",
+            pbrMetallicRoughness: GltfPbr {
+                baseColorFactor: [0.8, 0.8, 0.8, 1.0],
+                metallicFactor: 0.0,
+                roughnessFactor: 0.5,
+                baseColorTexture: .None,
+                metallicRoughnessTexture: .None,
+            },
+            normalTexture: .None,
+            occlusionTexture: .None,
+            emissiveTexture: .None,
+            emissiveFactor: [0.0, 0.0, 0.0],
+            doubleSided: false,
+            alphaMode: "OPAQUE",
+            alphaCutoff: 0.5,
+        })
+    }
+
+    // 3. Parts -> glTF Meshes & Nodes (split primitives per material slot)
+    for pi in 0..doc.parts.len() {
+        let part = doc.parts[pi]
+        if !part.visible || (part.role != "main" && part.role != "lowpoly") {
+            continue
+        }
+        let wm = doc_world_mesh(doc, pi)
+        if wm.faces.is_empty() {
+            continue
+        }
+        let vnorms = zmodel.geom.bmesh_vert_normals(wm)
+
+        // Collect used material slots
+        let mat_slots: Vec<u16> = []
+        for fi in 0..wm.faces.len() {
+            let ms = wm.faces[fi].material
+            if !mat_slots.contains(ms) {
+                mat_slots.push(ms)
+            }
+        }
+
+        let prims: Vec<GltfPrim> = []
+        for msi in 0..mat_slots.len() {
+            let slot = mat_slots[msi]
+            let pos_list: Vec<[f32; 3]> = []
+            let nrm_list: Vec<[f32; 3]> = []
+            let uv_list: Vec<[f32; 2]> = []
+            let idx_list: Vec<u32> = []
+
+            for fi in 0..wm.faces.len() {
+                let f = wm.faces[fi]
+                if f.material != slot {
+                    continue
+                }
+                let fnrm = zmodel.geom.bmesh_face_normal(wm, fi.to_u32())
+                let tris = zmodel.geom.triangulate_face_corners(wm, fi.to_u32())
+                for ti in 0..tris.len() {
+                    let (i0, i1, i2) = tris[ti]
+                    let corners = [i0, i1, i2]
+                    let base = pos_list.len().to_u32()
+                    for ck in 0..3 {
+                        let ci = corners[ck]
+                        let vid = f.verts[ci].to_u64()
+                        let p = wm.verts[vid].pos
+                        let n = if f.smooth { vnorms[vid] } else { fnrm }
+                        let uv = f.loops[ci].uv
+                        pos_list.push(flip_pos(p))
+                        nrm_list.push(flip_pos(n))
+                        uv_list.push([uv.x, uv.y])
+                    }
+                    // Swap winding (0, 2, 1) for RH glTF CCW convention
+                    idx_list.push(base)
+                    idx_list.push(base + 2)
+                    idx_list.push(base + 1)
+                }
+            }
+
+            if idx_list.is_empty() {
+                continue
+            }
+
+            // Write POSITION
+            align4_zeros(mut bin)
+            let p_off = bin.len()
+            let mn: Vec<f32> = [1.0e30, 1.0e30, 1.0e30]
+            let mx: Vec<f32> = [-1.0e30, -1.0e30, -1.0e30]
+            for i in 0..pos_list.len() {
+                let v = pos_list[i]
+                for k in 0..3 {
+                    push_f32_le(mut bin, v[k])
+                    if v[k] < mn[k] { mn[k] = v[k] }
+                    if v[k] > mx[k] { mx[k] = v[k] }
+                }
+            }
+            let p_bv = bvs.len().to_u32()
+            bvs.push(GltfBufferView { buffer: 0, byteOffset: p_off, byteLength: bin.len() - p_off, target: .Some(34962) })
+            let p_acc = accs.len().to_u32()
+            accs.push(GltfAccessor {
+                bufferView: p_bv,
+                componentType: 5126,
+                count: pos_list.len(),
+                r#type: "VEC3",
+                min: .Some(move mn),
+                max: .Some(move mx),
+            })
+
+            // Write NORMAL
+            align4_zeros(mut bin)
+            let n_off = bin.len()
+            for i in 0..nrm_list.len() {
+                let v = nrm_list[i]
+                push_f32_le(mut bin, v[0])
+                push_f32_le(mut bin, v[1])
+                push_f32_le(mut bin, v[2])
+            }
+            let n_bv = bvs.len().to_u32()
+            bvs.push(GltfBufferView { buffer: 0, byteOffset: n_off, byteLength: bin.len() - n_off, target: .Some(34962) })
+            let n_acc = accs.len().to_u32()
+            accs.push(GltfAccessor {
+                bufferView: n_bv,
+                componentType: 5126,
+                count: nrm_list.len(),
+                r#type: "VEC3",
+                min: .None,
+                max: .None,
+            })
+
+            // Write TEXCOORD_0
+            align4_zeros(mut bin)
+            let u_off = bin.len()
+            for i in 0..uv_list.len() {
+                let v = uv_list[i]
+                push_f32_le(mut bin, v[0])
+                push_f32_le(mut bin, v[1])
+            }
+            let u_bv = bvs.len().to_u32()
+            bvs.push(GltfBufferView { buffer: 0, byteOffset: u_off, byteLength: bin.len() - u_off, target: .Some(34962) })
+            let u_acc = accs.len().to_u32()
+            accs.push(GltfAccessor {
+                bufferView: u_bv,
+                componentType: 5126,
+                count: uv_list.len(),
+                r#type: "VEC2",
+                min: .None,
+                max: .None,
+            })
+
+            // Write INDICES
+            align4_zeros(mut bin)
+            let i_off = bin.len()
+            for i in 0..idx_list.len() {
+                bin.push_u32_le(idx_list[i])
+            }
+            let i_bv = bvs.len().to_u32()
+            bvs.push(GltfBufferView { buffer: 0, byteOffset: i_off, byteLength: bin.len() - i_off, target: .Some(34963) })
+            let i_acc = accs.len().to_u32()
+            accs.push(GltfAccessor {
+                bufferView: i_bv,
+                componentType: 5125,
+                count: idx_list.len(),
+                r#type: "SCALAR",
+                min: .None,
+                max: .None,
+            })
+
+            let attrs: Map<str, u32> = Map.new()
+            attrs.insert("POSITION", p_acc)
+            attrs.insert("NORMAL", n_acc)
+            attrs.insert("TEXCOORD_0", u_acc)
+            let mat_idx = if slot.to_u64() < g_mats.len() { slot.to_u32() } else { 0u32 }
+            prims.push(GltfPrim { attributes: move attrs, indices: i_acc, material: mat_idx })
+        }
+
+        if !prims.is_empty() {
+            let mesh_idx = meshes.len().to_u32()
+            meshes.push(GltfMesh { name: part.name.clone(), primitives: move prims })
+            let node_idx = nodes.len().to_u32()
+            nodes.push(GltfNode { name: part.name.clone(), mesh: .Some(mesh_idx) })
+            root_nodes.push(node_idx)
+        }
+    }
+
+    align4_zeros(mut bin)
+    let bin_bytes = std.bytes.Bytes.into_vec(move bin)
+    let bin_len = bin_bytes.len()
+
+    let root = GltfRoot {
+        asset: GltfAsset { version: "2.0", generator: "ZModel (Blood)" },
+        scene: 0,
+        scenes: [GltfScene { nodes: move root_nodes }],
+        nodes: move nodes,
+        meshes: move meshes,
+        materials: move g_mats,
+        textures: move g_textures,
+        images: move g_images,
+        bufferViews: move bvs,
+        accessors: move accs,
+        buffers: [GltfBuffer { byteLength: bin_len }],
+    }
+
+    let json_str = std.json.encode(root)
+    let json_buf = std.bytes.Bytes.new()
+    json_buf.push_str(json_str)
+    align4_spaces(mut json_buf)
+    let json_bytes = std.bytes.Bytes.into_vec(move json_buf)
+
+    let total_len: u32 = 12 + 8 + json_bytes.len().to_u32() + 8 + bin_len.to_u32()
+    let out = std.bytes.Bytes.with_capacity(total_len.to_u64())
+    // GLB header: magic "glTF", version 2, total length
+    out.push_u32_le(0x46546C67)
+    out.push_u32_le(2)
+    out.push_u32_le(total_len)
+    // JSON chunk
+    out.push_u32_le(json_bytes.len().to_u32())
+    out.push_u32_le(0x4E4F534A)
+    out.push_bytes(json_bytes.view_of())
+    // BIN chunk
+    out.push_u32_le(bin_len.to_u32())
+    out.push_u32_le(0x004E4942)
+    out.push_bytes(bin_bytes.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn export_glb_file(doc: ModelDocument, path: str) needs { std.sys.Fs } fails { zmodel.geom.ModelError } {
+    let bytes = export_glb_bytes(doc)?
+    std.sys.Fs.write(path, bytes) catch {
+        _ => fail zmodel.geom.err_io("failed to write GLB: $path"),
+    }
+}
+
+/// Imports a standard glTF 2.0 Binary (`.glb`) into an editable `ModelDocument` (reversing X-mirror & winding).
+pub fn import_glb_bytes(bytes: [u8], name: str) -> ModelDocument fails { zmodel.geom.ModelError } {
+    if bytes.len < 20 {
+        fail zmodel.geom.err_invalid("GLB file too short")
+    }
+    let magic = read_u32_le(bytes, 0)
+    if magic != 0x46546C67 {
+        fail zmodel.geom.err_invalid("invalid GLB magic header")
+    }
+
+    let json_slice: Vec<u8> = []
+    let bin_slice: Vec<u8> = []
+    let pos: u64 = 12
+    while pos + 8 <= bytes.len {
+        let clen = read_u32_le(bytes, pos).to_u64()
+        let ctype = read_u32_le(bytes, pos + 4)
+        pos += 8
+        if pos + clen > bytes.len {
+            break
+        }
+        if ctype == 0x4E4F534A {
+            for i in pos..(pos + clen) { json_slice.push(bytes[i]) }
+        } else if ctype == 0x004E4942 && bin_slice.is_empty() {
+            for i in pos..(pos + clen) { bin_slice.push(bytes[i]) }
+        }
+        let pad = (4 - (clen % 4)) % 4
+        pos += clen + pad
+    }
+
+    let root = std.json.Value.parse_bytes(json_slice.view_of()) catch {
+        _ => fail zmodel.geom.err_invalid("corrupt GLB JSON chunk"),
+    }
+
+    let doc = doc_new(name)
+    doc.materials = []
+
+    // BufferViews
+    let bv_off: Vec<u64> = []
+    let bv_len: Vec<u64> = []
+    let bv_stride: Vec<u64> = []
+    if root.get_view("bufferViews") is .Some(bvs_v) {
+        for i in 0..bvs_v.len() {
+            if bvs_v.at_view(i) is .Some(bv) {
+                let off = if bv.get_view("byteOffset") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                let len = if bv.get_view("byteLength") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                let st = if bv.get_view("byteStride") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                bv_off.push(off)
+                bv_len.push(len)
+                bv_stride.push(st)
+            }
+        }
+    }
+
+    // Embedded images
+    if root.get_view("images") is .Some(imgs_v) {
+        for i in 0..imgs_v.len() {
+            if imgs_v.at_view(i) is .Some(im) {
+                let iname = if im.get_view("name") is .Some(x) { x.as_str() ?? "image_$i" } else { "image_$i" }
+                let mime = if im.get_view("mimeType") is .Some(x) { x.as_str() ?? "image/png" } else { "image/png" }
+                let data: Vec<u8> = []
+                if im.get_view("bufferView") is .Some(bvi_v) {
+                    if bvi_v.as_u64() is .Some(bvi) && bvi < bv_off.len() {
+                        let s = bv_off[bvi]
+                        let e = s + bv_len[bvi]
+                        if e <= bin_slice.len() {
+                            for k in s..e { data.push(bin_slice[k]) }
+                        }
+                    }
+                }
+                doc.textures.push(zmodel.tex.EmbeddedTexture { name: move iname, mime: move mime, png_bytes: move data })
+            }
+        }
+    }
+
+    // Materials
+    if root.get_view("materials") is .Some(mats_v) {
+        for i in 0..mats_v.len() {
+            if mats_v.at_view(i) is .Some(mv) {
+                let m = ModelMaterial {}
+                if mv.get_view("name") is .Some(x) {
+                    if x.as_str() is .Some(s) { m.name = move s }
+                }
+                if mv.get_view("doubleSided") is .Some(x) { m.double_sided = x.as_bool() ?? false }
+                if mv.get_view("alphaMode") is .Some(x) {
+                    if x.as_str() is .Some(s) { m.alpha_mode = zmodel.tex.parse_alpha_mode(s) }
+                }
+                if mv.get_view("pbrMetallicRoughness") is .Some(pbr) {
+                    if pbr.get_view("metallicFactor") is .Some(x) {
+                        if x.as_f64() is .Some(v) { m.metallic = v.to_f32() }
+                    }
+                    if pbr.get_view("roughnessFactor") is .Some(x) {
+                        if x.as_f64() is .Some(v) { m.roughness = v.to_f32() }
+                    }
+                    if pbr.get_view("baseColorFactor") is .Some(arr) && arr.len() >= 4 {
+                        let r = (if arr.at_view(0) is .Some(v) { v.as_f64() ?? 1.0 } else { 1.0 }).to_f32()
+                        let g = (if arr.at_view(1) is .Some(v) { v.as_f64() ?? 1.0 } else { 1.0 }).to_f32()
+                        let b = (if arr.at_view(2) is .Some(v) { v.as_f64() ?? 1.0 } else { 1.0 }).to_f32()
+                        let a = (if arr.at_view(3) is .Some(v) { v.as_f64() ?? 1.0 } else { 1.0 }).to_f32()
+                        m.base_color = [r, g, b, a]
+                    }
+                    if pbr.get_view("baseColorTexture") is .Some(ti) {
+                        if ti.get_view("index") is .Some(idx_v) {
+                            if idx_v.as_u64() is .Some(idx) { m.albedo_texture = .Some(idx.to_u32()) }
+                        }
+                    }
+                    if pbr.get_view("metallicRoughnessTexture") is .Some(ti) {
+                        if ti.get_view("index") is .Some(idx_v) {
+                            if idx_v.as_u64() is .Some(idx) { m.metallic_roughness_texture = .Some(idx.to_u32()) }
+                        }
+                    }
+                }
+                if mv.get_view("normalTexture") is .Some(ti) {
+                    if ti.get_view("index") is .Some(idx_v) {
+                        if idx_v.as_u64() is .Some(idx) { m.normal_texture = .Some(idx.to_u32()) }
+                    }
+                }
+                doc.materials.push(move m)
+            }
+        }
+    }
+    if doc.materials.is_empty() {
+        doc.materials.push(ModelMaterial {})
+    }
+
+    // Accessor metadata
+    let acc_bv: Vec<u64> = []
+    let acc_off: Vec<u64> = []
+    let acc_ct: Vec<u64> = []
+    let acc_cnt: Vec<u64> = []
+    if root.get_view("accessors") is .Some(accs_v) {
+        for i in 0..accs_v.len() {
+            if accs_v.at_view(i) is .Some(a) {
+                let bv = if a.get_view("bufferView") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                let off = if a.get_view("byteOffset") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                let ct = if a.get_view("componentType") is .Some(x) { x.as_u64() ?? 5126 } else { 5126 }
+                let cnt = if a.get_view("count") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                acc_bv.push(bv)
+                acc_off.push(off)
+                acc_ct.push(ct)
+                acc_cnt.push(cnt)
+            }
+        }
+    }
+
+    // Meshes -> ModelParts
+    if root.get_view("meshes") is .Some(meshes_v) {
+        for mi in 0..meshes_v.len() {
+            if meshes_v.at_view(mi) is .Some(mv) {
+                let mname = if mv.get_view("name") is .Some(x) { x.as_str() ?? "Part_$mi" } else { "Part_$mi" }
+                let bm = zmodel.geom.bmesh_new()
+                if mv.get_view("primitives") is .Some(prims_v) {
+                    for pi in 0..prims_v.len() {
+                        if prims_v.at_view(pi) is .Some(pv) {
+                            let mat_slot: u16 = if pv.get_view("material") is .Some(x) { (x.as_u64() ?? 0).to_u16() } else { 0 }
+                            let pos_ai: Option<u64> = if pv.get_view("attributes") is .Some(attrs) {
+                                if attrs.get_view("POSITION") is .Some(x) { x.as_u64() } else { .None }
+                            } else { .None }
+                            let uv_ai: Option<u64> = if pv.get_view("attributes") is .Some(attrs) {
+                                if attrs.get_view("TEXCOORD_0") is .Some(x) { x.as_u64() } else { .None }
+                            } else { .None }
+                            let idx_ai: Option<u64> = if pv.get_view("indices") is .Some(x) { x.as_u64() } else { .None }
+
+                            let .Some(pai) = pos_ai else { continue }
+                            if pai >= acc_cnt.len() { continue }
+                            let vcnt = acc_cnt[pai]
+                            let pbv = acc_bv[pai]
+                            let pbase = bv_off[pbv] + acc_off[pai]
+                            let pstep = if bv_stride[pbv] > 0 { bv_stride[pbv] } else { 12 }
+
+                            let base_vid = bm.verts.len().to_u32()
+                            let prim_uvs: Vec<math.Vec2> = []
+                            for vi in 0..vcnt {
+                                let o = pbase + vi * pstep
+                                if o + 12 <= bin_slice.len() {
+                                    let x = -read_f32_le(bin_slice.view_of(), o)
+                                    let y = read_f32_le(bin_slice.view_of(), o + 4)
+                                    let z = read_f32_le(bin_slice.view_of(), o + 8)
+                                    let _ = zmodel.geom.bmesh_add_vert(mut bm, zmodel.geom.v3(x, y, z))
+                                }
+                                prim_uvs.push(math.Vec2.ZERO)
+                            }
+                            if uv_ai is .Some(uai) && uai < acc_cnt.len() {
+                                let ubv = acc_bv[uai]
+                                let ubase = bv_off[ubv] + acc_off[uai]
+                                let ustep = if bv_stride[ubv] > 0 { bv_stride[ubv] } else { 8 }
+                                let ucnt = if acc_cnt[uai] < vcnt { acc_cnt[uai] } else { vcnt }
+                                for vi in 0..ucnt {
+                                    let o = ubase + vi * ustep
+                                    if o + 8 <= bin_slice.len() {
+                                        let u = read_f32_le(bin_slice.view_of(), o)
+                                        let v = read_f32_le(bin_slice.view_of(), o + 4)
+                                        prim_uvs[vi] = zmodel.geom.v2(u, v)
+                                    }
+                                }
+                            }
+
+                            let indices: Vec<u32> = []
+                            if idx_ai is .Some(iai) && iai < acc_cnt.len() {
+                                let ibv = acc_bv[iai]
+                                let ibase = bv_off[ibv] + acc_off[iai]
+                                let ict = acc_ct[iai]
+                                let icnt = acc_cnt[iai]
+                                for ii in 0..icnt {
+                                    if ict == 5123 && ibase + ii * 2 + 2 <= bin_slice.len() {
+                                        indices.push(read_u16_le(bin_slice.view_of(), ibase + ii * 2).to_u32())
+                                    } else if ict == 5125 && ibase + ii * 4 + 4 <= bin_slice.len() {
+                                        indices.push(read_u32_le(bin_slice.view_of(), ibase + ii * 4))
+                                    } else if ict == 5121 && ibase + ii < bin_slice.len() {
+                                        indices.push(bin_slice[ibase + ii].to_u32())
+                                    }
+                                }
+                            } else {
+                                for vi in 0..vcnt { indices.push(vi.to_u32()) }
+                            }
+
+                            let t: u64 = 0
+                            while t + 2 < indices.len() {
+                                // Reverse winding (0, 2, 1) back to ZModel LH CW
+                                let a = indices[t]
+                                let b = indices[t + 2]
+                                let c = indices[t + 1]
+                                if a.to_u64() < vcnt && b.to_u64() < vcnt && c.to_u64() < vcnt && a != b && b != c && a != c {
+                                    let _ = try zmodel.geom.bmesh_add_face(
+                                        mut bm,
+                                        [base_vid + a, base_vid + b, base_vid + c],
+                                        [
+                                            zmodel.geom.LoopData { uv: prim_uvs[a.to_u64()] },
+                                            zmodel.geom.LoopData { uv: prim_uvs[b.to_u64()] },
+                                            zmodel.geom.LoopData { uv: prim_uvs[c.to_u64()] },
+                                        ],
+                                        mat_slot,
+                                        true,
+                                    )
+                                }
+                                t += 3
+                            }
+                        }
+                    }
+                }
+                if !bm.faces.is_empty() {
+                    let welded = zmodel.geom.op_merge_by_distance(bm, 1.0e-5)?
+                    doc.parts.push(ModelPart { name: move mname, mesh: move welded })
+                }
+            }
+        }
+    }
+
+    doc
+}
+
+pub fn import_glb_file(path: str, name: str) -> ModelDocument needs { std.sys.Fs } fails { zmodel.geom.ModelError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        _ => fail zmodel.geom.err_io("failed to read GLB: $path"),
+    }
+    import_glb_bytes(bytes.view_of(), name)?
+}

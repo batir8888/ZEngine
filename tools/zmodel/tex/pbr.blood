@@ -1,0 +1,302 @@
+namespace zmodel.tex
+
+@derive(Eq, Show, Copy)
+pub enum AlphaMode {
+    Opaque,
+    Mask,
+    Blend,
+}
+
+pub fn alpha_mode_str(m: AlphaMode) -> str {
+    match m {
+        AlphaMode.Opaque => "opaque",
+        AlphaMode.Mask => "mask",
+        AlphaMode.Blend => "blend",
+    }
+}
+
+pub fn parse_alpha_mode(s: str) -> AlphaMode {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "mask" => AlphaMode.Mask,
+        "blend" => AlphaMode.Blend,
+        _ => AlphaMode.Opaque,
+    }
+}
+
+pub struct EmbeddedTexture {
+    pub name: str,
+    pub mime: str = "image/png",
+    pub png_bytes: Vec<u8> = [],
+}
+
+pub struct RgbaTex {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+pub fn tex_new(width: u32, height: u32) -> RgbaTex {
+    let n = width.to_u64() * height.to_u64() * 4
+    RgbaTex { width: width, height: height, data: Vec.filled(n, 0u8) }
+}
+
+pub fn tex_solid(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) -> RgbaTex {
+    let n = width.to_u64() * height.to_u64()
+    let data = Vec.with_capacity<u8>(n * 4)
+    for _ in 0..n {
+        data.push(r)
+        data.push(g)
+        data.push(b)
+        data.push(a)
+    }
+    RgbaTex { width: width, height: height, data: move data }
+}
+
+pub fn f32_to_u8(v: f32) -> u8 {
+    let c = zmodel.geom.clamp_f32(v, 0.0, 1.0)
+    std.f32.round(c * 255.0).to_u8()
+}
+
+pub fn tex_get_px(tex: RgbaTex, x: u32, y: u32) -> [u8; 4] {
+    if tex.width == 0 || tex.height == 0 {
+        return [0, 0, 0, 255]
+    }
+    let cx = if x >= tex.width { tex.width - 1 } else { x }
+    let cy = if y >= tex.height { tex.height - 1 } else { y }
+    let i = (cy.to_u64() * tex.width.to_u64() + cx.to_u64()) * 4
+    [tex.data[i], tex.data[i + 1], tex.data[i + 2], tex.data[i + 3]]
+}
+
+pub fn tex_set_px(mut tex: RgbaTex, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+    if x >= tex.width || y >= tex.height {
+        return
+    }
+    let i = (y.to_u64() * tex.width.to_u64() + x.to_u64()) * 4
+    tex.data[i] = r
+    tex.data[i + 1] = g
+    tex.data[i + 2] = b
+    tex.data[i + 3] = a
+}
+
+priv fn wrap_coord(c: i64, lim: u32) -> u32 {
+    let l = lim.to_i64()
+    if l <= 0 {
+        return 0
+    }
+    let m = c % l
+    if m < 0 { (m + l).to_u32() } else { m.to_u32() }
+}
+
+priv fn clamp_coord(c: i64, lim: u32) -> u32 {
+    if lim == 0 {
+        return 0
+    }
+    if c < 0 { 0 } else if c >= lim.to_i64() { lim - 1 } else { c.to_u32() }
+}
+
+priv fn decode_px(tex: RgbaTex, x: u32, y: u32, is_srgb: bool) -> [f32; 4] {
+    let p = tex_get_px(tex, x, y)
+    let r = if is_srgb { color.from_srgb_u8(p[0]) } else { p[0].to_f32() / 255.0 }
+    let g = if is_srgb { color.from_srgb_u8(p[1]) } else { p[1].to_f32() / 255.0 }
+    let b = if is_srgb { color.from_srgb_u8(p[2]) } else { p[2].to_f32() / 255.0 }
+    let a = p[3].to_f32() / 255.0
+    [r, g, b, a]
+}
+
+/// Bilinear wrap-mode sampling in UV space; converts RGB from sRGB to linear when `is_srgb` is true.
+pub fn tex_sample_bilinear(tex: RgbaTex, uv: math.Vec2, is_srgb: bool) -> [f32; 4] {
+    if tex.width == 0 || tex.height == 0 {
+        return [1.0, 1.0, 1.0, 1.0]
+    }
+    let u = std.f32.rem_euclid(uv.x, 1.0)
+    let v = std.f32.rem_euclid(uv.y, 1.0)
+    let fx = u * tex.width.to_f32() - 0.5
+    let fy = v * tex.height.to_f32() - 0.5
+    let ix = std.f32.floor(fx).to_i64()
+    let iy = std.f32.floor(fy).to_i64()
+    let tx = fx - std.f32.floor(fx)
+    let ty = fy - std.f32.floor(fy)
+
+    let x0 = wrap_coord(ix, tex.width)
+    let x1 = wrap_coord(ix + 1, tex.width)
+    let y0 = wrap_coord(iy, tex.height)
+    let y1 = wrap_coord(iy + 1, tex.height)
+
+    let a = decode_px(tex, x0, y0, is_srgb)
+    let b = decode_px(tex, x1, y0, is_srgb)
+    let c = decode_px(tex, x0, y1, is_srgb)
+    let d = decode_px(tex, x1, y1, is_srgb)
+
+    let r0 = a[0] * (1.0 - tx) + b[0] * tx
+    let r1 = c[0] * (1.0 - tx) + d[0] * tx
+    let g0 = a[1] * (1.0 - tx) + b[1] * tx
+    let g1 = c[1] * (1.0 - tx) + d[1] * tx
+    let b0 = a[2] * (1.0 - tx) + b[2] * tx
+    let b1 = c[2] * (1.0 - tx) + d[2] * tx
+    let a0 = a[3] * (1.0 - tx) + b[3] * tx
+    let a1 = c[3] * (1.0 - tx) + d[3] * tx
+
+    [
+        r0 * (1.0 - ty) + r1 * ty,
+        g0 * (1.0 - ty) + g1 * ty,
+        b0 * (1.0 - ty) + b1 * ty,
+        a0 * (1.0 - ty) + a1 * ty,
+    ]
+}
+
+pub fn tex_encode_png(tex: RgbaTex) -> Vec<u8> fails { zmodel.geom.ModelError } {
+    let img = image.Image { w: tex.width, h: tex.height, pixels: tex.data.clone() }
+    image.png_encode(img) catch {
+        _ => fail zmodel.geom.err_io("PNG encoding failed"),
+    }
+}
+
+pub fn tex_decode_png(bytes: [u8]) -> RgbaTex fails { zmodel.geom.ModelError } {
+    let img = image.decode(bytes, image.Caps {}) catch {
+        _ => fail zmodel.geom.err_io("image decoding failed"),
+    }
+    RgbaTex { width: img.w, height: img.h, data: move img.pixels }
+}
+
+/// Multi-pass UV island edge dilation (padding) to eliminate mipmap seam bleeding.
+pub fn tex_dilate(mut tex: RgbaTex, coverage: Vec<bool>, passes: u32) {
+    let w = tex.width.to_u64()
+    let h = tex.height.to_u64()
+    if w == 0 || h == 0 || passes == 0 {
+        return
+    }
+    let filled = coverage.clone()
+    for _ in 0..passes {
+        let next_filled = filled.clone()
+        let next_data = tex.data.clone()
+        let changed = false
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x
+                if filled[idx] {
+                    continue
+                }
+                let r_sum: u32 = 0
+                let g_sum: u32 = 0
+                let b_sum: u32 = 0
+                let a_sum: u32 = 0
+                let cnt: u32 = 0
+                for dy_u in 0u64..3u64 {
+                    for dx_u in 0u64..3u64 {
+                        if dx_u == 1 && dy_u == 1 {
+                            continue
+                        }
+                        let nx = x.to_i64() + dx_u.to_i64() - 1
+                        let ny = y.to_i64() + dy_u.to_i64() - 1
+                        if nx >= 0 && nx < w.to_i64() && ny >= 0 && ny < h.to_i64() {
+                            let nidx = ny.to_u64() * w + nx.to_u64()
+                            if filled[nidx] {
+                                let p = nidx * 4
+                                r_sum += tex.data[p].to_u32()
+                                g_sum += tex.data[p + 1].to_u32()
+                                b_sum += tex.data[p + 2].to_u32()
+                                a_sum += tex.data[p + 3].to_u32()
+                                cnt += 1
+                            }
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    let p = idx * 4
+                    next_data[p] = (r_sum / cnt).to_u8()
+                    next_data[p + 1] = (g_sum / cnt).to_u8()
+                    next_data[p + 2] = (b_sum / cnt).to_u8()
+                    next_data[p + 3] = (a_sum / cnt).to_u8()
+                    next_filled[idx] = true
+                    changed = true
+                }
+            }
+        }
+        tex.data = move next_data
+        filled = move next_filled
+        if !changed {
+            break
+        }
+    }
+}
+
+/// Converts a scalar heightfield into a tangent-space normal map via the isotropic 3x3 Scharr operator.
+pub fn height_to_normal(
+    height: Vec<f32>,
+    w: u32,
+    h: u32,
+    strength: f32,
+    invert_y: bool,
+    tileable: bool,
+) -> (RgbaTex, f32) {
+    let out = tex_new(w, h)
+    if w == 0 || h == 0 {
+        return (out, 0.0)
+    }
+    let wu = w.to_u64()
+    let y_sign: f32 = if invert_y { -1.0 } else { 1.0 }
+    let slope_sum: f64 = 0.0
+
+    for y in 0..h {
+        for x in 0..w {
+            let yi = y.to_i64()
+            let xi = x.to_i64()
+            let x_m = if tileable { wrap_coord(xi - 1, w) } else { clamp_coord(xi - 1, w) }
+            let x_p = if tileable { wrap_coord(xi + 1, w) } else { clamp_coord(xi + 1, w) }
+            let y_m = if tileable { wrap_coord(yi - 1, h) } else { clamp_coord(yi - 1, h) }
+            let y_p = if tileable { wrap_coord(yi + 1, h) } else { clamp_coord(yi + 1, h) }
+
+            let h_mm = height[y_m.to_u64() * wu + x_m.to_u64()]
+            let h_0m = height[y_m.to_u64() * wu + x.to_u64()]
+            let h_pm = height[y_m.to_u64() * wu + x_p.to_u64()]
+            let h_m0 = height[y.to_u64() * wu + x_m.to_u64()]
+            let h_p0 = height[y.to_u64() * wu + x_p.to_u64()]
+            let h_mp = height[y_p.to_u64() * wu + x_m.to_u64()]
+            let h_0p = height[y_p.to_u64() * wu + x.to_u64()]
+            let h_pp = height[y_p.to_u64() * wu + x_p.to_u64()]
+
+            let gx = (3.0 * h_pm + 10.0 * h_p0 + 3.0 * h_pp - 3.0 * h_mm - 10.0 * h_m0 - 3.0 * h_mp) / 32.0
+            let gy = (3.0 * h_mp + 10.0 * h_0p + 3.0 * h_pp - 3.0 * h_mm - 10.0 * h_0m - 3.0 * h_pm) / 32.0
+
+            let nx = -gx * strength
+            let ny = -gy * strength * y_sign
+            let nz: f32 = 1.0
+            let inv = 1.0 / std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+            let sx = nx * inv
+            let sy = ny * inv
+            let sz = nz * inv
+            slope_sum += std.f32.sqrt(sx * sx + sy * sy).to_f64()
+
+            tex_set_px(
+                mut out,
+                x,
+                y,
+                f32_to_u8(sx * 0.5 + 0.5),
+                f32_to_u8(sy * 0.5 + 0.5),
+                f32_to_u8(sz * 0.5 + 0.5),
+                255,
+            )
+        }
+    }
+
+    let mean_slope = (slope_sum / (w.to_u64() * h.to_u64()).to_f64()).to_f32()
+    (out, mean_slope)
+}
+
+/// Packs scalar AO (R), Roughness (G), and Metallic (B) into glTF metallicRoughnessTexture format.
+pub fn pack_orm(ao: Vec<f32>, roughness: Vec<f32>, metallic: Vec<f32>, w: u32, h: u32) -> RgbaTex {
+    let out = tex_new(w, h)
+    let n = w.to_u64() * h.to_u64()
+    for i in 0..n {
+        let p = i * 4
+        let r = if i < ao.len() { f32_to_u8(ao[i]) } else { 255u8 }
+        let g = if i < roughness.len() { f32_to_u8(roughness[i]) } else { 128u8 }
+        let b = if i < metallic.len() { f32_to_u8(metallic[i]) } else { 0u8 }
+        out.data[p] = r
+        out.data[p + 1] = g
+        out.data[p + 2] = b
+        out.data[p + 3] = 255
+    }
+    out
+}

@@ -1,0 +1,484 @@
+namespace zmodel.geom
+
+@derive(Copy)
+pub struct LoopData {
+    pub uv: math.Vec2 = math.Vec2.ZERO,
+    pub uv1: math.Vec2 = math.Vec2.ZERO,
+}
+
+@derive(Copy, std.Json)
+pub struct SkinEntry {
+    pub bone: u16,
+    pub weight: f32,
+}
+
+pub struct Vert {
+    pub pos: math.Vec3,
+    pub weights: Vec<SkinEntry> = [],
+}
+
+@derive(Copy)
+pub struct Edge {
+    pub v0: u32,
+    pub v1: u32,
+    pub crease: f32 = 0.0,
+    pub sharp: bool = false,
+    pub seam: bool = false,
+}
+
+pub struct Face {
+    pub verts: Vec<u32>,
+    pub loops: Vec<LoopData>,
+    pub material: u16 = 0,
+    pub smooth: bool = false,
+}
+
+@derive(Copy)
+pub struct MorphDelta {
+    pub vert: u32,
+    pub delta: math.Vec3,
+}
+
+pub struct MorphTarget {
+    pub name: str,
+    pub default_weight: f32 = 0.0,
+    pub deltas: Vec<MorphDelta> = [],
+}
+
+@derive(std.Json)
+pub struct TagSummary {
+    pub faces: Map<str, u64>,
+    pub edges: Map<str, u64>,
+    pub verts: Map<str, u64>,
+}
+
+@derive(std.Json)
+pub struct MeshSummary {
+    pub verts: u64,
+    pub edges: u64,
+    pub faces: u64,
+    pub quads: u64,
+    pub tris: u64,
+    pub ngons: u64,
+    pub estimated_tris: u64,
+    pub bounds_min: Vec<f32>,
+    pub bounds_max: Vec<f32>,
+    pub dimensions: Vec<f32>,
+    pub boundary_edges: u64,
+    pub non_manifold_edges: u64,
+    pub material_slots: Vec<u16>,
+    pub tags: TagSummary,
+    pub morph_targets: Vec<str>,
+    pub has_skin_weights: bool,
+}
+
+pub struct BMesh {
+    pub verts: Vec<Vert> = [],
+    pub edges: Vec<Edge> = [],
+    pub faces: Vec<Face> = [],
+    pub edge_map: Map<u64, u32> = Map.new(),
+    pub face_tags: Map<str, Vec<u32>> = Map.new(),
+    pub edge_tags: Map<str, Vec<u32>> = Map.new(),
+    pub vert_tags: Map<str, Vec<u32>> = Map.new(),
+    pub morphs: Vec<MorphTarget> = [],
+}
+
+pub fn edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a <= b { a } else { b }
+    let hi = if a <= b { b } else { a }
+    (lo.to_u64() << 32) | hi.to_u64()
+}
+
+pub fn bmesh_new() -> BMesh {
+    BMesh {}
+}
+
+pub fn bmesh_add_vert(mut m: BMesh, pos: math.Vec3) -> u32 {
+    let id = m.verts.len().to_u32()
+    m.verts.push(Vert { pos: pos })
+    id
+}
+
+pub fn bmesh_add_vert_weighted(mut m: BMesh, pos: math.Vec3, move weights: Vec<SkinEntry>) -> u32 {
+    let id = m.verts.len().to_u32()
+    m.verts.push(Vert { pos: pos, weights: move weights })
+    id
+}
+
+pub fn bmesh_ensure_edge(mut m: BMesh, a: u32, b: u32) -> u32 {
+    let key = edge_key(a, b)
+    if m.edge_map.lookup(key) is .Some(eid) {
+        return eid
+    }
+    let eid = m.edges.len().to_u32()
+    let lo = if a <= b { a } else { b }
+    let hi = if a <= b { b } else { a }
+    m.edges.push(Edge { v0: lo, v1: hi })
+    m.edge_map.insert(key, eid)
+    eid
+}
+
+pub fn bmesh_edge_between(m: BMesh, a: u32, b: u32) -> Option<u32> {
+    m.edge_map.lookup(edge_key(a, b))
+}
+
+pub fn bmesh_add_face(
+    mut m: BMesh,
+    move verts: Vec<u32>,
+    move loops: Vec<LoopData>,
+    material: u16,
+    smooth: bool,
+) -> u32 fails { ModelError } {
+    if verts.len() < 3 {
+        fail err_invalid("face requires at least 3 vertices")
+    }
+    let n = verts.len()
+    let actual_loops: Vec<LoopData> = if loops.len() == n {
+        move loops
+    } else {
+        Vec.filled(n, LoopData {})
+    }
+    for i in 0..n {
+        let a = verts[i]
+        let b = verts[(i + 1) % n]
+        if a.to_u64() >= m.verts.len() || b.to_u64() >= m.verts.len() {
+            fail err_invalid("face vertex index out of bounds")
+        }
+        if a != b {
+            bmesh_ensure_edge(mut m, a, b)
+        }
+    }
+    let fid = m.faces.len().to_u32()
+    m.faces.push(Face { verts: move verts, loops: move actual_loops, material: material, smooth: smooth })
+    fid
+}
+
+pub fn bmesh_tag_faces(mut m: BMesh, tag: str, ids: Vec<u32>) {
+    let existing = m.face_tags.lookup(tag) ?? []
+    let out = existing
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if !out.contains(id) {
+            out.push(id)
+        }
+    }
+    m.face_tags.insert(tag.clone(), move out)
+}
+
+pub fn bmesh_tag_edges(mut m: BMesh, tag: str, ids: Vec<u32>) {
+    let existing = m.edge_tags.lookup(tag) ?? []
+    let out = existing
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if !out.contains(id) {
+            out.push(id)
+        }
+    }
+    m.edge_tags.insert(tag.clone(), move out)
+}
+
+pub fn bmesh_tag_verts(mut m: BMesh, tag: str, ids: Vec<u32>) {
+    let existing = m.vert_tags.lookup(tag) ?? []
+    let out = existing
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if !out.contains(id) {
+            out.push(id)
+        }
+    }
+    m.vert_tags.insert(tag.clone(), move out)
+}
+
+pub fn bmesh_face_normal(m: BMesh, fid: u32) -> math.Vec3 {
+    let f = m.faces[fid.to_u64()]
+    if f.verts.len() < 3 {
+        return math.Vec3.Y
+    }
+    let p0 = m.verts[f.verts[0].to_u64()].pos
+    let acc = math.Vec3.ZERO
+    for i in 1..(f.verts.len() - 1) {
+        let p1 = m.verts[f.verts[i].to_u64()].pos
+        let p2 = m.verts[f.verts[i + 1].to_u64()].pos
+        acc = acc.add(p1.sub(p0).cross(p2.sub(p0)))
+    }
+    let n = acc.normalize_or_zero()
+    if n.length_sq() < 1.0e-10 { math.Vec3.Y } else { n }
+}
+
+pub fn bmesh_face_area(m: BMesh, fid: u32) -> f32 {
+    let f = m.faces[fid.to_u64()]
+    if f.verts.len() < 3 {
+        return 0.0
+    }
+    let p0 = m.verts[f.verts[0].to_u64()].pos
+    let acc = math.Vec3.ZERO
+    for i in 1..(f.verts.len() - 1) {
+        let p1 = m.verts[f.verts[i].to_u64()].pos
+        let p2 = m.verts[f.verts[i + 1].to_u64()].pos
+        acc = acc.add(p1.sub(p0).cross(p2.sub(p0)))
+    }
+    acc.length() * 0.5
+}
+
+pub fn bmesh_face_center(m: BMesh, fid: u32) -> math.Vec3 {
+    let f = m.faces[fid.to_u64()]
+    if f.verts.is_empty() {
+        return math.Vec3.ZERO
+    }
+    let sum = math.Vec3.ZERO
+    for i in 0..f.verts.len() {
+        sum = sum.add(m.verts[f.verts[i].to_u64()].pos)
+    }
+    sum.scale(1.0 / f.verts.len().to_f32())
+}
+
+pub fn bmesh_edge_center(m: BMesh, eid: u32) -> math.Vec3 {
+    let e = m.edges[eid.to_u64()]
+    m.verts[e.v0.to_u64()].pos.add(m.verts[e.v1.to_u64()].pos).scale(0.5)
+}
+
+pub fn bmesh_bounds(m: BMesh) -> Aabb {
+    let bb = aabb_empty()
+    for i in 0..m.verts.len() {
+        bb = aabb_include(bb, m.verts[i].pos)
+    }
+    bb
+}
+
+/// Computes area-weighted vertex normals for smooth shading.
+pub fn bmesh_vert_normals(m: BMesh) -> Vec<math.Vec3> {
+    let normals = Vec.filled(m.verts.len(), math.Vec3.ZERO)
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        if f.verts.len() < 3 {
+            continue
+        }
+        let p0 = m.verts[f.verts[0].to_u64()].pos
+        let acc = math.Vec3.ZERO
+        for i in 1..(f.verts.len() - 1) {
+            let p1 = m.verts[f.verts[i].to_u64()].pos
+            let p2 = m.verts[f.verts[i + 1].to_u64()].pos
+            acc = acc.add(p1.sub(p0).cross(p2.sub(p0)))
+        }
+        for i in 0..f.verts.len() {
+            let vi = f.verts[i].to_u64()
+            normals[vi] = normals[vi].add(acc)
+        }
+    }
+    for i in 0..normals.len() {
+        let n = normals[i].normalize_or_zero()
+        normals[i] = if n.length_sq() < 1.0e-10 { math.Vec3.Y } else { n }
+    }
+    normals
+}
+
+/// Builds edge-to-face adjacency table (indexed by EdgeId).
+pub fn bmesh_edge_faces(m: BMesh) -> Vec<Vec<u32>> {
+    let adj: Vec<Vec<u32>> = []
+    for _ in 0..m.edges.len() {
+        adj.push([])
+    }
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let n = f.verts.len()
+        for i in 0..n {
+            let a = f.verts[i]
+            let b = f.verts[(i + 1) % n]
+            if bmesh_edge_between(m, a, b) is .Some(eid) {
+                let fid = fi.to_u32()
+                let idx = eid.to_u64()
+                if !adj[idx].contains(fid) {
+                    adj[idx].push(fid)
+                }
+            }
+        }
+    }
+    adj
+}
+
+/// Dihedral angle in degrees between the two faces sharing an edge (None for boundary or non-manifold).
+pub fn bmesh_edge_dihedral_deg(m: BMesh, edge_faces: Vec<Vec<u32>>, eid: u32) -> Option<f32> {
+    let ef = edge_faces[eid.to_u64()]
+    if ef.len() != 2 {
+        return .None
+    }
+    let n0 = bmesh_face_normal(m, ef[0])
+    let n1 = bmesh_face_normal(m, ef[1])
+    let d = clamp_f32(n0.dot(n1), -1.0, 1.0)
+    .Some(std.f32.acos(d) * RAD2DEG)
+}
+
+/// Fan-triangulates a face into local corner index triples `[i0, i1, i2]`.
+/// For quads, picks the shorter diagonal to avoid degenerate/folded splits.
+pub fn triangulate_face_corners(m: BMesh, fid: u32) -> Vec<(u64, u64, u64)> {
+    let f = m.faces[fid.to_u64()]
+    let n = f.verts.len()
+    let tris: Vec<(u64, u64, u64)> = []
+    if n < 3 {
+        return tris
+    }
+    if n == 3 {
+        tris.push((0, 1, 2))
+        return tris
+    }
+    if n == 4 {
+        let p0 = m.verts[f.verts[0].to_u64()].pos
+        let p1 = m.verts[f.verts[1].to_u64()].pos
+        let p2 = m.verts[f.verts[2].to_u64()].pos
+        let p3 = m.verts[f.verts[3].to_u64()].pos
+        if p0.distance_sq(p2) <= p1.distance_sq(p3) {
+            tris.push((0, 1, 2))
+            tris.push((0, 2, 3))
+        } else {
+            tris.push((0, 1, 3))
+            tris.push((1, 2, 3))
+        }
+        return tris
+    }
+    // General polygon fan from vertex 0
+    for i in 1..(n - 1) {
+        tris.push((0, i, i + 1))
+    }
+    tris
+}
+
+pub fn bmesh_flip_face(mut m: BMesh, fid: u32) {
+    let f = m.faces[fid.to_u64()]
+    let n = f.verts.len()
+    let rv: Vec<u32> = []
+    let rl: Vec<LoopData> = []
+    for i in 0..n {
+        let idx = n - 1 - i
+        rv.push(f.verts[idx])
+        rl.push(f.loops[idx])
+    }
+    m.faces[fid.to_u64()] = Face { verts: move rv, loops: move rl, material: f.material, smooth: f.smooth }
+}
+
+pub fn bmesh_rebuild_edges(mut m: BMesh) {
+    let old_flags: Map<u64, Edge> = Map.new()
+    for i in 0..m.edges.len() {
+        let e = m.edges[i]
+        if e.crease != 0.0 || e.sharp || e.seam {
+            old_flags.insert(edge_key(e.v0, e.v1), e)
+        }
+    }
+    m.edges = []
+    m.edge_map = Map.new()
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let n = f.verts.len()
+        for i in 0..n {
+            let a = f.verts[i]
+            let b = f.verts[(i + 1) % n]
+            if a != b {
+                let eid = bmesh_ensure_edge(mut m, a, b)
+                if old_flags.lookup(edge_key(a, b)) is .Some(oe) {
+                    let cur = m.edges[eid.to_u64()]
+                    m.edges[eid.to_u64()] = Edge {
+                        v0: cur.v0,
+                        v1: cur.v1,
+                        crease: oe.crease,
+                        sharp: oe.sharp,
+                        seam: oe.seam,
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn bmesh_describe(m: BMesh) -> MeshSummary {
+    let quads: u64 = 0
+    let tris: u64 = 0
+    let ngons: u64 = 0
+    let est_tris: u64 = 0
+    let mats: Vec<u16> = []
+    for i in 0..m.faces.len() {
+        let f = m.faces[i]
+        let n = f.verts.len()
+        if n == 3 {
+            tris += 1
+            est_tris += 1
+        } else if n == 4 {
+            quads += 1
+            est_tris += 2
+        } else if n > 4 {
+            ngons += 1
+            est_tris += n - 2
+        }
+        if !mats.contains(f.material) {
+            mats.push(f.material)
+        }
+    }
+    let ef = bmesh_edge_faces(m)
+    let boundary: u64 = 0
+    let non_manifold: u64 = 0
+    for i in 0..ef.len() {
+        let c = ef[i].len()
+        if c == 1 {
+            boundary += 1
+        } else if c > 2 {
+            non_manifold += 1
+        }
+    }
+    let bb = bmesh_bounds(m)
+    let bmin: Vec<f32> = if aabb_is_empty(bb) { [0.0, 0.0, 0.0] } else { [bb.min.x, bb.min.y, bb.min.z] }
+    let bmax: Vec<f32> = if aabb_is_empty(bb) { [0.0, 0.0, 0.0] } else { [bb.max.x, bb.max.y, bb.max.z] }
+    let dim = aabb_size(bb)
+
+    let has_skin = false
+    for i in 0..m.verts.len() {
+        if !m.verts[i].weights.is_empty() {
+            has_skin = true
+        }
+    }
+    let morph_names: Vec<str> = []
+    for i in 0..m.morphs.len() {
+        morph_names.push(m.morphs[i].name.clone())
+    }
+
+    let ftags: Map<str, u64> = Map.new()
+    let fkeys = m.face_tags.keys_view()
+    for i in 0..fkeys.len() {
+        let k = fkeys[i]
+        if m.face_tags.lookup(k) is .Some(v) {
+            ftags.insert(k.clone(), v.len())
+        }
+    }
+    let etags: Map<str, u64> = Map.new()
+    let ekeys = m.edge_tags.keys_view()
+    for i in 0..ekeys.len() {
+        let k = ekeys[i]
+        if m.edge_tags.lookup(k) is .Some(v) {
+            etags.insert(k.clone(), v.len())
+        }
+    }
+    let vtags: Map<str, u64> = Map.new()
+    let vkeys = m.vert_tags.keys_view()
+    for i in 0..vkeys.len() {
+        let k = vkeys[i]
+        if m.vert_tags.lookup(k) is .Some(v) {
+            vtags.insert(k.clone(), v.len())
+        }
+    }
+
+    MeshSummary {
+        verts: m.verts.len(),
+        edges: m.edges.len(),
+        faces: m.faces.len(),
+        quads: quads,
+        tris: tris,
+        ngons: ngons,
+        estimated_tris: est_tris,
+        bounds_min: bmin,
+        bounds_max: bmax,
+        dimensions: [dim.x, dim.y, dim.z],
+        boundary_edges: boundary,
+        non_manifold_edges: non_manifold,
+        material_slots: mats,
+        tags: TagSummary { faces: ftags, edges: etags, verts: vtags },
+        morph_targets: morph_names,
+        has_skin_weights: has_skin,
+    }
+}

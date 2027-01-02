@@ -1,0 +1,224 @@
+namespace zmodel.tex
+
+pub enum ProcPattern {
+    Gradient {
+        angle_deg: f32,
+        color_a: [f32; 3],
+        color_b: [f32; 3],
+    },
+    Cellular {
+        cells: u32,
+        jitter: f32,
+        edge_distance: bool,
+        seed: u32,
+        color_a: [f32; 3],
+        color_b: [f32; 3],
+    },
+    FbmNoise {
+        frequency: u32,
+        octaves: u32,
+        seed: u32,
+        color_a: [f32; 3],
+        color_b: [f32; 3],
+    },
+    Wood {
+        rings: f32,
+        grain_freq: u32,
+        seed: u32,
+        color_a: [f32; 3],
+        color_b: [f32; 3],
+    },
+    Fabric {
+        warp_threads: u32,
+        weft_threads: u32,
+        color_a: [f32; 3],
+        color_b: [f32; 3],
+    },
+    Brick {
+        rows: u32,
+        cols: u32,
+        mortar_width: f32,
+        color_brick: [f32; 3],
+        color_mortar: [f32; 3],
+        variation: f32,
+        seed: u32,
+    },
+    Stone {
+        cells: u32,
+        mortar_width: f32,
+        seed: u32,
+        color_a: [f32; 3],
+        color_b: [f32; 3],
+        color_mortar: [f32; 3],
+    },
+}
+
+pub struct ProcTexOpts {
+    pub name: str = "proc_tex",
+    pub width: u32 = 256,
+    pub height: u32 = 256,
+    pub meters_per_tile: f32 = 1.0,
+    pub pattern: ProcPattern,
+    pub generate_normal: bool = false,
+    pub normal_strength: f32 = 2.0,
+}
+
+pub struct ProcTexOutput {
+    pub albedo: RgbaTex,
+    pub height: Vec<f32>,
+    pub normal: Option<RgbaTex>,
+}
+
+@overflow(wrap)
+priv fn brick_cell_id(row_i: i32, col_i: i32, seed: u32) -> u32 {
+    (row_i.to_u32() * 73856093) ^ (col_i.to_u32() * 19349663) ^ seed
+}
+
+priv fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let k = zmodel.geom.clamp_f32(t, 0.0, 1.0)
+    [
+        a[0] + (b[0] - a[0]) * k,
+        a[1] + (b[1] - a[1]) * k,
+        a[2] + (b[2] - a[2]) * k,
+    ]
+}
+
+priv fn scaled_period(base: u32, meters_per_tile: f32) -> i32 {
+    let s = zmodel.geom.clamp_f32(meters_per_tile, 0.05, 64.0)
+    let v = std.f32.round(base.to_f32() * s).to_i32()
+    if v < 1 { 1 } else { v }
+}
+
+/// Generates seamless tileable procedural albedo (and optional normal map) using Blood's `noise` package.
+pub fn generate_proc_tex(opts: ProcTexOpts) -> ProcTexOutput fails { zmodel.geom.ModelError } {
+    if opts.width == 0 || opts.height == 0 {
+        fail zmodel.geom.err_invalid("procedural texture dimensions must be > 0")
+    }
+    let w = opts.width
+    let h = opts.height
+    let albedo = tex_new(w, h)
+    let height = Vec.filled(w.to_u64() * h.to_u64(), 0.5f32)
+    let wu = w.to_u64()
+
+    for y in 0..h {
+        let v = (y.to_f32() + 0.5) / h.to_f32()
+        for x in 0..w {
+            let u = (x.to_f32() + 0.5) / w.to_f32()
+            let (rgb, hv) = eval_pattern(opts.pattern, u, v, opts.meters_per_tile)
+            height[y.to_u64() * wu + x.to_u64()] = hv
+            tex_set_px(
+                mut albedo,
+                x,
+                y,
+                color.to_srgb_u8(zmodel.geom.clamp_f32(rgb[0], 0.0, 1.0)),
+                color.to_srgb_u8(zmodel.geom.clamp_f32(rgb[1], 0.0, 1.0)),
+                color.to_srgb_u8(zmodel.geom.clamp_f32(rgb[2], 0.0, 1.0)),
+                255,
+            )
+        }
+    }
+
+    let normal: Option<RgbaTex> = if opts.generate_normal {
+        let (nmap, _) = height_to_normal(height.clone(), w, h, opts.normal_strength, false, true)
+        .Some(move nmap)
+    } else {
+        .None
+    }
+
+    ProcTexOutput { albedo: move albedo, height: move height, normal: move normal }
+}
+
+priv fn eval_pattern(pat: ProcPattern, u: f32, v: f32, mpt: f32) -> ([f32; 3], f32) {
+    match pat {
+        ProcPattern.Gradient { angle_deg, color_a, color_b } => {
+            let rad = angle_deg * zmodel.geom.DEG2RAD
+            let t = zmodel.geom.clamp_f32(
+                (u - 0.5) * std.f32.cos(rad) + (v - 0.5) * std.f32.sin(rad) + 0.5,
+                0.0,
+                1.0,
+            )
+            (lerp_rgb(color_a, color_b, t), t)
+        }
+        ProcPattern.Cellular { cells, jitter, edge_distance, seed, color_a, color_b } => {
+            let p = scaled_period(cells, mpt)
+            let hit = noise.periodic_worley2(u * p.to_f32(), v * p.to_f32(), p, p, jitter, seed)
+            let t = if edge_distance {
+                zmodel.geom.clamp_f32(hit.edge, 0.0, 1.0)
+            } else {
+                zmodel.geom.clamp_f32(hit.f1, 0.0, 1.0)
+            }
+            (lerp_rgb(color_a, color_b, t), t)
+        }
+        ProcPattern.FbmNoise { frequency, octaves, seed, color_a, color_b } => {
+            let p = scaled_period(frequency, mpt)
+            let oct = if octaves < 1 { 1 } else if octaves > 8 { 8 } else { octaves }
+            let raw = noise.periodic_fbm2(u * p.to_f32(), v * p.to_f32(), p, p, oct, 0.5, seed)
+            let t = zmodel.geom.clamp_f32(raw * 0.5 + 0.5, 0.0, 1.0)
+            (lerp_rgb(color_a, color_b, t), t)
+        }
+        ProcPattern.Wood { rings, grain_freq, seed, color_a, color_b } => {
+            let p = scaled_period(grain_freq, mpt)
+            let warp = noise.periodic_fbm2(u * p.to_f32(), v * p.to_f32(), p, p, 4, 0.5, seed) * 0.35
+            let ring_val = std.f32.sin((u * rings + warp) * 2.0 * std.f32.PI) * 0.5 + 0.5
+            let fine = noise.periodic_perlin2(u * (p * 4).to_f32(), v * p.to_f32(), p * 4, p, seed + 17) * 0.12
+            let t = zmodel.geom.clamp_f32(ring_val + fine, 0.0, 1.0)
+            (lerp_rgb(color_a, color_b, t), t)
+        }
+        ProcPattern.Fabric { warp_threads, weft_threads, color_a, color_b } => {
+            let wu = scaled_period(warp_threads, mpt).to_f32()
+            let wv = scaled_period(weft_threads, mpt).to_f32()
+            let iu = std.f32.floor(u * wu).to_i32()
+            let iv = std.f32.floor(v * wv).to_i32()
+            let fu = std.f32.rem_euclid(u * wu, 1.0)
+            let fv = std.f32.rem_euclid(v * wv, 1.0)
+            let warp_over = ((iu + iv) & 1) == 0
+            let arch = if warp_over {
+                std.f32.sin(fv * std.f32.PI) * (1.0 - std.f32.abs(fu - 0.5) * 0.6)
+            } else {
+                std.f32.sin(fu * std.f32.PI) * (1.0 - std.f32.abs(fv - 0.5) * 0.6)
+            }
+            let base = if warp_over { color_a } else { color_b }
+            let shade = 0.7 + 0.3 * arch
+            ([base[0] * shade, base[1] * shade, base[2] * shade], zmodel.geom.clamp_f32(arch, 0.0, 1.0))
+        }
+        ProcPattern.Brick { rows, cols, mortar_width, color_brick, color_mortar, variation, seed } => {
+            let r = scaled_period(rows, mpt).to_f32()
+            let c = scaled_period(cols, mpt).to_f32()
+            let row_i = std.f32.floor(v * r).to_i32()
+            let stagger: f32 = if (row_i & 1) != 0 { 0.5 } else { 0.0 }
+            let cu = u * c + stagger
+            let col_i = std.f32.floor(cu).to_i32()
+            let fu = std.f32.rem_euclid(cu, 1.0)
+            let fv = std.f32.rem_euclid(v * r, 1.0)
+            let mw_u = mortar_width * 0.5
+            let mw_v = mortar_width * (r / zmodel.geom.max_f32(c, 1.0)) * 0.5
+            let is_mortar = fu < mw_u || fu > (1.0 - mw_u) || fv < mw_v || fv > (1.0 - mw_v)
+            if is_mortar {
+                (color_mortar, 0.15)
+            } else {
+                let cid = brick_cell_id(row_i, col_i, seed)
+                let hval = noise.cell_hash01(cid, 0)
+                let shift = (hval - 0.5) * 2.0 * variation
+                let bc = [
+                    zmodel.geom.clamp_f32(color_brick[0] + shift, 0.0, 1.0),
+                    zmodel.geom.clamp_f32(color_brick[1] + shift, 0.0, 1.0),
+                    zmodel.geom.clamp_f32(color_brick[2] + shift, 0.0, 1.0),
+                ]
+                (bc, 0.8 + hval * 0.15)
+            }
+        }
+        ProcPattern.Stone { cells, mortar_width, seed, color_a, color_b, color_mortar } => {
+            let p = scaled_period(cells, mpt)
+            let hit = noise.periodic_worley2(u * p.to_f32(), v * p.to_f32(), p, p, 0.85, seed)
+            if hit.edge < mortar_width {
+                (color_mortar, 0.15)
+            } else {
+                let t = noise.cell_hash01(hit.cell_id, 0)
+                let micro = noise.periodic_fbm2(u * (p * 4).to_f32(), v * (p * 4).to_f32(), p * 4, p * 4, 3, 0.5, seed + 31) * 0.08
+                let c = lerp_rgb(color_a, color_b, zmodel.geom.clamp_f32(t + micro, 0.0, 1.0))
+                let edge_bevel = zmodel.geom.clamp_f32((hit.edge - mortar_width) * 4.0, 0.0, 1.0)
+                (c, 0.4 + 0.5 * edge_bevel + micro)
+            }
+        }
+    }
+}

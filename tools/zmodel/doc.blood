@@ -1,0 +1,469 @@
+namespace zmodel
+
+pub const ZMODEL_FORMAT_VERSION: u32 = 1
+
+pub struct ModelMaterial {
+    pub name: str = "Default",
+    pub base_color: [f32; 4] = [0.8, 0.8, 0.8, 1.0],
+    pub metallic: f32 = 0.0,
+    pub roughness: f32 = 0.5,
+    pub emissive: [f32; 3] = [0.0, 0.0, 0.0],
+    pub alpha_mode: zmodel.tex.AlphaMode = zmodel.tex.AlphaMode.Opaque,
+    pub alpha_cutoff: f32 = 0.5,
+    pub normal_scale: f32 = 1.0,
+    pub occlusion_strength: f32 = 1.0,
+    pub double_sided: bool = false,
+    pub albedo_texture: Option<u32> = .None,
+    pub normal_texture: Option<u32> = .None,
+    pub metallic_roughness_texture: Option<u32> = .None,
+    pub occlusion_texture: Option<u32> = .None,
+    pub height_texture: Option<u32> = .None,
+    pub emissive_texture: Option<u32> = .None,
+}
+
+pub struct ModelPart {
+    pub name: str,
+    pub parent: Option<str> = .None,
+    pub position: math.Vec3 = math.Vec3.ZERO,
+    pub rotation_deg: math.Vec3 = math.Vec3.ZERO,
+    pub scale: math.Vec3 = math.Vec3.ONE,
+    pub visible: bool = true,
+    pub role: str = "main",
+    pub mesh: zmodel.geom.BMesh = zmodel.geom.bmesh_new(),
+}
+
+pub struct ModelDocument {
+    pub version: u32 = ZMODEL_FORMAT_VERSION,
+    pub name: str = "Model",
+    pub auto_smooth_deg: f32 = 60.0,
+    pub parts: Vec<ModelPart> = [],
+    pub materials: Vec<ModelMaterial> = [ModelMaterial {}],
+    pub textures: Vec<zmodel.tex.EmbeddedTexture> = [],
+    pub recipe_json: Option<str> = .None,
+}
+
+pub fn doc_new(name: str) -> ModelDocument {
+    ModelDocument { name: name.clone(), materials: [ModelMaterial {}] }
+}
+
+pub fn doc_find_part(doc: ModelDocument, name: str) -> Option<u64> {
+    for i in 0..doc.parts.len() {
+        if doc.parts[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn doc_add_texture_rgba(mut doc: ModelDocument, name: str, tex: zmodel.tex.RgbaTex) -> u32 fails { zmodel.geom.ModelError } {
+    let png = zmodel.tex.tex_encode_png(tex)?
+    let idx = doc.textures.len().to_u32()
+    doc.textures.push(zmodel.tex.EmbeddedTexture {
+        name: name.clone(),
+        mime: "image/png",
+        png_bytes: move png,
+    })
+    idx
+}
+
+pub fn doc_world_mesh(doc: ModelDocument, part_idx: u64) -> zmodel.geom.BMesh {
+    let p = doc.parts[part_idx]
+    let m = p.mesh.clone()
+    let mat = zmodel.geom.trs_matrix(p.position, p.rotation_deg, p.scale)
+    let det = p.scale.x * p.scale.y * p.scale.z
+    for i in 0..m.verts.len() {
+        let wp = mat.transform_point3(m.verts[i].pos)
+        m.verts[i] = zmodel.geom.Vert { pos: wp, weights: m.verts[i].weights.clone() }
+    }
+    if det < 0.0 {
+        for fi in 0..m.faces.len() {
+            zmodel.geom.bmesh_flip_face(mut m, fi.to_u32())
+        }
+    }
+    m
+}
+
+pub fn doc_combined_mesh(doc: ModelDocument) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let acc = zmodel.geom.bmesh_new()
+    for i in 0..doc.parts.len() {
+        let p = doc.parts[i]
+        if !p.visible || (p.role != "main" && p.role != "lowpoly") {
+            continue
+        }
+        let wm = doc_world_mesh(doc, i)
+        acc = zmodel.geom.op_join(acc, wm)?
+    }
+    acc
+}
+
+// ------------------------------------------------------------------ JSON wire types for .zmodel
+
+@derive(std.Json)
+priv struct WireFace {
+    v: Vec<u32>,
+    uv: Vec<Vec<f32>>,
+    uv1: Vec<Vec<f32>>,
+    mat: u16,
+    smooth: bool,
+}
+
+@derive(std.Json)
+priv struct WireEdgeFlag {
+    v: Vec<u32>,
+    crease: f32,
+    sharp: bool,
+    seam: bool,
+}
+
+@derive(std.Json)
+priv struct WireMesh {
+    verts: Vec<Vec<f32>>,
+    faces: Vec<WireFace>,
+    edge_flags: Vec<WireEdgeFlag>,
+    face_tags: Map<str, Vec<u32>>,
+    edge_tags: Map<str, Vec<Vec<u32>>>,
+    vert_tags: Map<str, Vec<u32>>,
+}
+
+@derive(std.Json)
+priv struct WirePart {
+    name: str,
+    parent: Option<str>,
+    position: Vec<f32>,
+    rotation_deg: Vec<f32>,
+    scale: Vec<f32>,
+    visible: bool,
+    role: str,
+    mesh: WireMesh,
+}
+
+@derive(std.Json)
+priv struct WireMaterial {
+    name: str,
+    base_color: Vec<f32>,
+    metallic: f32,
+    roughness: f32,
+    emissive: Vec<f32>,
+    alpha_mode: str,
+    alpha_cutoff: f32,
+    normal_scale: f32,
+    occlusion_strength: f32,
+    double_sided: bool,
+    albedo_texture: Option<u32>,
+    normal_texture: Option<u32>,
+    metallic_roughness_texture: Option<u32>,
+    occlusion_texture: Option<u32>,
+    height_texture: Option<u32>,
+    emissive_texture: Option<u32>,
+}
+
+@derive(std.Json)
+priv struct WireTexture {
+    name: str,
+    mime: str,
+    data_base64: str,
+}
+
+@derive(std.Json)
+priv struct WireDocument {
+    version: u32,
+    name: str,
+    auto_smooth_deg: f32,
+    parts: Vec<WirePart>,
+    materials: Vec<WireMaterial>,
+    textures: Vec<WireTexture>,
+    recipe_json: Option<str>,
+}
+
+priv fn mesh_to_wire(m: zmodel.geom.BMesh) -> WireMesh {
+    let verts: Vec<Vec<f32>> = []
+    for i in 0..m.verts.len() {
+        let p = m.verts[i].pos
+        verts.push([p.x, p.y, p.z])
+    }
+    let faces: Vec<WireFace> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let uvs: Vec<Vec<f32>> = []
+        let uv1s: Vec<Vec<f32>> = []
+        let has_uv1 = false
+        for k in 0..f.loops.len() {
+            let l = f.loops[k]
+            uvs.push([l.uv.x, l.uv.y])
+            if l.uv1.x != 0.0 || l.uv1.y != 0.0 {
+                has_uv1 = true
+            }
+        }
+        if has_uv1 {
+            for k in 0..f.loops.len() {
+                let l = f.loops[k]
+                uv1s.push([l.uv1.x, l.uv1.y])
+            }
+        }
+        faces.push(WireFace {
+            v: f.verts.clone(),
+            uv: move uvs,
+            uv1: move uv1s,
+            mat: f.material,
+            smooth: f.smooth,
+        })
+    }
+    let eflags: Vec<WireEdgeFlag> = []
+    for ei in 0..m.edges.len() {
+        let e = m.edges[ei]
+        if e.crease != 0.0 || e.sharp || e.seam {
+            eflags.push(WireEdgeFlag { v: [e.v0, e.v1], crease: e.crease, sharp: e.sharp, seam: e.seam })
+        }
+    }
+    let etags: Map<str, Vec<Vec<u32>>> = Map.new()
+    let ekeys = m.edge_tags.keys_view()
+    for i in 0..ekeys.len() {
+        let k = ekeys[i]
+        if m.edge_tags.lookup(k) is .Some(ids) {
+            let pairs: Vec<Vec<u32>> = []
+            for j in 0..ids.len() {
+                let eid = ids[j].to_u64()
+                if eid < m.edges.len() {
+                    let e = m.edges[eid]
+                    pairs.push([e.v0, e.v1])
+                }
+            }
+            etags.insert(k.clone(), move pairs)
+        }
+    }
+    WireMesh {
+        verts: move verts,
+        faces: move faces,
+        edge_flags: move eflags,
+        face_tags: m.face_tags.clone(),
+        edge_tags: move etags,
+        vert_tags: m.vert_tags.clone(),
+    }
+}
+
+priv fn wire_to_mesh(wm: WireMesh) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let m = zmodel.geom.bmesh_new()
+    for i in 0..wm.verts.len() {
+        let p = wm.verts[i]
+        if p.len() < 3 {
+            fail zmodel.geom.err_invalid("vertex position requires 3 floats")
+        }
+        let _ = zmodel.geom.bmesh_add_vert(mut m, zmodel.geom.v3(p[0], p[1], p[2]))
+    }
+    for fi in 0..wm.faces.len() {
+        let wf = wm.faces[fi]
+        let loops: Vec<zmodel.geom.LoopData> = []
+        for k in 0..wf.v.len() {
+            let uv = if k < wf.uv.len() && wf.uv[k].len() >= 2 {
+                zmodel.geom.v2(wf.uv[k][0], wf.uv[k][1])
+            } else {
+                math.Vec2.ZERO
+            }
+            let uv1 = if k < wf.uv1.len() && wf.uv1[k].len() >= 2 {
+                zmodel.geom.v2(wf.uv1[k][0], wf.uv1[k][1])
+            } else {
+                math.Vec2.ZERO
+            }
+            loops.push(zmodel.geom.LoopData { uv: uv, uv1: uv1 })
+        }
+        let _ = zmodel.geom.bmesh_add_face(mut m, wf.v.clone(), move loops, wf.mat, wf.smooth)?
+    }
+    for i in 0..wm.edge_flags.len() {
+        let ef = wm.edge_flags[i]
+        if ef.v.len() >= 2 {
+            let eid = zmodel.geom.bmesh_ensure_edge(mut m, ef.v[0], ef.v[1])
+            let cur = m.edges[eid.to_u64()]
+            m.edges[eid.to_u64()] = zmodel.geom.Edge {
+                v0: cur.v0,
+                v1: cur.v1,
+                crease: ef.crease,
+                sharp: ef.sharp,
+                seam: ef.seam,
+            }
+        }
+    }
+    let fkeys = wm.face_tags.keys_view()
+    for i in 0..fkeys.len() {
+        let k = fkeys[i]
+        if wm.face_tags.lookup(k) is .Some(ids) {
+            zmodel.geom.bmesh_tag_faces(mut m, k, ids)
+        }
+    }
+    let vkeys = wm.vert_tags.keys_view()
+    for i in 0..vkeys.len() {
+        let k = vkeys[i]
+        if wm.vert_tags.lookup(k) is .Some(ids) {
+            zmodel.geom.bmesh_tag_verts(mut m, k, ids)
+        }
+    }
+    let ekeys = wm.edge_tags.keys_view()
+    for i in 0..ekeys.len() {
+        let k = ekeys[i]
+        if wm.edge_tags.lookup(k) is .Some(pairs) {
+            let ids: Vec<u32> = []
+            for j in 0..pairs.len() {
+                if pairs[j].len() >= 2 {
+                    if zmodel.geom.bmesh_edge_between(m, pairs[j][0], pairs[j][1]) is .Some(eid) {
+                        ids.push(eid)
+                    }
+                }
+            }
+            zmodel.geom.bmesh_tag_edges(mut m, k, ids)
+        }
+    }
+    m
+}
+
+pub fn doc_to_json(doc: ModelDocument) -> str {
+    let wparts: Vec<WirePart> = []
+    for i in 0..doc.parts.len() {
+        let p = doc.parts[i]
+        wparts.push(WirePart {
+            name: p.name.clone(),
+            parent: p.parent.clone(),
+            position: [p.position.x, p.position.y, p.position.z],
+            rotation_deg: [p.rotation_deg.x, p.rotation_deg.y, p.rotation_deg.z],
+            scale: [p.scale.x, p.scale.y, p.scale.z],
+            visible: p.visible,
+            role: p.role.clone(),
+            mesh: mesh_to_wire(p.mesh),
+        })
+    }
+    let wmats: Vec<WireMaterial> = []
+    for i in 0..doc.materials.len() {
+        let m = doc.materials[i]
+        wmats.push(WireMaterial {
+            name: m.name.clone(),
+            base_color: [m.base_color[0], m.base_color[1], m.base_color[2], m.base_color[3]],
+            metallic: m.metallic,
+            roughness: m.roughness,
+            emissive: [m.emissive[0], m.emissive[1], m.emissive[2]],
+            alpha_mode: zmodel.tex.alpha_mode_str(m.alpha_mode),
+            alpha_cutoff: m.alpha_cutoff,
+            normal_scale: m.normal_scale,
+            occlusion_strength: m.occlusion_strength,
+            double_sided: m.double_sided,
+            albedo_texture: m.albedo_texture,
+            normal_texture: m.normal_texture,
+            metallic_roughness_texture: m.metallic_roughness_texture,
+            occlusion_texture: m.occlusion_texture,
+            height_texture: m.height_texture,
+            emissive_texture: m.emissive_texture,
+        })
+    }
+    let wtex: Vec<WireTexture> = []
+    for i in 0..doc.textures.len() {
+        let t = doc.textures[i]
+        let b64 = std.enc.base64_str(t.png_bytes.view_of(), std.enc.Base64.Standard)
+        wtex.push(WireTexture { name: t.name.clone(), mime: t.mime.clone(), data_base64: move b64 })
+    }
+    let wd = WireDocument {
+        version: doc.version,
+        name: doc.name.clone(),
+        auto_smooth_deg: doc.auto_smooth_deg,
+        parts: move wparts,
+        materials: move wmats,
+        textures: move wtex,
+        recipe_json: doc.recipe_json.clone(),
+    }
+    std.json.encode(wd)
+}
+
+pub fn strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        s[3..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn doc_from_json(text: str) -> ModelDocument fails { zmodel.geom.ModelError } {
+    let clean = strip_utf8_bom(text)
+    let wd: WireDocument = std.json.decode<WireDocument>(clean) catch {
+        e => fail zmodel.geom.err_invalid("invalid .zmodel JSON: ${e.format()}"),
+    }
+    let parts: Vec<ModelPart> = []
+    for i in 0..wd.parts.len() {
+        let wp = wd.parts[i]
+        let pos = if wp.position.len() >= 3 { zmodel.geom.v3(wp.position[0], wp.position[1], wp.position[2]) } else { math.Vec3.ZERO }
+        let rot = if wp.rotation_deg.len() >= 3 { zmodel.geom.v3(wp.rotation_deg[0], wp.rotation_deg[1], wp.rotation_deg[2]) } else { math.Vec3.ZERO }
+        let scl = if wp.scale.len() >= 3 { zmodel.geom.v3(wp.scale[0], wp.scale[1], wp.scale[2]) } else { math.Vec3.ONE }
+        parts.push(ModelPart {
+            name: wp.name.clone(),
+            parent: wp.parent.clone(),
+            position: pos,
+            rotation_deg: rot,
+            scale: scl,
+            visible: wp.visible,
+            role: wp.role.clone(),
+            mesh: wire_to_mesh(wp.mesh)?,
+        })
+    }
+    let mats: Vec<ModelMaterial> = []
+    for i in 0..wd.materials.len() {
+        let wm = wd.materials[i]
+        let bc = if wm.base_color.len() >= 4 {
+            [wm.base_color[0], wm.base_color[1], wm.base_color[2], wm.base_color[3]]
+        } else {
+            [0.8f32, 0.8f32, 0.8f32, 1.0f32]
+        }
+        let em = if wm.emissive.len() >= 3 {
+            [wm.emissive[0], wm.emissive[1], wm.emissive[2]]
+        } else {
+            [0.0f32, 0.0f32, 0.0f32]
+        }
+        mats.push(ModelMaterial {
+            name: wm.name.clone(),
+            base_color: bc,
+            metallic: wm.metallic,
+            roughness: wm.roughness,
+            emissive: em,
+            alpha_mode: zmodel.tex.parse_alpha_mode(wm.alpha_mode),
+            alpha_cutoff: wm.alpha_cutoff,
+            normal_scale: wm.normal_scale,
+            occlusion_strength: wm.occlusion_strength,
+            double_sided: wm.double_sided,
+            albedo_texture: wm.albedo_texture,
+            normal_texture: wm.normal_texture,
+            metallic_roughness_texture: wm.metallic_roughness_texture,
+            occlusion_texture: wm.occlusion_texture,
+            height_texture: wm.height_texture,
+            emissive_texture: wm.emissive_texture,
+        })
+    }
+    if mats.is_empty() {
+        mats.push(ModelMaterial {})
+    }
+    let texs: Vec<zmodel.tex.EmbeddedTexture> = []
+    for i in 0..wd.textures.len() {
+        let wt = wd.textures[i]
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(wt.data_base64).view_of(), std.enc.Base64.Standard) catch {
+            _ => fail zmodel.geom.err_invalid("invalid base64 texture data"),
+        }
+        texs.push(zmodel.tex.EmbeddedTexture { name: wt.name.clone(), mime: wt.mime.clone(), png_bytes: move raw })
+    }
+    ModelDocument {
+        version: wd.version,
+        name: wd.name.clone(),
+        auto_smooth_deg: wd.auto_smooth_deg,
+        parts: move parts,
+        materials: move mats,
+        textures: move texs,
+        recipe_json: wd.recipe_json.clone(),
+    }
+}
+
+pub fn doc_save_file(doc: ModelDocument, path: str) needs { std.sys.Fs } fails { zmodel.geom.ModelError } {
+    let text = doc_to_json(doc)
+    std.sys.write_text(path, text) catch {
+        _ => fail zmodel.geom.err_io("failed to write .zmodel: $path"),
+    }
+}
+
+pub fn doc_load_file(path: str) -> ModelDocument needs { std.sys.Fs } fails { zmodel.geom.ModelError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail zmodel.geom.err_io("failed to read .zmodel: $path"),
+        std.Malformed { .. } => fail zmodel.geom.err_invalid("invalid UTF-8 in .zmodel: $path"),
+    }
+    doc_from_json(text)?
+}

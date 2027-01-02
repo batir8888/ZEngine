@@ -1,0 +1,639 @@
+namespace zmodel.geom
+
+pub struct TransformOpts {
+    pub translate: math.Vec3 = math.Vec3.ZERO,
+    pub rotate_deg: math.Vec3 = math.Vec3.ZERO,
+    pub scale: math.Vec3 = math.Vec3.ONE,
+    pub pivot: Option<math.Vec3> = .None,
+}
+
+/// Applies scale -> rotate (YXZ Euler deg) -> translate around pivot to all vertices.
+pub fn op_transform(mut m: BMesh, opts: TransformOpts) {
+    let piv = if opts.pivot is .Some(p) {
+        p
+    } else {
+        aabb_center(bmesh_bounds(m))
+    }
+    let q = quat_from_euler_deg(opts.rotate_deg)
+    let det = opts.scale.x * opts.scale.y * opts.scale.z
+    for i in 0..m.verts.len() {
+        let p = m.verts[i].pos.sub(piv)
+        let scaled = v3(p.x * opts.scale.x, p.y * opts.scale.y, p.z * opts.scale.z)
+        let rot = q.mul_vec3(scaled)
+        let np = rot.add(piv).add(opts.translate)
+        m.verts[i] = Vert { pos: np, weights: m.verts[i].weights.clone() }
+    }
+    if det < 0.0 {
+        for fi in 0..m.faces.len() {
+            bmesh_flip_face(mut m, fi.to_u32())
+        }
+    }
+}
+
+/// Extrudes selected faces along their normals (or explicit offset), creating side quads and replacing tops.
+pub fn op_extrude(
+    mut m: BMesh,
+    face_ids: Vec<u32>,
+    distance: f32,
+    offset: Option<math.Vec3>,
+    scale_top: f32,
+    tag_top: Option<str>,
+    tag_sides: Option<str>,
+) fails { ModelError } {
+    if face_ids.is_empty() {
+        return
+    }
+    let top_tags: Vec<u32> = []
+    let side_tags: Vec<u32> = []
+
+    for fi_idx in 0..face_ids.len() {
+        let fid = face_ids[fi_idx]
+        if fid.to_u64() >= m.faces.len() {
+            continue
+        }
+        let f = m.faces[fid.to_u64()].clone()
+        let n = f.verts.len()
+        if n < 3 {
+            continue
+        }
+        let fnrm = bmesh_face_normal(m, fid)
+        let delta = if offset is .Some(o) { o } else { fnrm.scale(distance) }
+        let fc = bmesh_face_center(m, fid)
+        let new_center = fc.add(delta)
+
+        let new_verts: Vec<u32> = []
+        for i in 0..n {
+            let old_p = m.verts[f.verts[i].to_u64()].pos
+            let moved = old_p.add(delta)
+            let scaled = new_center.add(moved.sub(new_center).scale(scale_top))
+            let nw = m.verts[f.verts[i].to_u64()].weights.clone()
+            new_verts.push(bmesh_add_vert_weighted(mut m, scaled, move nw))
+        }
+
+        // Replace original face with extruded top face
+        m.faces[fid.to_u64()] = Face {
+            verts: new_verts.clone(),
+            loops: f.loops.clone(),
+            material: f.material,
+            smooth: f.smooth,
+        }
+        top_tags.push(fid)
+
+        // Create side quads connecting old loop to new loop
+        for i in 0..n {
+            let j = (i + 1) % n
+            let a = f.verts[i]
+            let b = f.verts[j]
+            let c = new_verts[j]
+            let d = new_verts[i]
+            let side_id = bmesh_add_face(
+                mut m,
+                [a, b, c, d],
+                [
+                    LoopData { uv: v2(0.0, 0.0) },
+                    LoopData { uv: v2(1.0, 0.0) },
+                    LoopData { uv: v2(1.0, 1.0) },
+                    LoopData { uv: v2(0.0, 1.0) },
+                ],
+                f.material,
+                f.smooth,
+            )?
+            side_tags.push(side_id)
+        }
+    }
+
+    bmesh_rebuild_edges(mut m)
+    if tag_top is .Some(t) {
+        bmesh_tag_faces(mut m, t, top_tags)
+    }
+    if tag_sides is .Some(t) {
+        bmesh_tag_faces(mut m, t, side_tags)
+    }
+}
+
+/// Insets selected faces individually by `thickness` (0..0.95 fraction toward face center) and `depth` along normal.
+pub fn op_inset(
+    mut m: BMesh,
+    face_ids: Vec<u32>,
+    thickness: f32,
+    depth: f32,
+    tag_inner: Option<str>,
+    tag_rim: Option<str>,
+) fails { ModelError } {
+    if face_ids.is_empty() {
+        return
+    }
+    let t = clamp_f32(thickness, 0.001, 0.95)
+    let inner_tags: Vec<u32> = []
+    let rim_tags: Vec<u32> = []
+
+    for fi_idx in 0..face_ids.len() {
+        let fid = face_ids[fi_idx]
+        if fid.to_u64() >= m.faces.len() {
+            continue
+        }
+        let f = m.faces[fid.to_u64()].clone()
+        let n = f.verts.len()
+        if n < 3 {
+            continue
+        }
+        let fc = bmesh_face_center(m, fid)
+        let fnrm = bmesh_face_normal(m, fid)
+        let uv_c = math.Vec2.ZERO
+        for i in 0..n {
+            uv_c = uv_c.add(f.loops[i].uv)
+        }
+        uv_c = uv_c.scale(1.0 / n.to_f32())
+
+        let inner_verts: Vec<u32> = []
+        let inner_loops: Vec<LoopData> = []
+        for i in 0..n {
+            let vp = m.verts[f.verts[i].to_u64()].pos
+            let ip = vp.lerp(fc, t).add(fnrm.scale(depth))
+            let nw = m.verts[f.verts[i].to_u64()].weights.clone()
+            inner_verts.push(bmesh_add_vert_weighted(mut m, ip, move nw))
+            inner_loops.push(LoopData {
+                uv: f.loops[i].uv.lerp(uv_c, t),
+                uv1: f.loops[i].uv1,
+            })
+        }
+
+        // Replace original face with inner face
+        m.faces[fid.to_u64()] = Face {
+            verts: inner_verts.clone(),
+            loops: inner_loops.clone(),
+            material: f.material,
+            smooth: f.smooth,
+        }
+        inner_tags.push(fid)
+
+        // Add rim quads
+        for i in 0..n {
+            let j = (i + 1) % n
+            let rim_id = bmesh_add_face(
+                mut m,
+                [f.verts[i], f.verts[j], inner_verts[j], inner_verts[i]],
+                [f.loops[i], f.loops[j], inner_loops[j], inner_loops[i]],
+                f.material,
+                f.smooth,
+            )?
+            rim_tags.push(rim_id)
+        }
+    }
+
+    bmesh_rebuild_edges(mut m)
+    if tag_inner is .Some(tg) {
+        bmesh_tag_faces(mut m, tg, inner_tags)
+    }
+    if tag_rim is .Some(tg) {
+        bmesh_tag_faces(mut m, tg, rim_tags)
+    }
+}
+
+/// Catmull-Clark subdivision surface (`levels` iterations). Produces clean all-quad meshes.
+pub fn op_subdivide(m: BMesh, levels: u32) -> BMesh fails { ModelError } {
+    let cur = m.clone()
+    let iters = if levels > 5 { 5 } else { levels }
+    for _ in 0..iters {
+        cur = subdivide_once(cur)?
+    }
+    cur
+}
+
+priv fn subdivide_once(m: BMesh) -> BMesh fails { ModelError } {
+    let nv = m.verts.len()
+    let ne = m.edges.len()
+    let nf = m.faces.len()
+    if nf == 0 {
+        return m.clone()
+    }
+    let ef = bmesh_edge_faces(m)
+
+    // 1. Face points
+    let face_pts: Vec<math.Vec3> = []
+    let face_uvs: Vec<math.Vec2> = []
+    for fi in 0..nf {
+        let f = m.faces[fi]
+        face_pts.push(bmesh_face_center(m, fi.to_u32()))
+        let uvc = math.Vec2.ZERO
+        for k in 0..f.loops.len() {
+            uvc = uvc.add(f.loops[k].uv)
+        }
+        face_uvs.push(uvc.scale(1.0 / max_f32(f.loops.len().to_f32(), 1.0)))
+    }
+
+    // 2. Edge points
+    let edge_pts: Vec<math.Vec3> = []
+    let edge_mids: Vec<math.Vec3> = []
+    for ei in 0..ne {
+        let e = m.edges[ei]
+        let p0 = m.verts[e.v0.to_u64()].pos
+        let p1 = m.verts[e.v1.to_u64()].pos
+        let mid = p0.add(p1).scale(0.5)
+        edge_mids.push(mid)
+        let inc = ef[ei]
+        if inc.len() == 2 && e.crease < 0.99 {
+            let smooth_ep = p0.add(p1).add(face_pts[inc[0].to_u64()]).add(face_pts[inc[1].to_u64()]).scale(0.25)
+            edge_pts.push(smooth_ep.lerp(mid, clamp_f32(e.crease, 0.0, 1.0)))
+        } else {
+            edge_pts.push(mid)
+        }
+    }
+
+    // 3. Vertex-to-face and vertex-to-edge accumulators
+    let vf_sum = Vec.filled(nv, math.Vec3.ZERO)
+    let vf_cnt = Vec.filled(nv, 0u32)
+    for fi in 0..nf {
+        let f = m.faces[fi]
+        let fp = face_pts[fi]
+        for k in 0..f.verts.len() {
+            let vi = f.verts[k].to_u64()
+            vf_sum[vi] = vf_sum[vi].add(fp)
+            vf_cnt[vi] += 1
+        }
+    }
+
+    let ve_sum = Vec.filled(nv, math.Vec3.ZERO)
+    let ve_cnt = Vec.filled(nv, 0u32)
+    let vb_sum = Vec.filled(nv, math.Vec3.ZERO)
+    let vb_cnt = Vec.filled(nv, 0u32)
+    for ei in 0..ne {
+        let e = m.edges[ei]
+        let mid = edge_mids[ei]
+        let is_bnd = ef[ei].len() != 2 || e.crease >= 0.99
+        let v0 = e.v0.to_u64()
+        let v1 = e.v1.to_u64()
+        ve_sum[v0] = ve_sum[v0].add(mid)
+        ve_cnt[v0] += 1
+        ve_sum[v1] = ve_sum[v1].add(mid)
+        ve_cnt[v1] += 1
+        if is_bnd {
+            vb_sum[v0] = vb_sum[v0].add(mid)
+            vb_cnt[v0] += 1
+            vb_sum[v1] = vb_sum[v1].add(mid)
+            vb_cnt[v1] += 1
+        }
+    }
+
+    // Build output mesh: [0..nv) = updated old verts, [nv..nv+ne) = edge verts, [nv+ne..nv+ne+nf) = face verts
+    let out = bmesh_new()
+    for vi in 0..nv {
+        let p = m.verts[vi].pos
+        let np = if vb_cnt[vi] >= 2 {
+            p.scale(0.5).add(vb_sum[vi].scale(0.5 / vb_cnt[vi].to_f32()))
+        } else if vf_cnt[vi] >= 3 && ve_cnt[vi] == vf_cnt[vi] {
+            let n = vf_cnt[vi].to_f32()
+            let favg = vf_sum[vi].scale(1.0 / n)
+            let ravg = ve_sum[vi].scale(1.0 / n)
+            favg.add(ravg.scale(2.0)).add(p.scale(n - 3.0)).scale(1.0 / n)
+        } else {
+            p
+        }
+        let _ = bmesh_add_vert_weighted(mut out, np, m.verts[vi].weights.clone())
+    }
+    for ei in 0..ne {
+        let _ = bmesh_add_vert(mut out, edge_pts[ei])
+    }
+    for fi in 0..nf {
+        let _ = bmesh_add_vert(mut out, face_pts[fi])
+    }
+
+    for fi in 0..nf {
+        let f = m.faces[fi]
+        let n = f.verts.len()
+        let fvid = (nv + ne + fi).to_u32()
+        let fuv = face_uvs[fi]
+        for k in 0..n {
+            let prev = (k + n - 1) % n
+            let next = (k + 1) % n
+            let vc = f.verts[k]
+            let vp = f.verts[prev]
+            let vn = f.verts[next]
+            let ep_id = bmesh_edge_between(m, vp, vc) ?? 0
+            let en_id = bmesh_edge_between(m, vc, vn) ?? 0
+            let ev_prev = (nv + ep_id.to_u64()).to_u32()
+            let ev_next = (nv + en_id.to_u64()).to_u32()
+            let uvc = f.loops[k].uv
+            let uvp = uvc.lerp(f.loops[prev].uv, 0.5)
+            let uvn = uvc.lerp(f.loops[next].uv, 0.5)
+            let _ = bmesh_add_face(
+                mut out,
+                [vc, ev_next, fvid, ev_prev],
+                [
+                    LoopData { uv: uvc },
+                    LoopData { uv: uvn },
+                    LoopData { uv: fuv },
+                    LoopData { uv: uvp },
+                ],
+                f.material,
+                f.smooth,
+            )?
+        }
+    }
+    out
+}
+
+/// Mirrors a mesh across `axis` and welds vertices within `merge_threshold` of the symmetry plane.
+pub fn op_mirror(m: BMesh, axis: Axis, merge_threshold: f32) -> BMesh fails { ModelError } {
+    let out = m.clone()
+    let nv = m.verts.len()
+    let mirror_map = Vec.filled(nv, 0u32)
+
+    for i in 0..nv {
+        let p = m.verts[i].pos
+        let c = v3_axis_get(p, axis)
+        if std.f32.abs(c) <= merge_threshold {
+            let snapped = v3_axis_set(p, axis, 0.0)
+            out.verts[i] = Vert { pos: snapped, weights: m.verts[i].weights.clone() }
+            mirror_map[i] = i.to_u32()
+        } else {
+            let mp = v3_axis_set(p, axis, -c)
+            let mid = bmesh_add_vert_weighted(mut out, mp, m.verts[i].weights.clone())
+            mirror_map[i] = mid
+        }
+    }
+
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let n = f.verts.len()
+        // Reverse winding because reflection flips handedness
+        let rv: Vec<u32> = []
+        let rl: Vec<LoopData> = []
+        for k in 0..n {
+            let idx = n - 1 - k
+            rv.push(mirror_map[f.verts[idx].to_u64()])
+            rl.push(f.loops[idx])
+        }
+        let _ = bmesh_add_face(mut out, move rv, move rl, f.material, f.smooth)?
+    }
+    out
+}
+
+/// Adds shell thickness along vertex normals (`offset` in -1..1 shifts shell relative to original surface).
+pub fn op_solidify(m: BMesh, thickness: f32, offset: f32) -> BMesh fails { ModelError } {
+    let nv = m.verts.len()
+    let nf = m.faces.len()
+    if nf == 0 {
+        return m.clone()
+    }
+    let vnorms = bmesh_vert_normals(m)
+    let ef = bmesh_edge_faces(m)
+
+    let outer_off = thickness * (0.5 + offset * 0.5)
+    let inner_off = -thickness * (0.5 - offset * 0.5)
+
+    let out = bmesh_new()
+    // Outer vertices [0..nv)
+    for i in 0..nv {
+        let p = m.verts[i].pos.add(vnorms[i].scale(outer_off))
+        let _ = bmesh_add_vert_weighted(mut out, p, m.verts[i].weights.clone())
+    }
+    // Inner vertices [nv..2*nv)
+    for i in 0..nv {
+        let p = m.verts[i].pos.add(vnorms[i].scale(inner_off))
+        let _ = bmesh_add_vert_weighted(mut out, p, m.verts[i].weights.clone())
+    }
+
+    // Outer faces (same winding) & inner faces (reversed winding)
+    for fi in 0..nf {
+        let f = m.faces[fi]
+        let _ = bmesh_add_face(mut out, f.verts.clone(), f.loops.clone(), f.material, f.smooth)?
+        let n = f.verts.len()
+        let iv: Vec<u32> = []
+        let il: Vec<LoopData> = []
+        for k in 0..n {
+            let idx = n - 1 - k
+            iv.push((f.verts[idx].to_u64() + nv).to_u32())
+            il.push(f.loops[idx])
+        }
+        let _ = bmesh_add_face(mut out, move iv, move il, f.material, f.smooth)?
+    }
+
+    // Stitch boundary rims
+    for fi in 0..nf {
+        let f = m.faces[fi]
+        let n = f.verts.len()
+        for k in 0..n {
+            let a = f.verts[k]
+            let b = f.verts[(k + 1) % n]
+            if bmesh_edge_between(m, a, b) is .Some(eid) && ef[eid.to_u64()].len() == 1 {
+                let ia = (a.to_u64() + nv).to_u32()
+                let ib = (b.to_u64() + nv).to_u32()
+                let _ = bmesh_add_face(
+                    mut out,
+                    [b, a, ia, ib],
+                    [
+                        LoopData { uv: v2(0.0, 0.0) },
+                        LoopData { uv: v2(1.0, 0.0) },
+                        LoopData { uv: v2(1.0, 1.0) },
+                        LoopData { uv: v2(0.0, 1.0) },
+                    ],
+                    f.material,
+                    false,
+                )?
+            }
+        }
+    }
+    out
+}
+
+/// Laplacian vertex smoothing (`iterations` passes, `factor` in 0..1).
+pub fn op_smooth(mut m: BMesh, iterations: u32, factor: f32) {
+    let nv = m.verts.len()
+    if nv == 0 {
+        return
+    }
+    let f = clamp_f32(factor, 0.0, 1.0)
+    let nbrs: Vec<Vec<u32>> = []
+    for _ in 0..nv {
+        nbrs.push([])
+    }
+    for ei in 0..m.edges.len() {
+        let e = m.edges[ei]
+        let a = e.v0
+        let b = e.v1
+        if !nbrs[a.to_u64()].contains(b) { nbrs[a.to_u64()].push(b) }
+        if !nbrs[b.to_u64()].contains(a) { nbrs[b.to_u64()].push(a) }
+    }
+    for _ in 0..iterations {
+        let next_pos: Vec<math.Vec3> = []
+        for vi in 0..nv {
+            let ns = nbrs[vi]
+            if ns.is_empty() {
+                next_pos.push(m.verts[vi].pos)
+            } else {
+                let avg = math.Vec3.ZERO
+                for k in 0..ns.len() {
+                    avg = avg.add(m.verts[ns[k].to_u64()].pos)
+                }
+                avg = avg.scale(1.0 / ns.len().to_f32())
+                next_pos.push(m.verts[vi].pos.lerp(avg, f))
+            }
+        }
+        for vi in 0..nv {
+            m.verts[vi] = Vert { pos: next_pos[vi], weights: m.verts[vi].weights.clone() }
+        }
+    }
+}
+
+/// Welds vertices closer than `threshold` via spatial cell hashing and drops collapsed faces.
+pub fn op_merge_by_distance(m: BMesh, threshold: f32) -> BMesh fails { ModelError } {
+    let eps = max_f32(threshold, 1.0e-6)
+    let eps_sq = eps * eps
+    let out = bmesh_new()
+    let remap = Vec.filled(m.verts.len(), 0u32)
+
+    for i in 0..m.verts.len() {
+        let p = m.verts[i].pos
+        let found: Option<u32> = .None
+        for j in 0..out.verts.len() {
+            if out.verts[j].pos.distance_sq(p) <= eps_sq {
+                found = .Some(j.to_u32())
+                break
+            }
+        }
+        if found is .Some(id) {
+            remap[i] = id
+        } else {
+            remap[i] = bmesh_add_vert_weighted(mut out, p, m.verts[i].weights.clone())
+        }
+    }
+
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let nv: Vec<u32> = []
+        let nl: Vec<LoopData> = []
+        for k in 0..f.verts.len() {
+            let rid = remap[f.verts[k].to_u64()]
+            if nv.is_empty() || nv[nv.len() - 1] != rid {
+                nv.push(rid)
+                nl.push(f.loops[k])
+            }
+        }
+        if nv.len() >= 3 && nv[0] == nv[nv.len() - 1] {
+            let _ = try nv.pop()
+            let _ = try nl.pop()
+        }
+        if nv.len() >= 3 {
+            let _ = bmesh_add_face(mut out, move nv, move nl, f.material, f.smooth)?
+        }
+    }
+    out
+}
+
+/// Flips normals on selected faces (or all faces if empty).
+pub fn op_flip_normals(mut m: BMesh, face_ids: Vec<u32>) {
+    if face_ids.is_empty() {
+        for fi in 0..m.faces.len() {
+            bmesh_flip_face(mut m, fi.to_u32())
+        }
+    } else {
+        for i in 0..face_ids.len() {
+            let fid = face_ids[i]
+            if fid.to_u64() < m.faces.len() {
+                bmesh_flip_face(mut m, fid)
+            }
+        }
+    }
+}
+
+/// Chamfer-bevels edges by splitting incident faces along offset corners.
+pub fn op_bevel_all(m: BMesh, width: f32) -> BMesh fails { ModelError } {
+    if m.faces.is_empty() || width <= 0.0 {
+        return m.clone()
+    }
+    // Inset every face slightly toward its center and stitch bevel strips along shared edges
+    let ef = bmesh_edge_faces(m)
+    let out = bmesh_new()
+    let face_corners: Vec<Vec<u32>> = []
+
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let fc = bmesh_face_center(m, fi.to_u32())
+        let cids: Vec<u32> = []
+        for k in 0..f.verts.len() {
+            let p = m.verts[f.verts[k].to_u64()].pos
+            let to_c = fc.sub(p)
+            let dist = to_c.length()
+            let shift = if dist > 1.0e-5 { min_f32(width, dist * 0.45) / dist } else { 0.0 }
+            let np = p.add(to_c.scale(shift))
+            cids.push(bmesh_add_vert_weighted(mut out, np, m.verts[f.verts[k].to_u64()].weights.clone()))
+        }
+        let _ = bmesh_add_face(mut out, cids.clone(), f.loops.clone(), f.material, f.smooth)?
+        face_corners.push(move cids)
+    }
+
+    // Bridge shared edges between adjacent shrunk faces
+    for ei in 0..m.edges.len() {
+        let inc = ef[ei]
+        if inc.len() != 2 {
+            continue
+        }
+        let e = m.edges[ei]
+        let f0 = inc[0].to_u64()
+        let f1 = inc[1].to_u64()
+        let a0 = find_vert_in_face(m.faces[f0], e.v0)
+        let b0 = find_vert_in_face(m.faces[f0], e.v1)
+        let a1 = find_vert_in_face(m.faces[f1], e.v0)
+        let b1 = find_vert_in_face(m.faces[f1], e.v1)
+        if a0 is .Some(ia0) && b0 is .Some(ib0) && a1 is .Some(ia1) && b1 is .Some(ib1) {
+            let c0a = face_corners[f0][ia0]
+            let c0b = face_corners[f0][ib0]
+            let c1b = face_corners[f1][ib1]
+            let c1a = face_corners[f1][ia1]
+            let mid_n = bmesh_face_normal(m, inc[0]).add(bmesh_face_normal(m, inc[1])).normalize_or_zero()
+            let _ = add_oriented_face(
+                mut out,
+                [c0a, c0b, c1b, c1a],
+                [
+                    LoopData { uv: v2(0.0, 0.0) },
+                    LoopData { uv: v2(1.0, 0.0) },
+                    LoopData { uv: v2(1.0, 1.0) },
+                    LoopData { uv: v2(0.0, 1.0) },
+                ],
+                mid_n,
+                m.faces[f0].material,
+                true,
+            )?
+        }
+    }
+    out
+}
+
+priv fn find_vert_in_face(f: Face, vid: u32) -> Option<u64> {
+    for i in 0..f.verts.len() {
+        if f.verts[i] == vid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Joins two meshes into a single BMesh, offsetting vertex indices of `b`.
+pub fn op_join(a: BMesh, b: BMesh) -> BMesh fails { ModelError } {
+    let out = a.clone()
+    let base = out.verts.len().to_u32()
+    for i in 0..b.verts.len() {
+        let _ = bmesh_add_vert_weighted(mut out, b.verts[i].pos, b.verts[i].weights.clone())
+    }
+    for fi in 0..b.faces.len() {
+        let f = b.faces[fi]
+        let vs: Vec<u32> = []
+        for k in 0..f.verts.len() {
+            vs.push(f.verts[k] + base)
+        }
+        let _ = bmesh_add_face(mut out, move vs, f.loops.clone(), f.material, f.smooth)?
+    }
+    out
+}
+
+/// Assigns a material slot index to selected faces.
+pub fn op_assign_material(mut m: BMesh, face_ids: Vec<u32>, material: u16) {
+    for i in 0..face_ids.len() {
+        let fid = face_ids[i].to_u64()
+        if fid < m.faces.len() {
+            let f = m.faces[fid].clone()
+            m.faces[fid] = Face { verts: f.verts, loops: f.loops, material: material, smooth: f.smooth }
+        }
+    }
+}

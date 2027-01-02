@@ -1,0 +1,340 @@
+namespace zmodel
+
+@derive(std.Json)
+priv struct DescribeOutput {
+    name: str,
+    parts: u64,
+    materials: u64,
+    textures: u64,
+    summary: zmodel.geom.MeshSummary,
+    uv: zmodel.geom.UvReport,
+}
+
+priv fn load_arg_or_file(arg: str) -> str needs { std.sys.Fs } fails { zmodel.geom.ModelError } {
+    if arg.starts_with("@") {
+        let p = arg[1..arg.len()].clone()
+        std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => fail zmodel.geom.err_io("failed to read file: $p"),
+            std.Malformed { .. } => fail zmodel.geom.err_invalid("invalid UTF-8 in file: $p"),
+        }
+    } else {
+        arg.clone()
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+"""
+ZModel (Blood) — standalone 3D modeling & PBR texturing CLI
+
+Commands:
+  zmodel new <out.zmodel> [--primitive cube|quadsphere|uv_sphere|cylinder|cone|torus|plane] [--name NAME]
+  zmodel build <recipe.json> <out.zmodel> [--export-glb out.glb] [--sheet out.png] [--check] [--json]
+  zmodel op <model.zmodel> <step.json|@file.json> [--json]
+  zmodel validate-recipe <recipe.json> [--json]
+  zmodel describe <model.zmodel> [--json]
+  zmodel check <model.zmodel> [--max-tris N] [--open] [--json]
+  zmodel uv <model.zmodel> [--method box|lscm|planar_x|planar_y|planar_z|cylindrical|spherical] [--margin N] [--size N] [--json]
+  zmodel bake <model.zmodel> [--low PART] [--high PART] [--maps normal,ao,curvature,height] [--size N] [--json]
+  zmodel sheet <model.zmodel> <out.png> [--mode clay|color|wireframe|normals|uv_checker|roughness|height] [--tile-size N] [--no-wireframe] [--json]
+  zmodel export <model.zmodel> <out.glb> [--json]
+  zmodel import <src.glb> <out.zmodel> [--json]
+  zmodel schema
+"""
+    )?
+}
+
+priv fn find_flag_val(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_u32_flag(args: Vec<str>, flag: str, fallback: u32) -> u32 fails { zmodel.geom.ModelError } {
+    if find_flag_val(args, flag) is .Some(raw) {
+        let n = std.num.parse_u64(raw) catch {
+            std.Malformed { .. } => fail zmodel.geom.err_invalid("invalid integer for $flag: $raw"),
+            std.Overflow { .. } => fail zmodel.geom.err_invalid("integer overflow for $flag: $raw"),
+        }
+        n.to_u32()
+    } else {
+        fallback
+    }
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, zmodel.geom.ModelError } {
+    if args.is_empty() || has_flag(args, "--help") || has_flag(args, "-h") {
+        print_usage()?
+        return 0
+    }
+    let cmd = args[0]
+    let as_json = has_flag(args, "--json")
+
+    match cmd {
+        "schema" => {
+            write_line(recipe_schema_json())?
+            0
+        }
+        "new" => {
+            if args.len() < 2 {
+                fail zmodel.geom.err_invalid("usage: zmodel new <out.zmodel>")
+            }
+            let out_path = args[1]
+            let name = find_flag_val(args, "--name") ?? "Model"
+            let prim = find_flag_val(args, "--primitive") ?? "cube"
+            let recipe = "{\"name\":\"$name\",\"steps\":[{\"op\":\"new_part\",\"name\":\"Body\",\"primitive\":{\"kind\":\"$prim\"}}]}"
+            let doc = build_recipe_json(recipe)?
+            doc_save_file(doc, out_path)?
+            if as_json {
+                write_line("{\"ok\":true,\"path\":\"$out_path\",\"primitive\":\"$prim\"}")?
+            } else {
+                write_line("Created $out_path ($prim)")?
+            }
+            0
+        }
+        "validate-recipe" => {
+            if args.len() < 2 {
+                fail zmodel.geom.err_invalid("usage: zmodel validate-recipe <recipe.json>")
+            }
+            let text = std.sys.Fs.read_text(args[1]) catch {
+                std.sys.IoError { .. } => fail zmodel.geom.err_io("cannot read recipe: ${args[1]}"),
+                std.Malformed { .. } => fail zmodel.geom.err_invalid("invalid UTF-8 in recipe"),
+            }
+            let rep = validate_recipe_json(text)
+            write_line(std.json.encode(rep))?
+            if rep.passed { 0 } else { 2 }
+        }
+        "build" => {
+            if args.len() < 3 {
+                fail zmodel.geom.err_invalid("usage: zmodel build <recipe.json> <out.zmodel>")
+            }
+            let recipe_path = args[1]
+            let out_path = args[2]
+            let text = std.sys.Fs.read_text(recipe_path) catch {
+                std.sys.IoError { .. } => fail zmodel.geom.err_io("cannot read recipe: $recipe_path"),
+                std.Malformed { .. } => fail zmodel.geom.err_invalid("invalid UTF-8 in recipe"),
+            }
+            let doc = build_recipe_json(text)?
+            doc_save_file(doc, out_path)?
+
+            if find_flag_val(args, "--export-glb") is .Some(glb_path) {
+                export_glb_file(doc, glb_path)?
+            }
+            if find_flag_val(args, "--sheet") is .Some(sheet_path) {
+                render_sheet_png_file(doc, SheetOpts {}, sheet_path)?
+            }
+            if has_flag(args, "--check") {
+                let rep = check_document(doc, CheckOpts {})?
+                write_line(std.json.encode(rep))?
+                if !rep.passed { return 2 }
+                return 0
+            }
+            if as_json {
+                let comb = doc_combined_mesh(doc)?
+                let sum = zmodel.geom.bmesh_describe(comb)
+                write_line(std.json.encode(sum))?
+            } else {
+                write_line("Built $out_path (${doc.parts.len()} parts, ${doc.textures.len()} textures)")?
+            }
+            0
+        }
+        "op" => {
+            if args.len() < 3 {
+                fail zmodel.geom.err_invalid("usage: zmodel op <model.zmodel> <step.json|@file.json>")
+            }
+            let model_path = args[1]
+            let step_text = load_arg_or_file(args[2])?
+            let doc = doc_load_file(model_path)?
+            execute_step_json(mut doc, step_text)?
+            doc_save_file(doc, model_path)?
+            if as_json {
+                let comb = doc_combined_mesh(doc)?
+                write_line(std.json.encode(zmodel.geom.bmesh_describe(comb)))?
+            } else {
+                write_line("Updated $model_path")?
+            }
+            0
+        }
+        "describe" => {
+            if args.len() < 2 {
+                fail zmodel.geom.err_invalid("usage: zmodel describe <model.zmodel>")
+            }
+            let doc = doc_load_file(args[1])?
+            let comb = doc_combined_mesh(doc)?
+            let out = DescribeOutput {
+                name: doc.name.clone(),
+                parts: doc.parts.len(),
+                materials: doc.materials.len(),
+                textures: doc.textures.len(),
+                summary: zmodel.geom.bmesh_describe(comb),
+                uv: zmodel.geom.uv_check(comb),
+            }
+            write_line(std.json.encode(out))?
+            0
+        }
+        "check" => {
+            if args.len() < 2 {
+                fail zmodel.geom.err_invalid("usage: zmodel check <model.zmodel>")
+            }
+            let doc = doc_load_file(args[1])?
+            let opts = CheckOpts {}
+            if has_flag(args, "--open") {
+                opts.closed = false
+            }
+            if find_flag_val(args, "--max-tris") is .Some(mt) {
+                let n = std.num.parse_u64(mt) catch {
+                    _ => fail zmodel.geom.err_invalid("invalid --max-tris value: $mt"),
+                }
+                opts.max_tris = .Some(n)
+            }
+            let rep = check_document(doc, opts)?
+            write_line(std.json.encode(rep))?
+            if rep.passed { 0 } else { 2 }
+        }
+        "uv" => {
+            if args.len() < 2 {
+                fail zmodel.geom.err_invalid("usage: zmodel uv <model.zmodel>")
+            }
+            let model_path = args[1]
+            let method = zmodel.geom.parse_unwrap_method(find_flag_val(args, "--method") ?? "box")?
+            let margin = parse_u32_flag(args, "--margin", 4)?
+            let size = parse_u32_flag(args, "--size", 512)?
+            let doc = doc_load_file(model_path)?
+            let last_rep = zmodel.geom.UvReport { islands: 0, coverage: 0.0, out_of_bounds_faces: 0, zero_area_faces: 0 }
+            for i in 0..doc.parts.len() {
+                let m = doc.parts[i].mesh.clone()
+                last_rep = zmodel.geom.uv_unwrap(mut m, method, margin, size)?
+                doc.parts[i].mesh = move m
+            }
+            doc_save_file(doc, model_path)?
+            write_line(std.json.encode(last_rep))?
+            0
+        }
+        "bake" => {
+            if args.len() < 2 {
+                fail zmodel.geom.err_invalid("usage: zmodel bake <model.zmodel>")
+            }
+            let model_path = args[1]
+            let doc = doc_load_file(model_path)?
+            let low_p = find_flag_val(args, "--low") ?? ""
+            let high_p = find_flag_val(args, "--high") ?? ""
+            let maps_s = find_flag_val(args, "--maps") ?? "normal,ao"
+            let size = parse_u32_flag(args, "--size", 256)?
+            let parts = maps_s.split(",")
+            let kinds: Vec<zmodel.tex.BakeMapKind> = []
+            for i in 0..parts.len() {
+                let t = parts[i].trim()
+                if !t.is_empty() {
+                    kinds.push(zmodel.tex.parse_bake_map_kind(t)?)
+                }
+            }
+            let low_idx = if low_p.is_empty() { 0u64 } else {
+                doc_find_part(doc, low_p) ?? fail zmodel.geom.err_not_found("low part not found: $low_p")
+            }
+            let high_idx = if high_p.is_empty() { low_idx } else {
+                doc_find_part(doc, high_p) ?? fail zmodel.geom.err_not_found("high part not found: $high_p")
+            }
+            let opts = zmodel.tex.BakeOpts { width: size, height: size }
+            let (baked, rep) = zmodel.tex.bake_maps(doc_world_mesh(doc, low_idx), doc_world_mesh(doc, high_idx), kinds, opts)?
+            for i in 0..baked.len() {
+                let bm = baked[i]
+                let kn = zmodel.tex.bake_map_name(bm.kind)
+                let tid = doc_add_texture_rgba(mut doc, "baked_$kn", bm.image)?
+                let mat = doc.materials[0].clone()
+                match bm.kind {
+                    zmodel.tex.BakeMapKind.Normal => { mat.normal_texture = .Some(tid) }
+                    zmodel.tex.BakeMapKind.AmbientOcclusion => { mat.occlusion_texture = .Some(tid) }
+                    zmodel.tex.BakeMapKind.Height => { mat.height_texture = .Some(tid) }
+                    _ => {}
+                }
+                doc.materials[0] = move mat
+            }
+            doc_save_file(doc, model_path)?
+            write_line(std.json.encode(rep))?
+            0
+        }
+        "sheet" => {
+            if args.len() < 3 {
+                fail zmodel.geom.err_invalid("usage: zmodel sheet <model.zmodel> <out.png>")
+            }
+            let doc = doc_load_file(args[1])?
+            let out_png = args[2]
+            let mode = parse_sheet_mode(find_flag_val(args, "--mode") ?? "clay")?
+            let tile = parse_u32_flag(args, "--tile-size", 256)?
+            let opts = SheetOpts {
+                tile_size: tile,
+                mode: mode,
+                wireframe: !has_flag(args, "--no-wireframe"),
+            }
+            render_sheet_png_file(doc, opts, out_png)?
+            if as_json {
+                write_line("{\"ok\":true,\"path\":\"$out_png\"}")?
+            } else {
+                write_line("Rendered sheet to $out_png")?
+            }
+            0
+        }
+        "export" => {
+            if args.len() < 3 {
+                fail zmodel.geom.err_invalid("usage: zmodel export <model.zmodel> <out.glb>")
+            }
+            let doc = doc_load_file(args[1])?
+            export_glb_file(doc, args[2])?
+            if as_json {
+                write_line("{\"ok\":true,\"path\":\"${args[2]}\"}")?
+            } else {
+                write_line("Exported GLB to ${args[2]}")?
+            }
+            0
+        }
+        "import" => {
+            if args.len() < 3 {
+                fail zmodel.geom.err_invalid("usage: zmodel import <src.glb> <out.zmodel>")
+            }
+            let doc = import_glb_file(args[1], "Imported")?
+            doc_save_file(doc, args[2])?
+            if as_json {
+                let comb = doc_combined_mesh(doc)?
+                write_line(std.json.encode(zmodel.geom.bmesh_describe(comb)))?
+            } else {
+                write_line("Imported ${args[1]} -> ${args[2]}")?
+            }
+            0
+        }
+        _ => fail zmodel.geom.err_invalid("unknown command: $cmd (try --help)"),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args) catch {
+            zmodel.geom.ModelError { kind, message } => {
+                std.sys.Stdio.eprintln("error [$kind]: $message")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error [io]: I/O failure")
+                1
+            }
+        }
+    }
+}

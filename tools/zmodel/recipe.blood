@@ -1,0 +1,814 @@
+namespace zmodel
+
+// Declarative JSON recipe parser, validator, and executor for reproducible AI-agent modeling & texturing.
+
+@derive(std.Json)
+pub struct ValidationReport {
+    pub passed: bool,
+    pub step_count: u64,
+    pub errors: Vec<str>,
+}
+
+priv fn j_str(v: view std.json.Value, key: str, fallback: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? fallback.clone() } else { fallback.clone() }
+}
+
+priv fn j_opt_str(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+priv fn j_f32(v: view std.json.Value, key: str, fallback: f32) -> f32 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(n) { n.to_f32() } else { fallback }
+    } else {
+        fallback
+    }
+}
+
+priv fn j_u32(v: view std.json.Value, key: str, fallback: u32) -> u32 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) { n.to_u32() } else { fallback }
+    } else {
+        fallback
+    }
+}
+
+priv fn j_bool(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? fallback } else { fallback }
+}
+
+priv fn j_vec3(v: view std.json.Value, key: str, fallback: math.Vec3) -> math.Vec3 {
+    if v.get_view(key) is .Some(arr) && arr.len() >= 3 {
+        let x = (if arr.at_view(0) is .Some(a) { a.as_f64() ?? fallback.x.to_f64() } else { fallback.x.to_f64() }).to_f32()
+        let y = (if arr.at_view(1) is .Some(a) { a.as_f64() ?? fallback.y.to_f64() } else { fallback.y.to_f64() }).to_f32()
+        let z = (if arr.at_view(2) is .Some(a) { a.as_f64() ?? fallback.z.to_f64() } else { fallback.z.to_f64() }).to_f32()
+        zmodel.geom.v3(x, y, z)
+    } else {
+        fallback
+    }
+}
+
+priv fn j_rgb3(v: view std.json.Value, key: str, fallback: [f32; 3]) -> [f32; 3] {
+    let vec = j_vec3(v, key, zmodel.geom.v3(fallback[0], fallback[1], fallback[2]))
+    [vec.x, vec.y, vec.z]
+}
+
+priv fn j_rgba4(v: view std.json.Value, key: str, fallback: [f32; 4]) -> [f32; 4] {
+    if v.get_view(key) is .Some(arr) && arr.len() >= 3 {
+        let r = (if arr.at_view(0) is .Some(a) { a.as_f64() ?? fallback[0].to_f64() } else { fallback[0].to_f64() }).to_f32()
+        let g = (if arr.at_view(1) is .Some(a) { a.as_f64() ?? fallback[1].to_f64() } else { fallback[1].to_f64() }).to_f32()
+        let b = (if arr.at_view(2) is .Some(a) { a.as_f64() ?? fallback[2].to_f64() } else { fallback[2].to_f64() }).to_f32()
+        let a = if arr.len() >= 4 {
+            (if arr.at_view(3) is .Some(av) { av.as_f64() ?? fallback[3].to_f64() } else { fallback[3].to_f64() }).to_f32()
+        } else {
+            1.0
+        }
+        [r, g, b, a]
+    } else {
+        fallback
+    }
+}
+
+priv fn parse_face_query(v: view std.json.Value) -> zmodel.geom.FaceQuery {
+    let q = zmodel.geom.FaceQuery {}
+    if v.as_str() is .Some(s) {
+        let lo = std.text.ascii_lower_str(s)
+        if lo == "all" {
+            q.all = true
+        } else {
+            q.tag = .Some(move s)
+        }
+        return q
+    }
+    q.all = j_bool(v, "all", false)
+    q.tag = j_opt_str(v, "tag")
+    if v.get_view("material") is .Some(mv) {
+        if mv.as_u64() is .Some(m) { q.material = .Some(m.to_u16()) }
+    }
+    q.facing = j_opt_str(v, "facing")
+    q.facing_max_deg = j_f32(v, "max_deg", j_f32(v, "facing_max_deg", 45.0))
+    if v.get_view("box_min") is .Some(_) && v.get_view("box_max") is .Some(_) {
+        q.box_min = .Some(j_vec3(v, "box_min", math.Vec3.ZERO))
+        q.box_max = .Some(j_vec3(v, "box_max", math.Vec3.ZERO))
+    }
+    if v.get_view("indices") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(iv) {
+                if iv.as_u64() is .Some(id) { q.indices.push(id.to_u32()) }
+            }
+        }
+    }
+    if !q.all && q.tag is .None && q.material is .None && q.facing is .None && q.box_min is .None && q.indices.is_empty() {
+        q.all = true
+    }
+    q
+}
+
+priv fn build_primitive_from_json(pv: view std.json.Value) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let kind = if pv.as_str() is .Some(s) {
+        std.text.ascii_lower_str(s)
+    } else {
+        std.text.ascii_lower_str(j_str(pv, "kind", j_str(pv, "type", "cube")))
+    }
+    let center = j_vec3(pv, "center", math.Vec3.ZERO)
+    match kind {
+        "cube" | "box" => {
+            let size = j_vec3(pv, "size", math.Vec3.ONE)
+            let subs = j_u32(pv, "subdivisions", 1)
+            zmodel.geom.prim_cube(size, center, subs)
+        }
+        "quadsphere" | "sphere" => {
+            let r = j_f32(pv, "radius", 0.5)
+            let subs = j_u32(pv, "subdivisions", 2)
+            zmodel.geom.prim_quadsphere(r, subs, center)
+        }
+        "uv_sphere" | "uvsphere" => {
+            let r = j_f32(pv, "radius", 0.5)
+            let segs = j_u32(pv, "segments", 16)
+            let rings = j_u32(pv, "rings", 12)
+            zmodel.geom.prim_uv_sphere(r, segs, rings, center)?
+        }
+        "cylinder" => {
+            let r = j_f32(pv, "radius", 0.5)
+            let h = j_f32(pv, "height", 1.0)
+            let segs = j_u32(pv, "segments", 16)
+            let hsegs = j_u32(pv, "height_segments", 1)
+            let cap = zmodel.geom.parse_cap_mode(j_str(pv, "cap", "strip"))
+            zmodel.geom.prim_cylinder(r, h, segs, hsegs, center, cap)?
+        }
+        "cone" => {
+            let r = j_f32(pv, "radius", 0.5)
+            let h = j_f32(pv, "height", 1.0)
+            let segs = j_u32(pv, "segments", 16)
+            let cap = zmodel.geom.parse_cap_mode(j_str(pv, "cap", "strip"))
+            zmodel.geom.prim_cone(r, h, segs, center, cap)?
+        }
+        "torus" => {
+            let maj = j_f32(pv, "major_radius", 0.5)
+            let min_r = j_f32(pv, "minor_radius", 0.15)
+            let maj_s = j_u32(pv, "major_segments", 24)
+            let min_s = j_u32(pv, "minor_segments", 12)
+            zmodel.geom.prim_torus(maj, min_r, maj_s, min_s, center)?
+        }
+        "plane" | "grid" => {
+            let w = j_f32(pv, "width", 1.0)
+            let d = j_f32(pv, "depth", 1.0)
+            let sx = j_u32(pv, "segments_x", 1)
+            let sz = j_u32(pv, "segments_z", 1)
+            zmodel.geom.prim_plane(w, d, sx, sz, center)
+        }
+        _ => fail zmodel.geom.err_invalid("unknown primitive kind: $kind"),
+    }
+}
+
+priv fn parse_proc_pattern(pv: view std.json.Value) -> zmodel.tex.ProcPattern fails { zmodel.geom.ModelError } {
+    let kind = std.text.ascii_lower_str(j_str(pv, "kind", "fbm_noise"))
+    match kind {
+        "gradient" => zmodel.tex.ProcPattern.Gradient {
+            angle_deg: j_f32(pv, "angle_deg", 0.0),
+            color_a: j_rgb3(pv, "color_a", [0.15, 0.15, 0.15]),
+            color_b: j_rgb3(pv, "color_b", [0.85, 0.85, 0.85]),
+        },
+        "cellular" | "voronoi" => zmodel.tex.ProcPattern.Cellular {
+            cells: j_u32(pv, "cells", 8),
+            jitter: j_f32(pv, "jitter", 0.85),
+            edge_distance: j_bool(pv, "edge_distance", false),
+            seed: j_u32(pv, "seed", 0),
+            color_a: j_rgb3(pv, "color_a", [0.15, 0.15, 0.15]),
+            color_b: j_rgb3(pv, "color_b", [0.85, 0.85, 0.85]),
+        },
+        "fbm_noise" | "fbm" | "noise" => zmodel.tex.ProcPattern.FbmNoise {
+            frequency: j_u32(pv, "frequency", 8),
+            octaves: j_u32(pv, "octaves", 4),
+            seed: j_u32(pv, "seed", 0),
+            color_a: j_rgb3(pv, "color_a", [0.15, 0.15, 0.15]),
+            color_b: j_rgb3(pv, "color_b", [0.85, 0.85, 0.85]),
+        },
+        "wood" => zmodel.tex.ProcPattern.Wood {
+            rings: j_f32(pv, "rings", 10.0),
+            grain_freq: j_u32(pv, "grain_freq", 4),
+            seed: j_u32(pv, "seed", 0),
+            color_a: j_rgb3(pv, "color_a", [0.36, 0.21, 0.11]),
+            color_b: j_rgb3(pv, "color_b", [0.58, 0.38, 0.21]),
+        },
+        "fabric" => zmodel.tex.ProcPattern.Fabric {
+            warp_threads: j_u32(pv, "warp_threads", 32),
+            weft_threads: j_u32(pv, "weft_threads", 32),
+            color_a: j_rgb3(pv, "color_a", [0.24, 0.30, 0.42]),
+            color_b: j_rgb3(pv, "color_b", [0.32, 0.38, 0.50]),
+        },
+        "brick" => zmodel.tex.ProcPattern.Brick {
+            rows: j_u32(pv, "rows", 8),
+            cols: j_u32(pv, "cols", 4),
+            mortar_width: j_f32(pv, "mortar_width", 0.06),
+            color_brick: j_rgb3(pv, "color_brick", [0.58, 0.24, 0.17]),
+            color_mortar: j_rgb3(pv, "color_mortar", [0.68, 0.66, 0.62]),
+            variation: j_f32(pv, "variation", 0.15),
+            seed: j_u32(pv, "seed", 0),
+        },
+        "stone" => zmodel.tex.ProcPattern.Stone {
+            cells: j_u32(pv, "cells", 6),
+            mortar_width: j_f32(pv, "mortar_width", 0.06),
+            seed: j_u32(pv, "seed", 0),
+            color_a: j_rgb3(pv, "color_a", [0.42, 0.41, 0.39]),
+            color_b: j_rgb3(pv, "color_b", [0.58, 0.56, 0.53]),
+            color_mortar: j_rgb3(pv, "color_mortar", [0.68, 0.66, 0.62]),
+        },
+        _ => fail zmodel.geom.err_invalid("unknown procedural pattern: $kind"),
+    }
+}
+
+priv fn resolve_part_idx(doc: ModelDocument, step: view std.json.Value) -> u64 fails { zmodel.geom.ModelError } {
+    if j_opt_str(step, "part") is .Some(pname) {
+        if doc_find_part(doc, pname) is .Some(idx) {
+            return idx
+        }
+        fail zmodel.geom.err_not_found("part not found: $pname")
+    }
+    if doc.parts.is_empty() {
+        fail zmodel.geom.err_not_found("document has no parts")
+    }
+    doc.parts.len() - 1
+}
+
+priv fn ensure_material_slot(mut doc: ModelDocument, idx: u64) {
+    while doc.materials.len() <= idx {
+        let n = doc.materials.len()
+        doc.materials.push(ModelMaterial { name: "Material_$n" })
+    }
+}
+
+priv fn parse_paint_stroke(sv: view std.json.Value) -> zmodel.tex.PaintStroke {
+    let st = zmodel.tex.PaintStroke {}
+    st.radius = j_f32(sv, "radius", 0.08)
+    st.hardness = j_f32(sv, "hardness", 0.5)
+    st.opacity = j_f32(sv, "opacity", 1.0)
+    st.spacing = j_f32(sv, "spacing", 0.25)
+    st.blend = zmodel.tex.parse_blend_mode(j_str(sv, "blend", "normal"))
+    st.color = j_rgba4(sv, "color", [1.0, 1.0, 1.0, 1.0])
+    st.erase = j_bool(sv, "erase", false)
+    if sv.get_view("uv_points") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(pt) && pt.len() >= 2 {
+                let u = (if pt.at_view(0) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                let v = (if pt.at_view(1) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                st.uv_points.push(zmodel.geom.v2(u, v))
+            }
+        }
+    }
+    if sv.get_view("points") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(pt) && pt.len() >= 3 {
+                let x = (if pt.at_view(0) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                let y = (if pt.at_view(1) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                let z = (if pt.at_view(2) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                st.world_points.push(zmodel.geom.v3(x, y, z))
+            }
+        }
+    }
+    st
+}
+
+/// Executes a single JSON step object against `doc`.
+pub fn execute_step_value(mut doc: ModelDocument, step: view std.json.Value) fails { zmodel.geom.ModelError } {
+    let op = std.text.ascii_lower_str(j_str(step, "op", j_str(step, "step", "")))
+    if op.is_empty() {
+        fail zmodel.geom.err_invalid("step missing 'op' field")
+    }
+
+    match op {
+        "new_part" => {
+            let name = j_str(step, "name", "Part_${doc.parts.len()}")
+            let mesh = if step.get_view("primitive") is .Some(pv) {
+                build_primitive_from_json(pv)?
+            } else {
+                zmodel.geom.prim_cube(math.Vec3.ONE, math.Vec3.ZERO, 1)
+            }
+            let part = ModelPart {
+                name: move name,
+                parent: j_opt_str(step, "parent"),
+                position: j_vec3(step, "position", math.Vec3.ZERO),
+                rotation_deg: j_vec3(step, "rotation_deg", math.Vec3.ZERO),
+                scale: j_vec3(step, "scale", math.Vec3.ONE),
+                visible: j_bool(step, "visible", true),
+                role: j_str(step, "role", "main"),
+                mesh: move mesh,
+            }
+            doc.parts.push(move part)
+        }
+        "transform" => {
+            let pi = resolve_part_idx(doc, step)?
+            let piv: Option<math.Vec3> = if step.get_view("pivot") is .Some(_) {
+                .Some(j_vec3(step, "pivot", math.Vec3.ZERO))
+            } else { .None }
+            let opts = zmodel.geom.TransformOpts {
+                translate: j_vec3(step, "translate", math.Vec3.ZERO),
+                rotate_deg: j_vec3(step, "rotate_deg", math.Vec3.ZERO),
+                scale: j_vec3(step, "scale", math.Vec3.ONE),
+                pivot: piv,
+            }
+            let m = doc.parts[pi].mesh.clone()
+            zmodel.geom.op_transform(mut m, opts)
+            doc.parts[pi].mesh = move m
+        }
+        "tag_faces" => {
+            let pi = resolve_part_idx(doc, step)?
+            let tag = j_str(step, "tag", "")
+            if tag.is_empty() { fail zmodel.geom.err_invalid("tag_faces requires non-empty 'tag'") }
+            let q = if step.get_view("query") is .Some(qv) {
+                parse_face_query(qv)
+            } else if step.get_view("faces") is .Some(fv) {
+                parse_face_query(fv)
+            } else {
+                zmodel.geom.FaceQuery { all: true }
+            }
+            let m = doc.parts[pi].mesh.clone()
+            let ids = zmodel.geom.select_faces(m, q)?
+            zmodel.geom.bmesh_tag_faces(mut m, tag, ids)
+            doc.parts[pi].mesh = move m
+        }
+        "extrude" => {
+            let pi = resolve_part_idx(doc, step)?
+            let q = if step.get_view("faces") is .Some(fv) { parse_face_query(fv) } else { zmodel.geom.FaceQuery { all: true } }
+            let dist = j_f32(step, "distance", 0.2)
+            let off: Option<math.Vec3> = if step.get_view("offset") is .Some(_) {
+                .Some(j_vec3(step, "offset", math.Vec3.ZERO))
+            } else { .None }
+            let sc = j_f32(step, "scale", j_f32(step, "scale_top", 1.0))
+            let m = doc.parts[pi].mesh.clone()
+            let fids = zmodel.geom.select_faces(m, q)?
+            zmodel.geom.op_extrude(mut m, fids, dist, off, sc, j_opt_str(step, "tag_top"), j_opt_str(step, "tag_sides"))?
+            doc.parts[pi].mesh = move m
+        }
+        "inset" => {
+            let pi = resolve_part_idx(doc, step)?
+            let q = if step.get_view("faces") is .Some(fv) { parse_face_query(fv) } else { zmodel.geom.FaceQuery { all: true } }
+            let thick = j_f32(step, "thickness", 0.15)
+            let depth = j_f32(step, "depth", 0.0)
+            let m = doc.parts[pi].mesh.clone()
+            let fids = zmodel.geom.select_faces(m, q)?
+            zmodel.geom.op_inset(mut m, fids, thick, depth, j_opt_str(step, "tag_inner"), j_opt_str(step, "tag_rim"))?
+            doc.parts[pi].mesh = move m
+        }
+        "bevel" => {
+            let pi = resolve_part_idx(doc, step)?
+            let width = j_f32(step, "width", 0.05)
+            let m = zmodel.geom.op_bevel_all(doc.parts[pi].mesh, width)?
+            doc.parts[pi].mesh = move m
+        }
+        "subdivide" => {
+            let pi = resolve_part_idx(doc, step)?
+            let levels = j_u32(step, "levels", 1)
+            let m = zmodel.geom.op_subdivide(doc.parts[pi].mesh, levels)?
+            doc.parts[pi].mesh = move m
+        }
+        "mirror" => {
+            let pi = resolve_part_idx(doc, step)?
+            let axis = zmodel.geom.parse_axis(j_str(step, "axis", "x"))?
+            let thr = j_f32(step, "merge_threshold", 0.001)
+            let m = zmodel.geom.op_mirror(doc.parts[pi].mesh, axis, thr)?
+            doc.parts[pi].mesh = move m
+        }
+        "solidify" => {
+            let pi = resolve_part_idx(doc, step)?
+            let thick = j_f32(step, "thickness", 0.05)
+            let off = j_f32(step, "offset", 0.0)
+            let m = zmodel.geom.op_solidify(doc.parts[pi].mesh, thick, off)?
+            doc.parts[pi].mesh = move m
+        }
+        "smooth" => {
+            let pi = resolve_part_idx(doc, step)?
+            let iters = j_u32(step, "iterations", 2)
+            let factor = j_f32(step, "factor", 0.5)
+            let m = doc.parts[pi].mesh.clone()
+            zmodel.geom.op_smooth(mut m, iters, factor)
+            doc.parts[pi].mesh = move m
+        }
+        "merge_by_distance" => {
+            let pi = resolve_part_idx(doc, step)?
+            let thr = j_f32(step, "threshold", 0.001)
+            let m = zmodel.geom.op_merge_by_distance(doc.parts[pi].mesh, thr)?
+            doc.parts[pi].mesh = move m
+        }
+        "flip_normals" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = doc.parts[pi].mesh.clone()
+            let fids: Vec<u32> = if step.get_view("faces") is .Some(fv) {
+                zmodel.geom.select_faces(m, parse_face_query(fv))?
+            } else { [] }
+            zmodel.geom.op_flip_normals(mut m, fids)
+            doc.parts[pi].mesh = move m
+        }
+        "assign_material" => {
+            let pi = resolve_part_idx(doc, step)?
+            let slot = j_u32(step, "material", 0).to_u16()
+            ensure_material_slot(mut doc, slot.to_u64())
+            let q = if step.get_view("faces") is .Some(fv) { parse_face_query(fv) } else { zmodel.geom.FaceQuery { all: true } }
+            let m = doc.parts[pi].mesh.clone()
+            let fids = zmodel.geom.select_faces(m, q)?
+            zmodel.geom.op_assign_material(mut m, fids, slot)
+            doc.parts[pi].mesh = move m
+        }
+        "set_material" => {
+            let slot = j_u32(step, "material", 0).to_u64()
+            ensure_material_slot(mut doc, slot)
+            let mat = doc.materials[slot].clone()
+            if j_opt_str(step, "name") is .Some(n) { mat.name = move n }
+            if step.get_view("base_color") is .Some(_) { mat.base_color = j_rgba4(step, "base_color", mat.base_color) }
+            mat.metallic = j_f32(step, "metallic", mat.metallic)
+            mat.roughness = j_f32(step, "roughness", mat.roughness)
+            if step.get_view("emissive") is .Some(_) { mat.emissive = j_rgb3(step, "emissive", mat.emissive) }
+            mat.double_sided = j_bool(step, "double_sided", mat.double_sided)
+            doc.materials[slot] = move mat
+        }
+        "uv_unwrap" => {
+            let pi = resolve_part_idx(doc, step)?
+            let method = zmodel.geom.parse_unwrap_method(j_str(step, "method", "box"))?
+            let margin = j_u32(step, "margin_px", 4)
+            let size = j_u32(step, "atlas_size", 512)
+            let m = doc.parts[pi].mesh.clone()
+            let _ = zmodel.geom.uv_unwrap(mut m, method, margin, size)?
+            doc.parts[pi].mesh = move m
+        }
+        "auto_seams" => {
+            let pi = resolve_part_idx(doc, step)?
+            let angle = j_f32(step, "angle_deg", 60.0)
+            let m = doc.parts[pi].mesh.clone()
+            let _ = zmodel.geom.uv_auto_seams(mut m, angle)
+            doc.parts[pi].mesh = move m
+        }
+        "proc_tex" => {
+            let pat = if step.get_view("pattern") is .Some(pv) {
+                parse_proc_pattern(pv)?
+            } else {
+                parse_proc_pattern(step)?
+            }
+            let name = j_str(step, "name", "proc_tex")
+            let opts = zmodel.tex.ProcTexOpts {
+                name: name.clone(),
+                width: j_u32(step, "width", 256),
+                height: j_u32(step, "height", 256),
+                meters_per_tile: j_f32(step, "meters_per_tile", 1.0),
+                pattern: pat,
+                generate_normal: j_bool(step, "generate_normal", false),
+                normal_strength: j_f32(step, "normal_strength", 2.0),
+            }
+            let res = zmodel.tex.generate_proc_tex(opts)?
+            let alb_id = doc_add_texture_rgba(mut doc, "${name}_albedo", res.albedo)?
+            let nrm_id: Option<u32> = if res.normal is .Some(ntex) {
+                .Some(doc_add_texture_rgba(mut doc, "${name}_normal", ntex)?)
+            } else { .None }
+            let slot = j_u32(step, "material", 0).to_u64()
+            ensure_material_slot(mut doc, slot)
+            let mat = doc.materials[slot].clone()
+            mat.albedo_texture = .Some(alb_id)
+            if nrm_id is .Some(ni) {
+                mat.normal_texture = .Some(ni)
+            }
+            doc.materials[slot] = move mat
+        }
+        "project_tex" => {
+            let pi = resolve_part_idx(doc, step)?
+            let src_idx = j_u32(step, "source_texture", 0).to_u64()
+            if src_idx >= doc.textures.len() {
+                fail zmodel.geom.err_not_found("source_texture index $src_idx out of bounds")
+            }
+            let src_tex = zmodel.tex.tex_decode_png(doc.textures[src_idx].png_bytes.view_of())?
+            let mode = zmodel.tex.parse_projection_mode(j_str(step, "mode", "triplanar"))?
+            let scale = j_f32(step, "scale", 1.0)
+            let sharp = j_f32(step, "sharpness", 4.0)
+            let size = j_u32(step, "size", 256)
+            let padding = j_u32(step, "padding", 4)
+            let is_srgb = j_bool(step, "is_srgb", true)
+            let wm = doc_world_mesh(doc, pi)
+            let projected = zmodel.tex.project_texture_to_uv(wm, src_tex, mode, scale, sharp, size, size, padding, is_srgb)
+            let out_name = j_str(step, "output_name", "projected_albedo")
+            let tid = doc_add_texture_rgba(mut doc, out_name, projected)?
+            let slot = j_u32(step, "material", 0).to_u64()
+            ensure_material_slot(mut doc, slot)
+            let mat = doc.materials[slot].clone()
+            mat.albedo_texture = .Some(tid)
+            doc.materials[slot] = move mat
+        }
+        "photo_normal" => {
+            let src_idx = j_u32(step, "source_texture", 0).to_u64()
+            if src_idx >= doc.textures.len() {
+                fail zmodel.geom.err_not_found("source_texture index $src_idx out of bounds")
+            }
+            let src_tex = zmodel.tex.tex_decode_png(doc.textures[src_idx].png_bytes.view_of())?
+            let opts = zmodel.tex.PhotoNormalOpts {
+                strength: j_f32(step, "strength", 2.5),
+                detail: j_f32(step, "detail", 0.5),
+                blur_radius: j_u32(step, "blur_radius", 1),
+                equalize_lighting: j_bool(step, "equalize_lighting", true),
+                invert_y: j_bool(step, "invert_y", false),
+                tileable: j_bool(step, "tileable", true),
+            }
+            let (nmap, _) = zmodel.tex.reconstruct_normal_1to1(src_tex, opts)
+            let out_name = j_str(step, "output_name", "photo_normal")
+            let nrm_id = doc_add_texture_rgba(mut doc, out_name, nmap)?
+            let slot = j_u32(step, "material", 0).to_u64()
+            ensure_material_slot(mut doc, slot)
+            let mat = doc.materials[slot].clone()
+            mat.normal_texture = .Some(nrm_id)
+            doc.materials[slot] = move mat
+        }
+        "material_stack" => {
+            let pi = resolve_part_idx(doc, step)?
+            let slot = j_u32(step, "material", 0).to_u64()
+            ensure_material_slot(mut doc, slot)
+            let size = j_u32(step, "size", 256)
+            let padding = j_u32(step, "padding", 4)
+            let layers: Vec<zmodel.tex.MaterialLayer> = []
+            if step.get_view("layers") is .Some(larr) {
+                for i in 0..larr.len() {
+                    if larr.at_view(i) is .Some(lv) {
+                        let lname = j_str(lv, "name", "Layer_$i")
+                        let visible = j_bool(lv, "visible", true)
+                        let opacity = j_f32(lv, "opacity", 1.0)
+                        let blend = zmodel.tex.parse_blend_mode(j_str(lv, "blend", "normal"))
+                        let mask: Option<zmodel.tex.LayerMaskKind> = if lv.get_view("mask") is .Some(mv) {
+                            let mk = std.text.ascii_lower_str(j_str(mv, "kind", "uniform"))
+                            match mk {
+                                "noise" => .Some(zmodel.tex.LayerMaskKind.Noise {
+                                    frequency: j_u32(mv, "frequency", 6),
+                                    octaves: j_u32(mv, "octaves", 4),
+                                    seed: j_u32(mv, "seed", 0),
+                                    threshold: j_f32(mv, "threshold", 0.5),
+                                    contrast: j_f32(mv, "contrast", 2.0),
+                                }),
+                                "height_range" | "height" => .Some(zmodel.tex.LayerMaskKind.HeightRange {
+                                    min_y: j_f32(mv, "min_y", 0.0),
+                                    max_y: j_f32(mv, "max_y", 1.0),
+                                    invert: j_bool(mv, "invert", false),
+                                }),
+                                "slope" => .Some(zmodel.tex.LayerMaskKind.Slope {
+                                    min_up_dot: j_f32(mv, "min_up_dot", 0.5),
+                                    sharpness: j_f32(mv, "sharpness", 4.0),
+                                }),
+                                _ => .Some(zmodel.tex.LayerMaskKind.Uniform { value: j_f32(mv, "value", 1.0) }),
+                            }
+                        } else { .None }
+
+                        let kind_s = std.text.ascii_lower_str(j_str(lv, "kind", "fill"))
+                        let kind = match kind_s {
+                            "procedural" | "proc" => {
+                                let pat = if lv.get_view("pattern") is .Some(pv) {
+                                    parse_proc_pattern(pv)?
+                                } else {
+                                    parse_proc_pattern(lv)?
+                                }
+                                let r_opt: Option<f32> = if lv.get_view("roughness") is .Some(_) { .Some(j_f32(lv, "roughness", 0.5)) } else { .None }
+                                let m_opt: Option<f32> = if lv.get_view("metallic") is .Some(_) { .Some(j_f32(lv, "metallic", 0.0)) } else { .None }
+                                zmodel.tex.MaterialLayerKind.Procedural {
+                                    pattern: pat,
+                                    meters_per_tile: j_f32(lv, "meters_per_tile", 1.0),
+                                    roughness: r_opt,
+                                    metallic: m_opt,
+                                    height_scale: j_f32(lv, "height_scale", 1.0),
+                                }
+                            }
+                            "paint" => {
+                                let strokes: Vec<zmodel.tex.PaintStroke> = []
+                                if lv.get_view("strokes") is .Some(sarr) {
+                                    for si in 0..sarr.len() {
+                                        if sarr.at_view(si) is .Some(sv) {
+                                            strokes.push(parse_paint_stroke(sv))
+                                        }
+                                    }
+                                }
+                                let r_opt: Option<f32> = if lv.get_view("roughness") is .Some(_) { .Some(j_f32(lv, "roughness", 0.5)) } else { .None }
+                                let m_opt: Option<f32> = if lv.get_view("metallic") is .Some(_) { .Some(j_f32(lv, "metallic", 0.0)) } else { .None }
+                                zmodel.tex.MaterialLayerKind.Paint { strokes: move strokes, roughness: r_opt, metallic: m_opt }
+                            }
+                            "filter" => zmodel.tex.MaterialLayerKind.Filter {
+                                hue_deg: j_f32(lv, "hue_deg", 0.0),
+                                saturation: j_f32(lv, "saturation", 1.0),
+                                lightness: j_f32(lv, "lightness", 0.0),
+                                input_black: j_f32(lv, "input_black", 0.0),
+                                input_white: j_f32(lv, "input_white", 1.0),
+                                gamma: j_f32(lv, "gamma", 1.0),
+                            },
+                            _ => {
+                                let a_opt: Option<[f32; 3]> = if lv.get_view("albedo") is .Some(_) { .Some(j_rgb3(lv, "albedo", [0.8, 0.8, 0.8])) } else { .None }
+                                let r_opt: Option<f32> = if lv.get_view("roughness") is .Some(_) { .Some(j_f32(lv, "roughness", 0.5)) } else { .None }
+                                let m_opt: Option<f32> = if lv.get_view("metallic") is .Some(_) { .Some(j_f32(lv, "metallic", 0.0)) } else { .None }
+                                let h_opt: Option<f32> = if lv.get_view("height") is .Some(_) { .Some(j_f32(lv, "height", 0.5)) } else { .None }
+                                let e_opt: Option<[f32; 3]> = if lv.get_view("emissive") is .Some(_) { .Some(j_rgb3(lv, "emissive", [0.0, 0.0, 0.0])) } else { .None }
+                                zmodel.tex.MaterialLayerKind.Fill {
+                                    albedo: a_opt,
+                                    roughness: r_opt,
+                                    metallic: m_opt,
+                                    height: h_opt,
+                                    emissive: e_opt,
+                                }
+                            }
+                        }
+                        layers.push(zmodel.tex.MaterialLayer {
+                            name: move lname,
+                            visible: visible,
+                            opacity: opacity,
+                            blend: blend,
+                            mask: mask,
+                            kind: move kind,
+                        })
+                    }
+                }
+            }
+
+            let stack = zmodel.tex.MaterialStack { size: size, padding: padding, layers: move layers }
+            let wm = doc_world_mesh(doc, pi)
+            let flat = zmodel.tex.flatten_material_stack(stack, wm)?
+            let mat_name = doc.materials[slot].name.clone()
+            let alb_id = doc_add_texture_rgba(mut doc, "${mat_name}_albedo", flat.albedo)?
+            let nrm_id = doc_add_texture_rgba(mut doc, "${mat_name}_normal", flat.normal)?
+            let orm_id = doc_add_texture_rgba(mut doc, "${mat_name}_orm", flat.metallic_roughness)?
+            let hgt_id = doc_add_texture_rgba(mut doc, "${mat_name}_height", flat.height)?
+            let mat = doc.materials[slot].clone()
+            mat.base_color = [1.0, 1.0, 1.0, 1.0]
+            mat.metallic = 1.0
+            mat.roughness = 1.0
+            mat.albedo_texture = .Some(alb_id)
+            mat.normal_texture = .Some(nrm_id)
+            mat.metallic_roughness_texture = .Some(orm_id)
+            mat.height_texture = .Some(hgt_id)
+            doc.materials[slot] = move mat
+        }
+        "bake" => {
+            let low_name = j_str(step, "low_part", "")
+            let high_name = j_str(step, "high_part", "")
+            let low_idx = if low_name.is_empty() { resolve_part_idx(doc, step)? } else {
+                doc_find_part(doc, low_name) ?? fail zmodel.geom.err_not_found("low_part not found: $low_name")
+            }
+            let high_idx = if high_name.is_empty() { low_idx } else {
+                doc_find_part(doc, high_name) ?? fail zmodel.geom.err_not_found("high_part not found: $high_name")
+            }
+            let kinds: Vec<zmodel.tex.BakeMapKind> = []
+            if step.get_view("maps") is .Some(marr) {
+                for i in 0..marr.len() {
+                    if marr.at_view(i) is .Some(mv) {
+                        if mv.as_str() is .Some(s) {
+                            kinds.push(zmodel.tex.parse_bake_map_kind(s)?)
+                        }
+                    }
+                }
+            }
+            if kinds.is_empty() {
+                kinds.push(zmodel.tex.BakeMapKind.Normal)
+                kinds.push(zmodel.tex.BakeMapKind.AmbientOcclusion)
+            }
+            let opts = zmodel.tex.BakeOpts {
+                width: j_u32(step, "width", j_u32(step, "size", 256)),
+                height: j_u32(step, "height", j_u32(step, "size", 256)),
+                cage_offset: j_f32(step, "cage_offset", 0.05),
+                max_ray_dist: j_f32(step, "max_ray_dist", 0.25),
+                padding_px: j_u32(step, "padding_px", 6),
+                ao_samples: j_u32(step, "ao_samples", 16),
+                ao_radius: j_f32(step, "ao_radius", 0.5),
+            }
+            let low_m = doc_world_mesh(doc, low_idx)
+            let high_m = doc_world_mesh(doc, high_idx)
+            let (baked, _) = zmodel.tex.bake_maps(low_m, high_m, kinds, opts)?
+            let slot = j_u32(step, "material", 0).to_u64()
+            ensure_material_slot(mut doc, slot)
+            for i in 0..baked.len() {
+                let bm = baked[i]
+                let kname = zmodel.tex.bake_map_name(bm.kind)
+                let tid = doc_add_texture_rgba(mut doc, "baked_$kname", bm.image)?
+                let mat = doc.materials[slot].clone()
+                match bm.kind {
+                    zmodel.tex.BakeMapKind.Normal => { mat.normal_texture = .Some(tid) }
+                    zmodel.tex.BakeMapKind.AmbientOcclusion => { mat.occlusion_texture = .Some(tid) }
+                    zmodel.tex.BakeMapKind.Height => { mat.height_texture = .Some(tid) }
+                    _ => {}
+                }
+                doc.materials[slot] = move mat
+            }
+        }
+        "paint" => {
+            let pi = resolve_part_idx(doc, step)?
+            let slot = j_u32(step, "material", 0).to_u64()
+            ensure_material_slot(mut doc, slot)
+            let size = j_u32(step, "size", 256)
+            let stroke = parse_paint_stroke(step)
+            let mat = doc.materials[slot].clone()
+            let tex = if mat.albedo_texture is .Some(tid) && tid.to_u64() < doc.textures.len() {
+                zmodel.tex.tex_decode_png(doc.textures[tid.to_u64()].png_bytes.view_of())?
+            } else {
+                zmodel.tex.tex_solid(
+                    size,
+                    size,
+                    color.to_srgb_u8(mat.base_color[0]),
+                    color.to_srgb_u8(mat.base_color[1]),
+                    color.to_srgb_u8(mat.base_color[2]),
+                    255,
+                )
+            }
+            if !stroke.world_points.is_empty() {
+                let wm = doc_world_mesh(doc, pi)
+                let _ = zmodel.tex.paint_3d_stroke(mut tex, wm, stroke)
+            } else {
+                let _ = zmodel.tex.paint_uv_stroke(mut tex, stroke)
+            }
+            let png = zmodel.tex.tex_encode_png(tex)?
+            if mat.albedo_texture is .Some(tid) && tid.to_u64() < doc.textures.len() {
+                let old = doc.textures[tid.to_u64()].clone()
+                doc.textures[tid.to_u64()] = zmodel.tex.EmbeddedTexture {
+                    name: old.name,
+                    mime: old.mime,
+                    png_bytes: move png,
+                }
+            } else {
+                let tid = doc.textures.len().to_u32()
+                doc.textures.push(zmodel.tex.EmbeddedTexture { name: "painted_albedo", mime: "image/png", png_bytes: move png })
+                mat.albedo_texture = .Some(tid)
+                mat.base_color = [1.0, 1.0, 1.0, 1.0]
+                doc.materials[slot] = move mat
+            }
+        }
+        _ => fail zmodel.geom.err_invalid("unsupported recipe op: $op"),
+    }
+}
+
+pub fn execute_step_json(mut doc: ModelDocument, step_json: str) fails { zmodel.geom.ModelError } {
+    let clean = strip_utf8_bom(step_json)
+    let val = std.json.Value.parse(clean) catch {
+        e => fail zmodel.geom.err_invalid("invalid step JSON: ${e.format()}"),
+    }
+    execute_step_value(mut doc, val)?
+}
+
+pub fn validate_recipe_json(recipe_json: str) -> ValidationReport {
+    let clean = strip_utf8_bom(recipe_json)
+    let errors: Vec<str> = []
+    let root = std.json.Value.parse(clean) catch {
+        e => {
+            errors.push("invalid JSON: ${e.format()}")
+            return ValidationReport { passed: false, step_count: 0, errors: move errors }
+        }
+    }
+    if !root.is_object() {
+        errors.push("recipe root must be a JSON object")
+        return ValidationReport { passed: false, step_count: 0, errors: move errors }
+    }
+    let step_count: u64 = 0
+    if root.get_view("steps") is .Some(steps) {
+        if !steps.is_array() {
+            errors.push("'steps' must be an array")
+        } else {
+            step_count = steps.len()
+            for i in 0..steps.len() {
+                if steps.at_view(i) is .Some(st) {
+                    let op = std.text.ascii_lower_str(j_str(st, "op", j_str(st, "step", "")))
+                    if op.is_empty() {
+                        errors.push("step $i missing 'op'")
+                    }
+                }
+            }
+        }
+    } else {
+        errors.push("recipe missing 'steps' array")
+    }
+    ValidationReport { passed: errors.is_empty(), step_count: step_count, errors: move errors }
+}
+
+/// Builds a complete `ModelDocument` from a declarative JSON recipe string.
+pub fn build_recipe_json(recipe_json: str) -> ModelDocument fails { zmodel.geom.ModelError } {
+    let clean = strip_utf8_bom(recipe_json)
+    let root = std.json.Value.parse(clean) catch {
+        e => fail zmodel.geom.err_invalid("invalid recipe JSON: ${e.format()}"),
+    }
+    let name = j_str(root, "name", "Model")
+    let doc = doc_new(name)
+    doc.auto_smooth_deg = j_f32(root, "auto_smooth_deg", 60.0)
+    doc.recipe_json = .Some(recipe_json.clone())
+
+    if root.get_view("materials") is .Some(marr) && marr.is_array() && marr.len() > 0 {
+        doc.materials = []
+        for i in 0..marr.len() {
+            if marr.at_view(i) is .Some(mv) {
+                doc.materials.push(ModelMaterial {
+                    name: j_str(mv, "name", "Material_$i"),
+                    base_color: j_rgba4(mv, "base_color", [0.8, 0.8, 0.8, 1.0]),
+                    metallic: j_f32(mv, "metallic", 0.0),
+                    roughness: j_f32(mv, "roughness", 0.5),
+                    emissive: j_rgb3(mv, "emissive", [0.0, 0.0, 0.0]),
+                    double_sided: j_bool(mv, "double_sided", false),
+                })
+            }
+        }
+    }
+
+    if root.get_view("steps") is .Some(steps) && steps.is_array() {
+        for i in 0..steps.len() {
+            if steps.at_view(i) is .Some(st) {
+                execute_step_value(mut doc, st)?
+            }
+        }
+    }
+    doc
+}
+
+pub fn recipe_schema_json() -> str {
+    "{\"schema_version\":1,\"generator\":\"zmodel-blood\",\"ops\":[\"new_part\",\"transform\",\"tag_faces\",\"extrude\",\"inset\",\"bevel\",\"subdivide\",\"mirror\",\"solidify\",\"smooth\",\"merge_by_distance\",\"flip_normals\",\"assign_material\",\"set_material\",\"uv_unwrap\",\"auto_seams\",\"proc_tex\",\"photo_normal\",\"project_tex\",\"material_stack\",\"bake\",\"paint\"],\"primitives\":[\"cube\",\"quadsphere\",\"uv_sphere\",\"cylinder\",\"cone\",\"torus\",\"plane\"],\"patterns\":[\"gradient\",\"cellular\",\"fbm_noise\",\"wood\",\"fabric\",\"brick\",\"stone\"],\"bake_maps\":[\"normal\",\"object_normal\",\"ambient_occlusion\",\"curvature\",\"height\",\"thickness\",\"material_id\"]}"
+}

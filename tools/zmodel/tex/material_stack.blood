@@ -1,0 +1,365 @@
+namespace zmodel.tex
+
+pub enum LayerMaskKind {
+    Uniform { value: f32 },
+    Noise { frequency: u32, octaves: u32, seed: u32, threshold: f32, contrast: f32 },
+    HeightRange { min_y: f32, max_y: f32, invert: bool },
+    Slope { min_up_dot: f32, sharpness: f32 },
+}
+
+pub enum MaterialLayerKind {
+    Fill {
+        albedo: Option<[f32; 3]>,
+        roughness: Option<f32>,
+        metallic: Option<f32>,
+        height: Option<f32>,
+        emissive: Option<[f32; 3]>,
+    },
+    Procedural {
+        pattern: ProcPattern,
+        meters_per_tile: f32,
+        roughness: Option<f32>,
+        metallic: Option<f32>,
+        height_scale: f32,
+    },
+    Paint {
+        strokes: Vec<PaintStroke>,
+        roughness: Option<f32>,
+        metallic: Option<f32>,
+    },
+    Filter {
+        hue_deg: f32,
+        saturation: f32,
+        lightness: f32,
+        input_black: f32,
+        input_white: f32,
+        gamma: f32,
+    },
+}
+
+pub struct MaterialLayer {
+    pub name: str,
+    pub visible: bool = true,
+    pub opacity: f32 = 1.0,
+    pub blend: BlendMode = BlendMode.Normal,
+    pub mask: Option<LayerMaskKind> = .None,
+    pub kind: MaterialLayerKind,
+}
+
+pub struct MaterialStack {
+    pub size: u32 = 256,
+    pub padding: u32 = 4,
+    pub layers: Vec<MaterialLayer> = [],
+}
+
+pub struct FlattenedMaterial {
+    pub albedo: RgbaTex,
+    pub normal: RgbaTex,
+    pub metallic_roughness: RgbaTex,
+    pub height: RgbaTex,
+    pub emissive: RgbaTex,
+}
+
+priv fn eval_mask_buffer(
+    mask: Option<LayerMaskKind>,
+    w: u32,
+    h: u32,
+    pos_buf: Vec<math.Vec3>,
+    nrm_buf: Vec<math.Vec3>,
+    bb: zmodel.geom.Aabb,
+) -> Vec<f32> {
+    let n = w.to_u64() * h.to_u64()
+    let out = Vec.filled(n, 1.0f32)
+    let .Some(mk) = mask else { return out }
+    let wu = w.to_u64()
+    let y_span = zmodel.geom.max_f32(bb.max.y - bb.min.y, 1.0e-4)
+
+    match mk {
+        LayerMaskKind.Uniform { value } => {
+            let v = zmodel.geom.clamp_f32(value, 0.0, 1.0)
+            for i in 0..n { out[i] = v }
+        }
+        LayerMaskKind.Noise { frequency, octaves, seed, threshold, contrast } => {
+            let p = if frequency < 1 { 1i32 } else { frequency.to_i32() }
+            let oct = if octaves < 1 { 1 } else if octaves > 8 { 8 } else { octaves }
+            for y in 0..h {
+                let v = (y.to_f32() + 0.5) / h.to_f32()
+                for x in 0..w {
+                    let u = (x.to_f32() + 0.5) / w.to_f32()
+                    let raw = noise.periodic_fbm2(u * p.to_f32(), v * p.to_f32(), p, p, oct, 0.5, seed) * 0.5 + 0.5
+                    let shaped = zmodel.geom.clamp_f32((raw - threshold) * contrast + 0.5, 0.0, 1.0)
+                    out[y.to_u64() * wu + x.to_u64()] = shaped
+                }
+            }
+        }
+        LayerMaskKind.HeightRange { min_y, max_y, invert } => {
+            let span = zmodel.geom.max_f32(max_y - min_y, 1.0e-4)
+            for i in 0..n {
+                let ny = (pos_buf[i].y - bb.min.y) / y_span
+                let t = zmodel.geom.clamp_f32((ny - min_y) / span, 0.0, 1.0)
+                out[i] = if invert { 1.0 - t } else { t }
+            }
+        }
+        LayerMaskKind.Slope { min_up_dot, sharpness } => {
+            let sh = zmodel.geom.max_f32(sharpness, 0.5)
+            for i in 0..n {
+                let d = nrm_buf[i].y
+                let t = zmodel.geom.clamp_f32((d - min_up_dot) * sh + 0.5, 0.0, 1.0)
+                out[i] = t
+            }
+        }
+    }
+    out
+}
+
+priv fn rasterize_mesh_gbuffer(mesh: zmodel.geom.BMesh, w: u32, h: u32) -> (Vec<math.Vec3>, Vec<math.Vec3>, Vec<bool>) {
+    let n = w.to_u64() * h.to_u64()
+    let pos_buf = Vec.filled(n, math.Vec3.ZERO)
+    let nrm_buf = Vec.filled(n, math.Vec3.Y)
+    let covered = Vec.filled(n, false)
+    if mesh.faces.is_empty() || w == 0 || h == 0 {
+        return (pos_buf, nrm_buf, covered)
+    }
+    let wu = w.to_u64()
+    let vnorms = zmodel.geom.bmesh_vert_normals(mesh)
+
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        let fnrm = zmodel.geom.bmesh_face_normal(mesh, fi.to_u32())
+        let tris = zmodel.geom.triangulate_face_corners(mesh, fi.to_u32())
+        for ti in 0..tris.len() {
+            let (i0, i1, i2) = tris[ti]
+            let uv0 = f.loops[i0].uv
+            let uv1 = f.loops[i1].uv
+            let uv2 = f.loops[i2].uv
+            let p0 = mesh.verts[f.verts[i0].to_u64()].pos
+            let p1 = mesh.verts[f.verts[i1].to_u64()].pos
+            let p2 = mesh.verts[f.verts[i2].to_u64()].pos
+            let n0 = if f.smooth { vnorms[f.verts[i0].to_u64()] } else { fnrm }
+            let n1 = if f.smooth { vnorms[f.verts[i1].to_u64()] } else { fnrm }
+            let n2 = if f.smooth { vnorms[f.verts[i2].to_u64()] } else { fnrm }
+
+            let min_u = zmodel.geom.min_f32(uv0.x, zmodel.geom.min_f32(uv1.x, uv2.x))
+            let max_u = zmodel.geom.max_f32(uv0.x, zmodel.geom.max_f32(uv1.x, uv2.x))
+            let min_v = zmodel.geom.min_f32(uv0.y, zmodel.geom.min_f32(uv1.y, uv2.y))
+            let max_v = zmodel.geom.max_f32(uv0.y, zmodel.geom.max_f32(uv1.y, uv2.y))
+
+            let x0 = std.f32.floor(zmodel.geom.clamp_f32(min_u, 0.0, 1.0) * w.to_f32()).to_u32()
+            let x1 = std.f32.ceil(zmodel.geom.clamp_f32(max_u, 0.0, 1.0) * w.to_f32()).to_u32()
+            let y0 = std.f32.floor(zmodel.geom.clamp_f32(min_v, 0.0, 1.0) * h.to_f32()).to_u32()
+            let y1 = std.f32.ceil(zmodel.geom.clamp_f32(max_v, 0.0, 1.0) * h.to_f32()).to_u32()
+            let xe = if x1 > w { w } else { x1 }
+            let ye = if y1 > h { h } else { y1 }
+
+            for py in y0..ye {
+                let tv = (py.to_f32() + 0.5) / h.to_f32()
+                for px in x0..xe {
+                    let tu = (px.to_f32() + 0.5) / w.to_f32()
+                    let v0 = uv1.sub(uv0)
+                    let v1 = uv2.sub(uv0)
+                    let v2 = zmodel.geom.v2(tu, tv).sub(uv0)
+                    let denom = v0.x * v1.y - v1.x * v0.y
+                    if std.f32.abs(denom) < 1.0e-10 {
+                        continue
+                    }
+                    let inv = 1.0 / denom
+                    let b1 = (v2.x * v1.y - v1.x * v2.y) * inv
+                    let b2 = (v0.x * v2.y - v2.x * v0.y) * inv
+                    let b0 = 1.0 - b1 - b2
+                    if b0 >= -1.0e-4 && b1 >= -1.0e-4 && b2 >= -1.0e-4 {
+                        let idx = py.to_u64() * wu + px.to_u64()
+                        pos_buf[idx] = p0.scale(b0).add(p1.scale(b1)).add(p2.scale(b2))
+                        nrm_buf[idx] = n0.scale(b0).add(n1.scale(b1)).add(n2.scale(b2)).normalize_or_zero()
+                        covered[idx] = true
+                    }
+                }
+            }
+        }
+    }
+    (pos_buf, nrm_buf, covered)
+}
+
+/// Evaluates a non-destructive PBR `MaterialStack` into flat Albedo, Normal, ORM, Height, and Emissive maps.
+pub fn flatten_material_stack(stack: MaterialStack, mesh: zmodel.geom.BMesh) -> FlattenedMaterial fails { zmodel.geom.ModelError } {
+    let size = if stack.size < 16 { 16 } else { stack.size }
+    let n = size.to_u64() * size.to_u64()
+
+    let alb_r = Vec.filled(n, 0.8f32)
+    let alb_g = Vec.filled(n, 0.8f32)
+    let alb_b = Vec.filled(n, 0.8f32)
+    let rough = Vec.filled(n, 0.5f32)
+    let metal = Vec.filled(n, 0.0f32)
+    let hgt = Vec.filled(n, 0.5f32)
+    let em_r = Vec.filled(n, 0.0f32)
+    let em_g = Vec.filled(n, 0.0f32)
+    let em_b = Vec.filled(n, 0.0f32)
+
+    let (pos_buf, nrm_buf, covered) = rasterize_mesh_gbuffer(mesh, size, size)
+    let bb = zmodel.geom.bmesh_bounds(mesh)
+
+    for li in 0..stack.layers.len() {
+        let layer = stack.layers[li]
+        if !layer.visible || layer.opacity <= 0.0 {
+            continue
+        }
+        let mask_buf = eval_mask_buffer(layer.mask, size, size, pos_buf, nrm_buf, bb)
+        let op = zmodel.geom.clamp_f32(layer.opacity, 0.0, 1.0)
+        let bm = layer.blend
+
+        match layer.kind {
+            MaterialLayerKind.Fill { albedo, roughness, metallic, height, emissive } => {
+                for i in 0..n {
+                    let a = op * mask_buf[i]
+                    if a <= 1.0e-5 { continue }
+                    if albedo is .Some(c) {
+                        alb_r[i] = composite_channel(alb_r[i], c[0], a, bm)
+                        alb_g[i] = composite_channel(alb_g[i], c[1], a, bm)
+                        alb_b[i] = composite_channel(alb_b[i], c[2], a, bm)
+                    }
+                    if roughness is .Some(rv) {
+                        rough[i] = composite_channel(rough[i], rv, a, bm)
+                    }
+                    if metallic is .Some(mv) {
+                        metal[i] = composite_channel(metal[i], mv, a, bm)
+                    }
+                    if height is .Some(hv) {
+                        hgt[i] = composite_channel(hgt[i], hv, a, bm)
+                    }
+                    if emissive is .Some(ec) {
+                        em_r[i] = composite_channel(em_r[i], ec[0], a, bm)
+                        em_g[i] = composite_channel(em_g[i], ec[1], a, bm)
+                        em_b[i] = composite_channel(em_b[i], ec[2], a, bm)
+                    }
+                }
+            }
+            MaterialLayerKind.Procedural { pattern, meters_per_tile, roughness, metallic, height_scale } => {
+                let proc_out = generate_proc_tex(ProcTexOpts {
+                    name: layer.name.clone(),
+                    width: size,
+                    height: size,
+                    meters_per_tile: meters_per_tile,
+                    pattern: pattern,
+                    generate_normal: false,
+                    normal_strength: 1.0,
+                })?
+                for i in 0..n {
+                    let a = op * mask_buf[i]
+                    if a <= 1.0e-5 { continue }
+                    let p = i * 4
+                    let sr = color.from_srgb_u8(proc_out.albedo.data[p])
+                    let sg = color.from_srgb_u8(proc_out.albedo.data[p + 1])
+                    let sb = color.from_srgb_u8(proc_out.albedo.data[p + 2])
+                    alb_r[i] = composite_channel(alb_r[i], sr, a, bm)
+                    alb_g[i] = composite_channel(alb_g[i], sg, a, bm)
+                    alb_b[i] = composite_channel(alb_b[i], sb, a, bm)
+                    let ph = zmodel.geom.clamp_f32(0.5 + (proc_out.height[i] - 0.5) * height_scale, 0.0, 1.0)
+                    hgt[i] = composite_channel(hgt[i], ph, a, bm)
+                    if roughness is .Some(rv) {
+                        rough[i] = composite_channel(rough[i], rv, a, bm)
+                    }
+                    if metallic is .Some(mv) {
+                        metal[i] = composite_channel(metal[i], mv, a, bm)
+                    }
+                }
+            }
+            MaterialLayerKind.Paint { strokes, roughness, metallic } => {
+                let canvas = tex_new(size, size)
+                for si in 0..strokes.len() {
+                    let st = strokes[si]
+                    if !st.world_points.is_empty() && !mesh.faces.is_empty() {
+                        let _ = paint_3d_stroke(mut canvas, mesh, st)
+                    } else {
+                        let _ = paint_uv_stroke(mut canvas, st)
+                    }
+                }
+                for i in 0..n {
+                    let p = i * 4
+                    let ca = (canvas.data[p + 3].to_f32() / 255.0) * op * mask_buf[i]
+                    if ca <= 1.0e-5 { continue }
+                    let sr = color.from_srgb_u8(canvas.data[p])
+                    let sg = color.from_srgb_u8(canvas.data[p + 1])
+                    let sb = color.from_srgb_u8(canvas.data[p + 2])
+                    alb_r[i] = composite_channel(alb_r[i], sr, ca, bm)
+                    alb_g[i] = composite_channel(alb_g[i], sg, ca, bm)
+                    alb_b[i] = composite_channel(alb_b[i], sb, ca, bm)
+                    if roughness is .Some(rv) {
+                        rough[i] = composite_channel(rough[i], rv, ca, bm)
+                    }
+                    if metallic is .Some(mv) {
+                        metal[i] = composite_channel(metal[i], mv, ca, bm)
+                    }
+                }
+            }
+            MaterialLayerKind.Filter { hue_deg, saturation, lightness, input_black, input_white, gamma } => {
+                let perc = color.Perceptual {
+                    hue_deg: hue_deg,
+                    saturation: saturation,
+                    lightness: lightness,
+                    vibrance: 0.0,
+                }
+                let lvls = color.Levels {
+                    input_black: input_black,
+                    input_white: input_white,
+                    gamma: gamma,
+                    output_black: 0.0,
+                    output_white: 1.0,
+                }
+                for i in 0..n {
+                    let a = op * mask_buf[i]
+                    if a <= 1.0e-5 { continue }
+                    let c0 = color.Rgb.new(alb_r[i], alb_g[i], alb_b[i])
+                    let c1 = lvls.apply(perc.apply(c0))
+                    alb_r[i] = zmodel.geom.lerp_f32(alb_r[i], zmodel.geom.clamp_f32(c1.r, 0.0, 1.0), a)
+                    alb_g[i] = zmodel.geom.lerp_f32(alb_g[i], zmodel.geom.clamp_f32(c1.g, 0.0, 1.0), a)
+                    alb_b[i] = zmodel.geom.lerp_f32(alb_b[i], zmodel.geom.clamp_f32(c1.b, 0.0, 1.0), a)
+                }
+            }
+        }
+    }
+
+    let albedo = tex_new(size, size)
+    let height_tex = tex_new(size, size)
+    let emissive_tex = tex_new(size, size)
+    let ao_ones = Vec.filled(n, 1.0f32)
+    for i in 0..n {
+        let p = i * 4
+        albedo.data[p] = color.to_srgb_u8(alb_r[i])
+        albedo.data[p + 1] = color.to_srgb_u8(alb_g[i])
+        albedo.data[p + 2] = color.to_srgb_u8(alb_b[i])
+        albedo.data[p + 3] = 255
+
+        let hv = f32_to_u8(hgt[i])
+        height_tex.data[p] = hv
+        height_tex.data[p + 1] = hv
+        height_tex.data[p + 2] = hv
+        height_tex.data[p + 3] = 255
+
+        emissive_tex.data[p] = color.to_srgb_u8(em_r[i])
+        emissive_tex.data[p + 1] = color.to_srgb_u8(em_g[i])
+        emissive_tex.data[p + 2] = color.to_srgb_u8(em_b[i])
+        emissive_tex.data[p + 3] = 255
+    }
+
+    let orm = pack_orm(ao_ones, rough, metal, size, size)
+    let (normal, _) = height_to_normal(hgt, size, size, 2.5, false, true)
+
+    let has_cov = false
+    for i in 0..n {
+        if covered[i] { has_cov = true; break }
+    }
+    if has_cov && stack.padding > 0 {
+        tex_dilate(mut albedo, covered.clone(), stack.padding)
+        tex_dilate(mut normal, covered.clone(), stack.padding)
+        tex_dilate(mut orm, covered.clone(), stack.padding)
+        tex_dilate(mut height_tex, covered.clone(), stack.padding)
+        tex_dilate(mut emissive_tex, covered.clone(), stack.padding)
+    }
+
+    FlattenedMaterial {
+        albedo: move albedo,
+        normal: move normal,
+        metallic_roughness: move orm,
+        height: move height_tex,
+        emissive: move emissive_tex,
+    }
+}

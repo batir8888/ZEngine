@@ -1,0 +1,178 @@
+namespace zmodel
+
+@derive(std.Json)
+pub struct CheckIssue {
+    pub severity: str,
+    pub code: str,
+    pub message: str,
+    pub count: u64,
+    pub locations: Vec<Vec<f32>>,
+}
+
+pub struct CheckOpts {
+    pub closed: bool = true,
+    pub expected_holes: u64 = 0,
+    pub expected_islands: Option<u64> = .Some(1),
+    pub max_tris: Option<u64> = .None,
+    pub require_quads: bool = false,
+}
+
+@derive(std.Json)
+pub struct CheckReport {
+    pub passed: bool,
+    pub summary: zmodel.geom.MeshSummary,
+    pub uv: zmodel.geom.UvReport,
+    pub issues: Vec<CheckIssue>,
+}
+
+/// Runs topological, geometric, budget, and UV quality inspection on a single `BMesh`.
+pub fn check_mesh(m: zmodel.geom.BMesh, opts: CheckOpts) -> CheckReport {
+    let summary = zmodel.geom.bmesh_describe(m)
+    let uv_rep = zmodel.geom.uv_check(m)
+    let issues: Vec<CheckIssue> = []
+
+    if summary.faces == 0 {
+        issues.push(CheckIssue {
+            severity: "fail",
+            code: "empty_mesh",
+            message: "mesh has no faces",
+            count: 0,
+            locations: [],
+        })
+        return CheckReport { passed: false, summary: move summary, uv: move uv_rep, issues: move issues }
+    }
+
+    // 1. Non-manifold edges (> 2 incident faces)
+    let ef = zmodel.geom.bmesh_edge_faces(m)
+    let nm_locs: Vec<Vec<f32>> = []
+    let nm_cnt: u64 = 0
+    let bnd_locs: Vec<Vec<f32>> = []
+    let bnd_cnt: u64 = 0
+    for ei in 0..ef.len() {
+        let c = ef[ei].len()
+        if c > 2 {
+            nm_cnt += 1
+            if nm_locs.len() < 8 {
+                let p = zmodel.geom.bmesh_edge_center(m, ei.to_u32())
+                nm_locs.push([p.x, p.y, p.z])
+            }
+        } else if c == 1 {
+            bnd_cnt += 1
+            if bnd_locs.len() < 8 {
+                let p = zmodel.geom.bmesh_edge_center(m, ei.to_u32())
+                bnd_locs.push([p.x, p.y, p.z])
+            }
+        }
+    }
+    if nm_cnt > 0 {
+        issues.push(CheckIssue {
+            severity: "fail",
+            code: "non_manifold",
+            message: "$nm_cnt non-manifold edge(s) shared by >2 faces",
+            count: nm_cnt,
+            locations: move nm_locs,
+        })
+    }
+
+    // 2. Open boundary edges when closed mesh is expected
+    if opts.closed && opts.expected_holes == 0 && bnd_cnt > 0 {
+        issues.push(CheckIssue {
+            severity: "fail",
+            code: "open_boundary",
+            message: "$bnd_cnt open boundary edge(s) in mesh expected to be closed",
+            count: bnd_cnt,
+            locations: move bnd_locs,
+        })
+    }
+
+    // 3. Degenerate (zero-area) faces
+    let deg_locs: Vec<Vec<f32>> = []
+    let deg_cnt: u64 = 0
+    for fi in 0..m.faces.len() {
+        if zmodel.geom.bmesh_face_area(m, fi.to_u32()) < 1.0e-8 {
+            deg_cnt += 1
+            if deg_locs.len() < 8 {
+                let c = zmodel.geom.bmesh_face_center(m, fi.to_u32())
+                deg_locs.push([c.x, c.y, c.z])
+            }
+        }
+    }
+    if deg_cnt > 0 {
+        issues.push(CheckIssue {
+            severity: "fail",
+            code: "degenerate_faces",
+            message: "$deg_cnt zero-area or degenerate face(s)",
+            count: deg_cnt,
+            locations: move deg_locs,
+        })
+    }
+
+    // 4. Connected islands count
+    let islands = zmodel.geom.connected_face_islands(m, false)
+    if opts.expected_islands is .Some(exp) && islands.len() != exp {
+        issues.push(CheckIssue {
+            severity: "warn",
+            code: "island_count",
+            message: "expected $exp connected island(s), found ${islands.len()}",
+            count: islands.len(),
+            locations: [],
+        })
+    }
+
+    // 5. Triangle budget
+    if opts.max_tris is .Some(budget) && summary.estimated_tris > budget {
+        issues.push(CheckIssue {
+            severity: "fail",
+            code: "over_budget",
+            message: "estimated ${summary.estimated_tris} tris exceeds max_tris budget $budget",
+            count: summary.estimated_tris,
+            locations: [],
+        })
+    }
+
+    // 6. Quad-only requirement
+    if opts.require_quads && (summary.tris > 0 || summary.ngons > 0) {
+        issues.push(CheckIssue {
+            severity: "fail",
+            code: "non_quad_faces",
+            message: "found ${summary.tris} tri(s) and ${summary.ngons} n-gon(s) where quad-only was required",
+            count: summary.tris + summary.ngons,
+            locations: [],
+        })
+    }
+
+    // 7. UV hygiene warnings
+    if uv_rep.out_of_bounds_faces > 0 {
+        issues.push(CheckIssue {
+            severity: "warn",
+            code: "uv_out_of_bounds",
+            message: "${uv_rep.out_of_bounds_faces} face(s) have UVs outside [0, 1]",
+            count: uv_rep.out_of_bounds_faces,
+            locations: [],
+        })
+    }
+    if uv_rep.zero_area_faces > 0 {
+        issues.push(CheckIssue {
+            severity: "warn",
+            code: "uv_zero_area",
+            message: "${uv_rep.zero_area_faces} face(s) have zero UV area",
+            count: uv_rep.zero_area_faces,
+            locations: [],
+        })
+    }
+
+    let passed = true
+    for i in 0..issues.len() {
+        if issues[i].severity == "fail" {
+            passed = false
+            break
+        }
+    }
+
+    CheckReport { passed: passed, summary: move summary, uv: move uv_rep, issues: move issues }
+}
+
+pub fn check_document(doc: ModelDocument, opts: CheckOpts) -> CheckReport fails { zmodel.geom.ModelError } {
+    let combined = doc_combined_mesh(doc)?
+    check_mesh(combined, opts)
+}

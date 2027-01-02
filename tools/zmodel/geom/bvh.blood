@@ -1,0 +1,233 @@
+namespace zmodel.geom
+
+@derive(Copy)
+pub struct BvhTri {
+    pub a: math.Vec3,
+    pub b: math.Vec3,
+    pub c: math.Vec3,
+    pub na: math.Vec3,
+    pub nb: math.Vec3,
+    pub nc: math.Vec3,
+    pub uva: math.Vec2,
+    pub uvb: math.Vec2,
+    pub uvc: math.Vec2,
+    pub face_id: u32,
+    pub material: u16,
+    pub centroid: math.Vec3,
+    pub bounds: Aabb,
+}
+
+@derive(Copy)
+pub struct BvhNode {
+    pub bounds: Aabb,
+    pub left: u32,
+    pub right: u32,
+    pub start: u32,
+    pub count: u32,
+}
+
+pub struct TriBvh {
+    pub tris: Vec<BvhTri>,
+    pub nodes: Vec<BvhNode>,
+}
+
+@derive(Copy)
+pub struct RayHit {
+    pub t: f32,
+    pub pos: math.Vec3,
+    pub normal: math.Vec3,
+    pub uv: math.Vec2,
+    pub tri_index: u32,
+    pub face_id: u32,
+    pub material: u16,
+}
+
+@derive(Copy)
+pub struct ClosestHit {
+    pub dist_sq: f32,
+    pub pos: math.Vec3,
+    pub normal: math.Vec3,
+    pub uv: math.Vec2,
+    pub tri_index: u32,
+    pub face_id: u32,
+    pub material: u16,
+}
+
+pub fn bvh_build(m: BMesh) -> TriBvh {
+    let vnorms = bmesh_vert_normals(m)
+    let tris: Vec<BvhTri> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let fnrm = bmesh_face_normal(m, fi.to_u32())
+        let corner_tris = triangulate_face_corners(m, fi.to_u32())
+        for ti in 0..corner_tris.len() {
+            let (i0, i1, i2) = corner_tris[ti]
+            let v0 = f.verts[i0].to_u64()
+            let v1 = f.verts[i1].to_u64()
+            let v2_i = f.verts[i2].to_u64()
+            let a = m.verts[v0].pos
+            let b = m.verts[v1].pos
+            let c = m.verts[v2_i].pos
+            let na = if f.smooth { vnorms[v0] } else { fnrm }
+            let nb = if f.smooth { vnorms[v1] } else { fnrm }
+            let nc = if f.smooth { vnorms[v2_i] } else { fnrm }
+            let uva = f.loops[i0].uv
+            let uvb = f.loops[i1].uv
+            let uvc = f.loops[i2].uv
+            let bb = aabb_include(aabb_include(aabb_include(aabb_empty(), a), b), c)
+            let cen = a.add(b).add(c).scale(1.0 / 3.0)
+            tris.push(BvhTri {
+                a: a, b: b, c: c,
+                na: na, nb: nb, nc: nc,
+                uva: uva, uvb: uvb, uvc: uvc,
+                face_id: fi.to_u32(),
+                material: f.material,
+                centroid: cen,
+                bounds: bb,
+            })
+        }
+    }
+
+    let nodes: Vec<BvhNode> = []
+    if !tris.is_empty() {
+        let _ = bvh_build_node(mut tris, mut nodes, 0, tris.len())
+    }
+    TriBvh { tris: move tris, nodes: move nodes }
+}
+
+priv fn bvh_build_node(mut tris: Vec<BvhTri>, mut nodes: Vec<BvhNode>, start: u64, end: u64) -> u32 {
+    let bb = aabb_empty()
+    let cbb = aabb_empty()
+    for i in start..end {
+        bb = aabb_merge(bb, tris[i].bounds)
+        cbb = aabb_include(cbb, tris[i].centroid)
+    }
+    let idx = nodes.len().to_u32()
+    let count = end - start
+    nodes.push(BvhNode { bounds: bb, left: 0, right: 0, start: start.to_u32(), count: count.to_u32() })
+    if count <= 4 {
+        return idx
+    }
+
+    let ext = aabb_size(cbb)
+    let axis = if ext.x >= ext.y && ext.x >= ext.z {
+        Axis.X
+    } else if ext.y >= ext.z {
+        Axis.Y
+    } else {
+        Axis.Z
+    }
+    let split = v3_axis_get(aabb_center(cbb), axis)
+
+    // In-place partition around centroid midpoint
+    let mid = start
+    for i in start..end {
+        if v3_axis_get(tris[i].centroid, axis) < split {
+            if i != mid {
+                let tmp = tris[i]
+                tris[i] = tris[mid]
+                tris[mid] = tmp
+            }
+            mid += 1
+        }
+    }
+    if mid == start || mid == end {
+        mid = start + count / 2
+    }
+
+    let left = bvh_build_node(mut tris, mut nodes, start, mid)
+    let right = bvh_build_node(mut tris, mut nodes, mid, end)
+    nodes[idx.to_u64()] = BvhNode { bounds: bb, left: left, right: right, start: 0, count: 0 }
+    idx
+}
+
+pub fn bvh_raycast(bvh: TriBvh, ray: Ray, max_t: f32) -> Option<RayHit> {
+    if bvh.nodes.is_empty() {
+        return .None
+    }
+    let best_t = max_t
+    let best: Option<RayHit> = .None
+    let stack: Vec<u32> = [0]
+    while !stack.is_empty() {
+        let ni = stack.pop() ?? 0
+        let node = bvh.nodes[ni.to_u64()]
+        if !aabb_ray_hit(node.bounds, ray, best_t) {
+            continue
+        }
+        if node.count > 0 {
+            let s = node.start.to_u64()
+            let e = s + node.count.to_u64()
+            for ti in s..e {
+                let tri = bvh.tris[ti]
+                if ray_triangle(ray, tri.a, tri.b, tri.c, best_t) is .Some(hit) {
+                    best_t = hit.t
+                    let w0 = 1.0 - hit.u - hit.v
+                    let n = tri.na.scale(w0).add(tri.nb.scale(hit.u)).add(tri.nc.scale(hit.v)).normalize_or_zero()
+                    let uv = tri.uva.scale(w0).add(tri.uvb.scale(hit.u)).add(tri.uvc.scale(hit.v))
+                    best = .Some(RayHit {
+                        t: hit.t,
+                        pos: ray_at(ray, hit.t),
+                        normal: if n.length_sq() < 1.0e-8 { math.Vec3.Y } else { n },
+                        uv: uv,
+                        tri_index: ti.to_u32(),
+                        face_id: tri.face_id,
+                        material: tri.material,
+                    })
+                }
+            }
+        } else {
+            stack.push(node.right)
+            stack.push(node.left)
+        }
+    }
+    best
+}
+
+pub fn bvh_closest_point(bvh: TriBvh, p: math.Vec3, max_dist: f32) -> Option<ClosestHit> {
+    if bvh.nodes.is_empty() {
+        return .None
+    }
+    let best_d2 = max_dist * max_dist
+    let best: Option<ClosestHit> = .None
+    let stack: Vec<u32> = [0]
+    while !stack.is_empty() {
+        let ni = stack.pop() ?? 0
+        let node = bvh.nodes[ni.to_u64()]
+        if aabb_dist_sq(node.bounds, p) > best_d2 {
+            continue
+        }
+        if node.count > 0 {
+            let s = node.start.to_u64()
+            let e = s + node.count.to_u64()
+            for ti in s..e {
+                let tri = bvh.tris[ti]
+                let cp = closest_point_on_triangle(p, tri.a, tri.b, tri.c)
+                if cp.dist_sq < best_d2 {
+                    best_d2 = cp.dist_sq
+                    let n = tri.na.scale(cp.b0).add(tri.nb.scale(cp.b1)).add(tri.nc.scale(cp.b2)).normalize_or_zero()
+                    let uv = tri.uva.scale(cp.b0).add(tri.uvb.scale(cp.b1)).add(tri.uvc.scale(cp.b2))
+                    best = .Some(ClosestHit {
+                        dist_sq: cp.dist_sq,
+                        pos: cp.point,
+                        normal: if n.length_sq() < 1.0e-8 { math.Vec3.Y } else { n },
+                        uv: uv,
+                        tri_index: ti.to_u32(),
+                        face_id: tri.face_id,
+                        material: tri.material,
+                    })
+                }
+            }
+        } else {
+            let dl = aabb_dist_sq(bvh.nodes[node.left.to_u64()].bounds, p)
+            let dr = aabb_dist_sq(bvh.nodes[node.right.to_u64()].bounds, p)
+            if dl < dr {
+                if dr <= best_d2 { stack.push(node.right) }
+                if dl <= best_d2 { stack.push(node.left) }
+            } else {
+                if dl <= best_d2 { stack.push(node.left) }
+                if dr <= best_d2 { stack.push(node.right) }
+            }
+        }
+    }
+    best
+}

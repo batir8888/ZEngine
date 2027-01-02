@@ -1,0 +1,406 @@
+namespace zmodel.tex
+
+@derive(Eq, Show, Copy)
+pub enum BakeMapKind {
+    Normal,
+    ObjectNormal,
+    AmbientOcclusion,
+    Curvature,
+    Height,
+    Thickness,
+    MaterialId,
+}
+
+pub fn bake_map_name(k: BakeMapKind) -> str {
+    match k {
+        BakeMapKind.Normal => "normal",
+        BakeMapKind.ObjectNormal => "object_normal",
+        BakeMapKind.AmbientOcclusion => "ambient_occlusion",
+        BakeMapKind.Curvature => "curvature",
+        BakeMapKind.Height => "height",
+        BakeMapKind.Thickness => "thickness",
+        BakeMapKind.MaterialId => "material_id",
+    }
+}
+
+pub fn parse_bake_map_kind(s: str) -> BakeMapKind fails { zmodel.geom.ModelError } {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "normal" => BakeMapKind.Normal,
+        "object_normal" | "objectnormal" => BakeMapKind.ObjectNormal,
+        "ao" | "ambient_occlusion" | "ambientocclusion" => BakeMapKind.AmbientOcclusion,
+        "curvature" => BakeMapKind.Curvature,
+        "height" | "displacement" => BakeMapKind.Height,
+        "thickness" => BakeMapKind.Thickness,
+        "material_id" | "materialid" | "id" => BakeMapKind.MaterialId,
+        _ => fail zmodel.geom.err_invalid("unknown bake map kind: $s"),
+    }
+}
+
+pub struct BakeOpts {
+    pub width: u32 = 256,
+    pub height: u32 = 256,
+    pub cage_offset: f32 = 0.05,
+    pub max_ray_dist: f32 = 0.25,
+    pub padding_px: u32 = 6,
+    pub ao_samples: u32 = 16,
+    pub ao_radius: f32 = 0.5,
+}
+
+@derive(std.Json)
+pub struct BakeReport {
+    pub width: u32,
+    pub height: u32,
+    pub texels_baked: u64,
+    pub ray_hits: u64,
+    pub fallback_hits: u64,
+    pub missed: u64,
+    pub maps: Vec<str>,
+}
+
+pub struct BakedMap {
+    pub kind: BakeMapKind,
+    pub image: RgbaTex,
+}
+
+priv fn compute_tri_tangent(
+    p0: math.Vec3,
+    p1: math.Vec3,
+    p2: math.Vec3,
+    uv0: math.Vec2,
+    uv1: math.Vec2,
+    uv2: math.Vec2,
+    n: math.Vec3,
+) -> (math.Vec3, math.Vec3) {
+    let e1 = p1.sub(p0)
+    let e2 = p2.sub(p0)
+    let du1 = uv1.x - uv0.x
+    let dv1 = uv1.y - uv0.y
+    let du2 = uv2.x - uv0.x
+    let dv2 = uv2.y - uv0.y
+    let det = du1 * dv2 - du2 * dv1
+    if std.f32.abs(det) < 1.0e-10 {
+        return zmodel.geom.ortho_basis(n)
+    }
+    let inv = 1.0 / det
+    let raw_t = e1.scale(dv2 * inv).sub(e2.scale(dv1 * inv))
+    let raw_b = e2.scale(du1 * inv).sub(e1.scale(du2 * inv))
+    let t = raw_t.sub(n.scale(n.dot(raw_t))).normalize_or_zero()
+    if t.length_sq() < 1.0e-8 {
+        return zmodel.geom.ortho_basis(n)
+    }
+    let sign: f32 = if n.cross(t).dot(raw_b) < 0.0 { -1.0 } else { 1.0 }
+    let b = n.cross(t).scale(sign).normalize_or_zero()
+    (t, b)
+}
+
+priv fn sample_hemisphere_ao(
+    bvh: zmodel.geom.TriBvh,
+    origin: math.Vec3,
+    normal: math.Vec3,
+    samples: u32,
+    radius: f32,
+    seed: u32,
+) -> f32 {
+    if samples == 0 {
+        return 1.0
+    }
+    let (t, b) = zmodel.geom.ortho_basis(normal)
+    let golden_angle: f32 = 2.39996323
+    let phase = noise.cell_hash01(seed, 0) * 6.2831853
+    let hits: u32 = 0
+    let start = origin.add(normal.scale(1.0e-3))
+
+    for i in 0..samples {
+        let fi = (i.to_f32() + 0.5) / samples.to_f32()
+        // Cosine-weighted hemisphere distribution
+        let r = std.f32.sqrt(fi)
+        let theta = i.to_f32() * golden_angle + phase
+        let lx = r * std.f32.cos(theta)
+        let ly = r * std.f32.sin(theta)
+        let lz = std.f32.sqrt(zmodel.geom.max_f32(1.0 - fi, 0.0))
+        let dir = t.scale(lx).add(b.scale(ly)).add(normal.scale(lz)).normalize_or_zero()
+        let ray = zmodel.geom.Ray { origin: start, dir: dir }
+        if zmodel.geom.bvh_raycast(bvh, ray, radius) is .Some(_) {
+            hits += 1
+        }
+    }
+    1.0 - (hits.to_f32() / samples.to_f32())
+}
+
+priv fn estimate_curvature(bvh: zmodel.geom.TriBvh, pos: math.Vec3, normal: math.Vec3, step: f32) -> f32 {
+    let (t, b) = zmodel.geom.ortho_basis(normal)
+    let dirs = [t, t.neg(), b, b.neg()]
+    let acc: f32 = 0.0
+    let cnt: u32 = 0
+    for i in 0..4 {
+        let probe = pos.add(dirs[i].scale(step))
+        if zmodel.geom.bvh_closest_point(bvh, probe, step * 3.0) is .Some(ch) {
+            let delta = ch.pos.sub(pos)
+            // Positive dot with normal => concave; negative => convex
+            acc += -delta.dot(normal) / zmodel.geom.max_f32(step, 1.0e-4)
+            cnt += 1
+        }
+    }
+    if cnt == 0 {
+        0.5
+    } else {
+        zmodel.geom.clamp_f32(0.5 + (acc / cnt.to_f32()) * 0.5, 0.0, 1.0)
+    }
+}
+
+@overflow(wrap)
+priv fn pixel_seed(px: u32, py: u32, a: u32, b: u32) -> u32 {
+    (px * a) ^ (py * b)
+}
+
+priv fn material_id_color(mat: u16) -> [u8; 3] {
+    let id = mat.to_u32() + 1
+    let r = (64.0 + noise.cell_hash01(id, 0) * 191.0).to_u8()
+    let g = (64.0 + noise.cell_hash01(id, 1) * 191.0).to_u8()
+    let b = (64.0 + noise.cell_hash01(id, 2) * 191.0).to_u8()
+    [r, g, b]
+}
+
+priv fn bake_bary_2d(p: math.Vec2, a: math.Vec2, b: math.Vec2, c: math.Vec2) -> Option<(f32, f32, f32)> {
+    let v0 = b.sub(a)
+    let v1 = c.sub(a)
+    let v2 = p.sub(a)
+    let denom = v0.x * v1.y - v1.x * v0.y
+    if std.f32.abs(denom) < 1.0e-10 {
+        return .None
+    }
+    let inv = 1.0 / denom
+    let w1 = (v2.x * v1.y - v1.x * v2.y) * inv
+    let w2 = (v0.x * v2.y - v2.x * v0.y) * inv
+    let w0 = 1.0 - w1 - w2
+    if w0 >= -1.0e-4 && w1 >= -1.0e-4 && w2 >= -1.0e-4 {
+        .Some((w0, w1, w2))
+    } else {
+        .None
+    }
+}
+
+/// Bakes high-to-low (or self) maps onto `lowpoly`'s UV layout using `TriBvh` cage raycasting + fallback + dilation.
+pub fn bake_maps(
+    lowpoly: zmodel.geom.BMesh,
+    highpoly: zmodel.geom.BMesh,
+    maps: Vec<BakeMapKind>,
+    opts: BakeOpts,
+) -> (Vec<BakedMap>, BakeReport) fails { zmodel.geom.ModelError } {
+    if lowpoly.faces.is_empty() || highpoly.faces.is_empty() {
+        fail zmodel.geom.err_invalid("bake requires non-empty lowpoly and highpoly meshes")
+    }
+    if opts.width == 0 || opts.height == 0 {
+        fail zmodel.geom.err_invalid("bake dimensions must be > 0")
+    }
+
+    let bvh = zmodel.geom.bvh_build(highpoly)
+    let vnorms = zmodel.geom.bmesh_vert_normals(lowpoly)
+    let w = opts.width
+    let h = opts.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let covered = Vec.filled(wu * hu, false)
+
+    let want_normal = maps.contains(BakeMapKind.Normal)
+    let want_obj_n = maps.contains(BakeMapKind.ObjectNormal)
+    let want_ao = maps.contains(BakeMapKind.AmbientOcclusion)
+    let want_curv = maps.contains(BakeMapKind.Curvature)
+    let want_height = maps.contains(BakeMapKind.Height)
+    let want_thick = maps.contains(BakeMapKind.Thickness)
+    let want_matid = maps.contains(BakeMapKind.MaterialId)
+
+    let img_normal = tex_solid(w, h, 128, 128, 255, 255)
+    let img_obj_n = tex_solid(w, h, 128, 128, 255, 255)
+    let img_ao = tex_solid(w, h, 255, 255, 255, 255)
+    let img_curv = tex_solid(w, h, 128, 128, 128, 255)
+    let img_height = tex_solid(w, h, 128, 128, 128, 255)
+    let img_thick = tex_solid(w, h, 255, 255, 255, 255)
+    let img_matid = tex_solid(w, h, 0, 0, 0, 255)
+
+    let bb = zmodel.geom.bmesh_bounds(highpoly)
+    let diag = zmodel.geom.aabb_size(bb).length()
+    let curv_step = zmodel.geom.max_f32(diag * 0.015, 0.005)
+    let max_h_range = zmodel.geom.max_f32(opts.max_ray_dist, 1.0e-4)
+
+    let texels_baked: u64 = 0
+    let ray_hits: u64 = 0
+    let fallback_hits: u64 = 0
+    let missed: u64 = 0
+
+    for fi in 0..lowpoly.faces.len() {
+        let f = lowpoly.faces[fi]
+        let fnrm = zmodel.geom.bmesh_face_normal(lowpoly, fi.to_u32())
+        let tris = zmodel.geom.triangulate_face_corners(lowpoly, fi.to_u32())
+        for ti in 0..tris.len() {
+            let (i0, i1, i2) = tris[ti]
+            let uv0 = f.loops[i0].uv
+            let uv1 = f.loops[i1].uv
+            let uv2 = f.loops[i2].uv
+            let p0 = lowpoly.verts[f.verts[i0].to_u64()].pos
+            let p1 = lowpoly.verts[f.verts[i1].to_u64()].pos
+            let p2 = lowpoly.verts[f.verts[i2].to_u64()].pos
+            let n0 = if f.smooth { vnorms[f.verts[i0].to_u64()] } else { fnrm }
+            let n1 = if f.smooth { vnorms[f.verts[i1].to_u64()] } else { fnrm }
+            let n2 = if f.smooth { vnorms[f.verts[i2].to_u64()] } else { fnrm }
+
+            let min_u = zmodel.geom.min_f32(uv0.x, zmodel.geom.min_f32(uv1.x, uv2.x))
+            let max_u = zmodel.geom.max_f32(uv0.x, zmodel.geom.max_f32(uv1.x, uv2.x))
+            let min_v = zmodel.geom.min_f32(uv0.y, zmodel.geom.min_f32(uv1.y, uv2.y))
+            let max_v = zmodel.geom.max_f32(uv0.y, zmodel.geom.max_f32(uv1.y, uv2.y))
+
+            let x0 = std.f32.floor(zmodel.geom.clamp_f32(min_u, 0.0, 1.0) * w.to_f32()).to_u32()
+            let x1 = std.f32.ceil(zmodel.geom.clamp_f32(max_u, 0.0, 1.0) * w.to_f32()).to_u32()
+            let y0 = std.f32.floor(zmodel.geom.clamp_f32(min_v, 0.0, 1.0) * h.to_f32()).to_u32()
+            let y1 = std.f32.ceil(zmodel.geom.clamp_f32(max_v, 0.0, 1.0) * h.to_f32()).to_u32()
+            let xe = if x1 > w { w } else { x1 }
+            let ye = if y1 > h { h } else { y1 }
+
+            for py in y0..ye {
+                let tv = (py.to_f32() + 0.5) / h.to_f32()
+                for px in x0..xe {
+                    let tu = (px.to_f32() + 0.5) / w.to_f32()
+                    if bake_bary_2d(zmodel.geom.v2(tu, tv), uv0, uv1, uv2) is .Some((b0, b1, b2)) {
+                        let idx = py.to_u64() * wu + px.to_u64()
+                        if covered[idx] {
+                            continue
+                        }
+                        covered[idx] = true
+                        texels_baked += 1
+
+                        let lp = p0.scale(b0).add(p1.scale(b1)).add(p2.scale(b2))
+                        let ln = n0.scale(b0).add(n1.scale(b1)).add(n2.scale(b2)).normalize_or_zero()
+                        let low_n = if ln.length_sq() < 1.0e-8 { fnrm } else { ln }
+
+                        // Cast inward ray from cage offset; fallback to closest point on highpoly
+                        let cage_p = lp.add(low_n.scale(opts.cage_offset))
+                        let ray = zmodel.geom.Ray { origin: cage_p, dir: low_n.neg() }
+                        let hit_pos = lp
+                        let hit_n = low_n
+                        let hit_mat = f.material
+                        let signed_h: f32 = 0.0
+
+                        if zmodel.geom.bvh_raycast(bvh, ray, opts.cage_offset + opts.max_ray_dist) is .Some(rh) {
+                            ray_hits += 1
+                            hit_pos = rh.pos
+                            hit_n = rh.normal
+                            hit_mat = rh.material
+                            signed_h = opts.cage_offset - rh.t
+                        } else if zmodel.geom.bvh_closest_point(bvh, lp, opts.max_ray_dist) is .Some(ch) {
+                            fallback_hits += 1
+                            hit_pos = ch.pos
+                            hit_n = ch.normal
+                            hit_mat = ch.material
+                            signed_h = ch.pos.sub(lp).dot(low_n)
+                        } else {
+                            missed += 1
+                        }
+
+                        if want_normal {
+                            let (tang, bitang) = compute_tri_tangent(p0, p1, p2, uv0, uv1, uv2, low_n)
+                            let tx = hit_n.dot(tang)
+                            let ty = hit_n.dot(bitang)
+                            let tz = hit_n.dot(low_n)
+                            let tn = zmodel.geom.v3(tx, ty, tz).normalize_or_zero()
+                            tex_set_px(
+                                mut img_normal,
+                                px,
+                                py,
+                                f32_to_u8(tn.x * 0.5 + 0.5),
+                                f32_to_u8(tn.y * 0.5 + 0.5),
+                                f32_to_u8(tn.z * 0.5 + 0.5),
+                                255,
+                            )
+                        }
+                        if want_obj_n {
+                            tex_set_px(
+                                mut img_obj_n,
+                                px,
+                                py,
+                                f32_to_u8(hit_n.x * 0.5 + 0.5),
+                                f32_to_u8(hit_n.y * 0.5 + 0.5),
+                                f32_to_u8(hit_n.z * 0.5 + 0.5),
+                                255,
+                            )
+                        }
+                        if want_ao {
+                            let seed = pixel_seed(px, py, 73856093, 19349663)
+                            let ao = sample_hemisphere_ao(bvh, hit_pos, hit_n, opts.ao_samples, opts.ao_radius, seed)
+                            let v8 = f32_to_u8(ao)
+                            tex_set_px(mut img_ao, px, py, v8, v8, v8, 255)
+                        }
+                        if want_curv {
+                            let cv = estimate_curvature(bvh, hit_pos, hit_n, curv_step)
+                            let v8 = f32_to_u8(cv)
+                            tex_set_px(mut img_curv, px, py, v8, v8, v8, 255)
+                        }
+                        if want_height {
+                            let hv = zmodel.geom.clamp_f32(signed_h / (2.0 * max_h_range) + 0.5, 0.0, 1.0)
+                            let v8 = f32_to_u8(hv)
+                            tex_set_px(mut img_height, px, py, v8, v8, v8, 255)
+                        }
+                        if want_thick {
+                            let seed = pixel_seed(px, py, 83492791, 2971215073)
+                            let th = sample_hemisphere_ao(bvh, hit_pos, hit_n.neg(), opts.ao_samples, opts.ao_radius, seed)
+                            let v8 = f32_to_u8(th)
+                            tex_set_px(mut img_thick, px, py, v8, v8, v8, 255)
+                        }
+                        if want_matid {
+                            let mc = material_id_color(hit_mat)
+                            tex_set_px(mut img_matid, px, py, mc[0], mc[1], mc[2], 255)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let results: Vec<BakedMap> = []
+    let names: Vec<str> = []
+    for i in 0..maps.len() {
+        let k = maps[i]
+        names.push(bake_map_name(k))
+        match k {
+            BakeMapKind.Normal => {
+                tex_dilate(mut img_normal, covered.clone(), opts.padding_px)
+                results.push(BakedMap { kind: k, image: img_normal.clone() })
+            }
+            BakeMapKind.ObjectNormal => {
+                tex_dilate(mut img_obj_n, covered.clone(), opts.padding_px)
+                results.push(BakedMap { kind: k, image: img_obj_n.clone() })
+            }
+            BakeMapKind.AmbientOcclusion => {
+                tex_dilate(mut img_ao, covered.clone(), opts.padding_px)
+                results.push(BakedMap { kind: k, image: img_ao.clone() })
+            }
+            BakeMapKind.Curvature => {
+                tex_dilate(mut img_curv, covered.clone(), opts.padding_px)
+                results.push(BakedMap { kind: k, image: img_curv.clone() })
+            }
+            BakeMapKind.Height => {
+                tex_dilate(mut img_height, covered.clone(), opts.padding_px)
+                results.push(BakedMap { kind: k, image: img_height.clone() })
+            }
+            BakeMapKind.Thickness => {
+                tex_dilate(mut img_thick, covered.clone(), opts.padding_px)
+                results.push(BakedMap { kind: k, image: img_thick.clone() })
+            }
+            BakeMapKind.MaterialId => {
+                tex_dilate(mut img_matid, covered.clone(), opts.padding_px)
+                results.push(BakedMap { kind: k, image: img_matid.clone() })
+            }
+        }
+    }
+
+    let report = BakeReport {
+        width: w,
+        height: h,
+        texels_baked: texels_baked,
+        ray_hits: ray_hits,
+        fallback_hits: fallback_hits,
+        missed: missed,
+        maps: move names,
+    }
+    (results, report)
+}

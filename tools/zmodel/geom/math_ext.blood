@@ -1,0 +1,333 @@
+namespace zmodel.geom
+
+@derive(Eq, Show, std.Json)
+pub struct ModelError {
+    pub kind: str,
+    pub message: str,
+}
+
+pub fn err_invalid(msg: str) -> ModelError {
+    ModelError { kind: "invalid", message: msg.clone() }
+}
+
+pub fn err_not_found(msg: str) -> ModelError {
+    ModelError { kind: "not_found", message: msg.clone() }
+}
+
+pub fn err_io(msg: str) -> ModelError {
+    ModelError { kind: "io", message: msg.clone() }
+}
+
+pub const DEG2RAD: f32 = 0.017453292519943295
+pub const RAD2DEG: f32 = 57.29577951308232
+
+@derive(Eq, Show, Copy)
+pub enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+pub fn parse_axis(s: str) -> Axis fails { ModelError } {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "x" => Axis.X,
+        "y" => Axis.Y,
+        "z" => Axis.Z,
+        _ => fail err_invalid("unknown axis: $s"),
+    }
+}
+
+pub fn parse_direction(s: str) -> math.Vec3 fails { ModelError } {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "+x" | "x" | "right" => math.Vec3.new(1.0, 0.0, 0.0),
+        "-x" | "left" => math.Vec3.new(-1.0, 0.0, 0.0),
+        "+y" | "y" | "top" | "up" => math.Vec3.new(0.0, 1.0, 0.0),
+        "-y" | "bottom" | "down" => math.Vec3.new(0.0, -1.0, 0.0),
+        "+z" | "z" | "front" => math.Vec3.new(0.0, 0.0, 1.0),
+        "-z" | "back" => math.Vec3.new(0.0, 0.0, -1.0),
+        _ => fail err_invalid("unknown direction: $s"),
+    }
+}
+
+pub fn v3(x: f32, y: f32, z: f32) -> math.Vec3 {
+    math.Vec3.new(x, y, z)
+}
+
+pub fn v2(x: f32, y: f32) -> math.Vec2 {
+    math.Vec2.new(x, y)
+}
+
+pub fn v3_axis_get(v: math.Vec3, a: Axis) -> f32 {
+    match a {
+        Axis.X => v.x,
+        Axis.Y => v.y,
+        Axis.Z => v.z,
+    }
+}
+
+pub fn v3_axis_set(v: math.Vec3, a: Axis, val: f32) -> math.Vec3 {
+    match a {
+        Axis.X => math.Vec3.new(val, v.y, v.z),
+        Axis.Y => math.Vec3.new(v.x, val, v.z),
+        Axis.Z => math.Vec3.new(v.x, v.y, val),
+    }
+}
+
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+pub fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+pub fn quat_from_euler_deg(deg: math.Vec3) -> math.Quat {
+    let qy = math.Quat.from_rotation_y(deg.y * DEG2RAD)
+    let qx = math.Quat.from_rotation_x(deg.x * DEG2RAD)
+    let qz = math.Quat.from_rotation_z(deg.z * DEG2RAD)
+    qy.mul(qx).mul(qz).normalize_or_identity()
+}
+
+pub fn trs_matrix(pos: math.Vec3, rot_deg: math.Vec3, scale: math.Vec3) -> math.Mat4 {
+    let q = quat_from_euler_deg(rot_deg)
+    math.Mat4.from_scale_rotation_translation(scale, q, pos)
+}
+
+pub fn rotate_euler_deg(p: math.Vec3, rot_deg: math.Vec3) -> math.Vec3 {
+    let q = quat_from_euler_deg(rot_deg)
+    q.mul_vec3(p)
+}
+
+@derive(Copy)
+pub struct Aabb {
+    pub min: math.Vec3,
+    pub max: math.Vec3,
+}
+
+pub fn aabb_empty() -> Aabb {
+    Aabb {
+        min: math.Vec3.new(1.0e30, 1.0e30, 1.0e30),
+        max: math.Vec3.new(-1.0e30, -1.0e30, -1.0e30),
+    }
+}
+
+pub fn aabb_is_empty(b: Aabb) -> bool {
+    b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z
+}
+
+pub fn aabb_include(b: Aabb, p: math.Vec3) -> Aabb {
+    Aabb {
+        min: b.min.min(p),
+        max: b.max.max(p),
+    }
+}
+
+pub fn aabb_merge(a: Aabb, b: Aabb) -> Aabb {
+    Aabb {
+        min: a.min.min(b.min),
+        max: a.max.max(b.max),
+    }
+}
+
+pub fn aabb_center(b: Aabb) -> math.Vec3 {
+    b.min.add(b.max).scale(0.5)
+}
+
+pub fn aabb_size(b: Aabb) -> math.Vec3 {
+    if aabb_is_empty(b) {
+        math.Vec3.ZERO
+    } else {
+        b.max.sub(b.min)
+    }
+}
+
+pub fn aabb_contains(b: Aabb, p: math.Vec3) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y && p.z >= b.min.z && p.z <= b.max.z
+}
+
+pub fn aabb_dist_sq(b: Aabb, p: math.Vec3) -> f32 {
+    let dx = if p.x < b.min.x { b.min.x - p.x } else if p.x > b.max.x { p.x - b.max.x } else { 0.0 }
+    let dy = if p.y < b.min.y { b.min.y - p.y } else if p.y > b.max.y { p.y - b.max.y } else { 0.0 }
+    let dz = if p.z < b.min.z { b.min.z - p.z } else if p.z > b.max.z { p.z - b.max.z } else { 0.0 }
+    dx * dx + dy * dy + dz * dz
+}
+
+@derive(Copy)
+pub struct Ray {
+    pub origin: math.Vec3,
+    pub dir: math.Vec3,
+}
+
+pub fn ray_at(r: Ray, t: f32) -> math.Vec3 {
+    r.origin.add(r.dir.scale(t))
+}
+
+pub fn aabb_ray_hit(b: Aabb, r: Ray, t_max: f32) -> bool {
+    let tmin = 0.0
+    let tmax = t_max
+
+    // X slab
+    if std.f32.abs(r.dir.x) < 1.0e-8 {
+        if r.origin.x < b.min.x || r.origin.x > b.max.x { return false }
+    } else {
+        let inv = 1.0 / r.dir.x
+        let t0 = (b.min.x - r.origin.x) * inv
+        let t1 = (b.max.x - r.origin.x) * inv
+        let lo = min_f32(t0, t1)
+        let hi = max_f32(t0, t1)
+        tmin = max_f32(tmin, lo)
+        tmax = min_f32(tmax, hi)
+        if tmax < tmin { return false }
+    }
+
+    // Y slab
+    if std.f32.abs(r.dir.y) < 1.0e-8 {
+        if r.origin.y < b.min.y || r.origin.y > b.max.y { return false }
+    } else {
+        let inv = 1.0 / r.dir.y
+        let t0 = (b.min.y - r.origin.y) * inv
+        let t1 = (b.max.y - r.origin.y) * inv
+        let lo = min_f32(t0, t1)
+        let hi = max_f32(t0, t1)
+        tmin = max_f32(tmin, lo)
+        tmax = min_f32(tmax, hi)
+        if tmax < tmin { return false }
+    }
+
+    // Z slab
+    if std.f32.abs(r.dir.z) < 1.0e-8 {
+        if r.origin.z < b.min.z || r.origin.z > b.max.z { return false }
+    } else {
+        let inv = 1.0 / r.dir.z
+        let t0 = (b.min.z - r.origin.z) * inv
+        let t1 = (b.max.z - r.origin.z) * inv
+        let lo = min_f32(t0, t1)
+        let hi = max_f32(t0, t1)
+        tmin = max_f32(tmin, lo)
+        tmax = min_f32(tmax, hi)
+        if tmax < tmin { return false }
+    }
+
+    tmax >= max_f32(tmin, 0.0)
+}
+
+@derive(Copy)
+pub struct TriHit {
+    pub t: f32,
+    pub u: f32,
+    pub v: f32,
+}
+
+/// Möller-Trumbore ray-triangle intersection (double-sided).
+pub fn ray_triangle(r: Ray, a: math.Vec3, b: math.Vec3, c: math.Vec3, max_t: f32) -> Option<TriHit> {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let h = r.dir.cross(e2)
+    let det = e1.dot(h)
+    if std.f32.abs(det) < 1.0e-8 {
+        return .None
+    }
+    let inv_det = 1.0 / det
+    let s = r.origin.sub(a)
+    let u = inv_det * s.dot(h)
+    if u < -1.0e-5 || u > 1.0 + 1.0e-5 {
+        return .None
+    }
+    let q = s.cross(e1)
+    let v = inv_det * r.dir.dot(q)
+    if v < -1.0e-5 || u + v > 1.0 + 1.0e-5 {
+        return .None
+    }
+    let t = inv_det * e2.dot(q)
+    if t < 1.0e-5 || t > max_t {
+        return .None
+    }
+    .Some(TriHit { t: t, u: clamp_f32(u, 0.0, 1.0), v: clamp_f32(v, 0.0, 1.0) })
+}
+
+@derive(Copy)
+pub struct ClosestTriPoint {
+    pub point: math.Vec3,
+    pub dist_sq: f32,
+    pub b0: f32,
+    pub b1: f32,
+    pub b2: f32,
+}
+
+/// Ericson closest point on triangle (a, b, c) to point p.
+pub fn closest_point_on_triangle(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> ClosestTriPoint {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ClosestTriPoint { point: a, dist_sq: p.distance_sq(a), b0: 1.0, b1: 0.0, b2: 0.0 }
+    }
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return ClosestTriPoint { point: b, dist_sq: p.distance_sq(b), b0: 0.0, b1: 1.0, b2: 0.0 }
+    }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        let pt = a.add(ab.scale(v))
+        return ClosestTriPoint { point: pt, dist_sq: p.distance_sq(pt), b0: 1.0 - v, b1: v, b2: 0.0 }
+    }
+
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return ClosestTriPoint { point: c, dist_sq: p.distance_sq(c), b0: 0.0, b1: 0.0, b2: 1.0 }
+    }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        let pt = a.add(ac.scale(w))
+        return ClosestTriPoint { point: pt, dist_sq: p.distance_sq(pt), b0: 1.0 - w, b1: 0.0, b2: w }
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        let pt = b.add(c.sub(b).scale(w))
+        return ClosestTriPoint { point: pt, dist_sq: p.distance_sq(pt), b0: 0.0, b1: 1.0 - w, b2: w }
+    }
+
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    let u = 1.0 - v - w
+    let pt = a.add(ab.scale(v)).add(ac.scale(w))
+    ClosestTriPoint { point: pt, dist_sq: p.distance_sq(pt), b0: u, b1: v, b2: w }
+}
+
+/// Builds an orthonormal tangent basis (t, b) perpendicular to unit normal n.
+pub fn ortho_basis(n: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let ref_v = if std.f32.abs(n.y) < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+    let t = ref_v.cross(n).normalize_or_zero()
+    let b = n.cross(t).normalize_or_zero()
+    (t, b)
+}

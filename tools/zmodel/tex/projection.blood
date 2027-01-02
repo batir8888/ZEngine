@@ -1,0 +1,171 @@
+namespace zmodel.tex
+
+@derive(Eq, Show, Copy)
+pub enum ProjectionMode {
+    Triplanar,
+    Box,
+    PlanarX,
+    PlanarY,
+    PlanarZ,
+    CylindricalY,
+}
+
+pub fn parse_projection_mode(s: str) -> ProjectionMode fails { zmodel.geom.ModelError } {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "triplanar" => ProjectionMode.Triplanar,
+        "box" => ProjectionMode.Box,
+        "planar_x" | "planarx" => ProjectionMode.PlanarX,
+        "planar_y" | "planary" => ProjectionMode.PlanarY,
+        "planar_z" | "planarz" => ProjectionMode.PlanarZ,
+        "cylindrical" | "cylindrical_y" => ProjectionMode.CylindricalY,
+        _ => fail zmodel.geom.err_invalid("unknown projection mode: $s"),
+    }
+}
+
+priv fn tri_bary_2d(p: math.Vec2, a: math.Vec2, b: math.Vec2, c: math.Vec2) -> Option<(f32, f32, f32)> {
+    let v0 = b.sub(a)
+    let v1 = c.sub(a)
+    let v2 = p.sub(a)
+    let denom = v0.x * v1.y - v1.x * v0.y
+    if std.f32.abs(denom) < 1.0e-10 {
+        return .None
+    }
+    let inv = 1.0 / denom
+    let w1 = (v2.x * v1.y - v1.x * v2.y) * inv
+    let w2 = (v0.x * v2.y - v2.x * v0.y) * inv
+    let w0 = 1.0 - w1 - w2
+    if w0 >= -1.0e-4 && w1 >= -1.0e-4 && w2 >= -1.0e-4 {
+        .Some((w0, w1, w2))
+    } else {
+        .None
+    }
+}
+
+/// Projects a 2D source texture onto a mesh's UV space using 3D world-space projection (triplanar/box/planar/cylindrical).
+pub fn project_texture_to_uv(
+    mesh: zmodel.geom.BMesh,
+    src: RgbaTex,
+    mode: ProjectionMode,
+    scale: f32,
+    sharpness: f32,
+    width: u32,
+    height: u32,
+    padding: u32,
+    is_srgb: bool,
+) -> RgbaTex {
+    let out = tex_new(width, height)
+    if width == 0 || height == 0 || mesh.faces.is_empty() {
+        return out
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let covered = Vec.filled(w * h, false)
+    let vnorms = zmodel.geom.bmesh_vert_normals(mesh)
+    let bb = zmodel.geom.bmesh_bounds(mesh)
+    let center = zmodel.geom.aabb_center(bb)
+    let inv_scale = 1.0 / zmodel.geom.max_f32(scale, 1.0e-4)
+    let sharp = zmodel.geom.clamp_f32(sharpness, 0.5, 16.0)
+
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        let fnrm = zmodel.geom.bmesh_face_normal(mesh, fi.to_u32())
+        let tris = zmodel.geom.triangulate_face_corners(mesh, fi.to_u32())
+        for ti in 0..tris.len() {
+            let (i0, i1, i2) = tris[ti]
+            let uv0 = f.loops[i0].uv
+            let uv1 = f.loops[i1].uv
+            let uv2 = f.loops[i2].uv
+            let p0 = mesh.verts[f.verts[i0].to_u64()].pos
+            let p1 = mesh.verts[f.verts[i1].to_u64()].pos
+            let p2 = mesh.verts[f.verts[i2].to_u64()].pos
+            let n0 = if f.smooth { vnorms[f.verts[i0].to_u64()] } else { fnrm }
+            let n1 = if f.smooth { vnorms[f.verts[i1].to_u64()] } else { fnrm }
+            let n2 = if f.smooth { vnorms[f.verts[i2].to_u64()] } else { fnrm }
+
+            let min_u = zmodel.geom.min_f32(uv0.x, zmodel.geom.min_f32(uv1.x, uv2.x))
+            let max_u = zmodel.geom.max_f32(uv0.x, zmodel.geom.max_f32(uv1.x, uv2.x))
+            let min_v = zmodel.geom.min_f32(uv0.y, zmodel.geom.min_f32(uv1.y, uv2.y))
+            let max_v = zmodel.geom.max_f32(uv0.y, zmodel.geom.max_f32(uv1.y, uv2.y))
+
+            let x0 = std.f32.floor(zmodel.geom.clamp_f32(min_u, 0.0, 1.0) * width.to_f32()).to_u32()
+            let x1 = std.f32.ceil(zmodel.geom.clamp_f32(max_u, 0.0, 1.0) * width.to_f32()).to_u32()
+            let y0 = std.f32.floor(zmodel.geom.clamp_f32(min_v, 0.0, 1.0) * height.to_f32()).to_u32()
+            let y1 = std.f32.ceil(zmodel.geom.clamp_f32(max_v, 0.0, 1.0) * height.to_f32()).to_u32()
+            let xe = if x1 > width { width } else { x1 }
+            let ye = if y1 > height { height } else { y1 }
+
+            for py in y0..ye {
+                let tv = (py.to_f32() + 0.5) / height.to_f32()
+                for px in x0..xe {
+                    let tu = (px.to_f32() + 0.5) / width.to_f32()
+                    if tri_bary_2d(zmodel.geom.v2(tu, tv), uv0, uv1, uv2) is .Some((b0, b1, b2)) {
+                        let wp = p0.scale(b0).add(p1.scale(b1)).add(p2.scale(b2))
+                        let wn = n0.scale(b0).add(n1.scale(b1)).add(n2.scale(b2)).normalize_or_zero()
+                        let c = sample_projected(src, wp, wn, center, mode, inv_scale, sharp, is_srgb)
+                        let r = if is_srgb { color.to_srgb_u8(c[0]) } else { f32_to_u8(c[0]) }
+                        let g = if is_srgb { color.to_srgb_u8(c[1]) } else { f32_to_u8(c[1]) }
+                        let b = if is_srgb { color.to_srgb_u8(c[2]) } else { f32_to_u8(c[2]) }
+                        let a = f32_to_u8(c[3])
+                        tex_set_px(mut out, px, py, r, g, b, a)
+                        covered[py.to_u64() * w + px.to_u64()] = true
+                    }
+                }
+            }
+        }
+    }
+
+    tex_dilate(mut out, covered, padding)
+    out
+}
+
+priv fn sample_projected(
+    src: RgbaTex,
+    p: math.Vec3,
+    n: math.Vec3,
+    center: math.Vec3,
+    mode: ProjectionMode,
+    inv_scale: f32,
+    sharp: f32,
+    is_srgb: bool,
+) -> [f32; 4] {
+    let sp = p.scale(inv_scale)
+    match mode {
+        ProjectionMode.PlanarX => tex_sample_bilinear(src, zmodel.geom.v2(sp.z, sp.y), is_srgb),
+        ProjectionMode.PlanarY => tex_sample_bilinear(src, zmodel.geom.v2(sp.x, sp.z), is_srgb),
+        ProjectionMode.PlanarZ => tex_sample_bilinear(src, zmodel.geom.v2(sp.x, sp.y), is_srgb),
+        ProjectionMode.CylindricalY => {
+            let rel = p.sub(center)
+            let u = (std.f32.atan2(rel.z, rel.x) + std.f32.PI) / (2.0 * std.f32.PI)
+            let v = rel.y * inv_scale
+            tex_sample_bilinear(src, zmodel.geom.v2(u, v), is_srgb)
+        }
+        ProjectionMode.Box => {
+            let ax = std.f32.abs(n.x)
+            let ay = std.f32.abs(n.y)
+            let az = std.f32.abs(n.z)
+            if ax >= ay && ax >= az {
+                tex_sample_bilinear(src, zmodel.geom.v2(sp.z, sp.y), is_srgb)
+            } else if ay >= az {
+                tex_sample_bilinear(src, zmodel.geom.v2(sp.x, sp.z), is_srgb)
+            } else {
+                tex_sample_bilinear(src, zmodel.geom.v2(sp.x, sp.y), is_srgb)
+            }
+        }
+        ProjectionMode.Triplanar => {
+            let wx = std.f32.pow(zmodel.geom.max_f32(std.f32.abs(n.x), 1.0e-4), sharp)
+            let wy = std.f32.pow(zmodel.geom.max_f32(std.f32.abs(n.y), 1.0e-4), sharp)
+            let wz = std.f32.pow(zmodel.geom.max_f32(std.f32.abs(n.z), 1.0e-4), sharp)
+            let inv = 1.0 / (wx + wy + wz)
+            let sx = tex_sample_bilinear(src, zmodel.geom.v2(sp.z, sp.y), is_srgb)
+            let sy = tex_sample_bilinear(src, zmodel.geom.v2(sp.x, sp.z), is_srgb)
+            let sz = tex_sample_bilinear(src, zmodel.geom.v2(sp.x, sp.y), is_srgb)
+            [
+                (sx[0] * wx + sy[0] * wy + sz[0] * wz) * inv,
+                (sx[1] * wx + sy[1] * wy + sz[1] * wz) * inv,
+                (sx[2] * wx + sy[2] * wy + sz[2] * wz) * inv,
+                (sx[3] * wx + sy[3] * wy + sz[3] * wz) * inv,
+            ]
+        }
+    }
+}

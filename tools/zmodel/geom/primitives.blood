@@ -1,0 +1,533 @@
+namespace zmodel.geom
+
+@derive(Eq, Show, Copy)
+pub enum CapMode {
+    Strip,
+    Ngon,
+    Fan,
+    Open,
+}
+
+pub fn parse_cap_mode(s: str) -> CapMode {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "ngon" => CapMode.Ngon,
+        "fan" => CapMode.Fan,
+        "open" => CapMode.Open,
+        _ => CapMode.Strip,
+    }
+}
+
+/// Adds a face oriented so `(p1 - p0).cross(p2 - p0)` agrees with `outward` (ZEngine LH Y-up clockwise winding).
+pub fn add_oriented_face(
+    mut m: BMesh,
+    move verts: Vec<u32>,
+    move loops: Vec<LoopData>,
+    outward: math.Vec3,
+    material: u16,
+    smooth: bool,
+) -> u32 fails { ModelError } {
+    if verts.len() >= 3 {
+        let p0 = m.verts[verts[0].to_u64()].pos
+        let n = math.Vec3.ZERO
+        for i in 1..(verts.len() - 1) {
+            let p1 = m.verts[verts[i].to_u64()].pos
+            let p2 = m.verts[verts[i + 1].to_u64()].pos
+            n = n.add(p1.sub(p0).cross(p2.sub(p0)))
+        }
+        if n.dot(outward) < 0.0 {
+            let len = verts.len()
+            let rv: Vec<u32> = []
+            let rl: Vec<LoopData> = []
+            for i in 0..len {
+                let idx = len - 1 - i
+                rv.push(verts[idx])
+                if idx < loops.len() {
+                    rl.push(loops[idx])
+                }
+            }
+            return bmesh_add_face(mut m, move rv, move rl, material, smooth)?
+        }
+    }
+    bmesh_add_face(mut m, move verts, move loops, material, smooth)?
+}
+
+priv fn grid_key(ix: u32, iy: u32, iz: u32) -> u64 {
+    (ix.to_u64() << 40) | (iy.to_u64() << 20) | iz.to_u64()
+}
+
+/// Axis-aligned box with `subdivisions` segments per axis (1 = 6 quads, 8 verts).
+pub fn prim_cube(size: math.Vec3, center: math.Vec3, subdivisions: u32) -> BMesh {
+    let n = if subdivisions < 1 { 1 } else { subdivisions }
+    let m = bmesh_new()
+    let half = size.scale(0.5)
+    let grid: Map<u64, u32> = Map.new()
+
+    // 6 faces: (fixed_axis, fixed_val, u_axis, v_axis, outward)
+    let specs: Vec<(u32, u32, u32, u32, math.Vec3)> = [
+        (2, n, 0, 1, v3(0.0, 0.0, 1.0)),
+        (2, 0, 0, 1, v3(0.0, 0.0, -1.0)),
+        (0, n, 2, 1, v3(1.0, 0.0, 0.0)),
+        (0, 0, 2, 1, v3(-1.0, 0.0, 0.0)),
+        (1, n, 0, 2, v3(0.0, 1.0, 0.0)),
+        (1, 0, 0, 2, v3(0.0, -1.0, 0.0)),
+    ]
+
+    for si in 0..specs.len() {
+        let (fa, fv, ua, va, outward) = specs[si]
+        for u in 0..n {
+            for v in 0..n {
+                let cu_list = [u, u + 1, u + 1, u]
+                let cv_list = [v, v, v + 1, v + 1]
+                let vs: Vec<u32> = []
+                let ls: Vec<LoopData> = []
+                for k in 0..4 {
+                    let cu = cu_list[k]
+                    let cv = cv_list[k]
+                    let ix: u32 = if fa == 0 { fv } else if ua == 0 { cu } else { cv }
+                    let iy: u32 = if fa == 1 { fv } else if ua == 1 { cu } else { cv }
+                    let iz: u32 = if fa == 2 { fv } else if ua == 2 { cu } else { cv }
+                    let key = grid_key(ix, iy, iz)
+                    let vid = if grid.lookup(key) is .Some(existing) {
+                        existing
+                    } else {
+                        let fx = (ix.to_f32() / n.to_f32()) * 2.0 - 1.0
+                        let fy = (iy.to_f32() / n.to_f32()) * 2.0 - 1.0
+                        let fz = (iz.to_f32() / n.to_f32()) * 2.0 - 1.0
+                        let id = bmesh_add_vert(mut m, center.add(v3(fx * half.x, fy * half.y, fz * half.z)))
+                        grid.insert(key, id)
+                        id
+                    }
+                    vs.push(vid)
+                    ls.push(LoopData { uv: v2(cu.to_f32() / n.to_f32(), cv.to_f32() / n.to_f32()) })
+                }
+                let _ = try add_oriented_face(mut m, move vs, move ls, outward, 0, false)
+            }
+        }
+    }
+    m
+}
+
+/// All-quad sphere made by analytically spherifying a subdivided cube.
+pub fn prim_quadsphere(radius: f32, subdivisions: u32, center: math.Vec3) -> BMesh {
+    let clamped = if subdivisions < 1 { 1 } else if subdivisions > 6 { 6 } else { subdivisions }
+    let segs: u32 = 1 << clamped
+    let m = prim_cube(v3(2.0, 2.0, 2.0), math.Vec3.ZERO, segs)
+    for i in 0..m.verts.len() {
+        let p = m.verts[i].pos
+        let x2 = p.x * p.x
+        let y2 = p.y * p.y
+        let z2 = p.z * p.z
+        let sx = p.x * std.f32.sqrt(max_f32(1.0 - y2 * 0.5 - z2 * 0.5 + y2 * z2 / 3.0, 0.0))
+        let sy = p.y * std.f32.sqrt(max_f32(1.0 - z2 * 0.5 - x2 * 0.5 + z2 * x2 / 3.0, 0.0))
+        let sz = p.z * std.f32.sqrt(max_f32(1.0 - x2 * 0.5 - y2 * 0.5 + x2 * y2 / 3.0, 0.0))
+        let sp = v3(sx, sy, sz).normalize_or_zero().scale(radius).add(center)
+        m.verts[i] = Vert { pos: sp, weights: m.verts[i].weights.clone() }
+    }
+    for i in 0..m.faces.len() {
+        let f = m.faces[i].clone()
+        m.faces[i] = Face { verts: f.verts, loops: f.loops, material: f.material, smooth: true }
+    }
+    m
+}
+
+pub fn prim_uv_sphere(radius: f32, segments: u32, rings: u32, center: math.Vec3) -> BMesh fails { ModelError } {
+    if segments < 3 || rings < 2 {
+        fail err_invalid("uv_sphere requires segments >= 3 and rings >= 2")
+    }
+    let m = bmesh_new()
+    let top = bmesh_add_vert(mut m, center.add(v3(0.0, radius, 0.0)))
+    let bot = bmesh_add_vert(mut m, center.add(v3(0.0, -radius, 0.0)))
+
+    let ring_verts: Vec<Vec<u32>> = []
+    for r in 1..rings {
+        let vf = r.to_f32() / rings.to_f32()
+        let phi = vf * std.f32.PI
+        let y = std.f32.cos(phi) * radius
+        let rad = std.f32.sin(phi) * radius
+        let row: Vec<u32> = []
+        for s in 0..segments {
+            let th = (s.to_f32() / segments.to_f32()) * 2.0 * std.f32.PI
+            row.push(bmesh_add_vert(mut m, center.add(v3(rad * std.f32.cos(th), y, rad * std.f32.sin(th)))))
+        }
+        ring_verts.push(move row)
+    }
+
+    // Top cap
+    let r0 = ring_verts[0]
+    for s in 0..segments {
+        let s1 = (s + 1) % segments
+        let v0 = top
+        let v1 = r0[s.to_u64()]
+        let v2_id = r0[s1.to_u64()]
+        let out = m.verts[v1.to_u64()].pos.add(m.verts[v2_id.to_u64()].pos).scale(0.5).sub(center)
+        let u0 = (s.to_f32() + 0.5) / segments.to_f32()
+        let u1 = s.to_f32() / segments.to_f32()
+        let u2 = (s + 1).to_f32() / segments.to_f32()
+        let vr = 1.0 / rings.to_f32()
+        let _ = add_oriented_face(
+            mut m,
+            [v0, v1, v2_id],
+            [LoopData { uv: v2(u0, 0.0) }, LoopData { uv: v2(u1, vr) }, LoopData { uv: v2(u2, vr) }],
+            out,
+            0,
+            true,
+        )?
+    }
+
+    // Middle quad bands
+    for ri in 0..(ring_verts.len() - 1) {
+        let row_a = ring_verts[ri]
+        let row_b = ring_verts[ri + 1]
+        let va = (ri + 1).to_f32() / rings.to_f32()
+        let vb = (ri + 2).to_f32() / rings.to_f32()
+        for s in 0..segments {
+            let s1 = (s + 1) % segments
+            let a0 = row_a[s.to_u64()]
+            let a1 = row_a[s1.to_u64()]
+            let b1 = row_b[s1.to_u64()]
+            let b0 = row_b[s.to_u64()]
+            let mid = m.verts[a0.to_u64()].pos.add(m.verts[b1.to_u64()].pos).scale(0.5).sub(center)
+            let u0 = s.to_f32() / segments.to_f32()
+            let u1 = (s + 1).to_f32() / segments.to_f32()
+            let _ = add_oriented_face(
+                mut m,
+                [a0, a1, b1, b0],
+                [
+                    LoopData { uv: v2(u0, va) },
+                    LoopData { uv: v2(u1, va) },
+                    LoopData { uv: v2(u1, vb) },
+                    LoopData { uv: v2(u0, vb) },
+                ],
+                mid,
+                0,
+                true,
+            )?
+        }
+    }
+
+    // Bottom cap
+    let rl = ring_verts[ring_verts.len() - 1]
+    let v_last = (rings - 1).to_f32() / rings.to_f32()
+    for s in 0..segments {
+        let s1 = (s + 1) % segments
+        let v0 = rl[s.to_u64()]
+        let v1 = rl[s1.to_u64()]
+        let out = m.verts[v0.to_u64()].pos.add(m.verts[v1.to_u64()].pos).scale(0.5).sub(center)
+        let u0 = s.to_f32() / segments.to_f32()
+        let u1 = (s + 1).to_f32() / segments.to_f32()
+        let um = (s.to_f32() + 0.5) / segments.to_f32()
+        let _ = add_oriented_face(
+            mut m,
+            [v0, v1, bot],
+            [LoopData { uv: v2(u0, v_last) }, LoopData { uv: v2(u1, v_last) }, LoopData { uv: v2(um, 1.0) }],
+            out,
+            0,
+            true,
+        )?
+    }
+
+    m
+}
+
+priv fn add_cap(
+    mut m: BMesh,
+    ring: Vec<u32>,
+    outward: math.Vec3,
+    cap_center: math.Vec3,
+    mode: CapMode,
+) fails { ModelError } {
+    let n = ring.len()
+    if n < 3 {
+        return
+    }
+    match mode {
+        CapMode.Open => {}
+        CapMode.Ngon => {
+            let ls: Vec<LoopData> = []
+            for i in 0..n {
+                let th = (i.to_f32() / n.to_f32()) * 2.0 * std.f32.PI
+                ls.push(LoopData { uv: v2(0.5 + 0.5 * std.f32.cos(th), 0.5 + 0.5 * std.f32.sin(th)) })
+            }
+            let _ = add_oriented_face(mut m, ring.clone(), move ls, outward, 0, false)?
+        }
+        CapMode.Fan => {
+            let c_id = bmesh_add_vert(mut m, cap_center)
+            for i in 0..n {
+                let j = (i + 1) % n
+                let th0 = (i.to_f32() / n.to_f32()) * 2.0 * std.f32.PI
+                let th1 = (j.to_f32() / n.to_f32()) * 2.0 * std.f32.PI
+                let _ = add_oriented_face(
+                    mut m,
+                    [c_id, ring[i], ring[j]],
+                    [
+                        LoopData { uv: v2(0.5, 0.5) },
+                        LoopData { uv: v2(0.5 + 0.5 * std.f32.cos(th0), 0.5 + 0.5 * std.f32.sin(th0)) },
+                        LoopData { uv: v2(0.5 + 0.5 * std.f32.cos(th1), 0.5 + 0.5 * std.f32.sin(th1)) },
+                    ],
+                    outward,
+                    0,
+                    false,
+                )?
+            }
+        }
+        CapMode.Strip => {
+            if n % 2 == 0 && n >= 4 {
+                let half = n / 2
+                // Quad strip across opposite pairs
+                let i: u64 = 0
+                while i + 1 < half {
+                    let a = ring[i]
+                    let b = ring[i + 1]
+                    let c = ring[n - 1 - i]
+                    let d = ring[n - 2 - i]
+                    if b == d {
+                        let _ = add_oriented_face(
+                            mut m,
+                            [a, b, c],
+                            [LoopData { uv: v2(0.0, 0.0) }, LoopData { uv: v2(1.0, 0.0) }, LoopData { uv: v2(0.5, 1.0) }],
+                            outward,
+                            0,
+                            false,
+                        )?
+                    } else if i == 0 {
+                        let _ = add_oriented_face(
+                            mut m,
+                            [a, b, d, c],
+                            [
+                                LoopData { uv: v2(0.0, 0.0) },
+                                LoopData { uv: v2(1.0, 0.0) },
+                                LoopData { uv: v2(1.0, 1.0) },
+                                LoopData { uv: v2(0.0, 1.0) },
+                            ],
+                            outward,
+                            0,
+                            false,
+                        )?
+                    } else {
+                        let prev_top = ring[n - i]
+                        let _ = add_oriented_face(
+                            mut m,
+                            [a, b, d, prev_top],
+                            [
+                                LoopData { uv: v2(0.0, 0.0) },
+                                LoopData { uv: v2(1.0, 0.0) },
+                                LoopData { uv: v2(1.0, 1.0) },
+                                LoopData { uv: v2(0.0, 1.0) },
+                            ],
+                            outward,
+                            0,
+                            false,
+                        )?
+                    }
+                    i += 1
+                }
+            } else {
+                add_cap(mut m, ring, outward, cap_center, CapMode.Fan)?
+            }
+        }
+    }
+}
+
+pub fn prim_cylinder(
+    radius: f32,
+    height: f32,
+    segments: u32,
+    height_segs: u32,
+    center: math.Vec3,
+    cap: CapMode,
+) -> BMesh fails { ModelError } {
+    if segments < 3 || height_segs < 1 {
+        fail err_invalid("cylinder requires segments >= 3 and height_segs >= 1")
+    }
+    let m = bmesh_new()
+    let half_h = height * 0.5
+    let rings: Vec<Vec<u32>> = []
+    for h in 0..=height_segs {
+        let t = h.to_f32() / height_segs.to_f32()
+        let y = center.y - half_h + t * height
+        let row: Vec<u32> = []
+        for s in 0..segments {
+            let th = (s.to_f32() / segments.to_f32()) * 2.0 * std.f32.PI
+            row.push(bmesh_add_vert(mut m, v3(center.x + radius * std.f32.cos(th), y, center.z + radius * std.f32.sin(th))))
+        }
+        rings.push(move row)
+    }
+    for h in 0..height_segs {
+        let r0 = rings[h.to_u64()]
+        let r1 = rings[(h + 1).to_u64()]
+        let v0 = h.to_f32() / height_segs.to_f32()
+        let v1 = (h + 1).to_f32() / height_segs.to_f32()
+        for s in 0..segments {
+            let s1 = (s + 1) % segments
+            let a0 = r0[s.to_u64()]
+            let a1 = r0[s1.to_u64()]
+            let b1 = r1[s1.to_u64()]
+            let b0 = r1[s.to_u64()]
+            let mid = m.verts[a0.to_u64()].pos.add(m.verts[a1.to_u64()].pos).scale(0.5)
+            let out = v3(mid.x - center.x, 0.0, mid.z - center.z)
+            let u0 = s.to_f32() / segments.to_f32()
+            let u1 = (s + 1).to_f32() / segments.to_f32()
+            let _ = add_oriented_face(
+                mut m,
+                [a0, a1, b1, b0],
+                [
+                    LoopData { uv: v2(u0, v0) },
+                    LoopData { uv: v2(u1, v0) },
+                    LoopData { uv: v2(u1, v1) },
+                    LoopData { uv: v2(u0, v1) },
+                ],
+                out,
+                0,
+                true,
+            )?
+        }
+    }
+    add_cap(mut m, rings[0], v3(0.0, -1.0, 0.0), v3(center.x, center.y - half_h, center.z), cap)?
+    add_cap(mut m, rings[rings.len() - 1], v3(0.0, 1.0, 0.0), v3(center.x, center.y + half_h, center.z), cap)?
+    m
+}
+
+pub fn prim_cone(
+    radius: f32,
+    height: f32,
+    segments: u32,
+    center: math.Vec3,
+    cap: CapMode,
+) -> BMesh fails { ModelError } {
+    if segments < 3 {
+        fail err_invalid("cone requires segments >= 3")
+    }
+    let m = bmesh_new()
+    let half_h = height * 0.5
+    let apex = bmesh_add_vert(mut m, v3(center.x, center.y + half_h, center.z))
+    let ring: Vec<u32> = []
+    for s in 0..segments {
+        let th = (s.to_f32() / segments.to_f32()) * 2.0 * std.f32.PI
+        ring.push(bmesh_add_vert(mut m, v3(center.x + radius * std.f32.cos(th), center.y - half_h, center.z + radius * std.f32.sin(th))))
+    }
+    for s in 0..segments {
+        let s1 = (s + 1) % segments
+        let a = ring[s.to_u64()]
+        let b = ring[s1.to_u64()]
+        let mid = m.verts[a.to_u64()].pos.add(m.verts[b.to_u64()].pos).scale(0.5)
+        let out = v3(mid.x - center.x, radius / max_f32(height, 1.0e-4), mid.z - center.z)
+        let u0 = s.to_f32() / segments.to_f32()
+        let u1 = (s + 1).to_f32() / segments.to_f32()
+        let _ = add_oriented_face(
+            mut m,
+            [a, b, apex],
+            [LoopData { uv: v2(u0, 0.0) }, LoopData { uv: v2(u1, 0.0) }, LoopData { uv: v2((u0 + u1) * 0.5, 1.0) }],
+            out,
+            0,
+            true,
+        )?
+    }
+    add_cap(mut m, ring, v3(0.0, -1.0, 0.0), v3(center.x, center.y - half_h, center.z), cap)?
+    m
+}
+
+pub fn prim_torus(
+    major_radius: f32,
+    minor_radius: f32,
+    major_segs: u32,
+    minor_segs: u32,
+    center: math.Vec3,
+) -> BMesh fails { ModelError } {
+    if major_segs < 3 || minor_segs < 3 {
+        fail err_invalid("torus requires major_segs >= 3 and minor_segs >= 3")
+    }
+    let m = bmesh_new()
+    let rings: Vec<Vec<u32>> = []
+    for i in 0..major_segs {
+        let u = (i.to_f32() / major_segs.to_f32()) * 2.0 * std.f32.PI
+        let cu = std.f32.cos(u)
+        let su = std.f32.sin(u)
+        let row: Vec<u32> = []
+        for j in 0..minor_segs {
+            let v = (j.to_f32() / minor_segs.to_f32()) * 2.0 * std.f32.PI
+            let cv = std.f32.cos(v)
+            let sv = std.f32.sin(v)
+            let r = major_radius + minor_radius * cv
+            let p = center.add(v3(r * cu, minor_radius * sv, r * su))
+            row.push(bmesh_add_vert(mut m, p))
+        }
+        rings.push(move row)
+    }
+    for i in 0..major_segs {
+        let i1 = (i + 1) % major_segs
+        let u0 = i.to_f32() / major_segs.to_f32()
+        let u1 = (i + 1).to_f32() / major_segs.to_f32()
+        let th = ((i.to_f32() + 0.5) / major_segs.to_f32()) * 2.0 * std.f32.PI
+        let tube_c = center.add(v3(major_radius * std.f32.cos(th), 0.0, major_radius * std.f32.sin(th)))
+        for j in 0..minor_segs {
+            let j1 = (j + 1) % minor_segs
+            let a0 = rings[i.to_u64()][j.to_u64()]
+            let a1 = rings[i1.to_u64()][j.to_u64()]
+            let b1 = rings[i1.to_u64()][j1.to_u64()]
+            let b0 = rings[i.to_u64()][j1.to_u64()]
+            let mid = m.verts[a0.to_u64()].pos.add(m.verts[b1.to_u64()].pos).scale(0.5)
+            let out = mid.sub(tube_c)
+            let v0 = j.to_f32() / minor_segs.to_f32()
+            let v1 = (j + 1).to_f32() / minor_segs.to_f32()
+            let _ = add_oriented_face(
+                mut m,
+                [a0, a1, b1, b0],
+                [
+                    LoopData { uv: v2(u0, v0) },
+                    LoopData { uv: v2(u1, v0) },
+                    LoopData { uv: v2(u1, v1) },
+                    LoopData { uv: v2(u0, v1) },
+                ],
+                out,
+                0,
+                true,
+            )?
+        }
+    }
+    m
+}
+
+pub fn prim_plane(width: f32, depth: f32, segs_x: u32, segs_z: u32, center: math.Vec3) -> BMesh {
+    let nx = if segs_x < 1 { 1 } else { segs_x }
+    let nz = if segs_z < 1 { 1 } else { segs_z }
+    let m = bmesh_new()
+    let rows: Vec<Vec<u32>> = []
+    for iz in 0..=nz {
+        let fz = iz.to_f32() / nz.to_f32()
+        let z = center.z + (fz - 0.5) * depth
+        let row: Vec<u32> = []
+        for ix in 0..=nx {
+            let fx = ix.to_f32() / nx.to_f32()
+            let x = center.x + (fx - 0.5) * width
+            row.push(bmesh_add_vert(mut m, v3(x, center.y, z)))
+        }
+        rows.push(move row)
+    }
+    for iz in 0..nz {
+        let v0 = iz.to_f32() / nz.to_f32()
+        let v1 = (iz + 1).to_f32() / nz.to_f32()
+        for ix in 0..nx {
+            let u0 = ix.to_f32() / nx.to_f32()
+            let u1 = (ix + 1).to_f32() / nx.to_f32()
+            let a = rows[iz.to_u64()][ix.to_u64()]
+            let b = rows[iz.to_u64()][(ix + 1).to_u64()]
+            let c = rows[(iz + 1).to_u64()][(ix + 1).to_u64()]
+            let d = rows[(iz + 1).to_u64()][ix.to_u64()]
+            let _ = try add_oriented_face(
+                mut m,
+                [a, b, c, d],
+                [
+                    LoopData { uv: v2(u0, v0) },
+                    LoopData { uv: v2(u1, v0) },
+                    LoopData { uv: v2(u1, v1) },
+                    LoopData { uv: v2(u0, v1) },
+                ],
+                v3(0.0, 1.0, 0.0),
+                0,
+                false,
+            )
+        }
+    }
+    m
+}

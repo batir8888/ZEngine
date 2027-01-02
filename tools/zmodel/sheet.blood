@@ -1,0 +1,359 @@
+namespace zmodel
+
+@derive(Eq, Show, Copy)
+pub enum SheetMode {
+    Clay,
+    Color,
+    Wireframe,
+    Normals,
+    UvChecker,
+    Roughness,
+    Height,
+}
+
+pub fn parse_sheet_mode(s: str) -> SheetMode fails { zmodel.geom.ModelError } {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "clay" => SheetMode.Clay,
+        "color" | "albedo" => SheetMode.Color,
+        "wireframe" | "wire" => SheetMode.Wireframe,
+        "normals" | "normal" => SheetMode.Normals,
+        "uv" | "uv_checker" | "uvchecker" => SheetMode.UvChecker,
+        "roughness" => SheetMode.Roughness,
+        "height" => SheetMode.Height,
+        _ => fail zmodel.geom.err_invalid("unknown sheet mode: $s"),
+    }
+}
+
+pub struct SheetOpts {
+    pub views: Vec<str> = ["front", "side", "top", "persp"],
+    pub tile_size: u32 = 256,
+    pub mode: SheetMode = SheetMode.Clay,
+    pub wireframe: bool = true,
+}
+
+@derive(Copy)
+priv struct ViewCam {
+    eye: math.Vec3,
+    right: math.Vec3,
+    up: math.Vec3,
+    forward: math.Vec3,
+    target: math.Vec3,
+    extent: f32,
+    ortho: bool,
+}
+
+priv fn make_camera(view_name: str, bb: zmodel.geom.Aabb) -> ViewCam {
+    let target = zmodel.geom.aabb_center(bb)
+    let sz = zmodel.geom.aabb_size(bb)
+    let radius = zmodel.geom.max_f32(sz.length() * 0.5, 0.25)
+    let dist = radius * 3.0
+    let lo = std.text.ascii_lower_str(view_name)
+
+    // Matching ZEngine conventions: front looks from -Z, side/right from +X
+    let (dir, world_up, ortho) = match lo {
+        "front" => (zmodel.geom.v3(0.0, 0.0, -1.0), math.Vec3.Y, true),
+        "back" => (zmodel.geom.v3(0.0, 0.0, 1.0), math.Vec3.Y, true),
+        "side" | "right" => (zmodel.geom.v3(1.0, 0.0, 0.0), math.Vec3.Y, true),
+        "left" => (zmodel.geom.v3(-1.0, 0.0, 0.0), math.Vec3.Y, true),
+        "top" => (zmodel.geom.v3(0.0, 1.0, 0.0), math.Vec3.Z, true),
+        "bottom" => (zmodel.geom.v3(0.0, -1.0, 0.0), math.Vec3.NEG_Z, true),
+        "persp_back" => (zmodel.geom.v3(-0.65, 0.45, 0.62).normalize_or_zero(), math.Vec3.Y, false),
+        _ => (zmodel.geom.v3(0.65, 0.45, -0.62).normalize_or_zero(), math.Vec3.Y, false),
+    }
+
+    let eye = target.add(dir.scale(dist))
+    let forward = target.sub(eye).normalize_or_zero()
+    let right = world_up.cross(forward).normalize_or_zero()
+    let up = forward.cross(right).normalize_or_zero()
+    ViewCam {
+        eye: eye,
+        right: right,
+        up: up,
+        forward: forward,
+        target: target,
+        extent: radius * 1.25,
+        ortho: ortho,
+    }
+}
+
+priv fn project_point(cam: ViewCam, p: math.Vec3, tile: u32) -> (f32, f32, f32) {
+    let rel = p.sub(cam.eye)
+    let x = rel.dot(cam.right)
+    let y = rel.dot(cam.up)
+    let z = rel.dot(cam.forward)
+    let s = tile.to_f32()
+    if cam.ortho {
+        let sx = (x / (2.0 * cam.extent) + 0.5) * s
+        let sy = (0.5 - y / (2.0 * cam.extent)) * s
+        (sx, sy, z)
+    } else {
+        let inv_z = 1.0 / zmodel.geom.max_f32(z, 0.05)
+        let fov_scale = 1.45
+        let sx = (x * inv_z * fov_scale + 0.5) * s
+        let sy = (0.5 - y * inv_z * fov_scale) * s
+        (sx, sy, z)
+    }
+}
+
+priv fn shade_pixel(
+    mode: SheetMode,
+    n: math.Vec3,
+    uv: math.Vec2,
+    mat: ModelMaterial,
+    albedo_tex: Option<zmodel.tex.RgbaTex>,
+    orm_tex: Option<zmodel.tex.RgbaTex>,
+    height_tex: Option<zmodel.tex.RgbaTex>,
+) -> [u8; 3] {
+    match mode {
+        SheetMode.Normals => [
+            zmodel.tex.f32_to_u8(n.x * 0.5 + 0.5),
+            zmodel.tex.f32_to_u8(n.y * 0.5 + 0.5),
+            zmodel.tex.f32_to_u8(n.z * 0.5 + 0.5),
+        ],
+        SheetMode.UvChecker => {
+            let iu = std.f32.floor(uv.x * 8.0).to_i32()
+            let iv = std.f32.floor(uv.y * 8.0).to_i32()
+            let even = ((iu + iv) & 1) == 0
+            let r = zmodel.tex.f32_to_u8(zmodel.geom.clamp_f32(uv.x, 0.0, 1.0) * (if even { 0.9 } else { 0.45 }) + 0.1)
+            let g = zmodel.tex.f32_to_u8(zmodel.geom.clamp_f32(uv.y, 0.0, 1.0) * (if even { 0.9 } else { 0.45 }) + 0.1)
+            let b: u8 = if even { 220 } else { 85 }
+            [r, g, b]
+        }
+        SheetMode.Wireframe => [235, 237, 240],
+        SheetMode.Roughness => {
+            let rv = if orm_tex is .Some(t) {
+                zmodel.tex.tex_sample_bilinear(t, uv, false)[1] * mat.roughness
+            } else {
+                mat.roughness
+            }
+            let c = zmodel.tex.f32_to_u8(rv)
+            [c, c, c]
+        }
+        SheetMode.Height => {
+            let hv = if height_tex is .Some(t) {
+                zmodel.tex.tex_sample_bilinear(t, uv, false)[0]
+            } else {
+                0.5
+            }
+            let c = zmodel.tex.f32_to_u8(hv)
+            [c, c, c]
+        }
+        SheetMode.Clay | SheetMode.Color => {
+            // 3-point studio lighting (key, fill, rim)
+            let key_dir = zmodel.geom.v3(0.55, 0.72, -0.42).normalize_or_zero()
+            let fill_dir = zmodel.geom.v3(-0.65, 0.25, -0.71).normalize_or_zero()
+            let rim_dir = zmodel.geom.v3(0.1, 0.45, 0.88).normalize_or_zero()
+            let k = zmodel.geom.max_f32(n.dot(key_dir), 0.0) * 0.72
+            let fl = zmodel.geom.max_f32(n.dot(fill_dir), 0.0) * 0.28
+            let rm = zmodel.geom.max_f32(n.dot(rim_dir), 0.0) * 0.22
+            let lit = zmodel.geom.clamp_f32(0.18 + k + fl + rm, 0.0, 1.3)
+
+            let base = if mode == SheetMode.Color {
+                if albedo_tex is .Some(t) {
+                    let s = zmodel.tex.tex_sample_bilinear(t, uv, true)
+                    [mat.base_color[0] * s[0], mat.base_color[1] * s[1], mat.base_color[2] * s[2]]
+                } else {
+                    [mat.base_color[0], mat.base_color[1], mat.base_color[2]]
+                }
+            } else {
+                [0.64f32, 0.66f32, 0.70f32]
+            }
+
+            [
+                color.to_srgb_u8(zmodel.geom.clamp_f32(base[0] * lit, 0.0, 1.0)),
+                color.to_srgb_u8(zmodel.geom.clamp_f32(base[1] * lit, 0.0, 1.0)),
+                color.to_srgb_u8(zmodel.geom.clamp_f32(base[2] * lit, 0.0, 1.0)),
+            ]
+        }
+    }
+}
+
+priv fn draw_line_z(
+    mut img: zmodel.tex.RgbaTex,
+    zbuf: Vec<f32>,
+    ox: u32,
+    oy: u32,
+    tile: u32,
+    ax: f32,
+    ay: f32,
+    az: f32,
+    bx: f32,
+    by: f32,
+    bz: f32,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    let dx = bx - ax
+    let dy = by - ay
+    let steps_f = zmodel.geom.max_f32(std.f32.abs(dx), std.f32.abs(dy))
+    let steps = std.f32.ceil(steps_f).to_u32()
+    if steps == 0 || steps > tile * 4 {
+        return
+    }
+    let tu = tile.to_u64()
+    for i in 0..=steps {
+        let t = i.to_f32() / steps.to_f32()
+        let fx = ax + dx * t
+        let fy = ay + dy * t
+        let fz = az + (bz - az) * t
+        let ix = std.f32.round(fx).to_i64()
+        let iy = std.f32.round(fy).to_i64()
+        if ix >= 0 && ix < tile.to_i64() && iy >= 0 && iy < tile.to_i64() {
+            let zidx = iy.to_u64() * tu + ix.to_u64()
+            if fz <= zbuf[zidx] + 0.03 {
+                zmodel.tex.tex_set_px(mut img, ox + ix.to_u32(), oy + iy.to_u32(), r, g, b, 255)
+            }
+        }
+    }
+}
+
+/// Renders a multi-view CPU contact sheet PNG of a `ModelDocument`.
+pub fn render_sheet_rgba(doc: ModelDocument, opts: SheetOpts) -> zmodel.tex.RgbaTex fails { zmodel.geom.ModelError } {
+    let mesh = doc_combined_mesh(doc)?
+    let tile = if opts.tile_size < 64 { 64 } else { opts.tile_size }
+    let views: Vec<str> = if opts.views.is_empty() { ["front", "side", "top", "persp"] } else { opts.views.clone() }
+    let nv = views.len()
+    let cols: u32 = if nv == 1 { 1 } else if nv <= 4 { 2 } else { 3 }
+    let rows: u32 = ((nv.to_u32() + cols - 1) / cols)
+
+    let out_w = cols * tile
+    let out_h = rows * tile
+    let bg: [u8; 3] = if opts.mode == SheetMode.Wireframe { [245, 246, 248] } else { [36, 40, 48] }
+    let out = zmodel.tex.tex_solid(out_w, out_h, bg[0], bg[1], bg[2], 255)
+    if mesh.faces.is_empty() {
+        return out
+    }
+
+    // Decode embedded textures once for Color/Roughness/Height shading
+    let decoded: Vec<Option<zmodel.tex.RgbaTex>> = []
+    for i in 0..doc.textures.len() {
+        let t = doc.textures[i]
+        if !t.png_bytes.is_empty() {
+            let dec: Option<zmodel.tex.RgbaTex> = try zmodel.tex.tex_decode_png(t.png_bytes.view_of())
+            decoded.push(move dec)
+        } else {
+            decoded.push(.None)
+        }
+    }
+
+    let bb = zmodel.geom.bmesh_bounds(mesh)
+    let vnorms = zmodel.geom.bmesh_vert_normals(mesh)
+
+    for vi in 0..nv {
+        let col = vi.to_u32() % cols
+        let row = vi.to_u32() / cols
+        let ox = col * tile
+        let oy = row * tile
+        let cam = make_camera(views[vi], bb)
+        let zbuf = Vec.filled(tile.to_u64() * tile.to_u64(), 1.0e30f32)
+        let tu = tile.to_u64()
+
+        // Project all vertices once per view
+        let proj: Vec<(f32, f32, f32)> = []
+        for k in 0..mesh.verts.len() {
+            proj.push(project_point(cam, mesh.verts[k].pos, tile))
+        }
+
+        // Rasterize triangles with z-buffer
+        for fi in 0..mesh.faces.len() {
+            let f = mesh.faces[fi]
+            let fnrm = zmodel.geom.bmesh_face_normal(mesh, fi.to_u32())
+            let mat_idx = if f.material.to_u64() < doc.materials.len() { f.material.to_u64() } else { 0 }
+            let mat = doc.materials[mat_idx]
+
+            let alb_tex: Option<zmodel.tex.RgbaTex> = if mat.albedo_texture is .Some(ti) && ti.to_u64() < decoded.len() {
+                decoded[ti.to_u64()].clone()
+            } else { .None }
+            let orm_tex: Option<zmodel.tex.RgbaTex> = if mat.metallic_roughness_texture is .Some(ti) && ti.to_u64() < decoded.len() {
+                decoded[ti.to_u64()].clone()
+            } else { .None }
+            let hgt_tex: Option<zmodel.tex.RgbaTex> = if mat.height_texture is .Some(ti) && ti.to_u64() < decoded.len() {
+                decoded[ti.to_u64()].clone()
+            } else { .None }
+
+            let tris = zmodel.geom.triangulate_face_corners(mesh, fi.to_u32())
+            for ti in 0..tris.len() {
+                let (i0, i1, i2) = tris[ti]
+                let v0 = f.verts[i0].to_u64()
+                let v1 = f.verts[i1].to_u64()
+                let v2_i = f.verts[i2].to_u64()
+                let (x0, y0, z0) = proj[v0]
+                let (x1, y1, z1) = proj[v1]
+                let (x2, y2, z2) = proj[v2_i]
+
+                let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+                if std.f32.abs(denom) < 1.0e-5 {
+                    continue
+                }
+                let inv_d = 1.0 / denom
+
+                let min_x = std.f32.floor(zmodel.geom.max_f32(zmodel.geom.min_f32(x0, zmodel.geom.min_f32(x1, x2)), 0.0)).to_u32()
+                let max_x = std.f32.ceil(zmodel.geom.min_f32(zmodel.geom.max_f32(x0, zmodel.geom.max_f32(x1, x2)), tile.to_f32())).to_u32()
+                let min_y = std.f32.floor(zmodel.geom.max_f32(zmodel.geom.min_f32(y0, zmodel.geom.min_f32(y1, y2)), 0.0)).to_u32()
+                let max_y = std.f32.ceil(zmodel.geom.min_f32(zmodel.geom.max_f32(y0, zmodel.geom.max_f32(y1, y2)), tile.to_f32())).to_u32()
+                let xe = if max_x > tile { tile } else { max_x }
+                let ye = if max_y > tile { tile } else { max_y }
+
+                let n0 = if f.smooth { vnorms[v0] } else { fnrm }
+                let n1 = if f.smooth { vnorms[v1] } else { fnrm }
+                let n2 = if f.smooth { vnorms[v2_i] } else { fnrm }
+                let uv0 = f.loops[i0].uv
+                let uv1 = f.loops[i1].uv
+                let uv2 = f.loops[i2].uv
+
+                for py in min_y..ye {
+                    let fy = py.to_f32() + 0.5
+                    for px in min_x..xe {
+                        let fx = px.to_f32() + 0.5
+                        let w0 = ((y1 - y2) * (fx - x2) + (x2 - x1) * (fy - y2)) * inv_d
+                        let w1 = ((y2 - y0) * (fx - x2) + (x0 - x2) * (fy - y2)) * inv_d
+                        let w2 = 1.0 - w0 - w1
+                        if w0 < -1.0e-4 || w1 < -1.0e-4 || w2 < -1.0e-4 {
+                            continue
+                        }
+                        let z = z0 * w0 + z1 * w1 + z2 * w2
+                        let zidx = py.to_u64() * tu + px.to_u64()
+                        if z < zbuf[zidx] {
+                            zbuf[zidx] = z
+                            let n = n0.scale(w0).add(n1.scale(w1)).add(n2.scale(w2)).normalize_or_zero()
+                            let uv = uv0.scale(w0).add(uv1.scale(w1)).add(uv2.scale(w2))
+                            let rgb = shade_pixel(opts.mode, n, uv, mat, alb_tex, orm_tex, hgt_tex)
+                            zmodel.tex.tex_set_px(mut out, ox + px, oy + py, rgb[0], rgb[1], rgb[2], 255)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Clean polygonal wireframe overlay (BMesh edges only — no triangulation diagonals)
+        if opts.wireframe || opts.mode == SheetMode.Wireframe {
+            let wc: [u8; 3] = if opts.mode == SheetMode.Wireframe { [25, 28, 35] } else { [20, 22, 26] }
+            for ei in 0..mesh.edges.len() {
+                let e = mesh.edges[ei]
+                let (ax, ay, az) = proj[e.v0.to_u64()]
+                let (bx, by, bz) = proj[e.v1.to_u64()]
+                draw_line_z(mut out, zbuf, ox, oy, tile, ax, ay, az, bx, by, bz, wc[0], wc[1], wc[2])
+            }
+        }
+
+        // Subtle tile border
+        for x in 0..tile {
+            zmodel.tex.tex_set_px(mut out, ox + x, oy, 64, 68, 78, 255)
+        }
+        for y in 0..tile {
+            zmodel.tex.tex_set_px(mut out, ox, oy + y, 64, 68, 78, 255)
+        }
+    }
+
+    out
+}
+
+pub fn render_sheet_png_file(doc: ModelDocument, opts: SheetOpts, path: str) needs { std.sys.Fs } fails { zmodel.geom.ModelError } {
+    let img = render_sheet_rgba(doc, opts)?
+    let png = zmodel.tex.tex_encode_png(img)?
+    std.sys.Fs.write(path, png) catch {
+        _ => fail zmodel.geom.err_io("failed to write sheet PNG: $path"),
+    }
+}

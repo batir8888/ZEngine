@@ -1,0 +1,200 @@
+namespace zmodel
+
+test "cube primitive topology and check" {
+    let m = zmodel.geom.prim_cube(math.Vec3.ONE, math.Vec3.ZERO, 1)
+    let sum = zmodel.geom.bmesh_describe(m)
+    assert sum.verts == 8
+    assert sum.faces == 6
+    assert sum.quads == 6
+    assert sum.estimated_tris == 12
+    assert sum.boundary_edges == 0
+    assert sum.non_manifold_edges == 0
+
+    let rep = check_mesh(m, CheckOpts {})
+    assert rep.passed
+}
+
+test "polygonal ops extrude inset subdivide mirror solidify" {
+    let m = zmodel.geom.prim_cube(math.Vec3.ONE, math.Vec3.ZERO, 1)
+    let top = zmodel.geom.select_faces(m, zmodel.geom.FaceQuery { facing: .Some("+Y") })?
+    assert top.len() == 1
+
+    zmodel.geom.op_inset(mut m, top, 0.25, 0.0, .Some("inner"), .Some("rim"))?
+    let inner = zmodel.geom.select_faces(m, zmodel.geom.FaceQuery { tag: .Some("inner") })?
+    assert inner.len() == 1
+    zmodel.geom.op_extrude(mut m, inner, 0.5, .None, 0.8, .Some("top"), .Some("sides"))?
+
+    let sub = zmodel.geom.op_subdivide(m, 1)?
+    let ssum = zmodel.geom.bmesh_describe(sub)
+    assert ssum.quads == ssum.faces
+    assert ssum.boundary_edges == 0
+
+    let plane = zmodel.geom.prim_plane(1.0, 1.0, 2, 2, math.Vec3.ZERO)
+    let solid = zmodel.geom.op_solidify(plane, 0.1, 0.0)?
+    let sol_rep = check_mesh(solid, CheckOpts {})
+    assert sol_rep.passed
+}
+
+test "uv unwrap box and lscm" {
+    let m = zmodel.geom.prim_quadsphere(0.5, 1, math.Vec3.ZERO)
+    let rep_box = zmodel.geom.uv_unwrap(mut m, zmodel.geom.UnwrapMethod.Box, 4, 256)?
+    assert rep_box.out_of_bounds_faces == 0
+    assert rep_box.zero_area_faces == 0
+    assert rep_box.coverage > 0.05
+
+    let m2 = zmodel.geom.prim_cube(math.Vec3.ONE, math.Vec3.ZERO, 1)
+    let rep_lscm = zmodel.geom.uv_unwrap(mut m2, zmodel.geom.UnwrapMethod.Lscm, 4, 256)?
+    assert rep_lscm.out_of_bounds_faces == 0
+    assert rep_lscm.islands >= 1
+}
+
+test "procedural textures photo normal projection paint and material stack" {
+    let proc_out = zmodel.tex.generate_proc_tex(zmodel.tex.ProcTexOpts {
+        name: "brick_wall",
+        width: 32,
+        height: 32,
+        meters_per_tile: 1.0,
+        pattern: zmodel.tex.ProcPattern.Brick {
+            rows: 4,
+            cols: 2,
+            mortar_width: 0.08,
+            color_brick: [0.58, 0.24, 0.17],
+            color_mortar: [0.68, 0.66, 0.62],
+            variation: 0.15,
+            seed: 42,
+        },
+        generate_normal: true,
+        normal_strength: 2.0,
+    })?
+    assert proc_out.albedo.width == 32
+    assert proc_out.normal is .Some(_)
+
+    let (pn, pn_rep) = zmodel.tex.reconstruct_normal_1to1(proc_out.albedo.clone(), zmodel.tex.PhotoNormalOpts {})
+    assert pn.width == 32
+    assert pn_rep.mean_slope > 0.0
+
+    let cube = zmodel.geom.prim_cube(math.Vec3.ONE, math.Vec3.ZERO, 1)
+    let _ = zmodel.geom.uv_unwrap(mut cube, zmodel.geom.UnwrapMethod.Box, 2, 32)?
+    let proj = zmodel.tex.project_texture_to_uv(
+        cube.clone(),
+        proc_out.albedo.clone(),
+        zmodel.tex.ProjectionMode.Triplanar,
+        1.0,
+        4.0,
+        32,
+        32,
+        2,
+        true,
+    )
+    assert proj.width == 32
+
+    let stack = zmodel.tex.MaterialStack {
+        size: 32,
+        padding: 2,
+        layers: [
+            zmodel.tex.MaterialLayer {
+                name: "Base",
+                kind: zmodel.tex.MaterialLayerKind.Fill {
+                    albedo: .Some([0.3, 0.4, 0.5]),
+                    roughness: .Some(0.6),
+                    metallic: .Some(0.1),
+                    height: .Some(0.5),
+                    emissive: .None,
+                },
+            },
+            zmodel.tex.MaterialLayer {
+                name: "Dirt",
+                opacity: 0.8,
+                blend: zmodel.tex.BlendMode.Multiply,
+                mask: .Some(zmodel.tex.LayerMaskKind.Noise {
+                    frequency: 4,
+                    octaves: 3,
+                    seed: 7,
+                    threshold: 0.5,
+                    contrast: 2.0,
+                }),
+                kind: zmodel.tex.MaterialLayerKind.Procedural {
+                    pattern: zmodel.tex.ProcPattern.FbmNoise {
+                        frequency: 4,
+                        octaves: 3,
+                        seed: 9,
+                        color_a: [0.2, 0.15, 0.1],
+                        color_b: [0.5, 0.4, 0.3],
+                    },
+                    meters_per_tile: 1.0,
+                    roughness: .Some(0.9),
+                    metallic: .None,
+                    height_scale: 0.8,
+                },
+            },
+            zmodel.tex.MaterialLayer {
+                name: "Stripe",
+                kind: zmodel.tex.MaterialLayerKind.Paint {
+                    strokes: [
+                        zmodel.tex.PaintStroke {
+                            uv_points: [zmodel.geom.v2(0.1, 0.5), zmodel.geom.v2(0.9, 0.5)],
+                            radius: 0.15,
+                            color: [0.9, 0.2, 0.1, 1.0],
+                        },
+                    ],
+                    roughness: .Some(0.3),
+                    metallic: .None,
+                },
+            },
+        ],
+    }
+    let flat = zmodel.tex.flatten_material_stack(stack, cube)?
+    assert flat.albedo.width == 32
+    assert flat.normal.width == 32
+    assert flat.metallic_roughness.width == 32
+}
+
+test "bake normal and ao on quadsphere" {
+    let low = zmodel.geom.prim_cube(math.Vec3.ONE, math.Vec3.ZERO, 1)
+    let _ = zmodel.geom.uv_unwrap(mut low, zmodel.geom.UnwrapMethod.Box, 2, 32)?
+    let high = zmodel.geom.prim_quadsphere(0.65, 2, math.Vec3.ZERO)
+    let (maps, rep) = zmodel.tex.bake_maps(
+        low,
+        high,
+        [zmodel.tex.BakeMapKind.Normal, zmodel.tex.BakeMapKind.AmbientOcclusion, zmodel.tex.BakeMapKind.Curvature],
+        zmodel.tex.BakeOpts { width: 32, height: 32, ao_samples: 8, padding_px: 2 },
+    )?
+    assert maps.len() == 3
+    assert rep.texels_baked > 100
+    assert rep.ray_hits + rep.fallback_hits > 0
+}
+
+test "recipe build document roundtrip glb roundtrip and sheet render" {
+    let recipe = "{\"name\":\"TestCrate\",\"steps\":[{\"op\":\"new_part\",\"name\":\"Body\",\"primitive\":{\"kind\":\"cube\",\"size\":[1.0,1.0,1.0]}},{\"op\":\"inset\",\"faces\":{\"facing\":\"+Y\"},\"thickness\":0.2,\"tag_inner\":\"top_in\"},{\"op\":\"extrude\",\"faces\":{\"tag\":\"top_in\"},\"distance\":0.25},{\"op\":\"uv_unwrap\",\"method\":\"box\",\"atlas_size\":64,\"margin_px\":2},{\"op\":\"proc_tex\",\"name\":\"wood\",\"width\":32,\"height\":32,\"generate_normal\":true,\"pattern\":{\"kind\":\"wood\",\"rings\":6.0}},{\"op\":\"paint\",\"size\":32,\"uv_points\":[[0.2,0.2],[0.8,0.8]],\"radius\":0.12,\"color\":[0.9,0.2,0.1,1.0]}]}"
+
+    let val = validate_recipe_json(recipe)
+    assert val.passed
+    assert val.step_count == 6
+
+    let doc = build_recipe_json(recipe)?
+    assert doc.parts.len() == 1
+    assert doc.textures.len() >= 2
+
+    // .zmodel JSON round-trip
+    let json = doc_to_json(doc)
+    let doc2 = doc_from_json(json)?
+    assert doc2.name == "TestCrate"
+    assert doc2.parts.len() == 1
+    assert doc2.textures.len() == doc.textures.len()
+
+    // GLB binary round-trip
+    let glb_bytes = export_glb_bytes(doc2)?
+    assert glb_bytes.len() > 100
+    let imported = import_glb_bytes(glb_bytes.view_of(), "Reimported")?
+    assert imported.parts.len() == 1
+    assert imported.textures.len() == doc2.textures.len()
+    let imp_sum = zmodel.geom.bmesh_describe(imported.parts[0].mesh)
+    assert imp_sum.faces > 0
+
+    // Contact sheet CPU render -> PNG encode
+    let sheet = render_sheet_rgba(doc2, SheetOpts { tile_size: 64, mode: SheetMode.Color, wireframe: true })?
+    assert sheet.width == 128
+    assert sheet.height == 128
+    let png = zmodel.tex.tex_encode_png(sheet)?
+    assert png.len() > 100
+}
