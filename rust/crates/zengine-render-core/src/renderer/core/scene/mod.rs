@@ -831,6 +831,7 @@ impl<B: RenderBackend> State<B> {
             lines,
             sprites,
             effects,
+            gpu_particles,
             worlds,
             shaders,
             shader_errors,
@@ -1125,6 +1126,7 @@ impl<B: RenderBackend> State<B> {
             sprites,
             &mut pass.tilemap_gpu,
             effects,
+            gpu_particles,
             &mut pass.lights_2d_tex,
             &mut pass.rc2d,
             (rt.width, rt.height),
@@ -1467,7 +1469,8 @@ impl<B: RenderBackend> State<B> {
         let need_opaque_color = !crate::program::no_compute()
             && transparent.iter().any(|it| it.shader.as_ref().is_some_and(|s| s.reads_scene_color));
         let need_opaque_depth = !crate::program::no_compute()
-            && transparent.iter().any(|it| it.shader.as_ref().is_some_and(|s| s.reads_scene_depth));
+            && (transparent.iter().any(|it| it.shader.as_ref().is_some_and(|s| s.reads_scene_depth))
+                || prepared_overlays.gpu_particle_runs.iter().any(|r| r.soft_particles));
         if need_opaque_color {
             let need_col = pass
                 .opaque_color_copy
@@ -1671,6 +1674,7 @@ impl<B: RenderBackend> State<B> {
                 gi_on,
                 &sprites.verts,
                 &overlay_scratch.particle_instances,
+                pass.opaque_depth_copy.as_ref().map(|(_, _, v)| v),
                 &prepared_overlays,
                 capture,
                 stats,
@@ -1871,11 +1875,30 @@ impl<B: RenderBackend> State<B> {
                     timers,
                 )?;
                 timers.end(&mut list, sl_span);
+                let vol = if shaded {
+                    p.volumetric_lighting(
+                        &mut list,
+                        device,
+                        db,
+                        textures,
+                        rt,
+                        vp,
+                        &f,
+                        pass.light_rows.rows.as_slice(),
+                        &scene_views,
+                        &custom_samplers,
+                        lit.as_deref().unwrap_or(hdr),
+                        timers,
+                    )?
+                } else {
+                    rt.volumetric = None;
+                    None
+                };
                 let tr_span = timers.begin(&mut list, "GPU.Post.TemporalResolve");
                 let output = history.resolve(
                     &mut list,
                     programs,
-                    lit.as_deref().unwrap_or(hdr),
+                    vol.as_deref().or(lit.as_deref()).unwrap_or(hdr),
                     hdr,
                     &depth_sampled,
                     &original_proj,
@@ -1950,8 +1973,36 @@ impl<B: RenderBackend> State<B> {
                     timers,
                 )?;
                 timers.end(&mut list, sl_span);
+                let vol = if shaded {
+                    p.volumetric_lighting(
+                        &mut list,
+                        device,
+                        db,
+                        textures,
+                        rt,
+                        vp,
+                        &f,
+                        pass.light_rows.rows.as_slice(),
+                        &scene_views,
+                        &custom_samplers,
+                        lit.as_deref().unwrap_or(hdr),
+                        timers,
+                    )?
+                } else {
+                    rt.volumetric = None;
+                    None
+                };
                 let fx_span = timers.begin(&mut list, "GPU.Post.Effects");
-                p.run(&mut list, device, pipelines, vp, rt, lit.as_deref().unwrap_or(hdr), spatial_aa, direct_aa_src)?;
+                p.run(
+                    &mut list,
+                    device,
+                    pipelines,
+                    vp,
+                    rt,
+                    vol.as_deref().or(lit.as_deref()).unwrap_or(hdr),
+                    spatial_aa,
+                    direct_aa_src,
+                )?;
                 aa_src_ready = direct_aa_src;
                 timers.end(&mut list, fx_span);
             }

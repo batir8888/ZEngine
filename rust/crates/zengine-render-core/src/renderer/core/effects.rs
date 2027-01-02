@@ -307,12 +307,29 @@ pub(super) fn sort_runs<B: RenderBackend>(list: &mut B::CommandList, runs: &[Eff
 }
 
 impl<B: RenderBackend> State<B> {
-    /// Advances every enabled VisualEffect of `scene` to `time` (seconds): events, spawning and the update kernel.
-    /// Called once per frame before the views are drawn (each view only draws the particles).
+    /// Advances every enabled VisualEffect and GPU ParticleSystem of `scene` to `time` (seconds): events, spawning
+    /// and the update/compaction compute kernels. Called once per frame before views are drawn.
     pub fn update_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) {
         if let Err(e) = self.simulate_effects(db, scene, time) {
             self.failed("visual effects", &e);
         }
+        let depth = self.effects.depth.clone();
+        if let Err(e) = self.gpu_particles.simulate(
+            &self.device,
+            db,
+            &mut self.textures,
+            scene,
+            time,
+            depth.as_ref(),
+            &mut self.pending_upload,
+        ) {
+            self.failed("gpu particles", &e);
+        }
+    }
+
+    /// Alive particles of a GPU-simulated `ParticleSystem` component (4-byte GPU readback of `indirect[1]`).
+    pub fn gpu_particle_alive_count(&mut self, component: ObjectId) -> Option<u32> {
+        self.gpu_particles.alive_count(&self.device, &mut self.pending_upload, component)
     }
 
     fn simulate_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) -> Result<(), String> {

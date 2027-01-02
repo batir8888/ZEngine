@@ -357,7 +357,7 @@ pub fn apply_global_values(s: &ShaderAsset, globals: &crate::shader::ShaderGloba
     for (name, value) in &globals.values {
         let Some(slot) = s.property_slot(name) else { continue };
         let prop = &s.properties[slot];
-        if prop.prop_type == PropertyType::Texture && *name == prop.name {
+        if prop.prop_type.is_texture() && *name == prop.name {
             continue;
         }
         let mut row = [value.x, value.y, value.z, value.w].map(|x| if x.is_finite() { x } else { 0.0 });
@@ -378,14 +378,14 @@ pub fn property_values(s: &ShaderAsset, mat: &Material, block: Option<&Json>) ->
         if p.prop_type == PropertyType::Int {
             cb[i * 4] = f32::from_bits((p.value[0] as i32) as u32);
         }
-        if p.prop_type == PropertyType::Texture {
+        if p.prop_type.is_texture() {
             textures.push(format!("default:{}", p.texture));
         }
     }
     let apply = |cb: &mut [f32], textures: &mut [String], name: &str, v: &Json| {
         let Some(slot) = s.property_slot(name) else { return };
         let prop = &s.properties[slot];
-        if prop.prop_type == PropertyType::Texture && name == prop.name {
+        if prop.prop_type.is_texture() && name == prop.name {
             if let (Some(t), Some(ti)) = (v.as_str(), s.texture_index(name)) {
                 textures[ti] = t.to_owned();
             }

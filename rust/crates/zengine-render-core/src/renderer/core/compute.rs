@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::compute::{Dispatch, KERNEL_DEFINES, Kernel};
-use crate::dxc::{CB_BASE, MAX_CB_SLOTS, SRV_BASE, Stage, UAV_BASE};
+use crate::dxc::{CB_BASE, MAX_CB_SLOTS, SAMPLER_BASE, SRV_BASE, Stage, UAV_BASE};
 use crate::rhi::{BufferRange, BufferUsage};
 
 /// A kernel's pipeline, and the buffers it reads or writes as raw bytes (`ByteAddressBuffer`): their views are raw,
@@ -57,14 +57,15 @@ fn build_kernel<B: RenderBackend>(
     };
     let (dxil, listing) = compiled.map_err(|e| format!("{path}: {e}"))?;
     let reflection = crate::dxil_reflect::reflect(&listing).map_err(|e| format!("{path}: kernel {name}: {e}"))?;
-    // Kernels bind constants and buffers only, in the registers of the root signature.
+    // Kernels bind constants, buffers, read-only textures, samplers, and acceleration structures.
     for (binding, rname, kind) in &reflection.resources {
         let (base, slots, class) = match kind {
             BindKind::Uniform { .. } => (CB_BASE, MAX_CB_SLOTS, 'b'),
             BindKind::Storage { read_only: true } => (SRV_BASE, B::SRV_SLOTS, 't'),
             BindKind::Storage { read_only: false } => (UAV_BASE, B::UAV_SLOTS, 'u'),
+            BindKind::Texture { .. } => (SRV_BASE, B::SRV_SLOTS, 't'),
+            BindKind::Sampler { .. } => (SAMPLER_BASE, 16, 's'),
             BindKind::AccelerationStructure => (SRV_BASE, B::SRV_SLOTS, 't'),
-            _ => return Err(format!("{path}: kernel {name}: '{rname}' is not a buffer")),
         };
         if !(base..base + slots).contains(binding) {
             return Err(format!("{path}: kernel {name}: '{rname}' is not in {class}0..{class}{}", slots - 1));
@@ -75,11 +76,13 @@ fn build_kernel<B: RenderBackend>(
     Ok(Kernel::from_reflection(name, OwnKernel { pipeline, raw }, &reflection))
 }
 
-/// Records `d` onto `list` with `groups` thread groups; `tlas`: its acceleration structures by binding.
+/// Records `d` onto `list` with `groups` thread groups; `tlas` and `tex_views` hold resolved bindings.
 pub(super) fn record_dispatch<B: RenderBackend>(
     list: &mut B::CommandList,
     d: &Dispatch<'_, OwnKernel<B>, B::Buffer>,
     tlas: &[(u32, Arc<B::AccelStructure>)],
+    tex_views: &[(u32, Arc<B::View>)],
+    sampler: Option<B::Sampler>,
     groups: [u32; 3],
 ) -> Result<(), String> {
     list.set_pipeline(&d.pipeline.pipeline);
@@ -98,6 +101,13 @@ pub(super) fn record_dispatch<B: RenderBackend>(
         }
         binds[slot] = Bind::Buffer(&b.buffer, range);
     }
+    for (binding, v) in tex_views {
+        let slot = (binding - SRV_BASE) as usize;
+        if srvs.len() <= slot {
+            srvs.resize(slot + 1, Bind::None);
+        }
+        srvs[slot] = Bind::Texture(v);
+    }
     for (binding, t) in tlas {
         let slot = (binding - SRV_BASE) as usize;
         if srvs.len() <= slot {
@@ -111,26 +121,80 @@ pub(super) fn record_dispatch<B: RenderBackend>(
     if !uavs.is_empty() {
         list.set_storage(&uavs)?;
     }
+    if let Some(sam) = sampler
+        && !d.samplers.is_empty()
+    {
+        let max_slot = d.samplers.iter().map(|b| (b.saturating_sub(SAMPLER_BASE)) as usize).max().unwrap_or(0);
+        let sams = vec![sam; (max_slot + 1).min(16)];
+        list.set_samplers(&sams)?;
+    }
     let [x, y, z] = groups;
     list.dispatch(x.max(1), y.max(1), z.max(1));
     Ok(())
 }
 
-/// Records `d` with `groups` thread groups and submits it; `tlas`: its acceleration structures by binding.
-fn run<B: RenderBackend>(
+/// Resolves bound read-only textures of `d` into backend views, uploading any new ones into `textures`.
+fn resolve_textures<B: RenderBackend>(
     device: &B::Device,
+    db: &mut AssetDatabase,
+    textures: &mut Textures<B>,
     d: &Dispatch<'_, OwnKernel<B>, B::Buffer>,
-    tlas: &[(u32, Arc<B::AccelStructure>)],
-    groups: [u32; 3],
-) -> Result<(), String> {
-    let mut list = device.command_list()?;
-    record_dispatch::<B>(&mut list, d, tlas, groups)?;
-    device.submit(list).map(|_| ())
+) -> Option<Vec<(u32, Arc<B::View>)>> {
+    let mut out = Vec::with_capacity(d.textures.len());
+    for &(binding, name, is_3d, tex_ref) in &d.textures {
+        let Some(tex) = db.load_texture(tex_ref) else {
+            log_error!("Compute kernel {}: texture '{tex_ref}' for '{name}' could not be loaded", d.kernel);
+            return None;
+        };
+        if tex.is_volume() != is_3d {
+            log_error!(
+                "Compute kernel {}: texture '{name}' expects {}D texture, got {}D",
+                d.kernel,
+                if is_3d { 3 } else { 2 },
+                if tex.is_volume() { 3 } else { 2 }
+            );
+            return None;
+        }
+        let Ok(Some((srgb, linear))) = upload::<B>(device, textures, &tex) else {
+            log_error!("Compute kernel {}: failed to upload texture '{name}'", d.kernel);
+            return None;
+        };
+        let v = if tex.srgb { srgb } else { linear };
+        let Some(own) = v.as_own::<B>().cloned() else {
+            log_error!("Compute kernel {}: texture '{name}' belongs to another backend", d.kernel);
+            return None;
+        };
+        out.push((binding, own));
+    }
+    Some(out)
 }
 
-/// Resolves and compiles (if needed) a compute dispatch and its bound acceleration structures.
-pub(super) type PreparedDispatch<'a, B> =
-    (Dispatch<'a, OwnKernel<B>, <B as RenderBackend>::Buffer>, Vec<(u32, Arc<<B as RenderBackend>::AccelStructure>)>);
+/// Records `d` with `groups` thread groups and submits it; `tlas` and `tex_views` hold resolved bindings.
+fn run<B: RenderBackend>(
+    device: &B::Device,
+    textures: &mut Textures<B>,
+    d: &Dispatch<'_, OwnKernel<B>, B::Buffer>,
+    tlas: &[(u32, Arc<B::AccelStructure>)],
+    tex_views: &[(u32, Arc<B::View>)],
+    groups: [u32; 3],
+) -> Result<(), String> {
+    let sampler = (!d.samplers.is_empty())
+        .then(|| device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp)))
+        .transpose()?;
+    let mut list = device.command_list()?;
+    record_dispatch::<B>(&mut list, d, tlas, tex_views, sampler, groups)?;
+    match textures.take_pending() {
+        Some(upload_list) => device.submit_many(vec![upload_list, list]).map(|_| ()),
+        None => device.submit(list).map(|_| ()),
+    }
+}
+
+/// Resolves and compiles (if needed) a compute dispatch and its bound acceleration structures and textures.
+pub(super) type PreparedDispatch<'a, B> = (
+    Dispatch<'a, OwnKernel<B>, <B as RenderBackend>::Buffer>,
+    Vec<(u32, Arc<<B as RenderBackend>::AccelStructure>)>,
+    Vec<(u32, Arc<<B as RenderBackend>::View>)>,
+);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_dispatch<'a, B: RenderBackend>(
@@ -138,6 +202,7 @@ pub(super) fn prepare_dispatch<'a, B: RenderBackend>(
     shaders: &mut ShaderLibrary,
     shader_errors: &mut HashMap<String, String>,
     db: &mut AssetDatabase,
+    textures: &mut Textures<B>,
     compute: &'a mut OwnCompute<B>,
     rtas: &super::raytracing::OwnRtas<B>,
     shader_ref: &str,
@@ -154,7 +219,8 @@ pub(super) fn prepare_dispatch<'a, B: RenderBackend>(
         };
         tlas.push((binding, t));
     }
-    Some((d, tlas))
+    let tex_views = resolve_textures::<B>(device, db, textures, &d)?;
+    Some((d, tlas, tex_views))
 }
 
 impl<B: RenderBackend> State<B> {
@@ -200,6 +266,19 @@ impl<B: RenderBackend> State<B> {
         }
     }
 
+    pub fn compute_set_texture(
+        &mut self,
+        db: &mut AssetDatabase,
+        shader_ref: &str,
+        kernel: i32,
+        name: &str,
+        texture_ref: &str,
+    ) {
+        if let Some(st) = self.compute_state(db, shader_ref) {
+            st.set_texture(kernel, name, texture_ref);
+        }
+    }
+
     pub fn compute_dispatch(
         &mut self,
         db: &mut AssetDatabase,
@@ -221,7 +300,10 @@ impl<B: RenderBackend> State<B> {
             };
             tlas.push((binding, t));
         }
-        match run::<B>(&self.device, &d, &tlas, [x, y, z]) {
+        let Some(tex_views) = resolve_textures::<B>(&self.device, db, &mut self.textures, &d) else {
+            return false;
+        };
+        match run::<B>(&self.device, &mut self.textures, &d, &tlas, &tex_views, [x, y, z]) {
             Ok(()) => true,
             Err(e) => {
                 log_error!("Compute kernel {}: {e}", d.kernel);

@@ -33,6 +33,7 @@ pub use capture::FrameEvent;
 pub use gpu::GraphicsApi;
 pub use pipeline::{
     GeometryMode, LOCAL_SHADOW_RESOLUTIONS, NearGi, PipelineRendererKind, ReflectionMode, RenderConfig,
-    RenderPipelineAsset, RendererFeature, RendererFeatureKind, SHADOW_RESOLUTIONS, ShadowMode, clamp_resolution,
+    RenderPipelineAsset, RendererFeature, RendererFeatureKind, SHADOW_RESOLUTIONS, ShadowMode, VolumetricQuality,
+    clamp_resolution,
 };
 pub use target::RenderTarget;

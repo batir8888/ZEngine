@@ -143,6 +143,7 @@ pub(super) struct PreparedOverlays<B: RenderBackend> {
     pub(super) lit_runs: Vec<LitRun<B>>,
     pub(super) sprite_runs: Vec<SpriteRun<B>>,
     pub(super) particle_runs: Vec<ParticleRun>,
+    pub(super) gpu_particle_runs: Vec<super::super::gpu_particles::GpuParticleRun<B>>,
     pub(super) effect_runs: Vec<super::super::effects::EffectRun<B>>,
 }
 
@@ -163,6 +164,7 @@ pub(super) fn prepare_overlays<B: RenderBackend>(
     sprites: &mut crate::renderer::sprite_quads::SpriteQuads,
     tilemap_gpu: &mut TilemapGpuCache<B>,
     effects: &mut super::super::effects::Effects<B>,
+    gpu_particles: &mut super::super::gpu_particles::GpuParticles<B>,
     lights_2d_tex: &mut Lights2dTextures,
     rc2d: &mut super::super::radiance_cascades::RadianceCascades2d<B>,
     target_size: (u32, u32),
@@ -402,6 +404,12 @@ pub(super) fn prepare_overlays<B: RenderBackend>(
             particle_runs.push((view, entry.blend == 1, first, count, event));
         }
     }
+    // GPU-simulated ParticleSystem components.
+    let gpu_particle_runs = if vp.particles {
+        gpu_particles.runs(device, db, world, vp, target_size, capturing, textures, sprite_hidden)?
+    } else {
+        Vec::new()
+    };
     // Visual effects (simulated by `update_effects`): what each draws with.
     let effect_runs = if vp.particles {
         let mesh_of = |l: &mut B::CommandList, m: &Arc<Mesh>| -> Result<Option<Arc<OwnMesh<B>>>, String> {
@@ -418,7 +426,7 @@ pub(super) fn prepare_overlays<B: RenderBackend>(
         Vec::new()
     };
     cpu_track("CPU.Particles", particles_start);
-    Ok(PreparedOverlays { lights_2d, lit_verts, lit_runs, sprite_runs, particle_runs, effect_runs })
+    Ok(PreparedOverlays { lights_2d, lit_verts, lit_runs, sprite_runs, particle_runs, gpu_particle_runs, effect_runs })
 }
 
 /// Records sprites/tilemaps, particle billboards, and visual effects into the active main pass.
@@ -439,6 +447,7 @@ pub(super) fn draw_overlays<B: RenderBackend>(
     gi_on: bool,
     sprites_verts: &[SpriteVertex],
     particle_instances: &[crate::cb::ParticleInstance],
+    opaque_depth: Option<&B::View>,
     overlays: &PreparedOverlays<B>,
     capture: &mut Capture,
     stats: &mut RendererStats,
@@ -611,6 +620,36 @@ pub(super) fn draw_overlays<B: RenderBackend>(
             list.draw_from(6, *count, 0, *first);
             stats.draw_calls += 1;
         }
+    }
+    // GPU-simulated ParticleSystem components: compacted alive billboards via GPU DrawIndexedIndirect.
+    for run in &overlays.gpu_particle_runs {
+        if let Some(e) = &run.event
+            && !capture.record(|| e.clone())
+        {
+            continue;
+        }
+        let mut key =
+            PipelineKey::with_id(run.programs.draw.id, VertexKind::None, Some(main_format), Some(DEPTH_FORMAT));
+        (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
+        key.cull = rhi::Cull::None;
+        key.depth_mode = DepthMode::Test;
+        key.blend = if run.additive { Blend::Additive } else { Blend::Alpha };
+        list.set_pipeline(pipelines.get(device, &run.programs.draw, &key)?);
+        list.set_constants(6, bytemuck::bytes_of(&run.cb))?;
+        let mut binds: [OwnBind<'_, B>; 9] = [Bind::None; 9];
+        binds[5] = Bind::Buffer(&run.buffer, super::super::gpu_particles::particle_range(run.capacity));
+        let tex_view =
+            run.texture.as_ref().map_or(Some(white), View::as_own::<B>).ok_or("a texture of another renderer")?;
+        binds[6] = Bind::Texture(tex_view);
+        binds[7] = Bind::Buffer(&run.alive, super::super::gpu_particles::alive_range(run.capacity));
+        let soft_depth =
+            if run.soft_particles { opaque_depth.unwrap_or(&run.fallback_depth) } else { &run.fallback_depth };
+        binds[8] = Bind::Texture(soft_depth);
+        list.set_resources(&binds)?;
+        list.set_samplers(&[clamped_sampler; 7])?;
+        list.set_index_buffer(&run.quad_ib, 0, true);
+        list.draw_indexed_indirect(&run.indirect, 0);
+        stats.draw_calls += 1;
     }
     // Visual effects, after the particle systems: compacted live quads or meshes drawn via GPU indirect args.
     for run in &overlays.effect_runs {

@@ -60,6 +60,21 @@ namespace ZEngine.Rendering
         public float lensDistortion { get => Native.GetFloat(id, "lensDistortion"); set => Native.SetFloat(id, "lensDistortion", value); }
         public float lensDistortionScale { get => Native.GetFloat(id, "lensDistortionScale", 1f); set => Native.SetFloat(id, "lensDistortionScale", value); }
         public float2 lensDistortionCenter { get => Native.GetVec2(id, "lensDistortionCenter"); set => Native.SetVec2(id, "lensDistortionCenter", value); }
+
+        public bool volumetricLighting { get => Native.GetBool(id, "volumetricLighting"); set => Native.SetBool(id, "volumetricLighting", value); }
+        public float volumetricDensity { get => Native.GetFloat(id, "volumetricDensity", 0.02f); set => Native.SetFloat(id, "volumetricDensity", value); }
+        public float volumetricScattering { get => Native.GetFloat(id, "volumetricScattering", 1f); set => Native.SetFloat(id, "volumetricScattering", value); }
+        public float volumetricAnisotropy { get => Native.GetFloat(id, "volumetricAnisotropy", 0.6f); set => Native.SetFloat(id, "volumetricAnisotropy", value); }
+        public float volumetricMaxDistance { get => Native.GetFloat(id, "volumetricMaxDistance", 100f); set => Native.SetFloat(id, "volumetricMaxDistance", value); }
+        public float volumetricHeightFalloff { get => Native.GetFloat(id, "volumetricHeightFalloff"); set => Native.SetFloat(id, "volumetricHeightFalloff", value); }
+        public float volumetricBaseHeight { get => Native.GetFloat(id, "volumetricBaseHeight"); set => Native.SetFloat(id, "volumetricBaseHeight", value); }
+        public Color volumetricColor { get => Native.GetColor(id, "volumetricColor"); set => Native.SetColor(id, "volumetricColor", value); }
+        public float volumetricAmbient { get => Native.GetFloat(id, "volumetricAmbient", 0.15f); set => Native.SetFloat(id, "volumetricAmbient", value); }
+        public float volumetricNoiseIntensity { get => Native.GetFloat(id, "volumetricNoiseIntensity"); set => Native.SetFloat(id, "volumetricNoiseIntensity", value); }
+        public float volumetricNoiseScale { get => Native.GetFloat(id, "volumetricNoiseScale", 0.08f); set => Native.SetFloat(id, "volumetricNoiseScale", value); }
+        public float3 volumetricNoiseSpeed { get => Native.GetVec3(id, "volumetricNoiseSpeed"); set => Native.SetVec3(id, "volumetricNoiseSpeed", value); }
+        public string volumetricNoiseTexture { get => Native.GetString(id, "volumetricNoiseTexture"); set => Native.SetString(id, "volumetricNoiseTexture", value ?? ""); }
+        public void SetVolumetricNoiseTexture(Texture3D? noise) => volumetricNoiseTexture = noise?.reference ?? "";
     }
 
     /// Camera-level post-processing component.
@@ -84,5 +99,6 @@ namespace ZEngine.Rendering
         public bool overrideScreenSpaceReflections { get => Native.GetBool(id, "overrideScreenSpaceReflections"); set => Native.SetBool(id, "overrideScreenSpaceReflections", value); }
         public bool overrideGlobalIllumination { get => Native.GetBool(id, "overrideGlobalIllumination"); set => Native.SetBool(id, "overrideGlobalIllumination", value); }
         public bool overrideLens { get => Native.GetBool(id, "overrideLens"); set => Native.SetBool(id, "overrideLens", value); }
+        public bool overrideVolumetricLighting { get => Native.GetBool(id, "overrideVolumetricLighting"); set => Native.SetBool(id, "overrideVolumetricLighting", value); }
     }
 }

@@ -69,6 +69,7 @@ namespace ZEngine
             {
                 RenderTexture rt => rt.reference,
                 Texture2D t2d => t2d.reference,
+                Texture3D t3d => t3d.reference,
                 _ => ""
             };
             SetGlobalTexture(name, texRef);
@@ -137,6 +138,17 @@ namespace ZEngine
         public void SetColor(string name, Color value) { _values[name] = new PropVal(value.r, value.g, value.b, value.a); _dirty = true; }
         // Texture asset reference ("builtin:<Name>" or a GUID).
         public void SetTexture(string name, string textureRef) { _values[name] = new PropVal(textureRef); _dirty = true; }
+        public void SetTexture(string name, Texture? texture)
+        {
+            string texRef = texture switch
+            {
+                RenderTexture rt => rt.reference,
+                Texture2D t2d => t2d.reference,
+                Texture3D t3d => t3d.reference,
+                _ => ""
+            };
+            SetTexture(name, texRef);
+        }
         public float GetFloat(string name) => _values.TryGetValue(name, out PropVal v) && v.Kind == PropKind.Float ? v.X : 0f;
         public float4 GetVector(string name) => _values.TryGetValue(name, out PropVal v) && v.Kind == PropKind.Vec4 ? new float4(v.X, v.Y, v.Z, v.W) : default;
         public Color GetColor(string name) => _values.TryGetValue(name, out PropVal v) && v.Kind == PropKind.Vec4 ? new Color(v.X, v.Y, v.Z, v.W) : default;
@@ -337,6 +349,29 @@ namespace ZEngine
         {
             int* a = stackalloc int[2] { kernel, buffer.handle };
             Call(3, name, a, 2);
+        }
+        // Binds a read-only Texture2D, Texture3D, or RenderTexture SRV to a compute kernel.
+        public void SetTexture(int kernel, string name, string textureRef)
+        {
+            if (Native.Api.ComputeCall == null) return;
+            byte[] tref = Encoding.UTF8.GetBytes(textureRef ?? "");
+            byte[] nm = Native.Utf8(name ?? "");
+            int* a = stackalloc int[1] { kernel };
+            fixed (byte* r = _ref)
+            fixed (byte* pName = nm)
+            fixed (byte* pRef = tref)
+                Native.Api.ComputeCall(22, r, pName, a, 1, null, 0, pRef, tref.Length, null);
+        }
+        public void SetTexture(int kernel, string name, Texture? texture)
+        {
+            string texRef = texture switch
+            {
+                RenderTexture rt => rt.reference,
+                Texture2D t2d => t2d.reference,
+                Texture3D t3d => t3d.reference,
+                _ => ""
+            };
+            SetTexture(kernel, name, texRef);
         }
         // A kernel's `RaytracingAccelerationStructure name` (ray queries).
         public void SetRayTracingAccelerationStructure(int kernel, string name, Rendering.RayTracingAccelerationStructure accelerationStructure)

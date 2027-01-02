@@ -93,6 +93,13 @@ pub enum PropertyType {
     Color,
     Vector,
     Texture,
+    Texture3D,
+}
+
+impl PropertyType {
+    pub fn is_texture(self) -> bool {
+        matches!(self, PropertyType::Texture | PropertyType::Texture3D)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -502,7 +509,7 @@ fn parse_property_line(t: &str) -> Option<(String, String, String, Option<(Strin
 
 fn parse_default(text: &str, p: &mut ShaderProperty) {
     let t = text.trim();
-    if p.prop_type == PropertyType::Texture {
+    if p.prop_type.is_texture() {
         if let Some(a) = t.find('"')
             && let Some(b) = t[a + 1..].find('"')
         {
@@ -744,6 +751,8 @@ impl Parser {
             PropertyType::Vector
         } else if ieq(&ty, "2D") || ieq(&ty, "Texture") {
             PropertyType::Texture
+        } else if ieq(&ty, "3D") || ieq(&ty, "Texture3D") {
+            PropertyType::Texture3D
         } else if ieq(&ty, "Range") {
             let (lo, hi) = range.unwrap_or_default();
             p.min = atof(&lo);
@@ -1042,7 +1051,7 @@ impl Parser {
             let stem = Path::new(&path).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
             s.name = if stem.is_empty() { path.clone() } else { stem };
         }
-        let tex_count = s.properties.iter().filter(|p| p.prop_type == PropertyType::Texture).count();
+        let tex_count = s.properties.iter().filter(|p| p.prop_type.is_texture()).count();
         let has_vt = s.properties.iter().any(|p| p.virtual_texture);
         let max_tex = if !s.grab_names().is_empty() {
             (GRAB_REGISTER - 4) as usize
@@ -1418,6 +1427,12 @@ impl ShaderAsset {
                     tex += &format!("SamplerState sampler{} : register(s{});\n", p.name, 4 + ti);
                     ti += 1;
                 }
+                PropertyType::Texture3D => {
+                    cb += &format!("    float4 {}_ST;\n", p.name);
+                    tex += &format!("Texture3D {} : register(t{});\n", p.name, 4 + ti);
+                    tex += &format!("SamplerState sampler{} : register(s{});\n", p.name, 4 + ti);
+                    ti += 1;
+                }
                 // The C++ header padded with `float3`; naga's uniform layout wants a vec3 16-byte aligned, so the
                 // same 12 bytes are `float` + `float2` here.
                 PropertyType::Int => {
@@ -1468,14 +1483,13 @@ impl ShaderAsset {
     /// float4 slot of a property (textures: their _ST).
     pub fn property_slot(&self, name: &str) -> Option<usize> {
         self.properties.iter().position(|p| {
-            p.name == name
-                || (p.prop_type == PropertyType::Texture && name.strip_suffix("_ST") == Some(p.name.as_str()))
+            p.name == name || (p.prop_type.is_texture() && name.strip_suffix("_ST") == Some(p.name.as_str()))
         })
     }
 
     /// 0-based texture slot (t4 + index).
     pub fn texture_index(&self, name: &str) -> Option<usize> {
-        self.properties.iter().filter(|p| p.prop_type == PropertyType::Texture).position(|p| p.name == name)
+        self.properties.iter().filter(|p| p.prop_type.is_texture()).position(|p| p.name == name)
     }
 
     /// Parses a .shader file. Errors are kept in `errors` (the asset is still returned).

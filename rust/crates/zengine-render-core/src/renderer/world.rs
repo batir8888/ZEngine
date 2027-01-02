@@ -138,6 +138,22 @@ pub(crate) struct WorldParticleSystem {
     pub particles: Vec<Particle>,
 }
 
+/// Extracted enabled GPU-simulated particle system drawn via compute compaction + indirect draw.
+pub(crate) struct WorldGpuParticleSystem {
+    pub cid: ObjectId,
+    pub go: ObjectId,
+    pub layer: i32,
+    pub world: Mat4,
+    pub texture: String,
+    pub start_color: Color,
+    pub end_color: Color,
+    pub size_end: f32,
+    pub world_space: bool,
+    pub blend: i32,
+    pub soft_particles: f32,
+    pub stretch_billboard: f32,
+}
+
 /// Cached parsed LOD group data keyed by config fingerprint and transform versions (`G-14.4`).
 struct CachedLodGroup {
     config_hash: u64,
@@ -184,8 +200,10 @@ pub struct RenderWorld {
     pub(crate) lights_2d: Vec<WorldLight2d>,
     /// Enabled, active 2D shadow casters.
     pub(crate) shadow_casters_2d: Vec<WorldShadowCaster2d>,
-    /// Enabled, active, non-empty particle systems.
+    /// Enabled, active, non-empty CPU particle systems.
     pub(crate) particles: Vec<WorldParticleSystem>,
+    /// Enabled, active GPU-simulated particle systems.
+    pub(crate) gpu_particles: Vec<WorldGpuParticleSystem>,
     /// Enabled, active visual effects.
     pub(crate) effects: Vec<WorldVisualEffect>,
     /// Cache of tilemap cells/resolved entries keyed by TilemapRenderer id: (map_id, revision, tile_gen, data).
@@ -296,12 +314,32 @@ impl RenderWorld {
             old.particles.clear();
             self.particle_pool.push(old.particles);
         }
+        self.gpu_particles.clear();
         for &cid in scene.view::<ParticleSystem>().iter() {
             let Some(go) = scene.component_owner(cid) else { continue };
             if !scene.component(cid).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
                 continue;
             }
             let sys = scene.get_as::<ParticleSystem>(cid).expect("found");
+            if sys.gpu_simulation {
+                let layer = scene.get(go).map_or(0, |g| g.layer);
+                let world = scene.local_to_world(go);
+                self.gpu_particles.push(WorldGpuParticleSystem {
+                    cid,
+                    go,
+                    layer,
+                    world,
+                    texture: sys.texture.clone(),
+                    start_color: sys.start_color,
+                    end_color: sys.end_color,
+                    size_end: sys.size_end,
+                    world_space: sys.world_space,
+                    blend: sys.blend,
+                    soft_particles: sys.soft_particles,
+                    stretch_billboard: sys.stretch_billboard,
+                });
+                continue;
+            }
             if sys.particles.is_empty() {
                 continue;
             }

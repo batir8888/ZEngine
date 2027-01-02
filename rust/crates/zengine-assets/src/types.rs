@@ -913,6 +913,10 @@ pub struct Texture {
     pub name: String,
     pub width: i32,
     pub height: i32,
+    /// Depth slices for 3D volume textures (`1` for 2D textures).
+    pub depth: i32,
+    /// True when this asset represents a 3D volume texture (`Texture3D`), even when `depth == 1`.
+    pub is_3d: bool,
     /// Size of the image file before `max_size` was applied.
     pub source_width: i32,
     pub source_height: i32,
@@ -957,6 +961,8 @@ impl Default for Texture {
             name: String::new(),
             width: 0,
             height: 0,
+            depth: 1,
+            is_3d: false,
             source_width: 0,
             source_height: 0,
             srgb: true,
@@ -1024,6 +1030,274 @@ impl Texture {
     pub fn render_texture_from_json(name: &str, j: &zengine_core::Json) -> Texture {
         let int = |k: &str, d: i64| j.get(k).and_then(zengine_core::Json::as_i64).unwrap_or(d) as i32;
         Texture::render_texture(name, int("width", 256), int("height", 256), int("filterMode", 1), int("wrapMode", 1))
+    }
+
+    /// Returns true if this texture is a 3D volume texture (`Texture3D`).
+    pub fn is_volume(&self) -> bool {
+        self.is_3d || self.depth > 1
+    }
+
+    /// Bytes per voxel for uncompressed 3D texture formats (`Rgba8` = 4, `R8` = 1, `Rgba16Float` = 8).
+    pub fn bytes_per_texel(&self) -> usize {
+        match self.format {
+            TextureFormat::R8 => 1,
+            TextureFormat::Rgba16Float => 8,
+            _ => 4,
+        }
+    }
+
+    /// Raw volume voxel bytes (`rgba` for `Rgba8`, `mips[0]` for `R8` / `Rgba16Float`).
+    pub fn volume_bytes(&self) -> &[u8] {
+        match self.format {
+            TextureFormat::Rgba8 => &self.rgba,
+            _ => self.mips.first().map_or(&[], Vec::as_slice),
+        }
+    }
+
+    /// Creates a 3D volume texture (`Texture3D`) from raw voxel bytes (Z-major: `((z * height + y) * width + x)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn volume_3d(
+        name: &str,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: TextureFormat,
+        srgb: bool,
+        filter_mode: i32,
+        wrap_mode: i32,
+        data: Vec<u8>,
+    ) -> Texture {
+        let (w, h, d) = (width.clamp(1, 2048), height.clamp(1, 2048), depth.clamp(1, 2048));
+        let fmt = match format {
+            TextureFormat::R8 | TextureFormat::Rgba16Float => format,
+            _ => TextureFormat::Rgba8,
+        };
+        let bpp = match fmt {
+            TextureFormat::R8 => 1usize,
+            TextureFormat::Rgba16Float => 8,
+            _ => 4,
+        };
+        let need = (w as usize).saturating_mul(h as usize).saturating_mul(d as usize).saturating_mul(bpp);
+        let mut payload = data;
+        if payload.len() < need {
+            payload.resize(need, 0);
+        } else {
+            payload.truncate(need);
+        }
+        let (rgba, mips) =
+            if fmt == TextureFormat::Rgba8 { (payload, Vec::new()) } else { (Vec::new(), vec![payload]) };
+        Texture {
+            name: name.to_owned(),
+            width: w,
+            height: h,
+            depth: d,
+            is_3d: true,
+            source_width: w,
+            source_height: h,
+            srgb: srgb && fmt == TextureFormat::Rgba8,
+            mipmaps: false,
+            wrap_mode: wrap_mode.clamp(0, 2),
+            filter_mode: filter_mode.clamp(0, 2),
+            aniso_level: 1,
+            rgba,
+            format: fmt,
+            mips,
+            ..Default::default()
+        }
+    }
+
+    /// Serializes a 3D texture into compact binary `.tex3d` (`Z3DT`) bytes.
+    pub fn to_tex3d_bytes(&self) -> Vec<u8> {
+        let payload = self.volume_bytes();
+        let mut out = Vec::with_capacity(24 + payload.len());
+        out.extend_from_slice(b"Z3DT");
+        out.extend_from_slice(&(self.width.max(1) as u32).to_le_bytes());
+        out.extend_from_slice(&(self.height.max(1) as u32).to_le_bytes());
+        out.extend_from_slice(&(self.depth.max(1) as u32).to_le_bytes());
+        out.extend_from_slice(&(self.format as i32 as u32).to_le_bytes());
+        let flags = (u32::from(self.srgb))
+            | (((self.wrap_mode.clamp(0, 2) as u32) & 3) << 1)
+            | (((self.filter_mode.clamp(0, 2) as u32) & 3) << 3);
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Decodes a `.tex3d` asset from either binary `Z3DT` bytes or JSON (`width`, `height`, `depth`, `format`,
+    /// `data` base64 or `procedural` `"perlin"` / `"worley"` / `"curl"`).
+    pub fn from_tex3d_bytes(name: &str, bytes: &[u8]) -> Option<Texture> {
+        if bytes.len() >= 24 && &bytes[0..4] == b"Z3DT" {
+            let ru32 = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+            let w = ru32(4) as i32;
+            let h = ru32(8) as i32;
+            let d = ru32(12) as i32;
+            if w <= 0 || h <= 0 || d <= 0 || w > 2048 || h > 2048 || d > 2048 {
+                return None;
+            }
+            let fmt = TextureFormat::from_i32(ru32(16) as i32);
+            let flags = ru32(20);
+            let srgb = (flags & 1) != 0;
+            let wrap = ((flags >> 1) & 3) as i32;
+            let filter = ((flags >> 3) & 3) as i32;
+            return Some(Texture::volume_3d(name, w, h, d, fmt, srgb, filter, wrap, bytes[24..].to_vec()));
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        let j: Json = serde_json::from_str(text).ok()?;
+        let o = j.as_object()?;
+        let w = o.get("width").and_then(Json::as_i64).unwrap_or(32).clamp(1, 2048) as i32;
+        let h = o.get("height").and_then(Json::as_i64).unwrap_or(w as i64).clamp(1, 2048) as i32;
+        let d = o.get("depth").and_then(Json::as_i64).unwrap_or(w as i64).clamp(1, 2048) as i32;
+        let srgb = o.get("sRGB").and_then(Json::as_bool).unwrap_or(false);
+        let filter = o.get("filterMode").and_then(Json::as_i64).unwrap_or(1) as i32;
+        let wrap = o.get("wrapMode").and_then(Json::as_i64).unwrap_or(0) as i32;
+        if let Some(kind) = o.get("procedural").and_then(Json::as_str) {
+            let mut t = Texture::procedural_noise_3d(name, w.min(256), kind);
+            t.filter_mode = filter.clamp(0, 2);
+            t.wrap_mode = wrap.clamp(0, 2);
+            t.srgb = srgb;
+            return Some(t);
+        }
+        let fmt = match o.get("format").and_then(Json::as_str).unwrap_or("Rgba8") {
+            "R8" | "Alpha8" => TextureFormat::R8,
+            "Rgba16Float" | "RGBAHalf" => TextureFormat::Rgba16Float,
+            _ => TextureFormat::Rgba8,
+        };
+        let data = o.get("data").and_then(Json::as_str).map(zengine_core::base64::decode).unwrap_or_default();
+        Some(Texture::volume_3d(name, w, h, d, fmt, srgb, filter, wrap, data))
+    }
+
+    /// Generates a tileable 3D procedural volume texture (`"perlin"`, `"worley"`, `"curl"`, or combined `"noise"`).
+    pub fn procedural_noise_3d(name: &str, size: i32, kind: &str) -> Texture {
+        let n = size.clamp(4, 128) as usize;
+        let nf = n as f32;
+        let hash3 = |x: i32, y: i32, z: i32, p: i32, seed: u32| -> f32 {
+            let ix = x.rem_euclid(p) as u32;
+            let iy = y.rem_euclid(p) as u32;
+            let iz = z.rem_euclid(p) as u32;
+            let mut h = ix
+                .wrapping_mul(374_761_393)
+                .wrapping_add(iy.wrapping_mul(668_265_263))
+                .wrapping_add(iz.wrapping_mul(2_147_483_647))
+                .wrapping_add(seed.wrapping_mul(1_597_334_677));
+            h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+            ((h ^ (h >> 16)) & 0xFFFF) as f32 / 65535.0
+        };
+        let smooth_noise = |fx: f32, fy: f32, fz: f32, period: i32, seed: u32| -> f32 {
+            let x0 = fx.floor() as i32;
+            let y0 = fy.floor() as i32;
+            let z0 = fz.floor() as i32;
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let tz = fz - z0 as f32;
+            let u = tx * tx * (3.0 - 2.0 * tx);
+            let v = ty * ty * (3.0 - 2.0 * ty);
+            let w = tz * tz * (3.0 - 2.0 * tz);
+            let c000 = hash3(x0, y0, z0, period, seed);
+            let c100 = hash3(x0 + 1, y0, z0, period, seed);
+            let c010 = hash3(x0, y0 + 1, z0, period, seed);
+            let c110 = hash3(x0 + 1, y0 + 1, z0, period, seed);
+            let c001 = hash3(x0, y0, z0 + 1, period, seed);
+            let c101 = hash3(x0 + 1, y0, z0 + 1, period, seed);
+            let c011 = hash3(x0, y0 + 1, z0 + 1, period, seed);
+            let c111 = hash3(x0 + 1, y0 + 1, z0 + 1, period, seed);
+            let x00 = c000 + (c100 - c000) * u;
+            let x10 = c010 + (c110 - c010) * u;
+            let x01 = c001 + (c101 - c001) * u;
+            let x11 = c011 + (c111 - c011) * u;
+            let y0v = x00 + (x10 - x00) * v;
+            let y1v = x01 + (x11 - x01) * v;
+            y0v + (y1v - y0v) * w
+        };
+        let fbm = |u: f32, v: f32, w: f32, seed: u32| -> f32 {
+            let mut sum = 0.0f32;
+            let mut amp = 0.5f32;
+            let mut freq = 4i32;
+            for o in 0..3u32 {
+                let f = freq as f32;
+                sum += amp * smooth_noise(u * f, v * f, w * f, freq, seed.wrapping_add(o * 17));
+                freq *= 2;
+                amp *= 0.5;
+            }
+            clamp(sum / 0.875, 0.0, 1.0)
+        };
+        let worley = |u: f32, v: f32, w: f32, cells: i32, seed: u32| -> f32 {
+            let cf = cells as f32;
+            let px = u * cf;
+            let py = v * cf;
+            let pz = w * cf;
+            let cx = px.floor() as i32;
+            let cy = py.floor() as i32;
+            let cz = pz.floor() as i32;
+            let mut min_d2 = 1e9f32;
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let gx = cx + dx;
+                        let gy = cy + dy;
+                        let gz = cz + dz;
+                        let rx = gx as f32 + hash3(gx, gy, gz, cells, seed);
+                        let ry = gy as f32 + hash3(gx, gy, gz, cells, seed + 13);
+                        let rz = gz as f32 + hash3(gx, gy, gz, cells, seed + 29);
+                        let d2 = (rx - px).powi(2) + (ry - py).powi(2) + (rz - pz).powi(2);
+                        min_d2 = min_d2.min(d2);
+                    }
+                }
+            }
+            clamp(1.0 - min_d2.sqrt(), 0.0, 1.0)
+        };
+        let mut rgba = vec![0u8; n * n * n * 4];
+        let curl_mode = kind.eq_ignore_ascii_case("curl");
+        let worley_mode = kind.eq_ignore_ascii_case("worley");
+        let eps = 1.0 / nf;
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let (u, v, w) = ((x as f32 + 0.5) / nf, (y as f32 + 0.5) / nf, (z as f32 + 0.5) / nf);
+                    let px = if curl_mode {
+                        let px_dy = fbm(u, v + eps, w, 11) - fbm(u, v - eps, w, 11);
+                        let px_dz = fbm(u, v, w + eps, 11) - fbm(u, v, w - eps, 11);
+                        let py_dx = fbm(u + eps, v, w, 37) - fbm(u - eps, v, w, 37);
+                        let py_dz = fbm(u, v, w + eps, 37) - fbm(u, v, w - eps, 37);
+                        let pz_dx = fbm(u + eps, v, w, 73) - fbm(u - eps, v, w, 73);
+                        let pz_dy = fbm(u, v + eps, w, 73) - fbm(u, v - eps, w, 73);
+                        let v3 = Vec3::new(pz_dy - py_dz, px_dz - pz_dx, py_dx - px_dy);
+                        let len = v3.length();
+                        let dir = if len > 1e-5 { v3 * (1.0 / len) } else { Vec3::UP };
+                        [
+                            ((dir.x * 0.5 + 0.5) * 255.0).round() as u8,
+                            ((dir.y * 0.5 + 0.5) * 255.0).round() as u8,
+                            ((dir.z * 0.5 + 0.5) * 255.0).round() as u8,
+                            255,
+                        ]
+                    } else if worley_mode {
+                        let w0 = worley(u, v, w, 4, 5);
+                        let w1 = worley(u, v, w, 8, 19);
+                        let w2 = worley(u, v, w, 16, 43);
+                        let d = clamp(w0 * 0.625 + w1 * 0.25 + w2 * 0.125, 0.0, 1.0);
+                        [
+                            (d * 255.0).round() as u8,
+                            (w0 * 255.0).round() as u8,
+                            (w1 * 255.0).round() as u8,
+                            (w2 * 255.0).round() as u8,
+                        ]
+                    } else {
+                        let p = fbm(u, v, w, 3);
+                        let w0 = worley(u, v, w, 4, 17);
+                        let w1 = worley(u, v, w, 8, 53);
+                        let combined = clamp(p * 0.6 + w0 * 0.4, 0.0, 1.0);
+                        [
+                            (combined * 255.0).round() as u8,
+                            (p * 255.0).round() as u8,
+                            (w0 * 255.0).round() as u8,
+                            (w1 * 255.0).round() as u8,
+                        ]
+                    };
+                    let idx = ((z * n + y) * n + x) * 4;
+                    rgba[idx..idx + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        Texture::volume_3d(name, n as i32, n as i32, n as i32, TextureFormat::Rgba8, false, 1, 0, rgba)
     }
 }
 
@@ -1384,7 +1658,7 @@ impl AssetType {
             ".scene" => Scene,
             ".prefab" => Prefab,
             ".obj" => Mesh,
-            ".png" | ".jpg" | ".jpeg" | ".bmp" | ".tga" | ".hdr" => Texture,
+            ".png" | ".jpg" | ".jpeg" | ".bmp" | ".tga" | ".hdr" | ".tex3d" => Texture,
             ".mat" => Material,
             ".anim" => Animation,
             ".controller" => Controller,

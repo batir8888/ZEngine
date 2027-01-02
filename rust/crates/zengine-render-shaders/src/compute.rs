@@ -34,10 +34,16 @@ pub struct Kernel<P> {
     vars: BTreeMap<String, Var>,
     /// Buffer resources by name: (binding, writable).
     resources: BTreeMap<String, (u32, bool)>,
+    /// Read-only texture resources by name: (binding, is_3d).
+    textures: BTreeMap<String, (u32, bool)>,
+    /// Sampler registers referenced by the kernel.
+    samplers: Vec<u32>,
     /// Acceleration structures by name: binding.
     accels: BTreeMap<String, u32>,
     /// Buffers and acceleration structures set by name (ids).
     bound: BTreeMap<String, i32>,
+    /// Texture asset references set by name.
+    bound_textures: BTreeMap<String, String>,
 }
 
 impl<P> Kernel<P> {
@@ -49,13 +55,16 @@ impl<P> Kernel<P> {
             cbuffers: Vec::new(),
             vars: BTreeMap::new(),
             resources: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: Vec::new(),
             accels: BTreeMap::new(),
             bound: BTreeMap::new(),
+            bound_textures: BTreeMap::new(),
         }
     }
 
     /// A kernel from the reflection of its stage (DXIL, or SPIR-V passed through): constant buffers with their
-    /// members, buffers and acceleration structures; other bindings are left out.
+    /// members, buffers, textures, samplers and acceleration structures; other bindings are left out.
     pub fn from_reflection(name: &str, pipeline: P, reflection: &Reflection) -> Kernel<P> {
         let mut kernel = Kernel { pipeline: Some(pipeline), group: reflection.group, ..Kernel::failed(name) };
         for (binding, rname, kind) in &reflection.resources {
@@ -69,6 +78,12 @@ impl<P> Kernel<P> {
                 }
                 BindKind::Storage { read_only } if !rname.is_empty() => {
                     kernel.resources.insert(rname.clone(), (*binding, !read_only));
+                }
+                BindKind::Texture { dim, .. } if !rname.is_empty() => {
+                    kernel.textures.insert(rname.clone(), (*binding, *dim == crate::rhi::ViewDimension::D3));
+                }
+                BindKind::Sampler { .. } => {
+                    kernel.samplers.push(*binding);
                 }
                 BindKind::AccelerationStructure => {
                     kernel.accels.insert(rname.clone(), *binding);
@@ -112,6 +127,15 @@ impl<P> ComputeState<P> {
             }
         }
     }
+
+    /// Sets a read-only texture (2D or 3D) of a kernel (negative: of all of them) by name.
+    pub fn set_texture(&mut self, kernel: i32, name: &str, texture_ref: &str) {
+        for (i, k) in self.kernels.iter_mut().enumerate() {
+            if kernel < 0 || i as i32 == kernel {
+                k.bound_textures.insert(name.to_owned(), texture_ref.to_owned());
+            }
+        }
+    }
 }
 
 pub struct ComputeBuffer<B> {
@@ -128,6 +152,10 @@ pub struct Dispatch<'a, P, B> {
     pub constants: Vec<(u32, Vec<u8>)>,
     /// Buffers by binding, with their names.
     pub buffers: Vec<(u32, &'a str, &'a ComputeBuffer<B>)>,
+    /// Read-only textures by binding: `(binding, name, is_3d, texture_ref)`.
+    pub textures: Vec<(u32, &'a str, bool, &'a str)>,
+    /// Sampler bindings referenced by the kernel (`SAMPLER_BASE + slot`).
+    pub samplers: &'a [u32],
     /// Acceleration structures (ids of `Renderer::rtas_create`) by binding, with their names.
     pub accels: Vec<(u32, &'a str, i32)>,
 }
@@ -223,7 +251,15 @@ impl<P, B> Compute<P, B> {
             };
             buffers.push((binding, name.as_str(), b));
         }
-        Some(Dispatch { kernel: &k.name, pipeline, constants, buffers, accels })
+        let mut textures = Vec::new();
+        for (name, &(binding, is_3d)) in &k.textures {
+            let Some(tex_ref) = k.bound_textures.get(name) else {
+                log_error!("Compute kernel {}: no texture set for '{name}'", k.name);
+                return None;
+            };
+            textures.push((binding, name.as_str(), is_3d, tex_ref.as_str()));
+        }
+        Some(Dispatch { kernel: &k.name, pipeline, constants, buffers, textures, samplers: &k.samplers, accels })
     }
 
     /// A structured buffer of `count` elements of `stride` bytes made by `make` (from its size); its id (0 on

@@ -21,6 +21,7 @@ mod compute;
 mod custom;
 pub(super) mod ddgi;
 mod effects;
+mod gpu_particles;
 mod instance_cull;
 mod light_grid;
 mod light_probes;
@@ -37,6 +38,7 @@ mod scene;
 mod temporal;
 mod timers;
 mod virtual_textures;
+pub(super) mod volumetric;
 pub(super) mod vsm;
 
 /// The backend's view of a view of the renderer (None: one of another backend's renderer).
@@ -126,6 +128,8 @@ pub struct State<B: RenderBackend> {
     sprites: super::sprite_quads::SpriteQuads,
     /// Visual effects: their programs by asset version and particle buffers by component.
     effects: effects::Effects<B>,
+    /// GPU-simulated `ParticleSystem` compute states and indirect draw buffers.
+    gpu_particles: gpu_particles::GpuParticles<B>,
     /// Double-buffered `Send + Sync` render worlds (backlog A-7 / A-1): main thread extracts into `back`, render
     /// thread reads `front` without touching `&Scene`.
     worlds: super::world::DoubleBufferedWorld,
@@ -205,6 +209,7 @@ impl<B: RenderBackend> State<B> {
             lines: Default::default(),
             sprites: Default::default(),
             effects: Default::default(),
+            gpu_particles: Default::default(),
             worlds: Default::default(),
             pending_upload: None,
             viewport_copy_in: None,
@@ -1249,6 +1254,18 @@ fn solid_texture<B: RenderBackend>(device: &B::Device, rgba: [u8; 4]) -> Result<
     Ok(View::own(Arc::new(device.create_view(&texture, &whole(texture.desc()))?)))
 }
 
+/// A 1x1x1 3D volume texture of `rgba` (for unbound `Texture3D` shader slots).
+fn solid_texture_3d<B: RenderBackend>(device: &B::Device, rgba: [u8; 4]) -> Result<View, String> {
+    let desc = TextureDesc::d3(1, 1, 1, Format::Rgba8Unorm, Usage::SAMPLED);
+    let texture = device.create_texture(&desc)?;
+    let view = Arc::new(device.create_view(&texture, &whole(&desc))?);
+    let mut list = device.command_list()?;
+    list.write_texture_box(&view, [0, 0, 0], [1, 1, 1], &rgba)?;
+    list.use_texture(&view);
+    device.submit(list)?;
+    Ok(View::own(view))
+}
+
 /// VSUI and PSUI, with the UI sampler and a white texture for empty slots.
 fn ui_program<B: RenderBackend>(device: &B::Device) -> Result<UiProgram<B>, String> {
     let program = builtin_program::<B>("VSUI", Some("PSUI"))?;
@@ -1509,6 +1526,56 @@ fn upload_levels<B: RenderBackend>(
 ) -> Result<Option<(View, View)>, String> {
     if tex.width <= 0 || tex.height <= 0 {
         return Ok(None);
+    }
+    if tex.is_volume() {
+        let d = tex.depth.max(1) as u32;
+        let (w, h) = (tex.width as u32, tex.height as u32);
+        let Some(linear_format) = resources::level_format(tex) else { return Ok(None) };
+        let format = if tex.srgb && linear_format == Format::Rgba8Unorm { linear_format.srgb() } else { linear_format };
+        let bpp = tex.bytes_per_texel();
+        let need = (w as usize).saturating_mul(h as usize).saturating_mul(d as usize).saturating_mul(bpp);
+        let data = tex.volume_bytes();
+        if data.len() < need || need == 0 {
+            return Ok(None);
+        }
+        let mut desc = TextureDesc::d3(w, h, d, format, Usage::SAMPLED);
+        desc.other_format = format != linear_format;
+        let texture = device.create_texture(&desc)?;
+        let own_view = Arc::new(device.create_view(&texture, &whole(&desc))?);
+        if textures.pending.is_none() {
+            let mut l = device.command_list()?;
+            l.bind_for_draws();
+            textures.pending = Some(l);
+        }
+        let mut list = textures.pending.take().expect("created above");
+        if let Err(e) = list.write_texture_box(&own_view, [0, 0, 0], [w, h, d], &data[..need]) {
+            textures.pending = Some(list);
+            return Err(e);
+        }
+        list.use_texture(&own_view);
+        textures.pending = Some(list);
+        let view = View::own(own_view);
+        let linear = match (format != linear_format).then_some(linear_format) {
+            Some(fmt) => {
+                let vdesc = ViewDesc { format: Some(fmt), ..whole(&desc) };
+                View::own(Arc::new(device.create_view(&texture, &vdesc)?))
+            }
+            None => view.clone(),
+        };
+        let key = Arc::as_ptr(tex) as usize;
+        textures.views.insert(
+            key,
+            CachedTexture {
+                weak: Arc::downgrade(tex),
+                texture: Some(texture),
+                loaded_top: 0,
+                view: view.clone(),
+                linear: linear.clone(),
+                bytes: need as u64,
+            },
+        );
+        textures.views_version += 1;
+        return Ok(Some((view, linear)));
     }
     let Some(linear_format) = resources::level_format(tex) else { return Ok(None) };
     let compressed = linear_format != Format::Rgba8Unorm;

@@ -1677,6 +1677,20 @@ impl AssetDatabase {
             self.insert_texture_cache(r.to_owned(), tex.clone(), false, None);
             return tex;
         }
+        let tex3d_path = (!r.starts_with("builtin:") && !r.contains('#'))
+            .then(|| self.find_by_guid(Guid::parse(r)).or_else(|| self.find_by_path(r)))
+            .flatten()
+            .filter(|rec| rec.path.to_ascii_lowercase().ends_with(".tex3d"))
+            .map(|rec| rec.path.clone());
+        if let Some(path) = tex3d_path {
+            let (name, file) = (stem(&path), self.absolute_path(&path));
+            let tex = files::read_binary_file(file)
+                .ok()
+                .and_then(|bytes| Texture::from_tex3d_bytes(&name, &bytes))
+                .map(Arc::new);
+            self.insert_texture_cache(r.to_owned(), tex.clone(), false, None);
+            return tex;
+        }
         let tex = if let Some((guid, sub)) = split_sub_ref(r) {
             if self.is_texture_base(guid) {
                 // Sprite sheet subregion: share the underlying Texture Arc and cache the `guid#sub` key directly.
@@ -2697,8 +2711,14 @@ const _: () = {
     let _ = assert_send::<AssetDatabase>;
 };
 
-/// 64x64 builtin textures: "Checker", "Soft" (radial falloff for particles and glows), anything else white.
+/// 64x64 builtin 2D textures ("Checker", "Soft", white) and 32^3 builtin 3D textures ("Noise3D", "Curl3D").
 fn builtin_texture(n: &str) -> Texture {
+    if n == "Noise3D" {
+        return Texture::procedural_noise_3d(n, 32, "noise");
+    }
+    if n == "Curl3D" {
+        return Texture::procedural_noise_3d(n, 32, "curl");
+    }
     let mut tex =
         Texture { name: n.to_owned(), width: 64, height: 64, rgba: vec![0; 64 * 64 * 4], ..Default::default() };
     for y in 0..64 {

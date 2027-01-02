@@ -962,7 +962,7 @@ fn apply_material(
                     ),
                 );
             };
-            if *ty == zengine_render::shader::PropertyType::Texture
+            if ty.is_texture()
                 && let Some(s) = v.as_str()
             {
                 v = json!(ws.asset_value(s, Some("Texture"), warnings)?);

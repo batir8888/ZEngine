@@ -137,5 +137,23 @@ namespace ZEngine
         public float gravityModifier { get => Native.GetFloat(id, "gravity"); set => Native.SetFloat(id, "gravity", value); }
         public Color startColor { get => Native.GetColor(id, "startColor"); set => Native.SetColor(id, "startColor", value); }
         public Color endColor { get => Native.GetColor(id, "endColor"); set => Native.SetColor(id, "endColor", value); }
+        public int maxParticles { get => Native.GetInt(id, "maxParticles", 1000); set => Native.SetInt(id, "maxParticles", value); }
+        public bool worldSpace { get => Native.GetBool(id, "worldSpace", true); set => Native.SetBool(id, "worldSpace", value); }
+        public int blend { get => Native.GetInt(id, "blend"); set => Native.SetInt(id, "blend", value); }
+        public string texture { get => Native.GetString(id, "texture"); set => Native.SetString(id, "texture", value ?? ""); }
+
+        // GPU simulation & volumetric/physics particle effects
+        public bool gpuSimulation { get => Native.GetBool(id, "gpuSimulation"); set => Native.SetBool(id, "gpuSimulation", value); }
+        public float noiseStrength { get => Native.GetFloat(id, "noiseStrength"); set => Native.SetFloat(id, "noiseStrength", value); }
+        public float noiseFrequency { get => Native.GetFloat(id, "noiseFrequency", 0.5f); set => Native.SetFloat(id, "noiseFrequency", value); }
+        public float drag { get => Native.GetFloat(id, "drag"); set => Native.SetFloat(id, "drag", value); }
+        public bool depthCollision { get => Native.GetBool(id, "depthCollision"); set => Native.SetBool(id, "depthCollision", value); }
+        public float collisionBounce { get => Native.GetFloat(id, "collisionBounce", 0.4f); set => Native.SetFloat(id, "collisionBounce", value); }
+        public float softParticles { get => Native.GetFloat(id, "softParticles"); set => Native.SetFloat(id, "softParticles", value); }
+        public float stretchBillboard { get => Native.GetFloat(id, "stretchBillboard"); set => Native.SetFloat(id, "stretchBillboard", value); }
+        public string vectorField { get => Native.GetString(id, "vectorField"); set => Native.SetString(id, "vectorField", value ?? ""); }
+        public void SetVectorField(Texture3D? field) => vectorField = field?.reference ?? "";
+        public float vectorFieldIntensity { get => Native.GetFloat(id, "vectorFieldIntensity", 1f); set => Native.SetFloat(id, "vectorFieldIntensity", value); }
+        public float3 vectorFieldSize { get => Native.GetVec3(id, "vectorFieldSize"); set => Native.SetVec3(id, "vectorFieldSize", value); }
     }
 }

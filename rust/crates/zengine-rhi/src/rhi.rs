@@ -211,6 +211,20 @@ impl TextureDesc {
         TextureDesc { width, height, layers: 1, mips: 1, format, dimension: Dimension::D2, usage, other_format: false }
     }
 
+    /// A 3D volume texture of `width x height x depth` and one mip.
+    pub fn d3(width: u32, height: u32, depth: u32, format: Format, usage: Usage) -> TextureDesc {
+        TextureDesc {
+            width,
+            height,
+            layers: depth,
+            mips: 1,
+            format,
+            dimension: Dimension::D3,
+            usage,
+            other_format: false,
+        }
+    }
+
     /// The default view: every mip and layer as the texture's dimension (an array when it has layers).
     pub fn view_dimension(&self) -> ViewDimension {
         match (self.dimension, self.layers) {

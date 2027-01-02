@@ -333,7 +333,7 @@ impl ShaderEditorExt for EditorApp {
                     }
                 }
             }
-            if p.prop_type != PropertyType::Texture {
+            if !p.prop_type.is_texture() {
                 ui::begin_field(&format!("{shown}##{}", p.name));
             }
             match p.prop_type {
@@ -362,7 +362,7 @@ impl ShaderEditorExt for EditorApp {
                         changed = true;
                     }
                 }
-                PropertyType::Texture => {
+                PropertyType::Texture | PropertyType::Texture3D => {
                     let mut tex = props.get(&p.name).and_then(Json::as_str).unwrap_or("").to_string();
                     if self.asset_picker(&shown, &mut tex, "Texture") {
                         let props = &mut m.shader_properties;
@@ -395,7 +395,7 @@ impl ShaderEditorExt for EditorApp {
                     }
                 }
             }
-            if overridden && p.prop_type != PropertyType::Texture {
+            if overridden && !p.prop_type.is_texture() {
                 ui::same_line();
                 if ui::small_button(&format!("Reset##{}", p.name)) {
                     m.shader_properties.as_object_mut().map(|o| o.remove(&p.name));
@@ -523,7 +523,7 @@ impl ShaderEditorExt for EditorApp {
                     ui::table_next_column();
                     let v = &p.value;
                     match p.prop_type {
-                        PropertyType::Texture => ui::text(&format!("\"{}\"", p.texture)),
+                        PropertyType::Texture | PropertyType::Texture3D => ui::text(&format!("\"{}\"", p.texture)),
                         PropertyType::Color | PropertyType::Vector => {
                             ui::text(&format!("({}, {}, {}, {})", fmt_g(v[0]), fmt_g(v[1]), fmt_g(v[2]), fmt_g(v[3])))
                         }

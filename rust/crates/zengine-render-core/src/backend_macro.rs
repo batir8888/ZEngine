@@ -342,6 +342,17 @@ macro_rules! define_backend_renderer {
                 self.inner.compute_set_buffer(db, shader_ref, kernel, name, buffer)
             }
 
+            pub fn compute_set_texture(
+                &mut self,
+                db: &mut AssetDatabase,
+                shader_ref: &str,
+                kernel: i32,
+                name: &str,
+                texture_ref: &str,
+            ) {
+                self.inner.compute_set_texture(db, shader_ref, kernel, name, texture_ref)
+            }
+
             pub fn compute_dispatch(
                 &mut self,
                 db: &mut AssetDatabase,
@@ -456,6 +467,10 @@ macro_rules! define_backend_renderer {
 
             pub fn effect_alive_count(&mut self, component: ObjectId) -> Option<u32> {
                 self.inner.effect_alive_count(component)
+            }
+
+            pub fn gpu_particle_alive_count(&mut self, component: ObjectId) -> Option<u32> {
+                self.inner.gpu_particle_alive_count(component)
             }
 
             pub fn set_occlusion_min_triangles(&mut self, triangles: u64) {

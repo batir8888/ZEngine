@@ -74,6 +74,7 @@ pub(super) fn post_effect_names(post: &PostSettings, lit: bool, gi: bool, ssr: b
         (post.motion_blur, ", motion blur"),
         (lit && ssr, ", SSR"),
         (lit && post.contact_shadows, ", contact shadows"),
+        (lit && post.volumetric_lighting, ", volumetric lighting"),
     ] {
         if on {
             effects += name;

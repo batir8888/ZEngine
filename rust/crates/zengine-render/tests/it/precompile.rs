@@ -26,7 +26,7 @@ pub(crate) fn native_stages() -> usize {
         + BUILTIN_NATIVE_STAGES.len()
         + culling_kernels().len()
         + cascade_kernels().count()
-        + 6 // Deferred lighting, two meshlet culling variants, virtual cluster DAG culling and two native MSAA stages
+        + 14 // Deferred lighting, meshlet/cluster-DAG culling (3), MSAA (2), GPU particles (5) and volumetric lighting (3)
         + zengine_render::renderer::fsr3_kernels().len()
 }
 

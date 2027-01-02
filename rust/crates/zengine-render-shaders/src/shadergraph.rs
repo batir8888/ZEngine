@@ -320,7 +320,7 @@ fn type_name(d: i32) -> String {
 fn prop_dims(p: &SGProperty) -> i32 {
     match p.prop_type {
         PropertyType::Color | PropertyType::Vector => 4,
-        PropertyType::Texture => 0,
+        PropertyType::Texture | PropertyType::Texture3D => 0,
         _ => 1,
     }
 }
@@ -334,7 +334,7 @@ fn property_type_index(t: PropertyType) -> usize {
         PropertyType::Int => 2,
         PropertyType::Color => 3,
         PropertyType::Vector => 4,
-        PropertyType::Texture => 5,
+        PropertyType::Texture | PropertyType::Texture3D => 5,
     }
 }
 
@@ -1393,6 +1393,7 @@ fn property_line(p: &SGProperty) -> String {
             f(p.value[3])
         ),
         PropertyType::Texture => format!("    {} (\"{disp}\", 2D) = \"{}\" {{}}", p.name, p.texture),
+        PropertyType::Texture3D => format!("    {} (\"{disp}\", 3D) = \"{}\" {{}}", p.name, p.texture),
         PropertyType::Float => format!("    {} (\"{disp}\", Float) = {}", p.name, f(p.value[0])),
     }
 }

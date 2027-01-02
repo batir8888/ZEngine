@@ -202,7 +202,7 @@ pub struct ParticleEmitParams {
     pub apply_shape_to_position: bool,
 }
 
-/// CPU particle emitter drawn as camera-facing billboards.
+/// CPU or GPU particle emitter drawn as camera-facing or stretched billboards.
 #[derive(Clone, Debug)]
 pub struct ParticleSystem {
     // --- emission
@@ -246,6 +246,29 @@ pub struct ParticleSystem {
     pub texture: String,
     /// 0 alpha, 1 additive.
     pub blend: i32,
+    // --- GPU simulation & advanced effects
+    /// Simulate and compact particles on GPU compute shaders with indirect draw (up to 1,000,000 particles).
+    pub gpu_simulation: bool,
+    /// 3D curl-noise turbulence strength (GPU simulation).
+    pub noise_strength: f32,
+    /// 3D curl-noise spatial frequency (GPU simulation).
+    pub noise_frequency: f32,
+    /// Linear aerodynamic drag coefficient (GPU simulation).
+    pub drag: f32,
+    /// Collide and bounce against the scene depth buffer (GPU simulation).
+    pub depth_collision: bool,
+    /// Velocity restitution on depth buffer bounce (`0..1`).
+    pub collision_bounce: f32,
+    /// Soft particle depth fade distance in world units (`0` = disabled).
+    pub soft_particles: f32,
+    /// Velocity-aligned stretched billboard multiplier (`0` = standard camera billboard).
+    pub stretch_billboard: f32,
+    /// Optional 3D vector field (`Texture3D` asset ref; RGB = XYZ force in `[-1, 1]`).
+    pub vector_field: String,
+    /// Multiplier of the 3D vector field force.
+    pub vector_field_intensity: f32,
+    /// World/local bounding box size of the 3D vector field centered on the emitter.
+    pub vector_field_size: Vec3,
 
     // --- runtime (not serialized)
     pub particles: Vec<Particle>,
@@ -253,6 +276,10 @@ pub struct ParticleSystem {
     pub system_time: f32,
     pub emit_accumulator: f32,
     pub rng_state: u32,
+    /// Monotonic counter incremented when GPU particle state must be cleared (`stop(true)` / `clear`).
+    pub gpu_clear_epoch: u32,
+    /// Monotonic count of particles requested to be spawned on GPU (consumed by renderer delta).
+    pub gpu_emit_total: u64,
 }
 
 impl Default for ParticleSystem {
@@ -284,11 +311,24 @@ impl Default for ParticleSystem {
             world_space: true,
             texture: String::new(),
             blend: 0,
+            gpu_simulation: false,
+            noise_strength: 0.0,
+            noise_frequency: 0.5,
+            drag: 0.0,
+            depth_collision: false,
+            collision_bounce: 0.4,
+            soft_particles: 0.0,
+            stretch_billboard: 0.0,
+            vector_field: String::new(),
+            vector_field_intensity: 1.0,
+            vector_field_size: Vec3::new(10.0, 10.0, 10.0),
             particles: Vec::new(),
             playing: false,
             system_time: 0.0,
             emit_accumulator: 0.0,
             rng_state: 0x9E37_79B9,
+            gpu_clear_epoch: 0,
+            gpu_emit_total: 0,
         }
     }
 }
@@ -326,6 +366,17 @@ impl Component for ParticleSystem {
         bool(p("worldSpace"), self.world_space);
         asset_ref(p_asset("texture", "Texture"), self.texture);
         choice(p("blend"), self.blend, BLEND);
+        bool(p("gpuSimulation"), self.gpu_simulation);
+        float(p_range("noiseStrength", 0.0, 50.0), self.noise_strength);
+        float(p_range("noiseFrequency", 0.01, 20.0), self.noise_frequency);
+        float(p_range("drag", 0.0, 20.0), self.drag);
+        bool(p("depthCollision"), self.depth_collision);
+        float(p_range("collisionBounce", 0.0, 1.0), self.collision_bounce);
+        float(p_range("softParticles", 0.0, 10.0), self.soft_particles);
+        float(p_range("stretchBillboard", 0.0, 5.0), self.stretch_billboard);
+        asset_ref(p_asset("vectorField", "Texture"), self.vector_field);
+        float(p_range("vectorFieldIntensity", 0.0, 50.0), self.vector_field_intensity);
+        vector(p("vectorFieldSize"), self.vector_field_size);
     });
 }
 
@@ -356,10 +407,22 @@ impl ParticleSystem {
         self.playing = false;
         if clear {
             self.particles.clear();
+            self.gpu_clear_epoch = self.gpu_clear_epoch.wrapping_add(1);
         }
     }
 
+    pub fn clear(&mut self) {
+        self.particles.clear();
+        self.gpu_clear_epoch = self.gpu_clear_epoch.wrapping_add(1);
+    }
+
     pub fn emit(&mut self, count: i32, emitter: Option<&EmitterTransform>) {
+        if self.gpu_simulation {
+            if count > 0 {
+                self.gpu_emit_total = self.gpu_emit_total.wrapping_add(count as u64);
+            }
+            return;
+        }
         self.emit_with_params(count, emitter, &ParticleEmitParams::default());
     }
 
@@ -463,6 +526,9 @@ impl ParticleSystem {
                     self.playing = false;
                 }
             }
+        }
+        if self.gpu_simulation {
+            return;
         }
         let g = world_gravity * self.gravity;
         let wind = wind.filter(|w| !w.is_empty() && self.external_forces != 0.0);

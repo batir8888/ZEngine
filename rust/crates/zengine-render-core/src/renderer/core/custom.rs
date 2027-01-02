@@ -129,6 +129,9 @@ pub(super) struct Customs<B: RenderBackend> {
     gray: Option<View>,
     bump: Option<View>,
     white: Option<View>,
+    black3d: Option<View>,
+    gray3d: Option<View>,
+    white3d: Option<View>,
 }
 
 impl<B: RenderBackend> Default for Customs<B> {
@@ -143,6 +146,9 @@ impl<B: RenderBackend> Default for Customs<B> {
             gray: None,
             bump: None,
             white: None,
+            black3d: None,
+            gray3d: None,
+            white3d: None,
         }
     }
 }
@@ -212,6 +218,13 @@ impl<B: RenderBackend> Customs<B> {
 fn made<B: RenderBackend>(slot: &mut Option<View>, device: &B::Device, rgba: [u8; 4]) -> Result<View, String> {
     if slot.is_none() {
         *slot = Some(solid_texture::<B>(device, rgba)?);
+    }
+    Ok(slot.clone().expect("made"))
+}
+
+fn made_3d<B: RenderBackend>(slot: &mut Option<View>, device: &B::Device, rgba: [u8; 4]) -> Result<View, String> {
+    if slot.is_none() {
+        *slot = Some(solid_texture_3d::<B>(device, rgba)?);
     }
     Ok(slot.clone().expect("made"))
 }
@@ -602,9 +615,16 @@ impl<B: RenderBackend> Context<'_, B> {
     ) -> Result<CustomTextures<B>, String> {
         let mut out = Vec::with_capacity(names.len() + 2);
         let (virtual_props, vt_base) = vt::virtual_properties(s);
+        let prop_is_3d: Vec<bool> = s
+            .properties
+            .iter()
+            .filter(|p| p.prop_type.is_texture())
+            .map(|p| p.prop_type == crate::shader::PropertyType::Texture3D)
+            .collect();
         let mut vt_index = 0;
         for (i, name) in names.iter().enumerate() {
             let device = self.device;
+            let want_3d = prop_is_3d.get(i).copied().unwrap_or(false);
             if virtual_props.get(i) == Some(&true) {
                 vt_index += 1;
                 let tex = match name.strip_prefix("default:") {
@@ -623,16 +643,24 @@ impl<B: RenderBackend> Context<'_, B> {
             let (view, sampler) = match name.strip_prefix("default:") {
                 Some(d) => {
                     let c = &mut *self.customs;
-                    let view = match d {
-                        "black" => made::<B>(&mut c.black, device, [0, 0, 0, 255])?,
-                        "gray" | "grey" => made::<B>(&mut c.gray, device, [128, 128, 128, 255])?,
-                        "bump" => made::<B>(&mut c.bump, device, [128, 128, 255, 255])?,
-                        _ => made::<B>(&mut c.white, device, [255; 4])?,
+                    let view = if want_3d {
+                        match d {
+                            "black" => made_3d::<B>(&mut c.black3d, device, [0, 0, 0, 255])?,
+                            "gray" | "grey" => made_3d::<B>(&mut c.gray3d, device, [128, 128, 128, 255])?,
+                            _ => made_3d::<B>(&mut c.white3d, device, [255; 4])?,
+                        }
+                    } else {
+                        match d {
+                            "black" => made::<B>(&mut c.black, device, [0, 0, 0, 255])?,
+                            "gray" | "grey" => made::<B>(&mut c.gray, device, [128, 128, 128, 255])?,
+                            "bump" => made::<B>(&mut c.bump, device, [128, 128, 255, 255])?,
+                            _ => made::<B>(&mut c.white, device, [255; 4])?,
+                        }
                     };
                     (view, self.linear)
                 }
                 None => {
-                    let texture = self.db.load_texture(name);
+                    let texture = self.db.load_texture(name).filter(|t| t.is_volume() == want_3d);
                     let uploaded = match &texture {
                         Some(t) => {
                             if t.streaming_mipmaps
@@ -648,6 +676,7 @@ impl<B: RenderBackend> Context<'_, B> {
                         (Some((srgb, linear)), Some(t)) => {
                             (if t.srgb { srgb } else { linear }, self.samplers.get(device, &t)?)
                         }
+                        _ if want_3d => (made_3d::<B>(&mut self.customs.white3d, device, [255; 4])?, self.linear),
                         _ => (made::<B>(&mut self.customs.white, device, [255; 4])?, self.linear),
                     }
                 }

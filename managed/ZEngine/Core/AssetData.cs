@@ -377,6 +377,287 @@ namespace ZEngine
 
     public enum FilterMode { Point = 0, Bilinear = 1, Trilinear = 2 }
     public enum TextureWrapMode { Repeat = 0, Clamp = 1, Mirror = 2 }
+    public enum TextureFormat { RGBA32 = 0, RGBAHalf = 14, R8 = 15, Alpha8 = 15 }
+
+    /// 3D volume texture (`Texture3D`) usable in custom shaders (`3D` property), compute shaders,
+    /// volumetric lighting noise, and GPU particle vector fields.
+    public sealed class Texture3D : Texture
+    {
+        public int width { get; private set; }
+        public int height { get; private set; }
+        public int depth { get; private set; }
+        public TextureFormat format { get; private set; } = TextureFormat.RGBA32;
+        public bool sRGB = false;
+        public FilterMode filterMode = FilterMode.Bilinear;
+        public TextureWrapMode wrapMode = TextureWrapMode.Repeat;
+        internal string runtimeRef = "";
+        public string reference => runtimeRef;
+        byte[] _raw;
+
+        int BytesPerTexel => format switch
+        {
+            TextureFormat.R8 => 1,
+            TextureFormat.RGBAHalf => 8,
+            _ => 4,
+        };
+
+        public Texture3D(int width, int height, int depth, TextureFormat format = TextureFormat.RGBA32, bool mipChain = false)
+        {
+            if (width <= 0 || height <= 0 || depth <= 0) throw new ArgumentException("3D texture dimensions must be positive");
+            this.width = width;
+            this.height = height;
+            this.depth = depth;
+            this.format = format;
+            _ = mipChain;
+            _raw = new byte[checked(width * height * depth * BytesPerTexel)];
+        }
+
+        internal Texture3D(string assetRef, string assetName, int w, int h, int d, TextureFormat fmt, bool srgb, FilterMode filter, TextureWrapMode wrap)
+        {
+            runtimeRef = assetRef ?? "";
+            name = assetName ?? "";
+            width = Math.Max(w, 0);
+            height = Math.Max(h, 0);
+            depth = Math.Max(d, 0);
+            format = fmt;
+            sRGB = srgb;
+            filterMode = filter;
+            wrapMode = wrap;
+            _raw = Array.Empty<byte>();
+        }
+
+        public static Texture3D? FromRef(string? assetRef)
+        {
+            if (string.IsNullOrEmpty(assetRef)) return null;
+            string json = Native.ServiceString("asset.textureInfo", assetRef);
+            if (string.IsNullOrEmpty(json))
+                return new Texture3D(assetRef, "", 0, 0, 0, TextureFormat.RGBA32, false, FilterMode.Bilinear, TextureWrapMode.Repeat);
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                var r = doc.RootElement;
+                string n = r.TryGetProperty("name", out var pn) ? pn.GetString() ?? "" : "";
+                int w = r.TryGetProperty("width", out var pw) ? pw.GetInt32() : 0;
+                int h = r.TryGetProperty("height", out var ph) ? ph.GetInt32() : 0;
+                int d = r.TryGetProperty("depth", out var pd) ? pd.GetInt32() : 1;
+                var fmt = r.TryGetProperty("format", out var pf) ? (TextureFormat)pf.GetInt32() : TextureFormat.RGBA32;
+                bool srgb = r.TryGetProperty("sRGB", out var ps) && ps.GetBoolean();
+                var filter = r.TryGetProperty("filterMode", out var pfm) ? (FilterMode)pfm.GetInt32() : FilterMode.Bilinear;
+                var wrap = r.TryGetProperty("wrapMode", out var pwr) ? (TextureWrapMode)pwr.GetInt32() : TextureWrapMode.Repeat;
+                return new Texture3D(assetRef, n, w, h, d, fmt, srgb, filter, wrap);
+            }
+            catch
+            {
+                return new Texture3D(assetRef, "", 0, 0, 0, TextureFormat.RGBA32, false, FilterMode.Bilinear, TextureWrapMode.Repeat);
+            }
+        }
+
+        public void SetPixel(int x, int y, int z, Color color)
+        {
+            if ((uint)x >= width || (uint)y >= height || (uint)z >= depth) return;
+            Color32 c = color;
+            int idx = (z * height + y) * width + x;
+            if (format == TextureFormat.R8)
+            {
+                if (idx < _raw.Length) _raw[idx] = c.r;
+            }
+            else if (format == TextureFormat.RGBA32)
+            {
+                int o = idx * 4;
+                if (o + 3 < _raw.Length)
+                {
+                    _raw[o] = c.r; _raw[o + 1] = c.g; _raw[o + 2] = c.b; _raw[o + 3] = c.a;
+                }
+            }
+            else if (format == TextureFormat.RGBAHalf)
+            {
+                int o = idx * 8;
+                if (o + 7 < _raw.Length)
+                {
+                    BitConverter.TryWriteBytes(_raw.AsSpan(o, 2), (Half)color.r);
+                    BitConverter.TryWriteBytes(_raw.AsSpan(o + 2, 2), (Half)color.g);
+                    BitConverter.TryWriteBytes(_raw.AsSpan(o + 4, 2), (Half)color.b);
+                    BitConverter.TryWriteBytes(_raw.AsSpan(o + 6, 2), (Half)color.a);
+                }
+            }
+        }
+
+        public Color GetPixel(int x, int y, int z)
+        {
+            if ((uint)x >= width || (uint)y >= height || (uint)z >= depth) return default;
+            int idx = (z * height + y) * width + x;
+            if (format == TextureFormat.R8)
+            {
+                float v = idx < _raw.Length ? _raw[idx] / 255f : 0f;
+                return new Color(v, v, v, 1f);
+            }
+            if (format == TextureFormat.RGBAHalf)
+            {
+                int o = idx * 8;
+                if (o + 7 >= _raw.Length) return default;
+                return new Color(
+                    (float)BitConverter.ToHalf(_raw, o),
+                    (float)BitConverter.ToHalf(_raw, o + 2),
+                    (float)BitConverter.ToHalf(_raw, o + 4),
+                    (float)BitConverter.ToHalf(_raw, o + 6));
+            }
+            int off = idx * 4;
+            if (off + 3 >= _raw.Length) return default;
+            return new Color(_raw[off] / 255f, _raw[off + 1] / 255f, _raw[off + 2] / 255f, _raw[off + 3] / 255f);
+        }
+
+        public void SetPixels32(Color32[] colors)
+        {
+            if (colors == null) return;
+            int n = Math.Min(colors.Length, width * height * depth);
+            if (format == TextureFormat.RGBA32)
+            {
+                MemoryMarshal.AsBytes(colors.AsSpan(0, n)).CopyTo(_raw);
+            }
+            else if (format == TextureFormat.R8)
+            {
+                for (int i = 0; i < n; i++) _raw[i] = colors[i].r;
+            }
+            else
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    Color c = colors[i];
+                    int o = i * 8;
+                    BitConverter.TryWriteBytes(_raw.AsSpan(o, 2), (Half)c.r);
+                    BitConverter.TryWriteBytes(_raw.AsSpan(o + 2, 2), (Half)c.g);
+                    BitConverter.TryWriteBytes(_raw.AsSpan(o + 4, 2), (Half)c.b);
+                    BitConverter.TryWriteBytes(_raw.AsSpan(o + 6, 2), (Half)c.a);
+                }
+            }
+        }
+
+        public void SetPixels(Color[] colors)
+        {
+            if (colors == null) return;
+            int n = Math.Min(colors.Length, width * height * depth);
+            if (format == TextureFormat.RGBAHalf)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    int o = i * 8;
+                    BitConverter.TryWriteBytes(_raw.AsSpan(o, 2), (Half)colors[i].r);
+                    BitConverter.TryWriteBytes(_raw.AsSpan(o + 2, 2), (Half)colors[i].g);
+                    BitConverter.TryWriteBytes(_raw.AsSpan(o + 4, 2), (Half)colors[i].b);
+                    BitConverter.TryWriteBytes(_raw.AsSpan(o + 6, 2), (Half)colors[i].a);
+                }
+            }
+            else if (format == TextureFormat.R8)
+            {
+                for (int i = 0; i < n; i++) _raw[i] = ((Color32)colors[i]).r;
+            }
+            else
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    Color32 c = colors[i];
+                    int o = i * 4;
+                    _raw[o] = c.r; _raw[o + 1] = c.g; _raw[o + 2] = c.b; _raw[o + 3] = c.a;
+                }
+            }
+        }
+
+        public Color32[] GetPixels32()
+        {
+            int n = width * height * depth;
+            var res = new Color32[n];
+            if (format == TextureFormat.RGBA32 && _raw.Length >= n * 4)
+            {
+                MemoryMarshal.Cast<byte, Color32>(_raw.AsSpan(0, n * 4)).CopyTo(res);
+            }
+            else
+            {
+                for (int z = 0; z < depth; z++)
+                    for (int y = 0; y < height; y++)
+                        for (int x = 0; x < width; x++)
+                            res[(z * height + y) * width + x] = GetPixel(x, y, z);
+            }
+            return res;
+        }
+
+        public Color[] GetPixels()
+        {
+            int n = width * height * depth;
+            var res = new Color[n];
+            for (int z = 0; z < depth; z++)
+                for (int y = 0; y < height; y++)
+                    for (int x = 0; x < width; x++)
+                        res[(z * height + y) * width + x] = GetPixel(x, y, z);
+            return res;
+        }
+
+        public void SetPixelData(byte[] rawBytes)
+        {
+            if (rawBytes == null) return;
+            Array.Copy(rawBytes, _raw, Math.Min(rawBytes.Length, _raw.Length));
+        }
+
+        public byte[] GetPixelData() => (byte[])_raw.Clone();
+
+        /// Uploads or updates this 3D texture on the GPU as a transient runtime asset (`tex3d:<id>`).
+        public unsafe string Apply()
+        {
+            if (width <= 0 || height <= 0 || depth <= 0 || _raw.Length == 0) return runtimeRef;
+            uint flags = (sRGB ? 1u : 0u)
+                | ((((uint)wrapMode) & 3u) << 1)
+                | ((((uint)filterMode) & 3u) << 3);
+            if (Native.Api.BinaryOp != null)
+            {
+                int total = 20 + _raw.Length;
+                byte[] buf = ArrayPool<byte>.Shared.Rent(total);
+                try
+                {
+                    Span<byte> dst = buf.AsSpan(0, total);
+                    BitConverter.TryWriteBytes(dst.Slice(0, 4), (uint)width);
+                    BitConverter.TryWriteBytes(dst.Slice(4, 4), (uint)height);
+                    BitConverter.TryWriteBytes(dst.Slice(8, 4), (uint)depth);
+                    BitConverter.TryWriteBytes(dst.Slice(12, 4), (uint)(int)format);
+                    BitConverter.TryWriteBytes(dst.Slice(16, 4), flags);
+                    _raw.AsSpan().CopyTo(dst.Slice(20));
+
+                    byte* outBuf = stackalloc byte[128];
+                    byte* s1 = stackalloc byte[128];
+                    byte* s2 = stackalloc byte[256];
+                    string texName = name ?? "Texture3D";
+                    int n;
+                    fixed (byte* inPtr = buf)
+                    {
+                        if (Native.TryUtf8(runtimeRef, new Span<byte>(s1, 128)) && Native.TryUtf8(texName, new Span<byte>(s2, 256)))
+                            n = Native.Api.BinaryOp(10, s1, s2, inPtr, total, outBuf, 128);
+                        else
+                            fixed (byte* p1 = Native.Utf8(runtimeRef))
+                            fixed (byte* p2 = Native.Utf8(texName))
+                                n = Native.Api.BinaryOp(10, p1, p2, inPtr, total, outBuf, 128);
+                    }
+                    if (n > 0) runtimeRef = System.Text.Encoding.UTF8.GetString(outBuf, Math.Min(n, 127));
+                }
+                finally { ArrayPool<byte>.Shared.Return(buf); }
+            }
+            else
+            {
+                string safeName = (name ?? "Texture3D").Replace('|', '_');
+                string meta = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                    $"{runtimeRef}|{safeName}|{width}|{height}|{depth}|{(int)format}|{flags}");
+                string res = Native.ServiceString("render.tex3dUpload", meta, Convert.ToBase64String(_raw));
+                if (!string.IsNullOrEmpty(res)) runtimeRef = res;
+            }
+            return runtimeRef;
+        }
+
+        public void Release()
+        {
+            if (!string.IsNullOrEmpty(runtimeRef))
+            {
+                Native.Service("render.tex3dRelease", runtimeRef);
+                runtimeRef = "";
+            }
+        }
+    }
 
     // Material data: "Standard" (lit) or "Unlit" shading with a color and an optional texture.
     public sealed class Material : AssetObject

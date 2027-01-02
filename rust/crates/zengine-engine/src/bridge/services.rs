@@ -493,6 +493,9 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
                 "name": tex.name,
                 "width": tex.width,
                 "height": tex.height,
+                "depth": tex.depth,
+                "is3D": tex.is_volume(),
+                "format": tex.format as i32,
                 "sRGB": tex.srgb,
                 "mipmaps": tex.mipmaps,
                 "filterMode": tex.filter_mode,
@@ -1499,6 +1502,27 @@ unsafe extern "C" fn binary_op(
                 return 0;
             }
             cams.first().copied().unwrap_or(0) as i32
+        }
+        // 10: raw runtime 3D texture upload (`s1` = existingRef, `s2` = name, `in_ptr` = [w, h, d, fmt, flags, raw...]).
+        10 => {
+            if in_ptr.is_null() || in_len < 20 {
+                return 0;
+            }
+            // SAFETY: `in_ptr` holds `in_len` bytes, and `s1`/`s2` are NUL-terminated or null.
+            let (existing, tex_name, bytes) =
+                unsafe { (cstr_cow(s1), cstr_cow(s2), std::slice::from_raw_parts(in_ptr, in_len as usize)) };
+            let ru32 = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+            let w = ru32(0) as i32;
+            let h = ru32(4) as i32;
+            let d = ru32(8) as i32;
+            let fmt = ru32(12) as i32;
+            let flags = ru32(16);
+            let Some(key) = world::upload_runtime_tex3d(e, &existing, &tex_name, w, h, d, fmt, flags, &bytes[20..])
+            else {
+                return 0;
+            };
+            // SAFETY: `out_ptr` holds `out_cap` bytes (or null).
+            unsafe { copy_str(&key, out_ptr.cast::<c_char>(), out_cap) }
         }
         // 11: single `Transform` full read (`in_len` = go_id) -> 17 f32s (pos3, rot4, lossyScale3, localPos3, localRot4).
         11 => {

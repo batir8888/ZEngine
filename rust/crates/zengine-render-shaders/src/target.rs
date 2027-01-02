@@ -61,6 +61,7 @@ pub struct RenderTarget {
     pub gi_history: Option<GiHistory>,
     pub restir: Option<Box<dyn std::any::Any + Send + Sync>>,
     pub rt_reflections: Option<Box<dyn std::any::Any + Send + Sync>>,
+    pub volumetric: Option<Box<dyn std::any::Any + Send + Sync>>,
     pub exposure: Option<ExposureHistory>,
     /// The same on the engine's own backends: the views' state of the backend that draws into the target.
     pub occlusion_own: Option<Box<dyn std::any::Any + Send + Sync>>,
@@ -94,6 +95,7 @@ impl RenderTarget {
             gi_history: None,
             restir: None,
             rt_reflections: None,
+            volumetric: None,
             exposure: None,
             occlusion_own: None,
         }

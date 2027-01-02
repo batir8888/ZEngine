@@ -475,6 +475,19 @@ unsafe extern "C" fn compute_call(
                 1
             }
             17 => r.rtas_build(&mut db, &mut e.scene().borrow_mut(), int(0)) as i32,
+            22 => {
+                // Bind a read-only Texture2D/Texture3D SRV to a compute kernel (`data` = UTF-8 textureRef bytes).
+                let tex_ref = std::str::from_utf8(raw(data.cast(), data_len)).unwrap_or("");
+                let mut tref = tex_ref.to_owned();
+                if tref.contains('/') || tref.contains('.') {
+                    let resolved = db.ref_from_path(&tref);
+                    if !resolved.is_empty() {
+                        tref = resolved;
+                    }
+                }
+                r.compute_set_texture(&mut db, &shader, int(0), &name, &tref);
+                1
+            }
             _ => -1,
         })
         .unwrap_or(-1)

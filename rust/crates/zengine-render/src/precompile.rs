@@ -308,6 +308,23 @@ pub fn precompile_with_translators(
         vec!["ZENGINE_COMPUTE_LIGHTING=1".into()],
         false,
     ));
+    if !outputs.glsl {
+        let gpu_particles = Arc::new(crate::builtin_hlsl::GPU_PARTICLES.to_owned());
+        let gp_cdefs = vec!["ZENGINE=1".into(), "GPU_PARTICLE_COMPUTE=1".into()];
+        let gp_gdefs = vec!["ZENGINE=1".into()];
+        for entry in ["CSGpuParticleSpawn", "CSGpuParticleUpdate", "CSGpuParticleCompact"] {
+            jobs.push((gpu_particles.clone(), entry.into(), Stage::Compute, gp_cdefs.clone(), false));
+        }
+        jobs.push((gpu_particles.clone(), "VSGpuParticle".into(), Stage::Vertex, gp_gdefs.clone(), false));
+        jobs.push((gpu_particles, "PSGpuParticle".into(), Stage::Fragment, gp_gdefs, false));
+
+        let volumetric = Arc::new(format!("{ZENGINE_LIBRARY}\n{}", crate::builtin_hlsl::VOLUMETRIC));
+        let vol_defs = vec!["ZENGINE_COMPUTE_LIGHTING=1".into()];
+        let vol_apply_defs = vec!["ZENGINE_COMPUTE_LIGHTING=1".into(), "VOLUMETRIC_APPLY=1".into()];
+        jobs.push((volumetric.clone(), "CSVolumetricInject".into(), Stage::Compute, vol_defs.clone(), false));
+        jobs.push((volumetric.clone(), "CSVolumetricAccumulate".into(), Stage::Compute, vol_defs, false));
+        jobs.push((volumetric, "CSVolumetricApply".into(), Stage::Compute, vol_apply_defs, false));
+    }
     let fsr3_defines =
         if !outputs.wgsl && !outputs.glsl { vec!["ZENGINE_FSR3_COMPACT=1".to_owned()] } else { Vec::new() };
     for (source, entry) in crate::renderer::fsr3_kernels() {

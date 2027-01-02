@@ -1072,6 +1072,26 @@ impl Renderer {
         }
     }
 
+    pub fn compute_set_texture(
+        &mut self,
+        db: &mut AssetDatabase,
+        shader_ref: &str,
+        kernel: i32,
+        name: &str,
+        texture_ref: &str,
+    ) {
+        match &mut self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.compute_set_texture(db, shader_ref, kernel, name, texture_ref),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.compute_set_texture(db, shader_ref, kernel, name, texture_ref),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.compute_set_texture(db, shader_ref, kernel, name, texture_ref),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.compute_set_texture(db, shader_ref, kernel, name, texture_ref),
+        }
+    }
+
     pub fn compute_dispatch(
         &mut self,
         db: &mut AssetDatabase,
@@ -1388,6 +1408,19 @@ impl Renderer {
             Backend::WebGpu(d) => d.effect_alive_count(component),
             #[cfg(target_os = "emscripten")]
             Backend::WebGl(d) => d.effect_alive_count(component),
+        }
+    }
+
+    pub fn gpu_particle_alive_count(&mut self, component: ObjectId) -> Option<u32> {
+        match &mut self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.gpu_particle_alive_count(component),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.gpu_particle_alive_count(component),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.gpu_particle_alive_count(component),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.gpu_particle_alive_count(component),
         }
     }
 

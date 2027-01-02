@@ -3,7 +3,7 @@
 use zengine_core::ObjectId;
 use zengine_math::{Color, Vec2, Vec3, clamp};
 
-use crate::{Archive, Component, ReadArchive, Scene, describe_fields, p, p_range};
+use crate::{Archive, Component, ReadArchive, Scene, describe_fields, p, p_asset, p_range};
 
 /// Image effects applied to a camera's output (HDR rendering, bloom, tone mapping, colour grading).
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +81,32 @@ pub struct PostSettings {
     pub contact_shadows: bool,
     pub contact_shadow_length: f32,
     pub contact_shadow_strength: f32,
+    // Froxel 3D Volumetric Lighting & Fog.
+    pub volumetric_lighting: bool,
+    /// Extinction/fog media density (world units^-1).
+    pub volumetric_density: f32,
+    /// Scattering intensity multiplier.
+    pub volumetric_scattering: f32,
+    /// Henyey-Greenstein phase anisotropy (`-0.9..0.9`; positive = forward shafts toward light).
+    pub volumetric_anisotropy: f32,
+    /// Maximum view distance of the 3D froxel frustum (world units).
+    pub volumetric_max_distance: f32,
+    /// Exponential vertical height falloff (`0` = uniform height).
+    pub volumetric_height_falloff: f32,
+    /// World Y height where volumetric density is at full strength.
+    pub volumetric_base_height: f32,
+    /// Scattering tint color.
+    pub volumetric_albedo: Color,
+    /// Ambient / sky / light-probe in-scattering fill.
+    pub volumetric_ambient: f32,
+    /// 3D noise density modulation strength (`0..1`).
+    pub volumetric_noise_intensity: f32,
+    /// Spatial scale of the 3D noise coordinates.
+    pub volumetric_noise_scale: f32,
+    /// 3D noise scroll velocity (wind drift).
+    pub volumetric_noise_speed: Vec3,
+    /// Optional custom `Texture3D` asset ref for density noise (empty = built-in procedural 3D noise).
+    pub volumetric_noise_texture: String,
 }
 
 impl Default for PostSettings {
@@ -133,6 +159,19 @@ impl Default for PostSettings {
             contact_shadows: false,
             contact_shadow_length: 0.45,
             contact_shadow_strength: 0.85,
+            volumetric_lighting: false,
+            volumetric_density: 0.02,
+            volumetric_scattering: 1.0,
+            volumetric_anisotropy: 0.6,
+            volumetric_max_distance: 100.0,
+            volumetric_height_falloff: 0.0,
+            volumetric_base_height: 0.0,
+            volumetric_albedo: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            volumetric_ambient: 0.15,
+            volumetric_noise_intensity: 0.0,
+            volumetric_noise_scale: 0.08,
+            volumetric_noise_speed: Vec3::new(0.2, 0.05, 0.1),
+            volumetric_noise_texture: String::new(),
         }
     }
 }
@@ -241,6 +280,23 @@ macro_rules! post_settings_fields {
             float(p_range("lensDistortion", -1.0, 1.0), $self.lens_distortion);
             float(p_range("lensDistortionScale", 0.01, 5.0), $self.lens_distortion_scale);
             vector2(p("lensDistortionCenter"), $self.lens_distortion_center);
+            custom {
+                read => { group_read($ar, $ov, "overrideVolumetricLighting", Self::VOLUMETRIC); },
+                write => { group($ar, $ov, "overrideVolumetricLighting", Self::VOLUMETRIC); }
+            };
+            bool(p("volumetricLighting"), $self.volumetric_lighting);
+            float(p_range("volumetricDensity", 0.0, 1.0), $self.volumetric_density);
+            float(p_range("volumetricScattering", 0.0, 8.0), $self.volumetric_scattering);
+            float(p_range("volumetricAnisotropy", -0.9, 0.9), $self.volumetric_anisotropy);
+            float(p_range("volumetricMaxDistance", 1.0, 1000.0), $self.volumetric_max_distance);
+            float(p_range("volumetricHeightFalloff", 0.0, 2.0), $self.volumetric_height_falloff);
+            float(p("volumetricBaseHeight"), $self.volumetric_base_height);
+            colour(p("volumetricColor"), $self.volumetric_albedo);
+            float(p_range("volumetricAmbient", 0.0, 4.0), $self.volumetric_ambient);
+            float(p_range("volumetricNoiseIntensity", 0.0, 1.0), $self.volumetric_noise_intensity);
+            float(p_range("volumetricNoiseScale", 0.001, 4.0), $self.volumetric_noise_scale);
+            vector(p("volumetricNoiseSpeed"), $self.volumetric_noise_speed);
+            asset_ref(p_asset("volumetricNoiseTexture", "Texture"), $self.volumetric_noise_texture);
         );
     };
 }
@@ -257,6 +313,7 @@ impl PostSettings {
     pub const LENS: u32 = 128;
     pub const SSR: u32 = 256;
     pub const SSRTGI: u32 = 512;
+    pub const VOLUMETRIC: u32 = 1024;
 
     /// The effects of a 3D camera nobody configured: clean out-of-the-box look without noisy quarter-res 1-ray SSRTGI.
     pub fn out_of_the_box() -> Self {
@@ -537,6 +594,33 @@ pub fn resolve_camera_post(
             s.lens_distortion = mix(s.lens_distortion, pr.lens_distortion, t);
             s.lens_distortion_scale = mix(s.lens_distortion_scale, pr.lens_distortion_scale, t);
             s.lens_distortion_center = s.lens_distortion_center * (1.0 - t) + pr.lens_distortion_center * t;
+        }
+        if o & PostSettings::VOLUMETRIC != 0 {
+            effect(
+                &mut s.volumetric_lighting,
+                pr.volumetric_lighting,
+                &mut s.volumetric_density,
+                pr.volumetric_density,
+                t,
+            );
+            s.volumetric_scattering = mix(s.volumetric_scattering, pr.volumetric_scattering, t);
+            s.volumetric_anisotropy = mix(s.volumetric_anisotropy, pr.volumetric_anisotropy, t);
+            s.volumetric_max_distance = mix(s.volumetric_max_distance, pr.volumetric_max_distance, t);
+            s.volumetric_height_falloff = mix(s.volumetric_height_falloff, pr.volumetric_height_falloff, t);
+            s.volumetric_base_height = mix(s.volumetric_base_height, pr.volumetric_base_height, t);
+            s.volumetric_albedo = Color::rgba(
+                mix(s.volumetric_albedo.r, pr.volumetric_albedo.r, t),
+                mix(s.volumetric_albedo.g, pr.volumetric_albedo.g, t),
+                mix(s.volumetric_albedo.b, pr.volumetric_albedo.b, t),
+                1.0,
+            );
+            s.volumetric_ambient = mix(s.volumetric_ambient, pr.volumetric_ambient, t);
+            s.volumetric_noise_intensity = mix(s.volumetric_noise_intensity, pr.volumetric_noise_intensity, t);
+            s.volumetric_noise_scale = mix(s.volumetric_noise_scale, pr.volumetric_noise_scale, t);
+            s.volumetric_noise_speed = s.volumetric_noise_speed * (1.0 - t) + pr.volumetric_noise_speed * t;
+            if t > 0.5 && !pr.volumetric_noise_texture.is_empty() {
+                s.volumetric_noise_texture = pr.volumetric_noise_texture.clone();
+            }
         }
     }
     s.enabled = any;

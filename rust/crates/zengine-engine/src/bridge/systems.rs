@@ -162,12 +162,18 @@ unsafe extern "C" fn comp_call(
         }
         if is_particles {
             if m == "IsPlaying" || m == "ParticleCount" {
-                let scene = e.scene().borrow();
-                let Some(ps) = scene.get_as::<ParticleSystem>(comp) else { return 0 };
+                let (playing, gpu_sim, cpu_len) = {
+                    let scene = e.scene().borrow();
+                    let Some(ps) = scene.get_as::<ParticleSystem>(comp) else { return 0 };
+                    (ps.playing, ps.gpu_simulation, ps.particles.len())
+                };
                 return if m == "IsPlaying" {
-                    ret(if ps.playing { 1.0 } else { 0.0 })
+                    ret(if playing { 1.0 } else { 0.0 })
+                } else if gpu_sim {
+                    let n = super::with_renderer(|r| r.gpu_particle_alive_count(comp)).flatten().unwrap_or(0);
+                    ret(n as f32)
                 } else {
-                    ret(ps.particles.len() as f32)
+                    ret(cpu_len as f32)
                 };
             }
             let mut scene = e.scene().borrow_mut();
@@ -183,7 +189,7 @@ unsafe extern "C" fn comp_call(
                     1
                 }
                 "Clear" => {
-                    ps.particles.clear();
+                    ps.clear();
                     1
                 }
                 "Emit" => {

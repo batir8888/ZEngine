@@ -1012,6 +1012,17 @@ impl EditorApp {
         }
         ui::begin_field("Async Compute (GI Overlap)");
         ui::checkbox("##rpasyncc", &mut doc.config.async_compute);
+        ui::begin_field("Volumetric Quality");
+        if ui::begin_combo("##rpvolq", doc.config.volumetric_quality.name()) {
+            for q in zengine_render::VolumetricQuality::ALL {
+                if ui::selectable(q.name(), doc.config.volumetric_quality == q) {
+                    doc.config.volumetric_quality = q;
+                }
+            }
+            ui::end_combo();
+        }
+        ui::begin_field("Volumetric Temporal");
+        ui::checkbox("##rpvoltemp", &mut doc.config.volumetric_temporal);
 
         ui::separator_text("Passes");
         ui::begin_field("Shadows");

@@ -145,6 +145,7 @@ pub(super) struct PostPass<B: RenderBackend> {
     gi_resolve: Program,
     restir: std::sync::OnceLock<Option<restir::Kernels<B>>>,
     rt_reflections: std::sync::OnceLock<Option<rt_reflections::Kernels<B>>>,
+    volumetric: std::sync::OnceLock<Option<volumetric::Kernels<B>>>,
     /// s2: linear, clamped.
     sampler: B::Sampler,
     pub(super) textures: PostTextures<B>,
@@ -291,6 +292,7 @@ impl<B: RenderBackend> PostPass<B> {
             gi_resolve: program("PSGiResolve")?,
             restir: Default::default(),
             rt_reflections: Default::default(),
+            volumetric: Default::default(),
             sampler: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
             textures: PostTextures::default(),
             time: 0.0,
@@ -626,6 +628,37 @@ impl<B: RenderBackend> PostPass<B> {
         let srcs = [Some(hdr), indirect, Some(&*depth), ao.as_deref(), Some(g), ssr.as_deref()];
         fs.pass(list, &self.screen_lighting, &lit, HDR_FORMAT, &c, &srcs)?;
         Ok(Some(lit))
+    }
+
+    /// 3D froxel volumetric lighting & fog over HDR `hdr`, returning the composited HDR image when enabled.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn volumetric_lighting(
+        &mut self,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        db: &mut AssetDatabase,
+        textures: &mut Textures<B>,
+        rt: &mut RenderTarget,
+        vp: &ViewParams<'_>,
+        f: &FrameCb,
+        light_rows: &[[f32; 4]],
+        scene_views: &super::scene::SceneViews<'_, B>,
+        samplers: &super::scene::CustomSamplers<B>,
+        hdr: &B::View,
+        timers: &mut timers::Timers<B>,
+    ) -> Result<Option<Arc<B::View>>, String> {
+        if !vp.post.enabled || !vp.post.volumetric_lighting || crate::program::no_compute() {
+            rt.volumetric = None;
+            return Ok(None);
+        }
+        let Some(kernels) = self.volumetric.get_or_init(|| volumetric::Kernels::new(device)).as_ref() else {
+            rt.volumetric = None;
+            return Ok(None);
+        };
+        let span = timers.begin(list, "GPU.Post.Volumetric");
+        let out = kernels.draw(list, device, db, textures, rt, vp, f, light_rows, scene_views, samplers, hdr)?;
+        timers.end(list, span);
+        Ok(Some(out))
     }
 
     /// Post-processing of `hdr` (with screen-space lighting already applied) into `rt` (or directly into `aa_src`

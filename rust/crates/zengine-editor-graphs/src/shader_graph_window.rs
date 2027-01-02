@@ -1550,7 +1550,7 @@ impl ShaderGraphExt for EditorApp {
                         },
                     );
                 }
-                PropertyType::Texture => {
+                PropertyType::Texture | PropertyType::Texture3D => {
                     const DEFS: [&str; 4] = ["white", "black", "gray", "bump"];
                     b.choice(
                         "Default",

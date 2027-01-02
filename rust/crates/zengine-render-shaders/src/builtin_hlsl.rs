@@ -2,6 +2,7 @@
 
 pub const DDGI: &str = include_str!("../shaders/ddgi.hlsl");
 pub const DEFERRED_LIGHTING: &str = include_str!("../shaders/deferred_lighting.hlsl");
+pub const GPU_PARTICLES: &str = include_str!("../shaders/gpu_particles.hlsl");
 pub const HI_Z: &str = include_str!("../shaders/hi_z.hlsl");
 pub const INSTANCE_CULL: &str = include_str!("../shaders/instance_cull.hlsl");
 pub const INSTANCE_LOD: &str = include_str!("../shaders/instance_lod.hlsl");
@@ -23,6 +24,7 @@ pub const RADIANCE_CASCADES: &str = include_str!("../shaders/radiance_cascades.h
 pub const RADIANCE_CASCADES_2D: &str = include_str!("../shaders/radiance_cascades_2d.hlsl");
 pub const RESTIR_GI: &str = include_str!("../shaders/restir_gi.hlsl");
 pub const RT_REFLECTIONS: &str = include_str!("../shaders/rt_reflections.hlsl");
+pub const VOLUMETRIC: &str = include_str!("../shaders/volumetric.hlsl");
 
 #[cfg(not(target_os = "emscripten"))]
 macro_rules! fsr3_shader {

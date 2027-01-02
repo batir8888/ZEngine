@@ -521,6 +521,29 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
             }
             r.num(1.0)
         }
+        // Runtime 3D texture created/updated by C# `ZEngine.Texture3D.Apply()`.
+        // k = "<existingRef>|<name>|<w>|<h>|<d>|<format>|<flags>" (flags: bit0=srgb, bit1..2=wrap, bit3..4=filter)
+        "render.tex3dUpload" => {
+            let mut parts = k.split('|');
+            let existing = parts.next().unwrap_or("");
+            let tex_name = parts.next().unwrap_or("Texture3D");
+            let w: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let h: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let d: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let fmt: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let flags: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let raw = zengine_core::base64::decode(v);
+            match upload_runtime_tex3d(e, existing, tex_name, w, h, d, fmt, flags, &raw) {
+                Some(key) => r.str(&key),
+                None => 0,
+            }
+        }
+        "render.tex3dRelease" => {
+            if k.starts_with("tex3d:") {
+                e.db().borrow_mut().register_transient_texture(k, None);
+            }
+            r.num(1.0)
+        }
         // "width height" of a render texture (asset or made by a script); nothing for other references.
         "render.rtSize" => match e.db().borrow_mut().load_texture(k).filter(|t| t.render_target) {
             Some(t) => r.str(&format!("{} {}", t.width, t.height)),
@@ -894,6 +917,38 @@ pub(super) fn upload_runtime_mesh(
         format!("mesh:{}", NEXT_MESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     };
     e.db().borrow_mut().register_transient_mesh(&key, Some(std::sync::Arc::new(mesh)));
+    Some(key)
+}
+
+/// Shared raw binary uploader for runtime GPU 3D textures (`render.tex3dUpload` and `binary_op(10)`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn upload_runtime_tex3d(
+    e: &Engine,
+    existing: &str,
+    tex_name: &str,
+    w: i32,
+    h: i32,
+    d: i32,
+    fmt: i32,
+    flags: u32,
+    raw: &[u8],
+) -> Option<String> {
+    static NEXT_TEX3D: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    if w <= 0 || h <= 0 || d <= 0 || w > 2048 || h > 2048 || d > 2048 {
+        return None;
+    }
+    let format = zengine_assets::TextureFormat::from_i32(fmt);
+    let srgb = (flags & 1) != 0;
+    let wrap = ((flags >> 1) & 3) as i32;
+    let filter = ((flags >> 3) & 3) as i32;
+    let name = if tex_name.is_empty() { "Texture3D" } else { tex_name };
+    let tex = zengine_assets::Texture::volume_3d(name, w, h, d, format, srgb, filter, wrap, raw.to_vec());
+    let key = if existing.starts_with("tex3d:") {
+        existing.to_owned()
+    } else {
+        format!("tex3d:{}", NEXT_TEX3D.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    };
+    e.db().borrow_mut().register_transient_texture(&key, Some(std::sync::Arc::new(tex)));
     Some(key)
 }
 

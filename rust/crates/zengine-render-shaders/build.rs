@@ -71,6 +71,8 @@ fn main() {
         "shaders/radiance_cascades_2d.hlsl",
         "shaders/ddgi.hlsl",
         "shaders/deferred_lighting.hlsl",
+        "shaders/gpu_particles.hlsl",
+        "shaders/volumetric.hlsl",
     ] {
         println!("cargo:rerun-if-changed={file}");
     }
@@ -123,6 +125,9 @@ fn main() {
     let ddgi_hash = fnv1a_source_hash(&ddgi_src);
     let deferred_src = format!("{}\n{}", read("shaders/zengine.hlsl"), read("shaders/deferred_lighting.hlsl"));
     let deferred_lighting_hash = fnv1a_source_hash(&deferred_src);
+    let gpu_particles_hash = fnv1a_source_hash(&read("shaders/gpu_particles.hlsl"));
+    let volumetric_src = format!("{}\n{}", read("shaders/zengine.hlsl"), read("shaders/volumetric.hlsl"));
+    let volumetric_hash = fnv1a_source_hash(&volumetric_src);
 
     let hashes_rs = format!(
         "pub const BUILTIN_HASH: u64 = 0x{builtin_hash:016x};\n\
@@ -135,7 +140,9 @@ fn main() {
          pub const RADIANCE_CASCADES_HASH: u64 = 0x{radiance_cascades_hash:016x};\n\
          pub const RADIANCE_CASCADES_2D_HASH: u64 = 0x{radiance_cascades_2d_hash:016x};\n\
          pub const DDGI_HASH: u64 = 0x{ddgi_hash:016x};\n\
-         pub const DEFERRED_LIGHTING_HASH: u64 = 0x{deferred_lighting_hash:016x};\n",
+         pub const DEFERRED_LIGHTING_HASH: u64 = 0x{deferred_lighting_hash:016x};\n\
+         pub const GPU_PARTICLES_HASH: u64 = 0x{gpu_particles_hash:016x};\n\
+         pub const VOLUMETRIC_HASH: u64 = 0x{volumetric_hash:016x};\n",
         fsr3_hashes.iter().map(|h| format!("    0x{h:016x},")).collect::<Vec<_>>().join("\n")
     );
     fs::write(out_dir.join("shader_hashes.rs"), hashes_rs).unwrap();

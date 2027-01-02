@@ -642,11 +642,12 @@ pub(super) fn execute_buffer<B: RenderBackend>(
                 dirty_state = true;
             }
             RenderCommand::DispatchCompute { shader: shader_ref, kernel, groups } => {
-                let Some((d, tlas)) = compute::prepare_dispatch(
+                let Some((d, tlas, tex_views)) = compute::prepare_dispatch(
                     cx.device,
                     cx.shaders,
                     cx.shader_errors,
                     cx.db,
+                    cx.textures,
                     cx.compute,
                     cx.rtas,
                     shader_ref,
@@ -654,7 +655,7 @@ pub(super) fn execute_buffer<B: RenderBackend>(
                 ) else {
                     continue;
                 };
-                compute::record_dispatch::<B>(cx.list, &d, &tlas, *groups)?;
+                compute::record_dispatch::<B>(cx.list, &d, &tlas, &tex_views, Some(cx.samplers.clamped), *groups)?;
             }
         }
     }

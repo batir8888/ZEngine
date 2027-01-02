@@ -158,6 +158,43 @@ impl ShadowMode {
     }
 }
 
+/// Resolution preset for the 3D froxel volumetric lighting grid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VolumetricQuality {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Ultra,
+}
+
+impl VolumetricQuality {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Ultra];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Ultra => "Ultra",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        Self::ALL.into_iter().find(|q| q.name().eq_ignore_ascii_case(name)).unwrap_or_default()
+    }
+
+    /// 3D froxel grid dimensions `[width, height, depth]`.
+    pub fn grid_size(self) -> [u32; 3] {
+        match self {
+            Self::Low => [80, 45, 32],
+            Self::Medium => [128, 72, 64],
+            Self::High => [160, 90, 64],
+            Self::Ultra => [192, 108, 96],
+        }
+    }
+}
+
 /// Allowed square shadow map resolutions for directional cascades and local shadow slices.
 pub const SHADOW_RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 pub const LOCAL_SHADOW_RESOLUTIONS: [u32; 4] = [256, 512, 1024, 2048];
@@ -432,6 +469,9 @@ pub struct RenderConfig {
     pub near_gi: NearGi,
     pub reflections: ReflectionMode,
     pub async_compute: bool,
+    // ---- Froxel 3D Volumetric Lighting ----
+    pub volumetric_quality: VolumetricQuality,
+    pub volumetric_temporal: bool,
     // ---- 2D Radiance Cascades (isolated from 3D DDGI, G-6.3) ----
     pub rc2d_enabled: bool,
     pub rc2d_cascades: u32,
@@ -475,6 +515,8 @@ impl Default for RenderConfig {
             near_gi: NearGi::ScreenSpace,
             reflections: ReflectionMode::ScreenSpace,
             async_compute: false,
+            volumetric_quality: VolumetricQuality::High,
+            volumetric_temporal: true,
             rc2d_enabled: false,
             rc2d_cascades: 4,
             rc2d_ray_count: 4,
@@ -628,6 +670,7 @@ impl RenderPipelineAsset {
                 ssr_steps: 16,
                 gi_max_rays_per_frame: 1 << 16,
                 gi_target_ms: 0.75,
+                volumetric_quality: VolumetricQuality::Low,
                 vt_tiles_per_view: 16,
                 streaming_upload_mb_per_view: 8.0,
                 ..high_cfg
@@ -661,6 +704,7 @@ impl RenderPipelineAsset {
                 ssr_steps: 32,
                 gi_max_rays_per_frame: 1 << 17,
                 gi_target_ms: 1.0,
+                volumetric_quality: VolumetricQuality::Medium,
                 vt_tiles_per_view: 24,
                 streaming_upload_mb_per_view: 12.0,
                 ..high_cfg
@@ -697,6 +741,7 @@ impl RenderPipelineAsset {
                 gi_brightest_clamp: 6.0,
                 gi_max_rays_per_frame: 1 << 19,
                 gi_target_ms: 3.0,
+                volumetric_quality: VolumetricQuality::Ultra,
                 vt_tiles_per_view: 64,
                 streaming_upload_mb_per_view: 32.0,
                 ..high_cfg
@@ -775,7 +820,15 @@ impl RenderPipelineAsset {
             c.rc2d_enabled,
         )
             .hash(h);
-        (c.rc2d_cascades, c.rc2d_ray_count, c.vt_tiles_per_view, c.streaming_upload_mb_per_view.to_bits()).hash(h);
+        (
+            c.rc2d_cascades,
+            c.rc2d_ray_count,
+            c.vt_tiles_per_view,
+            c.streaming_upload_mb_per_view.to_bits(),
+            c.volumetric_quality,
+            c.volumetric_temporal,
+        )
+            .hash(h);
     }
 
     pub fn to_json(&self) -> Json {
@@ -833,6 +886,8 @@ impl RenderPipelineAsset {
                 "nearGi": c.near_gi.name(),
                 "reflections": c.reflections.name(),
                 "asyncCompute": c.async_compute,
+                "volumetricQuality": c.volumetric_quality.name(),
+                "volumetricTemporal": c.volumetric_temporal,
             },
             "radianceCascades2d": {
                 "enabled": c.rc2d_enabled,
@@ -998,6 +1053,12 @@ impl RenderPipelineAsset {
             }
             if let Some(v) = q.get("asyncCompute").and_then(Json::as_bool) {
                 a.config.async_compute = v;
+            }
+            if let Some(v) = q.get("volumetricQuality").and_then(Json::as_str) {
+                a.config.volumetric_quality = VolumetricQuality::from_name(v);
+            }
+            if let Some(v) = q.get("volumetricTemporal").and_then(Json::as_bool) {
+                a.config.volumetric_temporal = v;
             }
         }
         if let Some(rc) = o.get("radianceCascades2d").and_then(Json::as_object) {
