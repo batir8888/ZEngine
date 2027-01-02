@@ -11,7 +11,6 @@ rust-version = "1.101.0"
 license = "MIT"
 
 [workspace.dependencies]
-zengine-geometry = { path = "crates/zengine-geometry" }
 zengine-rhi = { path = "crates/zengine-rhi" }
 schemars = "1.2.3"
 zengine-math = { path = "crates/zengine-math" }
@@ -48,10 +47,6 @@ zengine-basisu = { path = "crates/zengine-basisu" }
 zengine-basisu-encode = { path = "crates/zengine-basisu-encode" }
 zengine-build = { path = "crates/zengine-build" }
 zengine-cloth = { path = "crates/zengine-cloth" }
-zengine-model = { path = "crates/zengine-model" }
-zengine-model-mesh = { path = "crates/zengine-model-mesh" }
-zengine-model-tex = { path = "crates/zengine-model-tex" }
-zengine-model-gpu = { path = "crates/zengine-model-gpu" }
 zengine-editor-ui = { path = "crates/zengine-editor-ui" }
 zengine-editor-core = { path = "crates/zengine-editor-core" }
 zengine-editor-graphs = { path = "crates/zengine-editor-graphs" }

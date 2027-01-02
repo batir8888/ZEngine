@@ -197,7 +197,7 @@ pub fn audit_project(project_root: &Path, db: &mut AssetDatabase, settings: &Pro
                             path,
                             "mesh-high-poly",
                             format!("Mesh has {tris} triangles."),
-                            "Add LOD levels or simplify geometry (`zengine model optimize`).",
+                            "Add LOD levels or simplify geometry in your external 3D tool (e.g. ZModel).",
                         );
                     } else if tris >= 20_000 {
                         report.push(

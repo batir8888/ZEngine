@@ -2444,7 +2444,7 @@ pub fn sync_model_instances(db: &mut AssetDatabase, scene: &mut Scene, model_ref
     synced
 }
 
-/// Detects model assets (`.zmodel`, `.glb`, `.gltf`, `.fbx`) referenced in `scene` whose source files changed
+/// Detects model assets (`.glb`, `.gltf`, `.fbx`) referenced in `scene` whose source files changed
 /// on disk, invalidates their cached imports in `db`, and re-synchronizes their scene instances.
 ///
 /// Returns the list of model asset references that were reloaded.
@@ -2561,7 +2561,7 @@ mod tests {
 
     #[test]
     fn sync_model_instances_rebuilds_children_preserving_root_transform_and_user_children() {
-        fn test_zmodel_loader(path: &Path, name: &str) -> Result<ModelData, String> {
+        fn test_fbx_loader(path: &Path, name: &str) -> Result<ModelData, String> {
             let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
             let count = if text.contains("v2") { 2 } else { 1 };
             let mut nodes = Vec::new();
@@ -2577,21 +2577,24 @@ mod tests {
             }
             Ok(ModelData { name: name.to_owned(), roots, nodes, meshes, ..Default::default() })
         }
+        fn no_externals(_: &Path) -> Vec<PathBuf> {
+            Vec::new()
+        }
 
-        crate::register_zmodel_loader(test_zmodel_loader);
+        crate::register_fbx_loader(test_fbx_loader, no_externals);
 
         let dir = std::env::temp_dir().join(format!("zengine_m110_sync_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let assets_dir = dir.join("Assets");
         std::fs::create_dir_all(&assets_dir).unwrap();
-        let model_path = assets_dir.join("prop.zmodel");
+        let model_path = assets_dir.join("prop.fbx");
         std::fs::write(&model_path, "v1").unwrap();
 
         let mut db = AssetDatabase::default();
         crate::install(&mut db);
         db.set_project_root(&dir);
         db.refresh();
-        let guid = db.find_by_path("Assets/prop.zmodel").expect("zmodel record").guid.to_string();
+        let guid = db.find_by_path("Assets/prop.fbx").expect("fbx record").guid.to_string();
 
         let mut scene = Scene::default();
         let container = instantiate_model(&mut db, &mut scene, &guid, None).expect("instantiate");

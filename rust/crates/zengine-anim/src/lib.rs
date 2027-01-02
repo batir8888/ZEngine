@@ -18,8 +18,8 @@ pub use animated::{
     read_animated, read_animated_asset, resolve_animation_path, write_animated, write_animated_asset,
 };
 pub use assets::{
-    AnimAssets, FbxExternalImages, FbxLoader, ZModelLoader, create_controller_asset, import_models, install, load_clip,
-    load_controller, load_fbx, load_model, register_fbx_loader, register_zmodel_loader, save_clip, save_controller,
+    AnimAssets, FbxExternalImages, FbxLoader, create_controller_asset, import_models, install, load_clip,
+    load_controller, load_fbx, load_model, register_fbx_loader, save_clip, save_controller,
 };
 pub use cache::{
     MODEL_CACHE_FILE, compress_model_cache, model_cache_current, model_settings_hash, model_source_stamp,

@@ -6,7 +6,6 @@ mod bench;
 mod lighting;
 pub(crate) mod live;
 mod meta;
-mod model;
 mod package;
 mod prefab;
 mod project;
@@ -26,7 +25,7 @@ pub fn run(cli: &Cli, out: &Out) -> CliResult<Report> {
         return Err(crate::exit::CliError::new(
             Kind::Usage,
             format!(
-                "`{path}` does not run through the editor; --live is for scene, prefab, asset, model, project, scripts, \
+                "`{path}` does not run through the editor; --live is for scene, prefab, asset, project, scripts, \
                  cmd, schema, test list, and profile commands"
             ),
         ));
@@ -86,7 +85,6 @@ fn dispatch(cli: &Cli, out: &Out) -> CliResult<Report> {
         Cmd::Scene(c) => scene::run(g, c, out),
         Cmd::Prefab(c) => prefab::run(g, c),
         Cmd::Asset(c) => asset::run(g, c),
-        Cmd::Model(c) => model::run(g, c),
         Cmd::Schema(c) => schema::run(g, c, out),
         Cmd::Package(c) => package::run(g, c),
         Cmd::Shader(c) => shader::run(g, c, out),

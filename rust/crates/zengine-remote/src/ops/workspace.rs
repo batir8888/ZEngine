@@ -92,8 +92,6 @@ impl Workspace<'static> {
         }
         let mut db = AssetDatabase::new();
         db.set_project_root(root);
-        #[cfg(feature = "modeling")]
-        super::model::register_zmodel_loader();
         zengine_anim::install(&mut db);
         let (_, missing) = db.refresh_tracking_metas(access == Access::Write);
         let mut ws = Workspace {

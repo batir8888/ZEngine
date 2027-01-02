@@ -232,7 +232,7 @@ pub struct EditorApp {
     pub(super) asset_watcher: DirectoryWatcher,
     pub pending_asset_changes: bool,
     pub pending_script_changes: bool,
-    /// Last synced file stamps for model assets referenced in the open scene (`.zmodel`, `.glb`, `.gltf`, `.fbx`).
+    /// Last synced file stamps for model assets referenced in the open scene (`.glb`, `.gltf`, `.fbx`).
     pub model_sync_stamps: HashMap<String, u64>,
     pub(super) last_full_asset_check: f64,
     pub(super) last_script_poll: f64,
@@ -532,8 +532,6 @@ impl EditorApp {
 
 /// `cargo run -p zengine-editor -- [project] [options]`.
 pub fn run_with_args(args: Vec<String>, extensions: crate::hooks::EditorExtensions) -> i32 {
-    // Register editable `.zmodel` asset loader for the editor and its build pipeline.
-    zengine_remote::ops::model::register_zmodel_loader();
     // Play mode keeps full speed while another window has the focus.
     zengine_platform::os::disable_power_throttling();
     let mut app = EditorApp::with_extensions(Args::parse(&args), extensions);

@@ -17,17 +17,6 @@ use crate::clip::AnimationClip;
 use crate::controller::AnimatorController;
 use crate::model::{ModelData, apply_model_import_settings, load_gltf, model_import_settings};
 
-/// Loader hook for source `.zmodel` files (registered by editor/CLI via `zengine-model`;
-/// shipped game builds pack `.zmodel` as GLB bytes so players do not need `zengine-model`).
-pub type ZModelLoader = fn(&Path, &str) -> Result<ModelData, String>;
-
-static ZMODEL_LOADER: OnceLock<ZModelLoader> = OnceLock::new();
-
-/// Registers the `.zmodel` source loader once for the process (idempotent).
-pub fn register_zmodel_loader(loader: ZModelLoader) {
-    let _ = ZMODEL_LOADER.set(loader);
-}
-
 /// Loader hook for source `.fbx` files (registered by editor/CLI via `zengine-fbx`;
 /// shipped game builds pack `.fbx` models into `model.pmdl` so players do not link `ufbx`).
 pub type FbxLoader = fn(&Path, &str) -> Result<ModelData, String>;
@@ -89,21 +78,7 @@ fn sub_index(sub: &str, prefix: &str) -> Option<usize> {
 
 fn load_model_from_source(file: &Path, guid: &str) -> Result<ModelData, String> {
     let ext = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if ext == "fbx" {
-        load_fbx(file, guid)
-    } else if ext == "zmodel" {
-        // Packed game builds ship compiled GLB bytes under the `.zmodel` path so players stay lean.
-        let is_packed_glb = files::read_binary_file(file).is_ok_and(|b| b.starts_with(b"glTF"));
-        if is_packed_glb {
-            load_gltf(file, guid)
-        } else if let Some(loader) = ZMODEL_LOADER.get() {
-            loader(file, guid)
-        } else {
-            Err("no .zmodel loader registered in this binary".into())
-        }
-    } else {
-        load_gltf(file, guid)
-    }
+    if ext == "fbx" { load_fbx(file, guid) } else { load_gltf(file, guid) }
 }
 
 fn import_model(db: &AssetDatabase, guid: &str) -> Option<Arc<ModelData>> {
@@ -116,10 +91,8 @@ fn import_model(db: &AssetDatabase, guid: &str) -> Option<Arc<ModelData>> {
     let stamp = model_source_stamp(&file);
     let settings = model_import_settings(db, &path);
     let shash = model_settings_hash(&settings, guid);
-    let player_zmodel =
-        ZMODEL_LOADER.get().is_none() && file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zmodel"));
     if let Ok(bytes) = files::read_binary_file(&cache)
-        && let Some(cached) = crate::cache::decode_import(&bytes, stamp, shash, player_zmodel)
+        && let Some(cached) = crate::cache::decode_model_cache(&bytes, stamp, shash)
     {
         return Some(Arc::new(cached));
     }

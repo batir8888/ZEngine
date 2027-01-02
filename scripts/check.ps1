@@ -141,13 +141,9 @@ try {
                 if ($hasNextest) {
                     & cargo nextest run --test-threads 6 -p zengine-render --test it -E 'not test(/^d3d12::/)'
                     if ($LASTEXITCODE -ne 0) { throw "Vulkan render tests failed" }
-                    & cargo nextest run --test-threads 6 -p zengine-model --test it -E 'test(/^(styles|families|dynamics)::/)'
-                    if ($LASTEXITCODE -ne 0) { throw "Vulkan model tests failed" }
                 } else {
                     & cargo test -p zengine-render --test it -- --skip d3d12::
                     if ($LASTEXITCODE -ne 0) { throw "Vulkan render tests failed" }
-                    & cargo test -p zengine-model --test it -- styles:: families:: dynamics::
-                    if ($LASTEXITCODE -ne 0) { throw "Vulkan model tests failed" }
                 }
             } finally {
                 $env:ZENGINE_BACKEND = $prevBackend

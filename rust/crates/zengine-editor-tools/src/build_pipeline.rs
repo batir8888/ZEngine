@@ -82,8 +82,8 @@ mod web_trim;
 
 use self::aot::{ensure_fresh_aot_zengine, publish_aot};
 use self::assets::{
-    category, collect_build_assets, inner_ext, now_text, packed_lighting, packed_zmodel, rel_path, remove_empty_dirs,
-    sync_file, walk_files,
+    category, collect_build_assets, inner_ext, now_text, packed_lighting, rel_path, remove_empty_dirs, sync_file,
+    walk_files,
 };
 pub use self::pak::pack_content_bundles;
 use self::pak::{PlayerSupport, write_pak_incremental, write_tar_gz};
@@ -871,7 +871,7 @@ impl BuildPipelineExt for EditorApp {
             }
         }
 
-        // ---- model import cache: reachable glTF / GLB / FBX / zmodel imported into compact model.pmdl ----
+        // ---- model import cache: reachable glTF / GLB / FBX imported into compact model.pmdl ----
         {
             progress!("Import models", 0.0, "");
             let db = self.db();
@@ -1030,7 +1030,7 @@ impl BuildPipelineExt for EditorApp {
         };
 
         // ---- content (reachable files under Assets, excluding script sources and cache_only sources) ----
-        // Encode `.lighting` (BC6H / planar half-float) and `.zmodel` -> GLB in parallel across cores.
+        // Encode `.lighting` (BC6H / planar half-float) in parallel across cores.
         progress!("Copy content", 0.0, "");
         let root = self.project_root.clone();
         let is_script = |p: &Path| matches!(inner_ext(p).as_str(), ".cs" | ".asmdef" | ".asmref");
@@ -1053,7 +1053,7 @@ impl BuildPipelineExt for EditorApp {
         let use_bc6h = !web;
         zengine_platform::JobSystem::get().parallel_for(asset_candidates.len(), |i| {
             let (ref f, ref rel) = asset_candidates[i];
-            let packed = packed_lighting(f, &root, rel, use_bc6h).or_else(|| packed_zmodel(f, &root, rel));
+            let packed = packed_lighting(f, &root, rel, use_bc6h);
             if packed.is_some() {
                 *packed_assets[i].lock().unwrap_or_else(|e| e.into_inner()) = packed;
             }

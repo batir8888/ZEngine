@@ -59,9 +59,5 @@ filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(/^runtime/) | binary
 priority = 100
 
 [[profile.default.overrides]]
-filter = 'package(zengine-model) & test(/^(quad_remesh|remesh_bool_rig|paint_tools|material_stack|game_ready|families|styles|dynamics|modifiers_sculpt|retopo|reference_fit)::/)'
-priority = 60
-
-[[profile.default.overrides]]
 filter = 'package(zengine-render) & (test(/^d3d12::a_window_renders/) | test(/^vulkan::/) | test(/^precompile::/) | test(/^shadergraph::/)) | package(zengine-gi-gpu)'
 priority = 50

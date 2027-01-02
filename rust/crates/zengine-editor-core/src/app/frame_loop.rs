@@ -450,7 +450,6 @@ impl EditorApp {
                     (pf, md)
                 };
                 if !models_changed.is_empty() {
-                    self.workspace.panels.zmodel_summary_stamp = 0;
                     let n = models_changed.len();
                     self.set_status(&format!("Reloaded {n} model asset{}", if n == 1 { "" } else { "s" }), 0);
                 }

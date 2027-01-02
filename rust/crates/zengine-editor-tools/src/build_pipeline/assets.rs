@@ -1,4 +1,4 @@
-//! Build asset dependency discovery, incremental file sync, directory walks, and lighting/zmodel packing.
+//! Build asset dependency discovery, incremental file sync, directory walks, and lighting packing.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -330,38 +330,6 @@ pub(super) fn packed_lighting(src: &Path, root: &Path, rel: &str, bc6h: bool) ->
     };
     std::fs::create_dir_all(staged.parent()?).ok()?;
     std::fs::write(&staged, packed).ok()?;
-    Some(staged)
-}
-
-/// Compiles an editable `.zmodel` source file into a compact GLB binary cached in `Library/BuildModels/`
-/// so shipped desktop and web players load it with `zengine-anim`'s GLB reader without linking `zengine-model`.
-pub(super) fn packed_zmodel(src: &Path, root: &Path, rel: &str) -> Option<PathBuf> {
-    if !rel.to_ascii_lowercase().ends_with(".zmodel") {
-        return None;
-    }
-    let staged = root.join("Library").join("BuildModels").join(rel);
-    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    if let (Some(s), Some(t)) = (modified(src), modified(&staged))
-        && t >= s
-    {
-        return Some(staged);
-    }
-    let doc = match zengine_model::ModelDocument::load_file(src) {
-        Ok(d) => d,
-        Err(e) => {
-            log_warn!("Build: failed to load .zmodel {rel}: {e}");
-            return None;
-        }
-    };
-    let glb = match zengine_model::glb::export_glb_bytes(&doc) {
-        Ok(b) => b,
-        Err(e) => {
-            log_warn!("Build: failed to compile .zmodel {rel} to GLB: {e}");
-            return None;
-        }
-    };
-    std::fs::create_dir_all(staged.parent()?).ok()?;
-    std::fs::write(&staged, glb).ok()?;
     Some(staged)
 }
 

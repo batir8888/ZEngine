@@ -15,6 +15,5 @@ zengine-ui.workspace = true
 zengine-script.workspace = true
 zengine-engine.workspace = true
 zengine-remote.workspace = true
-zengine-model.workspace = true
 zengine-editor-core.workspace = true
 serde_json.workspace = true

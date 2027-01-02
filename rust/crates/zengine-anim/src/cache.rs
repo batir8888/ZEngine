@@ -832,12 +832,6 @@ pub fn read_model_cache(file: &Path, stamp: u64, settings_hash: u64) -> Option<M
 
 /// Decodes a `PMDL`/`PMDZ` buffer into [`ModelData`].
 pub fn decode_model_cache(d: &[u8], stamp: u64, settings_hash: u64) -> Option<ModelData> {
-    decode_import(d, stamp, settings_hash, false)
-}
-
-// The player cannot regenerate an editable .zmodel. Its two UV channels fit the v1
-// format. Still require the exact stamp and settings when running a source project.
-pub(crate) fn decode_import(d: &[u8], stamp: u64, settings_hash: u64, player_zmodel: bool) -> Option<ModelData> {
     if d.len() < MODEL_HEADER || (&d[0..4] != b"PMDL" && &d[0..4] != b"PMDZ") {
         return None;
     }
@@ -845,7 +839,7 @@ pub(crate) fn decode_import(d: &[u8], stamp: u64, settings_hash: u64, player_zmo
     let version = u32::from_le_bytes(rd(d, 4));
     let st = u64::from_le_bytes(rd(d, 8));
     let sh = u64::from_le_bytes(rd(d, 16));
-    let legacy_player = version == 1 && (stamp == 0 || player_zmodel);
+    let legacy_player = version == 1 && stamp == 0;
     if (!legacy_player && version != MODEL_CACHE_VERSION) || (stamp != 0 && (st != stamp || sh != settings_hash)) {
         return None;
     }
@@ -972,16 +966,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_project_zmodel_still_checks_the_stamp_and_import_settings() {
+    fn legacy_model_cache_requires_stamp_zero_for_v1() {
         let model = ModelData { name: "Tree".into(), ..ModelData::default() };
-        // Without any extra UV streams the two payload formats are identical.
         let mut v1 = model_cache_bytes(&model, 123, 456).unwrap();
         v1[4..8].copy_from_slice(&1_u32.to_le_bytes());
-        assert_eq!(decode_import(&v1, 123, 456, true).unwrap().name, "Tree");
-        assert!(decode_import(&v1, 124, 456, true).is_none());
-        assert!(decode_import(&v1, 123, 457, true).is_none());
         assert!(decode_model_cache(&v1, 123, 456).is_none());
-        assert!(decode_model_cache(&v1, 0, 0).is_some());
+        assert_eq!(decode_model_cache(&v1, 0, 0).unwrap().name, "Tree");
     }
 
     #[test]

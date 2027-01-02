@@ -756,7 +756,6 @@ impl EditorApp {
             }
             "scene.open" => self.remote_open_scene(p, meta),
             "scene.save" => self.remote_save_scene(p, meta),
-            "model.pbr_sheet" => self.remote_model_pbr_sheet(p),
             _ => err(Kind::NotFound, format!("Unknown method '{name}'")),
         }
     }
@@ -1241,63 +1240,6 @@ impl EditorApp {
         .human(format!("Merged {} shard(s) ({} object(s)) into {path}", mstats.shard_count, mstats.object_count)))
     }
 
-    /// Renders a posed GPU PBR contact sheet of a `.zmodel`/`.glb`/`.fbx`
-    /// asset using ZEngine's real PBR renderer into an offscreen render target.
-    fn remote_model_pbr_sheet(&mut self, p: &Json) -> CliResult<Report> {
-        let model_raw = p["model"].as_str().unwrap_or("");
-        let out_raw = p["out"].as_str().unwrap_or("");
-        if model_raw.is_empty() || out_raw.is_empty() {
-            return err(Kind::Usage, "model.pbr_sheet requires 'model' and 'out'");
-        }
-        if self.headless_daemon()
-            && self.renderer.is_none()
-            && let Err(e) = self.ensure_headless_renderer(false)
-        {
-            return err(Kind::Internal, e);
-        }
-        if self.renderer.is_none() {
-            return err(Kind::Internal, "The editor has no GPU renderer");
-        }
-        let tile = (p["tileSize"].as_i64().unwrap_or(512) as u32).clamp(128, 1024);
-
-        // Resolve model GUID and invalidate cache so the latest file is rendered.
-        let guid = {
-            let mut db = self.engine.db().borrow_mut();
-            db.refresh();
-            let rec = {
-                let ws = zengine_remote::ops::workspace::Workspace::attach(&self.project_root, &mut db);
-                ws.asset(model_raw)?
-            };
-            if rec.is_folder {
-                return err(Kind::NotFound, format!("'{model_raw}' is a folder, not a model asset"));
-            }
-            db.invalidate_asset(&rec.guid);
-            rec.guid
-        };
-
-        let mut opts: zengine_model_gpu::runtime_sheet::Options = match p.get("opts") {
-            Some(v) if !v.is_null() => serde_json::from_value(v.clone())
-                .map_err(|e| CliError::new(Kind::Usage, format!("invalid PBR sheet settings: {e}")))?,
-            _ => Default::default(),
-        };
-        opts.sheet.tile_size = tile;
-        let renderer = self.renderer.as_mut().expect("renderer");
-        let sheet =
-            zengine_model_gpu::runtime_sheet::render(renderer, &mut self.engine.db().borrow_mut(), &guid, &opts)
-                .map_err(|e| CliError::new(Kind::ValidationFailed, e.to_string()))?;
-        let (width, height) = sheet.dimensions();
-        let out_path = self.project_root.join(out_raw);
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| CliError::new(Kind::Internal, e.to_string()))?;
-        }
-        sheet.save(&out_path).map_err(|e| CliError::new(Kind::Internal, format!("cannot save preview: {e}")))?;
-        Ok(Report::new(json!({
-            "path": out_path.to_string_lossy(),"width":width,"height":height,
-            "views":opts.sheet.views,"time":opts.sheet.time,"clip":opts.sheet.clip,"mode":"pbr",
-        }))
-        .human(format!("Rendered GPU PBR sheet '{}' ({width}x{height})", out_path.display())))
-    }
-
     /// Scene, asset and project-settings methods: the operations the offline commands run, on the open scene and
     /// the editor's asset database.
     fn remote_data_call(&mut self, m: &methods::Method, params: &Json, meta: &CallMeta) -> CliResult<Report> {
@@ -1391,32 +1333,6 @@ impl EditorApp {
                     ops::run_assets(&mut ws, m.name, &p)
                 };
                 if res.is_ok() && m.mutates && !p.bool("dryRun") {
-                    if m.name.starts_with("model.") {
-                        let synced = {
-                            let mut db = self.engine.db().borrow_mut();
-                            let guid = target_asset
-                                .as_deref()
-                                .and_then(|t| {
-                                    db.find_by_path(t).or_else(|| db.find_by_guid(zengine_core::Guid::parse(t)))
-                                })
-                                .map(|rec| rec.guid.to_string());
-                            if let Some(guid) = guid {
-                                let mut scene = self.engine.scene().borrow_mut();
-                                let n = zengine_anim::sync_model_instances(&mut db, &mut scene, &guid);
-                                let now = db.asset_file_stamp(&guid);
-                                if now != 0 {
-                                    self.model_sync_stamps.insert(guid, now);
-                                }
-                                n
-                            } else {
-                                0
-                            }
-                        };
-                        self.workspace.panels.zmodel_summary_stamp = 0;
-                        if synced > 0 {
-                            self.engine.mark_scene_dirty();
-                        }
-                    }
                     self.emit_event(
                         "asset.changed",
                         meta.agent_id.as_deref(),
