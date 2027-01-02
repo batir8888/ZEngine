@@ -12,6 +12,13 @@ test "cube primitive topology and check" {
 
     let rep = check_mesh(m, CheckOpts {})
     assert rep.passed
+
+    let cyl = zmodel.geom.prim_cylinder(0.5, 1.0, 16, 2, math.Vec3.ZERO, zmodel.geom.CapMode.Strip)?
+    let cyl_rep = check_mesh(cyl, CheckOpts {})
+    assert cyl_rep.passed
+    assert cyl_rep.summary.boundary_edges == 0
+    assert cyl_rep.summary.non_manifold_edges == 0
+    assert cyl_rep.summary.quads == cyl_rep.summary.faces
 }
 
 test "polygonal ops extrude inset subdivide mirror solidify" {

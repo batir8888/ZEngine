@@ -273,54 +273,25 @@ priv fn add_cap(
         }
         CapMode.Strip => {
             if n % 2 == 0 && n >= 4 {
-                let half = n / 2
-                // Quad strip across opposite pairs
-                let i: u64 = 0
-                while i + 1 < half {
-                    let a = ring[i]
-                    let b = ring[i + 1]
-                    let c = ring[n - 1 - i]
-                    let d = ring[n - 2 - i]
-                    if b == d {
-                        let _ = add_oriented_face(
-                            mut m,
-                            [a, b, c],
-                            [LoopData { uv: v2(0.0, 0.0) }, LoopData { uv: v2(1.0, 0.0) }, LoopData { uv: v2(0.5, 1.0) }],
-                            outward,
-                            0,
-                            false,
-                        )?
-                    } else if i == 0 {
-                        let _ = add_oriented_face(
-                            mut m,
-                            [a, b, d, c],
-                            [
-                                LoopData { uv: v2(0.0, 0.0) },
-                                LoopData { uv: v2(1.0, 0.0) },
-                                LoopData { uv: v2(1.0, 1.0) },
-                                LoopData { uv: v2(0.0, 1.0) },
-                            ],
-                            outward,
-                            0,
-                            false,
-                        )?
-                    } else {
-                        let prev_top = ring[n - i]
-                        let _ = add_oriented_face(
-                            mut m,
-                            [a, b, d, prev_top],
-                            [
-                                LoopData { uv: v2(0.0, 0.0) },
-                                LoopData { uv: v2(1.0, 0.0) },
-                                LoopData { uv: v2(1.0, 1.0) },
-                                LoopData { uv: v2(0.0, 1.0) },
-                            ],
-                            outward,
-                            0,
-                            false,
-                        )?
-                    }
-                    i += 1
+                let quads = n / 2 - 1
+                for k in 0..quads {
+                    let a = ring[k]
+                    let b = ring[k + 1]
+                    let c = ring[n - 2 - k]
+                    let d = ring[n - 1 - k]
+                    let _ = add_oriented_face(
+                        mut m,
+                        [a, b, c, d],
+                        [
+                            LoopData { uv: v2(0.0, 0.0) },
+                            LoopData { uv: v2(1.0, 0.0) },
+                            LoopData { uv: v2(1.0, 1.0) },
+                            LoopData { uv: v2(0.0, 1.0) },
+                        ],
+                        outward,
+                        0,
+                        false,
+                    )?
                 }
             } else {
                 add_cap(mut m, ring, outward, cap_center, CapMode.Fan)?

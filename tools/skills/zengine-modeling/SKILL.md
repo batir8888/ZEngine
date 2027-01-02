@@ -1,58 +1,72 @@
 ---
 name: zengine-modeling
-description: "Создавай и дорабатывай 3D-модели в ZEngine через zengine model, JSON-рецепты .zmodel и ZEngine.Modeling. Применяй для формы по референсу, скульптинга, рига, одежды, покраски, LOD и экспорта GLB."
+description: "Создавай и дорабатывай 3D-модели и PBR-текстуры для ZEngine через самостоятельный Blood CLI zmodel (tools/zmodel/), JSON-рецепты, .zmodel и экспорт в GLB."
 ---
 
-# Моделирование в ZEngine
+# Моделирование и текстурирование для ZEngine (`zmodel`)
 
-**Взаимодействуй с ZEngine только через CLI `zengine` и публичный C# API движка.** Не управляй GUI, не вызывай RPC и внутренние функции напрямую, не читай и не изменяй файлы сцен, префабов, моделей `.zmodel`, метаданных и настроек в обход этих интерфейсов. Если оба интерфейса не поддерживают нужную операцию, сообщи об ограничении.
+Подсистема моделирования и текстурирования вынесена из движка ZEngine в самостоятельный headless-инструмент **`zmodel`** на языке Blood ([tools/zmodel/](../../../tools/zmodel/README.md)). Команд `zengine model ...`, формата `.zmodel` внутри движка и C# API `ZEngine.Modeling` больше нет: модели создаются и редактируются в `zmodel`, а в проект ZEngine передаются готовые бинарные **`.glb`** (glTF 2.0 Binary) с встроенными PBR-картами.
 
-Сохраняй редактируемый исходник и воспроизводимый рецепт. При анализе существующего ассета начни с осмотра без пересборки. При создании задай реальные размеры и опорные точки, проверь силуэт с нескольких сторон до детализации. Для локальной правки сравни до и после в одинаковых проекциях.
+Сохраняй редактируемый исходник `.zmodel` и декларативный JSON-рецепт отдельно от экспортируемого `.glb` (например, в рабочей папке вне `Assets/` или рядом в `Source/`), а в `Assets/Models/` клади готовый `.glb`. При анализе существующей модели начинай с осмотра без пересборки. При создании задавай реальные размеры в метрах и проверяй силуэт с нескольких сторон до детализации.
 
 ## Выбери справочник по текущей задаче
 
 | Задача | Что открыть |
 |---|---|
-| Найти подходящий инструмент, понять хранение и импорт | [Формат, возможности ядра и команды CLI](references/overview.md) |
-| Построить форму, выполнить скульптинг, ретопологию, UV или LOD | [Форма и процедурная генерация](references/shape.md) |
-| Повторить пропорции по фото, совместить камеру, уточнить контур | [Референсы, маски и ориентиры](references/reference.md) |
-| Создать тело, одежду, волосы или риг и проверить деформации | [Персонажи и костюмы](references/character.md) |
-| Настроить слои, кисти, проекции и карты PBR | [Покраска и материалы](references/texturing.md) |
-| Собрать детали с креплениями, размерами и зависимостями | [Параметрические сборки](references/assemblies.md) |
-| Найти JSON-пример конкретной операции | [Операции RecipeStep](references/operations.md) и `model schema` установленной версии |
-| Разобрать дефект, сравнить версии, восстановить историю | [Проверка и ремонт](references/review.md) |
-| Автоматизировать операции из редактора | [C# ModelTools и ModelSession](references/api.md) |
+| Архитектура `zmodel`, команды CLI и обмен с ZEngine через GLB | [Обзор и команды CLI](references/overview.md) |
+| Построить форму: примитивы, селекторы, полигональные операции и UV | [Форма и UV](references/shape.md) |
+| Настроить процедурные текстуры, нормали по фото, проекции, покраску, запекание и стек слоёв | [Текстурирование и PBR](references/texturing.md) |
+| Найти JSON-пример конкретной операции рецепта | [Операции рецепта](references/operations.md) и `zmodel schema` |
+| Проверить геометрию, УФ-развёртку и рендер контакт-листов | [Проверка и осмотр](references/review.md) |
+| Статус расширенных модулей (Фазы 2–3 переноса на Blood) | [tools/zmodel/ROADMAP.md](../../../tools/zmodel/ROADMAP.md) |
 
 ## Подготовка
 
-- Найди CLI в указанной пользователем поставке, в `PATH` или в дереве движка (`dist/zengine.exe`, `rust/target/release/zengine.exe`, `rust/target/debug/zengine.exe`). Проверь `model --help`. Для живого редактора используй CLI той же версии. `zengine-editor.exe --help` запустит GUI.
-- Отделяй каталог движка от проекта с `Assets` и `ProjectSettings`. Проверь `& $z -p $project project info --json`. Если нужен самостоятельный ассет и проекта нет, создай пустой проект в свободной рабочей папке командой `& $z project new $project --empty --json`. Не размещай модели пользователя в каталоге поставки по умолчанию.
-- В примерах PowerShell `$z`, `$project` и `$skill` — абсолютные пути к CLI, проекту и каталогу этого `SKILL.md`. Для внешних JSON и PNG используй абсолютные пути. `Assets/...` отсчитывается от проекта. Пиши JSON в UTF-8 без BOM. `build` принимает путь, `op` и `--opts` принимают `"@$file"`.
-- `build` может перезаписать результат (включая историю), `op` и `batch` меняют модель на месте. Для итераций используй свободные имена или копию без дублирования `.meta`. Удачные правки переноси в рецепт и проверяй чистую пересборку.
-- Единицы и оси: левосторонняя система, Y вверх, метры (в окне выкроек `patterns.py` — миллиметры), время в секундах, углы в градусах. Индексы материалов, вершин, граней, сторон выкроек и проекций в JSON начинаются с нуля. Камера `front` смотрит от `−Z`, `side` от `+X`. Селектор `facing:"front"` означает `+Z`, поэтому для видимой спереди плоскости используй `"-Z"`.
+- Собери или найди бинарник `zmodel.exe` из каталога `tools/zmodel/` репозитория ZEngine:
 
-## Сборка и просмотр
+```powershell
+Push-Location tools/zmodel
+New-Item -ItemType Directory -Force Temp | Out-Null
+blood build -o Temp\zmodel.exe
+Pop-Location
+```
 
-Пример первого прогона на [полой вазе](assets/vase.json). Для своей задачи задай собственные рецепт, путь модели и новый каталог проверки.
+- Можно также запускать напрямую через `blood run -- <аргументы>` из `tools/zmodel/`. Проверь `zmodel.exe --help` и `zmodel.exe schema`.
+- Пиши JSON-рецепты в UTF-8 (поддерживается и UTF-8 с BOM из Windows PowerShell). Для `op` передавай шаг как `@file.json`, чтобы PowerShell не удалял кавычки внутри JSON.
+- `build` перезаписывает выходной `.zmodel`, `op`, `uv` и `bake` изменяют `.zmodel` на месте. Для итераций сохраняй промежуточные версии рецепта и проверяй чистую пересборку.
+- Единицы и оси: левосторонняя система координат, Y вверх, метры, углы в градусах (совпадает с ZEngine; при `export` / `import` `.glb` выполняется зеркалирование X и перестановка обхода треугольников). Камера `front` смотрит от `−Z`, `side` от `+X`. Селектор `facing: "front"` означает `+Z`, поэтому для видимой спереди грани используй `"-Z"`.
+
+## Сборка, просмотр и экспорт в ZEngine
+
+Пример первого прогона на [примере рецепта](assets/vase.json). В примерах `$zmodel`, `$skill` и `$work` — пути к `zmodel.exe`, каталогу этого `SKILL.md` и рабочей папке.
 
 ```powershell
 $recipe = "$skill/assets/vase.json"
-$model = 'Assets/Tide.zmodel'
-$out = "$project/Temp/Tide-v01"
-$validation = & $z -p $project model validate-recipe $recipe --json | ConvertFrom-Json
-if ($LASTEXITCODE -or !$validation.data.passed) { $validation; throw 'Invalid recipe' }
-& $z -p $project model build $recipe $model --check --json
-if ($LASTEXITCODE) { throw 'model build failed' }
-python "$skill/scripts/review.py" $project $model $out --cli $z --tile-size 512
+$model = "$work/Vase.zmodel"
+$glb = "$project/Assets/Models/Vase.glb"
+$out = "$work/Temp/Vase-v01"
+
+$validation = & $zmodel validate-recipe $recipe | ConvertFrom-Json
+if ($LASTEXITCODE -or !$validation.passed) { $validation; throw 'Invalid recipe' }
+
+& $zmodel build $recipe $model --export-glb $glb --check
+if ($LASTEXITCODE) { throw 'zmodel build failed' }
+
+python "$skill/scripts/review.py" $model $out --cli $zmodel --tile-size 256
 ```
 
-Для имеющейся модели начни со строки `python`. [review.py](scripts/review.py) на Python 3.9+ без внешних библиотек сохраняет `describe.json`, `check.json` и два листа с JSON-отчётами. Для поз, камер и ограничений передай файлы `--sheet-opts` и `--check-opts` обычными путями. Код 2 при `data.passed:false` оставляет листы для диагностики. При ошибке запуска изучи stderr и отчёт команды. Для новой итерации выбери новый `$out`. Финальные изображения и экспорт для пользователя сохрани вне Temp.
-
-Без Python выполни `model describe`, `model check` и `model sheet` с `--mode clay` и `--mode color`, каждый раз передавая `--no-wireframe` для листа. Для импорта сначала используй `& $z -p $project model from-asset Assets/Source.glb $model --json` с новым именем назначения (поддерживаются glTF, GLB и FBX). При обратном импорте GLB восстанавливаются сетки, UV0/UV1, веса, кадры суставов/морфов, встроенные карты и свойства ZEngine, но теряются история мазков, теги, исходные выкройки, модификаторы и нетронутые кривые анимации — оригинал `.zmodel` сохраняй отдельно.
+- [review.py](scripts/review.py) (Python 3.9+, без внешних библиотек) сохраняет `describe.json`, `check.json` и два контакт-листа `clay.png` и `color.png`. При `passed: false` скрипт возвращает код `2`, но сохраняет листы для диагностики.
+- Без Python используй напрямую `zmodel describe`, `zmodel check` и `zmodel sheet` с `--mode clay` и `--mode color` (`--no-wireframe` для чистого просмотра текстур, `--mode normals` / `uv_checker` / `wireframe` / `roughness` / `height` для диагностики).
+- Обратный импорт из GLB выполняется командой `zmodel import Source.glb Editable.zmodel --json`. При импорте восстанавливаются сетки, UV0, материалы и встроенные PNG-текстуры, но не восстанавливается исходный JSON-рецепт — храни `.zmodel` и рецепт отдельно.
+- После экспорта `.glb` в `Assets/Models/` движок ZEngine импортирует его стандартно через `AssetDatabase` (или `zengine -p $project asset list` / `scene instantiate`).
 
 ## Приёмка
 
-1. Открой `clay.png` и `color.png`. На уменьшении проверь узнаваемость и силуэт, в полном размере осмотри стыки, толщину кромок, оттенки и швы. Для невидимых мест добавь `--view back --view bottom`, для сетки `--mode wireframe`. Сравни с исходником в тех же камерах. Исправь видимые дефекты и повтори затронутые проверки.
-2. Проверь `data.check.passed` у `build --check` или `data.passed` у `check` отдельно от `ok`. Разбери `data.issues`, включая `warn`. Смотри координаты `locations` через `--focus=x0,y0,z0,x1,y1,z1` в мировых единицах. Проверь `summary.dimensions` и `estimated_tris`. Поле `tris` считает только исходные треугольные грани. Для бюджета задай `{"max_tris":5000}` со своим пределом. Выше 200 000 граней общая статическая проверка контактов пропускается.
-3. Для финальной проверки PBR в запущенном редакторе проекта вызови `& $z -p $project model pbr-sheet $model "$out/pbr.png" --json`. CPU-режим `color` показывает упрощённый свет. При запросе GLB выполни `& $z -p $project model export $model "$project/Tide.glb" --json`. Оставь исходники для правок.
-4. Верни пути к результатам, покажи проверенное изображение, укажи размеры, бюджет и оставшиеся замечания. Отдельно отметь, если для задачи требовалась проверка в редакторе или в движении и её не удалось выполнить.
+1. Открой `clay.png` и `color.png`. Проверь силуэт, пропорции, отсутствие дыр, швов текстуры и растяжений UV (при сомнениях сделай `--mode uv_checker` и `--mode normals`).
+2. Проверь поле `passed` в `check.json` и разбери `issues` (`non_manifold`, `open_boundary`, `degenerate_faces`, `over_budget`, `uv_out_of_bounds`, `uv_zero_area`). Проверь `summary.dimensions` и `estimated_tris` (при необходимости передай `--max-tris <лимит>`).
+3. Убедись, что экспортированный `.glb` лежит в целевом каталоге проекта ZEngine и имеет ненулевой размер. Оставь исходный рецепт и `.zmodel` для дальнейших правок.
+4. Верни пути к результатам (`.glb`, `.zmodel`, рецепт, проверенные PNG), укажи габариты, число треугольников и оставшиеся замечания.
+
+## Ограничения текущей фазы
+
+Реализована **Фаза 1** (`BMesh`, 7 примитивов, селекторы, полигональные операции, `TriBvh`, UV `box`/`planar`/`cylindrical`/`spherical`/`lscm`, процедурные текстуры, нормали 1:1 по фото, проекции, запекание карт, 2D/3D покраска, `MaterialStack`, `.zmodel`, GLB экспорт/импорт, CPU контакт-лист). CSG-булевы, стек модификаторов, скульптинг, ремеш/децимация/LOD, риггинг/анимация, одежда/волосы и параметрические сборки относятся к **Фазам 2–3** ([ROADMAP.md](../../../tools/zmodel/ROADMAP.md)); если задача требует их — сообщи об ограничении или предложи альтернативу.

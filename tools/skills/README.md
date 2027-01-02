@@ -12,7 +12,7 @@
 | Собрать и проверить HUD, меню или окно редактора | [zengine-ui](zengine-ui/SKILL.md) |
 | Настроить движение тела, столкновения, триггеры или ткань | [zengine-physics](zengine-physics/SKILL.md) |
 | Проверить навигацию, настроить Terrain, тайлмап или подгрузку мира | [zengine-world](zengine-world/SKILL.md) |
-| Сделать или изменить модель по рецепту, проверить виды, подготовить GLB | [zengine-modeling](zengine-modeling/SKILL.md) |
+| Сделать или изменить 3D-модель и PBR-текстуры через Blood CLI `zmodel` (`tools/zmodel/`) и экспортировать GLB | [zengine-modeling](zengine-modeling/SKILL.md) |
 | Проверить позу, переходы Animator, морфы или Timeline | [zengine-animation](zengine-animation/SKILL.md) |
 | Настроить геометрию в `.rpipeline`, свет, материалы, шейдеры и постобработку | [zengine-graphics](zengine-graphics/SKILL.md) |
 | Привязать клип, настроить микшер, проверить пространственный звук и паузу | [zengine-audio](zengine-audio/SKILL.md) |
@@ -34,6 +34,6 @@ Get-ChildItem tools/skills -Directory -Filter 'zengine-*' | ForEach-Object {
 }
 ```
 
-В каждом каталоге лежат инструкции `SKILL.md` и описание для Codex `agents/openai.yaml`. Скрипты [проверки ввода](zengine-playtest/scripts/probe.py), [проверки сетевой игры Arena](zengine-multiplayer/scripts/verify_arena.py) и [просмотра модели](zengine-modeling/scripts/review.py) работают на Python 3.9+ без внешних библиотек. Для работы с игрой нужен CLI из совместимой поставки ZEngine.
+В каждом каталоге лежат инструкции `SKILL.md` и описание для Codex `agents/openai.yaml`. Скрипты [проверки ввода](zengine-playtest/scripts/probe.py), [проверки сетевой игры Arena](zengine-multiplayer/scripts/verify_arena.py) и [просмотра модели](zengine-modeling/scripts/review.py) работают на Python 3.9+ без внешних библиотек. Для работы с игрой нужен CLI `zengine` из совместимой поставки ZEngine, а для моделирования — самостоятельный Blood CLI `zmodel` из `tools/zmodel/`.
 
 Команда `zengine skill install` отдельно устанавливает встроенную памятку CLI в `.claude/skills/zengine/SKILL.md` или в раздел `AGENTS.md` проекта.

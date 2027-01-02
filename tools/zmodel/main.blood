@@ -1,6 +1,19 @@
 namespace zmodel
 
 @derive(std.Json)
+priv struct OkPathOutput {
+    ok: bool,
+    path: str,
+}
+
+@derive(std.Json)
+priv struct NewOutput {
+    ok: bool,
+    path: str,
+    primitive: str,
+}
+
+@derive(std.Json)
 priv struct DescribeOutput {
     name: str,
     parts: u64,
@@ -104,7 +117,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
             let doc = build_recipe_json(recipe)?
             doc_save_file(doc, out_path)?
             if as_json {
-                write_line("{\"ok\":true,\"path\":\"$out_path\",\"primitive\":\"$prim\"}")?
+                write_line(std.json.encode(NewOutput { ok: true, path: out_path.clone(), primitive: prim.clone() }))?
             } else {
                 write_line("Created $out_path ($prim)")?
             }
@@ -286,7 +299,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
             }
             render_sheet_png_file(doc, opts, out_png)?
             if as_json {
-                write_line("{\"ok\":true,\"path\":\"$out_png\"}")?
+                write_line(std.json.encode(OkPathOutput { ok: true, path: out_png.clone() }))?
             } else {
                 write_line("Rendered sheet to $out_png")?
             }
@@ -299,7 +312,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
             let doc = doc_load_file(args[1])?
             export_glb_file(doc, args[2])?
             if as_json {
-                write_line("{\"ok\":true,\"path\":\"${args[2]}\"}")?
+                write_line(std.json.encode(OkPathOutput { ok: true, path: args[2].clone() }))?
             } else {
                 write_line("Exported GLB to ${args[2]}")?
             }
