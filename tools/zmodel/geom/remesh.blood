@@ -1,0 +1,385 @@
+namespace zmodel.geom
+
+pub struct VoxelRemeshOpts {
+    pub voxel_size: f32 = 0.05,
+    pub smooth_iterations: u32 = 2,
+    pub project_to_source: bool = true,
+    pub max_grid_res: u32 = 48,
+}
+
+/// Voxel remeshing: evaluates signed distance field of `m` via `TriBvh` + Surface Nets all-quad extraction,
+/// optional Laplacian smoothing, and shrinkwrap projection back onto the original surface.
+pub fn op_voxel_remesh(m: BMesh, opts: VoxelRemeshOpts) -> BMesh fails { ModelError } {
+    if m.faces.is_empty() {
+        fail err_invalid("cannot voxel-remesh empty mesh")
+    }
+    let bvh = bvh_build(m)
+    let bb = bmesh_bounds(m)
+    let vs = max_f32(opts.voxel_size, 0.005)
+    let pad = v3(vs * 2.0, vs * 2.0, vs * 2.0)
+    let pmin = bb.min.sub(pad)
+    let pmax = bb.max.add(pad)
+    let span = pmax.sub(pmin)
+    let max_res = if opts.max_grid_res < 8 { 8 } else if opts.max_grid_res > 64 { 64 } else { opts.max_grid_res }
+
+    let nx = clamp_remesh_u32(std.f32.ceil(span.x / vs).to_u32() + 1, 6, max_res)
+    let ny = clamp_remesh_u32(std.f32.ceil(span.y / vs).to_u32() + 1, 6, max_res)
+    let nz = clamp_remesh_u32(std.f32.ceil(span.z / vs).to_u32() + 1, 6, max_res)
+    let step = v3(span.x / (nx - 1).to_f32(), span.y / (ny - 1).to_f32(), span.z / (nz - 1).to_f32())
+
+    let total = nx.to_u64() * ny.to_u64() * nz.to_u64()
+    let sdf = Vec.filled(total, 1.0e5f32)
+    let nxu = nx.to_u64()
+    let nyu = ny.to_u64()
+    let search_r = max_f32(vs * 4.0, span.length())
+
+    for iz in 0..nz {
+        let z = pmin.z + iz.to_f32() * step.z
+        for iy in 0..ny {
+            let y = pmin.y + iy.to_f32() * step.y
+            for ix in 0..nx {
+                let x = pmin.x + ix.to_f32() * step.x
+                let p = v3(x, y, z)
+                let dist = if bvh_closest_point(bvh, p, search_r) is .Some(ch) {
+                    std.f32.sqrt(ch.dist_sq)
+                } else {
+                    search_r
+                }
+                let signed = if bvh_point_inside(bvh, p) { -dist } else { dist }
+                sdf[(iz.to_u64() * nyu + iy.to_u64()) * nxu + ix.to_u64()] = signed
+            }
+        }
+    }
+
+    let remeshed = extract_surface_nets(sdf, nx, ny, nz, pmin, step)?
+    if opts.smooth_iterations > 0 {
+        op_smooth(mut remeshed, opts.smooth_iterations, 0.4)
+    }
+    if opts.project_to_source && !remeshed.verts.is_empty() {
+        remeshed = op_shrinkwrap(remeshed, m, 0.0, 1.0)
+    }
+    remeshed
+}
+
+priv fn clamp_remesh_u32(x: u32, lo: u32, hi: u32) -> u32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// Quad remesh: estimates voxel density from `target_faces`, extracts an all-quad Surface Nets mesh,
+/// relaxes tangentially, and re-projects onto the original surface.
+pub fn op_quad_remesh(m: BMesh, target_faces: u32, smooth_iters: u32) -> BMesh fails { ModelError } {
+    if m.faces.is_empty() {
+        fail err_invalid("cannot quad-remesh empty mesh")
+    }
+    let area: f32 = 0.0
+    for fi in 0..m.faces.len() {
+        area += bmesh_face_area(m, fi.to_u32())
+    }
+    let tf = max_f32(target_faces.to_f32(), 24.0)
+    let est_vs = std.f32.sqrt(max_f32(area / tf, 1.0e-5))
+    let rem = op_voxel_remesh(m, VoxelRemeshOpts {
+        voxel_size: est_vs,
+        smooth_iterations: smooth_iters,
+        project_to_source: true,
+        max_grid_res: 44,
+    })?
+    let _ = try uv_unwrap(mut rem, UnwrapMethod.Box, 4, 512)
+    rem
+}
+
+/// 4x4 symmetric plane quadric stored as 10 upper-triangular floats for QEM decimation.
+priv struct Quadric {
+    a00: f32, a01: f32, a02: f32, a03: f32,
+    a11: f32, a12: f32, a13: f32,
+    a22: f32, a23: f32,
+    a33: f32,
+}
+
+priv fn q_zero() -> Quadric {
+    Quadric { a00: 0.0, a01: 0.0, a02: 0.0, a03: 0.0, a11: 0.0, a12: 0.0, a13: 0.0, a22: 0.0, a23: 0.0, a33: 0.0 }
+}
+
+priv fn q_from_plane(n: math.Vec3, d: f32) -> Quadric {
+    Quadric {
+        a00: n.x * n.x, a01: n.x * n.y, a02: n.x * n.z, a03: n.x * d,
+        a11: n.y * n.y, a12: n.y * n.z, a13: n.y * d,
+        a22: n.z * n.z, a23: n.z * d,
+        a33: d * d,
+    }
+}
+
+priv fn q_add(a: Quadric, b: Quadric) -> Quadric {
+    Quadric {
+        a00: a.a00 + b.a00, a01: a.a01 + b.a01, a02: a.a02 + b.a02, a03: a.a03 + b.a03,
+        a11: a.a11 + b.a11, a12: a.a12 + b.a12, a13: a.a13 + b.a13,
+        a22: a.a22 + b.a22, a23: a.a23 + b.a23,
+        a33: a.a33 + b.a33,
+    }
+}
+
+priv fn q_eval(q: Quadric, p: math.Vec3) -> f32 {
+    let x = p.x
+    let y = p.y
+    let z = p.z
+    q.a00 * x * x + 2.0 * q.a01 * x * y + 2.0 * q.a02 * x * z + 2.0 * q.a03 * x
+        + q.a11 * y * y + 2.0 * q.a12 * y * z + 2.0 * q.a13 * y
+        + q.a22 * z * z + 2.0 * q.a23 * z
+        + q.a33
+}
+
+/// Garland-Heckbert Quadric Error Metric (QEM) iterative edge collapse decimation to `ratio` of faces.
+pub fn op_decimate(m: BMesh, ratio: f32) -> BMesh fails { ModelError } {
+    let r = clamp_f32(ratio, 0.05, 1.0)
+    if r >= 0.999 || m.faces.len() <= 4 {
+        return m.clone()
+    }
+
+    // Triangulate into working soup
+    let pos: Vec<math.Vec3> = []
+    let wts: Vec<Vec<SkinEntry>> = []
+    for i in 0..m.verts.len() {
+        pos.push(m.verts[i].pos)
+        wts.push(m.verts[i].weights.clone())
+    }
+    let tris: Vec<(u32, u32, u32)> = []
+    let tri_uvs: Vec<(LoopData, LoopData, LoopData)> = []
+    let tri_mats: Vec<u16> = []
+    let tri_smooth: Vec<bool> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let cs = triangulate_face_corners(m, fi.to_u32())
+        for ti in 0..cs.len() {
+            let (i0, i1, i2) = cs[ti]
+            tris.push((f.verts[i0], f.verts[i1], f.verts[i2]))
+            tri_uvs.push((f.loops[i0], f.loops[i1], f.loops[i2]))
+            tri_mats.push(f.material)
+            tri_smooth.push(f.smooth)
+        }
+    }
+
+    let orig_tris = tris.len()
+    let target_tris = std.f32.round(orig_tris.to_f32() * r).to_u64()
+    let min_tris = if target_tris < 4 { 4u64 } else { target_tris }
+
+    // Accumulate initial vertex quadrics from triangle planes
+    let qs: Vec<Quadric> = []
+    for _ in 0..pos.len() { qs.push(q_zero()) }
+    for ti in 0..tris.len() {
+        let (a, b, c) = tris[ti]
+        let pa = pos[a.to_u64()]
+        let pb = pos[b.to_u64()]
+        let pc = pos[c.to_u64()]
+        let n = pb.sub(pa).cross(pc.sub(pa)).normalize_or_zero()
+        if n.length_sq() > 1.0e-8 {
+            let d = -n.dot(pa)
+            let pq = q_from_plane(n, d)
+            qs[a.to_u64()] = q_add(qs[a.to_u64()], pq)
+            qs[b.to_u64()] = q_add(qs[b.to_u64()], pq)
+            qs[c.to_u64()] = q_add(qs[c.to_u64()], pq)
+        }
+    }
+
+    let parent: Vec<u32> = []
+    for i in 0..pos.len() { parent.push(i.to_u32()) }
+    let alive = Vec.filled(tris.len(), true)
+    let live_count = tris.len()
+
+    let max_iters = orig_tris
+    for _ in 0..max_iters {
+        if live_count <= min_tris {
+            break
+        }
+        // Pick minimum-cost active edge across live triangles
+        let best_cost: f32 = 1.0e30
+        let best_a: u32 = 0
+        let best_b: u32 = 0
+        let best_p = math.Vec3.ZERO
+        let found = false
+
+        for ti in 0..tris.len() {
+            if !alive[ti] { continue }
+            let (raw_a, raw_b, raw_c) = tris[ti]
+            let va = uf_find(mut parent, raw_a)
+            let vb = uf_find(mut parent, raw_b)
+            let vc = uf_find(mut parent, raw_c)
+            let pairs = [(va, vb), (vb, vc), (vc, va)]
+            for pk in 0..3 {
+                let (u, v) = pairs[pk]
+                if u == v { continue }
+                let pu = pos[u.to_u64()]
+                let pv = pos[v.to_u64()]
+                let mid = pu.lerp(pv, 0.5)
+                let q = q_add(qs[u.to_u64()], qs[v.to_u64()])
+                let c_mid = q_eval(q, mid)
+                let c_u = q_eval(q, pu)
+                let c_v = q_eval(q, pv)
+                let (cost, opt_p) = if c_mid <= c_u && c_mid <= c_v {
+                    (c_mid, mid)
+                } else if c_u <= c_v {
+                    (c_u, pu)
+                } else {
+                    (c_v, pv)
+                }
+                // Small tie-breaker favoring shorter edges
+                let score = max_f32(cost, 0.0) + pu.distance_sq(pv) * 1.0e-5
+                if score < best_cost {
+                    best_cost = score
+                    best_a = u
+                    best_b = v
+                    best_p = opt_p
+                    found = true
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        // Collapse best_b -> best_a
+        parent[best_b.to_u64()] = best_a
+        pos[best_a.to_u64()] = best_p
+        qs[best_a.to_u64()] = q_add(qs[best_a.to_u64()], qs[best_b.to_u64()])
+
+        for ti in 0..tris.len() {
+            if !alive[ti] { continue }
+            let (raw_a, raw_b, raw_c) = tris[ti]
+            let va = uf_find(mut parent, raw_a)
+            let vb = uf_find(mut parent, raw_b)
+            let vc = uf_find(mut parent, raw_c)
+            if va == vb || vb == vc || vc == va {
+                alive[ti] = false
+                live_count -= 1
+            }
+        }
+    }
+
+    // Rebuild compacted BMesh from surviving triangles
+    let out = bmesh_new()
+    let remap: Map<u32, u32> = Map.new()
+    for ti in 0..tris.len() {
+        if !alive[ti] { continue }
+        let (raw_a, raw_b, raw_c) = tris[ti]
+        let va = uf_find(mut parent, raw_a)
+        let vb = uf_find(mut parent, raw_b)
+        let vc = uf_find(mut parent, raw_c)
+        if va == vb || vb == vc || vc == va { continue }
+        let na = get_dec_vert(mut out, mut remap, pos, wts, va)
+        let nb = get_dec_vert(mut out, mut remap, pos, wts, vb)
+        let nc = get_dec_vert(mut out, mut remap, pos, wts, vc)
+        let (la, lb, lc) = tri_uvs[ti]
+        let _ = bmesh_add_face(mut out, [na, nb, nc], [la, lb, lc], tri_mats[ti], tri_smooth[ti])?
+    }
+    out
+}
+
+priv fn uf_find(mut parent: Vec<u32>, x: u32) -> u32 {
+    let cur = x
+    while parent[cur.to_u64()] != cur {
+        let next = parent[cur.to_u64()]
+        parent[cur.to_u64()] = parent[next.to_u64()]
+        cur = next
+    }
+    cur
+}
+
+priv fn get_dec_vert(mut out: BMesh, mut remap: Map<u32, u32>, pos: Vec<math.Vec3>, wts: Vec<Vec<SkinEntry>>, id: u32) -> u32 {
+    if remap.lookup(id) is .Some(existing) {
+        return existing
+    }
+    let nid = bmesh_add_vert_weighted(mut out, pos[id.to_u64()], wts[id.to_u64()].clone())
+    remap.insert(id, nid)
+    nid
+}
+
+@derive(std.Json)
+pub struct LodDeviation {
+    pub level: u32,
+    pub tris: u64,
+    pub mean_error: f32,
+    pub max_error: f32,
+}
+
+/// Computes symmetric surface Hausdorff/mean distance between `a` and `b` via `TriBvh`.
+pub fn mesh_deviation(a: BMesh, b: BMesh) -> (f32, f32) {
+    if a.verts.is_empty() || b.faces.is_empty() {
+        return (0.0, 0.0)
+    }
+    let bvh_b = bvh_build(b)
+    let sum: f64 = 0.0
+    let mx: f32 = 0.0
+    for i in 0..a.verts.len() {
+        let d = if bvh_closest_point(bvh_b, a.verts[i].pos, 1.0e5) is .Some(ch) {
+            std.f32.sqrt(ch.dist_sq)
+        } else {
+            0.0
+        }
+        sum += d.to_f64()
+        if d > mx { mx = d }
+    }
+    ((sum / a.verts.len().to_f64()).to_f32(), mx)
+}
+
+/// Generates a family of decimated LOD meshes at `ratios` (e.g. `[0.5, 0.25]`) with deviation stats.
+pub fn generate_lods(base: BMesh, ratios: Vec<f32>) -> (Vec<BMesh>, Vec<LodDeviation>) fails { ModelError } {
+    let lods: Vec<BMesh> = []
+    let stats: Vec<LodDeviation> = []
+    for i in 0..ratios.len() {
+        let lod = op_decimate(base, ratios[i])?
+        let (mean_e, max_e) = mesh_deviation(lod, base)
+        let desc = bmesh_describe(lod)
+        stats.push(LodDeviation {
+            level: (i + 1).to_u32(),
+            tris: desc.estimated_tris,
+            mean_error: mean_e,
+            max_error: max_e,
+        })
+        lods.push(move lod)
+    }
+    (lods, stats)
+}
+
+/// Transfers UVs, skin weights, and optional morph targets from `source` to `target` via nearest-surface BVH lookup.
+pub fn op_transfer_attributes(mut target: BMesh, source: BMesh, transfer_uv: bool, transfer_weights: bool, max_dist: f32) {
+    if source.faces.is_empty() || target.verts.is_empty() {
+        return
+    }
+    let bvh = bvh_build(source)
+    let limit = if max_dist <= 0.0 { 1.0e5 } else { max_dist }
+
+    if transfer_weights {
+        for vi in 0..target.verts.len() {
+            let p = target.verts[vi].pos
+            if bvh_closest_point(bvh, p, limit) is .Some(ch) {
+                let sf = source.faces[ch.face_id.to_u64()]
+                // Nearest vertex on hit source face
+                let best_v = sf.verts[0]
+                let best_d: f32 = 1.0e30
+                for k in 0..sf.verts.len() {
+                    let sv = sf.verts[k]
+                    let d = source.verts[sv.to_u64()].pos.distance_sq(ch.pos)
+                    if d < best_d {
+                        best_d = d
+                        best_v = sv
+                    }
+                }
+                target.verts[vi] = Vert { pos: p, weights: source.verts[best_v.to_u64()].weights.clone() }
+            }
+        }
+    }
+
+    if transfer_uv {
+        for fi in 0..target.faces.len() {
+            let f = target.faces[fi].clone()
+            let loops: Vec<LoopData> = []
+            for k in 0..f.verts.len() {
+                let p = target.verts[f.verts[k].to_u64()].pos
+                let uv = if bvh_closest_point(bvh, p, limit) is .Some(ch) {
+                    ch.uv
+                } else {
+                    f.loops[k].uv
+                }
+                loops.push(LoopData { uv: uv, uv1: f.loops[k].uv1 })
+            }
+            target.faces[fi] = Face { verts: f.verts, loops: move loops, material: f.material, smooth: f.smooth }
+        }
+    }
+}

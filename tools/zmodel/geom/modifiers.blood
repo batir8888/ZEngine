@@ -1,0 +1,135 @@
+namespace zmodel.geom
+
+/// Non-destructive modifier stack entries attached to a `ModelPart`.
+@derive(std.Json)
+pub struct ModifierSpec {
+    pub kind: str,
+    pub levels: u32 = 1,
+    pub axis: str = "x",
+    pub merge_threshold: f32 = 0.001,
+    pub thickness: f32 = 0.02,
+    pub offset: f32 = 0.0,
+    pub width: f32 = 0.02,
+    pub count: u32 = 2,
+    pub array_offset: Vec<f32> = [1.0, 0.0, 0.0],
+    pub ratio: f32 = 0.5,
+    pub auto_smooth_deg: f32 = 60.0,
+    pub strength: f32 = 0.05,
+    pub frequency: f32 = 4.0,
+    pub seed: u32 = 0,
+    pub iterations: u32 = 2,
+    pub factor: f32 = 0.5,
+    pub enabled: bool = true,
+}
+
+/// Evaluates a single modifier non-destructively onto `mesh`.
+pub fn apply_single_modifier(m: BMesh, mod_spec: ModifierSpec) -> BMesh fails { ModelError } {
+    if !mod_spec.enabled {
+        return m.clone()
+    }
+    let kind = std.text.ascii_lower_str(mod_spec.kind)
+    match kind {
+        "subdivision" | "subsurf" => op_subdivide(m, mod_spec.levels)?,
+        "mirror" => {
+            let ax = parse_axis(mod_spec.axis)?
+            op_mirror(m, ax, mod_spec.merge_threshold)?
+        }
+        "solidify" => op_solidify(m, mod_spec.thickness, mod_spec.offset)?,
+        "bevel" => op_bevel_all(m, mod_spec.width)?,
+        "array" => op_array(m, mod_spec.count, mod_spec.array_offset)?,
+        "decimate" => op_decimate(m, mod_spec.ratio)?,
+        "smooth" => {
+            let out = m.clone()
+            op_smooth(mut out, mod_spec.iterations, mod_spec.factor)
+            out
+        }
+        "weighted_normals" | "weightednormals" => op_weighted_normals(m, mod_spec.auto_smooth_deg),
+        "displace" => op_displace_noise(m, mod_spec.strength, mod_spec.frequency, mod_spec.seed),
+        _ => fail err_invalid("unknown modifier kind: ${mod_spec.kind}"),
+    }
+}
+
+/// Evaluates a full non-destructive modifier stack in order.
+pub fn evaluate_modifier_stack(base: BMesh, modifiers: Vec<ModifierSpec>) -> BMesh fails { ModelError } {
+    let cur = base.clone()
+    for i in 0..modifiers.len() {
+        cur = apply_single_modifier(cur, modifiers[i])?
+    }
+    cur
+}
+
+/// Repeats a mesh `count` times with linear translation offset per copy.
+pub fn op_array(m: BMesh, count: u32, offset_xyz: Vec<f32>) -> BMesh fails { ModelError } {
+    let n = if count < 1 { 1 } else if count > 128 { 128 } else { count }
+    let ox = if offset_xyz.len() > 0 { offset_xyz[0] } else { 1.0 }
+    let oy = if offset_xyz.len() > 1 { offset_xyz[1] } else { 0.0 }
+    let oz = if offset_xyz.len() > 2 { offset_xyz[2] } else { 0.0 }
+    let step = v3(ox, oy, oz)
+
+    let out = bmesh_new()
+    for k in 0..n {
+        let copy = m.clone()
+        let delta = step.scale(k.to_f32())
+        if delta.length_sq() > 1.0e-12 {
+            for vi in 0..copy.verts.len() {
+                copy.verts[vi] = Vert { pos: copy.verts[vi].pos.add(delta), weights: copy.verts[vi].weights.clone() }
+            }
+        }
+        out = op_join(out, copy)?
+    }
+    out
+}
+
+/// Marks sharp edges above `auto_smooth_deg` and sets smooth shading on faces below threshold.
+pub fn op_weighted_normals(m: BMesh, auto_smooth_deg: f32) -> BMesh {
+    let out = m.clone()
+    let ef = bmesh_edge_faces(out)
+    for ei in 0..out.edges.len() {
+        let is_sharp = if bmesh_edge_dihedral_deg(out, ef, ei.to_u32()) is .Some(ang) {
+            ang >= auto_smooth_deg
+        } else {
+            false
+        }
+        let e = out.edges[ei]
+        out.edges[ei] = Edge { v0: e.v0, v1: e.v1, crease: e.crease, sharp: is_sharp, seam: e.seam }
+    }
+    for fi in 0..out.faces.len() {
+        let f = out.faces[fi].clone()
+        out.faces[fi] = Face { verts: f.verts, loops: f.loops, material: f.material, smooth: true }
+    }
+    out
+}
+
+/// Displaces vertices along their normals using deterministic 3D simplex noise.
+pub fn op_displace_noise(m: BMesh, strength: f32, frequency: f32, seed: u32) -> BMesh {
+    let out = m.clone()
+    let vnorms = bmesh_vert_normals(out)
+    let freq = max_f32(frequency, 0.01)
+    let gen = noise.Noise { seed: seed }
+    for i in 0..out.verts.len() {
+        let p = out.verts[i].pos
+        let s = gen.simplex3(p.x * freq, p.y * freq, p.z * freq)
+        let np = p.add(vnorms[i].scale(s.value * strength))
+        out.verts[i] = Vert { pos: np, weights: out.verts[i].weights.clone() }
+    }
+    out
+}
+
+/// Projects vertices of `m` onto the nearest surface of `target` with optional normal offset & blend.
+pub fn op_shrinkwrap(m: BMesh, target: BMesh, offset: f32, blend: f32) -> BMesh {
+    let out = m.clone()
+    if target.faces.is_empty() {
+        return out
+    }
+    let bvh = bvh_build(target)
+    let k = clamp_f32(blend, 0.0, 1.0)
+    for i in 0..out.verts.len() {
+        let p = out.verts[i].pos
+        if bvh_closest_point(bvh, p, 1.0e5) is .Some(ch) {
+            let dest = ch.pos.add(ch.normal.scale(offset))
+            let np = p.lerp(dest, k)
+            out.verts[i] = Vert { pos: np, weights: out.verts[i].weights.clone() }
+        }
+    }
+    out
+}

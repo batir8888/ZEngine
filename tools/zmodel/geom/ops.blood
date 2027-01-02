@@ -597,6 +597,53 @@ pub fn op_bevel_all(m: BMesh, width: f32) -> BMesh fails { ModelError } {
             )?
         }
     }
+
+    // Fill vertex corner polygons where 3+ faces meet so the beveled mesh stays closed and manifold
+    let vnorms = bmesh_vert_normals(m)
+    for vi in 0..m.verts.len() {
+        let vid = vi.to_u32()
+        let corner_vids: Vec<u32> = []
+        let corner_mat: u16 = 0
+        for fi in 0..m.faces.len() {
+            if find_vert_in_face(m.faces[fi], vid) is .Some(ci) {
+                corner_vids.push(face_corners[fi][ci])
+                corner_mat = m.faces[fi].material
+            }
+        }
+        if corner_vids.len() >= 3 {
+            let vn = safe_norm(vnorms[vi], math.Vec3.Y)
+            let center = math.Vec3.ZERO
+            for k in 0..corner_vids.len() {
+                center = center.add(out.verts[corner_vids[k].to_u64()].pos)
+            }
+            center = center.scale(1.0 / corner_vids.len().to_f32())
+            let up_ref = if std.f32.abs(vn.y) < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+            let u_ax = vn.cross(up_ref).normalize_or_zero()
+            let v_ax = u_ax.cross(vn).normalize_or_zero()
+
+            let angs: Vec<f32> = []
+            for k in 0..corner_vids.len() {
+                let rel = out.verts[corner_vids[k].to_u64()].pos.sub(center)
+                angs.push(std.f32.atan2(rel.dot(v_ax), rel.dot(u_ax)))
+            }
+            // Sort corner vertices around vertex normal
+            for i in 1..corner_vids.len() {
+                let kv = corner_vids[i]
+                let ka = angs[i]
+                let j = i
+                while j > 0 && angs[j - 1] > ka {
+                    corner_vids[j] = corner_vids[j - 1]
+                    angs[j] = angs[j - 1]
+                    j -= 1
+                }
+                corner_vids[j] = kv
+                angs[j] = ka
+            }
+            let loops: Vec<LoopData> = []
+            for _ in 0..corner_vids.len() { loops.push(LoopData { uv: v2(0.5, 0.5) }) }
+            let _ = add_oriented_face(mut out, move corner_vids, move loops, vn, corner_mat, true)?
+        }
+    }
     out
 }
 

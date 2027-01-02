@@ -30,6 +30,7 @@ pub struct ModelPart {
     pub visible: bool = true,
     pub role: str = "main",
     pub mesh: zmodel.geom.BMesh = zmodel.geom.bmesh_new(),
+    pub modifiers: Vec<zmodel.geom.ModifierSpec> = [],
 }
 
 pub struct ModelDocument {
@@ -40,6 +41,12 @@ pub struct ModelDocument {
     pub materials: Vec<ModelMaterial> = [ModelMaterial {}],
     pub textures: Vec<zmodel.tex.EmbeddedTexture> = [],
     pub recipe_json: Option<str> = .None,
+    pub skeleton: zmodel.rig.Skeleton = zmodel.rig.skeleton_new(),
+    pub clips: Vec<zmodel.rig.MotionClip> = [],
+    pub curves: Vec<zmodel.gen.Curve> = [],
+    pub sockets: Vec<zmodel.gen.Socket> = [],
+    pub parameters: Map<str, f32> = Map.new(),
+    pub history: zmodel.ops.HistoryLog = zmodel.ops.history_new(),
 }
 
 pub fn doc_new(name: str) -> ModelDocument {
@@ -66,9 +73,13 @@ pub fn doc_add_texture_rgba(mut doc: ModelDocument, name: str, tex: zmodel.tex.R
     idx
 }
 
-pub fn doc_world_mesh(doc: ModelDocument, part_idx: u64) -> zmodel.geom.BMesh {
+pub fn doc_evaluated_part_mesh(doc: ModelDocument, part_idx: u64) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
     let p = doc.parts[part_idx]
-    let m = p.mesh.clone()
+    let m = if p.modifiers.is_empty() {
+        p.mesh.clone()
+    } else {
+        zmodel.geom.evaluate_modifier_stack(p.mesh, p.modifiers)?
+    }
     let mat = zmodel.geom.trs_matrix(p.position, p.rotation_deg, p.scale)
     let det = p.scale.x * p.scale.y * p.scale.z
     for i in 0..m.verts.len() {
@@ -83,6 +94,12 @@ pub fn doc_world_mesh(doc: ModelDocument, part_idx: u64) -> zmodel.geom.BMesh {
     m
 }
 
+pub fn doc_world_mesh(doc: ModelDocument, part_idx: u64) -> zmodel.geom.BMesh {
+    doc_evaluated_part_mesh(doc, part_idx) catch {
+        zmodel.geom.ModelError { .. } => doc.parts[part_idx].mesh.clone(),
+    }
+}
+
 pub fn doc_combined_mesh(doc: ModelDocument) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
     let acc = zmodel.geom.bmesh_new()
     for i in 0..doc.parts.len() {
@@ -90,7 +107,7 @@ pub fn doc_combined_mesh(doc: ModelDocument) -> zmodel.geom.BMesh fails { zmodel
         if !p.visible || (p.role != "main" && p.role != "lowpoly") {
             continue
         }
-        let wm = doc_world_mesh(doc, i)
+        let wm = doc_evaluated_part_mesh(doc, i)?
         acc = zmodel.geom.op_join(acc, wm)?
     }
     acc
@@ -123,6 +140,7 @@ priv struct WireMesh {
     face_tags: Map<str, Vec<u32>>,
     edge_tags: Map<str, Vec<Vec<u32>>>,
     vert_tags: Map<str, Vec<u32>>,
+    vert_weights: Option<Vec<Vec<zmodel.geom.SkinEntry>>> = .None,
 }
 
 @derive(std.Json)
@@ -135,6 +153,7 @@ priv struct WirePart {
     visible: bool,
     role: str,
     mesh: WireMesh,
+    modifiers: Option<Vec<zmodel.geom.ModifierSpec>> = .None,
 }
 
 @derive(std.Json)
@@ -173,14 +192,29 @@ priv struct WireDocument {
     materials: Vec<WireMaterial>,
     textures: Vec<WireTexture>,
     recipe_json: Option<str>,
+    skeleton: Option<zmodel.rig.Skeleton> = .None,
+    clips: Option<Vec<zmodel.rig.MotionClip>> = .None,
+    curves: Option<Vec<zmodel.gen.Curve>> = .None,
+    sockets: Option<Vec<zmodel.gen.Socket>> = .None,
+    parameters: Option<Map<str, f32>> = .None,
+    history: Option<zmodel.ops.HistoryLog> = .None,
 }
 
 priv fn mesh_to_wire(m: zmodel.geom.BMesh) -> WireMesh {
     let verts: Vec<Vec<f32>> = []
+    let has_w = false
     for i in 0..m.verts.len() {
         let p = m.verts[i].pos
         verts.push([p.x, p.y, p.z])
+        if !m.verts[i].weights.is_empty() { has_w = true }
     }
+    let vw_opt: Option<Vec<Vec<zmodel.geom.SkinEntry>>> = if has_w {
+        let all_w: Vec<Vec<zmodel.geom.SkinEntry>> = []
+        for i in 0..m.verts.len() {
+            all_w.push(m.verts[i].weights.clone())
+        }
+        .Some(move all_w)
+    } else { .None }
     let faces: Vec<WireFace> = []
     for fi in 0..m.faces.len() {
         let f = m.faces[fi]
@@ -238,6 +272,7 @@ priv fn mesh_to_wire(m: zmodel.geom.BMesh) -> WireMesh {
         face_tags: m.face_tags.clone(),
         edge_tags: move etags,
         vert_tags: m.vert_tags.clone(),
+        vert_weights: move vw_opt,
     }
 }
 
@@ -248,7 +283,10 @@ priv fn wire_to_mesh(wm: WireMesh) -> zmodel.geom.BMesh fails { zmodel.geom.Mode
         if p.len() < 3 {
             fail zmodel.geom.err_invalid("vertex position requires 3 floats")
         }
-        let _ = zmodel.geom.bmesh_add_vert(mut m, zmodel.geom.v3(p[0], p[1], p[2]))
+        let vid = zmodel.geom.bmesh_add_vert(mut m, zmodel.geom.v3(p[0], p[1], p[2]))
+        if wm.vert_weights is .Some(vws) && i < vws.len() {
+            m.verts[vid.to_u64()] = zmodel.geom.Vert { pos: m.verts[vid.to_u64()].pos, weights: vws[i].clone() }
+        }
     }
     for fi in 0..wm.faces.len() {
         let wf = wm.faces[fi]
@@ -327,6 +365,7 @@ pub fn doc_to_json(doc: ModelDocument) -> str {
             visible: p.visible,
             role: p.role.clone(),
             mesh: mesh_to_wire(p.mesh),
+            modifiers: if p.modifiers.is_empty() { .None } else { .Some(p.modifiers.clone()) },
         })
     }
     let wmats: Vec<WireMaterial> = []
@@ -365,6 +404,12 @@ pub fn doc_to_json(doc: ModelDocument) -> str {
         materials: move wmats,
         textures: move wtex,
         recipe_json: doc.recipe_json.clone(),
+        skeleton: if doc.skeleton.bones.is_empty() { .None } else { .Some(doc.skeleton.clone()) },
+        clips: if doc.clips.is_empty() { .None } else { .Some(doc.clips.clone()) },
+        curves: if doc.curves.is_empty() { .None } else { .Some(doc.curves.clone()) },
+        sockets: if doc.sockets.is_empty() { .None } else { .Some(doc.sockets.clone()) },
+        parameters: if doc.parameters.len() == 0 { .None } else { .Some(doc.parameters.clone()) },
+        history: if doc.history.revisions.is_empty() { .None } else { .Some(doc.history.clone()) },
     }
     std.json.encode(wd)
 }
@@ -397,6 +442,7 @@ pub fn doc_from_json(text: str) -> ModelDocument fails { zmodel.geom.ModelError 
             visible: wp.visible,
             role: wp.role.clone(),
             mesh: wire_to_mesh(wp.mesh)?,
+            modifiers: wp.modifiers.clone() ?? [],
         })
     }
     let mats: Vec<ModelMaterial> = []
@@ -450,6 +496,12 @@ pub fn doc_from_json(text: str) -> ModelDocument fails { zmodel.geom.ModelError 
         materials: move mats,
         textures: move texs,
         recipe_json: wd.recipe_json.clone(),
+        skeleton: wd.skeleton.clone() ?? zmodel.rig.skeleton_new(),
+        clips: wd.clips.clone() ?? [],
+        curves: wd.curves.clone() ?? [],
+        sockets: wd.sockets.clone() ?? [],
+        parameters: wd.parameters.clone() ?? Map.new(),
+        history: wd.history.clone() ?? zmodel.ops.history_new(),
     }
 }
 

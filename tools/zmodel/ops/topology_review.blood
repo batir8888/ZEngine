@@ -1,0 +1,899 @@
+namespace zmodel.ops
+
+// Phase 3 topology operations, mesh repair, precision measurement, diff/inspect review, and branching history.
+
+@derive(std.Json)
+pub struct MeasureResult {
+    pub metric: str,
+    pub value: f32,
+    pub unit: str,
+    pub details: str,
+}
+
+@derive(std.Json)
+pub struct DiffReport {
+    pub verts_a: u64,
+    pub verts_b: u64,
+    pub faces_a: u64,
+    pub faces_b: u64,
+    pub tris_a: u64,
+    pub tris_b: u64,
+    pub mean_deviation: f32,
+    pub max_deviation: f32,
+}
+
+@derive(std.Json)
+pub struct InspectReport {
+    pub kind: str,
+    pub index: u32,
+    pub position: Vec<f32>,
+    pub normal: Vec<f32>,
+    pub neighbors: Vec<u32>,
+    pub area_or_length: f32,
+}
+
+@derive(std.Json)
+pub struct HistoryRevision {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub branch: str,
+    pub label: str,
+    pub snapshot_json: str,
+}
+
+@derive(std.Json)
+pub struct HistoryLog {
+    pub current_id: Option<u32> = .None,
+    pub current_branch: str = "main",
+    pub next_id: u32 = 1,
+    pub revisions: Vec<HistoryRevision> = [],
+}
+
+pub fn history_new() -> HistoryLog {
+    HistoryLog {}
+}
+
+pub fn history_checkpoint(mut log: HistoryLog, label: str, snapshot_json: str) -> u32 {
+    let id = log.next_id
+    log.next_id += 1
+    log.revisions.push(HistoryRevision {
+        id: id,
+        parent: log.current_id,
+        branch: log.current_branch.clone(),
+        label: label.clone(),
+        snapshot_json: snapshot_json.clone(),
+    })
+    log.current_id = .Some(id)
+    id
+}
+
+pub fn history_branch(mut log: HistoryLog, name: str) {
+    log.current_branch = name.clone()
+}
+
+pub fn history_find(log: HistoryLog, id: u32) -> Option<HistoryRevision> {
+    for i in 0..log.revisions.len() {
+        if log.revisions[i].id == id {
+            return .Some(log.revisions[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn history_undo(mut log: HistoryLog) -> Option<str> {
+    if log.current_id is .Some(cid) {
+        if history_find(log, cid) is .Some(rev) {
+            if rev.parent is .Some(pid) {
+                if history_find(log, pid) is .Some(prev) {
+                    log.current_id = .Some(pid)
+                    log.current_branch = prev.branch.clone()
+                    return .Some(prev.snapshot_json)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn history_redo(mut log: HistoryLog) -> Option<str> {
+    if log.current_id is .Some(cid) {
+        for i in 0..log.revisions.len() {
+            let rev = log.revisions[i]
+            if rev.parent is .Some(pid) && pid == cid && rev.branch == log.current_branch {
+                log.current_id = .Some(rev.id)
+                return .Some(rev.snapshot_json.clone())
+            }
+        }
+        // Fallback: any child revision
+        for i in 0..log.revisions.len() {
+            let rev = log.revisions[i]
+            if rev.parent is .Some(pid) && pid == cid {
+                log.current_id = .Some(rev.id)
+                log.current_branch = rev.branch.clone()
+                return .Some(rev.snapshot_json.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn history_switch(mut log: HistoryLog, target_id: u32) -> Option<str> {
+    if history_find(log, target_id) is .Some(rev) {
+        log.current_id = .Some(rev.id)
+        log.current_branch = rev.branch.clone()
+        return .Some(rev.snapshot_json)
+    }
+    .None
+}
+
+// ------------------------------------------------------------------ Topology operations
+
+/// Clips mesh to the half-space `(p - plane_pt) . plane_n >= 0`, optionally capping cut loops.
+pub fn op_slice(
+    m: zmodel.geom.BMesh,
+    plane_pt: math.Vec3,
+    plane_n: math.Vec3,
+    cap: bool,
+) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let n = zmodel.geom.safe_norm(plane_n, zmodel.geom.v3(0.0, 1.0, 0.0))
+    let out = zmodel.geom.bmesh_new()
+    let cut_pts: Vec<math.Vec3> = []
+
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let k = f.verts.len()
+        if k < 3 { continue }
+        let poly_p: Vec<math.Vec3> = []
+        let poly_uv: Vec<math.Vec2> = []
+        for ci in 0..k {
+            let p0 = m.verts[f.verts[ci].to_u64()].pos
+            let p1 = m.verts[f.verts[(ci + 1) % k].to_u64()].pos
+            let uv0 = f.loops[ci].uv
+            let uv1 = f.loops[(ci + 1) % k].uv
+            let d0 = p0.sub(plane_pt).dot(n)
+            let d1 = p1.sub(plane_pt).dot(n)
+            let in0 = d0 >= -1.0e-5
+            let in1 = d1 >= -1.0e-5
+            if in0 {
+                poly_p.push(p0)
+                poly_uv.push(uv0)
+            }
+            if in0 != in1 {
+                let denom = d0 - d1
+                let t = if std.f32.abs(denom) > 1.0e-7 { zmodel.geom.clamp_f32(d0 / denom, 0.0, 1.0) } else { 0.5 }
+                let ip = p0.lerp(p1, t)
+                let iuv = uv0.lerp(uv1, t)
+                poly_p.push(ip)
+                poly_uv.push(iuv)
+                cut_pts.push(ip)
+            }
+        }
+        if poly_p.len() >= 3 {
+            let vids: Vec<u32> = []
+            let loops: Vec<zmodel.geom.LoopData> = []
+            for j in 0..poly_p.len() {
+                vids.push(zmodel.geom.bmesh_add_vert(mut out, poly_p[j]))
+                loops.push(zmodel.geom.LoopData { uv: poly_uv[j] })
+            }
+            let _ = try zmodel.geom.bmesh_add_face(mut out, move vids, move loops, f.material, f.smooth)
+        }
+    }
+
+    let res = zmodel.geom.op_merge_by_distance(out, 1.0e-5)?
+    if cap && cut_pts.len() >= 3 {
+        // Project cut points onto plane orthonormal basis and order angularly around centroid
+        let c = math.Vec3.ZERO
+        for i in 0..cut_pts.len() { c = c.add(cut_pts[i]) }
+        c = c.scale(1.0 / cut_pts.len().to_f32())
+        let up_ref = if std.f32.abs(n.y) < 0.9 { zmodel.geom.v3(0.0, 1.0, 0.0) } else { zmodel.geom.v3(1.0, 0.0, 0.0) }
+        let u_ax = n.cross(up_ref).normalize_or_zero()
+        let v_ax = u_ax.cross(n).normalize_or_zero()
+
+        // Deduplicate & sort cut points by angle around centroid
+        let uniq: Vec<math.Vec3> = []
+        let angs: Vec<f32> = []
+        for i in 0..cut_pts.len() {
+            let p = cut_pts[i]
+            let dup = false
+            for j in 0..uniq.len() {
+                if uniq[j].distance_sq(p) < 1.0e-8 { dup = true; break }
+            }
+            if !dup {
+                let rel = p.sub(c)
+                uniq.push(p)
+                angs.push(std.f32.atan2(rel.dot(v_ax), rel.dot(u_ax)))
+            }
+        }
+        // Simple insertion sort by angle
+        for i in 1..uniq.len() {
+            let kp = uniq[i]
+            let ka = angs[i]
+            let j = i
+            while j > 0 && angs[j - 1] > ka {
+                uniq[j] = uniq[j - 1]
+                angs[j] = angs[j - 1]
+                j -= 1
+            }
+            uniq[j] = kp
+            angs[j] = ka
+        }
+        if uniq.len() >= 3 {
+            let cv = zmodel.geom.bmesh_add_vert(mut res, c)
+            let ring_v: Vec<u32> = []
+            for i in 0..uniq.len() {
+                ring_v.push(zmodel.geom.bmesh_add_vert(mut res, uniq[i]))
+            }
+            let cnt = ring_v.len()
+            for i in 0..cnt {
+                let a = ring_v[i]
+                let b = ring_v[(i + 1) % cnt]
+                // Orient cap outward along -n
+                let _ = try zmodel.geom.bmesh_add_face(
+                    mut res,
+                    [cv, a, b],
+                    [
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(0.5, 0.5) },
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 0.5) },
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(0.5, 1.0) },
+                    ],
+                    0,
+                    false,
+                )
+            }
+            res = zmodel.geom.op_merge_by_distance(res, 1.0e-5)?
+        }
+    }
+    res
+}
+
+/// Halves a mesh along an axis (`x`, `y`, `z`), keeping either the positive or negative half.
+pub fn op_halve(m: zmodel.geom.BMesh, axis: zmodel.geom.Axis, keep_positive: bool, cap: bool) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let dir = match axis {
+        zmodel.geom.Axis.X => zmodel.geom.v3(1.0, 0.0, 0.0),
+        zmodel.geom.Axis.Y => zmodel.geom.v3(0.0, 1.0, 0.0),
+        zmodel.geom.Axis.Z => zmodel.geom.v3(0.0, 0.0, 1.0),
+    }
+    let n = if keep_positive { dir } else { dir.scale(-1.0) }
+    op_slice(m, math.Vec3.ZERO, n, cap)?
+}
+
+/// Bridges two faces of equal vertex count with a connecting quad tube, removing the two interior faces.
+pub fn op_bridge_faces(m: zmodel.geom.BMesh, f0: u32, f1: u32) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    if f0.to_u64() >= m.faces.len() || f1.to_u64() >= m.faces.len() || f0 == f1 {
+        fail zmodel.geom.err_invalid("bridge_faces requires two distinct valid face indices")
+    }
+    let va = m.faces[f0.to_u64()].verts.clone()
+    let vb = m.faces[f1.to_u64()].verts.clone()
+    if va.len() != vb.len() || va.len() < 3 {
+        fail zmodel.geom.err_invalid("bridge_faces requires faces with matching corner counts (>= 3)")
+    }
+    let k = va.len()
+    // Find best reversed alignment between va and vb to avoid twist
+    let best_shift: u64 = 0
+    let best_d: f32 = 1.0e30
+    for sh in 0..k {
+        let d: f32 = 0.0
+        for i in 0..k {
+            let p0 = m.verts[va[i].to_u64()].pos
+            let p1 = m.verts[vb[(k - 1 - ((i + sh) % k))].to_u64()].pos
+            d += p0.distance_sq(p1)
+        }
+        if d < best_d {
+            best_d = d
+            best_shift = sh
+        }
+    }
+
+    let out = zmodel.geom.bmesh_new()
+    for i in 0..m.verts.len() {
+        let _ = zmodel.geom.bmesh_add_vert(mut out, m.verts[i].pos)
+        out.verts[i] = zmodel.geom.Vert { pos: m.verts[i].pos, weights: m.verts[i].weights.clone() }
+    }
+    for fi in 0..m.faces.len() {
+        if fi.to_u32() == f0 || fi.to_u32() == f1 { continue }
+        let f = m.faces[fi]
+        let _ = zmodel.geom.bmesh_add_face(mut out, f.verts.clone(), f.loops.clone(), f.material, f.smooth)?
+    }
+    let mat = m.faces[f0.to_u64()].material
+    for i in 0..k {
+        let a0 = va[i]
+        let a1 = va[(i + 1) % k]
+        let b0 = vb[k - 1 - ((i + best_shift) % k)]
+        let b1 = vb[k - 1 - (((i + 1) + best_shift) % k)]
+        let _ = try zmodel.geom.bmesh_add_face(
+            mut out,
+            [a0, b0, b1, a1],
+            [
+                zmodel.geom.LoopData { uv: zmodel.geom.v2(0.0, 0.0) },
+                zmodel.geom.LoopData { uv: zmodel.geom.v2(0.0, 1.0) },
+                zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 1.0) },
+                zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 0.0) },
+            ],
+            mat,
+            true,
+        )
+    }
+    out
+}
+
+/// Finds all open boundary loops (directed half-edges with no twin) and returns them as ordered vertex rings.
+priv fn find_boundary_loops(m: zmodel.geom.BMesh) -> Vec<Vec<u32>> {
+    // Count undirected half-edges and record directed ones
+    let edge_counts: Map<u64, u32> = Map.new()
+    let dir_edges: Vec<(u32, u32)> = []
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let k = f.verts.len()
+        for ci in 0..k {
+            let a = f.verts[ci]
+            let b = f.verts[(ci + 1) % k]
+            let key = zmodel.geom.edge_key(a, b)
+            let cnt = edge_counts.lookup(key) ?? 0u32
+            edge_counts.insert(key, cnt + 1)
+            dir_edges.push((a, b))
+        }
+    }
+
+    // Boundary directed edges need opposite orientation to close the hole
+    let next_map: Map<u32, u32> = Map.new()
+    let b_verts: Vec<u32> = []
+    for i in 0..dir_edges.len() {
+        let (a, b) = dir_edges[i]
+        let cnt = edge_counts.lookup(zmodel.geom.edge_key(a, b)) ?? 0u32
+        if cnt == 1 {
+            // Reversed edge b -> a winds the hole cap consistently with neighbors
+            next_map.insert(b, a)
+            b_verts.push(b)
+        }
+    }
+
+    let visited: Set<u32> = Set.new()
+    let loops: Vec<Vec<u32>> = []
+    for i in 0..b_verts.len() {
+        let start = b_verts[i]
+        if visited.contains(start) { continue }
+        let ring: Vec<u32> = []
+        let cur = start
+        let guard: u64 = 0
+        while !visited.contains(cur) && guard < 4096 {
+            let _ = visited.insert(cur)
+            ring.push(cur)
+            if next_map.lookup(cur) is .Some(nxt) {
+                cur = nxt
+            } else {
+                break
+            }
+            guard += 1
+        }
+        if ring.len() >= 3 && cur == start {
+            loops.push(move ring)
+        }
+    }
+    loops
+}
+
+/// Caps all open boundary loops in the mesh with triangle fans around each loop centroid.
+pub fn op_cap_hole(m: zmodel.geom.BMesh) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let out = m.clone()
+    let loops = find_boundary_loops(out)
+    for li in 0..loops.len() {
+        let ring = loops[li]
+        let k = ring.len()
+        if k == 3 || k == 4 {
+            let ldata: Vec<zmodel.geom.LoopData> = []
+            for j in 0..k { ldata.push(zmodel.geom.LoopData { uv: zmodel.geom.v2(0.5, 0.5) }) }
+            let _ = try zmodel.geom.bmesh_add_face(mut out, ring.clone(), move ldata, 0, false)
+        } else if k > 4 {
+            let c = math.Vec3.ZERO
+            for j in 0..k { c = c.add(out.verts[ring[j].to_u64()].pos) }
+            c = c.scale(1.0 / k.to_f32())
+            let cv = zmodel.geom.bmesh_add_vert(mut out, c)
+            for j in 0..k {
+                let a = ring[j]
+                let b = ring[(j + 1) % k]
+                let _ = try zmodel.geom.bmesh_add_face(
+                    mut out,
+                    [cv, a, b],
+                    [
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(0.5, 0.5) },
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 0.5) },
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(0.5, 1.0) },
+                    ],
+                    0,
+                    false,
+                )
+            }
+        }
+    }
+    out
+}
+
+/// Fills open boundary loops with concentric quad rings toward the loop center.
+pub fn op_grid_fill(m: zmodel.geom.BMesh, rings: u32) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let n_rings = if rings < 1 { 2 } else if rings > 8 { 8 } else { rings }
+    let out = m.clone()
+    let loops = find_boundary_loops(out)
+    for li in 0..loops.len() {
+        let cur_ring = loops[li].clone()
+        let k = cur_ring.len()
+        if k < 3 { continue }
+        let c = math.Vec3.ZERO
+        for j in 0..k { c = c.add(out.verts[cur_ring[j].to_u64()].pos) }
+        c = c.scale(1.0 / k.to_f32())
+
+        for r in 1..=n_rings {
+            let t = r.to_f32() / (n_rings + 1).to_f32()
+            let next_ring: Vec<u32> = []
+            for j in 0..k {
+                let p = out.verts[loops[li][j].to_u64()].pos.lerp(c, t)
+                next_ring.push(zmodel.geom.bmesh_add_vert(mut out, p))
+            }
+            for j in 0..k {
+                let a0 = cur_ring[j]
+                let a1 = cur_ring[(j + 1) % k]
+                let b1 = next_ring[(j + 1) % k]
+                let b0 = next_ring[j]
+                let _ = try zmodel.geom.bmesh_add_face(
+                    mut out,
+                    [a0, a1, b1, b0],
+                    [
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(0.0, 0.0) },
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 0.0) },
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 1.0) },
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(0.0, 1.0) },
+                    ],
+                    0,
+                    true,
+                )
+            }
+            cur_ring = move next_ring
+        }
+        // Center cap
+        let cv = zmodel.geom.bmesh_add_vert(mut out, c)
+        for j in 0..k {
+            let a = cur_ring[j]
+            let b = cur_ring[(j + 1) % k]
+            let _ = try zmodel.geom.bmesh_add_face(
+                mut out,
+                [cv, a, b],
+                [
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(0.5, 0.5) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 0.5) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(0.5, 1.0) },
+                ],
+                0,
+                true,
+            )
+        }
+    }
+    out
+}
+
+/// Triangulates every polygon face in the mesh.
+pub fn op_triangulate(m: zmodel.geom.BMesh) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let out = zmodel.geom.bmesh_new()
+    for i in 0..m.verts.len() {
+        let _ = zmodel.geom.bmesh_add_vert(mut out, m.verts[i].pos)
+        out.verts[i] = zmodel.geom.Vert { pos: m.verts[i].pos, weights: m.verts[i].weights.clone() }
+    }
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let tris = zmodel.geom.triangulate_face_corners(m, fi.to_u32())
+        for ti in 0..tris.len() {
+            let (i0, i1, i2) = tris[ti]
+            let _ = try zmodel.geom.bmesh_add_face(
+                mut out,
+                [f.verts[i0], f.verts[i1], f.verts[i2]],
+                [f.loops[i0], f.loops[i1], f.loops[i2]],
+                f.material,
+                f.smooth,
+            )
+        }
+    }
+    out
+}
+
+/// Merges coplanar adjacent triangles sharing an interior edge into quads.
+pub fn op_quadrangulate(m: zmodel.geom.BMesh, max_angle_deg: f32) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let cos_lim = std.f32.cos(max_angle_deg * (std.f32.PI / 180.0))
+    let used = Vec.filled(m.faces.len(), false)
+    let out = zmodel.geom.bmesh_new()
+    for i in 0..m.verts.len() {
+        let _ = zmodel.geom.bmesh_add_vert(mut out, m.verts[i].pos)
+        out.verts[i] = zmodel.geom.Vert { pos: m.verts[i].pos, weights: m.verts[i].weights.clone() }
+    }
+
+    // Build edge -> triangle list
+    let edge_tris: Map<u64, Vec<u64>> = Map.new()
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        if f.verts.len() != 3 { continue }
+        for k in 0..3 {
+            let key = zmodel.geom.edge_key(f.verts[k], f.verts[(k + 1) % 3])
+            let list = edge_tris.lookup(key) ?? []
+            list.push(fi)
+            edge_tris.insert(key, move list)
+        }
+    }
+
+    for fi in 0..m.faces.len() {
+        if used[fi] { continue }
+        let f0 = m.faces[fi]
+        if f0.verts.len() != 3 {
+            used[fi] = true
+            let _ = try zmodel.geom.bmesh_add_face(mut out, f0.verts.clone(), f0.loops.clone(), f0.material, f0.smooth)
+            continue
+        }
+        let n0 = zmodel.geom.bmesh_face_normal(m, fi.to_u32())
+        let merged = false
+        for k in 0..3 {
+            let ea = f0.verts[k]
+            let eb = f0.verts[(k + 1) % 3]
+            let ec = f0.verts[(k + 2) % 3]
+            let key = zmodel.geom.edge_key(ea, eb)
+            if edge_tris.lookup(key) is .Some(pair) && pair.len() == 2 {
+                let other = if pair[0] == fi { pair[1] } else { pair[0] }
+                if !used[other] {
+                    let f1 = m.faces[other]
+                    if f1.material == f0.material && f1.verts.len() == 3 {
+                        let n1 = zmodel.geom.bmesh_face_normal(m, other.to_u32())
+                        if n0.dot(n1) >= cos_lim {
+                            // Find opposite vertex in f1
+                            let opp_idx: u64 = 0
+                            for j in 0..3 {
+                                if f1.verts[j] != ea && f1.verts[j] != eb {
+                                    opp_idx = j
+                                }
+                            }
+                            let od = f1.verts[opp_idx]
+                            let l_ea = f0.loops[k]
+                            let l_eb = f0.loops[(k + 1) % 3]
+                            let l_ec = f0.loops[(k + 2) % 3]
+                            let l_od = f1.loops[opp_idx]
+                            // Quad order preserving f0 winding: ec -> ea -> od -> eb
+                            let _ = try zmodel.geom.bmesh_add_face(
+                                mut out,
+                                [ec, ea, od, eb],
+                                [l_ec, l_ea, l_od, l_eb],
+                                f0.material,
+                                f0.smooth,
+                            )
+                            used[fi] = true
+                            used[other] = true
+                            merged = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if !merged {
+            used[fi] = true
+            let _ = try zmodel.geom.bmesh_add_face(mut out, f0.verts.clone(), f0.loops.clone(), f0.material, f0.smooth)
+        }
+    }
+    out
+}
+
+/// Revolves selected faces around `axis` through `center` over `angle_deg` in `steps` increments.
+pub fn op_spin(
+    m: zmodel.geom.BMesh,
+    sel: zmodel.geom.FaceQuery,
+    axis: zmodel.geom.Axis,
+    center: math.Vec3,
+    angle_deg: f32,
+    steps: u32,
+) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let fids = zmodel.geom.select_faces(m, sel)?
+    if fids.is_empty() { return m.clone() }
+    let st = if steps < 1 { 4 } else { steps }
+    let out = m.clone()
+
+    // Collect boundary edges of selected faces as profile edges
+    let sel_set: Set<u32> = Set.new()
+    for i in 0..fids.len() { let _ = sel_set.insert(fids[i]) }
+    let edge_cnt: Map<u64, u32> = Map.new()
+    let prof_edges: Vec<(u32, u32)> = []
+    for i in 0..fids.len() {
+        let f = m.faces[fids[i].to_u64()]
+        let k = f.verts.len()
+        for ci in 0..k {
+            let a = f.verts[ci]
+            let b = f.verts[(ci + 1) % k]
+            let ek = zmodel.geom.edge_key(a, b)
+            edge_cnt.insert(ek, (edge_cnt.lookup(ek) ?? 0u32) + 1)
+            prof_edges.push((a, b))
+        }
+    }
+    let b_edges: Vec<(u32, u32)> = []
+    for i in 0..prof_edges.len() {
+        let (a, b) = prof_edges[i]
+        if (edge_cnt.lookup(zmodel.geom.edge_key(a, b)) ?? 0u32) == 1 {
+            b_edges.push((a, b))
+        }
+    }
+
+    let prev_map: Map<u32, u32> = Map.new()
+    for i in 0..b_edges.len() {
+        let (a, b) = b_edges[i]
+        prev_map.insert(a, a)
+        prev_map.insert(b, b)
+    }
+
+    for s in 1..=st {
+        let deg = angle_deg * s.to_f32() / st.to_f32()
+        let rot = match axis {
+            zmodel.geom.Axis.X => zmodel.geom.v3(deg, 0.0, 0.0),
+            zmodel.geom.Axis.Y => zmodel.geom.v3(0.0, deg, 0.0),
+            zmodel.geom.Axis.Z => zmodel.geom.v3(0.0, 0.0, deg),
+        }
+        let rmat = zmodel.geom.trs_matrix(math.Vec3.ZERO, rot, math.Vec3.ONE)
+        let cur_map: Map<u32, u32> = Map.new()
+        let pkeys = prev_map.keys_view()
+        for ki in 0..pkeys.len() {
+            let orig_v = pkeys[ki]
+            let p = m.verts[orig_v.to_u64()].pos.sub(center)
+            let rp = rmat.transform_point3(p).add(center)
+            cur_map.insert(orig_v, zmodel.geom.bmesh_add_vert(mut out, rp))
+        }
+        for ei in 0..b_edges.len() {
+            let (a, b) = b_edges[ei]
+            let pa = prev_map.lookup(a) ?? a
+            let pb = prev_map.lookup(b) ?? b
+            let ca = cur_map.lookup(a) ?? a
+            let cb = cur_map.lookup(b) ?? b
+            let _ = try zmodel.geom.bmesh_add_face(
+                mut out,
+                [pa, pb, cb, ca],
+                [
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(0.0, 0.0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 0.0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 1.0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(0.0, 1.0) },
+                ],
+                0,
+                true,
+            )
+        }
+        prev_map = move cur_map
+    }
+    zmodel.geom.op_merge_by_distance(out, 1.0e-5)?
+}
+
+/// Symmetrizes a mesh across an axis by slicing one half and mirroring it cleanly onto the opposite side.
+pub fn op_symmetrize(m: zmodel.geom.BMesh, axis: zmodel.geom.Axis, positive_to_negative: bool) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let half = op_halve(m, axis, positive_to_negative, false)?
+    zmodel.geom.op_mirror(half, axis, 1.0e-4)?
+}
+
+// ------------------------------------------------------------------ Mesh repair
+
+priv fn mesh_signed_volume(m: zmodel.geom.BMesh) -> f32 {
+    let vol: f32 = 0.0
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let tris = zmodel.geom.triangulate_face_corners(m, fi.to_u32())
+        for ti in 0..tris.len() {
+            let (i0, i1, i2) = tris[ti]
+            let a = m.verts[f.verts[i0].to_u64()].pos
+            let b = m.verts[f.verts[i1].to_u64()].pos
+            let c = m.verts[f.verts[i2].to_u64()].pos
+            // LH CW outward normal is (b - a).cross(c - a); signed volume = a . ((b - a) x (c - a)) / 6
+            vol += a.dot(b.sub(a).cross(c.sub(a))) / 6.0
+        }
+    }
+    vol
+}
+
+/// Repairs mesh issues: `winding` (ensure outward orientation), `hole` (cap open loops), `slivers` (weld tiny edges), or `all`.
+pub fn op_repair(m: zmodel.geom.BMesh, mode: str) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let lo = std.text.ascii_lower_str(mode)
+    let work = m.clone()
+    if lo == "slivers" || lo == "all" {
+        work = zmodel.geom.op_merge_by_distance(work, 1.0e-4)?
+    }
+    if lo == "hole" || lo == "holes" || lo == "all" {
+        work = op_cap_hole(work)?
+    }
+    if lo == "winding" || lo == "all" {
+        let vol = mesh_signed_volume(work)
+        if vol < 0.0 {
+            for fi in 0..work.faces.len() {
+                zmodel.geom.bmesh_flip_face(mut work, fi.to_u32())
+            }
+        }
+    }
+    work
+}
+
+// ------------------------------------------------------------------ Measurement & Review
+
+/// Performs precision geometric measurement on a mesh (`distance`, `angle`, `radius`, `area`, `volume`,
+/// `thickness`, `gap`, `symmetry`, `proportion`, `triangles`, `coaxial`).
+pub fn measure_mesh(
+    m: zmodel.geom.BMesh,
+    metric: str,
+    p0: math.Vec3,
+    p1: math.Vec3,
+    p2: math.Vec3,
+    other: Option<zmodel.geom.BMesh>,
+) -> MeasureResult fails { zmodel.geom.ModelError } {
+    let lo = std.text.ascii_lower_str(metric)
+    match lo {
+        "distance" => {
+            let d = p0.distance(p1)
+            MeasureResult { metric: "distance", value: d, unit: "m", details: "Euclidean distance" }
+        }
+        "angle" => {
+            let a = zmodel.geom.safe_norm(p0.sub(p1), zmodel.geom.v3(1.0, 0.0, 0.0))
+            let b = zmodel.geom.safe_norm(p2.sub(p1), zmodel.geom.v3(0.0, 1.0, 0.0))
+            let deg = std.f32.acos(zmodel.geom.clamp_f32(a.dot(b), -1.0, 1.0)) * (180.0 / std.f32.PI)
+            MeasureResult { metric: "angle", value: deg, unit: "deg", details: "Angle at vertex p1" }
+        }
+        "radius" => {
+            let bb = zmodel.geom.bmesh_bounds(m)
+            let c = zmodel.geom.aabb_center(bb)
+            let sum: f32 = 0.0
+            for i in 0..m.verts.len() { sum += m.verts[i].pos.distance(c) }
+            let r = if m.verts.is_empty() { 0.0 } else { sum / m.verts.len().to_f32() }
+            MeasureResult { metric: "radius", value: r, unit: "m", details: "Mean radial distance from centroid" }
+        }
+        "area" => {
+            let area: f32 = 0.0
+            for fi in 0..m.faces.len() {
+                let f = m.faces[fi]
+                let tris = zmodel.geom.triangulate_face_corners(m, fi.to_u32())
+                for ti in 0..tris.len() {
+                    let (i0, i1, i2) = tris[ti]
+                    let a = m.verts[f.verts[i0].to_u64()].pos
+                    let b = m.verts[f.verts[i1].to_u64()].pos
+                    let c = m.verts[f.verts[i2].to_u64()].pos
+                    area += 0.5 * b.sub(a).cross(c.sub(a)).length()
+                }
+            }
+            MeasureResult { metric: "area", value: area, unit: "m^2", details: "Total surface area" }
+        }
+        "volume" => {
+            let v = std.f32.abs(mesh_signed_volume(m))
+            MeasureResult { metric: "volume", value: v, unit: "m^3", details: "Signed tetrahedral volume" }
+        }
+        "thickness" => {
+            let bvh = zmodel.geom.bvh_build(m)
+            let min_t: f32 = 1.0e30
+            let hits: u32 = 0
+            for fi in 0..m.faces.len() {
+                let c = zmodel.geom.bmesh_face_center(m, fi.to_u32())
+                let n = zmodel.geom.bmesh_face_normal(m, fi.to_u32())
+                let ro = c.sub(n.scale(1.0e-3))
+                if zmodel.geom.bvh_raycast(bvh, zmodel.geom.Ray { origin: ro, dir: n.scale(-1.0) }, 100.0) is .Some(h) {
+                    if h.t < min_t { min_t = h.t }
+                    hits += 1
+                }
+            }
+            let val = if hits > 0 { min_t } else { 0.0 }
+            MeasureResult { metric: "thickness", value: val, unit: "m", details: "Minimum inward ray thickness ($hits samples)" }
+        }
+        "gap" => {
+            let .Some(mb) = other else {
+                fail zmodel.geom.err_invalid("gap metric requires a second target mesh")
+            }
+            let bvh_b = zmodel.geom.bvh_build(mb)
+            let min_d: f32 = 1.0e30
+            for i in 0..m.verts.len() {
+                if zmodel.geom.bvh_closest_point(bvh_b, m.verts[i].pos, 1.0e4) is .Some(ch) {
+                    let d = std.f32.sqrt(ch.dist_sq)
+                    if d < min_d { min_d = d }
+                }
+            }
+            let val = if min_d < 1.0e20 { min_d } else { 0.0 }
+            MeasureResult { metric: "gap", value: val, unit: "m", details: "Minimum clearance between meshes" }
+        }
+        "symmetry" => {
+            let bvh = zmodel.geom.bvh_build(m)
+            let max_err: f32 = 0.0
+            for i in 0..m.verts.len() {
+                let p = m.verts[i].pos
+                let mp = zmodel.geom.v3(-p.x, p.y, p.z)
+                if zmodel.geom.bvh_closest_point(bvh, mp, 1.0e4) is .Some(ch) {
+                    let d = std.f32.sqrt(ch.dist_sq)
+                    if d > max_err { max_err = d }
+                }
+            }
+            MeasureResult { metric: "symmetry", value: max_err, unit: "m", details: "Max X-mirror surface asymmetry" }
+        }
+        "proportion" => {
+            let sz = zmodel.geom.aabb_size(zmodel.geom.bmesh_bounds(m))
+            let ratio = sz.y / zmodel.geom.max_f32(zmodel.geom.max_f32(sz.x, sz.z), 1.0e-5)
+            MeasureResult { metric: "proportion", value: ratio, unit: "ratio", details: "Height to max footprint width ratio" }
+        }
+        "triangles" => {
+            let s = zmodel.geom.bmesh_describe(m)
+            MeasureResult { metric: "triangles", value: s.estimated_tris.to_f32(), unit: "tris", details: "Triangle count" }
+        }
+        "coaxial" => {
+            let .Some(mb) = other else {
+                fail zmodel.geom.err_invalid("coaxial metric requires a second target mesh")
+            }
+            let ca = zmodel.geom.aabb_center(zmodel.geom.bmesh_bounds(m))
+            let cb = zmodel.geom.aabb_center(zmodel.geom.bmesh_bounds(mb))
+            let radial_err = std.f32.sqrt((ca.x - cb.x) * (ca.x - cb.x) + (ca.z - cb.z) * (ca.z - cb.z))
+            MeasureResult { metric: "coaxial", value: radial_err, unit: "m", details: "XZ center-axis radial offset" }
+        }
+        _ => fail zmodel.geom.err_invalid("unknown measure metric: $metric"),
+    }
+}
+
+/// Compares two meshes structurally and geometrically (mean + max surface Hausdorff deviation).
+pub fn diff_meshes(a: zmodel.geom.BMesh, b: zmodel.geom.BMesh) -> DiffReport {
+    let sa = zmodel.geom.bmesh_describe(a)
+    let sb = zmodel.geom.bmesh_describe(b)
+    let (mean_d, max_d) = zmodel.geom.mesh_deviation(a, b)
+    DiffReport {
+        verts_a: sa.verts,
+        verts_b: sb.verts,
+        faces_a: sa.faces,
+        faces_b: sb.faces,
+        tris_a: sa.estimated_tris,
+        tris_b: sb.estimated_tris,
+        mean_deviation: mean_d,
+        max_deviation: max_d,
+    }
+}
+
+/// Inspects a single vertex, edge, or face neighborhood.
+pub fn inspect_mesh(m: zmodel.geom.BMesh, kind: str, index: u32) -> InspectReport fails { zmodel.geom.ModelError } {
+    let lo = std.text.ascii_lower_str(kind)
+    let idx = index.to_u64()
+    match lo {
+        "vert" | "vertex" => {
+            if idx >= m.verts.len() { fail zmodel.geom.err_invalid("vertex index out of range: $index") }
+            let p = m.verts[idx].pos
+            let vnorms = zmodel.geom.bmesh_vert_normals(m)
+            let n = vnorms[idx]
+            let nb: Vec<u32> = []
+            for fi in 0..m.faces.len() {
+                if m.faces[fi].verts.contains(index) { nb.push(fi.to_u32()) }
+            }
+            InspectReport { kind: "vert", index: index, position: [p.x, p.y, p.z], normal: [n.x, n.y, n.z], neighbors: move nb, area_or_length: 0.0 }
+        }
+        "edge" => {
+            if idx >= m.edges.len() { fail zmodel.geom.err_invalid("edge index out of range: $index") }
+            let e = m.edges[idx]
+            let p0 = m.verts[e.v0.to_u64()].pos
+            let p1 = m.verts[e.v1.to_u64()].pos
+            let mid = p0.lerp(p1, 0.5)
+            InspectReport {
+                kind: "edge",
+                index: index,
+                position: [mid.x, mid.y, mid.z],
+                normal: [0.0, 1.0, 0.0],
+                neighbors: [e.v0, e.v1],
+                area_or_length: p0.distance(p1),
+            }
+        }
+        "face" => {
+            if idx >= m.faces.len() { fail zmodel.geom.err_invalid("face index out of range: $index") }
+            let c = zmodel.geom.bmesh_face_center(m, index)
+            let n = zmodel.geom.bmesh_face_normal(m, index)
+            let f = m.faces[idx]
+            let area: f32 = 0.0
+            let tris = zmodel.geom.triangulate_face_corners(m, index)
+            for ti in 0..tris.len() {
+                let (i0, i1, i2) = tris[ti]
+                let a = m.verts[f.verts[i0].to_u64()].pos
+                let b = m.verts[f.verts[i1].to_u64()].pos
+                let cv = m.verts[f.verts[i2].to_u64()].pos
+                area += 0.5 * b.sub(a).cross(cv.sub(a)).length()
+            }
+            InspectReport {
+                kind: "face",
+                index: index,
+                position: [c.x, c.y, c.z],
+                normal: [n.x, n.y, n.z],
+                neighbors: f.verts.clone(),
+                area_or_length: area,
+            }
+        }
+        _ => fail zmodel.geom.err_invalid("unknown inspect kind: $kind (use vert|edge|face)"),
+    }
+}

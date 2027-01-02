@@ -19,8 +19,50 @@ priv struct DescribeOutput {
     parts: u64,
     materials: u64,
     textures: u64,
+    bones: u64,
+    clips: u64,
+    curves: u64,
+    sockets: u64,
+    revisions: u64,
     summary: zmodel.geom.MeshSummary,
     uv: zmodel.geom.UvReport,
+}
+
+@derive(std.Json)
+priv struct HistoryListEntry {
+    id: u32,
+    parent: Option<u32>,
+    branch: str,
+    label: str,
+}
+
+@derive(std.Json)
+priv struct HistorySummaryOutput {
+    current_id: Option<u32>,
+    current_branch: str,
+    revisions: Vec<HistoryListEntry>,
+}
+
+priv fn parse_f32_flag(args: Vec<str>, flag: str, fallback: f32) -> f32 fails { zmodel.geom.ModelError } {
+    if find_flag_val(args, flag) is .Some(raw) {
+        let v = std.num.parse_f64(raw) catch {
+            _ => fail zmodel.geom.err_invalid("invalid float for $flag: $raw"),
+        }
+        v.to_f32()
+    } else {
+        fallback
+    }
+}
+
+priv fn parse_vec3_csv(s: str) -> math.Vec3 fails { zmodel.geom.ModelError } {
+    let ps = s.split(",")
+    if ps.len() < 3 {
+        fail zmodel.geom.err_invalid("expected x,y,z vector, got: $s")
+    }
+    let x = (std.num.parse_f64(ps[0].trim()) catch { _ => fail zmodel.geom.err_invalid("bad float in vec3: $s") }).to_f32()
+    let y = (std.num.parse_f64(ps[1].trim()) catch { _ => fail zmodel.geom.err_invalid("bad float in vec3: $s") }).to_f32()
+    let z = (std.num.parse_f64(ps[2].trim()) catch { _ => fail zmodel.geom.err_invalid("bad float in vec3: $s") }).to_f32()
+    zmodel.geom.v3(x, y, z)
 }
 
 priv fn load_arg_or_file(arg: str) -> str needs { std.sys.Fs } fails { zmodel.geom.ModelError } {
@@ -52,6 +94,20 @@ Commands:
   zmodel sheet <model.zmodel> <out.png> [--mode clay|color|wireframe|normals|uv_checker|roughness|height] [--tile-size N] [--no-wireframe] [--json]
   zmodel export <model.zmodel> <out.glb> [--json]
   zmodel import <src.glb> <out.zmodel> [--json]
+  zmodel boolean <model.zmodel> --a PART --b PART --mode union|difference|intersection [--json]
+  zmodel modifier <model.zmodel> --part PART --kind subdivision|mirror|solidify|bevel|array|decimate|weighted_normals|displace|smooth [--apply] [--json]
+  zmodel sculpt <model.zmodel> --brush grab|inflate|smooth|flatten|scrape|crease|pinch|clay|draw --point x,y,z [--delta x,y,z] [--radius R] [--strength S] [--symmetry-x] [--json]
+  zmodel remesh <model.zmodel> [--mode voxel|quad|decimate] [--voxel-size V] [--target-faces N] [--ratio R] [--json]
+  zmodel lod <model.zmodel> [--ratios 0.5,0.25] [--json]
+  zmodel rig <model.zmodel> --template humanoid|quadruped|chain [--height H] [--auto-skin] [--json]
+  zmodel measure <model.zmodel> --metric area|volume|thickness|symmetry|proportion|triangles|radius|gap|coaxial [--other PART] [--json]
+  zmodel diff <a.zmodel> <b.zmodel> [--json]
+  zmodel repair <model.zmodel> [--mode all|winding|hole|slivers] [--json]
+  zmodel inspect <model.zmodel> --kind vert|edge|face --index N [--json]
+  zmodel history <model.zmodel> checkpoint|undo|redo|branch|switch|list [--label L] [--branch B] [--id N] [--json]
+  zmodel brush list | preview <name> <out.png> [--size N] [--seed N]
+  zmodel pack <model.zmodel> [--max-tris N] [--size N] [--json]
+  zmodel calibrate <corrs.json> [--width W] [--height H] [--json]
   zmodel schema
 """
     )?
@@ -197,6 +253,11 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
                 parts: doc.parts.len(),
                 materials: doc.materials.len(),
                 textures: doc.textures.len(),
+                bones: doc.skeleton.bones.len(),
+                clips: doc.clips.len(),
+                curves: doc.curves.len(),
+                sockets: doc.sockets.len(),
+                revisions: doc.history.revisions.len(),
                 summary: zmodel.geom.bmesh_describe(comb),
                 uv: zmodel.geom.uv_check(comb),
             }
@@ -330,6 +391,269 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
             } else {
                 write_line("Imported ${args[1]} -> ${args[2]}")?
             }
+            0
+        }
+        "boolean" => {
+            if args.len() < 2 { fail zmodel.geom.err_invalid("usage: zmodel boolean <model.zmodel> --a PART --b PART --mode union|difference|intersection") }
+            let doc = doc_load_file(args[1])?
+            let pa = find_flag_val(args, "--a") ?? ""
+            let pb = find_flag_val(args, "--b") ?? ""
+            let ia = if pa.is_empty() { 0u64 } else { doc_find_part(doc, pa) ?? fail zmodel.geom.err_not_found("part --a not found: $pa") }
+            let ib = if pb.is_empty() { 1u64 } else { doc_find_part(doc, pb) ?? fail zmodel.geom.err_not_found("part --b not found: $pb") }
+            if ia >= doc.parts.len() || ib >= doc.parts.len() { fail zmodel.geom.err_invalid("boolean requires at least two parts") }
+            let mode = zmodel.geom.parse_bool_op(find_flag_val(args, "--mode") ?? "union")?
+            let res = zmodel.geom.op_boolean(doc_evaluated_part_mesh(doc, ia)?, doc_evaluated_part_mesh(doc, ib)?, mode)?
+            doc.parts[ia].mesh = move res
+            doc.parts[ia].modifiers = []
+            doc.parts[ib].visible = false
+            doc.parts[ib].role = "cutter"
+            doc_save_file(doc, args[1])?
+            write_line(std.json.encode(zmodel.geom.bmesh_describe(doc.parts[ia].mesh)))?
+            0
+        }
+        "modifier" => {
+            if args.len() < 2 { fail zmodel.geom.err_invalid("usage: zmodel modifier <model.zmodel> --kind KIND [--apply]") }
+            let doc = doc_load_file(args[1])?
+            let pname = find_flag_val(args, "--part") ?? ""
+            let pi = if pname.is_empty() { 0u64 } else { doc_find_part(doc, pname) ?? fail zmodel.geom.err_not_found("part not found: $pname") }
+            if pi >= doc.parts.len() { fail zmodel.geom.err_invalid("document has no parts") }
+            if has_flag(args, "--apply") {
+                let baked = zmodel.geom.evaluate_modifier_stack(doc.parts[pi].mesh, doc.parts[pi].modifiers)?
+                doc.parts[pi].mesh = move baked
+                doc.parts[pi].modifiers = []
+            } else {
+                let kind = find_flag_val(args, "--kind") ?? "subdivision"
+                let spec = zmodel.geom.ModifierSpec {
+                    kind: move kind,
+                    levels: parse_u32_flag(args, "--levels", 1)?,
+                    axis: find_flag_val(args, "--axis") ?? "x",
+                    thickness: parse_f32_flag(args, "--thickness", 0.02)?,
+                    width: parse_f32_flag(args, "--width", 0.02)?,
+                    count: parse_u32_flag(args, "--count", 2)?,
+                    ratio: parse_f32_flag(args, "--ratio", 0.5)?,
+                    strength: parse_f32_flag(args, "--strength", 0.05)?,
+                }
+                doc.parts[pi].modifiers.push(move spec)
+            }
+            doc_save_file(doc, args[1])?
+            write_line(std.json.encode(zmodel.geom.bmesh_describe(doc_evaluated_part_mesh(doc, pi)?)))?
+            0
+        }
+        "sculpt" => {
+            if args.len() < 2 { fail zmodel.geom.err_invalid("usage: zmodel sculpt <model.zmodel> --brush KIND --point x,y,z") }
+            let doc = doc_load_file(args[1])?
+            let pname = find_flag_val(args, "--part") ?? ""
+            let pi = if pname.is_empty() { 0u64 } else { doc_find_part(doc, pname) ?? fail zmodel.geom.err_not_found("part not found: $pname") }
+            let pt = parse_vec3_csv(find_flag_val(args, "--point") ?? "0,0,0")?
+            let delta = parse_vec3_csv(find_flag_val(args, "--delta") ?? "0,0.1,0")?
+            let opts = zmodel.geom.SculptStrokeOpts {
+                brush: zmodel.geom.parse_sculpt_brush(find_flag_val(args, "--brush") ?? "draw")?,
+                points: [pt],
+                delta: delta,
+                radius: parse_f32_flag(args, "--radius", 0.3)?,
+                strength: parse_f32_flag(args, "--strength", 0.1)?,
+                falloff: zmodel.geom.parse_falloff(find_flag_val(args, "--falloff") ?? "smooth"),
+                symmetry_x: has_flag(args, "--symmetry-x"),
+            }
+            let m = doc.parts[pi].mesh.clone()
+            let _ = zmodel.geom.op_sculpt(mut m, opts)
+            doc.parts[pi].mesh = move m
+            doc_save_file(doc, args[1])?
+            write_line(std.json.encode(zmodel.geom.bmesh_describe(doc.parts[pi].mesh)))?
+            0
+        }
+        "remesh" => {
+            if args.len() < 2 { fail zmodel.geom.err_invalid("usage: zmodel remesh <model.zmodel> [--mode voxel|quad|decimate]") }
+            let doc = doc_load_file(args[1])?
+            let pname = find_flag_val(args, "--part") ?? ""
+            let pi = if pname.is_empty() { 0u64 } else { doc_find_part(doc, pname) ?? fail zmodel.geom.err_not_found("part not found: $pname") }
+            let mode = std.text.ascii_lower_str(find_flag_val(args, "--mode") ?? "voxel")
+            let m = match mode {
+                "quad" => zmodel.geom.op_quad_remesh(doc.parts[pi].mesh, parse_u32_flag(args, "--target-faces", 256)?, 2)?,
+                "decimate" => zmodel.geom.op_decimate(doc.parts[pi].mesh, parse_f32_flag(args, "--ratio", 0.5)?)?,
+                _ => zmodel.geom.op_voxel_remesh(doc.parts[pi].mesh, zmodel.geom.VoxelRemeshOpts { voxel_size: parse_f32_flag(args, "--voxel-size", 0.1)? })?,
+            }
+            doc.parts[pi].mesh = move m
+            doc_save_file(doc, args[1])?
+            write_line(std.json.encode(zmodel.geom.bmesh_describe(doc.parts[pi].mesh)))?
+            0
+        }
+        "lod" => {
+            if args.len() < 2 { fail zmodel.geom.err_invalid("usage: zmodel lod <model.zmodel> [--ratios 0.5,0.25]") }
+            let doc = doc_load_file(args[1])?
+            let raw_r = find_flag_val(args, "--ratios") ?? "0.5,0.25"
+            let parts_r = raw_r.split(",")
+            let ratios: Vec<f32> = []
+            for i in 0..parts_r.len() {
+                let t = parts_r[i].trim()
+                if !t.is_empty() {
+                    let v = (std.num.parse_f64(t) catch { _ => fail zmodel.geom.err_invalid("bad ratio: $t") }).to_f32()
+                    ratios.push(v)
+                }
+            }
+            let base = doc_combined_mesh(doc)?
+            let (lods, devs) = zmodel.geom.generate_lods(base, ratios)?
+            for i in 0..lods.len() {
+                doc.parts.push(ModelPart { name: "LOD${i + 1}", role: "lod", visible: false, mesh: lods[i].clone() })
+            }
+            doc_save_file(doc, args[1])?
+            write_line(std.json.encode(devs))?
+            0
+        }
+        "rig" => {
+            if args.len() < 2 { fail zmodel.geom.err_invalid("usage: zmodel rig <model.zmodel> --template humanoid|quadruped|chain [--auto-skin]") }
+            let doc = doc_load_file(args[1])?
+            doc.skeleton = zmodel.rig.rig_from_template(
+                find_flag_val(args, "--template") ?? "humanoid",
+                parse_f32_flag(args, "--height", 1.75)?,
+                parse_f32_flag(args, "--length", 1.2)?,
+                find_flag_val(args, "--prefix") ?? "bone",
+                parse_u32_flag(args, "--count", 4)?,
+            )?
+            if has_flag(args, "--auto-skin") && !doc.parts.is_empty() {
+                let m = doc.parts[0].mesh.clone()
+                zmodel.rig.auto_skin(mut m, doc.skeleton, 2.0, 2, 4)?
+                doc.parts[0].mesh = move m
+            }
+            doc_save_file(doc, args[1])?
+            write_line(std.json.encode(doc.skeleton))?
+            0
+        }
+        "measure" => {
+            if args.len() < 2 { fail zmodel.geom.err_invalid("usage: zmodel measure <model.zmodel> --metric METRIC") }
+            let doc = doc_load_file(args[1])?
+            let metric = find_flag_val(args, "--metric") ?? "volume"
+            let comb = doc_combined_mesh(doc)?
+            let other: Option<zmodel.geom.BMesh> = if find_flag_val(args, "--other") is .Some(on) {
+                let oi = doc_find_part(doc, on) ?? fail zmodel.geom.err_not_found("other part not found: $on")
+                .Some(doc_evaluated_part_mesh(doc, oi)?)
+            } else { .None }
+            let p0 = if find_flag_val(args, "--p0") is .Some(s) { parse_vec3_csv(s)? } else { math.Vec3.ZERO }
+            let p1 = if find_flag_val(args, "--p1") is .Some(s) { parse_vec3_csv(s)? } else { zmodel.geom.v3(1.0, 0.0, 0.0) }
+            let p2 = if find_flag_val(args, "--p2") is .Some(s) { parse_vec3_csv(s)? } else { zmodel.geom.v3(0.0, 1.0, 0.0) }
+            let rep = zmodel.ops.measure_mesh(comb, metric, p0, p1, p2, other)?
+            write_line(std.json.encode(rep))?
+            0
+        }
+        "diff" => {
+            if args.len() < 3 { fail zmodel.geom.err_invalid("usage: zmodel diff <a.zmodel> <b.zmodel>") }
+            let da = doc_load_file(args[1])?
+            let db = doc_load_file(args[2])?
+            let rep = zmodel.ops.diff_meshes(doc_combined_mesh(da)?, doc_combined_mesh(db)?)
+            write_line(std.json.encode(rep))?
+            0
+        }
+        "repair" => {
+            if args.len() < 2 { fail zmodel.geom.err_invalid("usage: zmodel repair <model.zmodel> [--mode all|winding|hole|slivers]") }
+            let doc = doc_load_file(args[1])?
+            let mode = find_flag_val(args, "--mode") ?? "all"
+            for i in 0..doc.parts.len() {
+                doc.parts[i].mesh = zmodel.ops.op_repair(doc.parts[i].mesh, mode)?
+            }
+            doc_save_file(doc, args[1])?
+            write_line(std.json.encode(zmodel.geom.bmesh_describe(doc_combined_mesh(doc)?)))?
+            0
+        }
+        "inspect" => {
+            if args.len() < 2 { fail zmodel.geom.err_invalid("usage: zmodel inspect <model.zmodel> --kind vert|edge|face --index N") }
+            let doc = doc_load_file(args[1])?
+            let comb = doc_combined_mesh(doc)?
+            let rep = zmodel.ops.inspect_mesh(comb, find_flag_val(args, "--kind") ?? "face", parse_u32_flag(args, "--index", 0)?)?
+            write_line(std.json.encode(rep))?
+            0
+        }
+        "history" => {
+            if args.len() < 3 { fail zmodel.geom.err_invalid("usage: zmodel history <model.zmodel> checkpoint|undo|redo|branch|switch|list") }
+            let doc = doc_load_file(args[1])?
+            let sub = std.text.ascii_lower_str(args[2])
+            let h = doc.history.clone()
+            match sub {
+                "checkpoint" => {
+                    let snap = doc_to_json(doc)
+                    let _ = zmodel.ops.history_checkpoint(mut h, find_flag_val(args, "--label") ?? "checkpoint", snap)
+                    doc.history = move h
+                    doc_save_file(doc, args[1])?
+                }
+                "branch" => {
+                    zmodel.ops.history_branch(mut h, find_flag_val(args, "--branch") ?? "experiment")
+                    doc.history = move h
+                    doc_save_file(doc, args[1])?
+                }
+                "undo" => {
+                    if zmodel.ops.history_undo(mut h) is .Some(snap) {
+                        let restored = doc_from_json(snap)?
+                        restored.history = move h
+                        doc = move restored
+                        doc_save_file(doc, args[1])?
+                    }
+                }
+                "redo" => {
+                    if zmodel.ops.history_redo(mut h) is .Some(snap) {
+                        let restored = doc_from_json(snap)?
+                        restored.history = move h
+                        doc = move restored
+                        doc_save_file(doc, args[1])?
+                    }
+                }
+                "switch" => {
+                    let tid = parse_u32_flag(args, "--id", 1)?
+                    if zmodel.ops.history_switch(mut h, tid) is .Some(snap) {
+                        let restored = doc_from_json(snap)?
+                        restored.history = move h
+                        doc = move restored
+                        doc_save_file(doc, args[1])?
+                    }
+                }
+                _ => {}
+            }
+            let entries: Vec<HistoryListEntry> = []
+            for i in 0..doc.history.revisions.len() {
+                let r = doc.history.revisions[i]
+                entries.push(HistoryListEntry { id: r.id, parent: r.parent, branch: r.branch.clone(), label: r.label.clone() })
+            }
+            write_line(std.json.encode(HistorySummaryOutput {
+                current_id: doc.history.current_id,
+                current_branch: doc.history.current_branch.clone(),
+                revisions: move entries,
+            }))?
+            0
+        }
+        "brush" => {
+            let sub = if args.len() >= 2 { std.text.ascii_lower_str(args[1]) } else { "list" }
+            if sub == "preview" {
+                if args.len() < 4 { fail zmodel.geom.err_invalid("usage: zmodel brush preview <name> <out.png>") }
+                let preset = zmodel.ops.find_brush(args[2])?
+                let sz = parse_u32_flag(args, "--size", 64)?
+                let seed = parse_u32_flag(args, "--seed", 1)?
+                let img = zmodel.ops.brush_preview(preset, sz, seed)
+                let png = zmodel.tex.tex_encode_png(img)?
+                std.sys.Fs.write(args[3], png) catch { _ => fail zmodel.geom.err_io("failed to write brush preview") }
+                write_line(std.json.encode(OkPathOutput { ok: true, path: args[3].clone() }))?
+            } else {
+                write_line(std.json.encode(zmodel.ops.list_brushes()))?
+            }
+            0
+        }
+        "pack" => {
+            if args.len() < 2 { fail zmodel.geom.err_invalid("usage: zmodel pack <model.zmodel> [--max-tris N] [--size N]") }
+            let doc = doc_load_file(args[1])?
+            let max_t = parse_u32_flag(args, "--max-tris", 4000)?.to_u64()
+            let sz = parse_u32_flag(args, "--size", 512)?
+            let comb = doc_combined_mesh(doc)?
+            let (packed, rep) = zmodel.gen.optimize_and_pack_mesh(comb, max_t, 4, sz)?
+            doc.parts = [ModelPart { name: "Packed", mesh: move packed }]
+            doc_save_file(doc, args[1])?
+            write_line(std.json.encode(rep))?
+            0
+        }
+        "calibrate" => {
+            if args.len() < 2 { fail zmodel.geom.err_invalid("usage: zmodel calibrate <corrs.json> [--width W] [--height H]") }
+            let raw = strip_utf8_bom(load_arg_or_file(args[1])?)
+            let corrs: Vec<zmodel.ops.Correspondence2D3D> = std.json.decode<Vec<zmodel.ops.Correspondence2D3D>>(raw) catch {
+                e => fail zmodel.geom.err_invalid("invalid correspondences JSON: ${e.format()}"),
+            }
+            let cal = zmodel.ops.calibrate_camera(corrs, parse_u32_flag(args, "--width", 512)?, parse_u32_flag(args, "--height", 512)?)?
+            write_line(std.json.encode(cal))?
             0
         }
         _ => fail zmodel.geom.err_invalid("unknown command: $cmd (try --help)"),

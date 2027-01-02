@@ -52,7 +52,43 @@ priv struct GltfScene {
 @derive(std.Json)
 priv struct GltfNode {
     name: str,
-    mesh: Option<u32>,
+    mesh: Option<u32> = .None,
+    skin: Option<u32> = .None,
+    translation: Option<Vec<f32>> = .None,
+    children: Option<Vec<u32>> = .None,
+}
+
+@derive(std.Json)
+priv struct GltfSkin {
+    name: str,
+    joints: Vec<u32>,
+    inverseBindMatrices: u32,
+}
+
+@derive(std.Json)
+priv struct GltfAnimSampler {
+    input: u32,
+    output: u32,
+    interpolation: str,
+}
+
+@derive(std.Json)
+priv struct GltfAnimTarget {
+    node: u32,
+    path: str,
+}
+
+@derive(std.Json)
+priv struct GltfAnimChannel {
+    sampler: u32,
+    target: GltfAnimTarget,
+}
+
+@derive(std.Json)
+priv struct GltfAnimation {
+    name: str,
+    samplers: Vec<GltfAnimSampler>,
+    channels: Vec<GltfAnimChannel>,
 }
 
 @derive(std.Json)
@@ -155,6 +191,27 @@ priv struct GltfRoot {
     bufferViews: Vec<GltfBufferView>,
     accessors: Vec<GltfAccessor>,
     buffers: Vec<GltfBuffer>,
+    skins: Option<Vec<GltfSkin>> = .None,
+    animations: Option<Vec<GltfAnimation>> = .None,
+}
+
+priv fn euler_deg_to_quat_rh(deg: math.Vec3) -> [f32; 4] {
+    // Mirror X rotation for LH -> RH glTF conversion
+    let hx = (-deg.x * zmodel.geom.DEG2RAD) * 0.5
+    let hy = (-deg.y * zmodel.geom.DEG2RAD) * 0.5
+    let hz = (deg.z * zmodel.geom.DEG2RAD) * 0.5
+    let cx = std.f32.cos(hx)
+    let sx = std.f32.sin(hx)
+    let cy = std.f32.cos(hy)
+    let sy = std.f32.sin(hy)
+    let cz = std.f32.cos(hz)
+    let sz = std.f32.sin(hz)
+    [
+        sx * cy * cz - cx * sy * sz,
+        cx * sy * cz + sx * cy * sz,
+        cx * cy * sz - sx * sy * cz,
+        cx * cy * cz + sx * sy * sz,
+    ]
 }
 
 /// Exports a `ModelDocument` into standard glTF 2.0 Binary (`.glb`) bytes.
@@ -244,17 +301,98 @@ pub fn export_glb_bytes(doc: ModelDocument) -> Vec<u8> fails { zmodel.geom.Model
         })
     }
 
+    // 2.5 Skeleton joint nodes & Skin (if present)
+    let g_skins: Vec<GltfSkin> = []
+    let bone_node_idx: Map<str, u32> = Map.new()
+    let bone_joint_idx: Map<str, u16> = Map.new()
+    if !doc.skeleton.bones.is_empty() {
+        let joint_nodes: Vec<u32> = []
+        let child_lists: Vec<Vec<u32>> = []
+        for bi in 0..doc.skeleton.bones.len() {
+            let b = doc.skeleton.bones[bi]
+            let nidx = nodes.len().to_u32()
+            bone_node_idx.insert(b.name.clone(), nidx)
+            bone_joint_idx.insert(b.name.clone(), bi.to_u16())
+            joint_nodes.push(nidx)
+            child_lists.push([])
+            let h = zmodel.rig.bone_head_v3(b)
+            let local_t = if b.parent is .Some(pn) {
+                if zmodel.rig.find_bone(doc.skeleton, pn) is .Some(pi_b) {
+                    h.sub(zmodel.rig.bone_head_v3(doc.skeleton.bones[pi_b]))
+                } else { h }
+            } else { h }
+            let rh_t = flip_pos(local_t)
+            nodes.push(GltfNode {
+                name: b.name.clone(),
+                translation: .Some([rh_t[0], rh_t[1], rh_t[2]]),
+            })
+        }
+        // Populate parent-child links & add root joints to scene
+        for bi in 0..doc.skeleton.bones.len() {
+            let b = doc.skeleton.bones[bi]
+            let nidx = joint_nodes[bi]
+            if b.parent is .Some(pn) {
+                if zmodel.rig.find_bone(doc.skeleton, pn) is .Some(pi_b) {
+                    child_lists[pi_b].push(nidx)
+                } else {
+                    root_nodes.push(nidx)
+                }
+            } else {
+                root_nodes.push(nidx)
+            }
+        }
+        for bi in 0..doc.skeleton.bones.len() {
+            if !child_lists[bi].is_empty() {
+                let ni = joint_nodes[bi].to_u64()
+                let cur = nodes[ni].clone()
+                nodes[ni] = GltfNode {
+                    name: cur.name,
+                    mesh: cur.mesh,
+                    skin: cur.skin,
+                    translation: cur.translation,
+                    children: .Some(child_lists[bi].clone()),
+                }
+            }
+        }
+        // Write inverseBindMatrices (column-major 4x4 translation by -head_rh)
+        align4_zeros(mut bin)
+        let ibm_off = bin.len()
+        for bi in 0..doc.skeleton.bones.len() {
+            let rh = flip_pos(zmodel.rig.bone_head_v3(doc.skeleton.bones[bi]))
+            let m16 = [
+                1.0f32, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                -rh[0], -rh[1], -rh[2], 1.0,
+            ]
+            for k in 0..16 { push_f32_le(mut bin, m16[k]) }
+        }
+        let ibm_bv = bvs.len().to_u32()
+        bvs.push(GltfBufferView { buffer: 0, byteOffset: ibm_off, byteLength: bin.len() - ibm_off, target: .None })
+        let ibm_acc = accs.len().to_u32()
+        accs.push(GltfAccessor {
+            bufferView: ibm_bv,
+            componentType: 5126,
+            count: doc.skeleton.bones.len(),
+            r#type: "MAT4",
+            min: .None,
+            max: .None,
+        })
+        g_skins.push(GltfSkin { name: "Armature", joints: move joint_nodes, inverseBindMatrices: ibm_acc })
+    }
+
     // 3. Parts -> glTF Meshes & Nodes (split primitives per material slot)
     for pi in 0..doc.parts.len() {
         let part = doc.parts[pi]
         if !part.visible || (part.role != "main" && part.role != "lowpoly") {
             continue
         }
-        let wm = doc_world_mesh(doc, pi)
+        let wm = doc_evaluated_part_mesh(doc, pi)?
         if wm.faces.is_empty() {
             continue
         }
         let vnorms = zmodel.geom.bmesh_vert_normals(wm)
+        let has_skin = !g_skins.is_empty() && zmodel.geom.bmesh_describe(wm).has_skin_weights
 
         // Collect used material slots
         let mat_slots: Vec<u16> = []
@@ -271,6 +409,8 @@ pub fn export_glb_bytes(doc: ModelDocument) -> Vec<u8> fails { zmodel.geom.Model
             let pos_list: Vec<[f32; 3]> = []
             let nrm_list: Vec<[f32; 3]> = []
             let uv_list: Vec<[f32; 2]> = []
+            let jnt_list: Vec<[u16; 4]> = []
+            let wgt_list: Vec<[f32; 4]> = []
             let idx_list: Vec<u32> = []
 
             for fi in 0..wm.faces.len() {
@@ -293,6 +433,25 @@ pub fn export_glb_bytes(doc: ModelDocument) -> Vec<u8> fails { zmodel.geom.Model
                         pos_list.push(flip_pos(p))
                         nrm_list.push(flip_pos(n))
                         uv_list.push([uv.x, uv.y])
+                        if has_skin {
+                            let j4 = [0u16, 0u16, 0u16, 0u16]
+                            let w4 = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                            let ws = wm.verts[vid].weights
+                            let cnt = if ws.len() < 4 { ws.len() } else { 4 }
+                            let wsum: f32 = 0.0
+                            for wi in 0..cnt {
+                                j4[wi] = ws[wi].bone
+                                w4[wi] = ws[wi].weight
+                                wsum += ws[wi].weight
+                            }
+                            if wsum > 1.0e-6 {
+                                for wi in 0..4 { w4[wi] /= wsum }
+                            } else {
+                                w4[0] = 1.0
+                            }
+                            jnt_list.push(j4)
+                            wgt_list.push(w4)
+                        }
                     }
                     // Swap winding (0, 2, 1) for RH glTF CCW convention
                     idx_list.push(base)
@@ -393,6 +552,32 @@ pub fn export_glb_bytes(doc: ModelDocument) -> Vec<u8> fails { zmodel.geom.Model
             attrs.insert("POSITION", p_acc)
             attrs.insert("NORMAL", n_acc)
             attrs.insert("TEXCOORD_0", u_acc)
+
+            if has_skin && !jnt_list.is_empty() {
+                align4_zeros(mut bin)
+                let j_off = bin.len()
+                for i in 0..jnt_list.len() {
+                    for k in 0..4 { bin.push_u16_le(jnt_list[i][k]) }
+                }
+                let j_bv = bvs.len().to_u32()
+                bvs.push(GltfBufferView { buffer: 0, byteOffset: j_off, byteLength: bin.len() - j_off, target: .Some(34962) })
+                let j_acc = accs.len().to_u32()
+                accs.push(GltfAccessor { bufferView: j_bv, componentType: 5123, count: jnt_list.len(), r#type: "VEC4", min: .None, max: .None })
+
+                align4_zeros(mut bin)
+                let w_off = bin.len()
+                for i in 0..wgt_list.len() {
+                    for k in 0..4 { push_f32_le(mut bin, wgt_list[i][k]) }
+                }
+                let w_bv = bvs.len().to_u32()
+                bvs.push(GltfBufferView { buffer: 0, byteOffset: w_off, byteLength: bin.len() - w_off, target: .Some(34962) })
+                let w_acc = accs.len().to_u32()
+                accs.push(GltfAccessor { bufferView: w_bv, componentType: 5126, count: wgt_list.len(), r#type: "VEC4", min: .None, max: .None })
+
+                attrs.insert("JOINTS_0", j_acc)
+                attrs.insert("WEIGHTS_0", w_acc)
+            }
+
             let mat_idx = if slot.to_u64() < g_mats.len() { slot.to_u32() } else { 0u32 }
             prims.push(GltfPrim { attributes: move attrs, indices: i_acc, material: mat_idx })
         }
@@ -401,8 +586,74 @@ pub fn export_glb_bytes(doc: ModelDocument) -> Vec<u8> fails { zmodel.geom.Model
             let mesh_idx = meshes.len().to_u32()
             meshes.push(GltfMesh { name: part.name.clone(), primitives: move prims })
             let node_idx = nodes.len().to_u32()
-            nodes.push(GltfNode { name: part.name.clone(), mesh: .Some(mesh_idx) })
+            nodes.push(GltfNode {
+                name: part.name.clone(),
+                mesh: .Some(mesh_idx),
+                skin: if has_skin { .Some(0u32) } else { .None },
+            })
             root_nodes.push(node_idx)
+        }
+    }
+
+    // 4. Animation clips
+    let g_anims: Vec<GltfAnimation> = []
+    if !doc.clips.is_empty() && !doc.skeleton.bones.is_empty() {
+        for ci in 0..doc.clips.len() {
+            let clip = doc.clips[ci]
+            if clip.keys.is_empty() { continue }
+            align4_zeros(mut bin)
+            let t_off = bin.len()
+            let t_min = clip.keys[0].time
+            let t_max = clip.keys[0].time
+            for ki in 0..clip.keys.len() {
+                let tv = clip.keys[ki].time
+                push_f32_le(mut bin, tv)
+                if tv < t_min { t_min = tv }
+                if tv > t_max { t_max = tv }
+            }
+            let t_bv = bvs.len().to_u32()
+            bvs.push(GltfBufferView { buffer: 0, byteOffset: t_off, byteLength: bin.len() - t_off, target: .None })
+            let t_acc = accs.len().to_u32()
+            accs.push(GltfAccessor {
+                bufferView: t_bv,
+                componentType: 5126,
+                count: clip.keys.len(),
+                r#type: "SCALAR",
+                min: .Some([t_min]),
+                max: .Some([t_max]),
+            })
+
+            let samplers: Vec<GltfAnimSampler> = []
+            let channels: Vec<GltfAnimChannel> = []
+            for bi in 0..doc.skeleton.bones.len() {
+                let bname = doc.skeleton.bones[bi].name
+                let has_bone = false
+                for ki in 0..clip.keys.len() {
+                    if clip.keys[ki].rotations_deg.contains(bname) { has_bone = true; break }
+                }
+                if !has_bone { continue }
+                if bone_node_idx.lookup(bname) is .Some(nidx) {
+                    align4_zeros(mut bin)
+                    let q_off = bin.len()
+                    for ki in 0..clip.keys.len() {
+                        let rvec = if clip.keys[ki].rotations_deg.lookup(bname) is .Some(arr) && arr.len() >= 3 {
+                            zmodel.geom.v3(arr[0], arr[1], arr[2])
+                        } else { math.Vec3.ZERO }
+                        let q = euler_deg_to_quat_rh(rvec)
+                        for qk in 0..4 { push_f32_le(mut bin, q[qk]) }
+                    }
+                    let q_bv = bvs.len().to_u32()
+                    bvs.push(GltfBufferView { buffer: 0, byteOffset: q_off, byteLength: bin.len() - q_off, target: .None })
+                    let q_acc = accs.len().to_u32()
+                    accs.push(GltfAccessor { bufferView: q_bv, componentType: 5126, count: clip.keys.len(), r#type: "VEC4", min: .None, max: .None })
+                    let sidx = samplers.len().to_u32()
+                    samplers.push(GltfAnimSampler { input: t_acc, output: q_acc, interpolation: "LINEAR" })
+                    channels.push(GltfAnimChannel { sampler: sidx, target: GltfAnimTarget { node: nidx, path: "rotation" } })
+                }
+            }
+            if !channels.is_empty() {
+                g_anims.push(GltfAnimation { name: clip.name.clone(), samplers: move samplers, channels: move channels })
+            }
         }
     }
 
@@ -422,6 +673,8 @@ pub fn export_glb_bytes(doc: ModelDocument) -> Vec<u8> fails { zmodel.geom.Model
         bufferViews: move bvs,
         accessors: move accs,
         buffers: [GltfBuffer { byteLength: bin_len }],
+        skins: if g_skins.is_empty() { .None } else { .Some(move g_skins) },
+        animations: if g_anims.is_empty() { .None } else { .Some(move g_anims) },
     }
 
     let json_str = std.json.encode(root)

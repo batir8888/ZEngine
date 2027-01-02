@@ -1,0 +1,308 @@
+namespace zmodel.gen
+
+/// Procedural character base-mesh generator (`head`, `body`, `hand`, `creature`) using SDF Surface Nets.
+pub fn build_anatomy(kind: str, height: f32, voxel_size: f32) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let h = zmodel.geom.max_f32(height, 0.2)
+    let lo = std.text.ascii_lower_str(kind)
+    let prims: Vec<zmodel.geom.VolumePrimitive> = []
+
+    match lo {
+        "head" => {
+            let r = h * 0.42
+            // Cranium + jaw + neck
+            prims.push(zmodel.geom.VolumePrimitive { kind: "ellipsoid", center: zmodel.geom.v3(0.0, r * 1.15, 0.0), radii: zmodel.geom.v3(r * 0.78, r * 0.92, r * 0.88) })
+            prims.push(zmodel.geom.VolumePrimitive { kind: "ellipsoid", center: zmodel.geom.v3(0.0, r * 0.55, r * 0.22), radii: zmodel.geom.v3(r * 0.52, r * 0.48, r * 0.55) })
+            prims.push(zmodel.geom.VolumePrimitive { kind: "limb", center: zmodel.geom.v3(0.0, 0.0, -r * 0.05), end: zmodel.geom.v3(0.0, r * 0.65, -r * 0.02), radii: zmodel.geom.v3(r * 0.42, r * 0.42, r * 0.42), radius_end: r * 0.36 })
+        }
+        "hand" => {
+            let s = h
+            prims.push(zmodel.geom.VolumePrimitive { kind: "box", center: zmodel.geom.v3(0.0, 0.0, 0.0), radii: zmodel.geom.v3(s * 0.42, s * 0.14, s * 0.45) })
+            for fi in 0u32..4u32 {
+                let fx = -s * 0.3 + fi.to_f32() * s * 0.2
+                prims.push(zmodel.geom.VolumePrimitive {
+                    kind: "limb",
+                    center: zmodel.geom.v3(fx, 0.0, s * 0.42),
+                    end: zmodel.geom.v3(fx, 0.0, s * 0.95),
+                    radii: zmodel.geom.v3(s * 0.08, s * 0.08, s * 0.08),
+                    radius_end: s * 0.06,
+                })
+            }
+            // Thumb
+            prims.push(zmodel.geom.VolumePrimitive {
+                kind: "limb",
+                center: zmodel.geom.v3(-s * 0.42, 0.0, s * 0.05),
+                end: zmodel.geom.v3(-s * 0.72, 0.0, s * 0.38),
+                radii: zmodel.geom.v3(s * 0.09, s * 0.09, s * 0.09),
+                radius_end: s * 0.07,
+            })
+        }
+        "creature" => {
+            let s = h
+            prims.push(zmodel.geom.VolumePrimitive { kind: "limb", center: zmodel.geom.v3(0.0, s * 0.55, -s * 0.45), end: zmodel.geom.v3(0.0, s * 0.60, s * 0.45), radii: zmodel.geom.v3(s * 0.22, s * 0.22, s * 0.22), radius_end: s * 0.24 })
+            prims.push(zmodel.geom.VolumePrimitive { kind: "ellipsoid", center: zmodel.geom.v3(0.0, s * 0.76, s * 0.65), radii: zmodel.geom.v3(s * 0.16, s * 0.14, s * 0.22) })
+            let leg_xs = [-s * 0.18, s * 0.18]
+            let leg_zs = [-s * 0.35, s * 0.35]
+            for xi in 0..2 {
+                for zi in 0..2 {
+                    prims.push(zmodel.geom.VolumePrimitive {
+                        kind: "limb",
+                        center: zmodel.geom.v3(leg_xs[xi], s * 0.5, leg_zs[zi]),
+                        end: zmodel.geom.v3(leg_xs[xi], s * 0.05, leg_zs[zi]),
+                        radii: zmodel.geom.v3(s * 0.09, s * 0.09, s * 0.09),
+                        radius_end: s * 0.06,
+                    })
+                }
+            }
+        }
+        _ => {
+            // Humanoid base body
+            let s = h / 1.75
+            // Torso + pelvis + head
+            prims.push(zmodel.geom.VolumePrimitive { kind: "limb", center: zmodel.geom.v3(0.0, 0.92 * s, 0.0), end: zmodel.geom.v3(0.0, 1.42 * s, 0.0), radii: zmodel.geom.v3(0.16 * s, 0.16 * s, 0.16 * s), radius_end: 0.19 * s })
+            prims.push(zmodel.geom.VolumePrimitive { kind: "ellipsoid", center: zmodel.geom.v3(0.0, 1.63 * s, 0.0), radii: zmodel.geom.v3(0.10 * s, 0.12 * s, 0.11 * s) })
+            // Arms
+            prims.push(zmodel.geom.VolumePrimitive { kind: "limb", center: zmodel.geom.v3(-0.18 * s, 1.38 * s, 0.0), end: zmodel.geom.v3(-0.75 * s, 1.38 * s, 0.0), radii: zmodel.geom.v3(0.07 * s, 0.07 * s, 0.07 * s), radius_end: 0.045 * s })
+            prims.push(zmodel.geom.VolumePrimitive { kind: "limb", center: zmodel.geom.v3(0.18 * s, 1.38 * s, 0.0), end: zmodel.geom.v3(0.75 * s, 1.38 * s, 0.0), radii: zmodel.geom.v3(0.07 * s, 0.07 * s, 0.07 * s), radius_end: 0.045 * s })
+            // Legs
+            prims.push(zmodel.geom.VolumePrimitive { kind: "limb", center: zmodel.geom.v3(-0.10 * s, 0.90 * s, 0.0), end: zmodel.geom.v3(-0.10 * s, 0.05 * s, 0.0), radii: zmodel.geom.v3(0.095 * s, 0.095 * s, 0.095 * s), radius_end: 0.055 * s })
+            prims.push(zmodel.geom.VolumePrimitive { kind: "limb", center: zmodel.geom.v3(0.10 * s, 0.90 * s, 0.0), end: zmodel.geom.v3(0.10 * s, 0.05 * s, 0.0), radii: zmodel.geom.v3(0.095 * s, 0.095 * s, 0.095 * s), radius_end: 0.055 * s })
+        }
+    }
+
+    let vs = if voxel_size > 0.005 { voxel_size } else { h * 0.05 }
+    let m = zmodel.geom.build_volume_mesh(prims, vs, vs * 0.8)?
+    zmodel.geom.op_smooth(mut m, 2, 0.35)
+    m
+}
+
+/// Builds a subdivided 3D cloth garment panel from a 4-corner or rectangular 2D pattern.
+pub fn build_garment_panel(
+    width: f32,
+    height: f32,
+    segs_x: u32,
+    segs_y: u32,
+    center: math.Vec3,
+    wrap_radius: f32,
+) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let nx = if segs_x < 2 { 8 } else { segs_x }
+    let ny = if segs_y < 2 { 8 } else { segs_y }
+    let m = zmodel.geom.bmesh_new()
+    let rows: Vec<Vec<u32>> = []
+    for iy in 0..=ny {
+        let fv = iy.to_f32() / ny.to_f32()
+        let y = center.y + (0.5 - fv) * height
+        let row: Vec<u32> = []
+        for ix in 0..=nx {
+            let fu = ix.to_f32() / nx.to_f32()
+            let p = if wrap_radius > 0.01 {
+                let ang = (fu - 0.5) * (width / wrap_radius)
+                zmodel.geom.v3(center.x + wrap_radius * std.f32.sin(ang), y, center.z - wrap_radius * std.f32.cos(ang))
+            } else {
+                zmodel.geom.v3(center.x + (fu - 0.5) * width, y, center.z)
+            }
+            row.push(zmodel.geom.bmesh_add_vert(mut m, p))
+        }
+        rows.push(move row)
+    }
+
+    for iy in 0..ny {
+        let v0 = iy.to_f32() / ny.to_f32()
+        let v1 = (iy + 1).to_f32() / ny.to_f32()
+        for ix in 0..nx {
+            let u0 = ix.to_f32() / nx.to_f32()
+            let u1 = (ix + 1).to_f32() / nx.to_f32()
+            let _ = zmodel.geom.bmesh_add_face(
+                mut m,
+                [rows[iy.to_u64()][ix.to_u64()], rows[iy.to_u64()][(ix + 1).to_u64()], rows[(iy + 1).to_u64()][(ix + 1).to_u64()], rows[(iy + 1).to_u64()][ix.to_u64()]],
+                [
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u0, v0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u1, v0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u1, v1) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u0, v1) },
+                ],
+                0,
+                true,
+            )?
+        }
+    }
+    m
+}
+
+/// Position-based cloth draping & collision separation against a collider mesh `body`.
+pub fn op_drape(
+    mut cloth: zmodel.geom.BMesh,
+    body: zmodel.geom.BMesh,
+    iterations: u32,
+    gravity: f32,
+    clearance: f32,
+    pin_top_band: f32,
+) {
+    let nv = cloth.verts.len()
+    if nv == 0 { return }
+    let bb = zmodel.geom.bmesh_bounds(cloth)
+    let pin_y = bb.max.y - pin_top_band
+    let pinned = Vec.filled(nv, false)
+    for i in 0..nv {
+        if cloth.verts[i].pos.y >= pin_y {
+            pinned[i] = true
+        }
+    }
+
+    // Record rest edge lengths for PBD distance constraints
+    let rest_len: Vec<f32> = []
+    for ei in 0..cloth.edges.len() {
+        let e = cloth.edges[ei]
+        rest_len.push(cloth.verts[e.v0.to_u64()].pos.distance(cloth.verts[e.v1.to_u64()].pos))
+    }
+    let has_body = !body.faces.is_empty()
+    let bvh = if has_body { zmodel.geom.bvh_build(body) } else { zmodel.geom.TriBvh { tris: [], nodes: [] } }
+    let iters = if iterations < 1 { 12 } else if iterations > 120 { 120 } else { iterations }
+    let dt_g = gravity * 0.002
+
+    for _ in 0..iters {
+        // 1. Gravity step
+        for i in 0..nv {
+            if pinned[i] { continue }
+            let p = cloth.verts[i].pos
+            cloth.verts[i] = zmodel.geom.Vert { pos: zmodel.geom.v3(p.x, p.y - dt_g, p.z), weights: cloth.verts[i].weights.clone() }
+        }
+        // 2. Edge length relaxation
+        for ei in 0..cloth.edges.len() {
+            let e = cloth.edges[ei]
+            let ia = e.v0.to_u64()
+            let ib = e.v1.to_u64()
+            let pa = cloth.verts[ia].pos
+            let pb = cloth.verts[ib].pos
+            let dvec = pb.sub(pa)
+            let cur_l = dvec.length()
+            if cur_l < 1.0e-6 { continue }
+            let diff = (cur_l - rest_len[ei]) / cur_l
+            let corr = dvec.scale(diff * 0.45)
+            if !pinned[ia] && !pinned[ib] {
+                cloth.verts[ia] = zmodel.geom.Vert { pos: pa.add(corr), weights: cloth.verts[ia].weights.clone() }
+                cloth.verts[ib] = zmodel.geom.Vert { pos: pb.sub(corr), weights: cloth.verts[ib].weights.clone() }
+            } else if !pinned[ia] {
+                cloth.verts[ia] = zmodel.geom.Vert { pos: pa.add(corr.scale(2.0)), weights: cloth.verts[ia].weights.clone() }
+            } else if !pinned[ib] {
+                cloth.verts[ib] = zmodel.geom.Vert { pos: pb.sub(corr.scale(2.0)), weights: cloth.verts[ib].weights.clone() }
+            }
+        }
+        // 3. Push out of body collider with `clearance`
+        if has_body {
+            for i in 0..nv {
+                if pinned[i] { continue }
+                let p = cloth.verts[i].pos
+                if zmodel.geom.bvh_point_inside(bvh, p) {
+                    if zmodel.geom.bvh_closest_point(bvh, p, 2.0) is .Some(ch) {
+                        let out_p = ch.pos.add(ch.normal.scale(clearance))
+                        cloth.verts[i] = zmodel.geom.Vert { pos: out_p, weights: cloth.verts[i].weights.clone() }
+                    }
+                } else if zmodel.geom.bvh_closest_point(bvh, p, clearance) is .Some(ch) {
+                    let out_p = ch.pos.add(ch.normal.scale(clearance))
+                    cloth.verts[i] = zmodel.geom.Vert { pos: out_p, weights: cloth.verts[i].weights.clone() }
+                }
+            }
+        }
+    }
+}
+
+/// Hair groom & fur ribbon card generator from guide curves (tapered multi-strand ribbon strips).
+pub fn build_groom(
+    guides: Vec<Vec<math.Vec3>>,
+    ribbon_width: f32,
+    clumps_per_guide: u32,
+    clump_spread: f32,
+    seed: u32,
+) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    if guides.is_empty() {
+        fail zmodel.geom.err_invalid("groom requires at least one guide curve")
+    }
+    let out = zmodel.geom.bmesh_new()
+    let clumps = if clumps_per_guide < 1 { 1 } else if clumps_per_guide > 16 { 16 } else { clumps_per_guide }
+    let hw = zmodel.geom.max_f32(ribbon_width, 0.002) * 0.5
+
+    for gi in 0..guides.len() {
+        let g = guides[gi]
+        if g.len() < 2 { continue }
+        for ci in 0..clumps {
+            let ox = (noise.cell_hash01(seed + gi.to_u32() * 17 + ci, 0) - 0.5) * 2.0 * clump_spread
+            let oz = (noise.cell_hash01(seed + gi.to_u32() * 17 + ci, 1) - 0.5) * 2.0 * clump_spread
+            let off = zmodel.geom.v3(ox, 0.0, oz)
+            let strip = zmodel.geom.bmesh_new()
+            let left_v: Vec<u32> = []
+            let right_v: Vec<u32> = []
+            for k in 0..g.len() {
+                let t = k.to_f32() / zmodel.geom.max_f32((g.len() - 1).to_f32(), 1.0)
+                let taper = 1.0 - t * 0.85
+                let dir = if k + 1 < g.len() { g[k + 1].sub(g[k]).normalize_or_zero() } else { g[k].sub(g[k - 1]).normalize_or_zero() }
+                let (side, _) = zmodel.geom.ortho_basis(if dir.length_sq() < 1.0e-8 { math.Vec3.Y } else { dir })
+                let p = g[k].add(off.scale(t))
+                left_v.push(zmodel.geom.bmesh_add_vert(mut strip, p.sub(side.scale(hw * taper))))
+                right_v.push(zmodel.geom.bmesh_add_vert(mut strip, p.add(side.scale(hw * taper))))
+            }
+            for k in 0..(g.len() - 1) {
+                let v0 = k.to_f32() / (g.len() - 1).to_f32()
+                let v1 = (k + 1).to_f32() / (g.len() - 1).to_f32()
+                let _ = zmodel.geom.bmesh_add_face(
+                    mut strip,
+                    [left_v[k], right_v[k], right_v[k + 1], left_v[k + 1]],
+                    [
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(0.0, v0) },
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, v0) },
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, v1) },
+                        zmodel.geom.LoopData { uv: zmodel.geom.v2(0.0, v1) },
+                    ],
+                    0,
+                    true,
+                )?
+            }
+            out = zmodel.geom.op_join(out, strip)?
+        }
+    }
+    out
+}
+
+/// Duplicates `source` mesh `count` times evenly distributed & tangent-aligned along a 3D `path`.
+pub fn op_path_array(source: zmodel.geom.BMesh, path: Vec<math.Vec3>, count: u32, align: bool) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    if source.faces.is_empty() || path.len() < 2 || count == 0 {
+        return zmodel.geom.bmesh_new()
+    }
+    let cum: Vec<f32> = [0.0f32]
+    let total: f32 = 0.0
+    for i in 1..path.len() {
+        total += path[i].distance(path[i - 1])
+        cum.push(total)
+    }
+    if total < 1.0e-5 {
+        return source.clone()
+    }
+
+    let out = zmodel.geom.bmesh_new()
+    for ci in 0..count {
+        let u = if count == 1 { 0.5 } else { ci.to_f32() / (count - 1).to_f32() }
+        let dist = u * total
+        let seg: u64 = 0
+        for i in 0..(cum.len() - 1) {
+            if dist >= cum[i] && dist <= cum[i + 1] {
+                seg = i
+                break
+            }
+        }
+        let seg_len = zmodel.geom.max_f32(cum[seg + 1] - cum[seg], 1.0e-5)
+        let lt = zmodel.geom.clamp_f32((dist - cum[seg]) / seg_len, 0.0, 1.0)
+        let pos = path[seg].lerp(path[seg + 1], lt)
+        let tang = path[seg + 1].sub(path[seg]).normalize_or_zero()
+        let q = if align && tang.length_sq() > 1.0e-6 {
+            math.Quat.from_rotation_arc(math.Vec3.Z, tang).normalize_or_identity()
+        } else {
+            math.Quat.IDENTITY
+        }
+        let inst = source.clone()
+        for vi in 0..inst.verts.len() {
+            let wp = q.mul_vec3(inst.verts[vi].pos).add(pos)
+            inst.verts[vi] = zmodel.geom.Vert { pos: wp, weights: inst.verts[vi].weights.clone() }
+        }
+        out = zmodel.geom.op_join(out, inst)?
+    }
+    out
+}

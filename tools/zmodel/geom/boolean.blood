@@ -1,0 +1,199 @@
+namespace zmodel.geom
+
+@derive(Eq, Show, Copy)
+pub enum BoolOp {
+    Union,
+    Difference,
+    Intersection,
+}
+
+pub fn parse_bool_op(s: str) -> BoolOp fails { ModelError } {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "union" | "add" => BoolOp.Union,
+        "difference" | "diff" | "subtract" | "sub" => BoolOp.Difference,
+        "intersection" | "intersect" => BoolOp.Intersection,
+        _ => fail err_invalid("unknown boolean op: $s"),
+    }
+}
+
+/// Winding-number / parity inside test using 3 non-coplanar rays against a closed `TriBvh`.
+pub fn bvh_point_inside(bvh: TriBvh, p: math.Vec3) -> bool {
+    if bvh.nodes.is_empty() {
+        return false
+    }
+    let dirs: Vec<math.Vec3> = [
+        v3(0.9132, 0.2719, 0.3034).normalize_or_zero(),
+        v3(-0.3411, 0.8824, 0.3239).normalize_or_zero(),
+        v3(0.2197, -0.3912, 0.8937).normalize_or_zero(),
+    ]
+    let inside_votes: u32 = 0
+    for di in 0..dirs.len() {
+        let dir = dirs[di]
+        let hits: u32 = 0
+        let cur = p
+        for _ in 0..64 {
+            let ray = Ray { origin: cur, dir: dir }
+            if bvh_raycast(bvh, ray, 1.0e5) is .Some(h) {
+                hits += 1
+                cur = h.pos.add(dir.scale(1.0e-4))
+            } else {
+                break
+            }
+        }
+        if (hits & 1) == 1 {
+            inside_votes += 1
+        }
+    }
+    inside_votes >= 2
+}
+
+/// Subdivides triangles of `src` whose bounding box intersects `cutter_bvh` so CSG classification
+/// follows the intersection boundary tightly.
+priv fn refine_near_surface(src: BMesh, cutter_bvh: TriBvh, passes: u32) -> BMesh fails { ModelError } {
+    let cur = src.clone()
+    let cut_bb = if !cutter_bvh.nodes.is_empty() { cutter_bvh.nodes[0].bounds } else { aabb_empty() }
+    for _ in 0..passes {
+        let next = bmesh_new()
+        let vmap = Vec.filled(cur.verts.len(), 0u32)
+        for i in 0..cur.verts.len() {
+            vmap[i] = bmesh_add_vert_weighted(mut next, cur.verts[i].pos, cur.verts[i].weights.clone())
+        }
+        let mid_cache: Map<u64, u32> = Map.new()
+        for fi in 0..cur.faces.len() {
+            let f = cur.faces[fi]
+            let fbb = aabb_empty()
+            for k in 0..f.verts.len() {
+                fbb = aabb_include(fbb, cur.verts[f.verts[k].to_u64()].pos)
+            }
+            let overlaps = !(fbb.max.x < cut_bb.min.x || fbb.min.x > cut_bb.max.x
+                || fbb.max.y < cut_bb.min.y || fbb.min.y > cut_bb.max.y
+                || fbb.max.z < cut_bb.min.z || fbb.min.z > cut_bb.max.z)
+            let fc = bmesh_face_center(cur, fi.to_u32())
+            let near = overlaps && (bvh_closest_point(cutter_bvh, fc, aabb_size(fbb).length() * 1.2) is .Some(_))
+
+            if !near {
+                let vs: Vec<u32> = []
+                for k in 0..f.verts.len() { vs.push(vmap[f.verts[k].to_u64()]) }
+                let _ = bmesh_add_face(mut next, move vs, f.loops.clone(), f.material, f.smooth)?
+            } else {
+                // Split face triangles 1-to-4 along edge midpoints
+                let tris = triangulate_face_corners(cur, fi.to_u32())
+                for ti in 0..tris.len() {
+                    let (i0, i1, i2) = tris[ti]
+                    let a = f.verts[i0]
+                    let b = f.verts[i1]
+                    let c = f.verts[i2]
+                    let la = f.loops[i0]
+                    let lb = f.loops[i1]
+                    let lc = f.loops[i2]
+                    let mab = get_or_add_mid(mut next, mut mid_cache, cur, a, b)
+                    let mbc = get_or_add_mid(mut next, mut mid_cache, cur, b, c)
+                    let mca = get_or_add_mid(mut next, mut mid_cache, cur, c, a)
+                    let lab = LoopData { uv: la.uv.lerp(lb.uv, 0.5), uv1: la.uv1.lerp(lb.uv1, 0.5) }
+                    let lbc = LoopData { uv: lb.uv.lerp(lc.uv, 0.5), uv1: lb.uv1.lerp(lc.uv1, 0.5) }
+                    let lca = LoopData { uv: lc.uv.lerp(la.uv, 0.5), uv1: lc.uv1.lerp(la.uv1, 0.5) }
+                    let na = vmap[a.to_u64()]
+                    let nb = vmap[b.to_u64()]
+                    let nc = vmap[c.to_u64()]
+                    let _ = bmesh_add_face(mut next, [na, mab, mca], [la, lab, lca], f.material, f.smooth)?
+                    let _ = bmesh_add_face(mut next, [mab, nb, mbc], [lab, lb, lbc], f.material, f.smooth)?
+                    let _ = bmesh_add_face(mut next, [mca, mbc, nc], [lca, lbc, lc], f.material, f.smooth)?
+                    let _ = bmesh_add_face(mut next, [mab, mbc, mca], [lab, lbc, lca], f.material, f.smooth)?
+                }
+            }
+        }
+        cur = move next
+    }
+    cur
+}
+
+priv fn get_or_add_mid(mut next: BMesh, mut cache: Map<u64, u32>, src: BMesh, a: u32, b: u32) -> u32 {
+    let k = edge_key(a, b)
+    if cache.lookup(k) is .Some(id) {
+        return id
+    }
+    let pa = src.verts[a.to_u64()].pos
+    let pb = src.verts[b.to_u64()].pos
+    let id = bmesh_add_vert(mut next, pa.lerp(pb, 0.5))
+    cache.insert(k, id)
+    id
+}
+
+/// Performs CSG Boolean (`Union`, `Difference`, `Intersection`) between two closed meshes `a` and `b`.
+pub fn op_boolean(a: BMesh, b: BMesh, op: BoolOp) -> BMesh fails { ModelError } {
+    if a.faces.is_empty() {
+        return match op {
+            BoolOp.Union => b.clone(),
+            BoolOp.Difference | BoolOp.Intersection => bmesh_new(),
+        }
+    }
+    if b.faces.is_empty() {
+        return match op {
+            BoolOp.Union | BoolOp.Difference => a.clone(),
+            BoolOp.Intersection => bmesh_new(),
+        }
+    }
+
+    let bvh_a = bvh_build(a)
+    let bvh_b = bvh_build(b)
+    let ref_a = refine_near_surface(a, bvh_b, 2)?
+    let ref_b = refine_near_surface(b, bvh_a, 2)?
+
+    let out = bmesh_new()
+
+    // Select faces from A
+    let keep_a_inside = match op {
+        BoolOp.Intersection => true,
+        BoolOp.Union | BoolOp.Difference => false,
+    }
+    append_classified_faces(mut out, ref_a, bvh_b, keep_a_inside, false)?
+
+    // Select faces from B (flipped for Difference)
+    let (keep_b_inside, flip_b) = match op {
+        BoolOp.Union => (false, false),
+        BoolOp.Difference => (true, true),
+        BoolOp.Intersection => (true, false),
+    }
+    append_classified_faces(mut out, ref_b, bvh_a, keep_b_inside, flip_b)?
+
+    if out.faces.is_empty() {
+        return out
+    }
+    op_merge_by_distance(out, 1.0e-4)?
+}
+
+priv fn append_classified_faces(
+    mut out: BMesh,
+    src: BMesh,
+    other_bvh: TriBvh,
+    keep_inside: bool,
+    flip: bool,
+) fails { ModelError } {
+    let vmap: Map<u32, u32> = Map.new()
+    for fi in 0..src.faces.len() {
+        let c = bmesh_face_center(src, fi.to_u32())
+        let inside = bvh_point_inside(other_bvh, c)
+        if inside != keep_inside {
+            continue
+        }
+        let f = src.faces[fi]
+        let n = f.verts.len()
+        let vs: Vec<u32> = []
+        let ls: Vec<LoopData> = []
+        for k in 0..n {
+            let idx = if flip { n - 1 - k } else { k }
+            let sv = f.verts[idx]
+            let nv = if vmap.lookup(sv) is .Some(existing) {
+                existing
+            } else {
+                let id = bmesh_add_vert_weighted(mut out, src.verts[sv.to_u64()].pos, src.verts[sv.to_u64()].weights.clone())
+                vmap.insert(sv, id)
+                id
+            }
+            vs.push(nv)
+            ls.push(f.loops[idx])
+        }
+        let _ = bmesh_add_face(mut out, move vs, move ls, f.material, f.smooth)?
+    }
+}

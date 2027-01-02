@@ -1,0 +1,175 @@
+namespace zmodel.geom
+
+/// Architectural building generator (`flat`/`gable`/`hip`/`shed` roofs, walls, floors, optional stairs).
+pub struct ArchSpec {
+    pub width: f32 = 6.0,
+    pub depth: f32 = 4.0,
+    pub floors: u32 = 1,
+    pub floor_height: f32 = 3.0,
+    pub wall_thickness: f32 = 0.25,
+    pub roof_style: str = "gable",
+    pub roof_pitch_deg: f32 = 30.0,
+    pub roof_overhang: f32 = 0.3,
+    pub add_stairs: bool = false,
+}
+
+pub fn build_architecture(spec: ArchSpec) -> BMesh fails { ModelError } {
+    let w = max_f32(spec.width, 0.5)
+    let d = max_f32(spec.depth, 0.5)
+    let fl = if spec.floors < 1 { 1 } else if spec.floors > 20 { 20 } else { spec.floors }
+    let fh = max_f32(spec.floor_height, 1.0)
+    let total_h = fl.to_f32() * fh
+    let wt = clamp_f32(spec.wall_thickness, 0.05, min_f32(w, d) * 0.25)
+
+    // Main building volume (hollowed slab/floors + outer shell)
+    let m = prim_cube(v3(w, total_h, d), v3(0.0, total_h * 0.5, 0.0), 1)
+    let _ = bmesh_tag_faces(mut m, "walls", select_faces(m, FaceQuery { all: true })?)
+
+    // Floor divider trim ledges between floors
+    for fi in 1..fl {
+        let fy = fi.to_f32() * fh
+        let ledge = prim_cube(v3(w + 0.08, 0.12, d + 0.08), v3(0.0, fy, 0.0), 1)
+        op_assign_material(mut ledge, select_faces(ledge, FaceQuery { all: true })?, 1)
+        m = op_join(m, ledge)?
+    }
+
+    // Roof
+    let oh = max_f32(spec.roof_overhang, 0.0)
+    let rw = w + oh * 2.0
+    let rd = d + oh * 2.0
+    let pitch = clamp_f32(spec.roof_pitch_deg, 5.0, 65.0) * DEG2RAD
+    let ridge_h = (rd * 0.5) * (std.f32.sin(pitch) / max_f32(std.f32.cos(pitch), 0.1))
+    let rstyle = std.text.ascii_lower_str(spec.roof_style)
+
+    let roof = match rstyle {
+        "flat" => prim_cube(v3(rw, wt, rd), v3(0.0, total_h + wt * 0.5, 0.0), 1),
+        "shed" => {
+            let rm = prim_cube(v3(rw, wt, rd), v3(0.0, total_h + wt * 0.5, 0.0), 1)
+            for vi in 0..rm.verts.len() {
+                let p = rm.verts[vi].pos
+                if p.z > 0.0 {
+                    rm.verts[vi] = Vert { pos: v3(p.x, p.y + ridge_h, p.z), weights: [] }
+                }
+            }
+            rm
+        }
+        "hip" => {
+            let rm = bmesh_new()
+            let hw = rw * 0.5
+            let hd = rd * 0.5
+            let inset_x = min_f32(hw * 0.45, hd)
+            let b0 = bmesh_add_vert(mut rm, v3(-hw, total_h, -hd))
+            let b1 = bmesh_add_vert(mut rm, v3(hw, total_h, -hd))
+            let b2 = bmesh_add_vert(mut rm, v3(hw, total_h, hd))
+            let b3 = bmesh_add_vert(mut rm, v3(-hw, total_h, hd))
+            let r0 = bmesh_add_vert(mut rm, v3(-hw + inset_x, total_h + ridge_h, 0.0))
+            let r1 = bmesh_add_vert(mut rm, v3(hw - inset_x, total_h + ridge_h, 0.0))
+            let _ = add_oriented_face(mut rm, [b0, b1, b2, b3], [], v3(0.0, -1.0, 0.0), 1, false)?
+            let _ = add_oriented_face(mut rm, [b0, b1, r1, r0], [], v3(0.0, 1.0, -1.0), 1, false)?
+            let _ = add_oriented_face(mut rm, [b2, b3, r0, r1], [], v3(0.0, 1.0, 1.0), 1, false)?
+            let _ = add_oriented_face(mut rm, [b1, b2, r1], [], v3(1.0, 1.0, 0.0), 1, false)?
+            let _ = add_oriented_face(mut rm, [b3, b0, r0], [], v3(-1.0, 1.0, 0.0), 1, false)?
+            rm
+        }
+        _ => {
+            // Gable roof prism
+            let rm = bmesh_new()
+            let hw = rw * 0.5
+            let hd = rd * 0.5
+            let b0 = bmesh_add_vert(mut rm, v3(-hw, total_h, -hd))
+            let b1 = bmesh_add_vert(mut rm, v3(hw, total_h, -hd))
+            let b2 = bmesh_add_vert(mut rm, v3(hw, total_h, hd))
+            let b3 = bmesh_add_vert(mut rm, v3(-hw, total_h, hd))
+            let r0 = bmesh_add_vert(mut rm, v3(-hw, total_h + ridge_h, 0.0))
+            let r1 = bmesh_add_vert(mut rm, v3(hw, total_h + ridge_h, 0.0))
+            let _ = add_oriented_face(mut rm, [b0, b1, b2, b3], [], v3(0.0, -1.0, 0.0), 1, false)?
+            let _ = add_oriented_face(mut rm, [b0, b1, r1, r0], [], v3(0.0, 1.0, -1.0), 1, false)?
+            let _ = add_oriented_face(mut rm, [b2, b3, r0, r1], [], v3(0.0, 1.0, 1.0), 1, false)?
+            let _ = add_oriented_face(mut rm, [b1, b2, r1], [], v3(1.0, 0.0, 0.0), 1, false)?
+            let _ = add_oriented_face(mut rm, [b3, b0, r0], [], v3(-1.0, 0.0, 0.0), 1, false)?
+            rm
+        }
+    }
+    op_assign_material(mut roof, select_faces(roof, FaceQuery { all: true })?, 1)
+    m = op_join(m, roof)?
+
+    // Optional exterior entry stairs
+    if spec.add_stairs {
+        let steps: u32 = 4
+        let sw: f32 = min_f32(w * 0.4, 1.5)
+        let sh: f32 = 0.18
+        let sd: f32 = 0.28
+        for s in 0..steps {
+            let h = (steps - s).to_f32() * sh
+            let z = -d * 0.5 - (s.to_f32() + 0.5) * sd
+            let step_box = prim_cube(v3(sw, h, sd), v3(0.0, h * 0.5, z), 1)
+            m = op_join(m, step_box)?
+        }
+    }
+
+    m
+}
+
+/// Trim-sheet strip geometry laid along a 3D polyline with physical UV band mapping (`v_min..v_max`).
+pub fn build_trim_strip(
+    path: Vec<math.Vec3>,
+    width: f32,
+    v_min: f32,
+    v_max: f32,
+    tile_length: f32,
+    closed: bool,
+) -> BMesh fails { ModelError } {
+    if path.len() < 2 {
+        fail err_invalid("trim_strip requires at least 2 path points")
+    }
+    let m = bmesh_new()
+    let hw = max_f32(width, 0.005) * 0.5
+    let tlen = max_f32(tile_length, 0.01)
+    let n = path.len()
+
+    let left_v: Vec<u32> = []
+    let right_v: Vec<u32> = []
+    let u_coords: Vec<f32> = []
+    let accum_len: f32 = 0.0
+
+    for i in 0..n {
+        if i > 0 {
+            accum_len += path[i].distance(path[i - 1])
+        }
+        let dir = if i == 0 {
+            path[1].sub(path[0]).normalize_or_zero()
+        } else if i + 1 == n {
+            path[i].sub(path[i - 1]).normalize_or_zero()
+        } else {
+            let d0 = path[i].sub(path[i - 1]).normalize_or_zero()
+            let d1 = path[i + 1].sub(path[i]).normalize_or_zero()
+            let avg = d0.add(d1).normalize_or_zero()
+            if avg.length_sq() < 1.0e-6 { d0 } else { avg }
+        }
+        let up = if std.f32.abs(dir.y) < 0.95 { math.Vec3.Y } else { math.Vec3.X }
+        let side = up.cross(dir).normalize_or_zero()
+        left_v.push(bmesh_add_vert(mut m, path[i].sub(side.scale(hw))))
+        right_v.push(bmesh_add_vert(mut m, path[i].add(side.scale(hw))))
+        u_coords.push(accum_len / tlen)
+    }
+
+    let seg_count = if closed { n } else { n - 1 }
+    for i in 0..seg_count {
+        let j = (i + 1) % n
+        let u0 = u_coords[i]
+        let u1 = if j == 0 { (accum_len + path[0].distance(path[n - 1])) / tlen } else { u_coords[j] }
+        let _ = bmesh_add_face(
+            mut m,
+            [left_v[i], right_v[i], right_v[j], left_v[j]],
+            [
+                LoopData { uv: v2(u0, v_min) },
+                LoopData { uv: v2(u0, v_max) },
+                LoopData { uv: v2(u1, v_max) },
+                LoopData { uv: v2(u1, v_min) },
+            ],
+            0,
+            false,
+        )?
+    }
+    m
+}

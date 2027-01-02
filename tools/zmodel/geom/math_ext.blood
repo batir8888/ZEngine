@@ -59,6 +59,11 @@ pub fn v2(x: f32, y: f32) -> math.Vec2 {
     math.Vec2.new(x, y)
 }
 
+pub fn safe_norm(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    let l2 = v.length_sq()
+    if l2 > 1.0e-12 { v.scale(1.0 / std.f32.sqrt(l2)) } else { fallback }
+}
+
 pub fn v3_axis_get(v: math.Vec3, a: Axis) -> f32 {
     match a {
         Axis.X => v.x,

@@ -1,0 +1,467 @@
+namespace zmodel.ops
+
+// Phase 3 reference camera calibration, silhouette fitting, contour drag, screen-projected paint,
+// procedural brush library (12 presets), smart material masks, and UV finishing operators.
+
+@derive(std.Json)
+pub struct Correspondence2D3D {
+    pub world: Vec<f32>,
+    pub screen: Vec<f32>,
+}
+
+@derive(std.Json)
+pub struct CameraCalibration {
+    pub azimuth_deg: f32,
+    pub elevation_deg: f32,
+    pub fov_deg: f32,
+    pub distance: f32,
+    pub residual_px: f32,
+}
+
+@derive(std.Json)
+pub struct BrushPreset {
+    pub name: str,
+    pub category: str,
+    pub hardness: f32,
+    pub spacing: f32,
+    pub scatter: f32,
+    pub noise_scale: f32,
+    pub bristles: u32,
+}
+
+// ------------------------------------------------------------------ Reference calibration & fitting
+
+priv fn project_orbit_point(
+    p: math.Vec3,
+    az_deg: f32,
+    el_deg: f32,
+    fov_deg: f32,
+    dist: f32,
+    w: f32,
+    h: f32,
+) -> (f32, f32) {
+    let az = az_deg * (std.f32.PI / 180.0)
+    let el = el_deg * (std.f32.PI / 180.0)
+    let cam = zmodel.geom.v3(
+        dist * std.f32.cos(el) * std.f32.sin(az),
+        dist * std.f32.sin(el),
+        -dist * std.f32.cos(el) * std.f32.cos(az),
+    )
+    let fwd = math.Vec3.ZERO.sub(cam).normalize_or_zero()
+    let right = zmodel.geom.v3(0.0, 1.0, 0.0).cross(fwd).normalize_or_zero()
+    let up = fwd.cross(right).normalize_or_zero()
+    let rel = p.sub(cam)
+    let z = zmodel.geom.max_f32(rel.dot(fwd), 0.05)
+    let f = (h * 0.5) / std.f32.tan(zmodel.geom.clamp_f32(fov_deg, 10.0, 140.0) * 0.5 * (std.f32.PI / 180.0))
+    let sx = w * 0.5 + (rel.dot(right) / z) * f
+    let sy = h * 0.5 - (rel.dot(up) / z) * f
+    (sx, sy)
+}
+
+priv fn eval_calib_err(corrs: Vec<Correspondence2D3D>, az: f32, el: f32, fov: f32, dist: f32, w: f32, h: f32) -> f32 {
+    if corrs.is_empty() { return 0.0 }
+    let sum: f32 = 0.0
+    for i in 0..corrs.len() {
+        let c = corrs[i]
+        let p = zmodel.geom.v3(c.world[0], c.world[1], c.world[2])
+        let (sx, sy) = project_orbit_point(p, az, el, fov, dist, w, h)
+        let dx = sx - c.screen[0]
+        let dy = sy - c.screen[1]
+        sum += std.f32.sqrt(dx * dx + dy * dy)
+    }
+    sum / corrs.len().to_f32()
+}
+
+/// Estimates orbit camera azimuth, elevation, FOV, and distance from 3D-to-2D landmark correspondences.
+pub fn calibrate_camera(corrs: Vec<Correspondence2D3D>, width: u32, height: u32) -> CameraCalibration fails { zmodel.geom.ModelError } {
+    if corrs.len() < 3 {
+        fail zmodel.geom.err_invalid("calibrate_camera requires at least 3 3D-to-2D correspondences")
+    }
+    let w = width.to_f32()
+    let h = height.to_f32()
+    let az: f32 = 30.0
+    let el: f32 = 15.0
+    let fov: f32 = 45.0
+    let dist: f32 = 3.0
+
+    // Coarse azimuth/elevation sweep
+    let best_err = eval_calib_err(corrs, az, el, fov, dist, w, h)
+    for ai in 0..12 {
+        let cand_az = ai.to_f32() * 30.0 - 180.0
+        for ei in 0..5 {
+            let cand_el = ei.to_f32() * 20.0 - 30.0
+            let e = eval_calib_err(corrs, cand_az, cand_el, fov, dist, w, h)
+            if e < best_err {
+                best_err = e
+                az = cand_az
+                el = cand_el
+            }
+        }
+    }
+
+    // Coordinate-descent refinement
+    let step_ang: f32 = 10.0
+    let step_dist: f32 = 0.8
+    for _ in 0..18 {
+        let deltas = [-1.0f32, 1.0f32]
+        for di in 0..2 {
+            let s = deltas[di]
+            let e1 = eval_calib_err(corrs, az + s * step_ang, el, fov, dist, w, h)
+            if e1 < best_err { best_err = e1; az += s * step_ang }
+            let e2 = eval_calib_err(corrs, az, zmodel.geom.clamp_f32(el + s * step_ang, -85.0, 85.0), fov, dist, w, h)
+            if e2 < best_err { best_err = e2; el = zmodel.geom.clamp_f32(el + s * step_ang, -85.0, 85.0) }
+            let e3 = eval_calib_err(corrs, az, el, zmodel.geom.clamp_f32(fov + s * step_ang * 0.5, 15.0, 120.0), dist, w, h)
+            if e3 < best_err { best_err = e3; fov = zmodel.geom.clamp_f32(fov + s * step_ang * 0.5, 15.0, 120.0) }
+            let e4 = eval_calib_err(corrs, az, el, fov, zmodel.geom.max_f32(dist + s * step_dist, 0.3), w, h)
+            if e4 < best_err { best_err = e4; dist = zmodel.geom.max_f32(dist + s * step_dist, 0.3) }
+        }
+        step_ang *= 0.68
+        step_dist *= 0.68
+    }
+
+    CameraCalibration {
+        azimuth_deg: az,
+        elevation_deg: el,
+        fov_deg: fov,
+        distance: dist,
+        residual_px: best_err,
+    }
+}
+
+/// Deforms mesh vertices smoothly toward reference landmark/silhouette target points using Gaussian RBF falloff.
+pub fn op_fit_reference(
+    mut m: zmodel.geom.BMesh,
+    anchors: Vec<math.Vec3>,
+    targets: Vec<math.Vec3>,
+    radius: f32,
+    strength: f32,
+) {
+    let n = if anchors.len() < targets.len() { anchors.len() } else { targets.len() }
+    if n == 0 || m.verts.is_empty() { return }
+    let r = zmodel.geom.max_f32(radius, 0.05)
+    let inv_2r2 = 0.5 / (r * r)
+    let k = zmodel.geom.clamp_f32(strength, 0.0, 1.0)
+    for vi in 0..m.verts.len() {
+        let p = m.verts[vi].pos
+        let disp = math.Vec3.ZERO
+        let wsum: f32 = 0.0
+        for ai in 0..n {
+            let d2 = p.distance_sq(anchors[ai])
+            let w = std.f32.exp(-d2 * inv_2r2)
+            if w > 1.0e-4 {
+                disp = disp.add(targets[ai].sub(anchors[ai]).scale(w))
+                wsum += w
+            }
+        }
+        if wsum > 1.0e-5 {
+            let np = p.add(disp.scale(k / zmodel.geom.max_f32(wsum, 1.0)))
+            m.verts[vi] = zmodel.geom.Vert { pos: np, weights: m.verts[vi].weights.clone() }
+        }
+    }
+}
+
+/// Direct silhouette contour push around an anchor point with smooth cosine falloff.
+pub fn op_contour_drag(
+    mut m: zmodel.geom.BMesh,
+    anchor: math.Vec3,
+    delta: math.Vec3,
+    radius: f32,
+) {
+    let r = zmodel.geom.max_f32(radius, 1.0e-4)
+    for i in 0..m.verts.len() {
+        let p = m.verts[i].pos
+        let d = p.distance(anchor)
+        if d < r {
+            let t = 1.0 - d / r
+            let w = 0.5 - 0.5 * std.f32.cos(t * std.f32.PI)
+            let np = p.add(delta.scale(w))
+            m.verts[i] = zmodel.geom.Vert { pos: np, weights: m.verts[i].weights.clone() }
+        }
+    }
+}
+
+/// Projects directional paint from a view direction onto UV-mapped texture pixels facing the camera.
+pub fn op_project_paint(
+    m: zmodel.geom.BMesh,
+    mut tex: zmodel.tex.RgbaTex,
+    view_dir: math.Vec3,
+    color_rgba: [u8; 4],
+    opacity: f32,
+) {
+    let vd = zmodel.geom.safe_norm(view_dir, zmodel.geom.v3(0.0, 0.0, 1.0))
+    let op = zmodel.geom.clamp_f32(opacity, 0.0, 1.0)
+    let w = tex.width.to_f32()
+    let h = tex.height.to_f32()
+
+    for fi in 0..m.faces.len() {
+        let fnrm = zmodel.geom.bmesh_face_normal(m, fi.to_u32())
+        let facing = fnrm.dot(vd.scale(-1.0))
+        if facing <= 0.05 { continue }
+        let f = m.faces[fi]
+        let tris = zmodel.geom.triangulate_face_corners(m, fi.to_u32())
+        for ti in 0..tris.len() {
+            let (i0, i1, i2) = tris[ti]
+            let u0 = f.loops[i0].uv
+            let u1 = f.loops[i1].uv
+            let u2 = f.loops[i2].uv
+            let min_x = zmodel.geom.clamp_f32(std.f32.floor(zmodel.geom.min_f32(u0.x, zmodel.geom.min_f32(u1.x, u2.x)) * w), 0.0, w - 1.0).to_u32()
+            let max_x = zmodel.geom.clamp_f32(std.f32.ceil(zmodel.geom.max_f32(u0.x, zmodel.geom.max_f32(u1.x, u2.x)) * w), 0.0, w - 1.0).to_u32()
+            let min_y = zmodel.geom.clamp_f32(std.f32.floor(zmodel.geom.min_f32(u0.y, zmodel.geom.min_f32(u1.y, u2.y)) * h), 0.0, h - 1.0).to_u32()
+            let max_y = zmodel.geom.clamp_f32(std.f32.ceil(zmodel.geom.max_f32(u0.y, zmodel.geom.max_f32(u1.y, u2.y)) * h), 0.0, h - 1.0).to_u32()
+            let a = op * facing
+            for py in min_y..=max_y {
+                for px in min_x..=max_x {
+                    let cur = zmodel.tex.tex_get_px(tex, px, py)
+                    let nr = zmodel.tex.f32_to_u8((cur[0].to_f32() / 255.0) * (1.0 - a) + (color_rgba[0].to_f32() / 255.0) * a)
+                    let ng = zmodel.tex.f32_to_u8((cur[1].to_f32() / 255.0) * (1.0 - a) + (color_rgba[1].to_f32() / 255.0) * a)
+                    let nb = zmodel.tex.f32_to_u8((cur[2].to_f32() / 255.0) * (1.0 - a) + (color_rgba[2].to_f32() / 255.0) * a)
+                    zmodel.tex.tex_set_px(mut tex, px, py, nr, ng, nb, 255)
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Procedural Brush Engine
+
+/// Returns all 12 built-in procedural brush presets.
+pub fn list_brushes() -> Vec<BrushPreset> {
+    [
+        BrushPreset { name: "hard_round", category: "basic", hardness: 0.92, spacing: 0.15, scatter: 0.0, noise_scale: 0.0, bristles: 1 },
+        BrushPreset { name: "soft_round", category: "basic", hardness: 0.25, spacing: 0.15, scatter: 0.0, noise_scale: 0.0, bristles: 1 },
+        BrushPreset { name: "flat", category: "paint", hardness: 0.85, spacing: 0.12, scatter: 0.0, noise_scale: 2.0, bristles: 12 },
+        BrushPreset { name: "pencil", category: "draw", hardness: 0.80, spacing: 0.08, scatter: 0.02, noise_scale: 12.0, bristles: 1 },
+        BrushPreset { name: "dry_bristle", category: "paint", hardness: 0.70, spacing: 0.10, scatter: 0.04, noise_scale: 10.0, bristles: 20 },
+        BrushPreset { name: "airbrush", category: "spray", hardness: 0.10, spacing: 0.20, scatter: 0.15, noise_scale: 6.0, bristles: 1 },
+        BrushPreset { name: "pores", category: "organic", hardness: 0.55, spacing: 0.45, scatter: 0.35, noise_scale: 18.0, bristles: 1 },
+        BrushPreset { name: "stitch", category: "fabric", hardness: 0.90, spacing: 0.60, scatter: 0.0, noise_scale: 0.0, bristles: 2 },
+        BrushPreset { name: "scratch", category: "wear", hardness: 0.88, spacing: 0.10, scatter: 0.05, noise_scale: 8.0, bristles: 3 },
+        BrushPreset { name: "paint_chip", category: "wear", hardness: 0.95, spacing: 0.40, scatter: 0.25, noise_scale: 7.0, bristles: 1 },
+        BrushPreset { name: "splatter", category: "spray", hardness: 0.85, spacing: 0.50, scatter: 0.55, noise_scale: 14.0, bristles: 1 },
+        BrushPreset { name: "rivet", category: "hard_surface", hardness: 0.98, spacing: 0.90, scatter: 0.0, noise_scale: 0.0, bristles: 1 },
+    ]
+}
+
+pub fn find_brush(name: str) -> BrushPreset fails { zmodel.geom.ModelError } {
+    let lo = std.text.ascii_lower_str(name)
+    let all = list_brushes()
+    for i in 0..all.len() {
+        if all[i].name == lo {
+            return all[i].clone()
+        }
+    }
+    fail zmodel.geom.err_not_found("unknown brush preset: $name")
+}
+
+/// Generates a deterministic procedural grayscale/alpha brush tip stamp (`RgbaTex`).
+pub fn build_brush_tip(preset: BrushPreset, size: u32, seed: u32) -> zmodel.tex.RgbaTex {
+    let sz = if size < 16 { 16 } else if size > 512 { 512 } else { size }
+    let tex = zmodel.tex.tex_new(sz, sz)
+    let gen = noise.Noise { seed: seed }
+    let half = (sz.to_f32() - 1.0) * 0.5
+    let inv = 1.0 / zmodel.geom.max_f32(half, 1.0)
+
+    for py in 0..sz {
+        for px in 0..sz {
+            let nx = (px.to_f32() - half) * inv
+            let ny = (py.to_f32() - half) * inv
+            let r = std.f32.sqrt(nx * nx + ny * ny)
+            let mask: f32 = if preset.name == "flat" || preset.name == "stitch" {
+                let ax = std.f32.abs(nx)
+                let ay = std.f32.abs(ny) * 2.6
+                if ax < 0.85 && ay < 0.85 { 1.0 - zmodel.geom.max_f32(ax, ay) * (1.0 - preset.hardness) } else { 0.0 }
+            } else if preset.name == "rivet" {
+                if r < 0.85 {
+                    let dome = std.f32.sqrt(zmodel.geom.max_f32(0.0, 1.0 - (r / 0.85) * (r / 0.85)))
+                    dome
+                } else { 0.0 }
+            } else if r >= 1.0 {
+                0.0
+            } else {
+                let edge = zmodel.geom.clamp_f32(preset.hardness, 0.05, 0.99)
+                if r <= edge { 1.0 } else { 1.0 - (r - edge) / (1.0 - edge) }
+            }
+
+            if mask > 0.0 && preset.noise_scale > 0.0 {
+                let nv = gen.simplex2(nx * preset.noise_scale, ny * preset.noise_scale).value * 0.5 + 0.5
+                if preset.name == "paint_chip" || preset.name == "splatter" || preset.name == "pores" {
+                    mask = if nv > 0.52 { mask } else { 0.0 }
+                } else {
+                    mask *= 0.45 + 0.55 * nv
+                }
+            }
+            if mask > 0.0 && preset.bristles > 1 {
+                let stripe = std.f32.sin(ny * preset.bristles.to_f32() * std.f32.PI) * 0.5 + 0.5
+                mask *= 0.3 + 0.7 * stripe
+            }
+            let u = zmodel.tex.f32_to_u8(mask)
+            zmodel.tex.tex_set_px(mut tex, px, py, u, u, u, u)
+        }
+    }
+    tex
+}
+
+/// Renders a horizontal brush stroke preview strip (`width = size * 4`, `height = size`).
+pub fn brush_preview(preset: BrushPreset, size: u32, seed: u32) -> zmodel.tex.RgbaTex {
+    let sz = if size < 16 { 16 } else if size > 256 { 256 } else { size }
+    let tip = build_brush_tip(preset, sz / 2, seed)
+    let out = zmodel.tex.tex_solid(sz * 4, sz, 24, 24, 28, 255)
+    let step = zmodel.geom.max_f32((sz / 2).to_f32() * zmodel.geom.clamp_f32(preset.spacing, 0.08, 1.0), 2.0)
+    let x: f32 = (sz / 2).to_f32()
+    let end_x = (sz * 4 - sz / 2).to_f32()
+    let tw = tip.width
+    let th = tip.height
+    while x < end_x {
+        let t = (x - (sz / 2).to_f32()) / zmodel.geom.max_f32(end_x - (sz / 2).to_f32(), 1.0)
+        let cy = sz.to_f32() * 0.5 + std.f32.sin(t * std.f32.TAU) * (sz.to_f32() * 0.16)
+        let bx = (x - tw.to_f32() * 0.5).to_i64()
+        let by = (cy - th.to_f32() * 0.5).to_i64()
+        for ty in 0..th {
+            for tx in 0..tw {
+                let dx = bx + tx.to_i64()
+                let dy = by + ty.to_i64()
+                if dx >= 0 && dy >= 0 && dx.to_u32() < out.width && dy.to_u32() < out.height {
+                    let tp = zmodel.tex.tex_get_px(tip, tx, ty)
+                    let a = tp[3].to_f32() / 255.0
+                    if a > 0.01 {
+                        let cur = zmodel.tex.tex_get_px(out, dx.to_u32(), dy.to_u32())
+                        let nr = zmodel.tex.f32_to_u8((cur[0].to_f32() / 255.0) * (1.0 - a) + 0.92 * a)
+                        let ng = zmodel.tex.f32_to_u8((cur[1].to_f32() / 255.0) * (1.0 - a) + 0.90 * a)
+                        let nb = zmodel.tex.f32_to_u8((cur[2].to_f32() / 255.0) * (1.0 - a) + 0.85 * a)
+                        zmodel.tex.tex_set_px(mut out, dx.to_u32(), dy.to_u32(), nr, ng, nb, 255)
+                    }
+                }
+            }
+        }
+        x += step
+    }
+    out
+}
+
+// ------------------------------------------------------------------ Smart Materials & UV Finishing
+
+/// Generates a smart procedural mask texture (`edge_wear`, `dirt`, `dust`, `proximity`) in UV space from mesh geometry.
+pub fn build_smart_material_mask(
+    m: zmodel.geom.BMesh,
+    kind: str,
+    width: u32,
+    height: u32,
+    strength: f32,
+) -> zmodel.tex.RgbaTex {
+    let w = if width < 16 { 64 } else { width }
+    let h = if height < 16 { 64 } else { height }
+    let tex = zmodel.tex.tex_solid(w, h, 0, 0, 0, 255)
+    if m.faces.is_empty() { return tex }
+
+    let lo = std.text.ascii_lower_str(kind)
+    let bb = zmodel.geom.bmesh_bounds(m)
+    let span_y = zmodel.geom.max_f32(bb.max.y - bb.min.y, 1.0e-4)
+    let vnorms = zmodel.geom.bmesh_vert_normals(m)
+    let st = zmodel.geom.clamp_f32(strength, 0.0, 2.0)
+
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
+        let fnrm = zmodel.geom.bmesh_face_normal(m, fi.to_u32())
+        let c = zmodel.geom.bmesh_face_center(m, fi.to_u32())
+
+        // Estimate local curvature via max normal divergence at corners
+        let max_div: f32 = 0.0
+        for ci in 0..f.verts.len() {
+            let vn = vnorms[f.verts[ci].to_u64()]
+            let div = 1.0 - zmodel.geom.clamp_f32(fnrm.dot(vn), -1.0, 1.0)
+            if div > max_div { max_div = div }
+        }
+        let h_norm = zmodel.geom.clamp_f32((c.y - bb.min.y) / span_y, 0.0, 1.0)
+
+        let val: f32 = match lo {
+            "edge_wear" | "wear" => zmodel.geom.clamp_f32(max_div * 4.0 * st, 0.0, 1.0),
+            "dirt" | "grime" => zmodel.geom.clamp_f32((1.0 - h_norm) * 0.75 * st + max_div * 0.5, 0.0, 1.0),
+            "dust" | "snow" => zmodel.geom.clamp_f32(zmodel.geom.max_f32(fnrm.y, 0.0) * st, 0.0, 1.0),
+            "proximity" | "contact" => zmodel.geom.clamp_f32((1.0 - h_norm) * st, 0.0, 1.0),
+            _ => zmodel.geom.clamp_f32(0.5 * st, 0.0, 1.0),
+        }
+        let u8v = zmodel.tex.f32_to_u8(val)
+
+        let tris = zmodel.geom.triangulate_face_corners(m, fi.to_u32())
+        for ti in 0..tris.len() {
+            let (i0, i1, i2) = tris[ti]
+            let uv0 = f.loops[i0].uv
+            let uv1 = f.loops[i1].uv
+            let uv2 = f.loops[i2].uv
+            let min_x = zmodel.geom.clamp_f32(std.f32.floor(zmodel.geom.min_f32(uv0.x, zmodel.geom.min_f32(uv1.x, uv2.x)) * w.to_f32()), 0.0, (w - 1).to_f32()).to_u32()
+            let max_x = zmodel.geom.clamp_f32(std.f32.ceil(zmodel.geom.max_f32(uv0.x, zmodel.geom.max_f32(uv1.x, uv2.x)) * w.to_f32()), 0.0, (w - 1).to_f32()).to_u32()
+            let min_y = zmodel.geom.clamp_f32(std.f32.floor(zmodel.geom.min_f32(uv0.y, zmodel.geom.min_f32(uv1.y, uv2.y)) * h.to_f32()), 0.0, (h - 1).to_f32()).to_u32()
+            let max_y = zmodel.geom.clamp_f32(std.f32.ceil(zmodel.geom.max_f32(uv0.y, zmodel.geom.max_f32(uv1.y, uv2.y)) * h.to_f32()), 0.0, (h - 1).to_f32()).to_u32()
+            for py in min_y..=max_y {
+                for px in min_x..=max_x {
+                    zmodel.tex.tex_set_px(mut tex, px, py, u8v, u8v, u8v, 255)
+                }
+            }
+        }
+    }
+    tex
+}
+
+/// UV finishing operators: `relax`, `straighten`, `equalize_density`, `pack_islands`.
+pub fn op_uv_op(
+    mut m: zmodel.geom.BMesh,
+    mode: str,
+    margin: u32,
+    size: u32,
+) -> zmodel.geom.UvReport fails { zmodel.geom.ModelError } {
+    let lo = std.text.ascii_lower_str(mode)
+    match lo {
+        "relax" => {
+            // Pull interior UV corners slightly toward face UV centroid to reduce distortion
+            for fi in 0..m.faces.len() {
+                let f = m.faces[fi].clone()
+                let k = f.loops.len()
+                if k < 3 { continue }
+                let cen = math.Vec2.ZERO
+                for ci in 0..k { cen = cen.add(f.loops[ci].uv) }
+                cen = cen.scale(1.0 / k.to_f32())
+                let new_loops: Vec<zmodel.geom.LoopData> = []
+                for ci in 0..k {
+                    let l = f.loops[ci]
+                    let nuv = l.uv.lerp(cen, 0.12)
+                    new_loops.push(zmodel.geom.LoopData { uv: nuv, uv1: l.uv1 })
+                }
+                m.faces[fi] = zmodel.geom.Face { verts: f.verts, loops: move new_loops, material: f.material, smooth: f.smooth }
+            }
+            zmodel.geom.uv_check(m)
+        }
+        "straighten" => {
+            // Snap quad UVs to axis-aligned rectangles matching their bounding box
+            for fi in 0..m.faces.len() {
+                let f = m.faces[fi].clone()
+                if f.loops.len() != 4 { continue }
+                let min_u: f32 = 1.0e9
+                let max_u: f32 = -1.0e9
+                let min_v: f32 = 1.0e9
+                let max_v: f32 = -1.0e9
+                for ci in 0..4 {
+                    let u = f.loops[ci].uv
+                    if u.x < min_u { min_u = u.x }
+                    if u.x > max_u { max_u = u.x }
+                    if u.y < min_v { min_v = u.y }
+                    if u.y > max_v { max_v = u.y }
+                }
+                let cu = (min_u + max_u) * 0.5
+                let cv = (min_v + max_v) * 0.5
+                let new_loops: Vec<zmodel.geom.LoopData> = []
+                for ci in 0..4 {
+                    let l = f.loops[ci]
+                    let sx = if l.uv.x < cu { min_u } else { max_u }
+                    let sy = if l.uv.y < cv { min_v } else { max_v }
+                    new_loops.push(zmodel.geom.LoopData { uv: zmodel.geom.v2(sx, sy), uv1: l.uv1 })
+                }
+                m.faces[fi] = zmodel.geom.Face { verts: f.verts, loops: move new_loops, material: f.material, smooth: f.smooth }
+            }
+            zmodel.geom.uv_check(m)
+        }
+        "equalize_density" | "pack_islands" => {
+            zmodel.geom.uv_unwrap(mut m, zmodel.geom.UnwrapMethod.Box, margin, size)?
+        }
+        _ => fail zmodel.geom.err_invalid("unknown uv_op mode: $mode (use relax|straighten|equalize_density|pack_islands)"),
+    }
+}

@@ -1,0 +1,451 @@
+namespace zmodel.geom
+
+@derive(Eq, Show, Copy)
+pub enum SculptBrushKind {
+    Grab,
+    Inflate,
+    Smooth,
+    Flatten,
+    Scrape,
+    Crease,
+    Pinch,
+    Clay,
+    Draw,
+}
+
+pub fn parse_sculpt_brush(s: str) -> SculptBrushKind fails { ModelError } {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "grab" | "snake_hook" | "elastic" => SculptBrushKind.Grab,
+        "inflate" | "blob" => SculptBrushKind.Inflate,
+        "smooth" | "slide_relax" => SculptBrushKind.Smooth,
+        "flatten" => SculptBrushKind.Flatten,
+        "scrape" => SculptBrushKind.Scrape,
+        "crease" | "draw_sharp" => SculptBrushKind.Crease,
+        "pinch" => SculptBrushKind.Pinch,
+        "clay" | "clay_strips" => SculptBrushKind.Clay,
+        "draw" | "relief" | "layer" => SculptBrushKind.Draw,
+        _ => fail err_invalid("unknown sculpt brush: $s"),
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum FalloffKind {
+    Smooth,
+    Sharp,
+    Linear,
+    Constant,
+}
+
+pub fn parse_falloff(s: str) -> FalloffKind {
+    let lo = std.text.ascii_lower_str(s)
+    match lo {
+        "sharp" => FalloffKind.Sharp,
+        "linear" => FalloffKind.Linear,
+        "constant" => FalloffKind.Constant,
+        _ => FalloffKind.Smooth,
+    }
+}
+
+pub fn eval_falloff(dist: f32, radius: f32, kind: FalloffKind) -> f32 {
+    if radius <= 1.0e-6 || dist >= radius {
+        return 0.0
+    }
+    let t = clamp_f32(dist / radius, 0.0, 1.0)
+    match kind {
+        FalloffKind.Constant => 1.0,
+        FalloffKind.Linear => 1.0 - t,
+        FalloffKind.Sharp => (1.0 - t) * (1.0 - t),
+        FalloffKind.Smooth => 1.0 - t * t * (3.0 - 2.0 * t),
+    }
+}
+
+pub struct SculptStrokeOpts {
+    pub brush: SculptBrushKind = SculptBrushKind.Draw,
+    pub points: Vec<math.Vec3> = [],
+    pub delta: math.Vec3 = math.Vec3.ZERO,
+    pub radius: f32 = 0.25,
+    pub strength: f32 = 0.1,
+    pub falloff: FalloffKind = FalloffKind.Smooth,
+    pub symmetry_x: bool = false,
+}
+
+/// Applies a parametric 3D sculpt brush stroke (with optional X-mirror symmetry) to `m`.
+pub fn op_sculpt(mut m: BMesh, opts: SculptStrokeOpts) -> u64 {
+    if m.verts.is_empty() || opts.points.is_empty() {
+        return 0
+    }
+    let touched = apply_sculpt_pass(mut m, opts.brush, opts.points, opts.delta, opts.radius, opts.strength, opts.falloff)
+    if opts.symmetry_x {
+        let mpts: Vec<math.Vec3> = []
+        for i in 0..opts.points.len() {
+            let p = opts.points[i]
+            mpts.push(v3(-p.x, p.y, p.z))
+        }
+        let mdelta = v3(-opts.delta.x, opts.delta.y, opts.delta.z)
+        touched += apply_sculpt_pass(mut m, opts.brush, mpts, mdelta, opts.radius, opts.strength, opts.falloff)
+    }
+    touched
+}
+
+priv fn apply_sculpt_pass(
+    mut m: BMesh,
+    brush: SculptBrushKind,
+    points: Vec<math.Vec3>,
+    delta: math.Vec3,
+    radius: f32,
+    strength: f32,
+    falloff: FalloffKind,
+) -> u64 {
+    let nv = m.verts.len()
+    let vnorms = bmesh_vert_normals(m)
+    let nbrs: Vec<Vec<u32>> = []
+    if brush == SculptBrushKind.Smooth {
+        for _ in 0..nv { nbrs.push([]) }
+        for ei in 0..m.edges.len() {
+            let e = m.edges[ei]
+            if !nbrs[e.v0.to_u64()].contains(e.v1) { nbrs[e.v0.to_u64()].push(e.v1) }
+            if !nbrs[e.v1.to_u64()].contains(e.v0) { nbrs[e.v1.to_u64()].push(e.v0) }
+        }
+    }
+
+    let touched: u64 = 0
+    for pi in 0..points.len() {
+        let center = points[pi]
+        // Compute local average plane for Flatten/Scrape/Clay
+        let avg_p = math.Vec3.ZERO
+        let avg_n = math.Vec3.ZERO
+        let wsum: f32 = 0.0
+        for vi in 0..nv {
+            let d = m.verts[vi].pos.distance(center)
+            let w = eval_falloff(d, radius, falloff)
+            if w > 1.0e-5 {
+                avg_p = avg_p.add(m.verts[vi].pos.scale(w))
+                avg_n = avg_n.add(vnorms[vi].scale(w))
+                wsum += w
+            }
+        }
+        if wsum <= 1.0e-6 {
+            continue
+        }
+        avg_p = avg_p.scale(1.0 / wsum)
+        avg_n = avg_n.normalize_or_zero()
+        if avg_n.length_sq() < 1.0e-8 { avg_n = math.Vec3.Y }
+
+        let move_dir = if delta.length_sq() > 1.0e-8 {
+            delta
+        } else if pi + 1 < points.len() {
+            points[pi + 1].sub(center)
+        } else if pi > 0 {
+            center.sub(points[pi - 1])
+        } else {
+            avg_n.scale(strength)
+        }
+
+        let next_pos: Vec<math.Vec3> = []
+        for vi in 0..nv {
+            let p = m.verts[vi].pos
+            let d = p.distance(center)
+            let w = eval_falloff(d, radius, falloff)
+            if w <= 1.0e-5 {
+                next_pos.push(p)
+                continue
+            }
+            touched += 1
+            let n = vnorms[vi]
+            let np = match brush {
+                SculptBrushKind.Grab => p.add(move_dir.scale(w)),
+                SculptBrushKind.Inflate => p.add(n.scale(strength * w)),
+                SculptBrushKind.Draw => p.add(avg_n.scale(strength * w)),
+                SculptBrushKind.Clay => {
+                    let plane_d = p.sub(avg_p).dot(avg_n)
+                    let target = p.add(avg_n.scale(strength - plane_d * 0.5))
+                    p.lerp(target, clamp_f32(w * 0.75, 0.0, 1.0))
+                }
+                SculptBrushKind.Flatten => {
+                    let plane_d = p.sub(avg_p).dot(avg_n)
+                    p.sub(avg_n.scale(plane_d * clamp_f32(w * std.f32.abs(strength) * 2.0, 0.0, 1.0)))
+                }
+                SculptBrushKind.Scrape => {
+                    let plane_d = p.sub(avg_p).dot(avg_n)
+                    if plane_d > 0.0 {
+                        p.sub(avg_n.scale(plane_d * clamp_f32(w * std.f32.abs(strength) * 2.0, 0.0, 1.0)))
+                    } else {
+                        p
+                    }
+                }
+                SculptBrushKind.Pinch => {
+                    p.lerp(center, clamp_f32(w * std.f32.abs(strength), 0.0, 0.85))
+                }
+                SculptBrushKind.Crease => {
+                    let pinched = p.lerp(center, clamp_f32(w * 0.35, 0.0, 0.6))
+                    pinched.sub(avg_n.scale(strength * w))
+                }
+                SculptBrushKind.Smooth => {
+                    let ns = nbrs[vi]
+                    if ns.is_empty() {
+                        p
+                    } else {
+                        let c_avg = math.Vec3.ZERO
+                        for k in 0..ns.len() {
+                            c_avg = c_avg.add(m.verts[ns[k].to_u64()].pos)
+                        }
+                        c_avg = c_avg.scale(1.0 / ns.len().to_f32())
+                        p.lerp(c_avg, clamp_f32(w * std.f32.abs(strength) * 2.0, 0.0, 0.9))
+                    }
+                }
+            }
+            next_pos.push(np)
+        }
+        for vi in 0..nv {
+            m.verts[vi] = Vert { pos: next_pos[vi], weights: m.verts[vi].weights.clone() }
+        }
+    }
+    touched
+}
+
+/// SDF Volume primitive for procedural metaball/limb sculpting (`volume`).
+pub struct VolumePrimitive {
+    pub kind: str = "ellipsoid",
+    pub center: math.Vec3 = math.Vec3.ZERO,
+    pub end: math.Vec3 = math.Vec3.Y,
+    pub radii: math.Vec3 = v3(0.5, 0.5, 0.5),
+    pub radius_end: f32 = 0.25,
+    pub subtract: bool = false,
+}
+
+priv fn smin(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 1.0e-5 {
+        return min_f32(a, b)
+    }
+    let h = clamp_f32(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
+    lerp_f32(b, a, h) - k * h * (1.0 - h)
+}
+
+priv fn eval_volume_prim(pr: VolumePrimitive, p: math.Vec3) -> f32 {
+    let kind = std.text.ascii_lower_str(pr.kind)
+    match kind {
+        "box" => {
+            let q = p.sub(pr.center).abs().sub(pr.radii)
+            let out_d = v3(max_f32(q.x, 0.0), max_f32(q.y, 0.0), max_f32(q.z, 0.0)).length()
+            out_d + min_f32(max_f32(q.x, max_f32(q.y, q.z)), 0.0)
+        }
+        "limb" | "capsule" => {
+            let pa = p.sub(pr.center)
+            let ba = pr.end.sub(pr.center)
+            let h = clamp_f32(pa.dot(ba) / max_f32(ba.dot(ba), 1.0e-6), 0.0, 1.0)
+            let r = lerp_f32(pr.radii.x, pr.radius_end, h)
+            pa.sub(ba.scale(h)).length() - r
+        }
+        _ => {
+            // Ellipsoid approximate SDF
+            let rx = max_f32(pr.radii.x, 1.0e-4)
+            let ry = max_f32(pr.radii.y, 1.0e-4)
+            let rz = max_f32(pr.radii.z, 1.0e-4)
+            let rel = p.sub(pr.center)
+            let k0 = v3(rel.x / rx, rel.y / ry, rel.z / rz).length()
+            let k1 = v3(rel.x / (rx * rx), rel.y / (ry * ry), rel.z / (rz * rz)).length()
+            if k1 < 1.0e-6 { -min_f32(rx, min_f32(ry, rz)) } else { k0 * (k0 - 1.0) / k1 }
+        }
+    }
+}
+
+/// Evaluates a list of SDF volume primitives and extracts an all-quad Surface Nets mesh.
+pub fn build_volume_mesh(prims: Vec<VolumePrimitive>, voxel_size: f32, smooth_k: f32) -> BMesh fails { ModelError } {
+    if prims.is_empty() {
+        fail err_invalid("volume requires at least one primitive")
+    }
+    let vs = max_f32(voxel_size, 0.01)
+    let bb = aabb_empty()
+    for i in 0..prims.len() {
+        let pr = prims[i]
+        let r = max_f32(pr.radii.x, max_f32(pr.radii.y, max_f32(pr.radii.z, pr.radius_end))) + vs * 2.0
+        let rv = v3(r, r, r)
+        bb = aabb_include(bb, pr.center.sub(rv))
+        bb = aabb_include(bb, pr.center.add(rv))
+        if std.text.ascii_lower_str(pr.kind) == "limb" || std.text.ascii_lower_str(pr.kind) == "capsule" {
+            bb = aabb_include(bb, pr.end.sub(rv))
+            bb = aabb_include(bb, pr.end.add(rv))
+        }
+    }
+    let span = aabb_size(bb)
+    let nx = clamp_u32(std.f32.ceil(span.x / vs).to_u32() + 2, 4, 64)
+    let ny = clamp_u32(std.f32.ceil(span.y / vs).to_u32() + 2, 4, 64)
+    let nz = clamp_u32(std.f32.ceil(span.z / vs).to_u32() + 2, 4, 64)
+    let step = v3(span.x / (nx - 1).to_f32(), span.y / (ny - 1).to_f32(), span.z / (nz - 1).to_f32())
+
+    let total = nx.to_u64() * ny.to_u64() * nz.to_u64()
+    let sdf = Vec.filled(total, 1.0e5f32)
+    let nxu = nx.to_u64()
+    let nyu = ny.to_u64()
+
+    for iz in 0..nz {
+        let z = bb.min.z + iz.to_f32() * step.z
+        for iy in 0..ny {
+            let y = bb.min.y + iy.to_f32() * step.y
+            for ix in 0..nx {
+                let x = bb.min.x + ix.to_f32() * step.x
+                let p = v3(x, y, z)
+                let d: f32 = 1.0e5
+                for pi in 0..prims.len() {
+                    let pd = eval_volume_prim(prims[pi], p)
+                    if pi == 0 {
+                        d = pd
+                    } else if prims[pi].subtract {
+                        d = max_f32(d, -pd)
+                    } else {
+                        d = smin(d, pd, smooth_k)
+                    }
+                }
+                sdf[(iz.to_u64() * nyu + iy.to_u64()) * nxu + ix.to_u64()] = d
+            }
+        }
+    }
+
+    extract_surface_nets(sdf, nx, ny, nz, bb.min, step)?
+}
+
+priv fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// All-quad Surface Nets isosurface extractor on a 3D SDF grid (`d < 0` inside).
+pub fn extract_surface_nets(
+    sdf: Vec<f32>,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    origin: math.Vec3,
+    step: math.Vec3,
+) -> BMesh fails { ModelError } {
+    let m = bmesh_new()
+    if nx < 2 || ny < 2 || nz < 2 {
+        return m
+    }
+    let nxu = nx.to_u64()
+    let nyu = ny.to_u64()
+    let cx = nx - 1
+    let cy = ny - 1
+    let cz = nz - 1
+    let cell_verts = Vec.filled(cx.to_u64() * cy.to_u64() * cz.to_u64(), 0xFFFFFFFFu32)
+
+    // 1. Place one vertex inside each sign-changing cell at average edge zero-crossing
+    for iz in 0..cz {
+        for iy in 0..cy {
+            for ix in 0..cx {
+                let vals: Vec<f32> = []
+                let neg_cnt: u32 = 0
+                for dz in 0u32..2u32 {
+                    for dy in 0u32..2u32 {
+                        for dx in 0u32..2u32 {
+                            let idx = ((iz + dz).to_u64() * nyu + (iy + dy).to_u64()) * nxu + (ix + dx).to_u64()
+                            let v = sdf[idx]
+                            vals.push(v)
+                            if v < 0.0 { neg_cnt += 1 }
+                        }
+                    }
+                }
+                if neg_cnt == 0 || neg_cnt == 8 {
+                    continue
+                }
+                // Average crossing positions on the 12 cube edges
+                let edges_a = [0u64, 2, 4, 6, 0, 1, 4, 5, 0, 1, 2, 3]
+                let edges_b = [1u64, 3, 5, 7, 2, 3, 6, 7, 4, 5, 6, 7]
+                let sum = math.Vec3.ZERO
+                let hits: u32 = 0
+                for ei in 0..12 {
+                    let a = edges_a[ei]
+                    let b = edges_b[ei]
+                    let va = vals[a]
+                    let vb = vals[b]
+                    if (va < 0.0) != (vb < 0.0) {
+                        let t = clamp_f32(va / (va - vb), 0.0, 1.0)
+                        let ax = (a & 1).to_f32()
+                        let ay = ((a >> 1) & 1).to_f32()
+                        let az = ((a >> 2) & 1).to_f32()
+                        let bx = (b & 1).to_f32()
+                        let by = ((b >> 1) & 1).to_f32()
+                        let bz = ((b >> 2) & 1).to_f32()
+                        sum = sum.add(v3(lerp_f32(ax, bx, t), lerp_f32(ay, by, t), lerp_f32(az, bz, t)))
+                        hits += 1
+                    }
+                }
+                let local = if hits > 0 { sum.scale(1.0 / hits.to_f32()) } else { v3(0.5, 0.5, 0.5) }
+                let wp = v3(
+                    origin.x + (ix.to_f32() + local.x) * step.x,
+                    origin.y + (iy.to_f32() + local.y) * step.y,
+                    origin.z + (iz.to_f32() + local.z) * step.z,
+                )
+                let cidx = (iz.to_u64() * cy.to_u64() + iy.to_u64()) * cx.to_u64() + ix.to_u64()
+                cell_verts[cidx] = bmesh_add_vert(mut m, wp)
+            }
+        }
+    }
+
+    // 2. Emit dual quads for every interior grid edge with a sign change
+    let cxu = cx.to_u64()
+    let cyu = cy.to_u64()
+    for iz in 1..cz {
+        for iy in 1..cy {
+            for ix in 1..cx {
+                let s0 = sdf[(iz.to_u64() * nyu + iy.to_u64()) * nxu + ix.to_u64()]
+                // X-edge (ix, iy, iz) -> (ix+1, iy, iz)
+                if ix + 1 < nx {
+                    let sx = sdf[(iz.to_u64() * nyu + iy.to_u64()) * nxu + (ix + 1).to_u64()]
+                    if (s0 < 0.0) != (sx < 0.0) {
+                        let v0 = cell_verts[(iz.to_u64() * cyu + iy.to_u64()) * cxu + ix.to_u64()]
+                        let v1 = cell_verts[(iz.to_u64() * cyu + (iy - 1).to_u64()) * cxu + ix.to_u64()]
+                        let v2_id = cell_verts[((iz - 1).to_u64() * cyu + (iy - 1).to_u64()) * cxu + ix.to_u64()]
+                        let v3_id = cell_verts[((iz - 1).to_u64() * cyu + iy.to_u64()) * cxu + ix.to_u64()]
+                        let out_dir = if s0 < 0.0 { v3(1.0, 0.0, 0.0) } else { v3(-1.0, 0.0, 0.0) }
+                        emit_sn_quad(mut m, v0, v1, v2_id, v3_id, out_dir)?
+                    }
+                }
+                // Y-edge
+                if iy + 1 < ny {
+                    let sy = sdf[(iz.to_u64() * nyu + (iy + 1).to_u64()) * nxu + ix.to_u64()]
+                    if (s0 < 0.0) != (sy < 0.0) {
+                        let v0 = cell_verts[(iz.to_u64() * cyu + iy.to_u64()) * cxu + ix.to_u64()]
+                        let v1 = cell_verts[((iz - 1).to_u64() * cyu + iy.to_u64()) * cxu + ix.to_u64()]
+                        let v2_id = cell_verts[((iz - 1).to_u64() * cyu + iy.to_u64()) * cxu + (ix - 1).to_u64()]
+                        let v3_id = cell_verts[(iz.to_u64() * cyu + iy.to_u64()) * cxu + (ix - 1).to_u64()]
+                        let out_dir = if s0 < 0.0 { v3(0.0, 1.0, 0.0) } else { v3(0.0, -1.0, 0.0) }
+                        emit_sn_quad(mut m, v0, v1, v2_id, v3_id, out_dir)?
+                    }
+                }
+                // Z-edge
+                if iz + 1 < nz {
+                    let sz = sdf[((iz + 1).to_u64() * nyu + iy.to_u64()) * nxu + ix.to_u64()]
+                    if (s0 < 0.0) != (sz < 0.0) {
+                        let v0 = cell_verts[(iz.to_u64() * cyu + iy.to_u64()) * cxu + ix.to_u64()]
+                        let v1 = cell_verts[(iz.to_u64() * cyu + iy.to_u64()) * cxu + (ix - 1).to_u64()]
+                        let v2_id = cell_verts[(iz.to_u64() * cyu + (iy - 1).to_u64()) * cxu + (ix - 1).to_u64()]
+                        let v3_id = cell_verts[(iz.to_u64() * cyu + (iy - 1).to_u64()) * cxu + ix.to_u64()]
+                        let out_dir = if s0 < 0.0 { v3(0.0, 0.0, 1.0) } else { v3(0.0, 0.0, -1.0) }
+                        emit_sn_quad(mut m, v0, v1, v2_id, v3_id, out_dir)?
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+priv fn emit_sn_quad(mut m: BMesh, a: u32, b: u32, c: u32, d: u32, outward: math.Vec3) fails { ModelError } {
+    if a == 0xFFFFFFFF || b == 0xFFFFFFFF || c == 0xFFFFFFFF || d == 0xFFFFFFFF {
+        return
+    }
+    let _ = add_oriented_face(
+        mut m,
+        [a, b, c, d],
+        [
+            LoopData { uv: v2(0.0, 0.0) },
+            LoopData { uv: v2(1.0, 0.0) },
+            LoopData { uv: v2(1.0, 1.0) },
+            LoopData { uv: v2(0.0, 1.0) },
+        ],
+        outward,
+        0,
+        true,
+    )?
+}

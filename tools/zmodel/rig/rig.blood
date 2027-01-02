@@ -1,0 +1,423 @@
+namespace zmodel.rig
+
+@derive(std.Json)
+pub struct SkeletonBone {
+    pub name: str,
+    pub parent: Option<str> = .None,
+    pub head: Vec<f32> = [0.0, 0.0, 0.0],
+    pub tail: Vec<f32> = [0.0, 0.25, 0.0],
+    pub roll_deg: f32 = 0.0,
+}
+
+@derive(std.Json)
+pub struct Skeleton {
+    pub bones: Vec<SkeletonBone> = [],
+}
+
+@derive(std.Json)
+pub struct PoseKey {
+    pub time: f32,
+    pub rotations_deg: Map<str, Vec<f32>>,
+}
+
+@derive(std.Json)
+pub struct MotionClip {
+    pub name: str,
+    pub keys: Vec<PoseKey> = [],
+}
+
+@derive(std.Json)
+pub struct CorrectiveDriver {
+    pub morph: str,
+    pub bone: str,
+    pub axis: u32 = 2,
+    pub start_deg: f32 = 0.0,
+    pub peak_deg: f32 = 90.0,
+    pub weight: f32 = 1.0,
+}
+
+pub fn skeleton_new() -> Skeleton {
+    Skeleton {}
+}
+
+pub fn bone_head_v3(b: SkeletonBone) -> math.Vec3 {
+    let x = if b.head.len() > 0 { b.head[0] } else { 0.0 }
+    let y = if b.head.len() > 1 { b.head[1] } else { 0.0 }
+    let z = if b.head.len() > 2 { b.head[2] } else { 0.0 }
+    zmodel.geom.v3(x, y, z)
+}
+
+pub fn bone_tail_v3(b: SkeletonBone) -> math.Vec3 {
+    let x = if b.tail.len() > 0 { b.tail[0] } else { 0.0 }
+    let y = if b.tail.len() > 1 { b.tail[1] } else { 0.25 }
+    let z = if b.tail.len() > 2 { b.tail[2] } else { 0.0 }
+    zmodel.geom.v3(x, y, z)
+}
+
+pub fn find_bone(skel: Skeleton, name: str) -> Option<u64> {
+    for i in 0..skel.bones.len() {
+        if skel.bones[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Builds a humanoid, quadruped, or linear bone chain rig template.
+pub fn rig_from_template(template: str, height: f32, length: f32, prefix: str, count: u32) -> Skeleton fails { zmodel.geom.ModelError } {
+    let t = std.text.ascii_lower_str(template)
+    let h = zmodel.geom.max_f32(height, 0.2)
+    let skel = skeleton_new()
+
+    match t {
+        "humanoid" => {
+            let s = h / 1.75
+            skel.bones.push(SkeletonBone { name: "Hips", parent: .None, head: [0.0, 0.92 * s, 0.0], tail: [0.0, 1.05 * s, 0.0] })
+            skel.bones.push(SkeletonBone { name: "Spine", parent: .Some("Hips"), head: [0.0, 1.05 * s, 0.0], tail: [0.0, 1.25 * s, 0.0] })
+            skel.bones.push(SkeletonBone { name: "Chest", parent: .Some("Spine"), head: [0.0, 1.25 * s, 0.0], tail: [0.0, 1.45 * s, 0.0] })
+            skel.bones.push(SkeletonBone { name: "Neck", parent: .Some("Chest"), head: [0.0, 1.45 * s, 0.0], tail: [0.0, 1.54 * s, 0.0] })
+            skel.bones.push(SkeletonBone { name: "Head", parent: .Some("Neck"), head: [0.0, 1.54 * s, 0.0], tail: [0.0, 1.75 * s, 0.0] })
+            // Left arm
+            skel.bones.push(SkeletonBone { name: "UpperArm.L", parent: .Some("Chest"), head: [-0.18 * s, 1.42 * s, 0.0], tail: [-0.46 * s, 1.42 * s, 0.0] })
+            skel.bones.push(SkeletonBone { name: "LowerArm.L", parent: .Some("UpperArm.L"), head: [-0.46 * s, 1.42 * s, 0.0], tail: [-0.72 * s, 1.42 * s, 0.0] })
+            skel.bones.push(SkeletonBone { name: "Hand.L", parent: .Some("LowerArm.L"), head: [-0.72 * s, 1.42 * s, 0.0], tail: [-0.84 * s, 1.42 * s, 0.0] })
+            // Right arm
+            skel.bones.push(SkeletonBone { name: "UpperArm.R", parent: .Some("Chest"), head: [0.18 * s, 1.42 * s, 0.0], tail: [0.46 * s, 1.42 * s, 0.0] })
+            skel.bones.push(SkeletonBone { name: "LowerArm.R", parent: .Some("UpperArm.R"), head: [0.46 * s, 1.42 * s, 0.0], tail: [0.72 * s, 1.42 * s, 0.0] })
+            skel.bones.push(SkeletonBone { name: "Hand.R", parent: .Some("LowerArm.R"), head: [0.72 * s, 1.42 * s, 0.0], tail: [0.84 * s, 1.42 * s, 0.0] })
+            // Left leg
+            skel.bones.push(SkeletonBone { name: "UpperLeg.L", parent: .Some("Hips"), head: [-0.10 * s, 0.90 * s, 0.0], tail: [-0.10 * s, 0.48 * s, 0.0] })
+            skel.bones.push(SkeletonBone { name: "LowerLeg.L", parent: .Some("UpperLeg.L"), head: [-0.10 * s, 0.48 * s, 0.0], tail: [-0.10 * s, 0.08 * s, 0.0] })
+            skel.bones.push(SkeletonBone { name: "Foot.L", parent: .Some("LowerLeg.L"), head: [-0.10 * s, 0.08 * s, 0.0], tail: [-0.10 * s, 0.0, 0.16 * s] })
+            // Right leg
+            skel.bones.push(SkeletonBone { name: "UpperLeg.R", parent: .Some("Hips"), head: [0.10 * s, 0.90 * s, 0.0], tail: [0.10 * s, 0.48 * s, 0.0] })
+            skel.bones.push(SkeletonBone { name: "LowerLeg.R", parent: .Some("UpperLeg.R"), head: [0.10 * s, 0.48 * s, 0.0], tail: [0.10 * s, 0.08 * s, 0.0] })
+            skel.bones.push(SkeletonBone { name: "Foot.R", parent: .Some("LowerLeg.R"), head: [0.10 * s, 0.08 * s, 0.0], tail: [0.10 * s, 0.0, 0.16 * s] })
+        }
+        "quadruped" => {
+            let l = zmodel.geom.max_f32(length, 0.3)
+            let y = h * 0.65
+            skel.bones.push(SkeletonBone { name: "Pelvis", parent: .None, head: [0.0, y, -l * 0.4], tail: [0.0, y, -l * 0.1] })
+            skel.bones.push(SkeletonBone { name: "Spine", parent: .Some("Pelvis"), head: [0.0, y, -l * 0.1], tail: [0.0, y, l * 0.3] })
+            skel.bones.push(SkeletonBone { name: "Neck", parent: .Some("Spine"), head: [0.0, y, l * 0.3], tail: [0.0, h * 0.9, l * 0.48] })
+            skel.bones.push(SkeletonBone { name: "Head", parent: .Some("Neck"), head: [0.0, h * 0.9, l * 0.48], tail: [0.0, h * 0.88, l * 0.66] })
+            skel.bones.push(SkeletonBone { name: "Tail.0", parent: .Some("Pelvis"), head: [0.0, y, -l * 0.4], tail: [0.0, y * 0.85, -l * 0.7] })
+            skel.bones.push(SkeletonBone { name: "FrontLeg.L", parent: .Some("Spine"), head: [-0.15 * l, y, l * 0.25], tail: [-0.15 * l, 0.0, l * 0.25] })
+            skel.bones.push(SkeletonBone { name: "FrontLeg.R", parent: .Some("Spine"), head: [0.15 * l, y, l * 0.25], tail: [0.15 * l, 0.0, l * 0.25] })
+            skel.bones.push(SkeletonBone { name: "BackLeg.L", parent: .Some("Pelvis"), head: [-0.15 * l, y, -l * 0.35], tail: [-0.15 * l, 0.0, -l * 0.35] })
+            skel.bones.push(SkeletonBone { name: "BackLeg.R", parent: .Some("Pelvis"), head: [0.15 * l, y, -l * 0.35], tail: [0.15 * l, 0.0, -l * 0.35] })
+        }
+        "chain" => {
+            let n = if count < 1 { 3 } else { count }
+            let pref = if prefix.is_empty() { "Bone" } else { prefix }
+            let step = h / n.to_f32()
+            for i in 0..n {
+                let y0 = i.to_f32() * step
+                let y1 = (i + 1).to_f32() * step
+                let par: Option<str> = if i == 0 { .None } else { .Some("${pref}.${i - 1}") }
+                skel.bones.push(SkeletonBone { name: "${pref}.$i", parent: move par, head: [0.0, y0, 0.0], tail: [0.0, y1, 0.0] })
+            }
+        }
+        _ => fail zmodel.geom.err_invalid("unknown rig template: $template"),
+    }
+    skel
+}
+
+/// Appends a bone chain from `start` to `end` in `count` segments.
+pub fn add_bone_chain(
+    mut skel: Skeleton,
+    prefix: str,
+    parent: Option<str>,
+    start: math.Vec3,
+    end: math.Vec3,
+    count: u32,
+) {
+    let n = if count < 1 { 1 } else { count }
+    let prev_par = parent.clone()
+    for i in 0..n {
+        let t0 = i.to_f32() / n.to_f32()
+        let t1 = (i + 1).to_f32() / n.to_f32()
+        let p0 = start.lerp(end, t0)
+        let p1 = start.lerp(end, t1)
+        let bname = "${prefix}.$i"
+        skel.bones.push(SkeletonBone {
+            name: bname.clone(),
+            parent: prev_par.clone(),
+            head: [p0.x, p0.y, p0.z],
+            tail: [p1.x, p1.y, p1.z],
+        })
+        prev_par = .Some(move bname)
+    }
+}
+
+priv fn dist_point_to_segment(p: math.Vec3, a: math.Vec3, b: math.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let len2 = ab.length_sq()
+    if len2 < 1.0e-8 {
+        return p.distance(a)
+    }
+    let t = zmodel.geom.clamp_f32(p.sub(a).dot(ab) / len2, 0.0, 1.0)
+    p.distance(a.add(ab.scale(t)))
+}
+
+/// Computes automatic smooth distance-falloff skin weights (top-4 normalized) with optional smoothing passes.
+pub fn auto_skin(
+    mut m: zmodel.geom.BMesh,
+    skel: Skeleton,
+    falloff_power: f32,
+    smooth_iterations: u32,
+    max_influences: u32,
+) fails { zmodel.geom.ModelError } {
+    if skel.bones.is_empty() {
+        fail zmodel.geom.err_invalid("cannot auto_skin with empty skeleton")
+    }
+    let power = zmodel.geom.clamp_f32(falloff_power, 1.0, 10.0)
+    let max_inf = if max_influences < 1 { 1u64 } else if max_influences > 4 { 4u64 } else { max_influences.to_u64() }
+
+    let heads: Vec<math.Vec3> = []
+    let tails: Vec<math.Vec3> = []
+    for bi in 0..skel.bones.len() {
+        heads.push(bone_head_v3(skel.bones[bi]))
+        tails.push(bone_tail_v3(skel.bones[bi]))
+    }
+
+    for vi in 0..m.verts.len() {
+        let p = m.verts[vi].pos
+        let scored: Vec<zmodel.geom.SkinEntry> = []
+        for bi in 0..skel.bones.len() {
+            let d = dist_point_to_segment(p, heads[bi], tails[bi])
+            let w = 1.0 / std.f32.pow(d + 0.015, power)
+            scored.push(zmodel.geom.SkinEntry { bone: bi.to_u16(), weight: w })
+        }
+        let top = pick_top_normalized(scored, max_inf)
+        m.verts[vi] = zmodel.geom.Vert { pos: p, weights: move top }
+    }
+
+    if smooth_iterations > 0 {
+        smooth_skin_weights(mut m, smooth_iterations, 0.5)
+    }
+}
+
+priv fn pick_top_normalized(entries: Vec<zmodel.geom.SkinEntry>, max_k: u64) -> Vec<zmodel.geom.SkinEntry> {
+    let out: Vec<zmodel.geom.SkinEntry> = []
+    let used = Vec.filled(entries.len(), false)
+    let k = if max_k < entries.len() { max_k } else { entries.len() }
+    let sum: f32 = 0.0
+    for _ in 0..k {
+        let best_i: u64 = 0
+        let best_w: f32 = -1.0
+        for i in 0..entries.len() {
+            if !used[i] && entries[i].weight > best_w {
+                best_w = entries[i].weight
+                best_i = i
+            }
+        }
+        if best_w <= 1.0e-8 {
+            break
+        }
+        used[best_i] = true
+        out.push(entries[best_i])
+        sum += best_w
+    }
+    if sum > 1.0e-8 {
+        for i in 0..out.len() {
+            out[i] = zmodel.geom.SkinEntry { bone: out[i].bone, weight: out[i].weight / sum }
+        }
+    }
+    out
+}
+
+/// Smooths per-vertex skin weights across mesh edges while preserving normalization.
+pub fn smooth_skin_weights(mut m: zmodel.geom.BMesh, iterations: u32, factor: f32) {
+    let nv = m.verts.len()
+    if nv == 0 { return }
+    let f = zmodel.geom.clamp_f32(factor, 0.0, 1.0)
+    let nbrs: Vec<Vec<u32>> = []
+    for _ in 0..nv { nbrs.push([]) }
+    for ei in 0..m.edges.len() {
+        let e = m.edges[ei]
+        if !nbrs[e.v0.to_u64()].contains(e.v1) { nbrs[e.v0.to_u64()].push(e.v1) }
+        if !nbrs[e.v1.to_u64()].contains(e.v0) { nbrs[e.v1.to_u64()].push(e.v0) }
+    }
+    for _ in 0..iterations {
+        let next_w: Vec<Vec<zmodel.geom.SkinEntry>> = []
+        for vi in 0..nv {
+            let ns = nbrs[vi]
+            if ns.is_empty() {
+                next_w.push(m.verts[vi].weights.clone())
+                continue
+            }
+            let acc: Map<u16, f32> = Map.new()
+            let cur = m.verts[vi].weights
+            for k in 0..cur.len() {
+                let prev = acc.lookup(cur[k].bone) ?? 0.0
+                acc.insert(cur[k].bone, prev + cur[k].weight * (1.0 - f))
+            }
+            let nw = f / ns.len().to_f32()
+            for ni in 0..ns.len() {
+                let bw = m.verts[ns[ni].to_u64()].weights
+                for k in 0..bw.len() {
+                    let prev = acc.lookup(bw[k].bone) ?? 0.0
+                    acc.insert(bw[k].bone, prev + bw[k].weight * nw)
+                }
+            }
+            let entries: Vec<zmodel.geom.SkinEntry> = []
+            let keys = acc.keys_view()
+            for k in 0..keys.len() {
+                let bk = keys[k]
+                if acc.lookup(bk) is .Some(wv) && wv > 1.0e-5 {
+                    entries.push(zmodel.geom.SkinEntry { bone: bk, weight: wv })
+                }
+            }
+            next_w.push(pick_top_normalized(entries, 4))
+        }
+        for vi in 0..nv {
+            m.verts[vi] = zmodel.geom.Vert { pos: m.verts[vi].pos, weights: next_w[vi].clone() }
+        }
+    }
+}
+
+/// Evaluates Linear Blend Skinning (LBS) + morph target weights for a given per-bone Euler pose.
+pub fn pose_mesh(
+    m: zmodel.geom.BMesh,
+    skel: Skeleton,
+    pose_deg: Map<str, math.Vec3>,
+    morph_weights: Map<str, f32>,
+) -> zmodel.geom.BMesh {
+    let out = m.clone()
+    // 1. Apply morph targets first (in bind pose)
+    for mi in 0..out.morphs.len() {
+        let mt = out.morphs[mi]
+        let w = morph_weights.lookup(mt.name) ?? mt.default_weight
+        if std.f32.abs(w) <= 1.0e-5 { continue }
+        for di in 0..mt.deltas.len() {
+            let d = mt.deltas[di]
+            let vi = d.vert.to_u64()
+            if vi < out.verts.len() {
+                out.verts[vi] = zmodel.geom.Vert {
+                    pos: out.verts[vi].pos.add(d.delta.scale(w)),
+                    weights: out.verts[vi].weights.clone(),
+                }
+            }
+        }
+    }
+
+    if skel.bones.is_empty() || pose_deg.len() == 0 {
+        return out
+    }
+
+    // 2. Compute hierarchical bone skinning matrices: world_posed * inverse(world_bind)
+    let nb = skel.bones.len()
+    let world_rot = Vec.filled(nb, math.Quat.IDENTITY)
+    let world_pos = Vec.filled(nb, math.Vec3.ZERO)
+    let bind_heads: Vec<math.Vec3> = []
+    for i in 0..nb { bind_heads.push(bone_head_v3(skel.bones[i])) }
+
+    for i in 0..nb {
+        let b = skel.bones[i]
+        let local_deg = pose_deg.lookup(b.name) ?? math.Vec3.ZERO
+        let local_q = zmodel.geom.quat_from_euler_deg(local_deg)
+        if b.parent is .Some(pname) && find_bone(skel, pname) is .Some(pi) && pi < i {
+            let rel_bind = bind_heads[i].sub(bind_heads[pi])
+            world_pos[i] = world_pos[pi].add(world_rot[pi].mul_vec3(rel_bind))
+            world_rot[i] = world_rot[pi].mul(local_q).normalize_or_identity()
+        } else {
+            world_pos[i] = bind_heads[i]
+            world_rot[i] = local_q
+        }
+    }
+
+    // 3. Deform each skinned vertex
+    for vi in 0..out.verts.len() {
+        let ws = out.verts[vi].weights
+        if ws.is_empty() { continue }
+        let p = out.verts[vi].pos
+        let blended = math.Vec3.ZERO
+        let wsum: f32 = 0.0
+        for k in 0..ws.len() {
+            let bi = ws[k].bone.to_u64()
+            let w = ws[k].weight
+            if bi < nb && w > 0.0 {
+                let rel = p.sub(bind_heads[bi])
+                let deformed = world_pos[bi].add(world_rot[bi].mul_vec3(rel))
+                blended = blended.add(deformed.scale(w))
+                wsum += w
+            }
+        }
+        if wsum > 1.0e-5 {
+            out.verts[vi] = zmodel.geom.Vert { pos: blended.scale(1.0 / wsum), weights: ws.clone() }
+        }
+    }
+    out
+}
+
+/// Samples a `MotionClip` at `time` (seconds) with linear keyframe interpolation.
+pub fn sample_clip(clip: MotionClip, time: f32) -> Map<str, math.Vec3> {
+    let out: Map<str, math.Vec3> = Map.new()
+    if clip.keys.is_empty() {
+        return out
+    }
+    if clip.keys.len() == 1 || time <= clip.keys[0].time {
+        return key_to_vec3_map(clip.keys[0])
+    }
+    let last = clip.keys.len() - 1
+    if time >= clip.keys[last].time {
+        return key_to_vec3_map(clip.keys[last])
+    }
+    for i in 0..last {
+        let k0 = clip.keys[i]
+        let k1 = clip.keys[i + 1]
+        if time >= k0.time && time <= k1.time {
+            let span = zmodel.geom.max_f32(k1.time - k0.time, 1.0e-5)
+            let t = zmodel.geom.clamp_f32((time - k0.time) / span, 0.0, 1.0)
+            let m0 = key_to_vec3_map(k0)
+            let m1 = key_to_vec3_map(k1)
+            let keys0 = m0.keys_view()
+            for j in 0..keys0.len() {
+                let bn = keys0[j]
+                let a = m0.lookup(bn) ?? math.Vec3.ZERO
+                let b = m1.lookup(bn) ?? a
+                out.insert(bn.clone(), a.lerp(b, t))
+            }
+            return out
+        }
+    }
+    key_to_vec3_map(clip.keys[last])
+}
+
+priv fn key_to_vec3_map(k: PoseKey) -> Map<str, math.Vec3> {
+    let out: Map<str, math.Vec3> = Map.new()
+    let bnames = k.rotations_deg.keys_view()
+    for i in 0..bnames.len() {
+        let bn = bnames[i]
+        if k.rotations_deg.lookup(bn) is .Some(arr) && arr.len() >= 3 {
+            out.insert(bn.clone(), zmodel.geom.v3(arr[0], arr[1], arr[2]))
+        }
+    }
+    out
+}
+
+/// Analytical two-bone IK solver returning the new mid-joint (elbow/knee) position.
+pub fn solve_two_bone_ik(root: math.Vec3, mid: math.Vec3, end_eff: math.Vec3, target: math.Vec3, pole: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let l1 = zmodel.geom.max_f32(root.distance(mid), 1.0e-4)
+    let l2 = zmodel.geom.max_f32(mid.distance(end_eff), 1.0e-4)
+    let to_t = target.sub(root)
+    let dist = zmodel.geom.clamp_f32(to_t.length(), std.f32.abs(l1 - l2) + 1.0e-4, l1 + l2 - 1.0e-4)
+    let dir = if to_t.length_sq() > 1.0e-8 { to_t.normalize_or_zero() } else { math.Vec3.Y }
+
+    // Law of cosines for angle at root
+    let cos_a = zmodel.geom.clamp_f32((l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist), -1.0, 1.0)
+    let sin_a = std.f32.sqrt(zmodel.geom.max_f32(1.0 - cos_a * cos_a, 0.0))
+
+    let pole_v = pole.sub(root)
+    let bend = pole_v.sub(dir.scale(pole_v.dot(dir))).normalize_or_zero()
+    let bend_dir = if bend.length_sq() < 1.0e-6 {
+        let (t, _) = zmodel.geom.ortho_basis(dir)
+        t
+    } else {
+        bend
+    }
+    let new_mid = root.add(dir.scale(l1 * cos_a)).add(bend_dir.scale(l1 * sin_a))
+    let new_end = root.add(dir.scale(dist))
+    (new_mid, new_end)
+}

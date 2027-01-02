@@ -36,6 +36,11 @@ test "polygonal ops extrude inset subdivide mirror solidify" {
     assert ssum.quads == ssum.faces
     assert ssum.boundary_edges == 0
 
+    let bev = zmodel.geom.op_bevel_all(zmodel.geom.prim_cube(math.Vec3.ONE, math.Vec3.ZERO, 1), 0.1)?
+    let bev_rep = check_mesh(bev, CheckOpts {})
+    assert bev_rep.passed
+    assert bev_rep.summary.boundary_edges == 0
+
     let plane = zmodel.geom.prim_plane(1.0, 1.0, 2, 2, math.Vec3.ZERO)
     let solid = zmodel.geom.op_solidify(plane, 0.1, 0.0)?
     let sol_rep = check_mesh(solid, CheckOpts {})
@@ -204,4 +209,327 @@ test "recipe build document roundtrip glb roundtrip and sheet render" {
     assert sheet.height == 128
     let png = zmodel.tex.tex_encode_png(sheet)?
     assert png.len() > 100
+}
+
+test "phase2 boolean and modifier stack" {
+    let a = zmodel.geom.prim_cube(math.Vec3.ONE, math.Vec3.ZERO, 1)
+    let b = zmodel.geom.prim_cube(math.Vec3.ONE, zmodel.geom.v3(0.4, 0.2, 0.0), 1)
+    let uni = zmodel.geom.op_boolean(a, b, zmodel.geom.BoolOp.Union)?
+    let diff = zmodel.geom.op_boolean(a, b, zmodel.geom.BoolOp.Difference)?
+    let inter = zmodel.geom.op_boolean(a, b, zmodel.geom.BoolOp.Intersection)?
+    assert zmodel.geom.bmesh_describe(uni).faces > 0
+    assert zmodel.geom.bmesh_describe(diff).faces > 0
+    assert zmodel.geom.bmesh_describe(inter).faces > 0
+
+    let mods: Vec<zmodel.geom.ModifierSpec> = [
+        zmodel.geom.ModifierSpec { kind: "subdivision", levels: 1 },
+        zmodel.geom.ModifierSpec { kind: "displace", strength: 0.04, frequency: 3.0, seed: 5 },
+        zmodel.geom.ModifierSpec { kind: "weighted_normals", auto_smooth_deg: 60.0 },
+        zmodel.geom.ModifierSpec { kind: "array", count: 2, array_offset: [1.5, 0.0, 0.0] },
+    ]
+    let eval_m = zmodel.geom.evaluate_modifier_stack(a, mods)?
+    assert zmodel.geom.bmesh_describe(eval_m).faces == 48
+
+    let wrapped = zmodel.geom.op_shrinkwrap(a, zmodel.geom.prim_quadsphere(0.8, 2, math.Vec3.ZERO), 0.0, 1.0)
+    assert zmodel.geom.bmesh_describe(wrapped).verts == 8
+}
+
+test "phase2 sculpt volume remesh decimate lod and transfer" {
+    let sph = zmodel.geom.prim_quadsphere(0.5, 2, math.Vec3.ZERO)
+    let before_y = sph.verts[0].pos.y
+    let touched = zmodel.geom.op_sculpt(mut sph, zmodel.geom.SculptStrokeOpts {
+        brush: zmodel.geom.SculptBrushKind.Inflate,
+        points: [zmodel.geom.v3(0.3, 0.3, 0.0)],
+        radius: 0.45,
+        strength: 0.12,
+        symmetry_x: true,
+    })
+    assert touched > 0
+    let _ = before_y
+
+    let vol = zmodel.geom.build_volume_mesh([
+        zmodel.geom.VolumePrimitive { kind: "ellipsoid", center: math.Vec3.ZERO, radii: zmodel.geom.v3(0.4, 0.4, 0.4) },
+        zmodel.geom.VolumePrimitive { kind: "limb", center: zmodel.geom.v3(0.0, 0.2, 0.0), end: zmodel.geom.v3(0.0, 0.8, 0.0), radii: zmodel.geom.v3(0.2, 0.2, 0.2), radius_end: 0.15 },
+    ], 0.12, 0.08)?
+    let vsum = zmodel.geom.bmesh_describe(vol)
+    assert vsum.faces > 10
+    assert vsum.quads == vsum.faces
+
+    let vox = zmodel.geom.op_voxel_remesh(sph, zmodel.geom.VoxelRemeshOpts { voxel_size: 0.16, smooth_iterations: 1, project_to_source: true, max_grid_res: 24 })?
+    assert zmodel.geom.bmesh_describe(vox).faces > 10
+
+    let qrem = zmodel.geom.op_quad_remesh(sph, 64, 1)?
+    assert zmodel.geom.bmesh_describe(qrem).faces > 10
+
+    let orig_tris = zmodel.geom.bmesh_describe(sph).estimated_tris
+    let dec = zmodel.geom.op_decimate(sph, 0.5)?
+    assert zmodel.geom.bmesh_describe(dec).estimated_tris < orig_tris
+
+    let (lods, devs) = zmodel.geom.generate_lods(sph, [0.5f32, 0.25f32])?
+    assert lods.len() == 2
+    assert devs.len() == 2
+
+    let _ = zmodel.geom.uv_unwrap(mut sph, zmodel.geom.UnwrapMethod.Box, 2, 128)?
+    zmodel.geom.op_transfer_attributes(mut dec, sph, true, false, 1.0)
+    assert zmodel.geom.bmesh_describe(dec).faces > 0
+}
+
+test "phase2 architecture trim strip rigging skin and glb animation" {
+    let house = zmodel.geom.build_architecture(zmodel.geom.ArchSpec {
+        width: 5.0,
+        depth: 4.0,
+        floors: 2,
+        roof_style: "gable",
+        add_stairs: true,
+    })?
+    assert zmodel.geom.bmesh_describe(house).faces > 20
+
+    let trim = zmodel.geom.build_trim_strip(
+        [zmodel.geom.v3(0.0, 0.0, 0.0), zmodel.geom.v3(2.0, 0.0, 0.0), zmodel.geom.v3(2.0, 0.0, 2.0)],
+        0.2,
+        0.0,
+        0.25,
+        1.0,
+        false,
+    )?
+    assert zmodel.geom.bmesh_describe(trim).faces == 2
+
+    let skel = zmodel.rig.rig_from_template("humanoid", 1.8, 1.2, "bone", 4)?
+    assert skel.bones.len() >= 15
+    zmodel.rig.add_bone_chain(mut skel, "cape", .Some("chest"), zmodel.geom.v3(0.0, 1.3, -0.15), zmodel.geom.v3(0.0, 0.5, -0.25), 3)
+    assert zmodel.rig.find_bone(skel, "cape.0") is .Some(_)
+
+    let body = zmodel.geom.prim_cylinder(0.25, 1.7, 10, 6, zmodel.geom.v3(0.0, 0.85, 0.0), zmodel.geom.CapMode.Strip)?
+    zmodel.rig.auto_skin(mut body, skel, 2.0, 1, 4)?
+    assert zmodel.geom.bmesh_describe(body).has_skin_weights
+    zmodel.rig.smooth_skin_weights(mut body, 1, 0.5)
+
+    let rot0: Map<str, Vec<f32>> = Map.new()
+    rot0.insert("spine", [0.0f32, 0.0f32, 0.0f32])
+    let rot1: Map<str, Vec<f32>> = Map.new()
+    rot1.insert("spine", [0.0f32, 30.0f32, 0.0f32])
+    let clip = zmodel.rig.MotionClip {
+        name: "Twist",
+        keys: [
+            zmodel.rig.PoseKey { time: 0.0, rotations_deg: move rot0 },
+            zmodel.rig.PoseKey { time: 1.0, rotations_deg: move rot1 },
+        ],
+    }
+    let pose_mid = zmodel.rig.sample_clip(clip, 0.5)
+    let posed = zmodel.rig.pose_mesh(body, skel, pose_mid, Map.new())
+    assert zmodel.geom.bmesh_describe(posed).verts == zmodel.geom.bmesh_describe(body).verts
+
+    let (ik_mid, ik_end) = zmodel.rig.solve_two_bone_ik(
+        math.Vec3.ZERO,
+        zmodel.geom.v3(0.0, 0.5, 0.0),
+        zmodel.geom.v3(0.0, 1.0, 0.0),
+        zmodel.geom.v3(0.4, 0.7, 0.0),
+        zmodel.geom.v3(0.0, 0.5, 1.0),
+    )
+    assert ik_end.distance(zmodel.geom.v3(0.4, 0.7, 0.0)) < 0.05
+    assert ik_mid.length() > 0.1
+
+    let doc = doc_new("RiggedHero")
+    doc.parts.push(ModelPart { name: "Body", mesh: move body })
+    doc.skeleton = move skel
+    doc.clips.push(move clip)
+    let glb = export_glb_bytes(doc)?
+    assert glb.len() > 200
+    let jlen = glb[12].to_u64()
+        | (glb[13].to_u64() << 8)
+        | (glb[14].to_u64() << 16)
+        | (glb[15].to_u64() << 24)
+    let jchunk: Vec<u8> = []
+    for k in 20..(20 + jlen) { jchunk.push(glb[k]) }
+    let glb_json = std.text.from_utf8(jchunk)?
+    assert glb_json.contains("\"skins\"")
+    assert glb_json.contains("\"animations\"")
+    assert glb_json.contains("\"JOINTS_0\"")
+    assert glb_json.contains("\"WEIGHTS_0\"")
+}
+
+test "phase3 curves surfaces hardware and world generators" {
+    let cur = zmodel.gen.Curve {
+        name: "Pipe",
+        points: [[0.0, 0.0, 0.0], [0.0, 0.5, 0.0], [0.5, 0.8, 0.0], [1.0, 0.8, 0.2]],
+        closed: false,
+    }
+    let pipe = zmodel.gen.curve_to_mesh(cur, 0.06, 8, 3, true)?
+    assert zmodel.geom.bmesh_describe(pipe).faces > 20
+
+    let vase = zmodel.gen.op_lathe([zmodel.geom.v2(0.2, 0.0), zmodel.geom.v2(0.35, 0.4), zmodel.geom.v2(0.18, 0.8)], 12, true, false)?
+    assert zmodel.geom.bmesh_describe(vase).faces > 20
+
+    let loft = zmodel.gen.op_loft([
+        [zmodel.geom.v3(-0.3, 0.0, -0.3), zmodel.geom.v3(0.3, 0.0, -0.3), zmodel.geom.v3(0.3, 0.0, 0.3), zmodel.geom.v3(-0.3, 0.0, 0.3)],
+        [zmodel.geom.v3(-0.2, 0.8, -0.2), zmodel.geom.v3(0.2, 0.8, -0.2), zmodel.geom.v3(0.2, 0.8, 0.2), zmodel.geom.v3(-0.2, 0.8, 0.2)],
+    ], false, true)?
+    assert zmodel.geom.bmesh_describe(loft).faces >= 4
+
+    let patch = zmodel.gen.op_patch(
+        zmodel.geom.v3(-0.5, 0.0, -0.5),
+        zmodel.geom.v3(0.5, 0.0, -0.5),
+        zmodel.geom.v3(0.5, 0.0, 0.5),
+        zmodel.geom.v3(-0.5, 0.0, 0.5),
+        0.2,
+        4,
+        4,
+    )?
+    assert zmodel.geom.bmesh_describe(patch).faces == 16
+
+    let box = zmodel.geom.prim_cube(zmodel.geom.v3(0.5, 2.0, 0.5), math.Vec3.ZERO, 2)
+    zmodel.gen.op_warp(mut box, "twist", zmodel.geom.Axis.Y, 45.0, 1.0)?
+    zmodel.gen.op_lattice_ffd(mut box, [zmodel.geom.v3(0.1, 0.0, 0.0)], 1.0)
+    zmodel.gen.op_damage(mut box, 0.03, 4.0, 11)
+    zmodel.gen.op_field(mut box, "height", "displace", 0.04, 0.0, 1.0, .None, 3)?
+    assert zmodel.geom.bmesh_describe(box).faces > 10
+
+    let sk = zmodel.gen.build_sketch_extrude([zmodel.geom.v2(0.0, 0.0), zmodel.geom.v2(1.0, 0.0), zmodel.geom.v2(0.5, 0.8)], 0.25)?
+    assert zmodel.geom.bmesh_describe(sk).faces >= 5
+
+    let bolt = zmodel.gen.build_hardware("bolt", 0.05, 0.25)?
+    assert zmodel.geom.bmesh_describe(bolt).faces > 10
+
+    let tree = zmodel.gen.build_foliage("deciduous", 2.0, 2, 7)?
+    assert zmodel.geom.bmesh_describe(tree).faces > 20
+
+    let ground = zmodel.geom.prim_plane(4.0, 4.0, 2, 2, math.Vec3.ZERO)
+    let rock = zmodel.geom.prim_cube(zmodel.geom.v3(0.2, 0.2, 0.2), math.Vec3.ZERO, 1)
+    let scat = zmodel.gen.op_scatter(ground, rock, 6, 3, 0.2, true, 0.8, 1.2)?
+    assert zmodel.geom.bmesh_describe(scat).faces >= 6
+
+    let pan_box = zmodel.geom.prim_cube(math.Vec3.ONE, math.Vec3.ZERO, 1)
+    let fids = zmodel.geom.select_faces(pan_box, zmodel.geom.FaceQuery { facing: .Some("+Y") })?
+    zmodel.gen.op_panelize(mut pan_box, fids, 0.08, 0.02, 0.03, .Some("panel"), .Some("seam"))?
+    assert zmodel.geom.bmesh_describe(pan_box).faces > 6
+
+    let cable = zmodel.gen.build_route_cable([zmodel.geom.v3(0.0, 1.0, 0.0), zmodel.geom.v3(2.0, 1.0, 0.0)], 0.03, 0.2, 8, true)?
+    assert zmodel.geom.bmesh_describe(cable).faces > 20
+}
+
+test "phase3 character clothing assembly colliders impostor and pack" {
+    let body = zmodel.gen.build_anatomy("body", 1.7, 0.14)?
+    assert zmodel.geom.bmesh_describe(body).faces > 20
+
+    let cloth = zmodel.gen.build_garment_panel(0.8, 0.8, 6, 6, zmodel.geom.v3(0.0, 1.1, 0.0), 0.3)?
+    zmodel.gen.op_drape(mut cloth, body, 6, 0.02, 0.02, 0.15)
+    assert zmodel.geom.bmesh_describe(cloth).faces == 36
+
+    let hair = zmodel.gen.build_groom(
+        [[zmodel.geom.v3(0.0, 1.6, 0.0), zmodel.geom.v3(0.05, 1.4, -0.1), zmodel.geom.v3(0.08, 1.1, -0.15)]],
+        0.04,
+        2,
+        0.03,
+        1,
+    )?
+    assert zmodel.geom.bmesh_describe(hair).faces >= 4
+
+    let bead = zmodel.geom.prim_cube(zmodel.geom.v3(0.1, 0.1, 0.1), math.Vec3.ZERO, 1)
+    let arr = zmodel.gen.op_path_array(bead, [math.Vec3.ZERO, zmodel.geom.v3(1.0, 0.0, 0.0)], 4, true)?
+    assert zmodel.geom.bmesh_describe(arr).faces == 24
+
+    let mr = zmodel.gen.solve_mate_constraint("coaxial", zmodel.geom.v3(1.0, 0.0, 0.0), math.Vec3.Y, math.Vec3.ZERO, math.Vec3.X, 0.5)
+    assert mr.delta_pos.len() == 3
+
+    let pivot_box = zmodel.geom.prim_cube(math.Vec3.ONE, zmodel.geom.v3(0.0, 1.0, 0.0), 1)
+    let delta = zmodel.gen.op_set_pivot(mut pivot_box, "base_center")
+    assert std.f32.abs(delta.y - 0.5) < 0.01
+
+    let col = zmodel.gen.build_collider(body, "convex_hull")?
+    assert zmodel.geom.bmesh_describe(col).faces > 10
+
+    let (cards, imp_tex) = zmodel.gen.bake_impostor(body, 32, 2)?
+    assert zmodel.geom.bmesh_describe(cards).faces == 2
+    assert imp_tex.width == 32
+
+    let (packed, prep) = zmodel.gen.optimize_and_pack_mesh(body, 60, 2, 128)?
+    assert prep.final_tris <= prep.original_tris
+    assert zmodel.geom.bmesh_describe(packed).faces > 0
+}
+
+test "phase3 topology repair measure diff inspect history calibrate and brushes" {
+    let cube = zmodel.geom.prim_cube(math.Vec3.ONE, math.Vec3.ZERO, 1)
+    let sliced = zmodel.ops.op_slice(cube, math.Vec3.ZERO, zmodel.geom.v3(0.0, 1.0, 0.0), true)?
+    assert zmodel.geom.bmesh_describe(sliced).faces > 4
+
+    let sym = zmodel.ops.op_symmetrize(cube, zmodel.geom.Axis.X, true)?
+    assert zmodel.geom.bmesh_describe(sym).faces >= 6
+
+    let tri = zmodel.ops.op_triangulate(cube)?
+    assert zmodel.geom.bmesh_describe(tri).tris == 12
+    let quad = zmodel.ops.op_quadrangulate(tri, 10.0)?
+    assert zmodel.geom.bmesh_describe(quad).quads == 6
+
+    let open_cyl = zmodel.geom.prim_cylinder(0.5, 1.0, 8, 1, math.Vec3.ZERO, zmodel.geom.CapMode.Open)?
+    let capped = zmodel.ops.op_cap_hole(open_cyl)?
+    assert zmodel.geom.bmesh_describe(capped).boundary_edges == 0
+    let gfilled = zmodel.ops.op_grid_fill(open_cyl, 2)?
+    assert zmodel.geom.bmesh_describe(gfilled).boundary_edges == 0
+
+    let rep_m = zmodel.ops.op_repair(open_cyl, "all")?
+    assert zmodel.geom.bmesh_describe(rep_m).boundary_edges == 0
+
+    let vol = zmodel.ops.measure_mesh(cube, "volume", math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, .None)?
+    assert std.f32.abs(vol.value - 1.0) < 0.02
+    let area = zmodel.ops.measure_mesh(cube, "area", math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, .None)?
+    assert std.f32.abs(area.value - 6.0) < 0.05
+    let sym_m = zmodel.ops.measure_mesh(cube, "symmetry", math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, .None)?
+    assert sym_m.value < 0.01
+
+    let diff_rep = zmodel.ops.diff_meshes(cube, zmodel.geom.prim_cube(zmodel.geom.v3(1.2, 1.2, 1.2), math.Vec3.ZERO, 1))
+    assert diff_rep.max_deviation > 0.05
+
+    let insp = zmodel.ops.inspect_mesh(cube, "face", 0)?
+    assert insp.neighbors.len() == 4
+    assert std.f32.abs(insp.area_or_length - 1.0) < 0.02
+
+    let h = zmodel.ops.history_new()
+    let id1 = zmodel.ops.history_checkpoint(mut h, "init", "v1")
+    let id2 = zmodel.ops.history_checkpoint(mut h, "edit", "v2")
+    assert id1 == 1 && id2 == 2
+    assert zmodel.ops.history_undo(mut h) is .Some(s) && s == "v1"
+    assert zmodel.ops.history_redo(mut h) is .Some(s2) && s2 == "v2"
+    zmodel.ops.history_branch(mut h, "alt")
+    let id3 = zmodel.ops.history_checkpoint(mut h, "alt1", "v3")
+    assert id3 == 3
+    assert zmodel.ops.history_switch(mut h, id1) is .Some(s3) && s3 == "v1"
+
+    let brushes = zmodel.ops.list_brushes()
+    assert brushes.len() == 12
+    let br = zmodel.ops.find_brush("dry_bristle")?
+    let tip = zmodel.ops.build_brush_tip(br, 32, 1)
+    assert tip.width == 32
+    let prev = zmodel.ops.brush_preview(br, 32, 1)
+    assert prev.width == 128
+
+    let uv_cube = cube.clone()
+    let _ = zmodel.geom.uv_unwrap(mut uv_cube, zmodel.geom.UnwrapMethod.Box, 2, 64)?
+    let wear = zmodel.ops.build_smart_material_mask(uv_cube, "edge_wear", 32, 32, 1.0)
+    assert wear.width == 32
+    let uv_r = zmodel.ops.op_uv_op(mut uv_cube, "relax", 2, 64)?
+    assert uv_r.out_of_bounds_faces == 0
+
+    let cal = zmodel.ops.calibrate_camera([
+        zmodel.ops.Correspondence2D3D { world: [0.0, 0.0, 0.0], screen: [256.0, 256.0] },
+        zmodel.ops.Correspondence2D3D { world: [0.5, 0.0, 0.0], screen: [340.0, 256.0] },
+        zmodel.ops.Correspondence2D3D { world: [0.0, 0.5, 0.0], screen: [256.0, 172.0] },
+    ], 512, 512)?
+    assert cal.residual_px < 15.0
+}
+
+test "phase2 and phase3 declarative recipe e2e" {
+    let recipe = "{\"name\":\"FullPipeline\",\"steps\":[{\"op\":\"architecture\",\"name\":\"Tower\",\"width\":3.0,\"depth\":3.0,\"floors\":2,\"roof_style\":\"gable\"},{\"op\":\"hardware\",\"name\":\"Bolt\",\"kind\":\"bolt\",\"radius\":0.08,\"length\":0.3},{\"op\":\"add_modifier\",\"part\":\"Bolt\",\"kind\":\"bevel\",\"width\":0.01},{\"op\":\"rig_from_template\",\"template\":\"humanoid\",\"height\":1.75},{\"op\":\"auto_skin\",\"part\":\"Tower\"},{\"op\":\"socket\",\"name\":\"mount_top\",\"position\":[0.0,6.0,0.0]},{\"op\":\"collider\",\"source_part\":\"Tower\",\"kind\":\"box\"},{\"op\":\"smart_material\",\"part\":\"Tower\",\"kind\":\"dust\",\"width\":32,\"height\":32},{\"op\":\"generate_lods\",\"part\":\"Tower\",\"ratios\":[0.5]},{\"op\":\"checkpoint\",\"label\":\"done\"}]}"
+    let doc = build_recipe_json(recipe)?
+    assert doc.parts.len() == 4
+    assert doc.skeleton.bones.len() >= 15
+    assert doc.sockets.len() == 1
+    assert doc.history.revisions.len() == 1
+
+    let round = doc_from_json(doc_to_json(doc))?
+    assert round.skeleton.bones.len() == doc.skeleton.bones.len()
+    assert round.sockets.len() == 1
+    assert round.history.revisions.len() == 1
+
+    let glb = export_glb_bytes(round)?
+    assert glb.len() > 256
 }

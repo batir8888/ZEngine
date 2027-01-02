@@ -238,6 +238,70 @@ priv fn ensure_material_slot(mut doc: ModelDocument, idx: u64) {
     }
 }
 
+priv fn j_vec3_list(v: view std.json.Value, key: str) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    if v.get_view(key) is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(pt) && pt.len() >= 3 {
+                let x = (if pt.at_view(0) is .Some(a) { a.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                let y = (if pt.at_view(1) is .Some(a) { a.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                let z = (if pt.at_view(2) is .Some(a) { a.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                out.push(zmodel.geom.v3(x, y, z))
+            }
+        }
+    }
+    out
+}
+
+priv fn j_vec2_list(v: view std.json.Value, key: str) -> Vec<math.Vec2> {
+    let out: Vec<math.Vec2> = []
+    if v.get_view(key) is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(pt) && pt.len() >= 2 {
+                let x = (if pt.at_view(0) is .Some(a) { a.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                let y = (if pt.at_view(1) is .Some(a) { a.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                out.push(zmodel.geom.v2(x, y))
+            }
+        }
+    }
+    out
+}
+
+priv fn j_f32_list(v: view std.json.Value, key: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if v.get_view(key) is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(x) {
+                if x.as_f64() is .Some(n) { out.push(n.to_f32()) }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_modifier_spec(v: view std.json.Value) -> zmodel.geom.ModifierSpec {
+    let ao = j_vec3(v, "array_offset", zmodel.geom.v3(1.0, 0.0, 0.0))
+    zmodel.geom.ModifierSpec {
+        kind: j_str(v, "kind", "subdivision"),
+        levels: j_u32(v, "levels", 1),
+        axis: j_str(v, "axis", "x"),
+        merge_threshold: j_f32(v, "merge_threshold", 0.001),
+        thickness: j_f32(v, "thickness", 0.02),
+        offset: j_f32(v, "offset", 0.0),
+        width: j_f32(v, "width", 0.02),
+        count: j_u32(v, "count", 2),
+        array_offset: [ao.x, ao.y, ao.z],
+        ratio: j_f32(v, "ratio", 0.5),
+        auto_smooth_deg: j_f32(v, "auto_smooth_deg", 60.0),
+        strength: j_f32(v, "strength", 0.05),
+        frequency: j_f32(v, "frequency", 4.0),
+        seed: j_u32(v, "seed", 0),
+        iterations: j_u32(v, "iterations", 2),
+        factor: j_f32(v, "factor", 0.5),
+        enabled: j_bool(v, "enabled", true),
+    }
+}
+
 priv fn parse_paint_stroke(sv: view std.json.Value) -> zmodel.tex.PaintStroke {
     let st = zmodel.tex.PaintStroke {}
     st.radius = j_f32(sv, "radius", 0.08)
@@ -726,6 +790,788 @@ pub fn execute_step_value(mut doc: ModelDocument, step: view std.json.Value) fai
                 doc.materials[slot] = move mat
             }
         }
+        // ---------------------------------------------------------- Phase 2 operations
+        "boolean" => {
+            let pi = resolve_part_idx(doc, step)?
+            let target_name = j_str(step, "target_part", j_str(step, "other", ""))
+            let ti = doc_find_part(doc, target_name) ?? fail zmodel.geom.err_not_found("boolean target_part not found: $target_name")
+            let mode = zmodel.geom.parse_bool_op(j_str(step, "mode", "union"))?
+            let ma = doc_evaluated_part_mesh(doc, pi)?
+            let mb = doc_evaluated_part_mesh(doc, ti)?
+            let res = zmodel.geom.op_boolean(ma, mb, mode)?
+            doc.parts[pi].mesh = move res
+            doc.parts[pi].modifiers = []
+            doc.parts[pi].position = math.Vec3.ZERO
+            doc.parts[pi].rotation_deg = math.Vec3.ZERO
+            doc.parts[pi].scale = math.Vec3.ONE
+            if !j_bool(step, "keep_target", false) {
+                doc.parts[ti].visible = false
+                doc.parts[ti].role = "cutter"
+            }
+        }
+        "add_modifier" => {
+            let pi = resolve_part_idx(doc, step)?
+            let spec = parse_modifier_spec(step)
+            doc.parts[pi].modifiers.push(move spec)
+        }
+        "apply_modifiers" => {
+            let pi = resolve_part_idx(doc, step)?
+            let baked = zmodel.geom.evaluate_modifier_stack(doc.parts[pi].mesh, doc.parts[pi].modifiers)?
+            doc.parts[pi].mesh = move baked
+            doc.parts[pi].modifiers = []
+        }
+        "array" => {
+            let pi = resolve_part_idx(doc, step)?
+            let cnt = j_u32(step, "count", 3)
+            let off = j_vec3(step, "offset", zmodel.geom.v3(1.0, 0.0, 0.0))
+            let m = zmodel.geom.op_array(doc.parts[pi].mesh, cnt, [off.x, off.y, off.z])?
+            doc.parts[pi].mesh = move m
+        }
+        "weighted_normals" => {
+            let pi = resolve_part_idx(doc, step)?
+            let deg = j_f32(step, "auto_smooth_deg", doc.auto_smooth_deg)
+            let m = zmodel.geom.op_weighted_normals(doc.parts[pi].mesh, deg)
+            doc.parts[pi].mesh = move m
+        }
+        "displace" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = zmodel.geom.op_displace_noise(
+                doc.parts[pi].mesh,
+                j_f32(step, "strength", 0.05),
+                j_f32(step, "frequency", 4.0),
+                j_u32(step, "seed", 0),
+            )
+            doc.parts[pi].mesh = move m
+        }
+        "shrinkwrap" => {
+            let pi = resolve_part_idx(doc, step)?
+            let tn = j_str(step, "target_part", "")
+            let ti = doc_find_part(doc, tn) ?? fail zmodel.geom.err_not_found("shrinkwrap target_part not found: $tn")
+            let m = zmodel.geom.op_shrinkwrap(
+                doc.parts[pi].mesh,
+                doc_evaluated_part_mesh(doc, ti)?,
+                j_f32(step, "offset", 0.0),
+                j_f32(step, "blend", 1.0),
+            )
+            doc.parts[pi].mesh = move m
+        }
+        "sculpt" => {
+            let pi = resolve_part_idx(doc, step)?
+            let brush = zmodel.geom.parse_sculpt_brush(j_str(step, "brush", "draw"))?
+            let pts = j_vec3_list(step, "points")
+            let opts = zmodel.geom.SculptStrokeOpts {
+                brush: brush,
+                points: move pts,
+                delta: j_vec3(step, "delta", math.Vec3.ZERO),
+                radius: j_f32(step, "radius", 0.25),
+                strength: j_f32(step, "strength", 0.1),
+                falloff: zmodel.geom.parse_falloff(j_str(step, "falloff", "smooth")),
+                symmetry_x: j_bool(step, "symmetry_x", false),
+            }
+            let m = doc.parts[pi].mesh.clone()
+            let _ = zmodel.geom.op_sculpt(mut m, opts)
+            doc.parts[pi].mesh = move m
+        }
+        "volume" => {
+            let name = j_str(step, "name", "Volume_${doc.parts.len()}")
+            let prims: Vec<zmodel.geom.VolumePrimitive> = []
+            if step.get_view("primitives") is .Some(parr) {
+                for i in 0..parr.len() {
+                    if parr.at_view(i) is .Some(pv) {
+                        prims.push(zmodel.geom.VolumePrimitive {
+                            kind: j_str(pv, "kind", "ellipsoid"),
+                            center: j_vec3(pv, "center", math.Vec3.ZERO),
+                            end: j_vec3(pv, "end", math.Vec3.Y),
+                            radii: j_vec3(pv, "radii", zmodel.geom.v3(0.5, 0.5, 0.5)),
+                            radius_end: j_f32(pv, "radius_end", 0.25),
+                            subtract: j_bool(pv, "subtract", false),
+                        })
+                    }
+                }
+            }
+            let m = zmodel.geom.build_volume_mesh(prims, j_f32(step, "voxel_size", 0.12), j_f32(step, "smooth_k", 0.1))?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "voxel_remesh" => {
+            let pi = resolve_part_idx(doc, step)?
+            let opts = zmodel.geom.VoxelRemeshOpts {
+                voxel_size: j_f32(step, "voxel_size", 0.08),
+                smooth_iterations: j_u32(step, "smooth_iterations", 2),
+                project_to_source: j_bool(step, "project_to_source", true),
+                max_grid_res: j_u32(step, "max_grid_res", 48),
+            }
+            let m = zmodel.geom.op_voxel_remesh(doc.parts[pi].mesh, opts)?
+            doc.parts[pi].mesh = move m
+        }
+        "quad_remesh" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = zmodel.geom.op_quad_remesh(
+                doc.parts[pi].mesh,
+                j_u32(step, "target_faces", 256),
+                j_u32(step, "smooth_iters", 2),
+            )?
+            doc.parts[pi].mesh = move m
+        }
+        "decimate" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = zmodel.geom.op_decimate(doc.parts[pi].mesh, j_f32(step, "ratio", 0.5))?
+            doc.parts[pi].mesh = move m
+        }
+        "generate_lods" => {
+            let pi = resolve_part_idx(doc, step)?
+            let ratios = j_f32_list(step, "ratios")
+            let use_ratios: Vec<f32> = if ratios.is_empty() { [0.5f32, 0.25f32] } else { move ratios }
+            let prefix = j_str(step, "prefix", "${doc.parts[pi].name}_LOD")
+            let (lods, _) = zmodel.geom.generate_lods(doc_evaluated_part_mesh(doc, pi)?, use_ratios)?
+            for i in 0..lods.len() {
+                doc.parts.push(ModelPart {
+                    name: "${prefix}${i + 1}",
+                    role: "lod",
+                    visible: false,
+                    mesh: lods[i].clone(),
+                })
+            }
+        }
+        "transfer" => {
+            let pi = resolve_part_idx(doc, step)?
+            let sn = j_str(step, "source_part", "")
+            let si = doc_find_part(doc, sn) ?? fail zmodel.geom.err_not_found("transfer source_part not found: $sn")
+            let m = doc.parts[pi].mesh.clone()
+            zmodel.geom.op_transfer_attributes(
+                mut m,
+                doc_evaluated_part_mesh(doc, si)?,
+                j_bool(step, "uv", true),
+                j_bool(step, "weights", true),
+                j_f32(step, "max_dist", 1.0),
+            )
+            doc.parts[pi].mesh = move m
+        }
+        "architecture" => {
+            let name = j_str(step, "name", "Building_${doc.parts.len()}")
+            let spec = zmodel.geom.ArchSpec {
+                width: j_f32(step, "width", 6.0),
+                depth: j_f32(step, "depth", 4.0),
+                floors: j_u32(step, "floors", 1),
+                floor_height: j_f32(step, "floor_height", 3.0),
+                wall_thickness: j_f32(step, "wall_thickness", 0.25),
+                roof_style: j_str(step, "roof_style", "gable"),
+                roof_pitch_deg: j_f32(step, "roof_pitch_deg", 30.0),
+                roof_overhang: j_f32(step, "roof_overhang", 0.3),
+                add_stairs: j_bool(step, "add_stairs", false),
+            }
+            let m = zmodel.geom.build_architecture(spec)?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "trim_strip" => {
+            let name = j_str(step, "name", "Trim_${doc.parts.len()}")
+            let path = j_vec3_list(step, "path")
+            let m = zmodel.geom.build_trim_strip(
+                path,
+                j_f32(step, "width", 0.2),
+                j_f32(step, "v_min", 0.0),
+                j_f32(step, "v_max", 0.25),
+                j_f32(step, "tile_length", 1.0),
+                j_bool(step, "closed", false),
+            )?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "rig_from_template" => {
+            doc.skeleton = zmodel.rig.rig_from_template(
+                j_str(step, "template", "humanoid"),
+                j_f32(step, "height", 1.75),
+                j_f32(step, "length", 1.2),
+                j_str(step, "prefix", "bone"),
+                j_u32(step, "count", 4),
+            )?
+        }
+        "bone_chain" => {
+            let sk = doc.skeleton.clone()
+            zmodel.rig.add_bone_chain(
+                mut sk,
+                j_str(step, "prefix", "chain"),
+                j_opt_str(step, "parent"),
+                j_vec3(step, "start", math.Vec3.ZERO),
+                j_vec3(step, "end", zmodel.geom.v3(0.0, 1.0, 0.0)),
+                j_u32(step, "count", 3),
+            )
+            doc.skeleton = move sk
+        }
+        "auto_skin" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = doc.parts[pi].mesh.clone()
+            zmodel.rig.auto_skin(
+                mut m,
+                doc.skeleton,
+                j_f32(step, "falloff_power", 2.0),
+                j_u32(step, "smooth_iterations", 2),
+                j_u32(step, "max_influences", 4),
+            )?
+            doc.parts[pi].mesh = move m
+        }
+        "smooth_weights" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = doc.parts[pi].mesh.clone()
+            zmodel.rig.smooth_skin_weights(mut m, j_u32(step, "iterations", 2), j_f32(step, "factor", 0.5))
+            doc.parts[pi].mesh = move m
+        }
+        "motion_clip" => {
+            let cname = j_str(step, "name", "Clip_${doc.clips.len()}")
+            let keys: Vec<zmodel.rig.PoseKey> = []
+            if step.get_view("keys") is .Some(karr) {
+                for i in 0..karr.len() {
+                    if karr.at_view(i) is .Some(kv) {
+                        let t = j_f32(kv, "time", i.to_f32() * 0.5)
+                        let rots: Map<str, Vec<f32>> = Map.new()
+                        if kv.get_view("rotations_deg") is .Some(rmap) {
+                            for bi in 0..doc.skeleton.bones.len() {
+                                let bn = doc.skeleton.bones[bi].name
+                                if rmap.get_view(bn) is .Some(_) {
+                                    let rv = j_vec3(rmap, bn, math.Vec3.ZERO)
+                                    rots.insert(bn.clone(), [rv.x, rv.y, rv.z])
+                                }
+                            }
+                        }
+                        keys.push(zmodel.rig.PoseKey { time: t, rotations_deg: move rots })
+                    }
+                }
+            }
+            doc.clips.push(zmodel.rig.MotionClip { name: move cname, keys: move keys })
+        }
+        "pose" => {
+            let pi = resolve_part_idx(doc, step)?
+            let pose_map: Map<str, math.Vec3> = if j_opt_str(step, "clip") is .Some(cn) {
+                let sampled: Map<str, math.Vec3> = Map.new()
+                let t = j_f32(step, "time", 0.0)
+                for ci in 0..doc.clips.len() {
+                    if doc.clips[ci].name == cn {
+                        sampled = zmodel.rig.sample_clip(doc.clips[ci], t)
+                        break
+                    }
+                }
+                sampled
+            } else {
+                let pm: Map<str, math.Vec3> = Map.new()
+                if step.get_view("rotations_deg") is .Some(rmap) {
+                    for bi in 0..doc.skeleton.bones.len() {
+                        let bn = doc.skeleton.bones[bi].name
+                        if rmap.get_view(bn) is .Some(_) {
+                            pm.insert(bn.clone(), j_vec3(rmap, bn, math.Vec3.ZERO))
+                        }
+                    }
+                }
+                pm
+            }
+            let mw: Map<str, f32> = Map.new()
+            let posed = zmodel.rig.pose_mesh(doc.parts[pi].mesh, doc.skeleton, pose_map, mw)
+            doc.parts[pi].mesh = move posed
+        }
+        "two_bone_ik" => {
+            let r = j_vec3(step, "root", math.Vec3.ZERO)
+            let mid = j_vec3(step, "mid", zmodel.geom.v3(0.0, 0.5, 0.0))
+            let end_eff = j_vec3(step, "end", zmodel.geom.v3(0.0, 1.0, 0.0))
+            let target = j_vec3(step, "target", zmodel.geom.v3(0.4, 0.7, 0.0))
+            let pole = j_vec3(step, "pole", zmodel.geom.v3(0.0, 0.5, 1.0))
+            let (nm, ne) = zmodel.rig.solve_two_bone_ik(r, mid, end_eff, target, pole)
+            let prefix = j_str(step, "name", "ik")
+            doc.sockets.push(zmodel.gen.Socket { name: "${prefix}_mid", kind: "ik_joint", position: [nm.x, nm.y, nm.z] })
+            doc.sockets.push(zmodel.gen.Socket { name: "${prefix}_end", kind: "ik_end", position: [ne.x, ne.y, ne.z] })
+        }
+
+        // ---------------------------------------------------------- Phase 3 operations
+        "curve" => {
+            let cname = j_str(step, "name", "Curve_${doc.curves.len()}")
+            let pts_v3 = j_vec3_list(step, "points")
+            let pts_raw: Vec<Vec<f32>> = []
+            for i in 0..pts_v3.len() {
+                pts_raw.push([pts_v3[i].x, pts_v3[i].y, pts_v3[i].z])
+            }
+            doc.curves.push(zmodel.gen.Curve { name: move cname, points: move pts_raw, closed: j_bool(step, "closed", false) })
+        }
+        "curve_to_mesh" => {
+            let cname = j_str(step, "curve", "")
+            let found: Option<zmodel.gen.Curve> = .None
+            for i in 0..doc.curves.len() {
+                if doc.curves[i].name == cname { found = .Some(doc.curves[i].clone()); break }
+            }
+            let cur = found ?? fail zmodel.geom.err_not_found("curve not found: $cname")
+            let name = j_str(step, "name", "${cname}_mesh")
+            let m = zmodel.gen.curve_to_mesh(
+                cur,
+                j_f32(step, "radius", 0.05),
+                j_u32(step, "profile_segments", 10),
+                j_u32(step, "substeps", 4),
+                j_bool(step, "caps", true),
+            )?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "lathe" => {
+            let name = j_str(step, "name", "Lathe_${doc.parts.len()}")
+            let prof = j_vec2_list(step, "profile")
+            let m = zmodel.gen.op_lathe(prof, j_u32(step, "segments", 20), j_bool(step, "caps", true), j_bool(step, "closed", false))?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "loft" => {
+            let name = j_str(step, "name", "Loft_${doc.parts.len()}")
+            let secs: Vec<Vec<math.Vec3>> = []
+            if step.get_view("sections") is .Some(sarr) {
+                for i in 0..sarr.len() {
+                    if sarr.at_view(i) is .Some(sv) {
+                        let ring: Vec<math.Vec3> = []
+                        for j in 0..sv.len() {
+                            if sv.at_view(j) is .Some(pt) && pt.len() >= 3 {
+                                let x = (if pt.at_view(0) is .Some(a) { a.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                                let y = (if pt.at_view(1) is .Some(a) { a.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                                let z = (if pt.at_view(2) is .Some(a) { a.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                                ring.push(zmodel.geom.v3(x, y, z))
+                            }
+                        }
+                        secs.push(move ring)
+                    }
+                }
+            }
+            let m = zmodel.gen.op_loft(secs, j_bool(step, "closed", false), j_bool(step, "caps", true))?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "sweep" => {
+            let name = j_str(step, "name", "Sweep_${doc.parts.len()}")
+            let path = j_vec3_list(step, "path")
+            let prof = j_vec2_list(step, "profile")
+            let m = zmodel.gen.op_sweep(path, prof, j_bool(step, "closed", false), j_bool(step, "caps", true))?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "patch" => {
+            let name = j_str(step, "name", "Patch_${doc.parts.len()}")
+            let m = zmodel.gen.op_patch(
+                j_vec3(step, "c00", zmodel.geom.v3(-0.5, 0.0, -0.5)),
+                j_vec3(step, "c10", zmodel.geom.v3(0.5, 0.0, -0.5)),
+                j_vec3(step, "c11", zmodel.geom.v3(0.5, 0.0, 0.5)),
+                j_vec3(step, "c01", zmodel.geom.v3(-0.5, 0.0, 0.5)),
+                j_f32(step, "bulge", 0.2),
+                j_u32(step, "nu", 4),
+                j_u32(step, "nv", 4),
+            )?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "warp" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = doc.parts[pi].mesh.clone()
+            let axis = zmodel.geom.parse_axis(j_str(step, "axis", "y"))?
+            zmodel.gen.op_warp(mut m, j_str(step, "kind", "bend"), axis, j_f32(step, "amount", 0.5), j_f32(step, "frequency", 2.0))?
+            doc.parts[pi].mesh = move m
+        }
+        "lattice" => {
+            let pi = resolve_part_idx(doc, step)?
+            let offs = j_vec3_list(step, "corner_offsets")
+            let m = doc.parts[pi].mesh.clone()
+            zmodel.gen.op_lattice_ffd(mut m, offs, j_f32(step, "strength", 1.0))
+            doc.parts[pi].mesh = move m
+        }
+        "sketch" => {
+            let name = j_str(step, "name", "Sketch_${doc.parts.len()}")
+            let pts = j_vec2_list(step, "points")
+            let m = zmodel.gen.build_sketch_extrude(pts, j_f32(step, "depth", 0.2))?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "hardware" => {
+            let name = j_str(step, "name", "Hardware_${doc.parts.len()}")
+            let m = zmodel.gen.build_hardware(j_str(step, "kind", "bolt"), j_f32(step, "radius", 0.05), j_f32(step, "length", 0.2))?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "foliage" => {
+            let name = j_str(step, "name", "Foliage_${doc.parts.len()}")
+            let m = zmodel.gen.build_foliage(
+                j_str(step, "preset", "deciduous"),
+                j_f32(step, "trunk_height", 2.5),
+                j_u32(step, "branch_levels", 2),
+                j_u32(step, "seed", 42),
+            )?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "scatter" => {
+            let name = j_str(step, "name", "Scatter_${doc.parts.len()}")
+            let tn = j_str(step, "target_part", "")
+            let sn = j_str(step, "source_part", "")
+            let ti = doc_find_part(doc, tn) ?? fail zmodel.geom.err_not_found("scatter target_part not found: $tn")
+            let si = doc_find_part(doc, sn) ?? fail zmodel.geom.err_not_found("scatter source_part not found: $sn")
+            let m = zmodel.gen.op_scatter(
+                doc_evaluated_part_mesh(doc, ti)?,
+                doc_evaluated_part_mesh(doc, si)?,
+                j_u32(step, "count", 12),
+                j_u32(step, "seed", 1),
+                j_f32(step, "min_spacing", 0.1),
+                j_bool(step, "align_to_normal", true),
+                j_f32(step, "scale_min", 0.8),
+                j_f32(step, "scale_max", 1.2),
+            )?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "panelize" => {
+            let pi = resolve_part_idx(doc, step)?
+            let q = if step.get_view("faces") is .Some(fv) { parse_face_query(fv) } else { zmodel.geom.FaceQuery { all: true } }
+            let m = doc.parts[pi].mesh.clone()
+            let fids = zmodel.geom.select_faces(m, q)?
+            zmodel.gen.op_panelize(
+                mut m,
+                fids,
+                j_f32(step, "gap", 0.05),
+                j_f32(step, "groove_depth", 0.02),
+                j_f32(step, "frame_depth", 0.02),
+                j_opt_str(step, "panel_tag"),
+                j_opt_str(step, "seam_tag"),
+            )?
+            doc.parts[pi].mesh = move m
+        }
+        "route_cable" => {
+            let name = j_str(step, "name", "Cable_${doc.parts.len()}")
+            let wps = j_vec3_list(step, "waypoints")
+            let m = zmodel.gen.build_route_cable(
+                wps,
+                j_f32(step, "radius", 0.03),
+                j_f32(step, "sag", 0.15),
+                j_u32(step, "segments", 12),
+                j_bool(step, "brackets", true),
+            )?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "damage" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = doc.parts[pi].mesh.clone()
+            zmodel.gen.op_damage(mut m, j_f32(step, "strength", 0.04), j_f32(step, "frequency", 4.0), j_u32(step, "seed", 7))
+            doc.parts[pi].mesh = move m
+        }
+        "field" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = doc.parts[pi].mesh.clone()
+            zmodel.gen.op_field(
+                mut m,
+                j_str(step, "field_kind", "height"),
+                j_str(step, "action_kind", "displace"),
+                j_f32(step, "amount", 0.05),
+                j_f32(step, "min_val", 0.0),
+                j_f32(step, "max_val", 1.0),
+                j_opt_str(step, "tag"),
+                j_u32(step, "seed", 0),
+            )?
+            doc.parts[pi].mesh = move m
+        }
+        "geo_graph" => {
+            let name = j_str(step, "name", "GeoGraph_${doc.parts.len()}")
+            let out_node = j_str(step, "output_node", "out")
+            let nv = step.get_view("nodes") ?? fail zmodel.geom.err_invalid("geo_graph requires 'nodes' array")
+            let m = zmodel.gen.eval_geo_graph(nv, out_node)?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "anatomy" => {
+            let name = j_str(step, "name", "Anatomy_${doc.parts.len()}")
+            let m = zmodel.gen.build_anatomy(j_str(step, "kind", "body"), j_f32(step, "height", 1.75), j_f32(step, "voxel_size", 0.08))?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "garment" => {
+            let name = j_str(step, "name", "Garment_${doc.parts.len()}")
+            let m = zmodel.gen.build_garment_panel(
+                j_f32(step, "width", 0.8),
+                j_f32(step, "height", 0.9),
+                j_u32(step, "segs_x", 8),
+                j_u32(step, "segs_y", 8),
+                j_vec3(step, "center", zmodel.geom.v3(0.0, 1.0, 0.0)),
+                j_f32(step, "wrap_radius", 0.25),
+            )?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "drape" => {
+            let pi = resolve_part_idx(doc, step)?
+            let bn = j_str(step, "body_part", "")
+            let bi = doc_find_part(doc, bn) ?? fail zmodel.geom.err_not_found("drape body_part not found: $bn")
+            let cloth = doc.parts[pi].mesh.clone()
+            let body = doc_evaluated_part_mesh(doc, bi)?
+            zmodel.gen.op_drape(
+                mut cloth,
+                body,
+                j_u32(step, "iterations", 12),
+                j_f32(step, "gravity", 0.02),
+                j_f32(step, "clearance", 0.02),
+                j_f32(step, "pin_top_band", 0.15),
+            )
+            doc.parts[pi].mesh = move cloth
+        }
+        "groom" => {
+            let name = j_str(step, "name", "Groom_${doc.parts.len()}")
+            let guides: Vec<Vec<math.Vec3>> = []
+            if step.get_view("guides") is .Some(garr) {
+                for i in 0..garr.len() {
+                    if garr.at_view(i) is .Some(gv) {
+                        let pts: Vec<math.Vec3> = []
+                        for j in 0..gv.len() {
+                            if gv.at_view(j) is .Some(pt) && pt.len() >= 3 {
+                                let x = (if pt.at_view(0) is .Some(a) { a.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                                let y = (if pt.at_view(1) is .Some(a) { a.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                                let z = (if pt.at_view(2) is .Some(a) { a.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+                                pts.push(zmodel.geom.v3(x, y, z))
+                            }
+                        }
+                        guides.push(move pts)
+                    }
+                }
+            }
+            let m = zmodel.gen.build_groom(
+                guides,
+                j_f32(step, "ribbon_width", 0.04),
+                j_u32(step, "clumps_per_guide", 2),
+                j_f32(step, "clump_spread", 0.03),
+                j_u32(step, "seed", 1),
+            )?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "path_array" => {
+            let name = j_str(step, "name", "PathArray_${doc.parts.len()}")
+            let sn = j_str(step, "source_part", "")
+            let si = doc_find_part(doc, sn) ?? fail zmodel.geom.err_not_found("path_array source_part not found: $sn")
+            let path = j_vec3_list(step, "path")
+            let m = zmodel.gen.op_path_array(
+                doc_evaluated_part_mesh(doc, si)?,
+                path,
+                j_u32(step, "count", 5),
+                j_bool(step, "align", true),
+            )?
+            doc.parts.push(ModelPart { name: move name, mesh: move m })
+        }
+        "parameters" => {
+            if step.get_view("values") is .Some(vmap) {
+                let k_list = j_str(step, "keys", "")
+                if !k_list.is_empty() {
+                    let ks = k_list.split(",")
+                    for i in 0..ks.len() {
+                        let k = ks[i].trim()
+                        if !k.is_empty() && vmap.get_view(k) is .Some(xv) {
+                            if xv.as_f64() is .Some(n) { doc.parameters.insert(k.clone(), n.to_f32()) }
+                        }
+                    }
+                }
+            }
+            if j_opt_str(step, "key") is .Some(k) {
+                doc.parameters.insert(move k, j_f32(step, "value", 0.0))
+            }
+        }
+        "socket" => {
+            let p = j_vec3(step, "position", math.Vec3.ZERO)
+            let r = j_vec3(step, "rotation_deg", math.Vec3.ZERO)
+            doc.sockets.push(zmodel.gen.Socket {
+                name: j_str(step, "name", "socket_${doc.sockets.len()}"),
+                kind: j_str(step, "kind", "attach"),
+                parent_part: j_opt_str(step, "parent_part"),
+                position: [p.x, p.y, p.z],
+                rotation_deg: [r.x, r.y, r.z],
+            })
+        }
+        "mate" => {
+            let cn = j_str(step, "child_part", "")
+            let ci = doc_find_part(doc, cn) ?? fail zmodel.geom.err_not_found("mate child_part not found: $cn")
+            let mr = zmodel.gen.solve_mate_constraint(
+                j_str(step, "mode", "coaxial"),
+                j_vec3(step, "parent_pos", math.Vec3.ZERO),
+                j_vec3(step, "parent_axis", zmodel.geom.v3(0.0, 1.0, 0.0)),
+                j_vec3(step, "child_pos", math.Vec3.ZERO),
+                j_vec3(step, "child_axis", zmodel.geom.v3(0.0, 1.0, 0.0)),
+                j_f32(step, "offset", 0.0),
+            )
+            doc.parts[ci].position = doc.parts[ci].position.add(zmodel.geom.v3(mr.delta_pos[0], mr.delta_pos[1], mr.delta_pos[2]))
+            doc.parts[ci].rotation_deg = doc.parts[ci].rotation_deg.add(zmodel.geom.v3(mr.delta_rot_deg[0], mr.delta_rot_deg[1], mr.delta_rot_deg[2]))
+        }
+        "set_pivot" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = doc.parts[pi].mesh.clone()
+            let delta = zmodel.gen.op_set_pivot(mut m, j_str(step, "mode", "base_center"))
+            doc.parts[pi].mesh = move m
+            if j_bool(step, "keep_world_pos", false) {
+                doc.parts[pi].position = doc.parts[pi].position.add(delta)
+            }
+        }
+        "collider" => {
+            let sn = j_str(step, "source_part", "")
+            let si = if sn.is_empty() { resolve_part_idx(doc, step)? } else {
+                doc_find_part(doc, sn) ?? fail zmodel.geom.err_not_found("collider source_part not found: $sn")
+            }
+            let name = j_str(step, "name", "${doc.parts[si].name}_collider")
+            let col = zmodel.gen.build_collider(doc_evaluated_part_mesh(doc, si)?, j_str(step, "kind", "convex_hull"))?
+            doc.parts.push(ModelPart { name: move name, role: "collider", visible: false, mesh: move col })
+        }
+        "impostor" => {
+            let sn = j_str(step, "source_part", "")
+            let si = if sn.is_empty() { resolve_part_idx(doc, step)? } else {
+                doc_find_part(doc, sn) ?? fail zmodel.geom.err_not_found("impostor source_part not found: $sn")
+            }
+            let name = j_str(step, "name", "${doc.parts[si].name}_impostor")
+            let (cards, tex) = zmodel.gen.bake_impostor(
+                doc_evaluated_part_mesh(doc, si)?,
+                j_u32(step, "resolution", 128),
+                j_u32(step, "planes", 2),
+            )?
+            let tid = doc_add_texture_rgba(mut doc, "${name}_albedo", tex)?
+            let mat_slot = doc.materials.len().to_u16()
+            doc.materials.push(ModelMaterial {
+                name: "${name}_mat",
+                alpha_mode: zmodel.tex.AlphaMode.Mask,
+                double_sided: true,
+                albedo_texture: .Some(tid),
+            })
+            let all_f = zmodel.geom.select_faces(cards, zmodel.geom.FaceQuery { all: true })?
+            zmodel.geom.op_assign_material(mut cards, all_f, mat_slot)
+            doc.parts.push(ModelPart { name: move name, role: "impostor", visible: false, mesh: move cards })
+        }
+        "optimize" | "pack_asset" => {
+            let pi = resolve_part_idx(doc, step)?
+            let (packed, _) = zmodel.gen.optimize_and_pack_mesh(
+                doc_evaluated_part_mesh(doc, pi)?,
+                j_u32(step, "max_tris", 2000).to_u64(),
+                j_u32(step, "uv_margin", 4),
+                j_u32(step, "uv_size", 512),
+            )?
+            doc.parts[pi].mesh = move packed
+            doc.parts[pi].modifiers = []
+        }
+        "slice" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = zmodel.ops.op_slice(
+                doc.parts[pi].mesh,
+                j_vec3(step, "point", math.Vec3.ZERO),
+                j_vec3(step, "normal", zmodel.geom.v3(0.0, 1.0, 0.0)),
+                j_bool(step, "cap", true),
+            )?
+            doc.parts[pi].mesh = move m
+        }
+        "halve" => {
+            let pi = resolve_part_idx(doc, step)?
+            let axis = zmodel.geom.parse_axis(j_str(step, "axis", "x"))?
+            let m = zmodel.ops.op_halve(doc.parts[pi].mesh, axis, j_bool(step, "keep_positive", true), j_bool(step, "cap", false))?
+            doc.parts[pi].mesh = move m
+        }
+        "bridge_faces" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = zmodel.ops.op_bridge_faces(doc.parts[pi].mesh, j_u32(step, "f0", 0), j_u32(step, "f1", 1))?
+            doc.parts[pi].mesh = move m
+        }
+        "cap_hole" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = zmodel.ops.op_cap_hole(doc.parts[pi].mesh)?
+            doc.parts[pi].mesh = move m
+        }
+        "grid_fill" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = zmodel.ops.op_grid_fill(doc.parts[pi].mesh, j_u32(step, "rings", 2))?
+            doc.parts[pi].mesh = move m
+        }
+        "triangulate" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = zmodel.ops.op_triangulate(doc.parts[pi].mesh)?
+            doc.parts[pi].mesh = move m
+        }
+        "quadrangulate" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = zmodel.ops.op_quadrangulate(doc.parts[pi].mesh, j_f32(step, "max_angle_deg", 15.0))?
+            doc.parts[pi].mesh = move m
+        }
+        "spin" => {
+            let pi = resolve_part_idx(doc, step)?
+            let q = if step.get_view("faces") is .Some(fv) { parse_face_query(fv) } else { zmodel.geom.FaceQuery { all: true } }
+            let axis = zmodel.geom.parse_axis(j_str(step, "axis", "y"))?
+            let m = zmodel.ops.op_spin(
+                doc.parts[pi].mesh,
+                q,
+                axis,
+                j_vec3(step, "center", math.Vec3.ZERO),
+                j_f32(step, "angle_deg", 90.0),
+                j_u32(step, "steps", 6),
+            )?
+            doc.parts[pi].mesh = move m
+        }
+        "symmetrize" => {
+            let pi = resolve_part_idx(doc, step)?
+            let axis = zmodel.geom.parse_axis(j_str(step, "axis", "x"))?
+            let m = zmodel.ops.op_symmetrize(doc.parts[pi].mesh, axis, j_bool(step, "positive_to_negative", true))?
+            doc.parts[pi].mesh = move m
+        }
+        "repair" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = zmodel.ops.op_repair(doc.parts[pi].mesh, j_str(step, "mode", "all"))?
+            doc.parts[pi].mesh = move m
+        }
+        "fit_reference" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = doc.parts[pi].mesh.clone()
+            zmodel.ops.op_fit_reference(
+                mut m,
+                j_vec3_list(step, "anchors"),
+                j_vec3_list(step, "targets"),
+                j_f32(step, "radius", 0.5),
+                j_f32(step, "strength", 1.0),
+            )
+            doc.parts[pi].mesh = move m
+        }
+        "contour_drag" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = doc.parts[pi].mesh.clone()
+            zmodel.ops.op_contour_drag(
+                mut m,
+                j_vec3(step, "anchor", math.Vec3.ZERO),
+                j_vec3(step, "delta", zmodel.geom.v3(0.1, 0.0, 0.0)),
+                j_f32(step, "radius", 0.4),
+            )
+            doc.parts[pi].mesh = move m
+        }
+        "project_paint" => {
+            let pi = resolve_part_idx(doc, step)?
+            let slot = j_u32(step, "material", 0).to_u64()
+            ensure_material_slot(mut doc, slot)
+            let size = j_u32(step, "size", 256)
+            let mat = doc.materials[slot].clone()
+            let tex = if mat.albedo_texture is .Some(tid) && tid.to_u64() < doc.textures.len() {
+                zmodel.tex.tex_decode_png(doc.textures[tid.to_u64()].png_bytes.view_of())?
+            } else {
+                zmodel.tex.tex_solid(size, size, 180, 180, 180, 255)
+            }
+            let c4 = j_rgba4(step, "color", [0.9, 0.2, 0.2, 1.0])
+            let rgba = [zmodel.tex.f32_to_u8(c4[0]), zmodel.tex.f32_to_u8(c4[1]), zmodel.tex.f32_to_u8(c4[2]), zmodel.tex.f32_to_u8(c4[3])]
+            zmodel.ops.op_project_paint(
+                doc_evaluated_part_mesh(doc, pi)?,
+                mut tex,
+                j_vec3(step, "view_dir", zmodel.geom.v3(0.0, 0.0, 1.0)),
+                rgba,
+                j_f32(step, "opacity", 0.85),
+            )
+            let tid = doc_add_texture_rgba(mut doc, "projected_paint", tex)?
+            mat.albedo_texture = .Some(tid)
+            mat.base_color = [1.0, 1.0, 1.0, 1.0]
+            doc.materials[slot] = move mat
+        }
+        "smart_material" => {
+            let pi = resolve_part_idx(doc, step)?
+            let slot = j_u32(step, "material", 0).to_u64()
+            ensure_material_slot(mut doc, slot)
+            let kind = j_str(step, "kind", "edge_wear")
+            let mask = zmodel.ops.build_smart_material_mask(
+                doc_evaluated_part_mesh(doc, pi)?,
+                kind,
+                j_u32(step, "width", 256),
+                j_u32(step, "height", 256),
+                j_f32(step, "strength", 1.0),
+            )
+            let tid = doc_add_texture_rgba(mut doc, "smart_$kind", mask)?
+            let mat = doc.materials[slot].clone()
+            mat.occlusion_texture = .Some(tid)
+            doc.materials[slot] = move mat
+        }
+        "uv_op" => {
+            let pi = resolve_part_idx(doc, step)?
+            let m = doc.parts[pi].mesh.clone()
+            let _ = zmodel.ops.op_uv_op(mut m, j_str(step, "mode", "relax"), j_u32(step, "margin_px", 4), j_u32(step, "atlas_size", 512))?
+            doc.parts[pi].mesh = move m
+        }
+        "checkpoint" => {
+            let snap = doc_to_json(doc)
+            let h = doc.history.clone()
+            let _ = zmodel.ops.history_checkpoint(mut h, j_str(step, "label", "checkpoint"), snap)
+            doc.history = move h
+        }
         _ => fail zmodel.geom.err_invalid("unsupported recipe op: $op"),
     }
 }
@@ -810,5 +1656,5 @@ pub fn build_recipe_json(recipe_json: str) -> ModelDocument fails { zmodel.geom.
 }
 
 pub fn recipe_schema_json() -> str {
-    "{\"schema_version\":1,\"generator\":\"zmodel-blood\",\"ops\":[\"new_part\",\"transform\",\"tag_faces\",\"extrude\",\"inset\",\"bevel\",\"subdivide\",\"mirror\",\"solidify\",\"smooth\",\"merge_by_distance\",\"flip_normals\",\"assign_material\",\"set_material\",\"uv_unwrap\",\"auto_seams\",\"proc_tex\",\"photo_normal\",\"project_tex\",\"material_stack\",\"bake\",\"paint\"],\"primitives\":[\"cube\",\"quadsphere\",\"uv_sphere\",\"cylinder\",\"cone\",\"torus\",\"plane\"],\"patterns\":[\"gradient\",\"cellular\",\"fbm_noise\",\"wood\",\"fabric\",\"brick\",\"stone\"],\"bake_maps\":[\"normal\",\"object_normal\",\"ambient_occlusion\",\"curvature\",\"height\",\"thickness\",\"material_id\"]}"
+    "{\"schema_version\":3,\"generator\":\"zmodel-blood\",\"ops\":[\"new_part\",\"transform\",\"tag_faces\",\"extrude\",\"inset\",\"bevel\",\"subdivide\",\"mirror\",\"solidify\",\"smooth\",\"merge_by_distance\",\"flip_normals\",\"assign_material\",\"set_material\",\"uv_unwrap\",\"auto_seams\",\"proc_tex\",\"photo_normal\",\"project_tex\",\"material_stack\",\"bake\",\"paint\",\"boolean\",\"add_modifier\",\"apply_modifiers\",\"array\",\"weighted_normals\",\"displace\",\"shrinkwrap\",\"sculpt\",\"volume\",\"voxel_remesh\",\"quad_remesh\",\"decimate\",\"generate_lods\",\"transfer\",\"architecture\",\"trim_strip\",\"rig_from_template\",\"bone_chain\",\"auto_skin\",\"smooth_weights\",\"motion_clip\",\"pose\",\"two_bone_ik\",\"curve\",\"curve_to_mesh\",\"lathe\",\"loft\",\"sweep\",\"patch\",\"warp\",\"lattice\",\"sketch\",\"hardware\",\"foliage\",\"scatter\",\"panelize\",\"route_cable\",\"damage\",\"field\",\"geo_graph\",\"anatomy\",\"garment\",\"drape\",\"groom\",\"path_array\",\"parameters\",\"socket\",\"mate\",\"set_pivot\",\"collider\",\"impostor\",\"optimize\",\"pack_asset\",\"slice\",\"halve\",\"bridge_faces\",\"cap_hole\",\"grid_fill\",\"triangulate\",\"quadrangulate\",\"spin\",\"symmetrize\",\"repair\",\"fit_reference\",\"contour_drag\",\"project_paint\",\"smart_material\",\"uv_op\",\"checkpoint\"],\"primitives\":[\"cube\",\"quadsphere\",\"uv_sphere\",\"cylinder\",\"cone\",\"torus\",\"plane\"],\"patterns\":[\"gradient\",\"cellular\",\"fbm_noise\",\"wood\",\"fabric\",\"brick\",\"stone\"],\"bake_maps\":[\"normal\",\"object_normal\",\"ambient_occlusion\",\"curvature\",\"height\",\"thickness\",\"material_id\"]}"
 }

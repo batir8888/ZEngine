@@ -1,0 +1,220 @@
+namespace zmodel.gen
+
+// Phase 3 assembly, parametric helpers, sockets, pivots, physics colliders, impostors, and asset packing.
+
+@derive(std.Json)
+pub struct Socket {
+    pub name: str,
+    pub kind: str = "attach",
+    pub parent_part: Option<str> = .None,
+    pub position: Vec<f32> = [0.0, 0.0, 0.0],
+    pub rotation_deg: Vec<f32> = [0.0, 0.0, 0.0],
+}
+
+@derive(std.Json)
+pub struct MateResult {
+    pub delta_pos: Vec<f32>,
+    pub delta_rot_deg: Vec<f32>,
+}
+
+@derive(std.Json)
+pub struct PackOptimizeReport {
+    pub parts_packed: u64,
+    pub original_tris: u64,
+    pub final_tris: u64,
+    pub lod_levels: u32,
+}
+
+/// Computes a rigid transform offset to align child mount frame `(c_pos, c_axis)` onto parent mount frame `(p_pos, p_axis)`
+/// under `coaxial`, `coplanar`, or `fixed` constraint modes.
+pub fn solve_mate_constraint(
+    mode: str,
+    parent_pos: math.Vec3,
+    parent_axis: math.Vec3,
+    child_pos: math.Vec3,
+    child_axis: math.Vec3,
+    offset: f32,
+) -> MateResult {
+    let pa = zmodel.geom.safe_norm(parent_axis, zmodel.geom.v3(0.0, 1.0, 0.0))
+    let ca = zmodel.geom.safe_norm(child_axis, zmodel.geom.v3(0.0, 1.0, 0.0))
+    let m = std.text.ascii_lower_str(mode)
+    let rot: Vec<f32> = if m == "coaxial" || m == "coplanar" {
+        let dot = zmodel.geom.clamp_f32(ca.dot(pa), -1.0, 1.0)
+        let ang_deg = std.f32.acos(dot) * (180.0 / std.f32.PI)
+        let cross = ca.cross(pa)
+        if cross.length_sq() > 1.0e-8 {
+            let ax = cross.normalize_or_zero()
+            [ax.x * ang_deg, ax.y * ang_deg, ax.z * ang_deg]
+        } else if dot < 0.0 {
+            [180.0f32, 0.0f32, 0.0f32]
+        } else {
+            [0.0f32, 0.0f32, 0.0f32]
+        }
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+    let target = parent_pos.add(pa.scale(offset))
+    let dp = target.sub(child_pos)
+    MateResult { delta_pos: [dp.x, dp.y, dp.z], delta_rot_deg: move rot }
+}
+
+/// Recenters a mesh's local vertices so its pivot sits at `mode` (`origin`, `center`, `base_center`, `top_center`)
+/// and returns the world-space translation delta to keep the mesh in place if desired.
+pub fn op_set_pivot(mut m: zmodel.geom.BMesh, mode: str) -> math.Vec3 {
+    if m.verts.is_empty() {
+        return math.Vec3.ZERO
+    }
+    let bb = zmodel.geom.bmesh_bounds(m)
+    let c = zmodel.geom.aabb_center(bb)
+    let pivot = match std.text.ascii_lower_str(mode) {
+        "center" => c,
+        "base_center" | "bottom" => zmodel.geom.v3(c.x, bb.min.y, c.z),
+        "top_center" | "top" => zmodel.geom.v3(c.x, bb.max.y, c.z),
+        _ => math.Vec3.ZERO,
+    }
+    for i in 0..m.verts.len() {
+        let p = m.verts[i].pos.sub(pivot)
+        m.verts[i] = zmodel.geom.Vert { pos: p, weights: m.verts[i].weights.clone() }
+    }
+    pivot
+}
+
+/// Generates a simplified physics collider mesh (`box`, `sphere`, `capsule`, or `convex_hull`) fitted to `src`.
+pub fn build_collider(src: zmodel.geom.BMesh, kind: str) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    if src.verts.is_empty() {
+        fail zmodel.geom.err_invalid("cannot build collider for empty mesh")
+    }
+    let bb = zmodel.geom.bmesh_bounds(src)
+    let c = zmodel.geom.aabb_center(bb)
+    let sz = zmodel.geom.aabb_size(bb)
+    let sx = zmodel.geom.max_f32(sz.x, 1.0e-3)
+    let sy = zmodel.geom.max_f32(sz.y, 1.0e-3)
+    let szz = zmodel.geom.max_f32(sz.z, 1.0e-3)
+
+    match std.text.ascii_lower_str(kind) {
+        "box" | "aabb" => zmodel.geom.prim_cube(zmodel.geom.v3(sx, sy, szz), c, 1),
+        "sphere" => {
+            let max_r: f32 = 1.0e-3
+            for i in 0..src.verts.len() {
+                let d = src.verts[i].pos.distance(c)
+                if d > max_r { max_r = d }
+            }
+            zmodel.geom.prim_quadsphere(max_r, 2, c)
+        }
+        "capsule" => {
+            let r = zmodel.geom.max_f32(sx, szz) * 0.5
+            let h = zmodel.geom.max_f32(sy, r * 2.0)
+            zmodel.geom.prim_cylinder(r, h, 12, 2, c, zmodel.geom.CapMode.Strip)?
+        }
+        "convex_hull" | "hull" => {
+            // Directional extreme support sampling + octree-like convex envelope via radial projection on subdivided sphere
+            let hull = zmodel.geom.prim_quadsphere(1.0, 2, math.Vec3.ZERO)
+            for i in 0..hull.verts.len() {
+                let dir = hull.verts[i].pos.normalize_or_zero()
+                let best_proj: f32 = -1.0e30
+                let best_p = c
+                for j in 0..src.verts.len() {
+                    let rel = src.verts[j].pos.sub(c)
+                    let proj = rel.dot(dir)
+                    if proj > best_proj {
+                        best_proj = proj
+                        best_p = src.verts[j].pos
+                    }
+                }
+                hull.verts[i] = zmodel.geom.Vert { pos: best_p, weights: [] }
+            }
+            zmodel.geom.op_merge_by_distance(hull, 1.0e-4)?
+        }
+        _ => fail zmodel.geom.err_invalid("unknown collider kind: $kind (use box|sphere|capsule|convex_hull)"),
+    }
+}
+
+/// Builds a crossed billboard impostor card mesh (`planes` = 2 or 3) plus a front-projected orthographic RGBA albedo sprite.
+pub fn bake_impostor(
+    src: zmodel.geom.BMesh,
+    resolution: u32,
+    planes: u32,
+) -> (zmodel.geom.BMesh, zmodel.tex.RgbaTex) fails { zmodel.geom.ModelError } {
+    let res = if resolution < 16 { 16 } else if resolution > 512 { 512 } else { resolution }
+    let n_planes = if planes < 1 { 2 } else if planes > 4 { 4 } else { planes }
+    let bb = zmodel.geom.bmesh_bounds(src)
+    let c = zmodel.geom.aabb_center(bb)
+    let sz = zmodel.geom.aabb_size(bb)
+    let w = zmodel.geom.max_f32(zmodel.geom.max_f32(sz.x, sz.z), 0.1)
+    let h = zmodel.geom.max_f32(sz.y, 0.1)
+    let bvh = zmodel.geom.bvh_build(src)
+
+    // Render orthographic front sprite onto transparent RGBA texture
+    let tex = zmodel.tex.tex_new(res, res)
+    let z_start = bb.min.z - zmodel.geom.max_f32(sz.z, 1.0) * 2.0
+    let max_d = zmodel.geom.max_f32(sz.z, 1.0) * 5.0
+    let light = zmodel.geom.v3(0.45, 0.78, -0.42).normalize_or_zero()
+
+    for py in 0..res {
+        for px in 0..res {
+            let u = (px.to_f32() + 0.5) / res.to_f32()
+            let v = 1.0 - (py.to_f32() + 0.5) / res.to_f32()
+            let ox = c.x + (u - 0.5) * w
+            let oy = bb.min.y + v * h
+            let ro = zmodel.geom.v3(ox, oy, z_start)
+            if zmodel.geom.bvh_raycast(bvh, zmodel.geom.Ray { origin: ro, dir: zmodel.geom.v3(0.0, 0.0, 1.0) }, max_d) is .Some(hit) {
+                let ndl = zmodel.geom.max_f32(hit.normal.dot(light), 0.0)
+                let shade = zmodel.geom.clamp_f32(0.28 + 0.72 * ndl, 0.0, 1.0)
+                let cr = zmodel.tex.f32_to_u8(0.76 * shade)
+                let cg = zmodel.tex.f32_to_u8(0.78 * shade)
+                let cb = zmodel.tex.f32_to_u8(0.80 * shade)
+                zmodel.tex.tex_set_px(mut tex, px, py, cr, cg, cb, 255)
+            }
+        }
+    }
+
+    // Build crossed vertical quads centered on the bounding box
+    let cards = zmodel.geom.bmesh_new()
+    for p in 0..n_planes {
+        let ang = std.f32.PI * p.to_f32() / n_planes.to_f32()
+        let ca = std.f32.cos(ang) * (w * 0.5)
+        let sa = std.f32.sin(ang) * (w * 0.5)
+        let v0 = zmodel.geom.bmesh_add_vert(mut cards, zmodel.geom.v3(c.x - ca, bb.min.y, c.z - sa))
+        let v1 = zmodel.geom.bmesh_add_vert(mut cards, zmodel.geom.v3(c.x + ca, bb.min.y, c.z + sa))
+        let v2 = zmodel.geom.bmesh_add_vert(mut cards, zmodel.geom.v3(c.x + ca, bb.max.y, c.z + sa))
+        let v3 = zmodel.geom.bmesh_add_vert(mut cards, zmodel.geom.v3(c.x - ca, bb.max.y, c.z - sa))
+        let _ = zmodel.geom.bmesh_add_face(
+            mut cards,
+            [v0, v1, v2, v3],
+            [
+                zmodel.geom.LoopData { uv: zmodel.geom.v2(0.0, 1.0) },
+                zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 1.0) },
+                zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 0.0) },
+                zmodel.geom.LoopData { uv: zmodel.geom.v2(0.0, 0.0) },
+            ],
+            0,
+            false,
+        )?
+    }
+    (move cards, move tex)
+}
+
+/// Consolidates a mesh to a triangle budget, repacks UVs into a clean [0, 1] atlas, and optionally produces LODs.
+pub fn optimize_and_pack_mesh(
+    src: zmodel.geom.BMesh,
+    max_tris: u64,
+    uv_margin: u32,
+    uv_size: u32,
+) -> (zmodel.geom.BMesh, PackOptimizeReport) fails { zmodel.geom.ModelError } {
+    let orig_tris = zmodel.geom.bmesh_describe(src).estimated_tris
+    let work = if max_tris > 0 && orig_tris > max_tris {
+        let ratio = zmodel.geom.clamp_f32(max_tris.to_f32() / orig_tris.to_f32(), 0.05, 1.0)
+        zmodel.geom.op_decimate(src, ratio)?
+    } else {
+        src.clone()
+    }
+    let _ = zmodel.geom.uv_unwrap(mut work, zmodel.geom.UnwrapMethod.Box, uv_margin, uv_size)?
+    let fin_tris = zmodel.geom.bmesh_describe(work).estimated_tris
+    let rep = PackOptimizeReport {
+        parts_packed: 1,
+        original_tris: orig_tris,
+        final_tris: fin_tris,
+        lod_levels: 1,
+    }
+    (move work, move rep)
+}

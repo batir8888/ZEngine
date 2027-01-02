@@ -1,0 +1,491 @@
+namespace zmodel.gen
+
+@derive(std.Json)
+pub struct Curve {
+    pub name: str,
+    pub points: Vec<Vec<f32>> = [],
+    pub closed: bool = false,
+}
+
+pub fn curve_points_v3(c: Curve) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for i in 0..c.points.len() {
+        let p = c.points[i]
+        if p.len() >= 3 {
+            out.push(zmodel.geom.v3(p[0], p[1], p[2]))
+        }
+    }
+    out
+}
+
+/// Evaluates Catmull-Rom smooth interpolation along polyline control points into `substeps` per segment.
+pub fn resample_curve(pts: Vec<math.Vec3>, substeps: u32, closed: bool) -> Vec<math.Vec3> {
+    let n = pts.len()
+    if n < 2 || substeps <= 1 {
+        return pts.clone()
+    }
+    let out: Vec<math.Vec3> = []
+    let segs = if closed { n } else { n - 1 }
+    for i in 0..segs {
+        let p0 = if closed { pts[(i + n - 1) % n] } else if i == 0 { pts[0] } else { pts[i - 1] }
+        let p1 = pts[i]
+        let p2 = pts[(i + 1) % n]
+        let p3 = if closed { pts[(i + 2) % n] } else if i + 2 < n { pts[i + 2] } else { pts[n - 1] }
+        for s in 0..substeps {
+            let t = s.to_f32() / substeps.to_f32()
+            out.push(catmull_rom(p0, p1, p2, p3, t))
+        }
+    }
+    if !closed {
+        out.push(pts[n - 1])
+    }
+    out
+}
+
+priv fn catmull_rom(p0: math.Vec3, p1: math.Vec3, p2: math.Vec3, p3: math.Vec3, t: f32) -> math.Vec3 {
+    let t2 = t * t
+    let t3 = t2 * t
+    let a = p1.scale(2.0)
+    let b = p2.sub(p0).scale(t)
+    let c = p0.scale(2.0).sub(p1.scale(5.0)).add(p2.scale(4.0)).sub(p3).scale(t2)
+    let d = p0.neg().add(p1.scale(3.0)).sub(p2.scale(3.0)).add(p3).scale(t3)
+    a.add(b).add(c).add(d).scale(0.5)
+}
+
+/// Sweeps a circular or custom 2D profile along a 3D path using parallel-transport frames.
+pub fn op_sweep(
+    path: Vec<math.Vec3>,
+    profile_2d: Vec<math.Vec2>,
+    closed_path: bool,
+    caps: bool,
+) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    if path.len() < 2 || profile_2d.len() < 3 {
+        fail zmodel.geom.err_invalid("sweep requires >= 2 path points and >= 3 profile points")
+    }
+    let m = zmodel.geom.bmesh_new()
+    let np = path.len()
+    let nr = profile_2d.len()
+
+    let t0 = path[1].sub(path[0]).normalize_or_zero()
+    let init_t = if t0.length_sq() < 1.0e-8 { math.Vec3.Y } else { t0 }
+    let (cur_n, cur_b) = zmodel.geom.ortho_basis(init_t)
+
+    let rings: Vec<Vec<u32>> = []
+    for i in 0..np {
+        let tang = if i == 0 {
+            path[1].sub(path[0]).normalize_or_zero()
+        } else if i + 1 == np {
+            path[i].sub(path[i - 1]).normalize_or_zero()
+        } else {
+            let d = path[i + 1].sub(path[i - 1]).normalize_or_zero()
+            if d.length_sq() < 1.0e-8 { path[i].sub(path[i - 1]).normalize_or_zero() } else { d }
+        }
+        let t_dir = if tang.length_sq() < 1.0e-8 { init_t } else { tang }
+        // Parallel transport frame update
+        let proj = cur_n.sub(t_dir.scale(cur_n.dot(t_dir))).normalize_or_zero()
+        if proj.length_sq() > 1.0e-6 {
+            cur_n = proj
+            cur_b = t_dir.cross(cur_n).normalize_or_zero()
+        } else {
+            let (nn, nb) = zmodel.geom.ortho_basis(t_dir)
+            cur_n = nn
+            cur_b = nb
+        }
+        let row: Vec<u32> = []
+        for k in 0..nr {
+            let pr = profile_2d[k]
+            let wp = path[i].add(cur_n.scale(pr.x)).add(cur_b.scale(pr.y))
+            row.push(zmodel.geom.bmesh_add_vert(mut m, wp))
+        }
+        rings.push(move row)
+    }
+
+    let seg_cnt = if closed_path { np } else { np - 1 }
+    for i in 0..seg_cnt {
+        let j = (i + 1) % np
+        let v0 = i.to_f32() / zmodel.geom.max_f32(seg_cnt.to_f32(), 1.0)
+        let v1 = (i + 1).to_f32() / zmodel.geom.max_f32(seg_cnt.to_f32(), 1.0)
+        for k in 0..nr {
+            let k1 = (k + 1) % nr
+            let a0 = rings[i][k]
+            let a1 = rings[i][k1]
+            let b1 = rings[j][k1]
+            let b0 = rings[j][k]
+            let mid = m.verts[a0.to_u64()].pos.add(m.verts[b1.to_u64()].pos).scale(0.5)
+            let out = mid.sub(path[i].lerp(path[j], 0.5))
+            let u0 = k.to_f32() / nr.to_f32()
+            let u1 = (k + 1).to_f32() / nr.to_f32()
+            let _ = zmodel.geom.add_oriented_face(
+                mut m,
+                [a0, a1, b1, b0],
+                [
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u0, v0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u1, v0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u1, v1) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u0, v1) },
+                ],
+                out,
+                0,
+                true,
+            )?
+        }
+    }
+
+    if caps && !closed_path {
+        let d_start = path[0].sub(path[1]).normalize_or_zero()
+        let d_end = path[np - 1].sub(path[np - 2]).normalize_or_zero()
+        let _ = zmodel.geom.add_oriented_face(mut m, rings[0].clone(), [], d_start, 0, false)?
+        let _ = zmodel.geom.add_oriented_face(mut m, rings[np - 1].clone(), [], d_end, 0, false)?
+    }
+    m
+}
+
+/// Converts a 3D curve into a tubular mesh of `radius` and `profile_segments`.
+pub fn curve_to_mesh(c: Curve, radius: f32, profile_segments: u32, substeps: u32, caps: bool) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let raw = curve_points_v3(c)
+    let pts = resample_curve(raw, substeps, c.closed)
+    let segs = if profile_segments < 3 { 8 } else { profile_segments }
+    let r = zmodel.geom.max_f32(radius, 0.001)
+    let prof: Vec<math.Vec2> = []
+    for k in 0..segs {
+        let th = (k.to_f32() / segs.to_f32()) * 2.0 * std.f32.PI
+        prof.push(zmodel.geom.v2(r * std.f32.cos(th), r * std.f32.sin(th)))
+    }
+    op_sweep(pts, prof, c.closed, caps)?
+}
+
+/// Surface of revolution (`lathe`) around the Y axis from 2D `[radius, y]` profile samples.
+pub fn op_lathe(
+    profile: Vec<math.Vec2>,
+    segments: u32,
+    caps: bool,
+    closed: bool,
+) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    if profile.len() < 2 || segments < 3 {
+        fail zmodel.geom.err_invalid("lathe requires >= 2 profile points and >= 3 segments")
+    }
+    let m = zmodel.geom.bmesh_new()
+    let np = profile.len()
+    let rings: Vec<Vec<u32>> = []
+    for pi in 0..np {
+        let rad = zmodel.geom.max_f32(profile[pi].x, 0.0)
+        let y = profile[pi].y
+        let row: Vec<u32> = []
+        for s in 0..segments {
+            let th = (s.to_f32() / segments.to_f32()) * 2.0 * std.f32.PI
+            row.push(zmodel.geom.bmesh_add_vert(mut m, zmodel.geom.v3(rad * std.f32.cos(th), y, rad * std.f32.sin(th))))
+        }
+        rings.push(move row)
+    }
+
+    let seg_cnt = if closed { np } else { np - 1 }
+    for pi in 0..seg_cnt {
+        let pj = (pi + 1) % np
+        let v0 = pi.to_f32() / zmodel.geom.max_f32(seg_cnt.to_f32(), 1.0)
+        let v1 = (pi + 1).to_f32() / zmodel.geom.max_f32(seg_cnt.to_f32(), 1.0)
+        let dr = profile[pj].x - profile[pi].x
+        let dy = profile[pj].y - profile[pi].y
+        for s in 0..segments {
+            let s1 = (s + 1) % segments
+            let th = ((s.to_f32() + 0.5) / segments.to_f32()) * 2.0 * std.f32.PI
+            // Outward normal in radial-Y plane
+            let out = zmodel.geom.v3(dy * std.f32.cos(th), -dr, dy * std.f32.sin(th))
+            let out_dir = if out.length_sq() < 1.0e-8 { zmodel.geom.v3(std.f32.cos(th), 0.0, std.f32.sin(th)) } else { out }
+            let u0 = s.to_f32() / segments.to_f32()
+            let u1 = (s + 1).to_f32() / segments.to_f32()
+            let _ = zmodel.geom.add_oriented_face(
+                mut m,
+                [rings[pi][s.to_u64()], rings[pi][s1.to_u64()], rings[pj][s1.to_u64()], rings[pj][s.to_u64()]],
+                [
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u0, v0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u1, v0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u1, v1) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u0, v1) },
+                ],
+                out_dir,
+                0,
+                true,
+            )?
+        }
+    }
+
+    if caps && !closed {
+        if profile[0].x > 1.0e-4 {
+            let _ = zmodel.geom.add_oriented_face(mut m, rings[0].clone(), [], zmodel.geom.v3(0.0, -1.0, 0.0), 0, false)?
+        }
+        if profile[np - 1].x > 1.0e-4 {
+            let _ = zmodel.geom.add_oriented_face(mut m, rings[np - 1].clone(), [], zmodel.geom.v3(0.0, 1.0, 0.0), 0, false)?
+        }
+    }
+    m
+}
+
+/// Lofts a clean quad skin across ordered 3D cross-section rings of equal vertex count.
+pub fn op_loft(sections: Vec<Vec<math.Vec3>>, closed: bool, caps: bool) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    if sections.len() < 2 {
+        fail zmodel.geom.err_invalid("loft requires at least 2 sections")
+    }
+    let nr = sections[0].len()
+    if nr < 3 {
+        fail zmodel.geom.err_invalid("loft sections require at least 3 points")
+    }
+    let m = zmodel.geom.bmesh_new()
+    let rings: Vec<Vec<u32>> = []
+    let centers: Vec<math.Vec3> = []
+    for si in 0..sections.len() {
+        let sec = sections[si]
+        if sec.len() != nr {
+            fail zmodel.geom.err_invalid("all loft sections must have equal point count")
+        }
+        let row: Vec<u32> = []
+        let cen = math.Vec3.ZERO
+        for k in 0..nr {
+            row.push(zmodel.geom.bmesh_add_vert(mut m, sec[k]))
+            cen = cen.add(sec[k])
+        }
+        rings.push(move row)
+        centers.push(cen.scale(1.0 / nr.to_f32()))
+    }
+
+    let ns = sections.len()
+    let segs = if closed { ns } else { ns - 1 }
+    for si in 0..segs {
+        let sj = (si + 1) % ns
+        let v0 = si.to_f32() / zmodel.geom.max_f32(segs.to_f32(), 1.0)
+        let v1 = (si + 1).to_f32() / zmodel.geom.max_f32(segs.to_f32(), 1.0)
+        let c_mid = centers[si].lerp(centers[sj], 0.5)
+        for k in 0..nr {
+            let k1 = (k + 1) % nr
+            let a0 = rings[si][k]
+            let a1 = rings[si][k1]
+            let b1 = rings[sj][k1]
+            let b0 = rings[sj][k]
+            let mid = m.verts[a0.to_u64()].pos.add(m.verts[b1.to_u64()].pos).scale(0.5)
+            let u0 = k.to_f32() / nr.to_f32()
+            let u1 = (k + 1).to_f32() / nr.to_f32()
+            let _ = zmodel.geom.add_oriented_face(
+                mut m,
+                [a0, a1, b1, b0],
+                [
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u0, v0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u1, v0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u1, v1) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u0, v1) },
+                ],
+                mid.sub(c_mid),
+                0,
+                true,
+            )?
+        }
+    }
+
+    if caps && !closed {
+        let _ = zmodel.geom.add_oriented_face(mut m, rings[0].clone(), [], centers[0].sub(centers[1]), 0, false)?
+        let _ = zmodel.geom.add_oriented_face(mut m, rings[ns - 1].clone(), [], centers[ns - 1].sub(centers[ns - 2]), 0, false)?
+    }
+    m
+}
+
+/// Bilinear Coons surface patch from 4 corner positions (or interpolated curves) subdivided into `nu x nv` quads.
+pub fn op_patch(c00: math.Vec3, c10: math.Vec3, c11: math.Vec3, c01: math.Vec3, bulge: f32, nu: u32, nv: u32) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let su = if nu < 1 { 4 } else { nu }
+    let sv = if nv < 1 { 4 } else { nv }
+    let m = zmodel.geom.bmesh_new()
+    let nrm = c10.sub(c00).cross(c01.sub(c00)).normalize_or_zero()
+    let up = if nrm.length_sq() < 1.0e-8 { math.Vec3.Y } else { nrm }
+
+    let grid: Vec<Vec<u32>> = []
+    for j in 0..=sv {
+        let v = j.to_f32() / sv.to_f32()
+        let row: Vec<u32> = []
+        for i in 0..=su {
+            let u = i.to_f32() / su.to_f32()
+            let p_bot = c00.lerp(c10, u)
+            let p_top = c01.lerp(c11, u)
+            let p = p_bot.lerp(p_top, v)
+            let dome = std.f32.sin(u * std.f32.PI) * std.f32.sin(v * std.f32.PI) * bulge
+            row.push(zmodel.geom.bmesh_add_vert(mut m, p.add(up.scale(dome))))
+        }
+        grid.push(move row)
+    }
+
+    for j in 0..sv {
+        let v0 = j.to_f32() / sv.to_f32()
+        let v1 = (j + 1).to_f32() / sv.to_f32()
+        for i in 0..su {
+            let u0 = i.to_f32() / su.to_f32()
+            let u1 = (i + 1).to_f32() / su.to_f32()
+            let _ = zmodel.geom.bmesh_add_face(
+                mut m,
+                [grid[j.to_u64()][i.to_u64()], grid[j.to_u64()][(i + 1).to_u64()], grid[(j + 1).to_u64()][(i + 1).to_u64()], grid[(j + 1).to_u64()][i.to_u64()]],
+                [
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u0, v0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u1, v0) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u1, v1) },
+                    zmodel.geom.LoopData { uv: zmodel.geom.v2(u0, v1) },
+                ],
+                0,
+                true,
+            )?
+        }
+    }
+    m
+}
+
+/// Space-warp deformations (`bend`, `twist`, `taper`, `wave`) along an axis.
+pub fn op_warp(mut m: zmodel.geom.BMesh, kind: str, axis: zmodel.geom.Axis, amount: f32, frequency: f32) fails { zmodel.geom.ModelError } {
+    let bb = zmodel.geom.bmesh_bounds(m)
+    let span = zmodel.geom.aabb_size(bb)
+    let center = zmodel.geom.aabb_center(bb)
+    let lo = std.text.ascii_lower_str(kind)
+    let h = zmodel.geom.max_f32(zmodel.geom.v3_axis_get(span, axis), 1.0e-4)
+    let min_c = zmodel.geom.v3_axis_get(bb.min, axis)
+
+    for i in 0..m.verts.len() {
+        let p = m.verts[i].pos
+        let t = (zmodel.geom.v3_axis_get(p, axis) - min_c) / h
+        let rel = p.sub(center)
+        let np = match lo {
+            "twist" => {
+                let ang = (t - 0.5) * amount * zmodel.geom.DEG2RAD
+                let q = match axis {
+                    zmodel.geom.Axis.X => math.Quat.from_rotation_x(ang),
+                    zmodel.geom.Axis.Y => math.Quat.from_rotation_y(ang),
+                    zmodel.geom.Axis.Z => math.Quat.from_rotation_z(ang),
+                }
+                center.add(q.mul_vec3(rel))
+            }
+            "taper" => {
+                let s = zmodel.geom.max_f32(1.0 + (t - 0.5) * amount, 0.05)
+                match axis {
+                    zmodel.geom.Axis.X => zmodel.geom.v3(p.x, center.y + rel.y * s, center.z + rel.z * s),
+                    zmodel.geom.Axis.Y => zmodel.geom.v3(center.x + rel.x * s, p.y, center.z + rel.z * s),
+                    zmodel.geom.Axis.Z => zmodel.geom.v3(center.x + rel.x * s, center.y + rel.y * s, p.z),
+                }
+            }
+            "bend" => {
+                let ang = (t - 0.5) * amount * zmodel.geom.DEG2RAD
+                let ca = std.f32.cos(ang)
+                let sa = std.f32.sin(ang)
+                let rx = rel.x * ca - rel.y * sa
+                let ry = rel.x * sa + rel.y * ca
+                zmodel.geom.v3(center.x + rx, center.y + ry, p.z)
+            }
+            "wave" => {
+                let disp = std.f32.sin(t * frequency * 2.0 * std.f32.PI) * amount
+                zmodel.geom.v3(p.x, p.y + disp, p.z)
+            }
+            _ => fail zmodel.geom.err_invalid("unknown warp kind: $kind"),
+        }
+        m.verts[i] = zmodel.geom.Vert { pos: np, weights: m.verts[i].weights.clone() }
+    }
+}
+
+/// 2x2x2 trilinear Free-Form Deformation (`lattice`) with corner offset vectors.
+pub fn op_lattice_ffd(mut m: zmodel.geom.BMesh, corner_offsets: Vec<math.Vec3>, strength: f32) {
+    if m.verts.is_empty() || corner_offsets.len() < 8 {
+        return
+    }
+    let bb = zmodel.geom.bmesh_bounds(m)
+    let span = zmodel.geom.aabb_size(bb)
+    let sx = zmodel.geom.max_f32(span.x, 1.0e-4)
+    let sy = zmodel.geom.max_f32(span.y, 1.0e-4)
+    let sz = zmodel.geom.max_f32(span.z, 1.0e-4)
+
+    for i in 0..m.verts.len() {
+        let p = m.verts[i].pos
+        let u = zmodel.geom.clamp_f32((p.x - bb.min.x) / sx, 0.0, 1.0)
+        let v = zmodel.geom.clamp_f32((p.y - bb.min.y) / sy, 0.0, 1.0)
+        let w = zmodel.geom.clamp_f32((p.z - bb.min.z) / sz, 0.0, 1.0)
+
+        let c00 = corner_offsets[0].lerp(corner_offsets[1], u)
+        let c10 = corner_offsets[2].lerp(corner_offsets[3], u)
+        let c01 = corner_offsets[4].lerp(corner_offsets[5], u)
+        let c11 = corner_offsets[6].lerp(corner_offsets[7], u)
+        let d = c00.lerp(c10, v).lerp(c01.lerp(c11, v), w)
+        m.verts[i] = zmodel.geom.Vert { pos: p.add(d.scale(strength)), weights: m.verts[i].weights.clone() }
+    }
+}
+
+/// Extrudes a closed 2D polygon sketch `[x, y]` along +Z by `depth`.
+pub fn build_sketch_extrude(points_2d: Vec<math.Vec2>, depth: f32) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let n = points_2d.len()
+    if n < 3 {
+        fail zmodel.geom.err_invalid("sketch requires at least 3 2D points")
+    }
+    let m = zmodel.geom.bmesh_new()
+    let d = zmodel.geom.max_f32(depth, 0.001)
+    let front: Vec<u32> = []
+    let back: Vec<u32> = []
+    for i in 0..n {
+        let p = points_2d[i]
+        front.push(zmodel.geom.bmesh_add_vert(mut m, zmodel.geom.v3(p.x, p.y, -d * 0.5)))
+        back.push(zmodel.geom.bmesh_add_vert(mut m, zmodel.geom.v3(p.x, p.y, d * 0.5)))
+    }
+    let _ = zmodel.geom.add_oriented_face(mut m, front.clone(), [], zmodel.geom.v3(0.0, 0.0, -1.0), 0, false)?
+    let _ = zmodel.geom.add_oriented_face(mut m, back.clone(), [], zmodel.geom.v3(0.0, 0.0, 1.0), 0, false)?
+    for i in 0..n {
+        let j = (i + 1) % n
+        let e = points_2d[j].sub(points_2d[i])
+        let out = zmodel.geom.v3(e.y, -e.x, 0.0)
+        let _ = zmodel.geom.add_oriented_face(
+            mut m,
+            [front[i], front[j], back[j], back[i]],
+            [
+                zmodel.geom.LoopData { uv: zmodel.geom.v2(0.0, 0.0) },
+                zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 0.0) },
+                zmodel.geom.LoopData { uv: zmodel.geom.v2(1.0, 1.0) },
+                zmodel.geom.LoopData { uv: zmodel.geom.v2(0.0, 1.0) },
+            ],
+            out,
+            0,
+            false,
+        )?
+    }
+    m
+}
+
+/// Procedural mechanical hardware generator (`bolt`, `nut`, `screw`, `washer`, `rivet`, `bracket`).
+pub fn build_hardware(kind: str, radius: f32, length: f32) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let r = zmodel.geom.max_f32(radius, 0.002)
+    let l = zmodel.geom.max_f32(length, r * 1.5)
+    let lo = std.text.ascii_lower_str(kind)
+
+    match lo {
+        "bolt" | "screw" => {
+            let head_h = r * 1.2
+            let head_r = r * 1.75
+            let segs: u32 = if lo == "bolt" { 6 } else { 12 }
+            let head = zmodel.geom.prim_cylinder(head_r, head_h, segs, 1, zmodel.geom.v3(0.0, head_h * 0.5, 0.0), zmodel.geom.CapMode.Strip)?
+            let shaft = zmodel.geom.prim_cylinder(r, l, 12, 2, zmodel.geom.v3(0.0, -l * 0.5, 0.0), zmodel.geom.CapMode.Strip)?
+            zmodel.geom.op_join(head, shaft)?
+        }
+        "nut" => {
+            zmodel.geom.prim_cylinder(r * 1.8, r * 1.2, 6, 1, math.Vec3.ZERO, zmodel.geom.CapMode.Strip)?
+        }
+        "washer" => {
+            let segs: u32 = 16
+            let outer_r = r * 2.0
+            let h = r * 0.35
+            let prof: Vec<math.Vec2> = [
+                zmodel.geom.v2(r, -h * 0.5),
+                zmodel.geom.v2(outer_r, -h * 0.5),
+                zmodel.geom.v2(outer_r, h * 0.5),
+                zmodel.geom.v2(r, h * 0.5),
+            ]
+            op_lathe(prof, segs, false, true)?
+        }
+        "rivet" => {
+            let dome = zmodel.geom.prim_quadsphere(r * 1.4, 1, zmodel.geom.v3(0.0, r * 0.4, 0.0))
+            let pin = zmodel.geom.prim_cylinder(r * 0.75, l * 0.6, 8, 1, zmodel.geom.v3(0.0, -l * 0.3, 0.0), zmodel.geom.CapMode.Strip)?
+            zmodel.geom.op_join(dome, pin)?
+        }
+        "bracket" => {
+            let t = r * 0.6
+            let a = zmodel.geom.prim_cube(zmodel.geom.v3(l, t, l * 0.5), zmodel.geom.v3(l * 0.5, t * 0.5, 0.0), 1)
+            let b = zmodel.geom.prim_cube(zmodel.geom.v3(t, l, l * 0.5), zmodel.geom.v3(t * 0.5, l * 0.5, 0.0), 1)
+            zmodel.geom.op_join(a, b)?
+        }
+        _ => fail zmodel.geom.err_invalid("unknown hardware kind: $kind"),
+    }
+}

@@ -1,0 +1,345 @@
+namespace zmodel.gen
+
+/// Procedural branching foliage generator (`deciduous`, `spruce`, `pine`) with trunk, limbs, and canopy clusters.
+pub fn build_foliage(
+    preset: str,
+    trunk_height: f32,
+    branch_levels: u32,
+    seed: u32,
+) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let h = zmodel.geom.max_f32(trunk_height, 0.8)
+    let levels = if branch_levels < 1 { 1 } else if branch_levels > 3 { 3 } else { branch_levels }
+    let lo = std.text.ascii_lower_str(preset)
+    let trunk_r = h * 0.055
+
+    // Tapered trunk via lathe
+    let prof: Vec<math.Vec2> = [
+        zmodel.geom.v2(trunk_r * 1.35, 0.0),
+        zmodel.geom.v2(trunk_r * 0.9, h * 0.35),
+        zmodel.geom.v2(trunk_r * 0.55, h * 0.72),
+        zmodel.geom.v2(trunk_r * 0.2, h),
+    ]
+    let tree = op_lathe(prof, 8, true, false)?
+
+    if lo == "spruce" || lo == "pine" {
+        // Tiered conifer needle cones (material 1 = foliage)
+        let tiers: u32 = 3 + levels
+        for ti in 0..tiers {
+            let f = ti.to_f32() / zmodel.geom.max_f32(tiers.to_f32(), 1.0)
+            let cy = h * (0.32 + f * 0.68)
+            let cr = h * (0.36 * (1.0 - f * 0.65))
+            let ch = h * (0.34 * (1.0 - f * 0.35))
+            let cone = zmodel.geom.prim_cone(cr, ch, 10, zmodel.geom.v3(0.0, cy, 0.0), zmodel.geom.CapMode.Fan)?
+            let all_f = zmodel.geom.select_faces(cone, zmodel.geom.FaceQuery { all: true })?
+            zmodel.geom.op_assign_material(mut cone, all_f, 1)
+            tree = zmodel.geom.op_join(tree, cone)?
+        }
+        return tree
+    }
+
+    // Deciduous: radiating main branches + clustered quadsphere foliage puffs
+    let branch_cnt: u32 = 3 + levels * 2
+    for bi in 0..branch_cnt {
+        let ang = (bi.to_f32() / branch_cnt.to_f32()) * 2.0 * std.f32.PI + noise.cell_hash01(seed + bi, 0) * 0.5
+        let start_y = h * (0.55 + noise.cell_hash01(seed + bi, 1) * 0.35)
+        let blen = h * (0.28 + noise.cell_hash01(seed + bi, 2) * 0.22)
+        let lift = blen * (0.45 + noise.cell_hash01(seed + bi, 3) * 0.35)
+        let p0 = zmodel.geom.v3(0.0, start_y, 0.0)
+        let p1 = zmodel.geom.v3(std.f32.cos(ang) * blen, start_y + lift, std.f32.sin(ang) * blen)
+        let br = curve_to_mesh(Curve { name: "b", points: [[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]] }, trunk_r * 0.35, 6, 1, true)?
+        tree = zmodel.geom.op_join(tree, br)?
+
+        let puff_r = h * (0.18 + noise.cell_hash01(seed + bi, 4) * 0.1)
+        let puff = zmodel.geom.prim_quadsphere(puff_r, 1, p1)
+        let all_f = zmodel.geom.select_faces(puff, zmodel.geom.FaceQuery { all: true })?
+        zmodel.geom.op_assign_material(mut puff, all_f, 1)
+        tree = zmodel.geom.op_join(tree, puff)?
+    }
+    // Crown canopy cluster
+    let crown = zmodel.geom.prim_quadsphere(h * 0.26, 1, zmodel.geom.v3(0.0, h * 1.02, 0.0))
+    let cf = zmodel.geom.select_faces(crown, zmodel.geom.FaceQuery { all: true })?
+    zmodel.geom.op_assign_material(mut crown, cf, 1)
+    tree = zmodel.geom.op_join(tree, crown)?
+    tree
+}
+
+/// Scatters `count` transformed instances of `source` onto `target`'s surface using `TriBvh` raycasts.
+pub fn op_scatter(
+    target: zmodel.geom.BMesh,
+    source: zmodel.geom.BMesh,
+    count: u32,
+    seed: u32,
+    min_spacing: f32,
+    align_to_normal: bool,
+    scale_min: f32,
+    scale_max: f32,
+) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    if target.faces.is_empty() || source.faces.is_empty() || count == 0 {
+        return zmodel.geom.bmesh_new()
+    }
+    let bvh = zmodel.geom.bvh_build(target)
+    let bb = zmodel.geom.bmesh_bounds(target)
+    let span = zmodel.geom.aabb_size(bb)
+    let placed: Vec<math.Vec3> = []
+    let out = zmodel.geom.bmesh_new()
+    let min_sp2 = min_spacing * min_spacing
+
+    let attempts = count * 8
+    for a in 0..attempts {
+        if placed.len() >= count.to_u64() {
+            break
+        }
+        let rx = noise.cell_hash01(seed + a * 3, 0)
+        let rz = noise.cell_hash01(seed + a * 3, 1)
+        let px = bb.min.x + rx * span.x
+        let pz = bb.min.z + rz * span.z
+        let ray = zmodel.geom.Ray { origin: zmodel.geom.v3(px, bb.max.y + 1.0, pz), dir: zmodel.geom.v3(0.0, -1.0, 0.0) }
+        if zmodel.geom.bvh_raycast(bvh, ray, span.y + 4.0) is .Some(hit) {
+            let too_close = false
+            for pi in 0..placed.len() {
+                if placed[pi].distance_sq(hit.pos) < min_sp2 {
+                    too_close = true
+                    break
+                }
+            }
+            if too_close { continue }
+            placed.push(hit.pos)
+
+            let sc = zmodel.geom.lerp_f32(scale_min, scale_max, noise.cell_hash01(seed + a * 3, 2))
+            let yaw = noise.cell_hash01(seed + a * 3, 3) * 2.0 * std.f32.PI
+            let q_yaw = math.Quat.from_rotation_y(yaw)
+            let q = if align_to_normal {
+                math.Quat.from_rotation_arc(math.Vec3.Y, hit.normal).mul(q_yaw).normalize_or_identity()
+            } else {
+                q_yaw
+            }
+            let inst = source.clone()
+            for vi in 0..inst.verts.len() {
+                let lp = q.mul_vec3(inst.verts[vi].pos.scale(sc)).add(hit.pos)
+                inst.verts[vi] = zmodel.geom.Vert { pos: lp, weights: inst.verts[vi].weights.clone() }
+            }
+            out = zmodel.geom.op_join(out, inst)?
+        }
+    }
+    out
+}
+
+/// Hard-surface panelization: creates groove seams and raised bevel frames on selected faces.
+pub fn op_panelize(
+    mut m: zmodel.geom.BMesh,
+    face_ids: Vec<u32>,
+    gap: f32,
+    groove_depth: f32,
+    frame_depth: f32,
+    panel_tag: Option<str>,
+    seam_tag: Option<str>,
+) fails { zmodel.geom.ModelError } {
+    if face_ids.is_empty() {
+        return
+    }
+    let g = zmodel.geom.clamp_f32(gap, 0.01, 0.4)
+    zmodel.geom.op_inset(mut m, face_ids, g, -groove_depth, .Some("_pnl_mid"), seam_tag)?
+    let mid = zmodel.geom.select_faces(m, zmodel.geom.FaceQuery { tag: .Some("_pnl_mid") })?
+    zmodel.geom.op_extrude(mut m, mid, frame_depth, .None, 0.96, panel_tag, .None)?
+}
+
+/// Routes a sagging cable/pipe along waypoints with optional mounting collar brackets.
+pub fn build_route_cable(
+    waypoints: Vec<math.Vec3>,
+    radius: f32,
+    sag: f32,
+    segments: u32,
+    brackets: bool,
+) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    if waypoints.len() < 2 {
+        fail zmodel.geom.err_invalid("route_cable requires at least 2 waypoints")
+    }
+    let pts: Vec<math.Vec3> = []
+    let sub: u32 = 6
+    for i in 0..(waypoints.len() - 1) {
+        let a = waypoints[i]
+        let b = waypoints[i + 1]
+        for s in 0..sub {
+            let t = s.to_f32() / sub.to_f32()
+            let p = a.lerp(b, t)
+            let drop = 4.0 * t * (1.0 - t) * sag
+            pts.push(zmodel.geom.v3(p.x, p.y - drop, p.z))
+        }
+    }
+    pts.push(waypoints[waypoints.len() - 1])
+
+    let prof_segs = if segments < 4 { 8 } else { segments }
+    let r = zmodel.geom.max_f32(radius, 0.002)
+    let prof: Vec<math.Vec2> = []
+    for k in 0..prof_segs {
+        let th = (k.to_f32() / prof_segs.to_f32()) * 2.0 * std.f32.PI
+        prof.push(zmodel.geom.v2(r * std.f32.cos(th), r * std.f32.sin(th)))
+    }
+    let cable = op_sweep(pts, prof, false, true)?
+
+    if brackets {
+        for i in 0..waypoints.len() {
+            let wp = waypoints[i]
+            let col = zmodel.geom.prim_cylinder(r * 1.65, r * 2.0, 8, 1, wp, zmodel.geom.CapMode.Strip)?
+            cable = zmodel.geom.op_join(cable, col)?
+        }
+    }
+    cable
+}
+
+/// Procedural surface damage (dents, edge chips, and crack troughs) driven by seeded 3D noise.
+pub fn op_damage(mut m: zmodel.geom.BMesh, strength: f32, frequency: f32, seed: u32) {
+    if m.verts.is_empty() { return }
+    let vnorms = zmodel.geom.bmesh_vert_normals(m)
+    let gen = noise.Noise { seed: seed }
+    let freq = zmodel.geom.max_f32(frequency, 0.5)
+    for i in 0..m.verts.len() {
+        let p = m.verts[i].pos
+        let n1 = gen.simplex3(p.x * freq, p.y * freq, p.z * freq).value
+        let n2 = std.f32.abs(gen.simplex3(p.x * freq * 2.7 + 7.1, p.y * freq * 2.7, p.z * freq * 2.7).value)
+        // Sharp crack-like indent where |n2| is near 0 + broad chips where n1 > 0.35
+        let chip = if n1 > 0.35 { -(n1 - 0.35) * strength } else { 0.0 }
+        let crack = if n2 < 0.12 { -(0.12 - n2) * strength * 2.5 } else { 0.0 }
+        let np = p.add(vnorms[i].scale(chip + crack))
+        m.verts[i] = zmodel.geom.Vert { pos: np, weights: m.verts[i].weights.clone() }
+    }
+}
+
+/// Spatial scalar field action (`height`, `radial`, `noise` -> `displace` along normal or `tag` faces).
+pub fn op_field(
+    mut m: zmodel.geom.BMesh,
+    field_kind: str,
+    action_kind: str,
+    amount: f32,
+    min_val: f32,
+    max_val: f32,
+    tag_name: Option<str>,
+    seed: u32,
+) fails { zmodel.geom.ModelError } {
+    let bb = zmodel.geom.bmesh_bounds(m)
+    let cen = zmodel.geom.aabb_center(bb)
+    let rad = zmodel.geom.max_f32(zmodel.geom.aabb_size(bb).length() * 0.5, 1.0e-4)
+    let span_y = zmodel.geom.max_f32(bb.max.y - bb.min.y, 1.0e-4)
+    let fkind = std.text.ascii_lower_str(field_kind)
+    let akind = std.text.ascii_lower_str(action_kind)
+    let gen = noise.Noise { seed: seed }
+    let vnorms = zmodel.geom.bmesh_vert_normals(m)
+
+    if akind == "tag" {
+        let tn = tag_name ?? "field_sel"
+        let picked: Vec<u32> = []
+        for fi in 0..m.faces.len() {
+            let c = zmodel.geom.bmesh_face_center(m, fi.to_u32())
+            let fv = eval_field_point(fkind, c, bb.min.y, span_y, cen, rad, gen)
+            if fv >= min_val && fv <= max_val {
+                picked.push(fi.to_u32())
+            }
+        }
+        zmodel.geom.bmesh_tag_faces(mut m, tn, picked)
+        return
+    }
+
+    for i in 0..m.verts.len() {
+        let p = m.verts[i].pos
+        let fv = eval_field_point(fkind, p, bb.min.y, span_y, cen, rad, gen)
+        let norm_v = zmodel.geom.clamp_f32((fv - min_val) / zmodel.geom.max_f32(max_val - min_val, 1.0e-4), 0.0, 1.0)
+        let np = p.add(vnorms[i].scale(norm_v * amount))
+        m.verts[i] = zmodel.geom.Vert { pos: np, weights: m.verts[i].weights.clone() }
+    }
+}
+
+priv fn eval_field_point(
+    fkind: str,
+    p: math.Vec3,
+    min_y: f32,
+    span_y: f32,
+    cen: math.Vec3,
+    rad: f32,
+    gen: noise.Noise,
+) -> f32 {
+    match fkind {
+        "radial" => zmodel.geom.clamp_f32(1.0 - p.distance(cen) / rad, 0.0, 1.0),
+        "noise" => gen.simplex3(p.x * 3.0, p.y * 3.0, p.z * 3.0).value * 0.5 + 0.5,
+        _ => zmodel.geom.clamp_f32((p.y - min_y) / span_y, 0.0, 1.0),
+    }
+}
+
+/// Evaluates a node-based procedural geometry DAG (`geo_graph`) from JSON node definitions.
+pub fn eval_geo_graph(nodes_v: view std.json.Value, output_node: str) -> zmodel.geom.BMesh fails { zmodel.geom.ModelError } {
+    let results: Map<str, zmodel.geom.BMesh> = Map.new()
+    for i in 0..nodes_v.len() {
+        if nodes_v.at_view(i) is .Some(nv) {
+            let id = if nv.get_view("id") is .Some(x) { x.as_str() ?? "n$i" } else { "n$i" }
+            let op = std.text.ascii_lower_str(if nv.get_view("op") is .Some(x) { x.as_str() ?? "" } else { "" })
+            let mesh = match op {
+                "cube" | "box" => {
+                    let s = gg_vec3(nv, "size", math.Vec3.ONE)
+                    zmodel.geom.prim_cube(s, gg_vec3(nv, "center", math.Vec3.ZERO), 1)
+                }
+                "cylinder" => {
+                    let r = gg_f32(nv, "radius", 0.5)
+                    let h = gg_f32(nv, "height", 1.0)
+                    let segs = gg_u32(nv, "segments", 16)
+                    zmodel.geom.prim_cylinder(r, h, segs, 1, gg_vec3(nv, "center", math.Vec3.ZERO), zmodel.geom.CapMode.Strip)?
+                }
+                "sphere" | "quadsphere" => {
+                    zmodel.geom.prim_quadsphere(gg_f32(nv, "radius", 0.5), gg_u32(nv, "subdivisions", 2), gg_vec3(nv, "center", math.Vec3.ZERO))
+                }
+                "transform" => {
+                    let inp_id = if nv.get_view("input") is .Some(x) { x.as_str() ?? "" } else { "" }
+                    let m = results.lookup(inp_id) ?? fail zmodel.geom.err_not_found("geo_graph input not found: $inp_id")
+                    zmodel.geom.op_transform(mut m, zmodel.geom.TransformOpts {
+                        translate: gg_vec3(nv, "translate", math.Vec3.ZERO),
+                        rotate_deg: gg_vec3(nv, "rotate_deg", math.Vec3.ZERO),
+                        scale: gg_vec3(nv, "scale", math.Vec3.ONE),
+                    })
+                    m
+                }
+                "subdivide" => {
+                    let inp_id = if nv.get_view("input") is .Some(x) { x.as_str() ?? "" } else { "" }
+                    let m = results.lookup(inp_id) ?? fail zmodel.geom.err_not_found("geo_graph input not found: $inp_id")
+                    zmodel.geom.op_subdivide(m, gg_u32(nv, "levels", 1))?
+                }
+                "join" => {
+                    let a_id = if nv.get_view("a") is .Some(x) { x.as_str() ?? "" } else { "" }
+                    let b_id = if nv.get_view("b") is .Some(x) { x.as_str() ?? "" } else { "" }
+                    let ma = results.lookup(a_id) ?? fail zmodel.geom.err_not_found("geo_graph input a not found: $a_id")
+                    let mb = results.lookup(b_id) ?? fail zmodel.geom.err_not_found("geo_graph input b not found: $b_id")
+                    zmodel.geom.op_join(ma, mb)?
+                }
+                "boolean" => {
+                    let a_id = if nv.get_view("a") is .Some(x) { x.as_str() ?? "" } else { "" }
+                    let b_id = if nv.get_view("b") is .Some(x) { x.as_str() ?? "" } else { "" }
+                    let mode = zmodel.geom.parse_bool_op(if nv.get_view("mode") is .Some(x) { x.as_str() ?? "union" } else { "union" })?
+                    let ma = results.lookup(a_id) ?? fail zmodel.geom.err_not_found("geo_graph input a not found: $a_id")
+                    let mb = results.lookup(b_id) ?? fail zmodel.geom.err_not_found("geo_graph input b not found: $b_id")
+                    zmodel.geom.op_boolean(ma, mb, mode)?
+                }
+                _ => fail zmodel.geom.err_invalid("unknown geo_graph node op: $op"),
+            }
+            results.insert(move id, move mesh)
+        }
+    }
+    results.lookup(output_node) ?? fail zmodel.geom.err_not_found("geo_graph output_node not found: $output_node")
+}
+
+priv fn gg_f32(v: view std.json.Value, k: str, fb: f32) -> f32 {
+    if v.get_view(k) is .Some(x) {
+        if x.as_f64() is .Some(n) { n.to_f32() } else { fb }
+    } else { fb }
+}
+
+priv fn gg_u32(v: view std.json.Value, k: str, fb: u32) -> u32 {
+    if v.get_view(k) is .Some(x) {
+        if x.as_u64() is .Some(n) { n.to_u32() } else { fb }
+    } else { fb }
+}
+
+priv fn gg_vec3(v: view std.json.Value, k: str, fb: math.Vec3) -> math.Vec3 {
+    if v.get_view(k) is .Some(arr) && arr.len() >= 3 {
+        let x = (if arr.at_view(0) is .Some(a) { a.as_f64() ?? fb.x.to_f64() } else { fb.x.to_f64() }).to_f32()
+        let y = (if arr.at_view(1) is .Some(a) { a.as_f64() ?? fb.y.to_f64() } else { fb.y.to_f64() }).to_f32()
+        let z = (if arr.at_view(2) is .Some(a) { a.as_f64() ?? fb.z.to_f64() } else { fb.z.to_f64() }).to_f32()
+        zmodel.geom.v3(x, y, z)
+    } else { fb }
+}
